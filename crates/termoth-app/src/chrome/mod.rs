@@ -1,3 +1,4 @@
+pub mod agent_view;
 pub mod asks_hub;
 pub mod context_menu;
 pub mod drag_preview;

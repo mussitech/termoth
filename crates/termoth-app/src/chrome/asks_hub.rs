@@ -200,7 +200,7 @@ impl fmt::Debug for AsksHubActions {
     }
 }
 
-fn priority_badge_spec(
+pub(crate) fn priority_badge_spec(
     theme: &TermothTheme,
     priority: PendingAskPriority,
 ) -> (&'static str, Hsla, Hsla, Hsla) {
@@ -232,7 +232,7 @@ fn priority_badge_spec(
     }
 }
 
-const fn source_label(source: PendingAskSource) -> &'static str {
+pub(crate) const fn source_label(source: PendingAskSource) -> &'static str {
     match source {
         PendingAskSource::HookApproval => "hook",
         PendingAskSource::MthopMessage => "mthop (read-only)",
@@ -241,7 +241,7 @@ const fn source_label(source: PendingAskSource) -> &'static str {
     }
 }
 
-const fn source_id_tag(source: PendingAskSource) -> &'static str {
+pub(crate) const fn source_id_tag(source: PendingAskSource) -> &'static str {
     match source {
         PendingAskSource::HookApproval => "hook",
         PendingAskSource::MthopMessage => "mthop",
@@ -250,7 +250,7 @@ const fn source_id_tag(source: PendingAskSource) -> &'static str {
     }
 }
 
-fn risk_badge_spec(
+pub(crate) fn risk_badge_spec(
     theme: &TermothTheme,
     risk: ApprovalRiskLevel,
 ) -> (&'static str, Hsla, Hsla, Hsla) {
