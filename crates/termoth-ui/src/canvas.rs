@@ -536,13 +536,13 @@ impl TerminalCanvas {
         };
 
         // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink without starting text selection.
-        if event.modifiers.platform || event.modifiers.control {
-            if let Some(uri) = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col) {
-                self.selection_dragging = false;
-                cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
-                cx.stop_propagation();
-                return;
-            }
+        if (event.modifiers.platform || event.modifiers.control)
+            && let Some(uri) = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col)
+        {
+            self.selection_dragging = false;
+            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
+            cx.stop_propagation();
+            return;
         }
 
         match event.click_count {
@@ -1025,17 +1025,14 @@ impl Element for TerminalGridElement {
         };
         let theme = &prepaint.theme;
 
-        let mut shaped_lines: Vec<(Point<Pixels>, ShapedLine)> = Vec::new();
-        let mut above_text_images: Vec<PaintedImageCall> = Vec::new();
-        let mut cursor_plan: Option<CursorPaintPlan> = None;
-        let mut ime_plan: Option<ImePreeditPlan> = None;
-
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // Pass 1: Background, rails, coalesced cell BGs, highlights, BelowBackground/BelowText
             // Kitty images, and line shaping under a single zero-copy read borrow of `TerminalCanvas`.
-            {
+            let (shaped_lines, above_text_images, cursor_plan, ime_plan) = {
                 let canvas = self.canvas.read(cx);
                 let viewport = &canvas.viewport;
+                let mut shaped_lines: Vec<(Point<Pixels>, ShapedLine)> = Vec::new();
+                let mut above_text_images: Vec<PaintedImageCall> = Vec::new();
 
                 // 1. Canvas root background (#121315 noite).
                 window.paint_quad(fill(bounds, theme.colors.noite));
@@ -1107,7 +1104,7 @@ impl Element for TerminalGridElement {
                 );
 
                 // Prepare 4-state identity cursor plan (and shape underlying glyph for crisp block contrast).
-                cursor_plan = build_cursor_plan(
+                let cursor_plan = build_cursor_plan(
                     viewport,
                     canvas.pane_status,
                     is_focused,
@@ -1117,15 +1114,16 @@ impl Element for TerminalGridElement {
                 );
 
                 // Prepare IME preedit composition overlay plan.
-                if let Some(marked) = canvas
+                let ime_plan = canvas
                     .ime_marked_text
                     .as_deref()
                     .filter(|text| !text.is_empty())
-                {
-                    ime_plan =
-                        build_ime_preedit_plan(marked, viewport.cursor(), metrics, theme, window);
-                }
-            }
+                    .and_then(|marked| {
+                        build_ime_preedit_plan(marked, viewport.cursor(), metrics, theme, window)
+                    });
+
+                (shaped_lines, above_text_images, cursor_plan, ime_plan)
+            };
 
             // Pass 2: Paint shaped text lines (`cx` is now released from entity read borrow).
             for (origin, shaped) in &shaped_lines {
