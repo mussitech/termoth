@@ -488,8 +488,6 @@ struct PaneActor {
 
 impl PaneActor {
     async fn run(mut self) {
-        let mut pty_eof = false;
-
         loop {
             let dec2026_deadline = self.sync_hold_deadline;
             let idle_deadline = if !self.compressed_since_activity {
@@ -518,18 +516,16 @@ impl PaneActor {
                     }
                 }
 
-                maybe_pty = self.pty_out_rx.recv(), if !pty_eof => {
+                maybe_pty = self.pty_out_rx.recv() => {
                     match maybe_pty {
                         Some(PtyBridgeEvent::Output(first_chunk)) => {
                             let hit_eof = self.consume_pty_batch(first_chunk);
                             if hit_eof {
-                                pty_eof = true;
                                 self.handle_natural_eof().await;
                                 break;
                             }
                         }
                         Some(PtyBridgeEvent::Eof) | None => {
-                            pty_eof = true;
                             self.handle_natural_eof().await;
                             break;
                         }

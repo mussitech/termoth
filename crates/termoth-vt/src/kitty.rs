@@ -109,17 +109,6 @@ impl KittyGraphicsBridge {
         unsafe { read_image_data_bounded(graphics, image_id, MAX_KITTY_IMAGE_BYTES) }
     }
 
-    /// Extracts incremental Kitty graphics placements and newly updated RGBA image payloads.
-    pub(crate) unsafe fn extract_delta(
-        &mut self,
-        terminal: GhosttyTerminal,
-        render_state: GhosttyRenderState,
-        image_iter: GhosttyRenderStateImageIterator,
-    ) -> Result<KittyDelta, VtError> {
-        // SAFETY: Caller guarantees `terminal`, `render_state`, and `image_iter` are valid.
-        unsafe { self.extract_delta_with_mode(terminal, render_state, image_iter, false) }
-    }
-
     /// Extracts Kitty graphics placements and RGBA image payloads.
     ///
     /// When `force_full` is `true`, returns all currently visible placements and every referenced
