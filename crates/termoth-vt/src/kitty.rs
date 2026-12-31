@@ -449,26 +449,28 @@ fn normalize_to_rgba8(
             raw.to_vec()
         }
         KittyImageFormat::Rgb => {
-            if !raw.len().is_multiple_of(3) {
+            let (chunks, remainder) = raw.as_chunks::<3>();
+            if !remainder.is_empty() {
                 return Err(VtError::InvalidValue {
                     context: "kitty_image_rgb_len",
                 });
             }
             let mut out = Vec::with_capacity(expected_rgba_len);
-            for chunk in raw.chunks_exact(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            for &[r, g, b] in chunks {
+                out.extend_from_slice(&[r, g, b, 255]);
             }
             out
         }
         KittyImageFormat::GrayAlpha => {
-            if !raw.len().is_multiple_of(2) {
+            let (chunks, remainder) = raw.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return Err(VtError::InvalidValue {
                     context: "kitty_image_gray_alpha_len",
                 });
             }
             let mut out = Vec::with_capacity(expected_rgba_len);
-            for chunk in raw.chunks_exact(2) {
-                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            for &[g, a] in chunks {
+                out.extend_from_slice(&[g, g, g, a]);
             }
             out
         }
