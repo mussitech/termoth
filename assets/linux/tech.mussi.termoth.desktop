@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Termoth
+GenericName=Terminal
+Comment=High-performance GPU developer terminal
+Exec=termoth-app
+Icon=tech.mussi.termoth
+StartupWMClass=tech.mussi.termoth
+Terminal=false
+StartupNotify=true
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;shell;prompt;command;commandline;cmd;

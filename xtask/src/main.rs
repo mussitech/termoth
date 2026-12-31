@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -111,6 +111,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     match cmd.as_str() {
         "fetch-vt" => cmd_fetch_vt(&rest),
         "check-oss-hygiene" => cmd_check_oss_hygiene(&rest),
+        "verify-icons" => cmd_verify_icons(&rest),
+        "bundle-macos" => cmd_bundle_macos(&rest),
         "stage-dlls" => cmd_stage_dlls(&rest),
         "stage-conpty" => cmd_stage_conpty(&rest),
         "-h" | "--help" | "help" => {
@@ -131,6 +133,8 @@ fn print_usage() {
          USAGE:\n\
            cargo xtask fetch-vt [--target <triple>] [--force]\n\
            cargo xtask check-oss-hygiene\n\
+           cargo xtask verify-icons\n\
+           cargo xtask bundle-macos [--release|--debug|--profile <name>] [--target-dir <dir>] [--out <dir>] [--install]\n\
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
            cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n"
     );
@@ -1659,4 +1663,644 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn Error>> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+const ICON_MASTER_SVG: &str = "termoth-icon.svg";
+
+const REQUIRED_ICON_FILES: &[&str] = &[
+    "termoth-1024.png",
+    "termoth-512.png",
+    "termoth-256.png",
+    "termoth-128.png",
+    "termoth-64.png",
+    "termoth-32.png",
+    "termoth-16.png",
+    "Termoth.icns",
+    "termoth.ico",
+];
+
+#[derive(Debug, Clone)]
+struct MacosBundleInputs {
+    app_bin: PathBuf,
+    daemon_bin: PathBuf,
+    cli_bin: PathBuf,
+    info_plist: PathBuf,
+    icns_icon: PathBuf,
+}
+
+fn cmd_verify_icons(args: &[String]) -> Result<(), Box<dyn Error>> {
+    if !args.is_empty() {
+        return Err("verify-icons does not accept extra arguments".into());
+    }
+    let root = workspace_root()?;
+    let icons_dir = root.join("assets").join("icons");
+    let count = verify_icons_dir(&icons_dir)?;
+    println!(
+        "Icon SHA-256 verification passed ({count} files in {}).",
+        icons_dir.display()
+    );
+    Ok(())
+}
+
+fn verify_icons_dir(icons_dir: &Path) -> Result<usize, Box<dyn Error>> {
+    let sums_path = verify_regular_file_under(icons_dir, &["SHA256SUMS"])?;
+    let raw = fs::read_to_string(&sums_path)
+        .map_err(|err| format!("failed to read {}: {err}", sums_path.display()))?;
+
+    let mut verified: BTreeSet<String> = BTreeSet::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((expected_sha, raw_name)) = trimmed.split_once("  ") else {
+            return Err(format!(
+                "{}:{line_no}: expected '<sha256>  <filename>' format",
+                sums_path.display()
+            )
+            .into());
+        };
+        validate_sha256_lowercase(expected_sha)?;
+        let file_name = raw_name.trim();
+        validate_archive_entry_path(file_name)?;
+        if file_name.contains('/') || file_name.contains('\\') || file_name == "SHA256SUMS" {
+            return Err(format!(
+                "{}:{line_no}: invalid icon manifest entry '{file_name}'",
+                sums_path.display()
+            )
+            .into());
+        }
+        if !verified.insert(file_name.to_owned()) {
+            return Err(format!(
+                "{}:{line_no}: duplicate icon manifest entry '{file_name}'",
+                sums_path.display()
+            )
+            .into());
+        }
+
+        let target = verify_regular_file_under(icons_dir, &[file_name])?;
+        let actual_sha = sha256_file(&target)?;
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "SHA-256 mismatch for {}\n  expected: {expected_sha}\n  actual:   {actual_sha}",
+                target.display()
+            )
+            .into());
+        }
+    }
+
+    for required in REQUIRED_ICON_FILES {
+        if !verified.contains(*required) {
+            return Err(format!(
+                "assets/icons/SHA256SUMS missing required icon asset '{required}'"
+            )
+            .into());
+        }
+    }
+
+    let svg_path = verify_regular_file_under(icons_dir, &[ICON_MASTER_SVG])?;
+    let svg_text = fs::read_to_string(&svg_path)
+        .map_err(|err| format!("failed to read {}: {err}", svg_path.display()))?;
+    if !svg_text.contains("<svg") {
+        return Err(format!(
+            "canonical master icon {} is missing <svg> root element",
+            svg_path.display()
+        )
+        .into());
+    }
+
+    for entry in fs::read_dir(icons_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(
+                format!("rejected symlink inside icon directory: {}", path.display()).into(),
+            );
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "rejected unexpected non-file entry inside icon directory: {}",
+                path.display()
+            )
+            .into());
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(format!("non-UTF-8 filename in icon directory: {}", path.display()).into());
+        };
+        if name_str != "SHA256SUMS" && name_str != ICON_MASTER_SVG && !verified.contains(name_str) {
+            return Err(format!(
+                "untracked icon file missing from SHA256SUMS: {}",
+                path.display()
+            )
+            .into());
+        }
+    }
+
+    Ok(verified.len())
+}
+
+fn cmd_bundle_macos(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut profile = "release".to_owned();
+    let mut target_dir: Option<PathBuf> = None;
+    let mut out_arg: Option<PathBuf> = None;
+    let mut install = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--release" => profile = "release".to_owned(),
+            "--debug" => profile = "debug".to_owned(),
+            "--profile" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--profile requires a value".into());
+                };
+                profile = val.clone();
+            }
+            "--target-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--target-dir requires a value".into());
+                };
+                target_dir = Some(PathBuf::from(val));
+            }
+            "--out" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--out requires a value".into());
+                };
+                if val.trim().is_empty() {
+                    return Err("--out requires a non-empty path".into());
+                }
+                out_arg = Some(PathBuf::from(val));
+            }
+            "--install" => install = true,
+            other => return Err(format!("unknown flag '{other}' for bundle-macos").into()),
+        }
+        i += 1;
+    }
+
+    validate_profile_name(&profile)?;
+
+    let root = workspace_root()?;
+    let cargo_target_dir = target_dir
+        .or_else(|| non_empty_env("CARGO_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| root.join("target"));
+    let profile_dir = cargo_target_dir.join(&profile);
+
+    let inputs = resolve_macos_bundle_inputs(&root, &profile_dir, &profile)?;
+    let bundle_path = resolve_macos_bundle_out(out_arg, &profile_dir);
+
+    stage_and_swap_macos_bundle(&inputs, &bundle_path, cfg!(target_os = "macos"))?;
+    println!("Bundled macOS app -> {}", bundle_path.display());
+
+    if install {
+        let apps_dir = resolve_user_applications_dir()?;
+        let install_dst = apps_dir.join("Termoth.app");
+        refuse_symlink_path(&install_dst, "installed macOS bundle destination")?;
+        let same_destination = match (
+            fs::canonicalize(&bundle_path),
+            fs::canonicalize(&install_dst),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => bundle_path == install_dst,
+        };
+        if !same_destination {
+            stage_and_swap_macos_bundle(&inputs, &install_dst, cfg!(target_os = "macos"))?;
+        }
+        println!("Installed macOS app -> {}", install_dst.display());
+    }
+
+    Ok(())
+}
+
+fn resolve_macos_bundle_inputs(
+    root: &Path,
+    profile_dir: &Path,
+    profile: &str,
+) -> Result<MacosBundleInputs, Box<dyn Error>> {
+    let build_hint = if profile == "release" {
+        "cargo build --release -p termoth-app -p termoth-daemon -p termoth-cli"
+    } else if profile == "debug" {
+        "cargo build -p termoth-app -p termoth-daemon -p termoth-cli"
+    } else {
+        "cargo build --profile <name> -p termoth-app -p termoth-daemon -p termoth-cli"
+    };
+
+    let require_bin = |name: &str| -> Result<PathBuf, Box<dyn Error>> {
+        let path = profile_dir.join(name);
+        if !is_regular_file_not_symlink(&path) {
+            return Err(format!(
+                "missing compiled binary '{name}' (expected regular file at {}); build first with `{build_hint}`",
+                path.display()
+            )
+            .into());
+        }
+        Ok(path)
+    };
+
+    let app_bin = require_bin("termoth-app")?;
+    let daemon_bin = require_bin("termothd")?;
+    let cli_bin = require_bin("termoth")?;
+
+    let info_plist = verify_regular_file_under(root, &["assets", "macos", "Info.plist"])?;
+    let icns_icon = verify_regular_file_under(root, &["assets", "icons", "Termoth.icns"])?;
+
+    Ok(MacosBundleInputs {
+        app_bin,
+        daemon_bin,
+        cli_bin,
+        info_plist,
+        icns_icon,
+    })
+}
+
+fn resolve_macos_bundle_out(out_arg: Option<PathBuf>, profile_dir: &Path) -> PathBuf {
+    match out_arg {
+        None => profile_dir.join("Termoth.app"),
+        Some(path) => {
+            let is_app_bundle = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+            if is_app_bundle {
+                path
+            } else {
+                path.join("Termoth.app")
+            }
+        }
+    }
+}
+
+fn resolve_user_applications_dir() -> Result<PathBuf, Box<dyn Error>> {
+    let home = non_empty_env("HOME")
+        .ok_or("HOME environment variable is unset; cannot install into ~/Applications")?;
+    let home_dir = PathBuf::from(home);
+    if !is_real_dir_not_symlink(&home_dir) {
+        return Err(format!(
+            "refusing non-directory or symlinked HOME path: {}",
+            home_dir.display()
+        )
+        .into());
+    }
+    let apps_dir = home_dir.join("Applications");
+    match fs::symlink_metadata(&apps_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "refusing symlinked or non-directory install root: {}",
+                    apps_dir.display()
+                )
+                .into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&apps_dir)?;
+            set_unix_mode(&apps_dir, 0o755)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(apps_dir)
+}
+
+fn refuse_symlink_path(path: &Path, label: &str) -> Result<(), Box<dyn Error>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlinked {label}: {}", path.display()).into())
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), Box<dyn Error>> {
+    Ok(())
+}
+
+fn copy_regular_verified(src: &Path, dst: &Path, mode: u32) -> Result<(), Box<dyn Error>> {
+    if !is_regular_file_not_symlink(src) {
+        return Err(format!(
+            "refusing to bundle non-regular or symlinked source file: {}",
+            src.display()
+        )
+        .into());
+    }
+    let src_sha = sha256_file(src)?;
+    fs::copy(src, dst)?;
+    let dst_sha = sha256_file(dst)?;
+    if dst_sha != src_sha {
+        return Err(format!(
+            "integrity mismatch while bundling {} -> {} (expected {src_sha}, got {dst_sha})",
+            src.display(),
+            dst.display()
+        )
+        .into());
+    }
+    set_unix_mode(dst, mode)?;
+    Ok(())
+}
+
+fn populate_macos_bundle_dir(
+    stage_dir: &Path,
+    inputs: &MacosBundleInputs,
+) -> Result<(), Box<dyn Error>> {
+    fs::create_dir(stage_dir)?;
+    set_unix_mode(stage_dir, 0o755)?;
+
+    let contents = stage_dir.join("Contents");
+    let macos_dir = contents.join("MacOS");
+    let resources_dir = contents.join("Resources");
+
+    fs::create_dir(&contents)?;
+    set_unix_mode(&contents, 0o755)?;
+    fs::create_dir(&macos_dir)?;
+    set_unix_mode(&macos_dir, 0o755)?;
+    fs::create_dir(&resources_dir)?;
+    set_unix_mode(&resources_dir, 0o755)?;
+
+    let pkg_info = contents.join("PkgInfo");
+    fs::write(&pkg_info, b"APPL????")?;
+    set_unix_mode(&pkg_info, 0o644)?;
+
+    copy_regular_verified(&inputs.info_plist, &contents.join("Info.plist"), 0o644)?;
+    copy_regular_verified(
+        &inputs.icns_icon,
+        &resources_dir.join("Termoth.icns"),
+        0o644,
+    )?;
+    copy_regular_verified(&inputs.app_bin, &macos_dir.join("Termoth"), 0o755)?;
+    copy_regular_verified(&inputs.daemon_bin, &macos_dir.join("termothd"), 0o755)?;
+    copy_regular_verified(&inputs.cli_bin, &macos_dir.join("termoth"), 0o755)?;
+
+    Ok(())
+}
+
+fn adhoc_codesign_macos_bundle(bundle_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "macos")]
+    {
+        match Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(bundle_dir)
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Err(format!(
+                    "codesign failed with {} for {}: {}",
+                    out.status,
+                    bundle_dir.display(),
+                    stderr.trim()
+                )
+                .into())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "bundle-macos: warning: 'codesign' not found; skipping ad-hoc signature for {}",
+                    bundle_dir.display()
+                );
+                Ok(())
+            }
+            Err(err) => Err(format!("failed to execute 'codesign': {err}").into()),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle_dir;
+        Ok(())
+    }
+}
+
+fn stage_and_swap_macos_bundle(
+    inputs: &MacosBundleInputs,
+    dst_bundle: &Path,
+    sign_bundle: bool,
+) -> Result<(), Box<dyn Error>> {
+    refuse_symlink_path(dst_bundle, "macOS bundle destination")?;
+    if let Ok(meta) = fs::symlink_metadata(dst_bundle)
+        && !meta.file_type().is_dir()
+    {
+        return Err(format!(
+            "refusing to overwrite non-directory bundle path: {}",
+            dst_bundle.display()
+        )
+        .into());
+    }
+
+    let bundle_name = dst_bundle
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("invalid bundle output path: {}", dst_bundle.display()))?;
+    let parent = match dst_bundle.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    refuse_symlink_path(parent, "macOS bundle output directory")?;
+    fs::create_dir_all(parent)?;
+    if !is_real_dir_not_symlink(parent) {
+        return Err(format!(
+            "macOS bundle parent is not a real directory: {}",
+            parent.display()
+        )
+        .into());
+    }
+
+    let pid = std::process::id();
+    let stage_dir = parent.join(format!(".{bundle_name}.stage.{pid}"));
+    remove_path_cleanly(&stage_dir)?;
+
+    if let Err(err) = populate_macos_bundle_dir(&stage_dir, inputs) {
+        let _ = remove_path_cleanly(&stage_dir);
+        return Err(err);
+    }
+
+    if sign_bundle && let Err(err) = adhoc_codesign_macos_bundle(&stage_dir) {
+        let _ = remove_path_cleanly(&stage_dir);
+        return Err(err);
+    }
+
+    refuse_symlink_path(dst_bundle, "macOS bundle destination")?;
+    match fs::symlink_metadata(dst_bundle) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(rename_err) = fs::rename(&stage_dir, dst_bundle) {
+                let _ = remove_path_cleanly(&stage_dir);
+                return Err(rename_err.into());
+            }
+            Ok(())
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            let backup_dir = parent.join(format!(".{bundle_name}.old.{pid}"));
+            remove_path_cleanly(&backup_dir)?;
+            if let Err(err) = fs::rename(dst_bundle, &backup_dir) {
+                let _ = remove_path_cleanly(&stage_dir);
+                return Err(err.into());
+            }
+            if let Err(err) = fs::rename(&stage_dir, dst_bundle) {
+                let _ = fs::rename(&backup_dir, dst_bundle);
+                let _ = remove_path_cleanly(&stage_dir);
+                return Err(err.into());
+            }
+            let _ = remove_path_cleanly(&backup_dir);
+            Ok(())
+        }
+        Ok(_) => {
+            let _ = remove_path_cleanly(&stage_dir);
+            Err(format!(
+                "refusing to overwrite non-directory bundle path: {}",
+                dst_bundle.display()
+            )
+            .into())
+        }
+        Err(err) => {
+            let _ = remove_path_cleanly(&stage_dir);
+            Err(err.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(prefix: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "termoth-xtask-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        remove_path_cleanly(&dir)?;
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn verify_icons_manifest_checks_repo_assets_and_rejects_tampering() -> Result<(), Box<dyn Error>>
+    {
+        let root = workspace_root()?;
+        let repo_icons = root.join("assets").join("icons");
+        let verified = verify_icons_dir(&repo_icons)?;
+        assert!(verified >= REQUIRED_ICON_FILES.len());
+
+        let tmp = make_temp_dir("verify-icons")?;
+        for entry in fs::read_dir(&repo_icons)? {
+            let entry = entry?;
+            fs::copy(entry.path(), tmp.join(entry.file_name()))?;
+        }
+        assert_eq!(verify_icons_dir(&tmp)?, verified);
+
+        // Tamper with a tracked PNG and verify SHA-256 mismatch is rejected.
+        fs::write(tmp.join("termoth-16.png"), b"corrupted-icon-bytes")?;
+        assert!(verify_icons_dir(&tmp).is_err());
+
+        remove_path_cleanly(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_macos_stages_atomically_and_rejects_symlink_target() -> Result<(), Box<dyn Error>> {
+        let tmp = make_temp_dir("bundle-macos")?;
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir)?;
+
+        let app_bin = src_dir.join("termoth-app");
+        let daemon_bin = src_dir.join("termothd");
+        let cli_bin = src_dir.join("termoth");
+        let info_plist = src_dir.join("Info.plist");
+        let icns_icon = src_dir.join("Termoth.icns");
+
+        fs::write(&app_bin, b"app-binary-v1")?;
+        fs::write(&daemon_bin, b"daemon-binary-v1")?;
+        fs::write(&cli_bin, b"cli-binary-v1")?;
+        fs::write(&info_plist, b"<plist/>")?;
+        fs::write(&icns_icon, b"icns-payload")?;
+
+        let inputs = MacosBundleInputs {
+            app_bin: app_bin.clone(),
+            daemon_bin,
+            cli_bin,
+            info_plist,
+            icns_icon,
+        };
+
+        let out_dir = tmp.join("dist");
+        let bundle = resolve_macos_bundle_out(Some(out_dir.clone()), &src_dir);
+        assert_eq!(bundle, out_dir.join("Termoth.app"));
+
+        // Stage without codesign since fixture binaries are synthetic byte payloads.
+        stage_and_swap_macos_bundle(&inputs, &bundle, false)?;
+
+        assert_eq!(
+            fs::read(bundle.join("Contents/MacOS/Termoth"))?,
+            b"app-binary-v1"
+        );
+        assert_eq!(
+            fs::read(bundle.join("Contents/MacOS/termothd"))?,
+            b"daemon-binary-v1"
+        );
+        assert_eq!(
+            fs::read(bundle.join("Contents/MacOS/termoth"))?,
+            b"cli-binary-v1"
+        );
+        assert_eq!(fs::read(bundle.join("Contents/Info.plist"))?, b"<plist/>");
+        assert_eq!(
+            fs::read(bundle.join("Contents/Resources/Termoth.icns"))?,
+            b"icns-payload"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let macos_mode = fs::symlink_metadata(bundle.join("Contents/MacOS"))?
+                .permissions()
+                .mode();
+            assert_eq!(macos_mode & 0o022, 0);
+            for bin_name in ["Termoth", "termothd", "termoth"] {
+                let bin_mode = fs::symlink_metadata(bundle.join("Contents/MacOS").join(bin_name))?
+                    .permissions()
+                    .mode();
+                assert_ne!(bin_mode & 0o111, 0);
+                assert_eq!(bin_mode & 0o022, 0);
+            }
+        }
+
+        // Atomic replacement of an existing bundle swaps cleanly with no leftover temp dirs.
+        fs::write(&app_bin, b"app-binary-v2")?;
+        stage_and_swap_macos_bundle(&inputs, &bundle, false)?;
+        assert_eq!(
+            fs::read(bundle.join("Contents/MacOS/Termoth"))?,
+            b"app-binary-v2"
+        );
+
+        // Symlinked destination must be rejected.
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.join("real-target");
+            fs::create_dir_all(&real_dir)?;
+            let symlink_bundle = tmp.join("Symlinked.app");
+            std::os::unix::fs::symlink(&real_dir, &symlink_bundle)?;
+            assert!(stage_and_swap_macos_bundle(&inputs, &symlink_bundle, false).is_err());
+        }
+
+        remove_path_cleanly(&tmp)?;
+        Ok(())
+    }
 }
