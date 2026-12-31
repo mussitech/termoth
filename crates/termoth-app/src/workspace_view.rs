@@ -727,12 +727,10 @@ impl WorkspaceView {
         if self
             .agent_composer_target
             .is_some_and(|pinned| Some(pinned) != current_resolved)
-        {
-            self.clear_agent_composer();
-        } else if current_resolved.is_none()
-            && (self.agent_composer_focused
-                || !self.agent_composer_draft.is_empty()
-                || self.agent_composer_notice.is_some())
+            || (current_resolved.is_none()
+                && (self.agent_composer_focused
+                    || !self.agent_composer_draft.is_empty()
+                    || self.agent_composer_notice.is_some()))
         {
             self.clear_agent_composer();
         }
@@ -1827,6 +1825,11 @@ impl WorkspaceView {
     }
 
     fn send_agent_composer_input(&mut self, expected_target: PaneId) -> bool {
+        if !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+            || self.has_modal_or_inline_focus()
+        {
+            return false;
+        }
         if !matches!(self.daemon_state, DaemonConnectionState::Connected) || self.redactor.is_none()
         {
             self.clear_agent_composer();
@@ -3561,6 +3564,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.workspace.toggle_zoom_pane(tab_id, pane_id).is_ok() {
+            self.reconcile_agent_composer_target();
             self.sync_focus(window, cx);
         }
     }

@@ -557,6 +557,8 @@ pub(crate) fn render_cas_inspect_box(
             .gap(px(8.0))
             .child(
                 div()
+                    .min_w(px(0.0))
+                    .truncate()
                     .font(cap_font.clone())
                     .text_size(px(10.5))
                     .line_height(px(14.0))
