@@ -2262,12 +2262,13 @@ mod tests {
             pem_out.as_ref()
         );
 
-        let synthetic_pem = format!("line1\n{pem_hdr}\r{pem_l1}\u{2028}{pem_l2}\u{0085}\nline3\n");
+        let synthetic_pem =
+            format!("line1\n{pem_hdr}\r{pem_l1}\u{2028}{pem_l2}\u{0085}\nnormal prose\n");
         let synthetic_out = redactor.redact_and_sanitize_preserving_lf(&synthetic_pem);
         assert_eq!(
             synthetic_out.as_ref(),
             format!(
-                "line1\n[REDACTED:pem_private_key:{}]\nline3\n",
+                "line1\n[REDACTED:pem_private_key:{}]\nnormal prose\n",
                 sha256_prefix4(format!("{pem_hdr}{pem_l1}{pem_l2}").as_bytes())
             )
         );

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -697,6 +698,38 @@ fn strip_filler_quotes_and_ws(input: &str) -> &str {
     input.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
 }
 
+fn collapse_whitespace_runs(input: &str) -> Cow<'_, str> {
+    let mut prev_ws = false;
+    let needs_collapse = input.chars().any(|ch| {
+        if ch.is_whitespace() {
+            let needs_rewrite = prev_ws || ch != ' ';
+            prev_ws = true;
+            needs_rewrite
+        } else {
+            prev_ws = false;
+            false
+        }
+    });
+    if !needs_collapse {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::new();
+    let mut in_ws = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn is_filler_arg(input: &str) -> bool {
     strip_filler_quotes_and_ws(input).is_empty()
 }
@@ -760,7 +793,8 @@ fn probe_cross_arg_secret_kind(
             } else {
                 strip_filler_quotes_and_ws(item)
             };
-            probe.push_str(suffix_utf8_bytes(trimmed, MAX_PREFIX_TAIL));
+            let collapsed = collapse_whitespace_runs(trimmed);
+            probe.push_str(suffix_utf8_bytes(&collapsed, MAX_PREFIX_TAIL));
         }
         probe.push(' ');
         let token_start = probe.len();

@@ -666,6 +666,27 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     // punctuation-bearing tokens, or quote-bearing env values never leak past formatting.
     let padded_env_lhs = format!("API_KEY{}=", " ".repeat(140));
     let padded_env_argv = ["env", padded_env_lhs.as_str(), "a'mySecretPass99"];
+    let padded_bearer_after_colon = format!("Authorization:{}Bearer", " ".repeat(140));
+    let padded_bearer_after_colon_argv = [
+        "curl",
+        "-H",
+        padded_bearer_after_colon.as_str(),
+        "secret!value99",
+    ];
+    let padded_bearer_before_colon = format!("Authorization{}: Bearer", " ".repeat(140));
+    let padded_bearer_before_colon_argv = [
+        "curl",
+        "-H",
+        padded_bearer_before_colon.as_str(),
+        "secret!value99",
+    ];
+    let padded_bearer_quoted = format!("Authorization:{}\"Bearer", " ".repeat(140));
+    let padded_bearer_quoted_argv = [
+        "curl",
+        "-H",
+        padded_bearer_quoted.as_str(),
+        "a'secretToken99",
+    ];
     for (argv, raw_secret, leaked_substring, expected_kind) in [
         (
             &[
@@ -725,6 +746,24 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
             "a'mySecretPass99",
             "mySecretPass99",
             "env_secret",
+        ),
+        (
+            padded_bearer_after_colon_argv.as_slice(),
+            "secret!value99",
+            "value99",
+            "bearer_token",
+        ),
+        (
+            padded_bearer_before_colon_argv.as_slice(),
+            "secret!value99",
+            "value99",
+            "bearer_token",
+        ),
+        (
+            padded_bearer_quoted_argv.as_slice(),
+            "a'secretToken99",
+            "secretToken99",
+            "bearer_token",
         ),
         (
             &["env", "API_KEY=\"", "a'mySecretPass99"][..],
