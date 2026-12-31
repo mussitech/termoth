@@ -30,7 +30,7 @@ use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
 use crate::chrome::drag_preview::{
-    DragSurface, DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
+    DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
 use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
 use crate::chrome::footer::{
@@ -255,14 +255,13 @@ pub fn resolve_quick_terminal_cwd(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveDragKind {
     Workspace(ProjectId),
-    Tab { tab_id: TabId, surface: DragSurface },
+    Tab(TabId),
     Pane { tab_id: TabId, pane_id: PaneId },
 }
 
 struct LiveDragState {
     kind: LiveDragKind,
     pre_drag_workspace: WorkspaceTree,
-    pre_drag_panes: HashSet<PaneId>,
     last_pointer_x: Option<f32>,
     last_pointer_y: Option<f32>,
     mutated: bool,
@@ -275,16 +274,6 @@ impl fmt::Debug for LiveDragState {
             .field("mutated", &self.mutated)
             .finish_non_exhaustive()
     }
-}
-
-fn collect_workspace_pane_ids(workspace: &WorkspaceTree) -> HashSet<PaneId> {
-    let mut panes = HashSet::new();
-    for project in workspace.projects() {
-        for tab in &project.tabs {
-            panes.extend(tab.root.pane_ids());
-        }
-    }
-    panes
 }
 
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
@@ -563,6 +552,10 @@ impl WorkspaceView {
         )
     }
 
+    fn sanitized_tab_fallback_title(&self, path: &Path) -> String {
+        self.sanitize(&default_tab_fallback_title(path, self.home_dir.as_deref()))
+    }
+
     fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot) -> SanitizedGitSummary {
         let head_label = SharedString::from(self.sanitize(&format_head_ref(&snapshot.head_ref)));
         let worktree_tag = match &snapshot.worktree_kind {
@@ -695,7 +688,7 @@ impl WorkspaceView {
             .projects()
             .iter()
             .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
-            .map(|p| default_tab_fallback_title(&p.root_path, self.home_dir.as_deref()))
+            .map(|p| self.sanitized_tab_fallback_title(&p.root_path))
             .unwrap_or_else(|| "Shell".to_owned());
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
@@ -723,7 +716,7 @@ impl WorkspaceView {
         let fallback = if !tab.title.trim().is_empty() && tab.title.trim() != "/" {
             self.sanitize(&tab.title)
         } else {
-            default_tab_fallback_title(&project.root_path, self.home_dir.as_deref())
+            self.sanitized_tab_fallback_title(&project.root_path)
         };
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
@@ -821,17 +814,53 @@ impl WorkspaceView {
         match state.target {
             RenameTarget::Workspace(project_id) => {
                 if let Some(name) = sanitized {
-                    let _ = self.workspace.rename_project(project_id, name);
-                    self.schedule_ui_state_save();
+                    let prev_name = self
+                        .workspace
+                        .projects()
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .map(|p| p.name.clone());
+                    if self.workspace.rename_project(project_id, name).is_ok() {
+                        let next_name = self
+                            .workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.id == project_id)
+                            .map(|p| p.name.as_str());
+                        if prev_name.as_deref() != next_name {
+                            self.schedule_ui_state_save();
+                        }
+                    }
                 }
             }
             RenameTarget::Tab(tab_id) => {
-                let _ = self.workspace.rename_tab(tab_id, sanitized);
-                self.schedule_ui_state_save();
+                let prev_title = self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.custom_title.clone());
+                if self.workspace.rename_tab(tab_id, sanitized).is_ok() {
+                    let next_title = self
+                        .workspace
+                        .projects()
+                        .iter()
+                        .flat_map(|p| p.tabs.iter())
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.custom_title.as_deref());
+                    if prev_title.as_deref() != next_title {
+                        self.schedule_ui_state_save();
+                    }
+                }
             }
             RenameTarget::Pane(pane_id) => {
-                let _ = self.workspace.rename_pane(pane_id, sanitized);
-                self.schedule_ui_state_save();
+                let prev_title = self.workspace.pane_custom_title(pane_id).map(str::to_owned);
+                if self.workspace.rename_pane(pane_id, sanitized).is_ok()
+                    && prev_title.as_deref() != self.workspace.pane_custom_title(pane_id)
+                {
+                    self.schedule_ui_state_save();
+                }
             }
         }
         self.sync_focus(window, cx);
@@ -980,7 +1009,6 @@ impl WorkspaceView {
         self.live_drag = Some(LiveDragState {
             kind,
             pre_drag_workspace: self.workspace.clone(),
-            pre_drag_panes: collect_workspace_pane_ids(&self.workspace),
             last_pointer_x: None,
             last_pointer_y: None,
             mutated: false,
@@ -1099,10 +1127,7 @@ impl WorkspaceView {
     }
 
     fn handle_live_sidebar_tab_drag_move(&mut self, mv: SidebarTabDragMove) -> bool {
-        self.ensure_live_drag(LiveDragKind::Tab {
-            tab_id: mv.dragged_tab_id,
-            surface: DragSurface::Sidebar,
-        });
+        self.ensure_live_drag(LiveDragKind::Tab(mv.dragged_tab_id));
         let Some((cur_pid, cur_idx, tab_pinned)) = self.locate_tab(mv.dragged_tab_id) else {
             return false;
         };
@@ -1157,10 +1182,7 @@ impl WorkspaceView {
         tab_id: TabId,
         target_project_id: ProjectId,
     ) -> bool {
-        self.ensure_live_drag(LiveDragKind::Tab {
-            tab_id,
-            surface: DragSurface::Sidebar,
-        });
+        self.ensure_live_drag(LiveDragKind::Tab(tab_id));
         let Some((cur_pid, _, tab_pinned)) = self.locate_tab(tab_id) else {
             return false;
         };
@@ -1188,10 +1210,7 @@ impl WorkspaceView {
     }
 
     fn handle_live_titlebar_tab_drag_move(&mut self, mv: TitlebarTabDragMove) -> bool {
-        self.ensure_live_drag(LiveDragKind::Tab {
-            tab_id: mv.dragged_tab_id,
-            surface: DragSurface::Titlebar,
-        });
+        self.ensure_live_drag(LiveDragKind::Tab(mv.dragged_tab_id));
         let Some((cur_pid, cur_idx, tab_pinned)) = self.locate_tab(mv.dragged_tab_id) else {
             return false;
         };
@@ -1273,25 +1292,47 @@ impl WorkspaceView {
         };
         cx.stop_active_drag(window);
         if drag.mutated {
-            let current_panes = collect_workspace_pane_ids(&self.workspace);
-            if current_panes == drag.pre_drag_panes {
-                self.workspace = drag.pre_drag_workspace;
-            } else {
-                // Safe partial rollback when panes spawned or exited concurrently mid-drag:
-                // restore project order and surviving tab placement without dropping/resurrecting panes.
-                for (p_idx, saved_proj) in drag.pre_drag_workspace.projects().iter().enumerate() {
-                    let _ = self.workspace.reorder_project(saved_proj.id, p_idx);
-                    let _ = self
-                        .workspace
-                        .set_project_collapsed(saved_proj.id, saved_proj.collapsed);
-                    for (t_idx, saved_tab) in saved_proj.tabs.iter().enumerate() {
-                        if self.workspace.contains_tab(saved_tab.id) {
-                            let _ = self
-                                .workspace
-                                .reorder_tab(saved_tab.id, saved_proj.id, t_idx);
-                        }
+            // Non-destructive rollback: restore project order, collapsed flags, and surviving tab
+            // placement without replacing `self.workspace`, preserving async status/title updates
+            // or spawned/exited panes that arrived mid-drag.
+            let mut proj_dest_idx = 0usize;
+            for saved_proj in drag.pre_drag_workspace.projects() {
+                if self
+                    .workspace
+                    .reorder_project(saved_proj.id, proj_dest_idx)
+                    .is_ok()
+                {
+                    proj_dest_idx = proj_dest_idx.saturating_add(1);
+                }
+                let _ = self
+                    .workspace
+                    .set_project_collapsed(saved_proj.id, saved_proj.collapsed);
+                let mut tab_dest_idx = 0usize;
+                for saved_tab in &saved_proj.tabs {
+                    if self.workspace.contains_tab(saved_tab.id)
+                        && self
+                            .workspace
+                            .reorder_tab(saved_tab.id, saved_proj.id, tab_dest_idx)
+                            .is_ok()
+                    {
+                        tab_dest_idx = tab_dest_idx.saturating_add(1);
                     }
                 }
+            }
+            let fallback_active_project = self.workspace.active_project_id();
+            for saved_proj in drag.pre_drag_workspace.projects() {
+                let _ = self
+                    .workspace
+                    .select_tab(saved_proj.id, saved_proj.active_tab);
+            }
+            let restored_active_project = drag
+                .pre_drag_workspace
+                .active_project_id()
+                .filter(|&pid| self.workspace.select_project(pid).is_ok());
+            if restored_active_project.is_none()
+                && let Some(fallback_pid) = fallback_active_project
+            {
+                let _ = self.workspace.select_project(fallback_pid);
             }
             self.evict_hidden_tab_images(Some(window), cx);
             self.resync_visible_kitty_images(cx);
@@ -1907,7 +1948,7 @@ impl WorkspaceView {
         let cwd = summary
             .and_then(|s| s.cwd.as_deref())
             .map(|raw| self.sanitize_path(raw));
-        let fallback = default_tab_fallback_title(fallback_cwd, self.home_dir.as_deref());
+        let fallback = self.sanitized_tab_fallback_title(fallback_cwd);
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
@@ -2007,8 +2048,7 @@ impl WorkspaceView {
                     .flatten();
                 let default_ws_name =
                     default_workspace_name(&effective_cwd, self.home_dir.as_deref());
-                let default_tab_title =
-                    default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
+                let default_tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                 let project_name = saved_meta
                     .as_ref()
                     .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
@@ -2034,8 +2074,7 @@ impl WorkspaceView {
             }
             SpawnPurpose::NewTab { project_id } => {
                 let tab_id = self.alloc_tab_id();
-                let tab_title =
-                    default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
+                let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                 if self
                     .workspace
                     .add_tab(project_id, tab_id, tab_title.clone(), pane_id)
@@ -2062,8 +2101,7 @@ impl WorkspaceView {
                     .is_err()
                 {
                     let tab_id = self.alloc_tab_id();
-                    let tab_title =
-                        default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
+                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                     if let Some(project_id) = self.workspace.active_project_id() {
                         let _ = self
                             .workspace
@@ -2087,7 +2125,7 @@ impl WorkspaceView {
                 let project_id = self.alloc_project_id();
                 let tab_id = self.alloc_tab_id();
                 self.watch_path(&root_path);
-                let tab_title = default_tab_fallback_title(&root_path, self.home_dir.as_deref());
+                let tab_title = self.sanitized_tab_fallback_title(&root_path);
                 let _ = self
                     .workspace
                     .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
@@ -2109,8 +2147,7 @@ impl WorkspaceView {
                     self.prune_stale_overlays();
                 } else {
                     let tab_id = self.alloc_tab_id();
-                    let tab_title =
-                        default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
+                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                     if let Some(project_id) = self.workspace.active_project_id() {
                         let _ = self
                             .workspace
@@ -3878,18 +3915,8 @@ impl Render for WorkspaceView {
             Some(LiveDragKind::Workspace(pid)) => Some(pid),
             _ => None,
         };
-        let dragging_sidebar_tab = match self.live_drag.as_ref().map(|d| d.kind) {
-            Some(LiveDragKind::Tab {
-                tab_id,
-                surface: DragSurface::Sidebar,
-            }) => Some(tab_id),
-            _ => None,
-        };
-        let dragging_titlebar_tab = match self.live_drag.as_ref().map(|d| d.kind) {
-            Some(LiveDragKind::Tab {
-                tab_id,
-                surface: DragSurface::Titlebar,
-            }) => Some(tab_id),
+        let dragging_tab = match self.live_drag.as_ref().map(|d| d.kind) {
+            Some(LiveDragKind::Tab(tab_id)) => Some(tab_id),
             _ => None,
         };
         let dragging_pane = match self.live_drag.as_ref().map(|d| d.kind) {
@@ -3961,10 +3988,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |tab_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_live_drag(LiveDragKind::Tab {
-                            tab_id,
-                            surface: DragSurface::Titlebar,
-                        });
+                        this.start_live_drag(LiveDragKind::Tab(tab_id));
                         cx.notify();
                     });
                 })
@@ -4100,7 +4124,7 @@ impl Render for WorkspaceView {
             &titlebar_tabs,
             self.sidebar_open,
             self.inline_rename.as_ref(),
-            dragging_titlebar_tab,
+            dragging_tab,
             &titlebar_actions,
         );
 
@@ -4266,10 +4290,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_live_drag(LiveDragKind::Tab {
-                                tab_id,
-                                surface: DragSurface::Sidebar,
-                            });
+                            this.start_live_drag(LiveDragKind::Tab(tab_id));
                             cx.notify();
                         });
                     })
@@ -4449,7 +4470,7 @@ impl Render for WorkspaceView {
                 &sidebar_projects,
                 self.inline_rename.as_ref(),
                 dragging_workspace,
-                dragging_sidebar_tab,
+                dragging_tab,
                 &sidebar_actions,
             ))
         } else {

@@ -137,9 +137,9 @@ pub fn render_sidebar(
     let (metric_font, _, _) = mono_metric_font(theme);
 
     let right_slot_width = if cfg!(target_os = "macos") {
-        px(46.0)
+        px(52.0)
     } else {
-        px(54.0)
+        px(64.0)
     };
 
     // Single `+ Workspace` trigger cleanly placed in the WORKSPACES header row (no duplicate footer button).
@@ -757,6 +757,7 @@ pub fn render_sidebar(
                 .id(SharedString::from(format!("sidebar-tab-row-{}", tab_id.0)))
                 .w_full()
                 .h(px(46.0))
+                .flex_shrink_0()
                 .px(px(7.0))
                 .flex()
                 .flex_row()
@@ -793,30 +794,6 @@ pub fn render_sidebar(
                 .on_drag(tab_drag, move |drag, _, window, cx| {
                     on_start_drag_tab(tab_id, window, cx);
                     cx.new(|_| DragPreviewView::tab(drag))
-                })
-                .on_drag_move::<DraggedTab>(move |ev, window, cx| {
-                    if !ev.bounds.contains(&ev.event.position) {
-                        return;
-                    }
-                    let drag = ev.drag(cx);
-                    if drag.tab_id == tab_id {
-                        return;
-                    }
-                    on_drag_move_tab(
-                        SidebarTabDragMove {
-                            dragged_tab_id: drag.tab_id,
-                            target_project_id: project_id,
-                            target_index: tab_idx,
-                            pointer_y: f32::from(ev.event.position.y),
-                            bounds_top: f32::from(ev.bounds.origin.y),
-                            bounds_height: f32::from(ev.bounds.size.height),
-                        },
-                        window,
-                        cx,
-                    );
-                })
-                .on_drop::<DraggedTab>(move |_, window, cx| {
-                    on_finish_drag_tab(window, cx);
                 });
 
             if is_dragged_ghost {
@@ -1049,6 +1026,7 @@ pub fn render_sidebar(
                     .w(right_slot_width)
                     .h(px(24.0))
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1068,6 +1046,7 @@ pub fn render_sidebar(
                 if tab.panes.len() > 1 {
                     default_meta = default_meta.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(3.0))
                             .rounded(theme.geometry.radius_compact)
                             .bg(theme.colors.noite.alpha(0.75))
@@ -1108,7 +1087,40 @@ pub fn render_sidebar(
             }
 
             tab_row = tab_row.child(row_inner);
-            tabs_col = tabs_col.child(tab_row);
+
+            // Unified tab slot wrapping the tab row and any indented split sub-pane rows so
+            // dragging across a split tab's children has zero dead zone and smooth hysteresis.
+            let mut tab_group = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .on_drag_move::<DraggedTab>(move |ev, window, cx| {
+                    if !ev.bounds.contains(&ev.event.position) {
+                        return;
+                    }
+                    let drag = ev.drag(cx);
+                    if drag.tab_id == tab_id {
+                        return;
+                    }
+                    on_drag_move_tab(
+                        SidebarTabDragMove {
+                            dragged_tab_id: drag.tab_id,
+                            target_project_id: project_id,
+                            target_index: tab_idx,
+                            pointer_y: f32::from(ev.event.position.y),
+                            bounds_top: f32::from(ev.bounds.origin.y),
+                            bounds_height: f32::from(ev.bounds.size.height),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .on_drop::<DraggedTab>(move |_, window, cx| {
+                    on_finish_drag_tab(window, cx);
+                })
+                .child(tab_row);
 
             // Pixel-aligned indented split sub-pane rows underneath when the tab is split.
             if tab.panes.len() > 1 {
@@ -1124,14 +1136,20 @@ pub fn render_sidebar(
                     });
 
                     let pane_label_el = if is_renaming_pane && let Some(rename) = inline_rename {
-                        render_inline_rename_input(
-                            theme,
-                            rename,
-                            metric_font.clone(),
-                            px(11.5),
-                            px(15.0),
-                        )
-                        .into_any_element()
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .child(render_inline_rename_input(
+                                theme,
+                                rename,
+                                metric_font.clone(),
+                                px(11.5),
+                                px(15.0),
+                            ))
+                            .into_any_element()
                     } else {
                         div()
                             .flex_1()
@@ -1151,6 +1169,7 @@ pub fn render_sidebar(
                         )))
                         .w_full()
                         .h(px(26.0))
+                        .flex_shrink_0()
                         .pl(px(10.0))
                         .pr(px(6.0))
                         .flex()
@@ -1207,10 +1226,15 @@ pub fn render_sidebar(
                     } else {
                         theme.colors.apagado
                     });
+                    if is_dragged_ghost {
+                        pane_row = pane_row.opacity(0.25);
+                    }
 
-                    tabs_col = tabs_col.child(pane_row);
+                    tab_group = tab_group.child(pane_row);
                 }
             }
+
+            tabs_col = tabs_col.child(tab_group);
         }
 
         card_content = card_content.child(tabs_col);

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use termoth_app::chrome::drag_preview::compute_live_reorder_target;
 use termoth_app::chrome::{
-    InlineRenameState, RenameSurface, RenameTarget, resolve_inline_rename_seed,
+    InlineRenameState, RenameSurface, RenameTarget, collapse_home_prefix, is_disallowed_ui_char,
+    resolve_inline_rename_seed,
 };
 use termoth_app::monitor_bridge::MonitorState;
 use termoth_app::state_persist::{
@@ -15,15 +16,16 @@ use termoth_app::state_persist::{
     UI_STATE_SCHEMA_VERSION, load_ui_state, load_ui_state_or_default, save_ui_state,
 };
 use termoth_app::workspace_view::{
-    default_workspace_name, resolve_quick_terminal_cwd, resolve_startup_cwd, resolve_tab_subline,
-    sanitize_local_cwd,
+    default_workspace_name, resolve_quick_terminal_cwd, resolve_startup_cwd, sanitize_local_cwd,
 };
 use termoth_monitor::{MAX_TRACKED_PANES, PaneResourceUsage, SystemMonitorSnapshot};
 use termoth_protocol::PaneId;
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
-use termoth_ui::SessionBadgeKind;
-use termoth_ui::layout::{LayoutError, ProjectId, SplitAxis, TabId, WorkspaceTree};
+use termoth_ui::MAX_PASTE_BYTES;
+use termoth_ui::layout::{
+    LayoutError, MAX_WORKSPACE_NAME_CHARS, ProjectId, SplitAxis, TabId, WorkspaceTree,
+};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -408,7 +410,7 @@ fn monitor_state_bounds_panes_sorts_deterministically_and_deduplicates_embedded_
 }
 
 #[test]
-fn startup_cwd_and_default_naming_avoid_root_and_duplicate_sublines() {
+fn startup_cwd_and_default_naming_avoid_root_and_reject_poisoned_home() {
     #[cfg(windows)]
     let (root_path, home_str, project_path) = (
         Path::new(r"C:\"),
@@ -439,6 +441,44 @@ fn startup_cwd_and_default_naming_avoid_root_and_duplicate_sublines() {
         root_path.to_path_buf()
     );
 
+    // Poisoned or hostile `home_dir` values are strictly rejected and never returned.
+    for poisoned_home in [
+        "   ",
+        "relative/home",
+        r"\\evil\share",
+        "//evil/share",
+        r"\\?\C:\var\home",
+        r"\\.\C:\var\home",
+        "file://evil.example/var/home",
+        "/tmp/bad\0home",
+        "/tmp/\u{202E}bidi",
+        "/tmp/\u{00AD}soft",
+        "/tmp/[REDACTED:github_token:1234]",
+        "/",
+        r"C:\",
+    ] {
+        assert_eq!(
+            resolve_startup_cwd(Some(root_path), Some(poisoned_home)),
+            root_path.to_path_buf(),
+            "poisoned home_dir should be rejected: {poisoned_home:?}"
+        );
+        assert_eq!(
+            resolve_startup_cwd(None, Some(poisoned_home)),
+            root_path.to_path_buf(),
+            "poisoned home_dir without process_cwd should fall back to root: {poisoned_home:?}"
+        );
+    }
+
+    // Trailing slash on exact home path folds cleanly to "~".
+    assert_eq!(
+        collapse_home_prefix(&format!("{home_str}/"), Some(home_str)),
+        "~"
+    );
+    assert_eq!(
+        collapse_home_prefix(r"C:\var\home\", Some(r"C:\var\home")),
+        "~"
+    );
+
     // Friendly default workspace names never fall back to "/" or generic lowercase "workspace".
     assert_eq!(
         default_workspace_name(Path::new(home_str), Some(home_str)),
@@ -452,30 +492,6 @@ fn startup_cwd_and_default_naming_avoid_root_and_duplicate_sublines() {
         default_workspace_name(root_path, Some(home_str)),
         "Workspace"
     );
-
-    // Sidebar tab subline never duplicates "~" under "~"; prefers git branch or distinct path/shell.
-    let (branch, detail) =
-        resolve_tab_subline("~", None, "~", Some("-zsh"), SessionBadgeKind::Shell);
-    assert_eq!(branch, None);
-    assert_eq!(detail.as_ref(), "zsh");
-
-    let (branch, detail) = resolve_tab_subline("~", None, "~", None, SessionBadgeKind::Shell);
-    assert_eq!(branch, None);
-    assert_eq!(detail.as_ref(), "Shell");
-
-    let (branch, detail) =
-        resolve_tab_subline("Backend", None, "~", Some("zsh"), SessionBadgeKind::Shell);
-    assert_eq!(branch, None);
-    assert_eq!(detail.as_ref(), "~");
-
-    let (branch, _) = resolve_tab_subline(
-        "termoth",
-        Some("main"),
-        "~/dev/termoth",
-        Some("cargo"),
-        SessionBadgeKind::Rust,
-    );
-    assert_eq!(branch.as_deref(), Some("main"));
 }
 
 #[test]
@@ -516,6 +532,47 @@ fn inline_rename_seed_single_surface_and_empty_commit_invariants()
     assert!(rename.select_all());
     assert!(rename.pop_char());
     assert_eq!(rename.trimmed_draft(), None);
+
+    // `select_all` + oversized multibyte UTF-8 paste replaces draft cleanly at char boundary,
+    // strips disallowed control/Bidi chars, and caps strictly at `MAX_WORKSPACE_NAME_CHARS`.
+    assert!(rename.push_str("old"));
+    assert!(rename.select_all());
+    assert!(!rename.push_str("\x07\u{202E}"));
+    assert!(rename.is_all_selected());
+    assert_eq!(rename.draft, "old");
+
+    let oversized_multibyte = format!("\u{202E}\x07{}", "é🚀".repeat(MAX_WORKSPACE_NAME_CHARS));
+    assert!(rename.push_str(&oversized_multibyte));
+    assert!(!rename.is_all_selected());
+    assert_eq!(rename.draft.chars().count(), MAX_WORKSPACE_NAME_CHARS);
+    assert!(!rename.draft.chars().any(is_disallowed_ui_char));
+    assert!(rename.draft.starts_with("é🚀"));
+
+    // Multi-MiB disallowed paste stops scanning at `MAX_PASTE_BYTES` on a valid UTF-8 boundary.
+    let mut beyond_limit = "\u{202E}".repeat(MAX_PASTE_BYTES / 3 + 4);
+    beyond_limit.push_str("tail");
+    let mut bounded_rename = InlineRenameState::start(
+        RenameTarget::Tab(TabId(8)),
+        RenameSurface::Titlebar,
+        &beyond_limit,
+        &beyond_limit,
+    );
+    assert!(bounded_rename.draft.is_empty());
+    assert!(bounded_rename.placeholder.is_empty());
+    assert!(!bounded_rename.push_str(&beyond_limit));
+
+    // Manual redacted `Debug` never leaks raw `draft` or `placeholder`.
+    let secret_draft = concat!("ghp", "_", "0123456789abcdefghij", "0123456789abcdef");
+    let secret_placeholder = concat!("AKIA", "0123456789ABCDEF");
+    let secret_rename = InlineRenameState::start(
+        RenameTarget::Tab(TabId(9)),
+        RenameSurface::Titlebar,
+        secret_draft,
+        secret_placeholder,
+    );
+    let debug_out = format!("{secret_rename:?}");
+    assert!(!debug_out.contains(secret_draft));
+    assert!(!debug_out.contains(secret_placeholder));
 
     // Empty commit clears tab/pane custom titles back to auto path while keeping workspace name.
     let mut tree = WorkspaceTree::new();
@@ -592,13 +649,28 @@ fn live_reorder_target_prevents_tall_short_oscillation_and_places_cross_workspac
         Some(2)
     );
 
-    // Non-finite or zero-extent bounds fail closed without panicking.
+    // Non-finite, zero-extent, and extreme-index bounds fail closed without panicking or overflowing.
     assert_eq!(
         compute_live_reorder_target(Some(0), 1, f32::NAN, None, 0.0, 46.0),
         None
     );
     assert_eq!(
         compute_live_reorder_target(Some(0), 1, 20.0, None, 0.0, 0.0),
+        None
+    );
+    assert_eq!(
+        compute_live_reorder_target(None, usize::MAX, 85.0, Some(80.0), 50.0, 46.0),
+        Some(usize::MAX)
+    );
+    assert_eq!(
+        compute_live_reorder_target(
+            Some(usize::MAX),
+            usize::MAX - 1,
+            85.0,
+            Some(80.0),
+            50.0,
+            46.0
+        ),
         None
     );
 }

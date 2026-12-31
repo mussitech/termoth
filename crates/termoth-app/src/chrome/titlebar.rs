@@ -327,7 +327,19 @@ pub fn render_titlebar(
         let is_renaming = inline_rename
             .is_some_and(|r| r.matches(RenameTarget::Tab(tab_id), RenameSurface::Titlebar));
         let title_el = if is_renaming && let Some(rename) = inline_rename {
-            render_inline_rename_input(theme, rename, label_font.clone(), px(12.5), px(16.0))
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .child(render_inline_rename_input(
+                    theme,
+                    rename,
+                    label_font.clone(),
+                    px(12.5),
+                    px(16.0),
+                ))
                 .into_any_element()
         } else {
             div()

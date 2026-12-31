@@ -9,6 +9,7 @@ pub mod split_view;
 pub mod titlebar;
 
 use std::cmp::Reverse;
+use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
@@ -19,7 +20,7 @@ use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
 use termoth_theme::CursorState;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
-use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font, ui_font};
+use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
 
@@ -458,7 +459,7 @@ pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
         let Some(rest) = strip_windows_path_prefix(path, trimmed_home) else {
             return path.to_owned();
         };
-        if rest.is_empty() {
+        if rest.trim_end_matches(['/', '\\']).is_empty() {
             "~".to_owned()
         } else if rest.starts_with('/') || rest.starts_with('\\') {
             format!("~{rest}")
@@ -473,7 +474,7 @@ pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
         let Some(rest) = path.strip_prefix(trimmed_home) else {
             return path.to_owned();
         };
-        if rest.is_empty() {
+        if rest.trim_end_matches('/').is_empty() {
             "~".to_owned()
         } else if rest.starts_with('/') {
             format!("~{rest}")
@@ -559,14 +560,34 @@ pub fn resolve_inline_rename_seed(
     (initial, placeholder)
 }
 
+fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    text.get(..cut).unwrap_or("")
+}
+
 /// Active inline rename editing state captured away from terminal canvases.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InlineRenameState {
     pub target: RenameTarget,
     pub surface: RenameSurface,
     pub draft: String,
     pub placeholder: String,
     pub select_all: bool,
+}
+
+impl fmt::Debug for InlineRenameState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineRenameState")
+            .field("target", &self.target)
+            .field("surface", &self.surface)
+            .field("draft_chars", &self.draft.chars().count())
+            .field("placeholder_chars", &self.placeholder.chars().count())
+            .field("select_all", &self.select_all)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InlineRenameState {
@@ -579,11 +600,12 @@ impl InlineRenameState {
         initial: &str,
         placeholder: &str,
     ) -> Self {
+        let bounded_placeholder = bounded_utf8_prefix(placeholder, MAX_PASTE_BYTES);
         let mut state = Self {
             target,
             surface,
             draft: String::new(),
-            placeholder: placeholder
+            placeholder: bounded_placeholder
                 .chars()
                 .filter(|&ch| !is_disallowed_ui_char(ch))
                 .take(MAX_WORKSPACE_NAME_CHARS)
@@ -628,7 +650,8 @@ impl InlineRenameState {
     /// Appends filtered text up to [`MAX_WORKSPACE_NAME_CHARS`], replacing the existing draft
     /// first when `select_all` is active.
     pub fn push_str(&mut self, text: &str) -> bool {
-        let has_valid = text.chars().any(|ch| !is_disallowed_ui_char(ch));
+        let bounded = bounded_utf8_prefix(text, MAX_PASTE_BYTES);
+        let has_valid = bounded.chars().any(|ch| !is_disallowed_ui_char(ch));
         if !has_valid {
             return false;
         }
@@ -638,7 +661,7 @@ impl InlineRenameState {
         }
         let mut current = self.draft.chars().count();
         let mut appended = false;
-        for ch in text.chars() {
+        for ch in bounded.chars() {
             if current >= MAX_WORKSPACE_NAME_CHARS {
                 break;
             }
@@ -700,10 +723,10 @@ pub fn render_inline_rename_input(
         .bg(theme.colors.luz);
 
     let mut box_el = div()
-        .flex_1()
         .w_full()
         .min_w(px(0.0))
         .h(px(20.0))
+        .flex_shrink_0()
         .px(px(5.0))
         .flex()
         .flex_row()

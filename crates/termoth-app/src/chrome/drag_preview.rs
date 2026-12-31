@@ -102,7 +102,7 @@ pub fn compute_live_reorder_target(
         Some(cur) if cur < target_idx => {
             if pointer > center + hysteresis && !moving_backward {
                 Some(target_idx)
-            } else if pointer < center - hysteresis && cur + 1 < target_idx {
+            } else if pointer < center - hysteresis && cur.saturating_add(1) < target_idx {
                 Some(target_idx.saturating_sub(1))
             } else {
                 None
@@ -111,8 +111,8 @@ pub fn compute_live_reorder_target(
         Some(cur) => {
             if pointer < center - hysteresis && !moving_forward {
                 Some(target_idx)
-            } else if pointer > center + hysteresis && cur > target_idx + 1 {
-                Some(target_idx + 1)
+            } else if pointer > center + hysteresis && cur > target_idx.saturating_add(1) {
+                Some(target_idx.saturating_add(1))
             } else {
                 None
             }
@@ -121,7 +121,7 @@ pub fn compute_live_reorder_target(
             if pointer < center {
                 Some(target_idx)
             } else {
-                Some(target_idx + 1)
+                Some(target_idx.saturating_add(1))
             }
         }
     }

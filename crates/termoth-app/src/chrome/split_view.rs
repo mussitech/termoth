@@ -254,7 +254,20 @@ fn render_pane_header_bar(
         .is_some_and(|r| r.matches(RenameTarget::Pane(pane_id), RenameSurface::PaneHeader));
 
     let title_el = if is_renaming && let Some(rename) = ctx.inline_rename {
-        render_inline_rename_input(theme, rename, label_font, px(12.0), px(16.0)).into_any_element()
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(20.0))
+            .flex()
+            .items_center()
+            .child(render_inline_rename_input(
+                theme,
+                rename,
+                label_font,
+                px(12.0),
+                px(16.0),
+            ))
+            .into_any_element()
     } else {
         div()
             .flex_1()
