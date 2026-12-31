@@ -1138,7 +1138,9 @@ impl PaneActor {
         self.subscribers
             .insert(client_id, SubscriberState::new(outbound, seq));
 
-        if resized_existing || had_post_resize_hold {
+        if (resized_existing || had_post_resize_hold || extracted_existing)
+            && self.sync_hold_deadline.is_none()
+        {
             self.flush_render_deltas();
         }
 

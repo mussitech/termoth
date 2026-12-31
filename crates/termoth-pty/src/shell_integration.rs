@@ -369,7 +369,7 @@ _termoth_debug_trap() {
     eval "$_termoth_orig_debug_trap"
     return $?
   fi
-  return "$_termoth_rc"
+  return 0
 }
 
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a "* ]]; then
@@ -584,11 +584,19 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
 
     let zsh_dir = root.join("zsh");
     let bash_dir = root.join("bash");
-    let fish_dir = root.join("fish");
+    let fish_data_dir = root.join("fish-xdg");
+    let fish_dir = fish_data_dir.join("fish");
     let fish_vendor_dir = fish_dir.join("vendor_conf.d");
     let pwsh_dir = root.join("pwsh");
 
-    for dir in [&zsh_dir, &bash_dir, &fish_dir, &fish_vendor_dir, &pwsh_dir] {
+    for dir in [
+        &zsh_dir,
+        &bash_dir,
+        &fish_data_dir,
+        &fish_dir,
+        &fish_vendor_dir,
+        &pwsh_dir,
+    ] {
         #[cfg(unix)]
         ensure_owner_only_dir(dir, uid)?;
         #[cfg(not(unix))]
@@ -623,6 +631,7 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
 
     // Defense-in-depth: ensure no unexpected startup files exist in auto-loaded shell directories.
     verify_exact_dir_entries(&zsh_dir, &[".zshenv", ".zprofile", ".zshrc"])?;
+    verify_exact_dir_entries(&fish_data_dir, &["fish"])?;
     verify_exact_dir_entries(&fish_dir, &["vendor_conf.d"])?;
     verify_exact_dir_entries(&fish_vendor_dir, &[FISH_VENDOR_SCRIPT_NAME])?;
 
@@ -630,7 +639,7 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
         root: root.to_path_buf(),
         zsh_dir,
         bash_init,
-        fish_data_dir: fish_dir,
+        fish_data_dir,
         pwsh_script,
     })
 }

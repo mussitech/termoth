@@ -928,13 +928,15 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
     let staged = stage_shell_integration_in(&stage_root)?;
     let staged_again = stage_shell_integration_in(&stage_root)?;
     assert_eq!(staged, staged_again);
+    assert_eq!(staged.fish_data_dir, staged.root.join("fish-xdg"));
 
     let expected_dirs = [
         staged.root.clone(),
         staged.zsh_dir.clone(),
         staged.root.join("bash"),
         staged.fish_data_dir.clone(),
-        staged.fish_data_dir.join("vendor_conf.d"),
+        staged.fish_data_dir.join("fish"),
+        staged.fish_data_dir.join("fish").join("vendor_conf.d"),
         staged.root.join("pwsh"),
     ];
     let expected_files = [
@@ -944,6 +946,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         staged.bash_init.clone(),
         staged
             .fish_data_dir
+            .join("fish")
             .join("vendor_conf.d")
             .join("termoth-integration.fish"),
         staged.pwsh_script.clone(),
@@ -1067,7 +1070,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         );
     }
 
-    // Defense-in-depth: unexpected files inside `zsh/` or `fish/vendor_conf.d/` must fail staging.
+    // Defense-in-depth: unexpected files inside `zsh/` or `fish-xdg/fish/vendor_conf.d/` must fail staging.
     {
         let extra_root = sandbox.path().join("extra-entry-root");
         let _ = stage_shell_integration_in(&extra_root)?;
@@ -1080,13 +1083,14 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         fs::remove_file(&unexpected_zlogin)?;
 
         let unexpected_fish = extra_root
+            .join("fish-xdg")
             .join("fish")
             .join("vendor_conf.d")
             .join("unexpected.fish");
         fs::write(&unexpected_fish, b"# unexpected\n")?;
         assert!(
             stage_shell_integration_in(&extra_root).is_err(),
-            "staging must reject unexpected entry in fish/vendor_conf.d/"
+            "staging must reject unexpected entry in fish-xdg/fish/vendor_conf.d/"
         );
     }
 
