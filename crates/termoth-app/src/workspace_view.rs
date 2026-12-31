@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, SpringAnimation,
+    SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
+    px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, MAX_PROTOCOL_TEXT_BYTES, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskPriority, SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -68,8 +69,9 @@ use crate::chrome::{
     sanitize_display_text_opt, tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, PaneAttentionState,
-    SettingsSection, SurfaceMode, is_ask_resolvable,
+    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
+    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
+    is_ask_resolvable,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -104,6 +106,27 @@ const FONT_ZOOM_STEP: f32 = 1.0;
 /// on chrome tabs, workspace headers, and pane headers are suppressed so mouse-up never triggers
 /// accidental selection, collapse, or inline-rename flicker. Keyboard shortcuts are never blocked.
 pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
+
+/// Cooldown after a background P0/P1 ask insertion or relative reorder while the Pending Asks Hub
+/// is open, blocking Approve/Deny actions so a race can never hijack a keystroke or click.
+const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
+
+/// Returns `true` when `after` introduces a new P0/P1 ask not present in `before` or changes the
+/// relative order of surviving P0/P1 asks.
+fn blocking_asks_inserted_or_reordered(before: &[String], after: &[String]) -> bool {
+    if after.iter().any(|id| !before.contains(id)) {
+        return true;
+    }
+    let before_surviving = before
+        .iter()
+        .map(String::as_str)
+        .filter(|id| after.iter().any(|a| a == id));
+    let after_surviving = after
+        .iter()
+        .map(String::as_str)
+        .filter(|id| before.iter().any(|b| b == id));
+    !before_surviving.eq(after_surviving)
+}
 
 /// Returns `true` when a synthetic pointer click occurring at `now` falls strictly inside the
 /// [`POST_DROP_CLICK_SUPPRESSION`] cooldown window following `last_drag_end`.
@@ -317,8 +340,12 @@ pub struct WorkspaceView {
     daemon_error: Option<String>,
     control_plane: ControlPlaneState,
     asks_hub_generation: u64,
-    asks_hub_deny_reason_editing: bool,
+    asks_hub_deny_reason_editing: Option<String>,
+    asks_hub_scroll_handle: ScrollHandle,
+    asks_hub_action_guard_until: Option<Instant>,
+    truncated_ask_ids: HashSet<String>,
     settings_generation: u64,
+    settings_animate_enter: bool,
     hook_cmd_copied: bool,
     _hook_copy_reset_task: Option<Task<()>>,
     git: Option<GitBridge>,
@@ -559,8 +586,12 @@ impl WorkspaceView {
             daemon_error: None,
             control_plane: ControlPlaneState::default(),
             asks_hub_generation: 0,
-            asks_hub_deny_reason_editing: false,
+            asks_hub_deny_reason_editing: None,
+            asks_hub_scroll_handle: ScrollHandle::default(),
+            asks_hub_action_guard_until: None,
+            truncated_ask_ids: HashSet::new(),
             settings_generation: 0,
+            settings_animate_enter: false,
             hook_cmd_copied: false,
             _hook_copy_reset_task: None,
             git,
@@ -624,12 +655,12 @@ impl WorkspaceView {
         sanitize_display_text_opt(self.redactor.as_ref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
     }
 
-    fn sanitize_control_plane_text(&self, raw: &str) -> String {
+    fn sanitize_control_plane_text(&self, raw: &str, max_bytes: usize) -> String {
         if raw.is_empty() {
             return String::new();
         }
         match self.redactor.as_ref() {
-            Some(redactor) => redactor.redact_and_sanitize(raw, true, MAX_PROTOCOL_TEXT_BYTES),
+            Some(redactor) => redactor.redact_and_sanitize(raw, true, max_bytes),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
         }
     }
@@ -645,15 +676,16 @@ impl WorkspaceView {
     }
 
     fn sync_control_plane_active(&self) {
-        let active =
-            self.control_plane.is_control_plane_active() || self.control_plane.settings_open;
-        self.daemon.set_control_plane_active(active);
+        self.daemon
+            .set_control_plane_active(self.control_plane.is_control_plane_active());
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
         if self.control_plane.on_pane_closed(pane_id) {
             self.daemon.list_timeline(None, DEFAULT_TIMELINE_LIMIT);
         }
+        self.prune_truncated_ask_ids();
+        let _ = self.sync_asks_hub_deny_reason_editing();
     }
 
     fn sanitize_path(&self, raw: &str) -> String {
@@ -755,17 +787,23 @@ impl WorkspaceView {
         }
     }
 
-    fn close_transient_overlays(&mut self) {
+    fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.palette.close();
         self.monitor_modal_open = false;
         self.inline_rename = None;
+        if self.find_bar.open {
+            self.clear_all_canvas_searches(cx);
+            self.find_bar.close();
+        }
         if self.control_plane.asks_hub.open {
             self.control_plane.close_asks_hub();
-            self.asks_hub_deny_reason_editing = false;
+            self.cancel_asks_hub_deny_reason_editing();
+            self.asks_hub_action_guard_until = None;
         }
         if self.control_plane.settings_open {
             self.control_plane.close_settings();
+            self.settings_animate_enter = false;
             self.hook_cmd_copied = false;
             self._hook_copy_reset_task = None;
         }
@@ -882,7 +920,7 @@ impl WorkspaceView {
         if self.redactor.is_none() {
             return;
         }
-        self.close_transient_overlays();
+        self.close_transient_overlays(cx);
         let (initial, placeholder) = match target {
             RenameTarget::Workspace(project_id) => {
                 let current = self
@@ -1126,8 +1164,8 @@ impl WorkspaceView {
         }
     }
 
-    fn start_live_drag(&mut self, kind: LiveDragKind) {
-        self.close_transient_overlays();
+    fn start_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
+        self.close_transient_overlays(cx);
         self.live_drag = Some(LiveDragState {
             kind,
             pre_drag_workspace: self.workspace.clone(),
@@ -1140,9 +1178,9 @@ impl WorkspaceView {
         should_suppress_post_drop_click(self.last_drag_end, Instant::now())
     }
 
-    fn ensure_live_drag(&mut self, kind: LiveDragKind) {
+    fn ensure_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
         if self.live_drag.is_none() {
-            self.start_live_drag(kind);
+            self.start_live_drag(kind, cx);
         }
     }
 
@@ -1190,8 +1228,12 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_live_workspace_drag_move(&mut self, mv: SidebarWorkspaceDragMove) -> bool {
-        self.ensure_live_drag(LiveDragKind::Workspace(mv.dragged_project_id));
+    fn handle_live_workspace_drag_move(
+        &mut self,
+        mv: SidebarWorkspaceDragMove,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_live_drag(LiveDragKind::Workspace(mv.dragged_project_id), cx);
         let current_idx = self
             .workspace
             .projects()
@@ -1227,8 +1269,12 @@ impl WorkspaceView {
         false
     }
 
-    fn handle_live_workspace_drag_to_end(&mut self, dragged_project_id: ProjectId) -> bool {
-        self.ensure_live_drag(LiveDragKind::Workspace(dragged_project_id));
+    fn handle_live_workspace_drag_to_end(
+        &mut self,
+        dragged_project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_live_drag(LiveDragKind::Workspace(dragged_project_id), cx);
         let last_slot = self.workspace.projects().len().saturating_sub(1);
         let current_idx = self
             .workspace
@@ -1251,8 +1297,12 @@ impl WorkspaceView {
         false
     }
 
-    fn handle_live_sidebar_tab_drag_move(&mut self, mv: SidebarTabDragMove) -> bool {
-        self.ensure_live_drag(LiveDragKind::Tab(mv.dragged_tab_id));
+    fn handle_live_sidebar_tab_drag_move(
+        &mut self,
+        mv: SidebarTabDragMove,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_live_drag(LiveDragKind::Tab(mv.dragged_tab_id), cx);
         let Some((cur_pid, cur_idx, tab_pinned)) = self.locate_tab(mv.dragged_tab_id) else {
             return false;
         };
@@ -1306,8 +1356,9 @@ impl WorkspaceView {
         &mut self,
         tab_id: TabId,
         target_project_id: ProjectId,
+        cx: &mut Context<Self>,
     ) -> bool {
-        self.ensure_live_drag(LiveDragKind::Tab(tab_id));
+        self.ensure_live_drag(LiveDragKind::Tab(tab_id), cx);
         let Some((cur_pid, _, tab_pinned)) = self.locate_tab(tab_id) else {
             return false;
         };
@@ -1473,7 +1524,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_transient_overlays();
+        self.close_transient_overlays(cx);
         self.context_menu = Some(ContextMenuState { kind, position });
         self.sync_focus(window, cx);
     }
@@ -1487,7 +1538,7 @@ impl WorkspaceView {
         if self.monitor_modal_open {
             self.monitor_modal_open = false;
         } else {
-            self.close_transient_overlays();
+            self.close_transient_overlays(cx);
             self.monitor_modal_open = true;
             self.monitor_modal_generation = self.monitor_modal_generation.wrapping_add(1);
             if matches!(self.daemon_state, DaemonConnectionState::Connected) {
@@ -1500,11 +1551,92 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
+    fn blocking_ask_order(&self) -> Vec<String> {
+        self.control_plane
+            .pending_asks
+            .iter()
+            .filter(|ask| {
+                matches!(
+                    ask.priority,
+                    PendingAskPriority::P0Critical | PendingAskPriority::P1Approval
+                )
+            })
+            .map(|ask| ask.ask_id.clone())
+            .collect()
+    }
+
+    fn arm_asks_hub_action_guard_if_shifted(&mut self, before: Option<&[String]>) {
+        if !self.control_plane.asks_hub.open {
+            return;
+        }
+        let Some(before) = before else {
+            return;
+        };
+        let after = self.blocking_ask_order();
+        if blocking_asks_inserted_or_reordered(before, &after) {
+            self.asks_hub_action_guard_until = Some(Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD);
+        }
+    }
+
+    fn prune_truncated_ask_ids(&mut self) {
+        self.truncated_ask_ids.retain(|id| {
+            self.control_plane
+                .pending_asks
+                .iter()
+                .any(|ask| ask.ask_id == *id)
+        });
+    }
+
+    fn scroll_asks_hub_to_selected(&self) {
+        if let Some(selected_id) = self.control_plane.asks_hub.selected_ask_id.as_deref()
+            && let Some(idx) = self
+                .control_plane
+                .pending_asks
+                .iter()
+                .position(|ask| ask.ask_id == selected_id)
+        {
+            self.asks_hub_scroll_handle.scroll_to_item(idx);
+        }
+    }
+
+    fn ask_is_actionable(&self, ask_id: &str) -> bool {
+        self.control_plane
+            .pending_asks
+            .iter()
+            .find(|ask| ask.ask_id == ask_id)
+            .is_some_and(|ask| {
+                let in_flight = ask
+                    .approval_id
+                    .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
+                can_resolve_ask(ask, in_flight)
+            })
+    }
+
+    fn cancel_asks_hub_deny_reason_editing(&mut self) {
+        self.asks_hub_deny_reason_editing = None;
+        self.control_plane.asks_hub.clear_deny_reason_draft();
+    }
+
+    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
+        let editing_id = self.asks_hub_deny_reason_editing.as_deref()?;
+        let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
+            == Some(editing_id)
+            && self.ask_is_actionable(editing_id);
+        if still_valid {
+            Some(editing_id.to_owned())
+        } else {
+            self.cancel_asks_hub_deny_reason_editing();
+            None
+        }
+    }
+
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_transient_overlays();
+        self.close_transient_overlays(cx);
         self.control_plane.open_asks_hub();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
-        self.asks_hub_deny_reason_editing = false;
+        self.cancel_asks_hub_deny_reason_editing();
+        self.asks_hub_action_guard_until = None;
+        self.scroll_asks_hub_to_selected();
         self.sync_control_plane_active();
         self.daemon
             .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -1513,7 +1645,8 @@ impl WorkspaceView {
 
     fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.control_plane.close_asks_hub();
-        self.asks_hub_deny_reason_editing = false;
+        self.cancel_asks_hub_deny_reason_editing();
+        self.asks_hub_action_guard_until = None;
         self.sync_control_plane_active();
         self.sync_focus(window, cx);
     }
@@ -1532,17 +1665,22 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_transient_overlays();
+        self.close_transient_overlays(cx);
+        let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.open_settings(section);
         self.settings_generation = self.settings_generation.wrapping_add(1);
+        self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
         self.sync_control_plane_active();
-        self.daemon
-            .refresh_control_plane(self.control_plane.timeline_filter_pane);
+        if active_before && matches!(section, SettingsSection::Hooks) {
+            self.daemon
+                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+        }
         self.sync_focus(window, cx);
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.control_plane.close_settings();
+        self.settings_animate_enter = false;
         self.hook_cmd_copied = false;
         self._hook_copy_reset_task = None;
         self.sync_control_plane_active();
@@ -1594,27 +1732,60 @@ impl WorkspaceView {
     }
 
     fn resolve_ask_decision(&mut self, ask_id: &str, decision: ApprovalDecision) {
-        // Ensure selection matches `ask_id` first so clicking Deny on a different ask clears any
-        // deny-reason draft typed for the previously selected ask before `begin_resolution`.
+        if self
+            .asks_hub_action_guard_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        // Only preserve the deny-reason draft when actively editing the exact target ask.
+        if self.asks_hub_deny_reason_editing.as_deref() != Some(ask_id) {
+            self.cancel_asks_hub_deny_reason_editing();
+        }
         let _ = self.control_plane.select_ask(ask_id);
         let Some(req) = self.control_plane.begin_resolution(ask_id, decision) else {
             return;
         };
-        self.asks_hub_deny_reason_editing = false;
+        self.asks_hub_deny_reason_editing = None;
+        let reason = match req.decision {
+            ApprovalDecision::Approve => None,
+            ApprovalDecision::Deny => req.reason.and_then(|raw| {
+                self.redactor
+                    .as_ref()
+                    .map(|redactor| {
+                        redactor.redact_and_sanitize(&raw, true, MAX_DENY_REASON_DRAFT_BYTES)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+            }),
+        };
         self.daemon.resolve_approval(
             req.approval_id,
             req.expected_payload_sha256,
             req.decision,
-            req.reason,
+            reason,
         );
     }
 
     fn jump_to_ask_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace.contains_pane(pane_id) {
+            return;
+        }
         self.control_plane.close_asks_hub();
-        self.asks_hub_deny_reason_editing = false;
+        self.cancel_asks_hub_deny_reason_editing();
+        self.asks_hub_action_guard_until = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         self.sync_control_plane_active();
         let prev_pane = self.workspace.active_pane();
+        let target_project = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
+            .map(|p| (p.id, p.collapsed));
+        if let Some((project_id, true)) = target_project {
+            let _ = self.workspace.set_project_collapsed(project_id, false);
+            self.schedule_ui_state_save();
+        }
         let _ = self.workspace.select_pane(pane_id);
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
@@ -1625,6 +1796,7 @@ impl WorkspaceView {
     fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
         let current = cx.global::<TermothTheme>().clone();
         let next = !current.source.reduced_motion;
+        self.settings_animate_enter = false;
         cx.set_global(current.with_reduced_motion(next));
     }
 
@@ -1642,15 +1814,6 @@ impl WorkspaceView {
                 cx.notify();
             });
         }));
-    }
-
-    fn selected_ask_is_actionable(&self) -> bool {
-        self.control_plane.selected_ask().is_some_and(|ask| {
-            let in_flight = ask
-                .approval_id
-                .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
-            can_resolve_ask(ask, in_flight)
-        })
     }
 
     fn append_deny_reason_text(&mut self, text: &str) -> bool {
@@ -1844,7 +2007,9 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
-                self.asks_hub_deny_reason_editing = false;
+                self.cancel_asks_hub_deny_reason_editing();
+                self.asks_hub_action_guard_until = None;
+                self.truncated_ask_ids.clear();
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
                     self.control_plane.on_disconnected();
@@ -1860,7 +2025,9 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
-                self.asks_hub_deny_reason_editing = false;
+                self.cancel_asks_hub_deny_reason_editing();
+                self.asks_hub_action_guard_until = None;
+                self.truncated_ask_ids.clear();
                 self.control_plane.on_disconnected();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -2042,22 +2209,51 @@ impl WorkspaceView {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                let before_blocking = self
+                    .control_plane
+                    .asks_hub
+                    .open
+                    .then(|| self.blocking_ask_order());
+                let raw_detail_len = match (
+                    request.redacted_command.is_empty(),
+                    request.reason.is_empty(),
+                ) {
+                    (false, false) => request
+                        .redacted_command
+                        .len()
+                        .saturating_add(request.reason.len())
+                        .saturating_add(" — ".len()),
+                    (false, true) => request.redacted_command.len(),
+                    (true, false) => request.reason.len(),
+                    (true, true) => 0,
+                };
                 let target_pane = (request.pane_id.0 != 0).then_some(request.pane_id);
                 let sanitized = ApprovalRequest {
                     approval_id: request.approval_id,
                     pane_id: request.pane_id,
-                    summary: self.sanitize_control_plane_text(&request.summary),
-                    redacted_command: self.sanitize_control_plane_text(&request.redacted_command),
+                    summary: self
+                        .sanitize_control_plane_text(&request.summary, MAX_PROTOCOL_TEXT_BYTES),
+                    redacted_command: self
+                        .sanitize_control_plane_multiline(&request.redacted_command),
                     payload_sha256: request.payload_sha256,
                     risk_level: request.risk_level,
-                    reason: self.sanitize_control_plane_text(&request.reason),
+                    reason: self
+                        .sanitize_control_plane_text(&request.reason, MAX_PROTOCOL_TEXT_BYTES),
                 };
                 if self
                     .control_plane
                     .on_approval_request(&sanitized, event_seq)
-                    && let Some(pane_id) = target_pane
                 {
-                    self.sync_pane_attention(pane_id, cx);
+                    if raw_detail_len >= MAX_PROTOCOL_TEXT_BYTES {
+                        self.truncated_ask_ids
+                            .insert(format!("approval-{}", request.approval_id.0));
+                    }
+                    self.prune_truncated_ask_ids();
+                    self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
+                    let _ = self.sync_asks_hub_deny_reason_editing();
+                    if let Some(pane_id) = target_pane {
+                        self.sync_pane_attention(pane_id, cx);
+                    }
                 }
             }
             DaemonUiEvent::HookEventNotice {
@@ -2092,6 +2288,8 @@ impl WorkspaceView {
                     safe_reason,
                     Some(event_seq),
                 );
+                self.prune_truncated_ask_ids();
+                let _ = self.sync_asks_hub_deny_reason_editing();
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
                 } else {
@@ -2099,15 +2297,43 @@ impl WorkspaceView {
                 }
             }
             DaemonUiEvent::PendingAsksSnapshot {
-                asks,
+                mut asks,
                 snapshot_seq,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                let before_blocking = self
+                    .control_plane
+                    .asks_hub
+                    .open
+                    .then(|| self.blocking_ask_order());
+                let mut snapshot_truncated_ids: HashSet<String> = HashSet::new();
+                let mut snapshot_untruncated_ids: HashSet<String> = HashSet::new();
+                for ask in &mut asks {
+                    let raw_truncated = ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES;
+                    ask.title =
+                        self.sanitize_control_plane_text(&ask.title, MAX_PROTOCOL_TEXT_BYTES);
+                    ask.detail = self.sanitize_control_plane_multiline(&ask.detail);
+                    if raw_truncated || ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES {
+                        snapshot_truncated_ids.insert(ask.ask_id.clone());
+                    } else {
+                        snapshot_untruncated_ids.insert(ask.ask_id.clone());
+                    }
+                }
+                let prev_gen = self.control_plane.snapshot_generation;
                 self.control_plane.apply_pending_asks(asks, snapshot_seq);
-                self.sync_all_pane_attention(cx);
+                if self.control_plane.snapshot_generation != prev_gen {
+                    for id in snapshot_untruncated_ids {
+                        self.truncated_ask_ids.remove(&id);
+                    }
+                    self.truncated_ask_ids.extend(snapshot_truncated_ids);
+                    self.prune_truncated_ask_ids();
+                    self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
+                    let _ = self.sync_asks_hub_deny_reason_editing();
+                    self.sync_all_pane_attention(cx);
+                }
             }
             DaemonUiEvent::MthopPeersSnapshot {
                 peers,
@@ -2120,20 +2346,37 @@ impl WorkspaceView {
             }
             DaemonUiEvent::TimelineSnapshot {
                 pane_id,
-                events,
+                mut events,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                for ev in &mut events {
+                    ev.kind = self.sanitize_control_plane_text(&ev.kind, MAX_PROTOCOL_TAG_BYTES);
+                    ev.summary =
+                        self.sanitize_control_plane_text(&ev.summary, MAX_PROTOCOL_TEXT_BYTES);
+                }
                 self.control_plane.apply_timeline(pane_id, events);
             }
             DaemonUiEvent::HookEventsSnapshot {
-                events,
+                mut events,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
+                }
+                for ev in &mut events {
+                    ev.hook_name =
+                        self.sanitize_control_plane_text(&ev.hook_name, MAX_PROTOCOL_TAG_BYTES);
+                    ev.agent_kind =
+                        self.sanitize_control_plane_text(&ev.agent_kind, MAX_PROTOCOL_TAG_BYTES);
+                    ev.detail =
+                        self.sanitize_control_plane_text(&ev.detail, MAX_PROTOCOL_TEXT_BYTES);
+                    ev.outcome = ev
+                        .outcome
+                        .as_deref()
+                        .map(|o| self.sanitize_control_plane_text(o, MAX_PROTOCOL_TAG_BYTES));
                 }
                 self.control_plane.apply_hook_events(events);
             }
@@ -2155,6 +2398,8 @@ impl WorkspaceView {
                     safe_reason,
                     event_seq,
                 );
+                self.prune_truncated_ask_ids();
+                let _ = self.sync_asks_hub_deny_reason_editing();
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
                 } else {
@@ -3248,7 +3493,7 @@ impl WorkspaceView {
     }
 
     fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_transient_overlays();
+        self.close_transient_overlays(cx);
         self.find_bar.open();
         self.apply_find_query_to_active_canvas(cx);
         self.sync_focus(window, cx);
@@ -3611,25 +3856,37 @@ impl WorkspaceView {
 
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.control_plane.asks_hub.open {
-            if self.asks_hub_deny_reason_editing && !self.selected_ask_is_actionable() {
-                self.asks_hub_deny_reason_editing = false;
-            }
-            if self.asks_hub_deny_reason_editing {
+            if self.asks_hub_deny_reason_editing.is_some() {
+                let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing() else {
+                    // Target ask disappeared, changed, or became non-actionable while editing:
+                    // cancel editing + clear draft and swallow this keystroke so text input never
+                    // leaks into a hub shortcut (`s`/`n`/`v`/`Enter`).
+                    if !ks.is_modifier_key() {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                    return;
+                };
                 match key {
                     "escape" => {
-                        self.asks_hub_deny_reason_editing = false;
-                        self.control_plane.asks_hub.clear_deny_reason_draft();
+                        self.cancel_asks_hub_deny_reason_editing();
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "enter" => {
-                        if let Some(ask_id) =
-                            self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                        if !event.is_held
+                            && !mods.function
+                            && self.control_plane.asks_hub.selected_ask_id.as_deref()
+                                == Some(editing_ask_id.as_str())
+                            && self.ask_is_actionable(&editing_ask_id)
                         {
-                            self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
-                        } else {
-                            self.asks_hub_deny_reason_editing = false;
+                            self.resolve_ask_decision(&editing_ask_id, ApprovalDecision::Deny);
+                        } else if self.control_plane.asks_hub.selected_ask_id.as_deref()
+                            != Some(editing_ask_id.as_str())
+                            || !self.ask_is_actionable(&editing_ask_id)
+                        {
+                            self.cancel_asks_hub_deny_reason_editing();
                         }
                         cx.stop_propagation();
                         cx.notify();
@@ -3683,12 +3940,14 @@ impl WorkspaceView {
             match key {
                 "up" => {
                     self.control_plane.select_prev_ask();
+                    self.scroll_asks_hub_to_selected();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "down" => {
                     self.control_plane.select_next_ask();
+                    self.scroll_asks_hub_to_selected();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3698,6 +3957,7 @@ impl WorkspaceView {
                         .control_plane
                         .selected_ask()
                         .and_then(|ask| ask.pane_id)
+                        .filter(|pid| self.workspace.contains_pane(*pid))
                     {
                         self.jump_to_ask_pane(pane_id, window, cx);
                         cx.notify();
@@ -3706,7 +3966,13 @@ impl WorkspaceView {
                     return;
                 }
                 _ => {
-                    if !mods.control && !mods.platform && !mods.alt && !mods.shift {
+                    if !event.is_held
+                        && !mods.function
+                        && !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && !mods.shift
+                    {
                         match key.to_ascii_lowercase().as_str() {
                             "s" => {
                                 if let Some(ask_id) =
@@ -3784,6 +4050,10 @@ impl WorkspaceView {
 
         // 5. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` / `Ctrl+Alt` on
         // Linux/Windows so raw `Ctrl+W/D/B/F/K/T/N/C` always pass untouched to shell/tmux/vim).
+        // When `AgentView` is active, terminal-pane shortcuts are strictly blocked so keystrokes
+        // never mutate or paste into a hidden PTY behind the control-plane surface.
+        let in_agent_view = matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
+
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
                 "left" => Some(SplitDirection::Left),
@@ -3793,9 +4063,11 @@ impl WorkspaceView {
                 _ => None,
             };
             if let Some(direction) = dir {
-                self.action_focus_direction(direction, window, cx);
+                if !in_agent_view {
+                    self.action_focus_direction(direction, window, cx);
+                    cx.notify();
+                }
                 cx.stop_propagation();
-                cx.notify();
                 return;
             }
         }
@@ -3803,10 +4075,12 @@ impl WorkspaceView {
         if is_chrome_secondary_shift_modifier(mods) {
             match key.to_ascii_lowercase().as_str() {
                 "d" => {
-                    self.action_split(SplitAxis::Vertical, cx);
-                    self.sync_focus(window, cx);
+                    if !in_agent_view {
+                        self.action_split(SplitAxis::Vertical, cx);
+                        self.sync_focus(window, cx);
+                        cx.notify();
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "n" => {
@@ -3817,16 +4091,20 @@ impl WorkspaceView {
                     return;
                 }
                 "r" => {
-                    self.action_restart_shell(cx);
-                    self.sync_focus(window, cx);
+                    if !in_agent_view {
+                        self.action_restart_shell(cx);
+                        self.sync_focus(window, cx);
+                        cx.notify();
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "z" => {
-                    self.action_toggle_active_pane_zoom(window, cx);
+                    if !in_agent_view {
+                        self.action_toggle_active_pane_zoom(window, cx);
+                        cx.notify();
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "m" => {
@@ -3881,7 +4159,7 @@ impl WorkspaceView {
                     return;
                 }
                 "k" => {
-                    self.close_transient_overlays();
+                    self.close_transient_overlays(cx);
                     self.palette.open_fresh();
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
@@ -3901,12 +4179,11 @@ impl WorkspaceView {
                     return;
                 }
                 "f" => {
-                    if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
-                        self.set_surface_mode(SurfaceMode::Terminal, window, cx);
+                    if !in_agent_view {
+                        self.toggle_find_bar(window, cx);
+                        cx.notify();
                     }
-                    self.toggle_find_bar(window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "b" => {
@@ -3923,19 +4200,27 @@ impl WorkspaceView {
                     return;
                 }
                 "w" => {
-                    self.action_close_active_pane(window, cx);
+                    if !in_agent_view {
+                        self.action_close_active_pane(window, cx);
+                        cx.notify();
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "d" => {
-                    self.action_split(SplitAxis::Horizontal, cx);
-                    self.sync_focus(window, cx);
+                    if !in_agent_view {
+                        self.action_split(SplitAxis::Horizontal, cx);
+                        self.sync_focus(window, cx);
+                        cx.notify();
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "c" => {
+                    if in_agent_view {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let copied = self.action_copy_active_selection(cx);
                     if copied || !cfg!(target_os = "macos") {
                         cx.stop_propagation();
@@ -3943,6 +4228,10 @@ impl WorkspaceView {
                     }
                 }
                 "v" => {
+                    if in_agent_view {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if self.find_bar.open {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && self.find_bar.push_str(&text)
@@ -4081,10 +4370,9 @@ impl WorkspaceView {
                 let in_flight = ask
                     .approval_id
                     .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
-                let pane_label = ask
-                    .pane_id
-                    .filter(|pid| self.workspace.contains_pane(*pid))
-                    .map(|pid| SharedString::from(self.pane_display_title(pid)));
+                let live_pane_id = ask.pane_id.filter(|pid| self.workspace.contains_pane(*pid));
+                let pane_label =
+                    live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
                 let title_sanitized = self.sanitize(&ask.title);
                 let title = if title_sanitized.trim().is_empty() {
                     SharedString::from("Pending ask")
@@ -4098,6 +4386,9 @@ impl WorkspaceView {
                 } else {
                     SharedString::from("")
                 };
+                let payload_may_be_truncated = ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES
+                    || expanded_detail.len() >= MAX_PROTOCOL_TEXT_BYTES
+                    || self.truncated_ask_ids.contains(&ask.ask_id);
                 let sha256_short_prefix =
                     format_sha256_short_prefix(ask.payload_sha256).map(SharedString::from);
 
@@ -4106,11 +4397,12 @@ impl WorkspaceView {
                     priority: ask.priority,
                     source: ask.source,
                     risk_level: ask.risk_level,
-                    pane_id: ask.pane_id,
+                    pane_id: live_pane_id,
                     pane_label,
                     title,
                     summary_detail,
                     expanded_detail,
+                    payload_may_be_truncated,
                     sha256_short_prefix,
                     resolvable,
                     in_flight,
@@ -4142,9 +4434,16 @@ impl WorkspaceView {
             });
 
         let deny_reason_editing =
-            self.asks_hub_deny_reason_editing && self.selected_ask_is_actionable();
+            self.asks_hub_deny_reason_editing
+                .as_deref()
+                .is_some_and(|editing_id| {
+                    selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
+                });
         let deny_reason_draft = if deny_reason_editing {
-            SharedString::from(self.sanitize(&self.control_plane.asks_hub.deny_reason_draft))
+            SharedString::from(self.sanitize_control_plane_text(
+                &self.control_plane.asks_hub.deny_reason_draft,
+                MAX_DENY_REASON_DRAFT_BYTES,
+            ))
         } else {
             SharedString::from("")
         };
@@ -4201,6 +4500,7 @@ impl WorkspaceView {
 
         SettingsSheetModel {
             open_generation: self.settings_generation,
+            animate_enter: self.settings_animate_enter,
             active_section: self.control_plane.settings_section,
             daemon_state: self.daemon_state.clone(),
             daemon_embedded: self.daemon_embedded,
@@ -5115,7 +5415,7 @@ impl Render for WorkspaceView {
                         if this.palette.open {
                             this.palette.close();
                         } else {
-                            this.close_transient_overlays();
+                            this.close_transient_overlays(cx);
                             this.palette.open_fresh();
                         }
                         this.sync_focus(window, cx);
@@ -5173,7 +5473,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_live_drag(LiveDragKind::Workspace(project_id));
+                            this.start_live_drag(LiveDragKind::Workspace(project_id), cx);
                             cx.notify();
                         });
                     })
@@ -5182,7 +5482,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |mv, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_workspace_drag_move(mv) {
+                            if this.handle_live_workspace_drag_move(mv, cx) {
                                 cx.notify();
                             }
                         });
@@ -5192,7 +5492,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_workspace_drag_to_end(project_id) {
+                            if this.handle_live_workspace_drag_to_end(project_id, cx) {
                                 cx.notify();
                             }
                         });
@@ -5304,7 +5604,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_live_drag(LiveDragKind::Tab(tab_id));
+                            this.start_live_drag(LiveDragKind::Tab(tab_id), cx);
                             cx.notify();
                         });
                     })
@@ -5313,7 +5613,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |mv, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_sidebar_tab_drag_move(mv) {
+                            if this.handle_live_sidebar_tab_drag_move(mv, cx) {
                                 cx.notify();
                             }
                         });
@@ -5323,7 +5623,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, target_project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_sidebar_card_enter(tab_id, target_project_id) {
+                            if this.handle_live_sidebar_card_enter(tab_id, target_project_id, cx) {
                                 cx.notify();
                             }
                         });
@@ -5616,7 +5916,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, pane_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_live_drag(LiveDragKind::Pane { tab_id, pane_id });
+                            this.start_live_drag(LiveDragKind::Pane { tab_id, pane_id }, cx);
                             cx.notify();
                         });
                     })
@@ -6012,7 +6312,7 @@ impl Render for WorkspaceView {
                             if this.control_plane.asks_hub.selected_ask_id.as_deref()
                                 != Some(ask_id.as_str())
                             {
-                                this.asks_hub_deny_reason_editing = false;
+                                this.cancel_asks_hub_deny_reason_editing();
                             }
                             if this.control_plane.select_ask(&ask_id) {
                                 cx.notify();
@@ -6061,9 +6361,14 @@ impl Render for WorkspaceView {
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if this.control_plane.select_ask(&ask_id)
-                                && this.selected_ask_is_actionable()
+                                && this.ask_is_actionable(&ask_id)
                             {
-                                this.asks_hub_deny_reason_editing = true;
+                                if this.asks_hub_deny_reason_editing.as_deref()
+                                    != Some(ask_id.as_str())
+                                {
+                                    this.control_plane.asks_hub.clear_deny_reason_draft();
+                                }
+                                this.asks_hub_deny_reason_editing = Some(ask_id);
                                 cx.notify();
                             }
                         });
@@ -6073,8 +6378,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.asks_hub_deny_reason_editing = false;
-                            this.control_plane.asks_hub.clear_deny_reason_draft();
+                            this.cancel_asks_hub_deny_reason_editing();
                             cx.notify();
                         });
                     })
@@ -6084,6 +6388,7 @@ impl Render for WorkspaceView {
                 &theme,
                 &asks_model,
                 viewport_size,
+                &self.asks_hub_scroll_handle,
                 &asks_actions,
             ));
         }

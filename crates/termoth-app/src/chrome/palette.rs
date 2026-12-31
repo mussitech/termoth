@@ -168,13 +168,27 @@ impl PaletteCommand {
 }
 
 /// Interactive state for the Command Palette modal.
-#[derive(Debug, Clone, Default)]
+///
+/// The raw search `query` text is omitted from [`std::fmt::Debug`] (printing byte length only)
+/// so structured logs never leak typed commands or pasted snippets.
+#[derive(Clone, Default)]
 pub struct PaletteState {
     pub open: bool,
     pub open_generation: u64,
     pub query: String,
     pub selected_index: usize,
     pub scroll_handle: ScrollHandle,
+}
+
+impl std::fmt::Debug for PaletteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteState")
+            .field("open", &self.open)
+            .field("open_generation", &self.open_generation)
+            .field("query_len", &self.query.len())
+            .field("selected_index", &self.selected_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PaletteState {
@@ -558,4 +572,24 @@ pub fn render_palette(
         })
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_state_debug_redacts_query() {
+        let query_canary = "canary-palette-secret-4d8a";
+        let mut state = PaletteState::default();
+        state.open_fresh();
+        state.push_str(query_canary);
+
+        let dbg = format!("{state:?}");
+        assert!(
+            !dbg.contains(query_canary),
+            "PaletteState Debug leaked query: {dbg}"
+        );
+        assert!(dbg.contains(&format!("query_len: {}", query_canary.len())));
+    }
 }

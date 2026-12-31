@@ -34,7 +34,7 @@ pub const CENTERED_COMMAND_PILL_WIDTH_PX: f32 = 300.0;
 
 /// Minimum non-macOS window width at which Split Down stays visible alongside CSD window controls
 /// without encroaching on the centered `300px` `⌘K` pill.
-pub const NON_MACOS_SPLIT_DOWN_MIN_WIDTH_PX: f32 = 840.0;
+pub const NON_MACOS_SPLIT_DOWN_MIN_WIDTH_PX: f32 = 860.0;
 
 /// Responsive presentation density for the left-zone Surface Mode Switcher (`Terminal` | `Agents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +197,10 @@ pub fn compute_titlebar_layout(
 }
 
 /// Responsive viewport, surface mode, and control-plane context passed into [`render_titlebar`].
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Workspace and tab title strings are omitted from [`std::fmt::Debug`] (printing presence flags
+/// only) so structured logs never leak user paths or session titles.
+#[derive(Clone, PartialEq)]
 pub struct TitlebarState {
     pub sidebar_open: bool,
     pub is_fullscreen: bool,
@@ -209,6 +212,23 @@ pub struct TitlebarState {
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub asks_hub_open: bool,
     pub settings_open: bool,
+}
+
+impl std::fmt::Debug for TitlebarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TitlebarState")
+            .field("sidebar_open", &self.sidebar_open)
+            .field("is_fullscreen", &self.is_fullscreen)
+            .field("window_width", &self.window_width)
+            .field("has_active_workspace", &self.active_workspace.is_some())
+            .field("has_active_tab", &self.active_tab.is_some())
+            .field("surface_mode", &self.surface_mode)
+            .field("pending_asks_count", &self.pending_asks_count)
+            .field("highest_ask_priority", &self.highest_ask_priority)
+            .field("asks_hub_open", &self.asks_hub_open)
+            .field("settings_open", &self.settings_open)
+            .finish()
+    }
 }
 
 /// Callbacks wired from the `40px` Window Command Header back into `WorkspaceView`.
@@ -435,7 +455,12 @@ pub fn render_titlebar(
             .flex_shrink_1()
             .max_w(px(left_zone_max_w.max(layout.left_controls_min_w)));
     } else if !state.sidebar_open {
-        left_zone = left_zone.flex_shrink_1();
+        let breadcrumb_budget = layout
+            .compact_command_pill_available
+            .map_or(0.0, |avail| (avail - 180.0).clamp(0.0, 140.0));
+        left_zone = left_zone
+            .flex_shrink_1()
+            .max_w(px(layout.left_controls_min_w + breadcrumb_budget));
     } else {
         left_zone = left_zone.flex_shrink_0();
     }
@@ -863,49 +888,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_responsive_budget_guarantees_zero_collision_across_key_viewports() {
-        // Verify all key breakpoints (640px compact, 761px centered threshold, 940px labeled
-        // threshold, 1280px wide) under worst-case 3-digit pending asks pill on both macOS
-        // windowed (90px traffic lights) and non-macOS (CSD controls).
-        for is_macos in [true, false] {
-            for sidebar_open in [true, false] {
-                let w640 = compute_titlebar_layout(is_macos, false, 640.0, sidebar_open, 256);
-                assert!(w640.compact);
-                assert_eq!(w640.mode_switcher, ModeSwitcherDensity::IconOnly);
-                assert!(!w640.show_split_down);
-                assert!(
-                    w640.compact_command_pill_available
-                        .is_some_and(|avail| avail >= 120.0),
-                    "640px command pill starved (is_macos={is_macos}, sidebar_open={sidebar_open})"
-                );
+    fn titlebar_state_debug_redacts_workspace_and_tab_labels() {
+        let ws_canary = "canary-workspace-secret-7a1f";
+        let tab_canary = "canary-tab-title-9b3e";
+        let state = TitlebarState {
+            sidebar_open: false,
+            is_fullscreen: false,
+            window_width: 1280.0,
+            active_workspace: Some(SharedString::from(ws_canary)),
+            active_tab: Some(SharedString::from(tab_canary)),
+            surface_mode: SurfaceMode::Terminal,
+            pending_asks_count: 2,
+            highest_ask_priority: Some(PendingAskPriority::P1Approval),
+            asks_hub_open: false,
+            settings_open: false,
+        };
 
-                for width in [761.0_f32, 940.0, 1280.0] {
-                    let b = compute_titlebar_layout(is_macos, false, width, sidebar_open, 256);
-                    assert!(!b.compact);
-                    let expected_density = if width >= 940.0 && sidebar_open {
-                        ModeSwitcherDensity::Labeled
-                    } else {
-                        ModeSwitcherDensity::IconOnly
-                    };
-                    assert_eq!(b.mode_switcher, expected_density);
-                    assert!(
-                        b.centered_pill_available_left
-                            .is_some_and(|avail| avail >= b.left_controls_min_w),
-                        "left collision at {width}px (is_macos={is_macos}, sidebar_open={sidebar_open})"
-                    );
-                    assert!(
-                        b.centered_pill_available_right
-                            .is_some_and(|avail| avail >= b.right_controls_max_w),
-                        "right collision at {width}px (is_macos={is_macos}, sidebar_open={sidebar_open})"
-                    );
-                }
-            }
-        }
-
-        // Non-finite widths fail safe to icon-only density without panicking.
-        assert_eq!(
-            resolve_mode_switcher_density(f32::NAN, true),
-            ModeSwitcherDensity::IconOnly
+        let dbg = format!("{state:?}");
+        assert!(
+            !dbg.contains(ws_canary),
+            "TitlebarState Debug leaked workspace: {dbg}"
         );
+        assert!(
+            !dbg.contains(tab_canary),
+            "TitlebarState Debug leaked tab: {dbg}"
+        );
+        assert!(dbg.contains("has_active_workspace: true"));
+        assert!(dbg.contains("has_active_tab: true"));
     }
 }

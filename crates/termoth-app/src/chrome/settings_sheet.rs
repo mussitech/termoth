@@ -7,7 +7,7 @@ use gpui::{
     MouseButton, ParentElement, Pixels, SharedString, Size, StatefulInteractiveElement, Styled,
     div, ease_out_quint, px,
 };
-use termoth_ui::{TermothTheme, mono_font};
+use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::{
@@ -56,6 +56,7 @@ impl fmt::Debug for SettingsHookEventItem {
 #[derive(Debug, Clone)]
 pub struct SettingsSheetModel {
     pub open_generation: u64,
+    pub animate_enter: bool,
     pub active_section: SettingsSection,
     pub daemon_state: DaemonConnectionState,
     pub daemon_embedded: bool,
@@ -86,7 +87,7 @@ impl fmt::Debug for SettingsSheetActions {
     }
 }
 
-/// Formats a Unix millisecond timestamp as `HH:MM:SS` UTC paired with an optional compact duration
+/// Formats a Unix millisecond timestamp as `HH:MM:SS UTC` paired with an optional compact duration
 /// readout (`tabular-nums`) without panicking on any `u64` value.
 #[must_use]
 pub fn format_hook_timing(created_at_ms: u64, duration_ms: Option<u64>) -> SharedString {
@@ -95,7 +96,7 @@ pub fn format_hook_timing(created_at_ms: u64, duration_ms: Option<u64>) -> Share
     let hours = secs_in_day / 3_600;
     let mins = (secs_in_day % 3_600) / 60;
     let secs = secs_in_day % 60;
-    let clock = format!("{hours:02}:{mins:02}:{secs:02}");
+    let clock = format!("{hours:02}:{mins:02}:{secs:02} UTC");
     match duration_ms {
         Some(ms) if ms >= 1_000 => {
             let whole = ms / 1_000;
@@ -336,7 +337,7 @@ pub fn render_settings_sheet(
         .child(header)
         .child(body);
 
-    let modal_card: AnyElement = if theme.source.reduced_motion {
+    let modal_card: AnyElement = if theme.source.reduced_motion || !model.animate_enter {
         modal_card.into_any_element()
     } else {
         modal_card
@@ -390,12 +391,17 @@ fn render_general_tab(
     actions: &SettingsSheetActions,
 ) -> AnyElement {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
+    let label_tabular_font = ui_font(
+        TermothTheme::resolve_font_weight(theme.source.typography.ui_label.weight),
+        true,
+    );
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
     let (daemon_dot, daemon_text) =
         daemon_status_display(theme, &model.daemon_state, model.daemon_embedded);
+    let daemon_ready = matches!(model.daemon_state, DaemonConnectionState::Connected);
 
     let font_size_display = if model.font_size.is_finite() {
         format!("{:.0}px", model.font_size)
@@ -403,51 +409,81 @@ fn render_general_tab(
         "14px".to_owned()
     };
 
-    let status_row =
-        |name: &'static str, dot: Option<Hsla>, value: SharedString, border_b: bool| {
-            let mut right = div().flex().flex_row().items_center().gap(px(6.0));
-            if let Some(dot_color) = dot {
-                right = right.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .flex_shrink_0()
-                        .rounded(theme.geometry.radius_pill)
-                        .bg(dot_color),
-                );
-            }
+    let status_row = |name: &'static str,
+                      dot: Option<Hsla>,
+                      value: SharedString,
+                      value_color: Hsla,
+                      border_b: bool| {
+        let mut right = div().flex().flex_row().items_center().gap(px(6.0));
+        if let Some(dot_color) = dot {
             right = right.child(
                 div()
-                    .font(metric_font.clone())
-                    .text_size(metric_size)
-                    .line_height(metric_lh)
-                    .text_color(theme.colors.texto)
-                    .child(value),
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(dot_color),
             );
+        }
+        right = right.child(
+            div()
+                .font(metric_font.clone())
+                .text_size(metric_size)
+                .line_height(metric_lh)
+                .text_color(value_color)
+                .child(value),
+        );
 
-            let mut row = div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(9.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .font(body_font.clone())
-                        .text_size(body_size)
-                        .line_height(body_lh)
-                        .text_color(theme.colors.apagado)
-                        .child(name),
-                )
-                .child(right);
-            if border_b {
-                row = row.border_b_1().border_color(chrome_hairline(theme));
-            }
-            row
-        };
+        let mut row = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(9.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .font(body_font.clone())
+                    .text_size(body_size)
+                    .line_height(body_lh)
+                    .text_color(theme.colors.apagado)
+                    .child(name),
+            )
+            .child(right);
+        if border_b {
+            row = row.border_b_1().border_color(chrome_hairline(theme));
+        }
+        row
+    };
+
+    let (shell_dot, shell_label, shell_fg) = if daemon_ready {
+        (
+            theme.colors.luz,
+            SharedString::from("Active · OSC 133 + OSC 7"),
+            theme.colors.texto,
+        )
+    } else {
+        (
+            theme.colors.apagado,
+            SharedString::from("Waiting for daemon"),
+            theme.colors.apagado,
+        )
+    };
+    let (agent_env_dot, agent_env_label, agent_env_fg) = if daemon_ready {
+        (
+            theme.colors.luz,
+            SharedString::from("Active · nested session vars stripped"),
+            theme.colors.texto,
+        )
+    } else {
+        (
+            theme.colors.apagado,
+            SharedString::from("Waiting for daemon"),
+            theme.colors.apagado,
+        )
+    };
 
     let env_card = div()
         .w_full()
@@ -461,24 +497,28 @@ fn render_general_tab(
             "Daemon Connection",
             Some(daemon_dot),
             SharedString::from(daemon_text),
+            theme.colors.texto,
             true,
         ))
         .child(status_row(
             "Shell Integration",
-            Some(theme.colors.luz),
-            SharedString::from("Active · OSC 133 + OSC 7"),
+            Some(shell_dot),
+            shell_label,
+            shell_fg,
             true,
         ))
         .child(status_row(
             "Clean Agent Env",
-            Some(theme.colors.luz),
-            SharedString::from("Active · nested session vars stripped"),
+            Some(agent_env_dot),
+            agent_env_label,
+            agent_env_fg,
             true,
         ))
         .child(status_row(
             "Typography",
             None,
             SharedString::from(format!("Figtree · JetBrains Mono {font_size_display}")),
+            theme.colors.texto,
             false,
         ));
 
@@ -510,7 +550,7 @@ fn render_general_tab(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .font(label_font.clone())
+                        .font(label_font)
                         .text_size(label_size)
                         .line_height(label_lh)
                         .text_color(theme.colors.papel)
@@ -518,11 +558,11 @@ fn render_general_tab(
                 )
                 .child(
                     div()
-                        .font(body_font.clone())
+                        .font(body_font)
                         .text_size(px(12.0))
                         .line_height(px(16.0))
                         .text_color(theme.colors.apagado)
-                        .child("Disable UI transition animations and steady the NeedsYou cursor."),
+                        .child("Disables smooth transitions and spring drawer motion"),
                 ),
         )
         .child(
@@ -593,7 +633,7 @@ fn render_general_tab(
             .child(
                 div()
                     .truncate()
-                    .font(label_font.clone())
+                    .font(label_tabular_font.clone())
                     .text_size(px(12.5))
                     .line_height(px(16.0))
                     .text_color(theme.colors.papel)
@@ -683,6 +723,10 @@ fn render_hooks_tab(
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, _, _) = ui_body_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let cap_tabular_font = ui_font(
+        TermothTheme::resolve_font_weight(theme.source.typography.caption.weight),
+        true,
+    );
     let (metric_font, _, _) = mono_metric_font(theme);
 
     let on_copy = Rc::clone(&actions.on_copy_hook_command);
@@ -692,6 +736,7 @@ fn render_hooks_tab(
 
     let setup_card = div()
         .w_full()
+        .flex_shrink_0()
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(theme.colors.carvao)
@@ -798,6 +843,7 @@ fn render_hooks_tab(
 
     let stream_header = div()
         .w_full()
+        .flex_shrink_0()
         .px(px(2.0))
         .flex()
         .flex_row()
@@ -805,7 +851,7 @@ fn render_hooks_tab(
         .justify_between()
         .child(
             div()
-                .font(cap_font.clone())
+                .font(cap_tabular_font)
                 .text_size(cap_size)
                 .line_height(cap_lh)
                 .text_color(theme.colors.apagado)
@@ -853,7 +899,7 @@ fn render_hooks_tab(
         .id("settings-hooks-stream-list")
         .w_full()
         .flex_1()
-        .min_h(px(0.0))
+        .min_h(px(96.0))
         .max_h(px(260.0))
         .overflow_y_scroll()
         .flex()
@@ -1005,6 +1051,7 @@ fn render_hooks_tab(
         .w_full()
         .flex_1()
         .min_h(px(0.0))
+        .overflow_y_scroll()
         .p(theme.geometry.spacing_md)
         .flex()
         .flex_col()
@@ -1018,7 +1065,7 @@ fn render_hooks_tab(
 fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
 
-    let entries: [(&'static str, SharedString); 15] = [
+    let entries: [(&'static str, SharedString); 16] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
         ("New Workspace", format_secondary_shift_shortcut("N")),
@@ -1036,6 +1083,7 @@ fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
             format_secondary_shift_shortcut("M"),
         ),
         ("Find in Terminal", format_primary_shortcut("F")),
+        ("Restart Shell", format_secondary_shift_shortcut("R")),
         ("Switch Tab 1..9", format_primary_shortcut("1..9")),
     ];
 
@@ -1055,8 +1103,8 @@ fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
         .flex()
         .flex_col();
 
+    let total = entries.len() + nav_entries.len();
     let all_rows = entries.into_iter().chain(nav_entries);
-    let total = 19usize;
     for (idx, (label, shortcut)) in all_rows.enumerate() {
         let mut row = div()
             .w_full()

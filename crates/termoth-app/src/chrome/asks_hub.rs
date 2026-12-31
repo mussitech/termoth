@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, SharedString, Size, StatefulInteractiveElement, Styled,
-    div, ease_out_quint, px,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size,
+    StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_protocol::{
-    ApprovalRiskLevel, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    encode_sha256_hex,
+    ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, PaneId, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, encode_sha256_hex,
 };
 use termoth_ui::{TermothTheme, mono_font};
 
@@ -23,7 +23,43 @@ use crate::control_plane_state::{ResolutionFeedbackKind, is_ask_resolvable};
 const SHA256_SHORT_PREFIX_HEX_CHARS: usize = 8;
 
 /// Maximum lines rendered in the expanded redacted inspection block to keep layout bounded.
-const MAX_INSPECT_LINES: usize = 160;
+pub const MAX_INSPECT_LINES: usize = 512;
+
+/// Truncation classification for the expanded CAS payload preview in the Pending Asks Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectPayloadTruncation {
+    pub shown_lines: usize,
+    pub total_lines: usize,
+    pub truncated_by_lines: bool,
+    pub payload_may_be_truncated: bool,
+}
+
+impl InspectPayloadTruncation {
+    /// Returns `true` when either the line cap or the protocol text byte cap truncated the preview.
+    #[must_use]
+    pub const fn is_truncated(self) -> bool {
+        self.truncated_by_lines || self.payload_may_be_truncated
+    }
+}
+
+/// Evaluates whether an expanded inspect payload exceeds [`MAX_INSPECT_LINES`] or reached the
+/// [`MAX_PROTOCOL_TEXT_BYTES`] wire/client ceiling so the UI warns before approval.
+#[must_use]
+pub fn analyze_inspect_payload_truncation(
+    payload_text: &str,
+    detail_byte_len: usize,
+) -> InspectPayloadTruncation {
+    let total_lines = payload_text.split('\n').count();
+    let truncated_by_lines = total_lines > MAX_INSPECT_LINES;
+    let shown_lines = total_lines.min(MAX_INSPECT_LINES);
+    let payload_may_be_truncated = detail_byte_len >= MAX_PROTOCOL_TEXT_BYTES;
+    InspectPayloadTruncation {
+        shown_lines,
+        total_lines,
+        truncated_by_lines,
+        payload_may_be_truncated,
+    }
+}
 
 /// Returns `true` when an ask should escalate its card accent from warm gold (`cursor`) to coral
 /// red (`erro`), triggered by either `P0Critical` priority or `Critical` risk classification.
@@ -87,6 +123,7 @@ pub struct AsksHubAskItem {
     pub title: SharedString,
     pub summary_detail: SharedString,
     pub expanded_detail: SharedString,
+    pub payload_may_be_truncated: bool,
     pub sha256_short_prefix: Option<SharedString>,
     pub resolvable: bool,
     pub in_flight: bool,
@@ -102,6 +139,7 @@ impl fmt::Debug for AsksHubAskItem {
             .field("source", &self.source)
             .field("risk_level", &self.risk_level)
             .field("pane_id", &self.pane_id)
+            .field("payload_may_be_truncated", &self.payload_may_be_truncated)
             .field("has_sha256_prefix", &self.sha256_short_prefix.is_some())
             .field("resolvable", &self.resolvable)
             .field("in_flight", &self.in_flight)
@@ -198,6 +236,15 @@ const fn source_label(source: PendingAskSource) -> &'static str {
     }
 }
 
+const fn source_id_tag(source: PendingAskSource) -> &'static str {
+    match source {
+        PendingAskSource::HookApproval => "hook",
+        PendingAskSource::MthopMessage => "mthop",
+        PendingAskSource::DecisionFile => "decision",
+        PendingAskSource::SystemAlert => "system",
+    }
+}
+
 fn risk_badge_spec(
     theme: &TermothTheme,
     risk: ApprovalRiskLevel,
@@ -239,6 +286,7 @@ pub fn render_asks_hub(
     theme: &TermothTheme,
     model: &AsksHubModel,
     viewport_size: Size<Pixels>,
+    scroll_handle: &ScrollHandle,
     actions: &AsksHubActions,
 ) -> AnyElement {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
@@ -460,6 +508,7 @@ pub fn render_asks_hub(
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
+        .track_scroll(scroll_handle)
         .p(px(10.0))
         .flex()
         .flex_col()
@@ -508,7 +557,10 @@ pub fn render_asks_hub(
         let subtle_btn_hover_bg = theme.colors.papel.alpha(0.10);
         let subtle_btn_hover_fg = theme.colors.papel;
 
-        for (idx, item) in model.items.iter().enumerate() {
+        for item in &model.items {
+            // Stable element identity keyed strictly on source + ask_id (never list index) so
+            // live reorder/insertion can never retarget a GPUI click handler to another ask.
+            let item_key = format!("{}-{}", source_id_tag(item.source), item.ask_id);
             let escalated = is_ask_escalated(item.priority, item.risk_level);
             let rail_accent = if escalated {
                 theme.colors.erro
@@ -601,9 +653,32 @@ pub fn render_asks_hub(
                 );
 
             if item.expanded {
+                let payload_text = if item.expanded_detail.is_empty() {
+                    "(no payload preview)"
+                } else {
+                    item.expanded_detail.as_ref()
+                };
+                let truncation = analyze_inspect_payload_truncation(
+                    payload_text,
+                    if item.payload_may_be_truncated {
+                        MAX_PROTOCOL_TEXT_BYTES
+                    } else {
+                        item.expanded_detail.len()
+                    },
+                );
+                let is_truncated = truncation.is_truncated();
+                let warn_accent = if escalated {
+                    theme.colors.erro
+                } else {
+                    theme.colors.cursor
+                };
+
                 let mut inspect_box = div()
-                    .id(SharedString::from(format!("asks-hub-inspect-body-{idx}")))
+                    .id(SharedString::from(format!(
+                        "asks-hub-inspect-body-{item_key}"
+                    )))
                     .w_full()
+                    .flex_shrink_0()
                     .max_h(px(164.0))
                     .overflow_y_scroll()
                     .p(px(8.0))
@@ -612,6 +687,8 @@ pub fn render_asks_hub(
                     .border_1()
                     .border_color(if escalated {
                         theme.colors.erro.alpha(0.32)
+                    } else if is_truncated {
+                        theme.colors.cursor.alpha(0.40)
                     } else {
                         chrome_hairline(theme)
                     })
@@ -619,51 +696,54 @@ pub fn render_asks_hub(
                     .flex_col()
                     .gap(px(4.0));
 
-                if let Some(prefix) = item.sha256_short_prefix.as_ref() {
-                    inspect_box = inspect_box.child(
-                        div()
-                            .w_full()
-                            .pb(px(4.0))
-                            .border_b_1()
-                            .border_color(chrome_hairline(theme))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font(cap_font.clone())
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .text_color(theme.colors.apagado)
-                                    .child("CAS VERIFIED PAYLOAD"),
-                            )
-                            .child(
-                                div()
-                                    .font(metric_font.clone())
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
-                                    .text_color(if escalated {
-                                        theme.colors.erro
-                                    } else {
-                                        theme.colors.cursor
-                                    })
-                                    .child(prefix.clone()),
-                            ),
-                    );
+                if item.sha256_short_prefix.is_some() || is_truncated {
+                    let mut header_row = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pb(px(4.0))
+                        .border_b_1()
+                        .border_color(chrome_hairline(theme))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font(cap_font.clone())
+                                .text_size(px(10.5))
+                                .line_height(px(14.0))
+                                .text_color(if is_truncated {
+                                    warn_accent
+                                } else {
+                                    theme.colors.apagado
+                                })
+                                .child(if is_truncated {
+                                    "CAS PAYLOAD · TRUNCATED PREVIEW"
+                                } else {
+                                    "CAS VERIFIED PAYLOAD"
+                                }),
+                        );
+                    if let Some(prefix) = item.sha256_short_prefix.as_ref() {
+                        header_row = header_row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font(metric_font.clone())
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(warn_accent)
+                                .child(prefix.clone()),
+                        );
+                    }
+                    inspect_box = inspect_box.child(header_row);
                 }
 
-                let payload_text = if item.expanded_detail.is_empty() {
-                    "(no payload preview)"
-                } else {
-                    item.expanded_detail.as_ref()
-                };
                 for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
                     inspect_box = inspect_box.child(
                         div()
                             .w_full()
                             .min_w(px(0.0))
+                            .flex_shrink_0()
                             .font(metric_font.clone())
                             .text_size(metric_size)
                             .line_height(metric_lh)
@@ -673,6 +753,29 @@ pub fn render_asks_hub(
                             } else {
                                 line.to_owned()
                             })),
+                    );
+                }
+
+                if is_truncated {
+                    inspect_box = inspect_box.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .mt(px(2.0))
+                            .px(px(6.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(warn_accent.alpha(0.12))
+                            .border_1()
+                            .border_color(warn_accent.alpha(0.42))
+                            .font(cap_font.clone())
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(warn_accent)
+                            .child(SharedString::from(format!(
+                                "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
+                                truncation.shown_lines, truncation.total_lines
+                            ))),
                     );
                 }
 
@@ -712,7 +815,7 @@ pub fn render_asks_hub(
                 if item.in_flight {
                     primary_actions = primary_actions.child(
                         div()
-                            .w(px(234.0))
+                            .w(px(236.0))
                             .h(px(24.0))
                             .flex_shrink_0()
                             .flex()
@@ -739,7 +842,10 @@ pub fn render_asks_hub(
                     primary_actions = primary_actions
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-approve-{idx}")))
+                                .id(SharedString::from(format!(
+                                    "asks-hub-approve-{}",
+                                    item.ask_id
+                                )))
                                 .w(px(84.0))
                                 .h(px(24.0))
                                 .flex_shrink_0()
@@ -767,7 +873,7 @@ pub fn render_asks_hub(
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-inspect-{idx}")))
+                                .id(SharedString::from(format!("asks-hub-inspect-{item_key}")))
                                 .w(px(76.0))
                                 .h(px(24.0))
                                 .flex_shrink_0()
@@ -813,7 +919,7 @@ pub fn render_asks_hub(
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-deny-{idx}")))
+                                .id(SharedString::from(format!("asks-hub-deny-{}", item.ask_id)))
                                 .w(px(64.0))
                                 .h(px(24.0))
                                 .flex_shrink_0()
@@ -865,7 +971,7 @@ pub fn render_asks_hub(
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("asks-hub-inspect-{idx}")))
+                            .id(SharedString::from(format!("asks-hub-inspect-{item_key}")))
                             .w(px(76.0))
                             .h(px(24.0))
                             .flex_shrink_0()
@@ -917,7 +1023,10 @@ pub fn render_asks_hub(
                 let on_begin_reason = Rc::clone(&actions.on_begin_deny_reason);
                 secondary_actions = secondary_actions.child(
                     div()
-                        .id(SharedString::from(format!("asks-hub-deny-reason-{idx}")))
+                        .id(SharedString::from(format!(
+                            "asks-hub-deny-reason-{}",
+                            item.ask_id
+                        )))
                         .h(px(24.0))
                         .px(px(7.0))
                         .flex_shrink_0()
@@ -945,7 +1054,7 @@ pub fn render_asks_hub(
                 let on_jump = Rc::clone(&actions.on_jump_to_pane);
                 secondary_actions = secondary_actions.child(
                     div()
-                        .id(SharedString::from(format!("asks-hub-jump-{idx}")))
+                        .id(SharedString::from(format!("asks-hub-jump-{item_key}")))
                         .w(px(78.0))
                         .h(px(24.0))
                         .flex_shrink_0()
@@ -1062,7 +1171,10 @@ pub fn render_asks_hub(
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-send-deny-{idx}")))
+                                .id(SharedString::from(format!(
+                                    "asks-hub-send-deny-{}",
+                                    item.ask_id
+                                )))
                                 .w(px(74.0))
                                 .h(px(26.0))
                                 .flex_shrink_0()
@@ -1089,7 +1201,10 @@ pub fn render_asks_hub(
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-cancel-deny-{idx}")))
+                                .id(SharedString::from(format!(
+                                    "asks-hub-cancel-deny-{}",
+                                    item.ask_id
+                                )))
                                 .w(px(24.0))
                                 .h(px(26.0))
                                 .flex_shrink_0()
@@ -1118,7 +1233,7 @@ pub fn render_asks_hub(
             let select_id = item.ask_id.clone();
             let on_select = Rc::clone(&actions.on_select_ask);
             let mut card = div()
-                .id(SharedString::from(format!("asks-hub-card-{idx}")))
+                .id(SharedString::from(format!("asks-hub-card-{item_key}")))
                 .w_full()
                 .flex_shrink_0()
                 .flex()
@@ -1395,6 +1510,7 @@ mod tests {
                 title: SharedString::from(secret),
                 summary_detail: SharedString::from(secret),
                 expanded_detail: SharedString::from(secret),
+                payload_may_be_truncated: false,
                 sha256_short_prefix: Some(SharedString::from("sha256: abcd1234…")),
                 resolvable: true,
                 in_flight: false,
@@ -1410,5 +1526,41 @@ mod tests {
         };
         let dbg = format!("{model:?}");
         assert!(!dbg.contains(secret));
+    }
+
+    #[test]
+    fn inspect_payload_truncation_detects_line_and_protocol_byte_ceilings() {
+        let short_payload = "line1\nline2\nline3";
+        let short_res = analyze_inspect_payload_truncation(short_payload, short_payload.len());
+        assert!(!short_res.is_truncated());
+        assert!(!short_res.truncated_by_lines);
+        assert!(!short_res.payload_may_be_truncated);
+        assert_eq!(short_res.shown_lines, 3);
+        assert_eq!(short_res.total_lines, 3);
+
+        // Exact line cap boundary stays untruncated; one line over triggers line truncation.
+        let at_line_cap = vec!["cmd"; MAX_INSPECT_LINES].join("\n");
+        let at_cap_res = analyze_inspect_payload_truncation(&at_line_cap, at_line_cap.len());
+        assert!(!at_cap_res.is_truncated());
+        assert!(!at_cap_res.truncated_by_lines);
+        assert_eq!(at_cap_res.shown_lines, MAX_INSPECT_LINES);
+        assert_eq!(at_cap_res.total_lines, MAX_INSPECT_LINES);
+
+        let over_line_cap = vec!["cmd"; MAX_INSPECT_LINES + 3].join("\n");
+        let over_cap_res = analyze_inspect_payload_truncation(&over_line_cap, 256);
+        assert!(over_cap_res.is_truncated());
+        assert!(over_cap_res.truncated_by_lines);
+        assert!(!over_cap_res.payload_may_be_truncated);
+        assert_eq!(over_cap_res.shown_lines, MAX_INSPECT_LINES);
+        assert_eq!(over_cap_res.total_lines, MAX_INSPECT_LINES + 3);
+
+        // Reaching `MAX_PROTOCOL_TEXT_BYTES` flags truncation even with few lines.
+        let byte_capped_res =
+            analyze_inspect_payload_truncation("single long line", MAX_PROTOCOL_TEXT_BYTES);
+        assert!(byte_capped_res.is_truncated());
+        assert!(!byte_capped_res.truncated_by_lines);
+        assert!(byte_capped_res.payload_may_be_truncated);
+        assert_eq!(byte_capped_res.shown_lines, 1);
+        assert_eq!(byte_capped_res.total_lines, 1);
     }
 }
