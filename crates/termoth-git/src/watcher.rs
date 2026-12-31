@@ -551,15 +551,14 @@ impl RepoWatcher {
 
         let removed = {
             let mut registry = lock_unpoisoned(&self.registry);
-            if let Some(pos) = registry.iter().position(|item| {
-                item.worktree_root == target
-                    || (canonical_target.is_some()
-                        && item.canonical_worktree_root == canonical_target)
-            }) {
-                Some(registry.remove(pos))
-            } else {
-                None
-            }
+            registry
+                .iter()
+                .position(|item| {
+                    item.worktree_root == target
+                        || (canonical_target.is_some()
+                            && item.canonical_worktree_root == canonical_target)
+                })
+                .map(|pos| registry.remove(pos))
         };
 
         if let Some(entry) = removed

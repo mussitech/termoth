@@ -232,7 +232,7 @@ fn repo_inspection_counts_diff_caps_and_secret_redaction() -> Result<(), Box<dyn
     // Filenames containing newlines must be escaped so they cannot inject fake diff headers.
     #[cfg(unix)]
     {
-        let injected_name = "note\n+++ b/spoofed.rs";
+        let injected_name = "note\n+++ forged_header\n@@ -1 +1 @@";
         fs::write(repo_dir.join(injected_name), "before\n")?;
         run_git(&repo_dir, &global_cfg, &["add", "--", injected_name])?;
         run_git(
@@ -247,7 +247,7 @@ fn repo_inspection_counts_diff_caps_and_secret_redaction() -> Result<(), Box<dyn
             injected_diff
                 .files
                 .iter()
-                .any(|file| file.path.contains("spoofed.rs"))
+                .any(|file| file.path.contains("forged_header"))
         );
         assert!(
             injected_diff
@@ -259,7 +259,7 @@ fn repo_inspection_counts_diff_caps_and_secret_redaction() -> Result<(), Box<dyn
             !injected_diff
                 .unified_text
                 .lines()
-                .any(|line| line == "+++ b/spoofed.rs")
+                .any(|line| line == "+++ forged_header")
         );
         assert_eq!(
             injected_diff.unified_text.lines().count(),
