@@ -1573,15 +1573,17 @@ impl WorkspaceView {
             DaemonUiEvent::Connected {
                 existing_panes,
                 embedded,
+                connection_generation,
             } => {
                 tracing::info!(
                     existing_panes = existing_panes.len(),
                     embedded,
+                    connection_generation,
                     "connected to termothd"
                 );
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
-                self.control_plane.on_disconnected();
+                self.control_plane.on_connected(connection_generation);
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.sync_existing_panes(existing_panes, window, cx);
@@ -1768,7 +1770,14 @@ impl WorkspaceView {
                 self.daemon.list_pane_pids();
                 self.schedule_ui_state_save();
             }
-            DaemonUiEvent::ApprovalRequest { request, event_seq } => {
+            DaemonUiEvent::ApprovalRequest {
+                request,
+                event_seq,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 let target_pane = (request.pane_id.0 != 0).then_some(request.pane_id);
                 let sanitized = ApprovalRequest {
                     approval_id: request.approval_id,
@@ -1787,7 +1796,13 @@ impl WorkspaceView {
                     self.sync_pane_attention(pane_id, cx);
                 }
             }
-            DaemonUiEvent::HookEventNotice(notice) => {
+            DaemonUiEvent::HookEventNotice {
+                notice,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 let safe_cmd = self.sanitize(&notice.hook_name);
                 if let Some(entry) = self.panes.get_mut(&notice.pane_id)
                     && !safe_cmd.trim().is_empty()
@@ -1800,7 +1815,11 @@ impl WorkspaceView {
                 applied,
                 reason,
                 event_seq,
+                connection_generation,
             } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
                 self.control_plane.on_approval_resolved(
@@ -1815,17 +1834,43 @@ impl WorkspaceView {
                     self.sync_all_pane_attention(cx);
                 }
             }
-            DaemonUiEvent::PendingAsksSnapshot { asks, snapshot_seq } => {
+            DaemonUiEvent::PendingAsksSnapshot {
+                asks,
+                snapshot_seq,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 self.control_plane.apply_pending_asks(asks, snapshot_seq);
                 self.sync_all_pane_attention(cx);
             }
-            DaemonUiEvent::MthopPeersSnapshot { peers } => {
+            DaemonUiEvent::MthopPeersSnapshot {
+                peers,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 self.control_plane.apply_mthop_peers(peers);
             }
-            DaemonUiEvent::TimelineSnapshot { pane_id, events } => {
+            DaemonUiEvent::TimelineSnapshot {
+                pane_id,
+                events,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 self.control_plane.apply_timeline(pane_id, events);
             }
-            DaemonUiEvent::HookEventsSnapshot { events } => {
+            DaemonUiEvent::HookEventsSnapshot {
+                events,
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 self.control_plane.apply_hook_events(events);
             }
             DaemonUiEvent::ApprovalResolutionOutcome {
@@ -1833,7 +1878,11 @@ impl WorkspaceView {
                 kind,
                 reason,
                 event_seq,
+                connection_generation,
             } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
                 self.control_plane.on_approval_resolution_outcome(

@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::OnceLock;
 
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookEventSummary,
-    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TEXT_BYTES,
-    MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId, PaneStatus, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId, PaneStatus,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
 };
+use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
@@ -14,8 +16,8 @@ pub type AskPriority = PendingAskPriority;
 
 /// Maximum UTF-8 byte length stored for an interactive deny-reason draft in the Pending Asks Hub.
 ///
-/// Matches [`MAX_PROTOCOL_TEXT_BYTES`] (8 KiB) so normal text is never chopped mid-secret
-/// before daemon-side redaction runs.
+/// Matches [`MAX_PROTOCOL_TEXT_BYTES`] (8 KiB); drafts exceeding this limit are redacted before
+/// truncation so a secret spanning byte 8192 is never sliced into an unredacted prefix.
 pub const MAX_DENY_REASON_DRAFT_BYTES: usize = MAX_PROTOCOL_TEXT_BYTES;
 
 /// Default page limit requested when querying the daemon control-plane timeline.
@@ -77,9 +79,9 @@ impl PaneAttentionState {
 pub enum ResolutionFeedbackKind {
     /// Compare-and-swap resolution succeeded and reached the waiting requester.
     Applied,
-    /// Approval was already resolved, superseded, expired, or matched a stale digest.
+    /// Terminal outcome: approval was already resolved, superseded, or expired on the daemon.
     NotApplied,
-    /// Resolution failed before reaching the daemon or timed out.
+    /// Non-terminal RPC or validation failure (e.g. digest mismatch, transport error, or timeout).
     Failed,
 }
 
@@ -163,10 +165,21 @@ impl fmt::Debug for PendingAsksHubState {
 }
 
 impl PendingAsksHubState {
-    /// Replaces the deny-reason draft, clamping safely on a UTF-8 character boundary to
-    /// [`MAX_DENY_REASON_DRAFT_BYTES`].
+    /// Replaces the deny-reason draft, storing inputs up to [`MAX_DENY_REASON_DRAFT_BYTES`]
+    /// directly without regex overhead and redacting before truncating oversized (>8 KiB) pastes
+    /// so a secret spanning byte 8192 is never sliced into an unredacted prefix.
     pub fn set_deny_reason_draft(&mut self, draft: &str) {
-        self.deny_reason_draft = truncate_utf8(draft, MAX_DENY_REASON_DRAFT_BYTES).to_owned();
+        if draft.len() <= MAX_DENY_REASON_DRAFT_BYTES {
+            self.deny_reason_draft.clear();
+            self.deny_reason_draft.push_str(draft);
+            return;
+        }
+        self.deny_reason_draft = match oversized_draft_redactor() {
+            Some(redactor) => {
+                redactor.redact_and_sanitize(draft, true, MAX_DENY_REASON_DRAFT_BYTES)
+            }
+            None => String::new(),
+        };
     }
 
     /// Clears the deny-reason draft buffer.
@@ -178,6 +191,12 @@ impl PendingAsksHubState {
     pub fn clear_feedback(&mut self) {
         self.last_feedback = None;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedTombstone {
+    seq: u64,
+    applied: bool,
 }
 
 /// Pure-Rust, UI-agnostic mirror of the `termoth-daemon` M3 control plane.
@@ -201,9 +220,11 @@ pub struct ControlPlaneState {
     pub hook_events: Vec<HookEventSummary>,
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
     pub snapshot_generation: u64,
+    active_connection_generation: Option<u64>,
     latest_event_seq: u64,
+    last_snapshot_seq: Option<u64>,
     optimistic_approvals: BTreeMap<ApprovalId, (u64, PendingAskSummary)>,
-    resolved_tombstones: BTreeMap<ApprovalId, u64>,
+    resolved_tombstones: BTreeMap<ApprovalId, ResolvedTombstone>,
 }
 
 impl fmt::Debug for ControlPlaneState {
@@ -227,7 +248,12 @@ impl fmt::Debug for ControlPlaneState {
                 &self.optimistic_approvals.len(),
             )
             .field("resolved_tombstones_count", &self.resolved_tombstones.len())
+            .field(
+                "active_connection_generation",
+                &self.active_connection_generation,
+            )
             .field("latest_event_seq", &self.latest_event_seq)
+            .field("last_snapshot_seq", &self.last_snapshot_seq)
             .field("snapshot_generation", &self.snapshot_generation)
             .finish()
     }
@@ -247,12 +273,36 @@ pub fn is_ask_resolvable(ask: &PendingAskSummary) -> bool {
 }
 
 impl ControlPlaneState {
+    /// Resets all connection-scoped state for a newly established daemon connection stamped with
+    /// `generation`.
+    pub fn on_connected(&mut self, generation: u64) {
+        self.on_disconnected();
+        self.active_connection_generation = Some(generation);
+    }
+
+    /// Returns `true` when `generation` matches the active daemon connection.
+    ///
+    /// Events arriving while disconnected (`None`) or from a superseded connection generation
+    /// return `false` and must be dropped.
+    #[must_use]
+    pub const fn accepts_generation(&self, generation: u64) -> bool {
+        match self.active_connection_generation {
+            Some(active) => active == generation,
+            None => false,
+        }
+    }
+
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
     /// `snapshot_seq`, preserving daemon intra-tier ordering, blocking stale-snapshot
     /// resurrection of newer resolutions, merging newer optimistic asks without dropping
-    /// active in-flight CAS locks, and reconciling selection/inspect state.
+    /// active in-flight CAS locks, clamping incoming string bounds, and reconciling
+    /// selection/inspect state.
     pub fn apply_pending_asks(&mut self, asks: Vec<PendingAskSummary>, snapshot_seq: u64) {
         self.latest_event_seq = self.latest_event_seq.max(snapshot_seq);
+        self.last_snapshot_seq = Some(
+            self.last_snapshot_seq
+                .map_or(snapshot_seq, |prev| prev.max(snapshot_seq)),
+        );
 
         let snapshot_approval_ids: BTreeSet<ApprovalId> =
             asks.iter().filter_map(|ask| ask.approval_id).collect();
@@ -263,14 +313,13 @@ impl ControlPlaneState {
                 !ask.approval_id.is_some_and(|id| {
                     self.resolved_tombstones
                         .get(&id)
-                        .is_some_and(|&tomb_seq| tomb_seq > snapshot_seq)
+                        .is_some_and(|tomb| tomb.seq >= snapshot_seq)
                 })
             })
             .collect();
 
-        self.resolved_tombstones.retain(|id, &mut tomb_seq| {
-            tomb_seq > snapshot_seq || snapshot_approval_ids.contains(id)
-        });
+        self.resolved_tombstones
+            .retain(|id, tomb| tomb.seq > snapshot_seq || snapshot_approval_ids.contains(id));
 
         self.optimistic_approvals.retain(|id, (opt_seq, _)| {
             *opt_seq > snapshot_seq && !self.resolved_tombstones.contains_key(id)
@@ -285,7 +334,7 @@ impl ControlPlaneState {
         for (_, approval_id, opt_ask) in unseen_optimistic {
             let already_present = merged
                 .iter()
-                .any(|ask| ask.approval_id == Some(approval_id) || ask.ask_id == opt_ask.ask_id);
+                .any(|ask| ask.approval_id == Some(approval_id));
             if !already_present {
                 merged.push(opt_ask.clone());
             }
@@ -293,21 +342,31 @@ impl ControlPlaneState {
 
         sort_pending_asks(&mut merged);
         merged.truncate(MAX_PENDING_ASKS);
+        for ask in &mut merged {
+            bound_pending_ask_summary(ask);
+        }
         self.pending_asks = merged;
         self.bump_generation();
         self.reconcile_selection_only();
     }
 
     /// Replaces the discovered `mthop` peer list from an authoritative daemon snapshot,
-    /// capped to [`MAX_MTHOP_PEERS`].
+    /// capped to [`MAX_MTHOP_PEERS`] with bounded string lengths.
     pub fn apply_mthop_peers(&mut self, mut peers: Vec<MthopPeerSummary>) {
         peers.truncate(MAX_MTHOP_PEERS);
+        for peer in &mut peers {
+            truncate_string_in_place(&mut peer.name, MAX_PROTOCOL_TAG_BYTES);
+            if let Some(agent) = peer.agent.as_mut() {
+                truncate_string_in_place(agent, MAX_PROTOCOL_TAG_BYTES);
+            }
+        }
         self.mthop_peers = peers;
         self.bump_generation();
     }
 
     /// Applies a timeline snapshot if and only if `pane_filter` matches the currently active
-    /// [`Self::timeline_filter_pane`], retaining the newest [`MAX_TIMELINE_EVENTS`] entries.
+    /// [`Self::timeline_filter_pane`], retaining the newest [`MAX_TIMELINE_EVENTS`] entries
+    /// with bounded string lengths.
     pub fn apply_timeline(
         &mut self,
         pane_filter: Option<PaneId>,
@@ -320,14 +379,27 @@ impl ControlPlaneState {
             let excess = events.len() - MAX_TIMELINE_EVENTS;
             events.drain(..excess);
         }
+        for event in &mut events {
+            truncate_string_in_place(&mut event.event_id, MAX_PROTOCOL_TAG_BYTES);
+            truncate_string_in_place(&mut event.kind, MAX_PROTOCOL_TAG_BYTES);
+            truncate_string_in_place(&mut event.summary, MAX_PROTOCOL_TEXT_BYTES);
+        }
         self.timeline = events;
         self.bump_generation();
     }
 
     /// Replaces the persisted hook-events list from an authoritative daemon snapshot (newest
-    /// first), capped to [`MAX_HOOK_EVENTS`].
+    /// first), capped to [`MAX_HOOK_EVENTS`] with bounded string lengths.
     pub fn apply_hook_events(&mut self, mut events: Vec<HookEventSummary>) {
         events.truncate(MAX_HOOK_EVENTS);
+        for event in &mut events {
+            truncate_string_in_place(&mut event.hook_name, MAX_PROTOCOL_TAG_BYTES);
+            truncate_string_in_place(&mut event.agent_kind, MAX_PROTOCOL_TAG_BYTES);
+            truncate_string_in_place(&mut event.detail, MAX_PROTOCOL_TEXT_BYTES);
+            if let Some(outcome) = event.outcome.as_mut() {
+                truncate_string_in_place(outcome, MAX_PROTOCOL_TAG_BYTES);
+            }
+        }
         self.hook_events = events;
         self.bump_generation();
     }
@@ -348,11 +420,16 @@ impl ControlPlaneState {
     /// [`Self::pending_asks`] immediately (zero round-trip wait) using the daemon's canonical
     /// `approval-{id}` identifier and priority mapping so subsequent snapshots reconcile cleanly.
     ///
-    /// Returns `false` (without inserting or elevating attention) when `req.payload_sha256` is
-    /// all zeroes or `req.approval_id` was already resolved on this connection.
+    /// Returns `false` (without inserting or elevating attention) when `event_seq` has already
+    /// been superseded by an authoritative snapshot (`event_seq <= last_snapshot_seq`), when
+    /// `req.payload_sha256` is all zeroes, or when `req.approval_id` was already resolved on
+    /// this connection.
     pub fn on_approval_request(&mut self, req: &ApprovalRequest, event_seq: u64) -> bool {
         self.latest_event_seq = self.latest_event_seq.max(event_seq);
 
+        if self.last_snapshot_seq.is_some_and(|s| event_seq <= s) {
+            return false;
+        }
         if req.payload_sha256 == [0u8; 32] {
             return false;
         }
@@ -360,11 +437,10 @@ impl ControlPlaneState {
             return false;
         }
 
-        let ask_id = format!("approval-{}", req.approval_id.0);
         if let Some(existing) = self
             .pending_asks
             .iter()
-            .find(|ask| ask.approval_id == Some(req.approval_id) || ask.ask_id == ask_id)
+            .find(|ask| ask.approval_id == Some(req.approval_id))
             .cloned()
         {
             self.record_optimistic_approval(req.approval_id, event_seq, existing);
@@ -372,6 +448,8 @@ impl ControlPlaneState {
             self.bump_generation();
             return true;
         }
+
+        let ask_id = format!("approval-{}", req.approval_id.0);
 
         let priority = if req.risk_level == ApprovalRiskLevel::Critical {
             PendingAskPriority::P0Critical
@@ -455,6 +533,7 @@ impl ControlPlaneState {
             }
         };
 
+        self.bump_generation();
         Some(PendingResolutionRequest {
             approval_id,
             expected_payload_sha256,
@@ -467,8 +546,9 @@ impl ControlPlaneState {
     /// resolved, superseded, or expired.
     ///
     /// Always clears `approval_id` from [`Self::in_flight_resolutions`] so the UI never wedges.
-    /// When `applied` is `true`, removes matching ask(s) immediately and records a sequence
-    /// tombstone so older in-flight snapshots cannot resurrect the card.
+    /// Both `applied: true` and terminal `applied: false` outcomes remove matching ask(s)
+    /// immediately and record a sequence tombstone so older in-flight snapshots cannot resurrect
+    /// the card.
     pub fn on_approval_resolved(
         &mut self,
         approval_id: ApprovalId,
@@ -485,8 +565,8 @@ impl ControlPlaneState {
     }
 
     /// Reconciles local state when a client-initiated CAS `resolve_approval` RPC finishes,
-    /// distinguishing `Applied`, `NotApplied`, and transport/timeout `Failed` outcomes while
-    /// never overwriting an already-`Applied` banner for `approval_id`.
+    /// distinguishing terminal `Applied`/`NotApplied` outcomes from non-terminal `Failed`
+    /// outcomes while never overwriting an already-`Applied` banner for `approval_id`.
     pub fn on_approval_resolution_outcome(
         &mut self,
         approval_id: ApprovalId,
@@ -515,7 +595,10 @@ impl ControlPlaneState {
             .filter(|text| !text.is_empty())
             .map(|text| truncate_utf8(text, MAX_PROTOCOL_TEXT_BYTES).to_owned());
 
-        let already_applied = self.resolved_tombstones.contains_key(&approval_id)
+        let already_applied = self
+            .resolved_tombstones
+            .get(&approval_id)
+            .is_some_and(|tomb| tomb.applied)
             || self.asks_hub.last_feedback.as_ref().is_some_and(|fb| {
                 fb.approval_id == approval_id && fb.kind == ResolutionFeedbackKind::Applied
             });
@@ -526,7 +609,7 @@ impl ControlPlaneState {
                 self.pending_asks
                     .retain(|ask| ask.approval_id != Some(approval_id));
                 let tomb_seq = event_seq.unwrap_or(self.latest_event_seq);
-                self.record_resolved_tombstone(approval_id, tomb_seq);
+                self.record_resolved_tombstone(approval_id, tomb_seq, true);
 
                 let preserved_detail = self
                     .asks_hub
@@ -542,11 +625,35 @@ impl ControlPlaneState {
                     detail: bounded_reason.or(preserved_detail),
                 });
             }
-            ResolutionFeedbackKind::NotApplied | ResolutionFeedbackKind::Failed => {
+            ResolutionFeedbackKind::NotApplied => {
+                self.optimistic_approvals.remove(&approval_id);
+                self.pending_asks
+                    .retain(|ask| ask.approval_id != Some(approval_id));
+                let tomb_seq = event_seq.unwrap_or(self.latest_event_seq);
+                self.record_resolved_tombstone(approval_id, tomb_seq, false);
+
+                if !already_applied {
+                    let preserved_detail = self
+                        .asks_hub
+                        .last_feedback
+                        .as_ref()
+                        .filter(|fb| {
+                            fb.approval_id == approval_id
+                                && fb.kind == ResolutionFeedbackKind::NotApplied
+                        })
+                        .and_then(|fb| fb.detail.clone());
+                    self.asks_hub.last_feedback = Some(ResolutionFeedback {
+                        approval_id,
+                        kind: ResolutionFeedbackKind::NotApplied,
+                        detail: bounded_reason.or(preserved_detail),
+                    });
+                }
+            }
+            ResolutionFeedbackKind::Failed => {
                 if !already_applied {
                     self.asks_hub.last_feedback = Some(ResolutionFeedback {
                         approval_id,
-                        kind,
+                        kind: ResolutionFeedbackKind::Failed,
                         detail: bounded_reason,
                     });
                 }
@@ -558,7 +665,8 @@ impl ControlPlaneState {
     }
 
     /// Prunes pane-scoped `HookApproval` asks, optimistic entries, in-flight resolution locks,
-    /// and any active timeline filter targeting `pane_id` when a pane closes or restarts.
+    /// and any active timeline filter targeting `pane_id` when a pane closes or restarts,
+    /// tombstoning pruned approval IDs so an in-flight pre-close snapshot cannot flash them back.
     ///
     /// Returns `true` when [`Self::timeline_filter_pane`] was cleared to `None` so callers can
     /// trigger an unfiltered `list_timeline` refresh.
@@ -580,8 +688,10 @@ impl ControlPlaneState {
             }
             !matches_pane
         });
+        let tomb_seq = self.latest_event_seq;
         for approval_id in removed_approvals {
             self.in_flight_resolutions.remove(&approval_id);
+            self.record_resolved_tombstone(approval_id, tomb_seq, false);
         }
 
         let timeline_filter_cleared = if self.timeline_filter_pane == Some(pane_id) {
@@ -598,7 +708,8 @@ impl ControlPlaneState {
     }
 
     /// Clears all remote control-plane snapshots, optimistic/tombstone tracking, selection,
-    /// and in-flight CAS resolution locks when the daemon IPC connection drops or resets.
+    /// feedback banners, connection generation, and in-flight CAS resolution locks when the
+    /// daemon IPC connection drops or resets.
     pub fn on_disconnected(&mut self) {
         self.pending_asks.clear();
         self.optimistic_approvals.clear();
@@ -607,10 +718,13 @@ impl ControlPlaneState {
         self.timeline.clear();
         self.hook_events.clear();
         self.in_flight_resolutions.clear();
+        self.active_connection_generation = None;
         self.latest_event_seq = 0;
+        self.last_snapshot_seq = None;
         self.asks_hub.selected_ask_id = None;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
+        self.asks_hub.last_feedback = None;
         self.bump_generation();
     }
 
@@ -844,21 +958,24 @@ impl ControlPlaneState {
             .or_insert((event_seq, ask));
     }
 
-    fn record_resolved_tombstone(&mut self, approval_id: ApprovalId, seq: u64) {
+    fn record_resolved_tombstone(&mut self, approval_id: ApprovalId, seq: u64, applied: bool) {
         if !self.resolved_tombstones.contains_key(&approval_id)
             && self.resolved_tombstones.len() >= MAX_PENDING_ASKS
             && let Some(oldest_id) = self
                 .resolved_tombstones
                 .iter()
-                .min_by_key(|&(&id, &tomb_seq)| (tomb_seq, id))
+                .min_by_key(|&(&id, tomb)| (tomb.seq, id))
                 .map(|(&id, _)| id)
         {
             self.resolved_tombstones.remove(&oldest_id);
         }
         self.resolved_tombstones
             .entry(approval_id)
-            .and_modify(|existing| *existing = (*existing).max(seq))
-            .or_insert(seq);
+            .and_modify(|existing| {
+                existing.seq = existing.seq.max(seq);
+                existing.applied |= applied;
+            })
+            .or_insert(ResolvedTombstone { seq, applied });
     }
 
     fn reconcile_selection_only(&mut self) {
@@ -891,6 +1008,24 @@ fn sort_pending_asks(asks: &mut [PendingAskSummary]) {
     // preserving daemon-computed intra-tier ordering (P0/P1 oldest-first, P2 overdue/deadline-first,
     // P3 deterministic file/line order).
     asks.sort_by_key(|ask| ask.priority);
+}
+
+fn oversized_draft_redactor() -> Option<&'static Redactor> {
+    static REDACTOR: OnceLock<Option<Redactor>> = OnceLock::new();
+    REDACTOR.get_or_init(|| Redactor::new().ok()).as_ref()
+}
+
+fn bound_pending_ask_summary(ask: &mut PendingAskSummary) {
+    truncate_string_in_place(&mut ask.ask_id, MAX_PROTOCOL_TAG_BYTES);
+    truncate_string_in_place(&mut ask.title, MAX_PROTOCOL_TEXT_BYTES);
+    truncate_string_in_place(&mut ask.detail, MAX_PROTOCOL_TEXT_BYTES);
+}
+
+fn truncate_string_in_place(input: &mut String, max_bytes: usize) {
+    if input.len() > max_bytes {
+        let cut = input.floor_char_boundary(max_bytes);
+        input.truncate(cut);
+    }
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
@@ -1051,9 +1186,15 @@ mod tests {
     }
 
     #[test]
-    fn cas_resolution_guard_enforces_digest_preserves_applied_and_clears_disconnect()
+    fn cas_resolution_guard_enforces_digest_terminal_outcomes_and_generation_disconnect()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut state = ControlPlaneState::default();
+        assert!(!state.accepts_generation(1));
+        state.on_connected(7);
+        assert!(state.accepts_generation(7));
+        assert!(!state.accepts_generation(6));
+        assert!(!state.accepts_generation(0));
+
         let digest = sample_digest(0xab);
 
         let valid_p1 = make_ask(
@@ -1065,6 +1206,15 @@ mod tests {
             Some(digest),
             100,
         );
+        let valid_p1_second = make_ask(
+            "approval-45",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(PaneId(4)),
+            Some(ApprovalId(45)),
+            Some(sample_digest(0xcd)),
+            101,
+        );
         let missing_sha = make_ask(
             "approval-42",
             PendingAskPriority::P1Approval,
@@ -1072,7 +1222,7 @@ mod tests {
             Some(PaneId(4)),
             Some(ApprovalId(42)),
             None,
-            101,
+            102,
         );
         let zero_sha = make_ask(
             "approval-43",
@@ -1081,7 +1231,7 @@ mod tests {
             Some(PaneId(4)),
             Some(ApprovalId(43)),
             Some([0u8; 32]),
-            102,
+            103,
         );
         let p2_read_only = make_ask(
             "mthop-5",
@@ -1090,7 +1240,7 @@ mod tests {
             Some(PaneId(4)),
             None,
             None,
-            103,
+            104,
         );
         let p3_read_only = make_ask(
             "decision-9",
@@ -1099,15 +1249,23 @@ mod tests {
             None,
             None,
             None,
-            104,
+            105,
         );
 
         state.apply_pending_asks(
-            vec![valid_p1, missing_sha, zero_sha, p2_read_only, p3_read_only],
+            vec![
+                valid_p1.clone(),
+                valid_p1_second,
+                missing_sha,
+                zero_sha,
+                p2_read_only,
+                p3_read_only,
+            ],
             1,
         );
 
-        // Read-only asks and asks without a valid non-zero 32-byte digest are rejected.
+        // Read-only asks and asks without a valid non-zero 32-byte digest are rejected without bumping gen.
+        let gen_before_reject = state.snapshot_generation;
         for rejected in ["mthop-5", "decision-9", "approval-42", "approval-43"] {
             assert!(
                 state
@@ -1116,12 +1274,15 @@ mod tests {
             );
         }
         assert!(state.in_flight_resolutions.is_empty());
+        assert_eq!(state.snapshot_generation, gen_before_reject);
 
-        // Valid CAS ask succeeds once and blocks duplicate submission while in flight.
+        // Valid CAS ask succeeds once, bumps snapshot_generation, and blocks duplicates while in flight.
         state.asks_hub.set_deny_reason_draft("Needs manual check");
+        let gen_before_begin = state.snapshot_generation;
         let req = state
             .begin_resolution("approval-41", ApprovalDecision::Deny)
             .ok_or("expected valid CAS resolution request")?;
+        assert!(state.snapshot_generation > gen_before_begin);
         assert_eq!(req.approval_id, ApprovalId(41));
         assert_eq!(req.expected_payload_sha256, digest);
         assert_eq!(req.reason.as_deref(), Some("Needs manual check"));
@@ -1132,19 +1293,27 @@ mod tests {
                 .is_none()
         );
 
-        // `Failed` and `NotApplied` clear `in_flight_resolutions` and record exact kind.
+        // Non-terminal `Failed` clears `in_flight_resolutions` and RETAINS the ask for inspection/retry.
         state.on_approval_resolution_outcome(
             ApprovalId(41),
             ResolutionFeedbackKind::Failed,
-            Some("timeout".to_owned()),
+            Some("daemon RPC timed out".to_owned()),
             None,
         );
         assert!(!state.is_resolution_in_flight(ApprovalId(41)));
+        assert!(
+            state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(41)))
+        );
         assert_eq!(
             state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Failed)
         );
 
+        // Terminal `NotApplied` clears `in_flight_resolutions`, REMOVES the dead ask, and tombstones
+        // against stale snapshots so superseded/expired cards cannot resurrect.
         assert!(
             state
                 .begin_resolution("approval-41", ApprovalDecision::Approve)
@@ -1153,22 +1322,9 @@ mod tests {
         state.on_approval_resolved(
             ApprovalId(41),
             false,
-            Some("stale payload digest".to_owned()),
+            Some("superseded by terminal input".to_owned()),
             Some(2),
         );
-        assert!(!state.is_resolution_in_flight(ApprovalId(41)));
-        assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
-            Some(ResolutionFeedbackKind::NotApplied)
-        );
-
-        // `Applied` removes the ask, and a late `Failed`/`NotApplied` RPC timeout never overwrites it.
-        assert!(
-            state
-                .begin_resolution("approval-41", ApprovalDecision::Approve)
-                .is_some()
-        );
-        state.on_approval_resolved(ApprovalId(41), true, None, Some(3));
         assert!(!state.is_resolution_in_flight(ApprovalId(41)));
         assert!(
             !state
@@ -1178,11 +1334,56 @@ mod tests {
         );
         assert_eq!(
             state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            Some(ResolutionFeedbackKind::NotApplied)
+        );
+        state.apply_pending_asks(vec![valid_p1], 1);
+        assert!(
+            !state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(41)))
+        );
+
+        // `Applied` removes the ask, and a late `Failed`/`NotApplied` RPC outcome never overwrites it.
+        let valid_p1_second_again = make_ask(
+            "approval-45",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(PaneId(4)),
+            Some(ApprovalId(45)),
+            Some(sample_digest(0xcd)),
+            101,
+        );
+        let p2_keep = make_ask(
+            "mthop-5",
+            PendingAskPriority::P2Reply,
+            PendingAskSource::MthopMessage,
+            Some(PaneId(4)),
+            None,
+            None,
+            104,
+        );
+        state.apply_pending_asks(vec![valid_p1_second_again, p2_keep], 2);
+        assert!(
+            state
+                .begin_resolution("approval-45", ApprovalDecision::Approve)
+                .is_some()
+        );
+        state.on_approval_resolved(ApprovalId(45), true, None, Some(3));
+        assert!(!state.is_resolution_in_flight(ApprovalId(45)));
+        assert!(
+            !state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(45)))
+        );
+        assert_eq!(
+            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Applied)
         );
 
         state.on_approval_resolution_outcome(
-            ApprovalId(41),
+            ApprovalId(45),
             ResolutionFeedbackKind::Failed,
             Some("late rpc timeout".to_owned()),
             None,
@@ -1191,8 +1392,18 @@ mod tests {
             state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Applied)
         );
+        state.on_approval_resolution_outcome(
+            ApprovalId(45),
+            ResolutionFeedbackKind::NotApplied,
+            Some("duplicate".to_owned()),
+            Some(4),
+        );
+        assert_eq!(
+            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            Some(ResolutionFeedbackKind::Applied)
+        );
 
-        // `on_disconnected` clears all stale snapshots, selection, inspect, in-flight, and bumps gen.
+        // `on_disconnected` clears snapshots, feedback, connection generation, snapshot seq, and in-flight.
         state.apply_mthop_peers(vec![MthopPeerSummary {
             name: "peer-1".to_owned(),
             agent: None,
@@ -1235,7 +1446,7 @@ mod tests {
             risk_level: ApprovalRiskLevel::Elevated,
             reason: String::new(),
         };
-        assert!(state.on_approval_request(&active_req, 4));
+        assert!(state.on_approval_request(&active_req, 5));
         assert!(
             state
                 .begin_resolution("approval-44", ApprovalDecision::Approve)
@@ -1253,6 +1464,10 @@ mod tests {
         assert!(state.in_flight_resolutions.is_empty());
         assert_eq!(state.asks_hub.selected_ask_id, None);
         assert_eq!(state.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.asks_hub.last_feedback, None);
+        assert_eq!(state.last_snapshot_seq, None);
+        assert_eq!(state.active_connection_generation, None);
+        assert!(!state.accepts_generation(7));
         assert!(state.snapshot_generation > gen_before);
 
         Ok(())
@@ -1334,6 +1549,40 @@ mod tests {
         state.apply_pending_asks(Vec::new(), 3);
         assert!(state.resolved_tombstones.is_empty());
 
+        // Late ApprovalRequest with event_seq <= last_snapshot_seq is ignored after tombstone pruning
+        // so a delayed push can never resurrect a resolved ask.
+        assert!(!state.on_approval_request(&req, 3));
+        assert!(!state.on_approval_request(&req, 2));
+        assert!(state.pending_asks.is_empty());
+
+        // Matching in on_approval_request is strictly by approval_id (never by ask_id string alone).
+        let colliding_p2 = make_ask(
+            "approval-61",
+            PendingAskPriority::P2Reply,
+            PendingAskSource::MthopMessage,
+            Some(pane_id),
+            None,
+            None,
+            250,
+        );
+        state.apply_pending_asks(vec![colliding_p2], 4);
+        let real_req = ApprovalRequest {
+            approval_id: ApprovalId(61),
+            pane_id,
+            summary: "Real approval".to_owned(),
+            redacted_command: "cargo test".to_owned(),
+            payload_sha256: sample_digest(0x61),
+            risk_level: ApprovalRiskLevel::Elevated,
+            reason: String::new(),
+        };
+        assert!(state.on_approval_request(&real_req, 5));
+        assert!(
+            state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(61)))
+        );
+
         Ok(())
     }
 
@@ -1370,7 +1619,14 @@ mod tests {
             None,
             120,
         );
-        state.apply_pending_asks(vec![ask_closed, ask_surviving, p2_mthop_same_pane], 1);
+        state.apply_pending_asks(
+            vec![
+                ask_closed.clone(),
+                ask_surviving.clone(),
+                p2_mthop_same_pane.clone(),
+            ],
+            1,
+        );
         assert!(
             state
                 .begin_resolution("approval-70", ApprovalDecision::Approve)
@@ -1404,6 +1660,25 @@ mod tests {
             .map(|a| a.ask_id.as_str())
             .collect();
         assert_eq!(remaining_ids, vec!["approval-71", "mthop-7"]);
+
+        // An in-flight pre-close snapshot containing approval-70 cannot briefly flash it back.
+        state.apply_pending_asks(
+            vec![
+                ask_closed,
+                ask_surviving.clone(),
+                p2_mthop_same_pane.clone(),
+            ],
+            1,
+        );
+        assert!(
+            !state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(70)))
+        );
+        // Post-close snapshot without approval-70 prunes the tombstone cleanly.
+        state.apply_pending_asks(vec![ask_surviving, p2_mthop_same_pane], 1);
+        assert!(state.resolved_tombstones.is_empty());
     }
 
     #[test]
@@ -1613,6 +1888,105 @@ mod tests {
 
         assert!(hub_debug.contains("deny_reason_draft_len:"));
         assert!(req_debug.contains("expected_payload_sha256_len: 32"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_deny_draft_redacts_spanning_secret_and_snapshots_clamp_string_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = ControlPlaneState::default();
+
+        // Normal drafts (<= 8 KiB) are stored verbatim without regex overhead.
+        state.asks_hub.set_deny_reason_draft("Needs confirmation");
+        assert_eq!(state.asks_hub.deny_reason_draft, "Needs confirmation");
+
+        // Oversized (> 8 KiB) paste with a secret spanning byte 8192 is redacted before truncation.
+        let synthetic_key = ["AKIA", "0123456789ABCDEF"].concat();
+        let prefix = format!("{} ", "x".repeat(MAX_PROTOCOL_TEXT_BYTES - 11));
+        let oversized = format!("{prefix}{synthetic_key} tail");
+        assert!(oversized.len() > MAX_PROTOCOL_TEXT_BYTES);
+        state.asks_hub.set_deny_reason_draft(&oversized);
+        let key_prefix = synthetic_key.get(..10).ok_or("missing synthetic prefix")?;
+        assert!(state.asks_hub.deny_reason_draft.len() <= MAX_PROTOCOL_TEXT_BYTES);
+        assert!(!state.asks_hub.deny_reason_draft.contains(&synthetic_key));
+        assert!(!state.asks_hub.deny_reason_draft.contains(key_prefix));
+        assert!(state.asks_hub.deny_reason_draft.contains("[REDACTED:"));
+
+        // Client-side byte bounds clamp oversized incoming snapshot strings.
+        let long_tag = "t".repeat(MAX_PROTOCOL_TAG_BYTES + 32);
+        let long_text = "z".repeat(MAX_PROTOCOL_TEXT_BYTES + 64);
+        state.apply_pending_asks(
+            vec![PendingAskSummary {
+                ask_id: long_tag.clone(),
+                priority: PendingAskPriority::P2Reply,
+                source: PendingAskSource::MthopMessage,
+                pane_id: None,
+                approval_id: None,
+                payload_sha256: None,
+                title: long_text.clone(),
+                detail: long_text.clone(),
+                risk_level: ApprovalRiskLevel::Normal,
+                created_at_ms: 1,
+            }],
+            1,
+        );
+        let ask = state.pending_asks.first().ok_or("expected bounded ask")?;
+        assert_eq!(ask.ask_id.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(ask.title.len(), MAX_PROTOCOL_TEXT_BYTES);
+        assert_eq!(ask.detail.len(), MAX_PROTOCOL_TEXT_BYTES);
+
+        state.apply_mthop_peers(vec![MthopPeerSummary {
+            name: long_tag.clone(),
+            agent: Some(long_tag.clone()),
+            status: MthopPeerStatus::Online,
+            pending_messages: 0,
+            needs_reply_count: 0,
+            last_used_at_ms: 1,
+        }]);
+        let peer = state.mthop_peers.first().ok_or("expected bounded peer")?;
+        assert_eq!(peer.name.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(
+            peer.agent.as_deref().map(str::len),
+            Some(MAX_PROTOCOL_TAG_BYTES)
+        );
+
+        state.apply_timeline(
+            None,
+            vec![TimelineEventSummary {
+                event_id: long_tag.clone(),
+                pane_id: None,
+                actor: TimelineActor::Claude,
+                kind: long_tag.clone(),
+                summary: long_text.clone(),
+                diff_origin: None,
+                timestamp_ms: 1,
+            }],
+        );
+        let tl = state.timeline.first().ok_or("expected bounded timeline")?;
+        assert_eq!(tl.event_id.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(tl.kind.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(tl.summary.len(), MAX_PROTOCOL_TEXT_BYTES);
+
+        state.apply_hook_events(vec![HookEventSummary {
+            hook_event_id: 1,
+            pane_id: None,
+            hook_name: long_tag.clone(),
+            agent_kind: long_tag.clone(),
+            detail: long_text,
+            outcome: Some(long_tag),
+            exit_code: Some(0),
+            duration_ms: Some(1),
+            created_at_ms: 1,
+        }]);
+        let hook = state.hook_events.first().ok_or("expected bounded hook")?;
+        assert_eq!(hook.hook_name.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(hook.agent_kind.len(), MAX_PROTOCOL_TAG_BYTES);
+        assert_eq!(hook.detail.len(), MAX_PROTOCOL_TEXT_BYTES);
+        assert_eq!(
+            hook.outcome.as_deref().map(str::len),
+            Some(MAX_PROTOCOL_TAG_BYTES)
+        );
 
         Ok(())
     }
