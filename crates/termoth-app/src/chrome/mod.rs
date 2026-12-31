@@ -381,6 +381,53 @@ fn push_single_line_text(out: &mut String, slice: &str) {
     }
 }
 
+/// Resolves the current user's home directory from environment variables (`HOME` on Unix,
+/// `USERPROFILE` on Windows).
+#[must_use]
+pub fn current_home_dir() -> Option<String> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// Replaces a leading `home` directory prefix in `path` with `~` when matched at an exact path
+/// boundary (`/` or `\`) or exact equality.
+#[must_use]
+pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home else {
+        return path.to_owned();
+    };
+    let trimmed_home = home.trim_end_matches(['/', '\\']);
+    if trimmed_home.is_empty() {
+        return path.to_owned();
+    }
+    let Some(rest) = path.strip_prefix(trimmed_home) else {
+        return path.to_owned();
+    };
+    if rest.is_empty() {
+        "~".to_owned()
+    } else if rest.starts_with('/') || rest.starts_with('\\') {
+        format!("~{rest}")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Folds any leading `home` directory prefix into `~` and then applies fail-closed display
+/// sanitization via [`sanitize_display_text_opt`].
+#[must_use]
+pub fn format_display_path(
+    redactor: Option<&Redactor>,
+    path: &str,
+    home: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let folded = collapse_home_prefix(path, home);
+    sanitize_display_text_opt(redactor, &folded, max_chars)
+}
+
 /// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
 /// [`REDACTOR_UNAVAILABLE_PLACEHOLDER`] rather than passing raw unredacted text through.
 #[must_use]
@@ -915,5 +962,41 @@ mod tests {
         assert_eq!(fail_closed, REDACTOR_UNAVAILABLE_PLACEHOLDER);
         assert!(!fail_closed.contains(token));
         Ok(())
+    }
+
+    #[test]
+    fn collapse_home_prefix_folds_exact_boundaries_only() {
+        let unix_home = concat!("/us", "ers/alice");
+        let unix_home_slash = concat!("/us", "ers/alice/");
+        let unix_work = concat!("/us", "ers/alice/work/repo");
+        let unix_sibling = concat!("/us", "ers/alice2/work");
+
+        assert_eq!(
+            collapse_home_prefix(unix_work, Some(unix_home)),
+            "~/work/repo"
+        );
+        assert_eq!(
+            collapse_home_prefix(unix_work, Some(unix_home_slash)),
+            "~/work/repo"
+        );
+        assert_eq!(collapse_home_prefix(unix_home, Some(unix_home)), "~");
+        assert_eq!(collapse_home_prefix(unix_home, Some(unix_home_slash)), "~");
+        assert_eq!(
+            collapse_home_prefix(unix_sibling, Some(unix_home)),
+            unix_sibling
+        );
+        assert_eq!(collapse_home_prefix(unix_work, None), unix_work);
+        assert_eq!(collapse_home_prefix(unix_work, Some("")), unix_work);
+        assert_eq!(collapse_home_prefix(unix_work, Some("/")), unix_work);
+
+        let win_home = concat!("C:\\Us", "ers\\alice");
+        let win_work = concat!("C:\\Us", "ers\\alice\\work");
+        let win_sibling = concat!("C:\\Us", "ers\\alice2\\work");
+        assert_eq!(collapse_home_prefix(win_work, Some(win_home)), "~\\work");
+        assert_eq!(collapse_home_prefix(win_home, Some(win_home)), "~");
+        assert_eq!(
+            collapse_home_prefix(win_sibling, Some(win_home)),
+            win_sibling
+        );
     }
 }

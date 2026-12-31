@@ -5,11 +5,13 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use termoth_protocol::PaneStatus;
+use termoth_redact::Redactor;
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    SanitizedGitSummary, UiAction, footer_font, format_pane_status_label, format_primary_shortcut,
-    keycap_badge, mono_metric_font, pane_status_to_cursor_state, status_dot,
+    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, footer_font, format_display_path,
+    format_pane_status_label, format_primary_shortcut, keycap_badge, mono_metric_font,
+    pane_status_to_cursor_state, status_dot,
 };
 
 /// Daemon link state rendered on the left side of the status footer.
@@ -44,9 +46,25 @@ impl std::fmt::Debug for FooterActions {
     }
 }
 
+/// Formats a footer working-directory string by folding any leading home directory prefix into
+/// `~` BEFORE fail-closed redaction and single-line display sanitization.
+#[must_use]
+pub fn format_footer_cwd(
+    redactor: Option<&Redactor>,
+    path: &str,
+    home: Option<&str>,
+) -> SharedString {
+    SharedString::from(format_display_path(
+        redactor,
+        path,
+        home,
+        DEFAULT_MAX_DISPLAY_CHARS,
+    ))
+}
+
 /// Renders the `26px` Termoth status footer (`#1c1d1f`, `1px` top border, `tabular-nums` live
-/// metrics, daemon status, redacted CWD, sanitized git branch + dirty counts, pane dimensions,
-/// attention state, and `⌘K` / `Ctrl+Shift+K` shortcut hint).
+/// metrics, daemon status, home-folded redacted CWD, sanitized git branch + dirty counts, pane
+/// dimensions, attention state, and `⌘K` / `Ctrl+Shift+K` shortcut hint).
 #[must_use]
 pub fn render_footer(
     theme: &TermothTheme,

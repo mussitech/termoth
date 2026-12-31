@@ -6,8 +6,9 @@
 //! - [`TermothTheme`]: complete GPUI theme conversion over all 12 official dark
 //!   palette tokens, 4 cursor attention states, tonal elevation top-rim speculars,
 //!   opaque overlay shadow stacks, chrome geometry, and reduced-motion timings.
-//! - [`fonts`]: 8 embedded static TTF faces (`Figtree` v2.0.3 + `JetBrains Mono`
-//!   v2.304, SIL OFL 1.1) with [`load_bundled_fonts`].
+//! - [`fonts`]: 9 embedded static TTF faces (`Figtree` v2.0.3 + `JetBrains Mono`
+//!   v2.304, SIL OFL 1.1; `Symbols Nerd Font Mono` v3.5.1, MIT) with
+//!   [`load_bundled_fonts`] and ordered Nerd Font/symbol fallbacks.
 //! - [`layout`]: pure-Rust binary split tree and workspace/project/tab state
 //!   machine with geometric pane layout and directional focus navigation.
 //! - [`viewport`]: thin [`TerminalViewport`] mirror over `termoth-vt` deltas with
@@ -28,13 +29,14 @@ pub mod theme;
 pub mod viewport;
 
 pub use canvas::{
-    DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES, TerminalCanvas, TerminalCanvasEvent,
-    TerminalGridElement, TerminalGridPrepaintState,
+    CANVAS_PADDING_X, CANVAS_PADDING_Y, DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES,
+    TerminalCanvas, TerminalCanvasEvent, TerminalGridElement, TerminalGridPrepaintState,
 };
 pub use fonts::{
-    BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY, ShapedGlyph,
-    ShapedRun, UI_FONT_FAMILY, bundled_font_blobs, load_bundled_fonts, mono_font, shape_mono_run,
-    tabular_nums_features, ui_font,
+    BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY,
+    NERD_SYMBOLS_FONT_FAMILY, ShapedGlyph, ShapedRun, UI_FONT_FAMILY, bundled_font_blobs,
+    load_bundled_fonts, mono_font, mono_font_fallbacks, shape_mono_run, tabular_nums_features,
+    ui_font,
 };
 pub use layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutError, LayoutRect, MAX_SPLIT_DEPTH,

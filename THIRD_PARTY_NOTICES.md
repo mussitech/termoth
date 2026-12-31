@@ -22,6 +22,13 @@ Termoth builds upon the following open-source projects and typefaces. All respec
 - **Upstream:** <https://github.com/JetBrains/JetBrainsMono>
 - **Role in Termoth:** Monospace typeface for the terminal grid, keyboard shortcuts, hashes, timestamps, and tabular metrics.
 
+## `Symbols Nerd Font Mono` (`NerdFontsSymbolsOnly`)
+
+- **License:** MIT License — full text in [`assets/fonts/nerd-symbols/LICENSE`](./assets/fonts/nerd-symbols/LICENSE) (bundles unmodified permissive icon glyphs from upstream sets under MIT, Apache-2.0, SIL OFL-1.1, CC-BY-4.0 — including Microsoft Codicons and Font Awesome Free — and The Unlicense)
+- **Version:** `v3.5.1` (bundled static TTF: `SymbolsNerdFontMono-Regular.ttf`)
+- **Upstream:** <https://github.com/ryanoasis/nerd-fonts>
+- **Role in Termoth:** Monospace Nerd Font symbol fallback typeface for terminal prompt glyphs, git indicators, and CLI icons.
+
 ## `gpui`
 
 - **License:** Apache License 2.0

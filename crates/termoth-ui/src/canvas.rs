@@ -44,11 +44,26 @@ const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = Typography::DEFAULT.terminal_default.l
 const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
 const MAX_TERMINAL_FONT_SIZE: f32 = 48.0;
 
-const GRID_PAD_LEFT: f32 = 8.0;
-const GRID_PAD_RIGHT: f32 = 6.0;
-const GRID_PAD_TOP: f32 = 4.0;
-const GRID_PAD_BOTTOM: f32 = 4.0;
-const RAIL_LEFT_INSET: f32 = 2.0;
+/// Horizontal inner padding in logical pixels on each side of the terminal grid.
+pub const CANVAS_PADDING_X: f32 = 14.0;
+
+/// Vertical inner padding in logical pixels on the top and bottom of the terminal grid.
+pub const CANVAS_PADDING_Y: f32 = 10.0;
+
+const RAIL_LEFT_INSET: f32 = 4.0;
+
+fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        bounds.origin.x + px(CANVAS_PADDING_X),
+        bounds.origin.y + px(CANVAS_PADDING_Y),
+    )
+}
+
+fn grid_size(bounds: Bounds<Pixels>) -> Size<Pixels> {
+    let avail_w = (bounds.size.width.as_f32() - CANVAS_PADDING_X * 2.0).max(0.0);
+    let avail_h = (bounds.size.height.as_f32() - CANVAS_PADDING_Y * 2.0).max(0.0);
+    size(px(avail_w), px(avail_h))
+}
 
 const MAX_SCROLL_LINES_PER_EVENT: i32 = 256;
 const MAX_SCROLL_LINES_F32: f32 = MAX_SCROLL_LINES_PER_EVENT as f32;
@@ -547,8 +562,9 @@ impl TerminalCanvas {
             return None;
         }
 
-        let rel_x = (pos_x - (bounds.origin.x.as_f32() + GRID_PAD_LEFT)).max(0.0);
-        let rel_y = (pos_y - (bounds.origin.y.as_f32() + GRID_PAD_TOP)).max(0.0);
+        let origin = grid_origin(bounds);
+        let rel_x = (pos_x - origin.x.as_f32()).max(0.0);
+        let rel_y = (pos_y - origin.y.as_f32()).max(0.0);
         if !rel_x.is_finite() || !rel_y.is_finite() {
             return None;
         }
@@ -932,10 +948,9 @@ impl EntityInputHandler for TerminalCanvas {
         } else {
             cursor.col
         };
-        let x =
-            element_bounds.origin.x + px(GRID_PAD_LEFT + f32::from(cursor_col) * cell_w.as_f32());
-        let y =
-            element_bounds.origin.y + px(GRID_PAD_TOP + f32::from(cursor.row) * cell_h.as_f32());
+        let origin = grid_origin(element_bounds);
+        let x = origin.x + px(f32::from(cursor_col) * cell_w.as_f32());
+        let y = origin.y + px(f32::from(cursor.row) * cell_h.as_f32());
         let width_cells = self
             .ime_marked_text
             .as_deref()
@@ -1136,10 +1151,7 @@ impl Element for TerminalGridElement {
 
         let metrics = GridPaintMetrics {
             canvas_bounds: bounds,
-            grid_origin: point(
-                bounds.origin.x + px(GRID_PAD_LEFT),
-                bounds.origin.y + px(GRID_PAD_TOP),
-            ),
+            grid_origin: grid_origin(bounds),
             cell_w: prepaint.cell_size.width,
             line_h: prepaint.cell_size.height,
             font_size: prepaint.font_size,
@@ -1320,8 +1332,9 @@ fn compute_terminal_size(bounds: Bounds<Pixels>, cell_size: Size<Pixels>) -> Opt
         return None;
     }
 
-    let grid_w = (raw_w - GRID_PAD_LEFT - GRID_PAD_RIGHT).max(0.0);
-    let grid_h = (raw_h - GRID_PAD_TOP - GRID_PAD_BOTTOM).max(0.0);
+    let available = grid_size(bounds);
+    let grid_w = available.width.as_f32();
+    let grid_h = available.height.as_f32();
     if !grid_w.is_finite() || !grid_h.is_finite() || grid_w < cell_w || grid_h < cell_h {
         return None;
     }
