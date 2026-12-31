@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, AppContext as _, BoxShadow, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
+    div, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -10,12 +11,13 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::drag_preview::{
-    DragPreviewView, DragSurface, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
-    MAX_WORKSPACE_DRAG_PREVIEW_TABS,
+    DragPreviewView, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
+    MAX_WORKSPACE_DRAG_PREVIEW_TABS, is_in_center_drop_band,
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
-    UiCallback2, UiCallback3, caption_font, mono_metric_font, render_inline_rename_input,
+    UiCallback2, UiCallback3, blend_hsla, caption_font, chrome_hairline,
+    default_workspace_card_surface, mono_metric_font, overlay_hairline, render_inline_rename_input,
     session_badge_with_status, session_glyph_with_status, ui_body_font, ui_label_font,
     ui_semibold_font,
 };
@@ -142,11 +144,15 @@ pub fn render_sidebar(
         px(64.0)
     };
 
-    // Single `+ Workspace` trigger cleanly placed in the WORKSPACES header row (no duplicate footer button).
+    // Compact `WORKSPACES` header hosting a quick `+` terminal trigger and `+ Workspace` button.
+    let on_quick_term_header = Rc::clone(&actions.on_quick_terminal);
     let on_new_ws_header = Rc::clone(&actions.on_new_workspace);
+    let on_dismiss_quick_btn = Rc::clone(&actions.on_dismiss_rename);
     let on_dismiss_header_btn = Rc::clone(&actions.on_dismiss_rename);
-    let header_hover_bg = theme.colors.linha.alpha(0.45);
+    let header_btn_bg = theme.colors.papel.alpha(0.05);
+    let header_hover_bg = theme.colors.papel.alpha(0.10);
     let header_hover_fg = theme.colors.papel;
+    let header_btn_border = chrome_hairline(theme);
     let header = div()
         .w_full()
         .flex_shrink_0()
@@ -168,34 +174,70 @@ pub fn render_sidebar(
         )
         .child(
             div()
-                .id("sidebar-header-new-ws")
-                .h(px(22.0))
-                .px(px(8.0))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
-                .gap(px(3.0))
-                .rounded(theme.geometry.radius_compact)
-                .bg(theme.colors.grafite)
-                .border_1()
-                .border_color(theme.colors.linha.alpha(0.8))
-                .font(cap_font.clone())
-                .text_size(cap_size)
-                .line_height(cap_lh)
-                .text_color(theme.colors.texto)
-                .cursor_pointer()
-                .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_dismiss_header_btn(window, cx);
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_new_ws_header(window, cx);
-                })
-                .child("+ Workspace"),
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("sidebar-header-quick-terminal")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(header_btn_bg)
+                        .border_1()
+                        .border_color(header_btn_border)
+                        .text_size(px(14.0))
+                        .line_height(px(14.0))
+                        .text_color(theme.colors.texto)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_quick_btn(window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_quick_term_header(window, cx);
+                        })
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .id("sidebar-header-new-ws")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(header_btn_bg)
+                        .border_1()
+                        .border_color(header_btn_border)
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.texto)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_header_btn(window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_new_ws_header(window, cx);
+                        })
+                        .child("+ Workspace"),
+                ),
         );
 
     let on_quick_term_bg = Rc::clone(&actions.on_quick_terminal);
@@ -285,18 +327,36 @@ pub fn render_sidebar(
         let on_hover_project = Rc::clone(&actions.on_hover_project);
         let on_dismiss_card = Rc::clone(&actions.on_dismiss_rename);
 
+        let is_default_color = project.color == WorkspaceColor::Default;
+        let card_surface = if is_default_color {
+            default_workspace_card_surface()
+        } else {
+            card_colors.card_bg
+        };
+        let active_tab_surface = if is_default_color {
+            blend_hsla(card_surface, theme.colors.papel, 0.07)
+        } else {
+            card_colors.tab_active_bg
+        };
+
         let border_color = if is_dragged_ws {
             theme.colors.luz.alpha(0.55)
+        } else if is_default_color {
+            if project.active {
+                theme.colors.papel.alpha(0.11)
+            } else {
+                theme.colors.papel.alpha(0.07)
+            }
         } else if project.active {
-            card_colors.swatch.alpha(0.55)
+            card_colors.swatch.alpha(0.32)
         } else {
-            card_colors.card_border
+            card_colors.card_border.alpha(0.65)
         };
 
         let card_bg = if is_dragged_ws {
             theme.colors.noite.alpha(0.45)
         } else {
-            card_colors.card_bg
+            card_surface
         };
 
         let mut card = div()
@@ -306,8 +366,8 @@ pub fn render_sidebar(
             )))
             .w_full()
             .flex_shrink_0()
-            .p(px(8.0))
-            .rounded(px(10.0))
+            .p(px(6.0))
+            .rounded(px(12.0))
             .bg(card_bg)
             .border_1()
             .border_color(border_color)
@@ -350,7 +410,9 @@ pub fn render_sidebar(
             });
 
         if project.active && !is_dragged_ws {
-            card = card.shadow(theme.chrome_shadows());
+            card = card.shadow(vec![
+                BoxShadow::new(px(0.0), px(1.0), theme.colors.papel.alpha(0.06)).inset(),
+            ]);
         }
 
         let mut card_content = div().w_full().flex().flex_col().gap(px(5.0));
@@ -358,31 +420,33 @@ pub fn render_sidebar(
             card_content = card_content.opacity(0.22);
         }
 
-        // Card header: collapse chevron, editable workspace name + tab count, fixed-width hover ⋮ + ×.
+        // Card header: collapse chevron, editable workspace name + tab count, fixed-width `+ ⋮ ×`.
         let on_toggle_collapse = Rc::clone(&actions.on_toggle_collapse_project);
         let on_select_project = Rc::clone(&actions.on_select_project);
         let on_start_rename_ws = Rc::clone(&actions.on_start_rename_workspace);
+        let on_new_tab_ws = Rc::clone(&actions.on_new_tab_in_project);
         let on_open_ws_menu_btn = Rc::clone(&actions.on_open_workspace_menu);
         let on_open_ws_menu_ctx = Rc::clone(&actions.on_open_workspace_menu);
         let on_close_ws = Rc::clone(&actions.on_close_project);
         let on_dismiss_chevron = Rc::clone(&actions.on_dismiss_rename);
         let on_drag_enter_header = Rc::clone(&actions.on_drag_enter_card);
-        let icon_hover_bg = theme.colors.linha.alpha(0.5);
+        let icon_hover_bg = theme.colors.papel.alpha(0.10);
         let icon_hover_fg = theme.colors.papel;
-        let close_hover_bg = theme.colors.erro.alpha(0.24);
+        let close_hover_bg = theme.colors.erro.alpha(0.22);
+        let close_hover_fg = theme.colors.erro;
 
         let chevron_btn = div()
             .id(SharedString::from(format!(
                 "sidebar-ws-collapse-{}",
                 project_id.0
             )))
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(20.0))
+            .h(px(20.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(5.0))
             .text_size(px(12.0))
             .text_color(theme.colors.apagado)
             .cursor_pointer()
@@ -434,6 +498,7 @@ pub fn render_sidebar(
             .min_w(px(0.0))
             .flex()
             .flex_col()
+            .gap(px(1.0))
             .child(title_top_line)
             .child(
                 div()
@@ -447,32 +512,55 @@ pub fn render_sidebar(
                     .child(tab_count_label),
             );
 
-        // Fixed-width zero-CLS header action slot: interactive buttons mount only while hovered.
-        let header_actions = if project.hovered && !is_dragged_ws {
-            let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
-            let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
-            div()
-                .w(px(38.0))
-                .h(px(18.0))
+        // Fixed-width zero-CLS header action slot (`+ ⋮ ×`):
+        // - `+` stays subtly visible at 50% opacity (brightening to 100% on hover) for 1-click new terminal.
+        // - `⋮` and `×` appear on card hover inside reserved `20×20px` slots (0px layout shift).
+        let header_actions = if !is_dragged_ws {
+            let on_dismiss_ws_new_tab = Rc::clone(&actions.on_dismiss_rename);
+            let add_btn = div()
+                .id(SharedString::from(format!(
+                    "sidebar-ws-new-tab-{}",
+                    project_id.0
+                )))
+                .w(px(20.0))
+                .h(px(20.0))
                 .flex_shrink_0()
                 .flex()
-                .flex_row()
                 .items_center()
-                .justify_end()
-                .gap(px(2.0))
-                .child(
+                .justify_center()
+                .rounded(px(5.0))
+                .text_size(px(14.0))
+                .line_height(px(14.0))
+                .text_color(theme.colors.papel)
+                .opacity(if project.hovered { 0.85 } else { 0.50 })
+                .cursor_pointer()
+                .hover(move |s| s.opacity(1.0).bg(icon_hover_bg).text_color(icon_hover_fg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss_ws_new_tab(window, cx);
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_new_tab_ws(project_id, window, cx);
+                })
+                .child("+");
+
+            let (menu_slot, close_slot) = if project.hovered {
+                let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
+                let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
+                (
                     div()
                         .id(SharedString::from(format!(
                             "sidebar-ws-menu-{}",
                             project_id.0
                         )))
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(theme.geometry.radius_compact)
+                        .rounded(px(5.0))
                         .text_size(px(12.0))
                         .text_color(theme.colors.apagado)
                         .cursor_pointer()
@@ -485,25 +573,24 @@ pub fn render_sidebar(
                             cx.stop_propagation();
                             on_open_ws_menu_btn(project_id, ev.position(), window, cx);
                         })
-                        .child("⋮"),
-                )
-                .child(
+                        .child("⋮")
+                        .into_any_element(),
                     div()
                         .id(SharedString::from(format!(
                             "sidebar-ws-close-{}",
                             project_id.0
                         )))
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(theme.geometry.radius_compact)
-                        .text_size(px(12.0))
+                        .rounded(px(5.0))
+                        .text_size(px(12.5))
                         .text_color(theme.colors.apagado)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(close_hover_bg).text_color(icon_hover_fg))
+                        .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_dismiss_ws_close(window, cx);
@@ -512,10 +599,38 @@ pub fn render_sidebar(
                             cx.stop_propagation();
                             on_close_ws(project_id, window, cx);
                         })
-                        .child("×"),
+                        .child("×")
+                        .into_any_element(),
                 )
+            } else {
+                (
+                    div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .into_any_element(),
+                    div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .into_any_element(),
+                )
+            };
+
+            div()
+                .w(px(62.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(1.0))
+                .child(add_btn)
+                .child(menu_slot)
+                .child(close_slot)
         } else {
-            div().w(px(38.0)).h(px(18.0)).flex_shrink_0()
+            div().w(px(62.0)).h(px(20.0)).flex_shrink_0()
         };
 
         let project_header = div()
@@ -526,11 +641,11 @@ pub fn render_sidebar(
             .w_full()
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(5.0))
+            .items_start()
+            .gap(px(4.0))
             .px(px(2.0))
             .py(px(1.0))
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(6.0))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                 cx.stop_propagation();
@@ -545,7 +660,13 @@ pub fn render_sidebar(
                 }
             })
             .on_drag_move::<DraggedTab>(move |ev, window, cx| {
-                if !ev.bounds.contains(&ev.event.position) {
+                if !ev.bounds.contains(&ev.event.position)
+                    || !is_in_center_drop_band(
+                        f32::from(ev.event.position.y),
+                        f32::from(ev.bounds.origin.y),
+                        f32::from(ev.bounds.size.height),
+                    )
+                {
                     return;
                 }
                 let drag = ev.drag(cx);
@@ -576,7 +697,13 @@ pub fn render_sidebar(
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .on_drag_move::<DraggedTab>(move |ev, window, cx| {
-                    if !ev.bounds.contains(&ev.event.position) {
+                    if !ev.bounds.contains(&ev.event.position)
+                        || !is_in_center_drop_band(
+                            f32::from(ev.event.position.y),
+                            f32::from(ev.bounds.origin.y),
+                            f32::from(ev.bounds.size.height),
+                        )
+                    {
                         return;
                     }
                     let drag = ev.drag(cx);
@@ -687,7 +814,7 @@ pub fn render_sidebar(
                     .px(px(8.0))
                     .flex()
                     .items_center()
-                    .rounded(theme.geometry.radius_control)
+                    .rounded(px(7.0))
                     .border_1()
                     .border_color(card_colors.card_border)
                     .font(cap_font.clone())
@@ -705,7 +832,13 @@ pub fn render_sidebar(
                         on_new_tab_empty(project_id, window, cx);
                     })
                     .on_drag_move::<DraggedTab>(move |ev, window, cx| {
-                        if !ev.bounds.contains(&ev.event.position) {
+                        if !ev.bounds.contains(&ev.event.position)
+                            || !is_in_center_drop_band(
+                                f32::from(ev.event.position.y),
+                                f32::from(ev.bounds.origin.y),
+                                f32::from(ev.bounds.size.height),
+                            )
+                        {
                             return;
                         }
                         let drag = ev.drag(cx);
@@ -719,19 +852,28 @@ pub fn render_sidebar(
             let tab_id = tab.id;
             let is_tab_active = tab.active && project.active;
             let is_dragged_ghost = dragging_tab == Some(tab_id);
-            let row_bg = if is_dragged_ghost {
-                theme.colors.noite.alpha(0.45)
+            let badge_ring_bg = if is_dragged_ghost {
+                theme.colors.noite
             } else if is_tab_active {
-                card_colors.tab_active_bg
+                active_tab_surface
+            } else if tab.hovered {
+                if is_default_color {
+                    blend_hsla(card_surface, theme.colors.papel, 0.045)
+                } else {
+                    blend_hsla(card_surface, card_colors.tab_active_bg, 0.65)
+                }
             } else {
-                card_colors.card_bg
+                card_surface
             };
-            let hover_bg = card_colors.tab_active_bg.alpha(0.65);
+            let hover_bg = if is_default_color {
+                theme.colors.papel.alpha(0.045)
+            } else {
+                card_colors.tab_active_bg.alpha(0.65)
+            };
 
             let tab_drag = DraggedTab {
                 tab_id,
                 source_project_id: project_id,
-                surface: DragSurface::Sidebar,
                 title: tab.title.clone(),
                 subline_branch: tab.subline_branch.clone(),
                 subline_detail: tab.subline_detail.clone(),
@@ -762,12 +904,12 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .rounded(theme.geometry.radius_control)
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(if is_dragged_ghost {
                     theme.colors.luz.alpha(0.55)
                 } else if is_tab_active {
-                    card_colors.card_border
+                    theme.colors.papel.alpha(0.09)
                 } else {
                     gpui::transparent_black()
                 })
@@ -799,14 +941,16 @@ pub fn render_sidebar(
             if is_dragged_ghost {
                 tab_row = tab_row.bg(theme.colors.noite.alpha(0.45));
             } else if is_tab_active {
-                tab_row = tab_row.bg(card_colors.tab_active_bg);
+                tab_row = tab_row.bg(active_tab_surface).shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), theme.colors.papel.alpha(0.07)).inset(),
+                ]);
             } else {
                 tab_row = tab_row.hover(move |s| s.bg(hover_bg));
             }
 
-            // Left: 24px circular tool/agent badge with cleanly inset 9px dark-ringed status dot.
+            // Left: 24px circular tool/agent badge with crisp 2px cutout ring matching the row surface.
             let badge_el =
-                session_badge_with_status(theme, tab.badge, tab.cursor_state, row_bg, 24.0);
+                session_badge_with_status(theme, tab.badge, tab.cursor_state, badge_ring_bg, 24.0);
 
             // Middle: smart title (or zero-CLS single-surface inline rename) + deduplicated subline.
             let is_renaming_tab = inline_rename
@@ -905,9 +1049,10 @@ pub fn render_sidebar(
             // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin when unhovered
             // and opaque `⋮ ×` / `⋮ pin` action pill ONLY when hovered.
             let right_slot = if tab.hovered && !is_dragged_ghost && !is_dragged_ws {
-                let action_hover_bg = theme.colors.linha.alpha(0.55);
+                let action_hover_bg = theme.colors.papel.alpha(0.10);
                 let action_hover_fg = theme.colors.papel;
-                let tab_close_hover_bg = theme.colors.erro.alpha(0.24);
+                let tab_close_hover_bg = theme.colors.erro.alpha(0.22);
+                let tab_close_hover_fg = theme.colors.erro;
                 let on_dismiss_menu = Rc::clone(&actions.on_dismiss_rename);
                 let on_dismiss_second = Rc::clone(&actions.on_dismiss_rename);
                 let second_btn = if tab.pinned {
@@ -953,7 +1098,7 @@ pub fn render_sidebar(
                         .text_size(px(12.0))
                         .text_color(theme.colors.apagado)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(tab_close_hover_bg).text_color(action_hover_fg))
+                        .hover(move |s| s.bg(tab_close_hover_bg).text_color(tab_close_hover_fg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_dismiss_second(window, cx);
@@ -980,10 +1125,10 @@ pub fn render_sidebar(
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
-                            .rounded(theme.geometry.radius_compact)
+                            .rounded(px(5.0))
                             .bg(theme.colors.grafite)
                             .border_1()
-                            .border_color(theme.colors.linha)
+                            .border_color(overlay_hairline(theme))
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -1274,8 +1419,7 @@ pub fn render_sidebar(
         .flex_col()
         .bg(theme.colors.carvao)
         .border_r_1()
-        .border_color(theme.colors.linha)
-        .shadow(theme.chrome_shadows())
+        .border_color(chrome_hairline(theme))
         .child(header)
         .child(project_list)
         .into_any_element()

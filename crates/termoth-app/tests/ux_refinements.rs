@@ -4,8 +4,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use termoth_app::chrome::drag_preview::compute_live_reorder_target;
+use termoth_app::chrome::drag_preview::{compute_live_reorder_target, is_in_center_drop_band};
+use termoth_app::chrome::titlebar::{
+    MACOS_TRAFFIC_LIGHT_INSET_PX, TITLEBAR_COMPACT_LEFT_INSET_PX, TITLEBAR_STANDARD_LEFT_INSET_PX,
+    resolve_titlebar_left_inset_px,
+};
 use termoth_app::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, collapse_home_prefix, is_disallowed_ui_char,
     resolve_inline_rename_seed,
@@ -16,7 +21,8 @@ use termoth_app::state_persist::{
     UI_STATE_SCHEMA_VERSION, load_ui_state, load_ui_state_or_default, save_ui_state,
 };
 use termoth_app::workspace_view::{
-    default_workspace_name, resolve_quick_terminal_cwd, resolve_startup_cwd, sanitize_local_cwd,
+    POST_DROP_CLICK_SUPPRESSION, default_workspace_name, resolve_quick_terminal_cwd,
+    resolve_startup_cwd, sanitize_local_cwd, should_suppress_post_drop_click,
 };
 use termoth_monitor::{MAX_TRACKED_PANES, PaneResourceUsage, SystemMonitorSnapshot};
 use termoth_protocol::PaneId;
@@ -512,7 +518,7 @@ fn inline_rename_seed_single_surface_and_empty_commit_invariants()
         ("Backend".to_owned(), "~".to_owned())
     );
 
-    // Single-surface isolation: renaming in Sidebar never renders on Titlebar or PaneHeader.
+    // Single-surface isolation: renaming in Sidebar never renders on PaneHeader.
     let mut rename = InlineRenameState::start(
         RenameTarget::Tab(TabId(7)),
         RenameSurface::Sidebar,
@@ -520,7 +526,6 @@ fn inline_rename_seed_single_surface_and_empty_commit_invariants()
         "~",
     );
     assert!(rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::Sidebar));
-    assert!(!rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::Titlebar));
     assert!(!rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::PaneHeader));
 
     // Select-all replaces entire draft on next printable input and clears on backspace.
@@ -553,7 +558,7 @@ fn inline_rename_seed_single_surface_and_empty_commit_invariants()
     beyond_limit.push_str("tail");
     let mut bounded_rename = InlineRenameState::start(
         RenameTarget::Tab(TabId(8)),
-        RenameSurface::Titlebar,
+        RenameSurface::Sidebar,
         &beyond_limit,
         &beyond_limit,
     );
@@ -566,7 +571,7 @@ fn inline_rename_seed_single_surface_and_empty_commit_invariants()
     let secret_placeholder = concat!("AKIA", "0123456789ABCDEF");
     let secret_rename = InlineRenameState::start(
         RenameTarget::Tab(TabId(9)),
-        RenameSurface::Titlebar,
+        RenameSurface::PaneHeader,
         secret_draft,
         secret_placeholder,
     );
@@ -673,4 +678,72 @@ fn live_reorder_target_prevents_tall_short_oscillation_and_places_cross_workspac
         ),
         None
     );
+}
+
+#[test]
+fn titlebar_left_inset_collapses_in_macos_fullscreen_and_narrow_chrome() {
+    // macOS windowed reserves traffic-light gutter regardless of viewport width.
+    assert_eq!(
+        resolve_titlebar_left_inset_px(true, false, 1220.0),
+        MACOS_TRAFFIC_LIGHT_INSET_PX
+    );
+    assert_eq!(
+        resolve_titlebar_left_inset_px(true, false, 640.0),
+        MACOS_TRAFFIC_LIGHT_INSET_PX
+    );
+    // macOS fullscreen hides traffic lights and immediately collapses to standard / compact inset.
+    assert_eq!(
+        resolve_titlebar_left_inset_px(true, true, 1440.0),
+        TITLEBAR_STANDARD_LEFT_INSET_PX
+    );
+    assert_eq!(
+        resolve_titlebar_left_inset_px(true, true, 760.0),
+        TITLEBAR_COMPACT_LEFT_INSET_PX
+    );
+    // Non-macOS windows use standard 12px inset above 760px and compact 8px inset at <= 760px.
+    assert_eq!(
+        resolve_titlebar_left_inset_px(false, false, 1220.0),
+        TITLEBAR_STANDARD_LEFT_INSET_PX
+    );
+    assert_eq!(
+        resolve_titlebar_left_inset_px(false, false, 640.0),
+        TITLEBAR_COMPACT_LEFT_INSET_PX
+    );
+    // Non-finite widths fail safe to standard inset rather than collapsing unexpectedly.
+    assert_eq!(
+        resolve_titlebar_left_inset_px(false, false, f32::NAN),
+        TITLEBAR_STANDARD_LEFT_INSET_PX
+    );
+}
+
+#[test]
+fn post_drop_click_suppression_window_and_center_drop_band_invariants() {
+    let base = Instant::now();
+    // Without a recent drag, clicks are never suppressed.
+    assert!(!should_suppress_post_drop_click(None, base));
+
+    // Strictly inside `< 300ms` cooldown after drag end -> synthetic pointer clicks suppressed.
+    assert!(should_suppress_post_drop_click(Some(base), base));
+    assert!(should_suppress_post_drop_click(
+        Some(base),
+        base + POST_DROP_CLICK_SUPPRESSION - Duration::from_millis(1)
+    ));
+    // At or after `>= 300ms` -> clicks proceed normally.
+    assert!(!should_suppress_post_drop_click(
+        Some(base),
+        base + POST_DROP_CLICK_SUPPRESSION
+    ));
+    assert!(!should_suppress_post_drop_click(
+        Some(base),
+        base + POST_DROP_CLICK_SUPPRESSION + Duration::from_millis(50)
+    ));
+
+    // Cross-workspace center drop-into hysteresis accepts strictly `0.25..=0.75` and fails closed.
+    assert!(!is_in_center_drop_band(124.0, 100.0, 100.0));
+    assert!(is_in_center_drop_band(125.0, 100.0, 100.0));
+    assert!(is_in_center_drop_band(150.0, 100.0, 100.0));
+    assert!(is_in_center_drop_band(175.0, 100.0, 100.0));
+    assert!(!is_in_center_drop_band(176.0, 100.0, 100.0));
+    assert!(!is_in_center_drop_band(f32::NAN, 100.0, 100.0));
+    assert!(!is_in_center_drop_band(150.0, 100.0, 0.0));
 }

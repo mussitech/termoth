@@ -11,11 +11,12 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{TermothTheme, mono_font};
 
 use crate::chrome::{
-    RenameSurface, UiAction, UiCallback, UiCallback2, caption_font, ui_body_font, ui_label_font,
+    RenameSurface, UiAction, UiCallback, UiCallback2, caption_font, chrome_hairline,
+    overlay_hairline, ui_body_font, ui_label_font,
 };
 
 const MENU_WIDTH_PX: f32 = 224.0;
-const MENU_EDGE_MARGIN_PX: f32 = 8.0;
+const MENU_EDGE_MARGIN_PX: f32 = 16.0;
 
 /// Target entity for the floating opaque context menu popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +99,7 @@ pub fn render_context_menu(
     let left_px = f32::from(state.position.x).clamp(MENU_EDGE_MARGIN_PX, max_x);
     let top_px = f32::from(state.position.y).clamp(MENU_EDGE_MARGIN_PX, max_y);
 
-    let hover_bg = theme.colors.noite.alpha(0.75);
+    let hover_bg = theme.colors.papel.alpha(0.08);
     let danger_hover_bg = theme.colors.erro.alpha(0.18);
 
     let menu_item = |id: &'static str,
@@ -116,7 +117,7 @@ pub fn render_context_menu(
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(8.0))
             .font(body_font.clone())
             .text_size(body_size)
             .line_height(body_lh);
@@ -168,7 +169,7 @@ pub fn render_context_menu(
             .w_full()
             .h(px(1.0))
             .my(px(4.0))
-            .bg(theme.colors.linha.alpha(0.75))
+            .bg(chrome_hairline(theme))
     };
 
     let mut card = div()
@@ -183,7 +184,7 @@ pub fn render_context_menu(
         .gap(px(2.0))
         .bg(theme.colors.grafite)
         .border_1()
-        .border_color(theme.colors.linha)
+        .border_color(overlay_hairline(theme))
         .rounded(theme.geometry.radius_overlay)
         .shadow(theme.overlay_shadows())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

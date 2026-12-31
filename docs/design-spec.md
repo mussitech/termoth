@@ -58,10 +58,9 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 
 | Region / Property | Value | Notes |
 | --- | --- | --- |
-| Integrated titlebar | `42px` height | Single-row layout combining window controls, tab strip, and right action dock |
-| Right pill dock | `32px` height | Compact pill group inside the right side of the `42px` titlebar |
-| Collapsible sidebar | `244px` width | Session/pane list with state indicators and fixed-width opacity-revealed actions |
-| Status footer | `26px` height (`24–26px` band) | Active pane state, cwd/branch, redaction status, key hints |
+| Window Command Header | `40px` height | Single-row header combining macOS fullscreen-aware traffic-light gutter, sidebar toggle (+ hidden-sidebar session breadcrumb), centered recessed Command/Search pill (`⌘K`), and minimalist right tool dock; session tabs live exclusively in the Sidebar |
+| Collapsible sidebar | `244px` width | Exclusive home for workspace cards (`12px` radius, `6px` padding, `+ ⋮ ×` header actions) and session tabs (`7px` concentric radius) with circular badges and fixed-width actions |
+| Status footer | `26px` height (`24–26px` band) | Active pane state, cwd/branch (hidden on compact `<= 760px` viewports), live CPU/RAM pill, `cols×rows`, consistent `·` separators, universal `tabular-nums` |
 | Split divider (visual) | `1px` | Rendered in `linha` (`#3a3d3e`) |
 | Split divider (hitbox) | `8px` | Transparent centered drag handle over the `1px` line |
 | OSC 133 command block rail | `2px` left rail | Flat vertical accent rail marking prompt/command/output blocks; no boxed cards |
@@ -83,8 +82,8 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 1. **No glassmorphism or backdrop blur** in menus, popovers, tooltips, or approval dialogs.
 2. **No layout-shifting hover controls** (never mount/unmount buttons or change element widths on hover).
 3. **No boxed cards around terminal output** — semantic shell blocks use only the flat `2px` left rail.
-4. **No stacked double toolbars** above the terminal canvas — controls stay inside the single `42px` titlebar and `26px` footer.
-5. **No decorative neon glows, rainbow gradients, or idle animations** competing with terminal text.
+4. **No stacked double toolbars or duplicate header tabs** — session tabs live exclusively in the Sidebar, while controls stay inside the single `40px` Window Command Header and `26px` footer.
+5. **No decorative neon glows, rainbow gradients, loud green pane frames, or idle animations** competing with terminal text — active split panes are distinguished via calm surface elevation, crisp `1px` neutral hairlines, and top-rim specular.
 
 ## 8. Tinted Workspace Cards (`WorkspaceColor`)
 

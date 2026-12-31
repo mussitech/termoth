@@ -10,10 +10,12 @@
 //! - [`monitor_bridge`]: background `termoth-monitor` CPU/RAM/process-tree telemetry bridge.
 //! - [`state_persist`]: owner-only (`0600` in `0700` state dir) atomic JSON persistence for
 //!   workspace customization, tab ordering, pinning, and custom names.
-//! - [`chrome`]: canonical Termoth desktop chrome (`42px` integrated titlebar + tab strip +
-//!   `32px` pill dock, `244px` collapsible Projects & Workspaces sidebar with tinted cards and
-//!   circular tool/agent badges, `26px` split pane usability bars, `26px` status footer with
-//!   real-time telemetry pill, 100% opaque Monitor Modal, Context Menus, Command Palette, and
+//! - [`chrome`]: canonical Termoth desktop chrome (`40px` Window Command Header with sidebar
+//!   toggle, hidden-sidebar breadcrumb, centered Command/Search pill, minimalist right tool dock,
+//!   and macOS fullscreen gutter collapse; `244px` collapsible Projects & Workspaces sidebar
+//!   hosting all session tabs inside tinted workspace cards with direct `+` terminal buttons and
+//!   circular tool/agent badges; `26px` split pane usability bars; `26px` status footer with
+//!   real-time telemetry pill; 100% opaque Monitor Modal, Context Menus, Command Palette, and
 //!   terminal find bar).
 //! - [`workspace_view`]: root GPUI [`WorkspaceView`] entity orchestrating workspace state,
 //!   keyboard shortcuts, drag-and-drop, and live 120Hz `termoth_ui::TerminalCanvas` panes.

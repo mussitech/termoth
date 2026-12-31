@@ -7,7 +7,8 @@ use gpui::{
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, UiAction, is_disallowed_ui_char, mono_metric_font, ui_body_font,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, is_disallowed_ui_char, mono_metric_font, overlay_hairline,
+    ui_body_font,
 };
 
 /// Maximum number of characters allowed in the terminal find query input.
@@ -131,7 +132,7 @@ pub fn render_find_bar(
     let on_next = Rc::clone(&actions.on_next);
     let on_close = Rc::clone(&actions.on_close);
 
-    let hover_bg = theme.colors.linha.alpha(0.45);
+    let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
 
     let query_box = if state.query.is_empty() {
@@ -141,7 +142,7 @@ pub fn render_find_bar(
             .px(px(8.0))
             .flex()
             .items_center()
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(5.0))
             .bg(theme.colors.noite)
             .border_1()
             .border_color(theme.colors.asa)
@@ -159,7 +160,7 @@ pub fn render_find_bar(
             .flex_row()
             .items_center()
             .overflow_hidden()
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(5.0))
             .bg(theme.colors.noite)
             .border_1()
             .border_color(theme.colors.asa)
@@ -191,7 +192,7 @@ pub fn render_find_bar(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme.geometry.radius_compact)
+        .rounded(px(5.0))
         .font(metric_font.clone())
         .text_size(px(11.0))
         .cursor_pointer()
@@ -220,7 +221,7 @@ pub fn render_find_bar(
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(5.0))
             .text_size(px(12.0))
             .text_color(theme.colors.apagado)
             .cursor_pointer()
@@ -256,16 +257,16 @@ pub fn render_find_bar(
         .top(px(10.0))
         .right(px(14.0))
         .h(px(38.0))
-        .px(px(6.0))
+        .px(px(5.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
         .bg(theme.colors.grafite)
         .border_1()
-        .border_color(theme.colors.linha)
-        .rounded(theme.geometry.radius_control)
-        .shadow(theme.chrome_shadows())
+        .border_color(overlay_hairline(theme))
+        .rounded(px(10.0))
+        .shadow(theme.overlay_shadows())
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_focus(window, cx);

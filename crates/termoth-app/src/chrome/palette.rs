@@ -7,9 +7,9 @@ use gpui::{
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, format_primary_alt_shortcut,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, chrome_hairline, format_primary_alt_shortcut,
     format_primary_shortcut, format_secondary_shift_shortcut, format_split_down_shortcut,
-    is_disallowed_ui_char, keycap_badge, ui_body_font, ui_label_font,
+    is_disallowed_ui_char, keycap_badge, overlay_hairline, ui_body_font, ui_label_font,
 };
 
 /// Maximum number of characters accepted in the command palette search query.
@@ -353,7 +353,7 @@ pub fn render_palette(
         .items_center()
         .gap(theme.geometry.spacing_sm)
         .border_b_1()
-        .border_color(theme.colors.linha)
+        .border_color(chrome_hairline(theme))
         .child(
             div()
                 .flex_shrink_0()
@@ -396,7 +396,7 @@ pub fn render_palette(
         for (idx, cmd) in matches.iter().copied().enumerate() {
             let is_selected = idx == selected;
             let on_execute = Rc::clone(&actions.on_execute);
-            let hover_bg = theme.colors.noite.alpha(0.6);
+            let hover_bg = theme.colors.papel.alpha(0.07);
 
             let mut row = div()
                 .id(SharedString::from(format!("palette-cmd-{idx}")))
@@ -475,7 +475,7 @@ pub fn render_palette(
         .flex_col()
         .bg(theme.colors.grafite)
         .border_1()
-        .border_color(theme.colors.linha)
+        .border_color(overlay_hairline(theme))
         .rounded(theme.geometry.radius_overlay)
         .shadow(theme.overlay_shadows())
         .overflow_hidden()
@@ -497,9 +497,9 @@ pub fn render_palette(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
-        .pt(px(36.0))
-        .pb(px(16.0))
-        .px(px(16.0))
+        .pt(px(40.0))
+        .pb(px(20.0))
+        .px(px(20.0))
         .flex()
         .flex_col()
         .items_center()

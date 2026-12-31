@@ -29,6 +29,10 @@ const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
 const MAX_PENDING_ACK_PANES: usize = 1024;
 const MAX_PENDING_RESIZES: usize = 1024;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
+/// Extended settle window used during macOS native Fullscreen Space animations (~500 ms with
+/// >90 ms pauses between resize frames) so shells receive one settled `SIGWINCH` instead of
+/// intermediate mid-animation reflows.
+const FULLSCREEN_RESIZE_SETTLE: Duration = Duration::from_millis(480);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
@@ -311,15 +315,22 @@ struct PendingResizeEntry {
     deadline: tokio::time::Instant,
 }
 
+#[derive(Default)]
+struct PendingResizesInner {
+    by_pane: BTreeMap<PaneId, PendingResizeEntry>,
+    hold_until: Option<tokio::time::Instant>,
+}
+
 /// Serialized trailing-edge coalescing queue for `ResizePane` RPCs.
 ///
 /// First-reported pane geometry (`immediate = true`) flushes with zero delay so newly spawned
 /// or reattached shells start at the live grid size immediately; subsequent interactive resizes
-/// coalesce behind a trailing-edge [`RESIZE_DEBOUNCE`] window so smooth window animations and
-/// split drags emit a single settled `SIGWINCH` in strict order.
+/// coalesce behind a trailing-edge [`RESIZE_DEBOUNCE`] window (extended to
+/// [`FULLSCREEN_RESIZE_SETTLE`] across macOS fullscreen Space transitions) so smooth window
+/// animations and split drags emit a single settled `SIGWINCH` in strict order.
 #[derive(Default)]
 struct PendingResizes {
-    by_pane: StdMutex<BTreeMap<PaneId, PendingResizeEntry>>,
+    inner: StdMutex<PendingResizesInner>,
     notify: Notify,
 }
 
@@ -333,6 +344,38 @@ impl PendingResizes {
         );
     }
 
+    fn extend_settle(&self, duration: Duration) {
+        self.extend_settle_at(
+            duration,
+            tokio::time::Instant::from_std(std::time::Instant::now()),
+        );
+    }
+
+    fn extend_settle_at(&self, duration: Duration, now: tokio::time::Instant) {
+        let target = now + duration;
+        let shifted_existing = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let effective = state
+                .hold_until
+                .map_or(target, |existing| existing.max(target));
+            state.hold_until = Some(effective);
+            let mut shifted = false;
+            for entry in state.by_pane.values_mut() {
+                if entry.deadline > now && entry.deadline < effective {
+                    entry.deadline = effective;
+                    shifted = true;
+                }
+            }
+            shifted
+        };
+        if shifted_existing {
+            self.notify.notify_one();
+        }
+    }
+
     fn record_at(
         &self,
         pane_id: PaneId,
@@ -340,18 +383,22 @@ impl PendingResizes {
         immediate: bool,
         now: tokio::time::Instant,
     ) {
-        let new_deadline = if immediate {
-            now
-        } else {
-            now + RESIZE_DEBOUNCE
-        };
         {
-            let mut map = self
-                .by_pane
+            let mut state = self
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let len = map.len();
-            match map.entry(pane_id) {
+            let new_deadline = if immediate {
+                now
+            } else {
+                let base = now + RESIZE_DEBOUNCE;
+                match state.hold_until {
+                    Some(hold) if hold > now => base.max(hold),
+                    _ => base,
+                }
+            };
+            let len = state.by_pane.len();
+            match state.by_pane.entry(pane_id) {
                 BTreeEntry::Occupied(mut occupied) => {
                     let existing = occupied.get_mut();
                     existing.size = size;
@@ -376,11 +423,11 @@ impl PendingResizes {
 
     fn cancel_pane(&self, pane_id: PaneId) {
         let removed = {
-            let mut map = self
-                .by_pane
+            let mut state = self
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(&pane_id).is_some()
+            state.by_pane.remove(&pane_id).is_some()
         };
         if removed {
             self.notify.notify_one();
@@ -395,13 +442,16 @@ impl PendingResizes {
         &self,
         now: tokio::time::Instant,
     ) -> (Vec<(PaneId, TerminalSize)>, Option<tokio::time::Instant>) {
-        let mut map = self
-            .by_pane
+        let mut state = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.hold_until.is_some_and(|hold| hold <= now) {
+            state.hold_until = None;
+        }
         let mut ready = Vec::new();
         let mut next_deadline: Option<tokio::time::Instant> = None;
-        map.retain(|&pane_id, entry| {
+        state.by_pane.retain(|&pane_id, entry| {
             if entry.deadline <= now {
                 ready.push((pane_id, entry.size));
                 false
@@ -925,6 +975,21 @@ impl DaemonBridge {
             .clone();
         if let Some(resizes) = pending_resizes {
             resizes.record(pane_id, size, immediate);
+        }
+    }
+
+    /// Briefly extends the trailing-edge resize settle window during fullscreen transitions so
+    /// macOS Space animations do not emit intermediate mid-transition `SIGWINCH` reflows while
+    /// leaving initial-spawn (`immediate = true`) resizes unaffected.
+    pub fn begin_fullscreen_resize_settle(&self) {
+        let pending_resizes = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_resizes
+            .clone();
+        if let Some(resizes) = pending_resizes {
+            resizes.extend_settle(FULLSCREEN_RESIZE_SETTLE);
         }
     }
 
@@ -1539,6 +1604,19 @@ mod tests {
         resizes.record_at(PaneId(4), settled, false, t4);
         let (ready, next) = resizes.take_ready_at(t4);
         assert_eq!(ready, vec![(PaneId(4), settled)]);
+        assert_eq!(next, None);
+
+        // Fullscreen transition hold delays debounced animation frames until settled while
+        // preserving 0 ms immediate resizes for newly spawned panes.
+        let t5 = t4 + Duration::from_millis(20);
+        resizes.extend_settle_at(FULLSCREEN_RESIZE_SETTLE, t5);
+        resizes.record_at(PaneId(1), mid, false, t5 + Duration::from_millis(120));
+        resizes.record_at(PaneId(5), initial, true, t5 + Duration::from_millis(120));
+        let (ready, next) = resizes.take_ready_at(t5 + Duration::from_millis(250));
+        assert_eq!(ready, vec![(PaneId(5), initial)]);
+        assert_eq!(next, Some(t5 + FULLSCREEN_RESIZE_SETTLE));
+        let (ready, next) = resizes.take_ready_at(t5 + FULLSCREEN_RESIZE_SETTLE);
+        assert_eq!(ready, vec![(PaneId(1), mid)]);
         assert_eq!(next, None);
     }
 }
