@@ -684,35 +684,35 @@ fn live_reorder_target_prevents_tall_short_oscillation_and_places_cross_workspac
 fn titlebar_left_inset_collapses_in_macos_fullscreen_and_narrow_chrome() {
     // macOS windowed reserves traffic-light gutter regardless of viewport width.
     assert_eq!(
-        resolve_titlebar_left_inset_px(true, false, 1220.0),
-        MACOS_TRAFFIC_LIGHT_INSET_PX
+        resolve_titlebar_left_inset_px(true, false, 1220.0).to_bits(),
+        MACOS_TRAFFIC_LIGHT_INSET_PX.to_bits()
     );
     assert_eq!(
-        resolve_titlebar_left_inset_px(true, false, 640.0),
-        MACOS_TRAFFIC_LIGHT_INSET_PX
+        resolve_titlebar_left_inset_px(true, false, 640.0).to_bits(),
+        MACOS_TRAFFIC_LIGHT_INSET_PX.to_bits()
     );
     // macOS fullscreen hides traffic lights and immediately collapses to standard / compact inset.
     assert_eq!(
-        resolve_titlebar_left_inset_px(true, true, 1440.0),
-        TITLEBAR_STANDARD_LEFT_INSET_PX
+        resolve_titlebar_left_inset_px(true, true, 1440.0).to_bits(),
+        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
     );
     assert_eq!(
-        resolve_titlebar_left_inset_px(true, true, 760.0),
-        TITLEBAR_COMPACT_LEFT_INSET_PX
+        resolve_titlebar_left_inset_px(true, true, 760.0).to_bits(),
+        TITLEBAR_COMPACT_LEFT_INSET_PX.to_bits()
     );
     // Non-macOS windows use standard 12px inset above 760px and compact 8px inset at <= 760px.
     assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, 1220.0),
-        TITLEBAR_STANDARD_LEFT_INSET_PX
+        resolve_titlebar_left_inset_px(false, false, 1220.0).to_bits(),
+        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
     );
     assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, 640.0),
-        TITLEBAR_COMPACT_LEFT_INSET_PX
+        resolve_titlebar_left_inset_px(false, false, 640.0).to_bits(),
+        TITLEBAR_COMPACT_LEFT_INSET_PX.to_bits()
     );
     // Non-finite widths fail safe to standard inset rather than collapsing unexpectedly.
     assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, f32::NAN),
-        TITLEBAR_STANDARD_LEFT_INSET_PX
+        resolve_titlebar_left_inset_px(false, false, f32::NAN).to_bits(),
+        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
     );
 }
 
