@@ -918,23 +918,18 @@ impl Redactor {
             None => Vec::new(),
         };
 
-        let has_collapsed_controls = pre_cleaned.chars().any(is_unsafe_invisible_or_control);
-        let collapsed: Cow<'_, str> = if has_collapsed_controls {
-            Cow::Owned(
-                pre_cleaned
-                    .chars()
-                    .filter(|&ch| !is_unsafe_invisible_or_control(ch))
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(pre_cleaned.as_ref())
+        let (has_collapsed_controls, collapsed_len, report_collapsed_findings) = {
+            let collapsed = build_collapsed_view(&pre_cleaned, false);
+            let has_controls = matches!(collapsed, Cow::Owned(_));
+            let len = collapsed.len();
+            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            (has_controls, len, findings)
         };
-        let report_collapsed = self.redact_collapsed_with_report(&collapsed);
 
         let total_findings = report_raw.findings.len()
             + report_pre_findings.len()
             + report_boundary_findings.len()
-            + report_collapsed.findings.len();
+            + report_collapsed_findings.len();
         if total_findings == 0 {
             return (
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
@@ -978,8 +973,9 @@ impl Redactor {
 
         push_collapsed_findings(
             &pre_cleaned,
-            collapsed.len(),
-            report_collapsed.findings,
+            collapsed_len,
+            false,
+            report_collapsed_findings,
             3,
             &mut intervals,
         );
@@ -1099,18 +1095,19 @@ impl Redactor {
             Vec::new()
         };
 
-        let has_collapsed_controls = lf_clean.chars().any(is_unsafe_invisible_or_control);
-        let collapsed: Cow<'_, str> = if has_collapsed_controls {
-            Cow::Owned(
-                lf_clean
-                    .chars()
-                    .filter(|&ch| !is_unsafe_invisible_or_control(ch))
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(lf_clean.as_ref())
+        let (intra_collapsed_len, report_intra_collapsed) = {
+            let collapsed = build_collapsed_view(&lf_clean, true);
+            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            (collapsed.len(), findings)
         };
-        let report_lf_collapsed = self.redact_collapsed_with_report(&collapsed).findings;
+
+        let (cross_lf_len, report_cross_lf_collapsed) = if lf_clean.contains('\n') {
+            let collapsed = build_collapsed_view(&lf_clean, false);
+            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            (collapsed.len(), findings)
+        } else {
+            (0, Vec::new())
+        };
 
         let nl_view = has_synthetic_line_sep.then(|| build_pre_cleaned_view(raw));
         let report_nl = match nl_view.as_deref() {
@@ -1126,7 +1123,8 @@ impl Redactor {
 
         let total_findings = report_raw.findings.len()
             + report_lf.len()
-            + report_lf_collapsed.len()
+            + report_intra_collapsed.len()
+            + report_cross_lf_collapsed.len()
             + report_nl.len()
             + report_boundary.len();
         if total_findings == 0 {
@@ -1175,17 +1173,31 @@ impl Redactor {
         push_direct_findings(&lf_clean, report_lf, 3, &mut intervals);
         push_collapsed_findings(
             &lf_clean,
-            collapsed.len(),
-            report_lf_collapsed,
+            intra_collapsed_len,
+            true,
+            report_intra_collapsed,
             4,
             &mut intervals,
         );
 
-        if intervals.is_empty() {
-            return lf_clean;
+        let mut merged = merge_intervals(intervals);
+        if !report_cross_lf_collapsed.is_empty() {
+            let accepted_cross_lf = collect_cross_lf_collapsed_findings(
+                &lf_clean,
+                cross_lf_len,
+                report_cross_lf_collapsed,
+                &merged,
+                5,
+            );
+            if !accepted_cross_lf.is_empty() {
+                merged.extend(accepted_cross_lf);
+                merged = merge_intervals(merged);
+            }
         }
 
-        let merged = merge_intervals(intervals);
+        if merged.is_empty() {
+            return lf_clean;
+        }
 
         let mut out = String::with_capacity(lf_clean.len());
         let mut cursor = 0usize;
@@ -1633,14 +1645,31 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
     map
 }
 
+fn is_collapsed_control(ch: char, keep_lf: bool) -> bool {
+    is_unsafe_invisible_or_control(ch) && (!keep_lf || ch != '\n')
+}
+
+fn build_collapsed_view(pre: &str, keep_lf: bool) -> Cow<'_, str> {
+    if pre.chars().any(|ch| is_collapsed_control(ch, keep_lf)) {
+        Cow::Owned(
+            pre.chars()
+                .filter(|&ch| !is_collapsed_control(ch, keep_lf))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(pre)
+    }
+}
+
 fn build_collapsed_to_pre_maps(
     pre_cleaned: &str,
     collapsed_len: usize,
+    keep_lf: bool,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut to_pre_start = Vec::with_capacity(collapsed_len);
     let mut to_pre_end = Vec::with_capacity(collapsed_len);
     for (pre_start, ch) in pre_cleaned.char_indices() {
-        if is_unsafe_invisible_or_control(ch) {
+        if is_collapsed_control(ch, keep_lf) {
             continue;
         }
         let ch_len = ch.len_utf8();
@@ -1708,23 +1737,19 @@ fn push_direct_findings(
     }
 }
 
-fn push_collapsed_findings(
+fn map_collapsed_findings(
     pre_cleaned: &str,
     collapsed_len: usize,
+    keep_lf: bool,
     findings: Vec<RedactionFinding>,
-    priority: u8,
-    intervals: &mut Vec<(usize, usize, u8, String)>,
+    mut on_span: impl FnMut(usize, usize, String),
 ) {
     if findings.is_empty() {
         return;
     }
-    if collapsed_len == pre_cleaned.len() {
-        push_direct_findings(pre_cleaned, findings, priority, intervals);
-        return;
-    }
     let max_pre = pre_cleaned.len();
     let (collapsed_to_pre_start, collapsed_to_pre_end) =
-        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len);
+        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, keep_lf);
     for finding in findings {
         if finding.byte_range.is_empty() {
             continue;
@@ -1741,9 +1766,84 @@ fn push_collapsed_findings(
         let start = pre_start.min(max_pre);
         let end = pre_end.min(max_pre);
         if start < end {
-            intervals.push((start, end, priority, finding.kind));
+            on_span(start, end, finding.kind);
         }
     }
+}
+
+fn push_collapsed_findings(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+    keep_lf: bool,
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    if findings.is_empty() {
+        return;
+    }
+    if collapsed_len == pre_cleaned.len() {
+        push_direct_findings(pre_cleaned, findings, priority, intervals);
+        return;
+    }
+    map_collapsed_findings(
+        pre_cleaned,
+        collapsed_len,
+        keep_lf,
+        findings,
+        |start, end, kind| intervals.push((start, end, priority, kind)),
+    );
+}
+
+fn is_markdown_punct_only_suffix(span: &str) -> bool {
+    let Some((_, suffix)) = span.rsplit_once('\n') else {
+        return false;
+    };
+    suffix
+        .chars()
+        .all(|ch| matches!(ch, '-' | '|' | '#' | '`') || ch.is_whitespace())
+}
+
+fn overlaps_disjoint_intervals(
+    sorted_disjoint: &[(usize, usize, u8, String)],
+    start: usize,
+    end: usize,
+) -> bool {
+    let idx = sorted_disjoint.partition_point(|entry| entry.1 <= start);
+    sorted_disjoint.get(idx).is_some_and(|entry| entry.0 < end)
+}
+
+fn collect_cross_lf_collapsed_findings(
+    lf_clean: &str,
+    collapsed_len: usize,
+    findings: Vec<RedactionFinding>,
+    existing_disjoint: &[(usize, usize, u8, String)],
+    priority: u8,
+) -> Vec<(usize, usize, u8, String)> {
+    if findings.is_empty() || collapsed_len == lf_clean.len() {
+        return Vec::new();
+    }
+    let mut accepted = Vec::new();
+    map_collapsed_findings(
+        lf_clean,
+        collapsed_len,
+        false,
+        findings,
+        |start, end, kind| {
+            let Some(span) = lf_clean.get(start..end) else {
+                return;
+            };
+            if !span.contains('\n')
+                || span.contains("[REDACTED:")
+                || overlaps_disjoint_intervals(existing_disjoint, start, end)
+                || is_markdown_punct_only_suffix(span)
+            {
+                return;
+            }
+            accepted.push((start, end, priority, kind));
+        },
+    );
+    accepted
 }
 
 fn push_mapped_findings(
@@ -2197,6 +2297,65 @@ mod tests {
         // Adversarial unterminated OSC flood completes in linear time O(n).
         let osc_flood = "\x1b]".repeat(50_000);
         assert!(strip_terminal_escapes_and_invisibles(&osc_flood, true).is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn redact_and_sanitize_preserving_lf_preserves_markdown_and_is_idempotent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let expected_temp_tag = format!("[REDACTED:env_secret:{}]", sha256_prefix4(b"temp1234"));
+
+        let list_md = "- Rotate API_KEY=temp1234\n- Enable MFA? | Yes / No | Yes";
+        let list_out = redactor.redact_and_sanitize_preserving_lf(list_md);
+        assert_eq!(
+            list_out.as_ref(),
+            format!("- Rotate API_KEY={expected_temp_tag}\n- Enable MFA? | Yes / No | Yes")
+        );
+
+        let blocks_md = "API_KEY=temp1234\n| Q2 | A | B |\n## Done\n```\ncode\n```";
+        let blocks_out = redactor.redact_and_sanitize_preserving_lf(blocks_md);
+        assert_eq!(
+            blocks_out.as_ref(),
+            format!("API_KEY={expected_temp_tag}\n| Q2 | A | B |\n## Done\n```\ncode\n```")
+        );
+
+        let idem_md = "- Rotate API_KEY=temp1234\n- Next? | A | B";
+        let first = redactor.redact_and_sanitize_preserving_lf(idem_md);
+        assert_eq!(
+            first.as_ref(),
+            format!("- Rotate API_KEY={expected_temp_tag}\n- Next? | A | B")
+        );
+        let second = redactor.redact_and_sanitize_preserving_lf(&first);
+        assert_eq!(second.as_ref(), first.as_ref());
+
+        // Short non-secret values must not glue onto following markdown punctuation across `\n`.
+        let short_md = "API_KEY=abc\n| Q2 | A | B |\nTOKEN=x\n### Heading\nPASSWORD=no\n```";
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(short_md)
+                .as_ref(),
+            short_md
+        );
+
+        // Genuine secrets split across `\n` inside markdown lines remain caught with `\n` intact.
+        let aws_left = ["AK", "IA0123"].concat();
+        let aws_right = "456789ABCDEF";
+        let split_secret = format!("{aws_left}\n{aws_right}");
+        let split_md = format!("- [ ] Rotate {split_secret} | A | B");
+        let split_out = redactor.redact_and_sanitize_preserving_lf(&split_md);
+        assert_eq!(
+            split_out.as_ref(),
+            format!(
+                "- [ ] Rotate [REDACTED:aws_key:{}]\n | A | B",
+                sha256_prefix4(split_secret.as_bytes())
+            )
+        );
+        assert_eq!(
+            split_out.bytes().filter(|&b| b == b'\n').count(),
+            split_md.bytes().filter(|&b| b == b'\n').count()
+        );
 
         Ok(())
     }

@@ -832,31 +832,30 @@ fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> Str
 }
 
 fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String> {
-    let mut redacted_args: Vec<String> = raw_args
-        .iter()
-        .map(|arg| redactor.redact_and_sanitize(arg, false, usize::MAX))
-        .collect();
+    let mut redacted_args: Vec<String> = Vec::with_capacity(raw_args.len());
 
-    // Redact atomic secret values whose introducing context sits in preceding argv elements
-    // (such as `["Authorization:", "Bearer", "secret!value99"]` or
-    // `["env", "API_KEY=", "a'mySecretPass99"]`) before joining or POSIX quoting.
-    for idx in 1..redacted_args.len() {
-        let trimmed_len = match redacted_args.get(idx) {
-            Some(arg) if !termoth_redact::is_redaction_marker(arg) => arg.trim().len(),
-            _ => continue,
-        };
-        if trimmed_len == 0 {
-            continue;
+    // Process arguments left-to-right so atomic secret values whose introducing context sits in
+    // preceding argv elements (such as `["Authorization:", "Bearer", "secret!value99"]` or
+    // `["env", "API_KEY=", "a'mySecretPass99"]`) are hashed and redacted as a whole BEFORE
+    // per-argument collapsed rules can partially mutate them or POSIX quoting can escape them.
+    for (idx, raw_arg) in raw_args.iter().enumerate() {
+        if idx >= 1 && !termoth_redact::is_redaction_marker(raw_arg) {
+            let stripped = strip_terminal_escapes_and_invisibles(raw_arg, false);
+            let raw_trimmed_len = stripped.trim().len();
+            let window_start = idx.saturating_sub(3);
+            if raw_trimmed_len > 0
+                && let Some(prev_window) = redacted_args.get(window_start..idx)
+                && let Some(kind) =
+                    probe_cross_arg_secret_kind(prev_window, raw_trimmed_len, redactor)
+            {
+                redacted_args.push(format!(
+                    "[REDACTED:{kind}:{}]",
+                    sha256_prefix4(raw_arg.as_bytes())
+                ));
+                continue;
+            }
         }
-        let window_start = idx.saturating_sub(3);
-        let Some(prev_window) = redacted_args.get(window_start..idx) else {
-            continue;
-        };
-        if let Some(kind) = probe_cross_arg_secret_kind(prev_window, trimmed_len, redactor)
-            && let Some(slot) = redacted_args.get_mut(idx)
-        {
-            *slot = format!("[REDACTED:{kind}:{}]", sha256_prefix4(slot.as_bytes()));
-        }
+        redacted_args.push(redactor.redact_and_sanitize(raw_arg, false, usize::MAX));
     }
 
     // Scan the unquoted space-joined view and map any remaining cross-argument findings back onto
@@ -919,7 +918,7 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
         }
 
         for (arg, edits) in redacted_args.iter_mut().zip(arg_edits) {
-            if !edits.is_empty() {
+            if !edits.is_empty() && !termoth_redact::is_redaction_marker(arg) {
                 *arg = apply_arg_redaction_edits(arg, &edits);
             }
         }
