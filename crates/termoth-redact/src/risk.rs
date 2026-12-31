@@ -396,16 +396,14 @@ impl RiskClassifier {
                             ),
                             GitPushRisk::Normal => {}
                         },
-                        "reset" => {
-                            if has_flag_before_double_dash(sub_args, "--hard") {
-                                push_finding(
-                                    findings,
-                                    highest,
-                                    RiskLevel::Elevated,
-                                    RiskCategory::ForceGitPush,
-                                    REASON_HARD_GIT_RESET,
-                                );
-                            }
+                        "reset" if has_flag_before_double_dash(sub_args, "--hard") => {
+                            push_finding(
+                                findings,
+                                highest,
+                                RiskLevel::Elevated,
+                                RiskCategory::ForceGitPush,
+                                REASON_HARD_GIT_RESET,
+                            );
                         }
                         _ => {}
                     }

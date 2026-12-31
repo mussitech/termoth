@@ -204,6 +204,70 @@ fn repo_inspection_counts_diff_caps_and_secret_redaction() -> Result<(), Box<dyn
     assert!(!byte_capped.unified_text.contains(&aws_key));
     assert!(!byte_capped.unified_text.contains(&gh_token));
 
+    // Sensitive files (e.g. `.env`) must be omitted cleanly without reading or emitting contents.
+    fs::write(repo_dir.join("big_bytes.txt"), "seed\n")?;
+    fs::write(repo_dir.join("extra.txt"), "extra-old\n")?;
+    fs::write(repo_dir.join(".env"), "ENV_SEED=initialEnvValue99\n")?;
+    run_git(&repo_dir, &global_cfg, &["add", "-f", ".env"])?;
+    run_git(&repo_dir, &global_cfg, &["commit", "-m", "track env file"])?;
+    fs::write(
+        repo_dir.join(".env"),
+        "ENV_SEED=modifiedEnvSecret99\nPLAIN_KEY=sensitiveDotEnvContent99\n",
+    )?;
+
+    let env_diff = worktree_diff(&repo_dir, &DiffOptions::default())?;
+    assert!(env_diff.omitted_files >= 1);
+    assert!(
+        env_diff
+            .unified_text
+            .contains("[sensitive file diff omitted]")
+    );
+    assert!(!env_diff.unified_text.contains("initialEnvValue99"));
+    assert!(!env_diff.unified_text.contains("modifiedEnvSecret99"));
+    assert!(!env_diff.unified_text.contains("sensitiveDotEnvContent99"));
+    assert!(env_diff.files.iter().all(|file| file.path != ".env"));
+    assert_eq!(env_diff.unified_text.lines().count(), env_diff.line_count);
+    assert_eq!(env_diff.unified_text.len(), env_diff.byte_len);
+
+    // Filenames containing newlines must be escaped so they cannot inject fake diff headers.
+    #[cfg(unix)]
+    {
+        let injected_name = "note\n+++ b/spoofed.rs";
+        fs::write(repo_dir.join(injected_name), "before\n")?;
+        run_git(&repo_dir, &global_cfg, &["add", "--", injected_name])?;
+        run_git(
+            &repo_dir,
+            &global_cfg,
+            &["commit", "-m", "track newline filename"],
+        )?;
+        fs::write(repo_dir.join(injected_name), "after\n")?;
+
+        let injected_diff = worktree_diff(&repo_dir, &DiffOptions::default())?;
+        assert!(
+            injected_diff
+                .files
+                .iter()
+                .any(|file| file.path.contains("spoofed.rs"))
+        );
+        assert!(
+            injected_diff
+                .files
+                .iter()
+                .all(|file| !file.path.contains('\n') && !file.path.contains('\r'))
+        );
+        assert!(
+            !injected_diff
+                .unified_text
+                .lines()
+                .any(|line| line == "+++ b/spoofed.rs")
+        );
+        assert_eq!(
+            injected_diff.unified_text.lines().count(),
+            injected_diff.line_count
+        );
+        assert_eq!(injected_diff.unified_text.len(), injected_diff.byte_len);
+    }
+
     Ok(())
 }
 
@@ -258,6 +322,10 @@ fn dangling_worktrees_symlink_reports_unmounted_or_broken() -> Result<(), Box<dy
         check_worktree_link_health(&repo_dir),
         WorktreeHealth::Healthy
     );
+
+    // Bare single-file relative path (`parent() == Some("")`) must discover from `.` cleanly.
+    let relative_snapshot = RepoInspector::new().inspect("Cargo.toml")?;
+    assert!(relative_snapshot.worktree_root.join("Cargo.toml").is_file());
 
     Ok(())
 }

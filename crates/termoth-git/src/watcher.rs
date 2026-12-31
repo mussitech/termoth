@@ -3,7 +3,8 @@ use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,8 +18,23 @@ use crate::types::{DEFAULT_DEBOUNCE_WINDOW, GitError, InspectOptions, RepoSnapsh
 /// Maximum number of background git-inspection worker threads.
 pub const MAX_WORKER_THREADS: usize = 4;
 
+/// Maximum number of repositories concurrently registered in a single [`RepoWatcher`].
+pub const MAX_WATCHED_REPOS: usize = 64;
+
 /// Default upper bound before flushing continuous filesystem churn.
 pub const DEFAULT_MAX_COALESCE_DELAY: Duration = Duration::from_millis(600);
+
+/// Bounded capacity of the internal control channel feeding the debouncer thread.
+const CONTROL_CHANNEL_CAPACITY: usize = 512;
+
+/// Bounded capacity of the outbound [`WatchEvent`] channel delivered to callers.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Hard upper bound on queued repository refresh requests inside [`WorkerPool`].
+const MAX_WORKER_QUEUE_LEN: usize = 256;
+
+/// Poll interval used in the debouncer so out-of-band shutdown/rescan flags are observed promptly.
+const DEBOUNCE_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Returns the bounded default worker thread count:
 /// `min(4, available_parallelism / 2).max(1)`.
@@ -70,8 +86,12 @@ pub enum WatchEvent {
 }
 
 /// Returns `true` when `event_path` falls inside an ignored subtree beneath
-/// `watch_root` (such as `target/`, `node_modules/`, `.worktrees/`,
-/// `.claude/worktrees/`, or `.git/worktrees/`).
+/// `watch_root` (such as `target/`, `node_modules/`, `.git/objects/`,
+/// descendants of `.worktrees/`, `.claude/worktrees/`, or `.git/worktrees/`).
+///
+/// Changes to the `.worktrees` entry itself (without any child component) are
+/// intentionally **not** ignored so symlink mount/unmount transitions refresh
+/// [`crate::WorktreeHealth`].
 ///
 /// Relative path extraction strips `watch_root` (or `canonical_root` when
 /// provided) first, so watching a repository that itself lives inside a parent
@@ -91,17 +111,26 @@ pub fn should_ignore_path(
         return false;
     };
 
+    let mut components = rel.components().peekable();
     let mut prev_component: Option<&str> = None;
-    for component in rel.components() {
+    while let Some(component) = components.next() {
         if let Component::Normal(seg) = component {
             let Some(name) = seg.to_str() else {
                 prev_component = None;
                 continue;
             };
-            if ignored_dirs.iter().any(|ignored| ignored == name) {
+            let has_descendant = components.peek().is_some();
+            if name == ".worktrees" {
+                if has_descendant && ignored_dirs.iter().any(|ignored| ignored == ".worktrees") {
+                    return true;
+                }
+            } else if ignored_dirs.iter().any(|ignored| ignored == name) {
                 return true;
             }
-            if matches!(prev_component, Some(".claude" | ".git")) && name == "worktrees" {
+            if prev_component == Some(".claude") && name == "worktrees" {
+                return true;
+            }
+            if prev_component == Some(".git") && matches!(name, "worktrees" | "objects") {
                 return true;
             }
             prev_component = Some(name);
@@ -142,11 +171,11 @@ struct PoolState {
 
 impl WorkerPool {
     /// Spawns a bounded worker pool (`1..=4` threads) that inspects submitted
-    /// repository roots using `inspector` and emits results to `event_tx`.
+    /// repository roots using `inspector` and emits results to bounded `event_tx`.
     pub fn new(
         worker_threads: usize,
         inspector: RepoInspector,
-        event_tx: Sender<WatchEvent>,
+        event_tx: SyncSender<WatchEvent>,
     ) -> Result<Self, GitError> {
         let count = if worker_threads == 0 {
             default_worker_threads()
@@ -170,13 +199,24 @@ impl WorkerPool {
             let shared_clone = Arc::clone(&shared);
             let inspector_clone = inspector.clone();
             let tx_clone = event_tx.clone();
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("termoth-git-worker-{idx}"))
                 .spawn(move || {
                     worker_loop(&shared_clone, &inspector_clone, &tx_clone);
-                })
-                .map_err(|err| GitError::WorkerSpawn(err.to_string()))?;
-            handles.push(handle);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    {
+                        let mut state = lock_unpoisoned(&shared.state);
+                        state.shutdown = true;
+                        shared.condvar.notify_all();
+                    }
+                    for handle in handles.drain(..) {
+                        let _ = handle.join();
+                    }
+                    return Err(GitError::WorkerSpawn(err.to_string()));
+                }
+            }
         }
 
         Ok(Self { shared, handles })
@@ -191,20 +231,32 @@ impl WorkerPool {
     ///
     /// If `repo_root` is already queued, the duplicate submission is dropped.
     /// If `repo_root` is currently being inspected, a single trailing re-run is
-    /// scheduled once the in-flight pass completes.
+    /// scheduled once the in-flight pass completes. Excess submissions beyond
+    /// the bounded queue ceiling are dropped safely.
     pub fn submit(&self, repo_root: PathBuf) {
         let mut state = lock_unpoisoned(&self.shared.state);
         if state.shutdown {
             return;
         }
         if state.in_flight.contains(&repo_root) {
-            state.requeue.insert(repo_root);
+            if state.requeue.len() < MAX_WORKER_QUEUE_LEN {
+                state.requeue.insert(repo_root);
+            }
             return;
         }
-        if state.queued.insert(repo_root.clone()) {
-            state.queue.push_back(repo_root);
-            self.shared.condvar.notify_one();
+        if state.queued.contains(&repo_root) {
+            return;
         }
+        if state.queue.len() >= MAX_WORKER_QUEUE_LEN {
+            warn!(
+                queue_limit = MAX_WORKER_QUEUE_LEN,
+                "worker pool queue full; dropping refresh submission"
+            );
+            return;
+        }
+        state.queued.insert(repo_root.clone());
+        state.queue.push_back(repo_root);
+        self.shared.condvar.notify_one();
     }
 
     /// Stops accepting work, wakes all workers, and joins every thread.
@@ -230,7 +282,7 @@ impl Drop for WorkerPool {
     }
 }
 
-fn worker_loop(shared: &PoolShared, inspector: &RepoInspector, event_tx: &Sender<WatchEvent>) {
+fn worker_loop(shared: &PoolShared, inspector: &RepoInspector, event_tx: &SyncSender<WatchEvent>) {
     loop {
         let repo_root = {
             let mut state = lock_unpoisoned(&shared.state);
@@ -255,7 +307,14 @@ fn worker_loop(shared: &PoolShared, inspector: &RepoInspector, event_tx: &Sender
             },
         };
 
-        let receiver_disconnected = event_tx.send(event).is_err();
+        let receiver_disconnected = match event_tx.try_send(event) {
+            Ok(()) => false,
+            Err(TrySendError::Full(_)) => {
+                warn!("watch event channel full; dropping stale repository event");
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => true,
+        };
 
         let mut state = lock_unpoisoned(&shared.state);
         state.in_flight.remove(&repo_root);
@@ -268,7 +327,10 @@ fn worker_loop(shared: &PoolShared, inspector: &RepoInspector, event_tx: &Sender
             }
             continue;
         }
-        if state.requeue.remove(&repo_root) && state.queued.insert(repo_root.clone()) {
+        if state.requeue.remove(&repo_root)
+            && state.queue.len() < MAX_WORKER_QUEUE_LEN
+            && state.queued.insert(repo_root.clone())
+        {
             state.queue.push_back(repo_root);
             shared.condvar.notify_one();
         }
@@ -284,20 +346,24 @@ struct WatchedRepo {
 }
 
 enum ControlMsg {
-    FsEvent(notify::Result<Event>),
+    DirtyRoots(Vec<PathBuf>),
+    WatchError(notify::Error),
     Trigger(PathBuf),
     Shutdown,
 }
 
-/// Coalesced filesystem watcher backed by `notify` and a bounded [`WorkerPool`].
+/// Coalesced filesystem watcher backed by `notify`, bounded channels, and a bounded [`WorkerPool`].
 ///
-/// Events inside `target/`, `node_modules/`, `.worktrees/`, `.claude/worktrees/`,
-/// and `.git/worktrees/` beneath each watched root are ignored before debouncing
-/// so nested builds and worktrees never trigger event storms.
+/// Events inside `target/`, `node_modules/`, `.git/objects/`, descendants of
+/// `.worktrees/`, `.claude/worktrees/`, and `.git/worktrees/` beneath each
+/// watched root are filtered directly in the OS watcher callback before
+/// enqueuing so nested builds and worktrees never trigger event storms.
 pub struct RepoWatcher {
     watcher: Option<RecommendedWatcher>,
     registry: Arc<Mutex<Vec<WatchedRepo>>>,
-    control_tx: Sender<ControlMsg>,
+    control_tx: Option<SyncSender<ControlMsg>>,
+    shutdown: Arc<AtomicBool>,
+    rescan_needed: Arc<AtomicBool>,
     debounce_handle: Option<JoinHandle<()>>,
     workers: Arc<Mutex<Option<WorkerPool>>>,
     worker_count: usize,
@@ -314,52 +380,91 @@ impl fmt::Debug for RepoWatcher {
 }
 
 impl RepoWatcher {
-    /// Creates a new coalesced repository watcher and returns the receiver for
-    /// background [`WatchEvent`] updates.
+    /// Creates a new coalesced repository watcher and returns the bounded receiver
+    /// for background [`WatchEvent`] updates.
     pub fn new(config: WatchConfig) -> Result<(Self, Receiver<WatchEvent>), GitError> {
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let inspector = RepoInspector::with_options(config.inspect_options.clone());
         let pool = WorkerPool::new(config.worker_threads, inspector, event_tx.clone())?;
         let worker_count = pool.worker_count();
         let workers = Arc::new(Mutex::new(Some(pool)));
         let registry: Arc<Mutex<Vec<WatchedRepo>>> = Arc::new(Mutex::new(Vec::new()));
+        let ignored_dirs = Arc::new(config.ignored_dirs);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let rescan_needed = Arc::new(AtomicBool::new(false));
 
-        let (control_tx, control_rx) = mpsc::channel();
+        let (control_tx, control_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let notify_tx = control_tx.clone();
-        let watcher = notify::recommended_watcher(move |res| {
-            let _ = notify_tx.send(ControlMsg::FsEvent(res));
+        let cb_registry = Arc::clone(&registry);
+        let cb_ignored_dirs = Arc::clone(&ignored_dirs);
+        let cb_shutdown = Arc::clone(&shutdown);
+        let cb_rescan = Arc::clone(&rescan_needed);
+
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if cb_shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let msg = match res {
+                Ok(event) => {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let dirty_roots =
+                        resolve_relevant_roots(&event, &cb_registry, &cb_ignored_dirs);
+                    if dirty_roots.is_empty() {
+                        return;
+                    }
+                    ControlMsg::DirtyRoots(dirty_roots)
+                }
+                Err(err) => ControlMsg::WatchError(err),
+            };
+            if matches!(notify_tx.try_send(msg), Err(TrySendError::Full(_))) {
+                cb_rescan.store(true, Ordering::Release);
+            }
         })?;
 
-        let registry_clone = Arc::clone(&registry);
-        let workers_clone = Arc::clone(&workers);
         let max_supported_delay = Duration::from_secs(3_600);
         let debounce_window = config.debounce_window.min(max_supported_delay);
         let max_coalesce_delay = config
             .max_coalesce_delay
             .min(max_supported_delay)
             .max(debounce_window);
-        let ignored_dirs = config.ignored_dirs;
 
-        let debounce_handle = thread::Builder::new()
+        let ctx = DebounceContext {
+            control_rx,
+            registry: Arc::clone(&registry),
+            workers: Arc::clone(&workers),
+            event_tx,
+            shutdown: Arc::clone(&shutdown),
+            rescan_needed: Arc::clone(&rescan_needed),
+            debounce_window,
+            max_coalesce_delay,
+        };
+
+        let debounce_handle = match thread::Builder::new()
             .name("termoth-git-debouncer".to_owned())
             .spawn(move || {
-                debounce_loop(
-                    control_rx,
-                    &registry_clone,
-                    &workers_clone,
-                    &event_tx,
-                    debounce_window,
-                    max_coalesce_delay,
-                    &ignored_dirs,
-                );
-            })
-            .map_err(|err| GitError::WorkerSpawn(err.to_string()))?;
+                debounce_loop(ctx);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::Release);
+                drop(watcher);
+                drop(control_tx);
+                if let Some(mut pool) = lock_unpoisoned(&workers).take() {
+                    pool.shutdown();
+                }
+                return Err(GitError::WorkerSpawn(err.to_string()));
+            }
+        };
 
         Ok((
             Self {
                 watcher: Some(watcher),
                 registry,
-                control_tx,
+                control_tx: Some(control_tx),
+                shutdown,
+                rescan_needed,
                 debounce_handle: Some(debounce_handle),
                 workers,
                 worker_count,
@@ -409,6 +514,14 @@ impl RepoWatcher {
             }) {
                 return Ok(());
             }
+            if registry.len() >= MAX_WATCHED_REPOS {
+                return Err(GitError::Repository {
+                    context: "watch_limit",
+                    detail: format!(
+                        "maximum watched repository limit ({MAX_WATCHED_REPOS}) reached"
+                    ),
+                });
+            }
         }
 
         if let Some(watcher) = self.watcher.as_mut() {
@@ -452,35 +565,75 @@ impl RepoWatcher {
         if let Some(entry) = removed
             && let Some(watcher) = self.watcher.as_mut()
         {
-            watcher.unwatch(&entry.worktree_root)?;
-            if let Some(git_dir) = entry.extra_git_dir.as_deref() {
-                let _ = watcher.unwatch(git_dir);
+            let worktree_res = watcher.unwatch(&entry.worktree_root);
+            let git_dir_res = entry
+                .extra_git_dir
+                .as_deref()
+                .map(|git_dir| watcher.unwatch(git_dir));
+            worktree_res?;
+            if let Some(Err(err)) = git_dir_res {
+                return Err(GitError::Watch(err));
             }
         }
 
         Ok(())
     }
 
-    /// Triggers an immediate coalesced refresh for `repo_path` on the worker pool.
+    /// Triggers an immediate coalesced refresh for a registered watched repository
+    /// matching `repo_path` on the worker pool. Unwatched paths are ignored.
     pub fn trigger_refresh(&self, repo_path: impl AsRef<Path>) {
-        let _ = self
-            .control_tx
-            .send(ControlMsg::Trigger(repo_path.as_ref().to_path_buf()));
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(matched_root) = self.find_registered_root(repo_path.as_ref()) else {
+            return;
+        };
+        if let Some(tx) = self.control_tx.as_ref()
+            && matches!(
+                tx.try_send(ControlMsg::Trigger(matched_root)),
+                Err(TrySendError::Full(_))
+            )
+        {
+            self.rescan_needed.store(true, Ordering::Release);
+        }
+    }
+
+    fn find_registered_root(&self, target: &Path) -> Option<PathBuf> {
+        let canonical_target = fs::canonicalize(target).ok();
+        let registry = lock_unpoisoned(&self.registry);
+        registry
+            .iter()
+            .find(|item| {
+                item.worktree_root == target
+                    || canonical_target.as_deref().is_some_and(|canon| {
+                        item.canonical_worktree_root
+                            .as_deref()
+                            .is_some_and(|root| canon == root || canon.starts_with(root))
+                    })
+            })
+            .map(|item| item.worktree_root.clone())
     }
 }
 
 impl Drop for RepoWatcher {
     fn drop(&mut self) {
-        // 1. Stop OS watch callbacks first.
+        // 1. Signal out-of-band shutdown immediately so nothing blocks behind a backlog.
+        self.shutdown.store(true, Ordering::Release);
+
+        // 2. Stop OS watch callbacks and release the callback's channel sender clone.
         self.watcher.take();
 
-        // 2. Wake and join the debouncer thread.
-        let _ = self.control_tx.send(ControlMsg::Shutdown);
+        // 3. Best-effort non-blocking wakeup, then drop the final control sender to disconnect immediately.
+        if let Some(tx) = self.control_tx.take() {
+            let _ = tx.try_send(ControlMsg::Shutdown);
+        }
+
+        // 4. Join the debouncer thread.
         if let Some(handle) = self.debounce_handle.take() {
             let _ = handle.join();
         }
 
-        // 3. Shut down and join all worker pool threads.
+        // 5. Shut down and join all worker pool threads.
         if let Some(mut pool) = lock_unpoisoned(&self.workers).take() {
             pool.shutdown();
         }
@@ -493,63 +646,83 @@ struct PendingDirty {
     last_seen: Instant,
 }
 
-fn debounce_loop(
+struct DebounceContext {
     control_rx: Receiver<ControlMsg>,
-    registry: &Mutex<Vec<WatchedRepo>>,
-    workers: &Mutex<Option<WorkerPool>>,
-    event_tx: &Sender<WatchEvent>,
+    registry: Arc<Mutex<Vec<WatchedRepo>>>,
+    workers: Arc<Mutex<Option<WorkerPool>>>,
+    event_tx: SyncSender<WatchEvent>,
+    shutdown: Arc<AtomicBool>,
+    rescan_needed: Arc<AtomicBool>,
     debounce_window: Duration,
     max_coalesce_delay: Duration,
-    ignored_dirs: &[String],
-) {
+}
+
+fn debounce_loop(ctx: DebounceContext) {
     let mut pending: HashMap<PathBuf, PendingDirty> = HashMap::new();
 
     loop {
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        if ctx.rescan_needed.swap(false, Ordering::AcqRel) {
+            let now = Instant::now();
+            let watched = lock_unpoisoned(&ctx.registry).clone();
+            for repo in &watched {
+                mark_dirty(&mut pending, &repo.worktree_root, now);
+            }
+        }
+
         let next_deadline = pending
             .values()
             .map(|entry| {
-                let quiet_deadline = entry.last_seen + debounce_window;
-                let hard_deadline = entry.first_seen + max_coalesce_delay;
+                let quiet_deadline = entry.last_seen + ctx.debounce_window;
+                let hard_deadline = entry.first_seen + ctx.max_coalesce_delay;
                 quiet_deadline.min(hard_deadline)
             })
             .min();
 
-        let msg = match next_deadline {
-            None => match control_rx.recv() {
+        let wait = match next_deadline {
+            None => DEBOUNCE_POLL_SLICE,
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(DEBOUNCE_POLL_SLICE),
+        };
+
+        let msg = if wait.is_zero() {
+            None
+        } else {
+            match ctx.control_rx.recv_timeout(wait) {
                 Ok(msg) => Some(msg),
-                Err(_) => return,
-            },
-            Some(deadline) => {
-                let wait = deadline.saturating_duration_since(Instant::now());
-                if wait.is_zero() {
-                    None
-                } else {
-                    match control_rx.recv_timeout(wait) {
-                        Ok(msg) => Some(msg),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         };
+
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return;
+        }
 
         if let Some(msg) = msg {
             match msg {
                 ControlMsg::Shutdown => return,
                 ControlMsg::Trigger(path) => {
-                    submit_to_pool(workers, path);
+                    submit_to_pool(&ctx.workers, path);
                 }
-                ControlMsg::FsEvent(Ok(event)) => {
-                    handle_fs_event(event, registry, ignored_dirs, &mut pending);
+                ControlMsg::DirtyRoots(roots) => {
+                    let now = Instant::now();
+                    for root in roots {
+                        mark_dirty(&mut pending, &root, now);
+                    }
                 }
-                ControlMsg::FsEvent(Err(err)) => {
+                ControlMsg::WatchError(err) => {
                     warn!(error = %err, "filesystem watcher reported error");
                     let path = err
                         .paths
                         .first()
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let _ = event_tx.send(WatchEvent::Error {
+                    let _ = ctx.event_tx.try_send(WatchEvent::Error {
                         path,
                         message: err.to_string(),
                     });
@@ -557,12 +730,21 @@ fn debounce_loop(
             }
         }
 
+        if ctx.rescan_needed.swap(false, Ordering::AcqRel) {
+            let now = Instant::now();
+            let watched = lock_unpoisoned(&ctx.registry).clone();
+            for repo in &watched {
+                mark_dirty(&mut pending, &repo.worktree_root, now);
+            }
+        }
+
         let now = Instant::now();
         let mut ready = Vec::new();
         pending.retain(|root, entry| {
-            let quiet_elapsed = now.saturating_duration_since(entry.last_seen) >= debounce_window;
+            let quiet_elapsed =
+                now.saturating_duration_since(entry.last_seen) >= ctx.debounce_window;
             let hard_elapsed =
-                now.saturating_duration_since(entry.first_seen) >= max_coalesce_delay;
+                now.saturating_duration_since(entry.first_seen) >= ctx.max_coalesce_delay;
             if quiet_elapsed || hard_elapsed {
                 ready.push(root.clone());
                 false
@@ -572,39 +754,32 @@ fn debounce_loop(
         });
 
         for root in ready {
-            submit_to_pool(workers, root);
+            submit_to_pool(&ctx.workers, root);
         }
     }
 }
 
-fn handle_fs_event(
-    event: Event,
+fn resolve_relevant_roots(
+    event: &Event,
     registry: &Mutex<Vec<WatchedRepo>>,
     ignored_dirs: &[String],
-    pending: &mut HashMap<PathBuf, PendingDirty>,
-) {
-    // Ignore read-only access events so inspections never trigger self-feedback loops.
-    if matches!(event.kind, EventKind::Access(_)) {
-        return;
+) -> Vec<PathBuf> {
+    let registry_guard = lock_unpoisoned(registry);
+    if registry_guard.is_empty() {
+        return Vec::new();
     }
-
-    let watched = lock_unpoisoned(registry).clone();
-    if watched.is_empty() {
-        return;
-    }
-
-    let now = Instant::now();
 
     // Empty path list can indicate a backend rescan event; refresh all watched roots.
     if event.paths.is_empty() {
-        for repo in &watched {
-            mark_dirty(pending, &repo.worktree_root, now);
-        }
-        return;
+        return registry_guard
+            .iter()
+            .map(|repo| repo.worktree_root.clone())
+            .collect();
     }
 
+    let mut dirty = Vec::new();
     for event_path in &event.paths {
-        for repo in &watched {
+        for repo in registry_guard.iter() {
             let in_worktree = path_matches_root(
                 event_path,
                 &repo.worktree_root,
@@ -616,8 +791,9 @@ fn handle_fs_event(
                     repo.canonical_worktree_root.as_deref(),
                     event_path,
                     ignored_dirs,
-                ) {
-                    mark_dirty(pending, &repo.worktree_root, now);
+                ) && !dirty.contains(&repo.worktree_root)
+                {
+                    dirty.push(repo.worktree_root.clone());
                 }
                 continue;
             }
@@ -628,11 +804,14 @@ fn handle_fs_event(
                     extra_git_dir,
                     repo.canonical_extra_git_dir.as_deref(),
                 )
+                && !dirty.contains(&repo.worktree_root)
             {
-                mark_dirty(pending, &repo.worktree_root, now);
+                dirty.push(repo.worktree_root.clone());
             }
         }
     }
+
+    dirty
 }
 
 fn path_matches_root(event_path: &Path, root: &Path, canonical_root: Option<&Path>) -> bool {

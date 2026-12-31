@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,22 +71,165 @@ impl RepoInspector {
     }
 }
 
+/// Restricts sensitive `gix` config reads (external filters, diff drivers, `core.worktree`,
+/// `core.fsmonitor`, `core.attributesFile`, `core.excludesFile`, etc.) to caller-supplied
+/// in-memory API/CLI overrides only, ignoring all untrusted repository-local config sections.
+fn untrusted_repo_config_filter(meta: &gix::config::file::Metadata) -> bool {
+    matches!(
+        meta.source,
+        gix::config::Source::Api | gix::config::Source::Cli
+    )
+}
+
+/// Builds isolated, reduced-trust `gix` open options so malicious `.git/config` files
+/// cannot execute external commands (`filter.*`, `diff.*.external`, `diff.*.textconv`,
+/// `core.fsmonitor`), load arbitrary includes (`include.path`), or redirect paths.
+fn safe_open_options() -> gix::open::Options {
+    gix::open::Options::isolated()
+        .with_enforced_trust(gix::sec::Trust::Reduced)
+        .filter_config_section(untrusted_repo_config_filter)
+        .config_overrides([
+            "core.attributesFile=",
+            "core.excludesFile=",
+            "core.fsmonitor=false",
+            "diff.external=",
+        ])
+        .configure_related_repository(|_related, opts| {
+            Ok(ControlFlow::Continue(
+                opts.with_enforced_trust(gix::sec::Trust::Reduced)
+                    .filter_config_section(untrusted_repo_config_filter),
+            ))
+        })
+}
+
 pub(crate) fn discover_repo(path: &Path) -> Result<gix::Repository, GitError> {
     let start = if path.is_file() {
-        path.parent().unwrap_or(path)
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else if path.as_os_str().is_empty() {
+        Path::new(".")
     } else {
         path
     };
-    let mut repo = gix::discover(start).map_err(|err| GitError::Discover {
-        path: path.to_path_buf(),
-        detail: err.to_string(),
-    })?;
+
+    let (discovered_path, _trust) =
+        gix::discover::upwards(start).map_err(|err| GitError::Discover {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    let (discovered_git_dir, discovered_workdir) =
+        discovered_path.into_repository_and_work_tree_directories();
+
+    let mut repo = safe_open_options()
+        .discover(start)
+        .map_err(|err| GitError::Discover {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
     repo.make_paths_absolute()
         .map_err(|err| GitError::Repository {
             context: "make_paths_absolute",
             detail: err.to_string(),
         })?;
+
+    validate_worktree_containment(&repo, &discovered_git_dir, discovered_workdir.as_deref())?;
     Ok(repo)
+}
+
+fn validate_worktree_containment(
+    repo: &gix::Repository,
+    discovered_git_dir: &Path,
+    discovered_workdir: Option<&Path>,
+) -> Result<(), GitError> {
+    // Freshly initialized non-bare repositories without an index yet can be reported by
+    // `gix::discover::upwards` without an explicit workdir even though their git_dir is `.git`.
+    let expected_workdir = discovered_workdir.map(Path::to_path_buf).or_else(|| {
+        (discovered_git_dir.file_name() == Some(OsStr::new(".git"))).then(|| {
+            discovered_git_dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        })
+    });
+
+    let canon_expected = match expected_workdir.as_deref() {
+        Some(expected) => Some(
+            fs::canonicalize(expected).map_err(|err| GitError::Repository {
+                context: "validate_worktree_containment",
+                detail: format!("failed to canonicalize discovered repository root: {err}"),
+            })?,
+        ),
+        None => None,
+    };
+
+    if let Some(actual_workdir) = repo.workdir() {
+        let Some(expected_root) = canon_expected.as_deref() else {
+            return Err(GitError::Repository {
+                context: "validate_worktree_containment",
+                detail: "bare repository resolved an unexpected working tree".to_owned(),
+            });
+        };
+
+        let canon_actual =
+            fs::canonicalize(actual_workdir).map_err(|err| GitError::Repository {
+                context: "validate_worktree_containment",
+                detail: format!("failed to canonicalize working tree: {err}"),
+            })?;
+
+        if canon_actual.parent().is_none() || canon_actual != expected_root {
+            return Err(GitError::Repository {
+                context: "validate_worktree_containment",
+                detail: "repository working tree escapes discovered repository root".to_owned(),
+            });
+        }
+    }
+
+    validate_configured_core_worktree(repo, canon_expected.as_deref())?;
+    Ok(())
+}
+
+/// Rejects repositories whose `.git/config` declares a `core.worktree` pointing outside
+/// the discovered repository root (such as `/` or a parent home directory).
+fn validate_configured_core_worktree(
+    repo: &gix::Repository,
+    canon_expected: Option<&Path>,
+) -> Result<(), GitError> {
+    let Some(raw_worktree) = repo.config_snapshot().string("core.worktree") else {
+        return Ok(());
+    };
+
+    let Some(expected_root) = canon_expected else {
+        return Err(GitError::Repository {
+            context: "validate_worktree_containment",
+            detail: "bare repository declares untrusted core.worktree redirect".to_owned(),
+        });
+    };
+
+    let parsed =
+        gix::path::from_bstr(raw_worktree.as_bstr()).map_err(|_| GitError::Repository {
+            context: "validate_worktree_containment",
+            detail: "invalid core.worktree path in repository config".to_owned(),
+        })?;
+    let resolved = if parsed.is_absolute() {
+        parsed.into_owned()
+    } else {
+        repo.git_dir().join(parsed.as_ref())
+    };
+    let canon_configured = fs::canonicalize(&resolved).map_err(|_| GitError::Repository {
+        context: "validate_worktree_containment",
+        detail: "core.worktree path could not be resolved inside repository root".to_owned(),
+    })?;
+
+    if canon_configured.parent().is_none() || !canon_configured.starts_with(expected_root) {
+        return Err(GitError::Repository {
+            context: "validate_worktree_containment",
+            detail: "core.worktree escapes discovered repository root".to_owned(),
+        });
+    }
+
+    Ok(())
 }
 
 fn resolve_head_ref(repo: &gix::Repository) -> Result<HeadRef, GitError> {
@@ -135,6 +280,17 @@ fn resolve_roots_and_kind(
             context: "main_repo",
             detail: err.to_string(),
         })?;
+        let expected_main = main_repo.workdir().and_then(|wt| fs::canonicalize(wt).ok());
+        if let Some(canon_main) = expected_main.as_deref()
+            && canon_main.parent().is_none()
+        {
+            return Err(GitError::Repository {
+                context: "validate_worktree_containment",
+                detail: "main repository working tree resolved to filesystem root".to_owned(),
+            });
+        }
+        validate_configured_core_worktree(&main_repo, expected_main.as_deref())?;
+
         let repo_root = main_repo
             .workdir()
             .unwrap_or_else(|| main_repo.git_dir())

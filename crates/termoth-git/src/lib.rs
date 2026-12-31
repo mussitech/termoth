@@ -19,6 +19,6 @@ pub use types::{
     WorktreeHealth, WorktreeKind,
 };
 pub use watcher::{
-    DEFAULT_MAX_COALESCE_DELAY, MAX_WORKER_THREADS, RepoWatcher, WatchConfig, WatchEvent,
-    WorkerPool, default_worker_threads, should_ignore_path,
+    DEFAULT_MAX_COALESCE_DELAY, MAX_WATCHED_REPOS, MAX_WORKER_THREADS, RepoWatcher, WatchConfig,
+    WatchEvent, WorkerPool, default_worker_threads, should_ignore_path,
 };
