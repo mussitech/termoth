@@ -6,15 +6,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, Render, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled,
-    Subscription, Task, WeakEntity, Window, div, px,
+    AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalRequest, MAX_PROTOCOL_TEXT_BYTES, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, MAX_PROTOCOL_TEXT_BYTES, PaneId, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskPriority, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -28,6 +28,10 @@ use termoth_ui::{
     smart_session_title,
 };
 
+use crate::chrome::asks_hub::{
+    AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel, can_resolve_ask,
+    format_sha256_short_prefix, render_asks_hub,
+};
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
@@ -43,6 +47,10 @@ use crate::chrome::monitor_modal::{
     MonitorModalActions, MonitorModalModel, MonitorModalPaneRow, render_monitor_modal,
 };
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
+use crate::chrome::settings_sheet::{
+    SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
+    render_settings_sheet,
+};
 use crate::chrome::sidebar::{
     SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabDragMove, SidebarTabItem,
     SidebarWorkspaceDragMove, render_sidebar,
@@ -53,12 +61,16 @@ use crate::chrome::split_view::{
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
-    RenameTarget, SanitizedGitSummary, aggregate_cursor_state, chrome_hairline,
-    collapse_home_prefix, current_home_dir, format_display_path, format_primary_shortcut,
-    is_disallowed_ui_char, pane_status_to_cursor_state, resolve_inline_rename_seed,
+    RenameTarget, SanitizedGitSummary, aggregate_cursor_state, bounded_utf8_prefix, caption_font,
+    chrome_hairline, collapse_home_prefix, current_home_dir, format_display_path,
+    format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
+    mono_metric_font, overlay_hairline, pane_status_to_cursor_state, resolve_inline_rename_seed,
     sanitize_display_text_opt, tab_shortcut_hint, ui_body_font, ui_label_font,
 };
-use crate::control_plane_state::{ControlPlaneState, DEFAULT_TIMELINE_LIMIT, PaneAttentionState};
+use crate::control_plane_state::{
+    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, PaneAttentionState,
+    SettingsSection, SurfaceMode, is_ask_resolvable,
+};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
 };
@@ -301,8 +313,14 @@ pub struct WorkspaceView {
     panes: HashMap<PaneId, PaneEntry>,
     daemon: DaemonBridge,
     daemon_state: DaemonConnectionState,
+    daemon_embedded: bool,
     daemon_error: Option<String>,
     control_plane: ControlPlaneState,
+    asks_hub_generation: u64,
+    asks_hub_deny_reason_editing: bool,
+    settings_generation: u64,
+    hook_cmd_copied: bool,
+    _hook_copy_reset_task: Option<Task<()>>,
     git: Option<GitBridge>,
     git_snapshots: GitSnapshotCache,
     monitor: Option<MonitorBridge>,
@@ -342,6 +360,7 @@ impl fmt::Debug for WorkspaceView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkspaceView")
             .field("daemon_state", &self.daemon_state)
+            .field("daemon_embedded", &self.daemon_embedded)
             .field("control_plane", &self.control_plane)
             .field("pane_count", &self.panes.len())
             .field("sidebar_open", &self.sidebar_open)
@@ -376,6 +395,7 @@ impl WorkspaceView {
         // or the window regains OS activation so the active terminal cursor stays solid.
         let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
             if !this.has_modal_or_inline_focus()
+                && matches!(this.control_plane.surface_mode, SurfaceMode::Terminal)
                 && this
                     .workspace
                     .active_pane()
@@ -535,8 +555,14 @@ impl WorkspaceView {
             panes: HashMap::new(),
             daemon,
             daemon_state: DaemonConnectionState::Connecting,
+            daemon_embedded: false,
             daemon_error: None,
             control_plane: ControlPlaneState::default(),
+            asks_hub_generation: 0,
+            asks_hub_deny_reason_editing: false,
+            settings_generation: 0,
+            hook_cmd_copied: false,
+            _hook_copy_reset_task: None,
             git,
             git_snapshots: GitSnapshotCache::default(),
             monitor,
@@ -606,6 +632,22 @@ impl WorkspaceView {
             Some(redactor) => redactor.redact_and_sanitize(raw, true, MAX_PROTOCOL_TEXT_BYTES),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
         }
+    }
+
+    fn sanitize_control_plane_multiline(&self, raw: &str) -> String {
+        if raw.is_empty() {
+            return String::new();
+        }
+        match self.redactor.as_ref() {
+            Some(redactor) => redactor.redact_and_sanitize(raw, false, MAX_PROTOCOL_TEXT_BYTES),
+            None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
+        }
+    }
+
+    fn sync_control_plane_active(&self) {
+        let active =
+            self.control_plane.is_control_plane_active() || self.control_plane.settings_open;
+        self.daemon.set_control_plane_active(active);
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
@@ -687,6 +729,8 @@ impl WorkspaceView {
             || self.context_menu.is_some()
             || self.palette.open
             || self.monitor_modal_open
+            || self.control_plane.asks_hub.open
+            || self.control_plane.settings_open
             || self.find_bar.open
     }
 
@@ -702,7 +746,9 @@ impl WorkspaceView {
     }
 
     fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal_or_inline_focus() {
+        if self.has_modal_or_inline_focus()
+            || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+        {
             window.focus(&self.focus_handle, cx);
         } else {
             self.focus_active_canvas(window, cx);
@@ -714,6 +760,16 @@ impl WorkspaceView {
         self.palette.close();
         self.monitor_modal_open = false;
         self.inline_rename = None;
+        if self.control_plane.asks_hub.open {
+            self.control_plane.close_asks_hub();
+            self.asks_hub_deny_reason_editing = false;
+        }
+        if self.control_plane.settings_open {
+            self.control_plane.close_settings();
+            self.hook_cmd_copied = false;
+            self._hook_copy_reset_task = None;
+        }
+        self.sync_control_plane_active();
     }
 
     fn pane_badge(&self, pane_id: PaneId) -> SessionBadgeKind {
@@ -1444,6 +1500,184 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
+    fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient_overlays();
+        self.control_plane.open_asks_hub();
+        self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
+        self.asks_hub_deny_reason_editing = false;
+        self.sync_control_plane_active();
+        self.daemon
+            .refresh_control_plane(self.control_plane.timeline_filter_pane);
+        self.sync_focus(window, cx);
+    }
+
+    fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.control_plane.close_asks_hub();
+        self.asks_hub_deny_reason_editing = false;
+        self.sync_control_plane_active();
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control_plane.asks_hub.open {
+            self.close_asks_hub(window, cx);
+        } else {
+            self.open_asks_hub(window, cx);
+        }
+    }
+
+    fn open_settings(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_transient_overlays();
+        self.control_plane.open_settings(section);
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        self.sync_control_plane_active();
+        self.daemon
+            .refresh_control_plane(self.control_plane.timeline_filter_pane);
+        self.sync_focus(window, cx);
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.control_plane.close_settings();
+        self.hook_cmd_copied = false;
+        self._hook_copy_reset_task = None;
+        self.sync_control_plane_active();
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control_plane.settings_open {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(self.control_plane.settings_section, window, cx);
+        }
+    }
+
+    fn select_settings_section(&mut self, section: SettingsSection) {
+        self.control_plane.settings_section = section;
+        self.sync_control_plane_active();
+        if matches!(section, SettingsSection::Hooks) {
+            self.daemon
+                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+        }
+    }
+
+    fn set_surface_mode(&mut self, mode: SurfaceMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inline_rename_if_active(window, cx);
+        if self.control_plane.surface_mode == mode {
+            self.sync_focus(window, cx);
+            return;
+        }
+        if matches!(mode, SurfaceMode::AgentView) && self.find_bar.open {
+            self.clear_all_canvas_searches(cx);
+            self.find_bar.close();
+        }
+        self.control_plane.set_surface_mode(mode);
+        self.sync_control_plane_active();
+        if matches!(mode, SurfaceMode::AgentView) {
+            self.daemon
+                .refresh_control_plane(self.control_plane.timeline_filter_pane);
+        }
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_surface_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.control_plane.surface_mode {
+            SurfaceMode::Terminal => SurfaceMode::AgentView,
+            SurfaceMode::AgentView => SurfaceMode::Terminal,
+        };
+        self.set_surface_mode(next, window, cx);
+    }
+
+    fn resolve_ask_decision(&mut self, ask_id: &str, decision: ApprovalDecision) {
+        // Ensure selection matches `ask_id` first so clicking Deny on a different ask clears any
+        // deny-reason draft typed for the previously selected ask before `begin_resolution`.
+        let _ = self.control_plane.select_ask(ask_id);
+        let Some(req) = self.control_plane.begin_resolution(ask_id, decision) else {
+            return;
+        };
+        self.asks_hub_deny_reason_editing = false;
+        self.daemon.resolve_approval(
+            req.approval_id,
+            req.expected_payload_sha256,
+            req.decision,
+            req.reason,
+        );
+    }
+
+    fn jump_to_ask_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.control_plane.close_asks_hub();
+        self.asks_hub_deny_reason_editing = false;
+        self.control_plane.set_surface_mode(SurfaceMode::Terminal);
+        self.sync_control_plane_active();
+        let prev_pane = self.workspace.active_pane();
+        let _ = self.workspace.select_pane(pane_id);
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        let current = cx.global::<TermothTheme>().clone();
+        let next = !current.source.reduced_motion;
+        cx.set_global(current.with_reduced_motion(next));
+    }
+
+    fn copy_hook_setup_command(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            TERMOTH_HOOK_SETUP_COMMAND.to_owned(),
+        ));
+        self.hook_cmd_copied = true;
+        self._hook_copy_reset_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.hook_cmd_copied = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn selected_ask_is_actionable(&self) -> bool {
+        self.control_plane.selected_ask().is_some_and(|ask| {
+            let in_flight = ask
+                .approval_id
+                .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
+            can_resolve_ask(ask, in_flight)
+        })
+    }
+
+    fn append_deny_reason_text(&mut self, text: &str) -> bool {
+        let bounded = bounded_utf8_prefix(text, termoth_ui::MAX_PASTE_BYTES);
+        let filtered: String = bounded
+            .chars()
+            .filter(|&ch| !is_disallowed_ui_char(ch))
+            .collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        let mut next = self.control_plane.asks_hub.deny_reason_draft.clone();
+        next.push_str(&filtered);
+        self.control_plane.asks_hub.set_deny_reason_draft(&next);
+        true
+    }
+
+    fn pop_deny_reason_char(&mut self) -> bool {
+        let mut next = self.control_plane.asks_hub.deny_reason_draft.clone();
+        if next.pop().is_some() {
+            self.control_plane.asks_hub.set_deny_reason_draft(&next);
+            true
+        } else {
+            false
+        }
+    }
+
     fn request_reconnect(&mut self) {
         if !matches!(self.daemon_state, DaemonConnectionState::Disconnected) {
             return;
@@ -1526,7 +1760,13 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::ScrollLines(lines) => {
-                if self.palette.open || self.monitor_modal_open || self.context_menu.is_some() {
+                if self.palette.open
+                    || self.monitor_modal_open
+                    || self.control_plane.asks_hub.open
+                    || self.control_plane.settings_open
+                    || self.context_menu.is_some()
+                    || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+                {
                     return;
                 }
                 self.handle_canvas_scroll(pane_id, *lines, cx);
@@ -1582,14 +1822,14 @@ impl WorkspaceView {
                     "connected to termothd"
                 );
                 self.daemon_state = DaemonConnectionState::Connected;
+                self.daemon_embedded = embedded;
                 self.daemon_error = None;
                 self.control_plane.on_connected(connection_generation);
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.sync_existing_panes(existing_panes, window, cx);
                 self.daemon.list_pane_pids();
-                self.daemon
-                    .set_control_plane_active(self.control_plane.is_control_plane_active());
+                self.sync_control_plane_active();
             }
             DaemonUiEvent::ConnectionFailed {
                 connection_generation,
@@ -1603,6 +1843,8 @@ impl WorkspaceView {
                     return;
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
+                self.daemon_embedded = false;
+                self.asks_hub_deny_reason_editing = false;
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
                     self.control_plane.on_disconnected();
@@ -1617,6 +1859,8 @@ impl WorkspaceView {
                     return;
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
+                self.daemon_embedded = false;
+                self.asks_hub_deny_reason_editing = false;
                 self.control_plane.on_disconnected();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -1660,6 +1904,7 @@ impl WorkspaceView {
                         if stale_seq && !needs_resync {
                             if self.workspace.active_pane() == Some(pane_id)
                                 && !self.has_modal_or_inline_focus()
+                                && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
                             {
                                 let handle = canvas.read(cx).focus_handle();
                                 window.focus(&handle, cx);
@@ -1714,7 +1959,9 @@ impl WorkspaceView {
                     self.daemon.resize_pane(pane_id, live_size, true);
                 }
                 if self.workspace.active_pane() == Some(pane_id) {
-                    if !self.has_modal_or_inline_focus() {
+                    if !self.has_modal_or_inline_focus()
+                        && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+                    {
                         self.focus_active_canvas(window, cx);
                     }
                     if self.find_bar.open {
@@ -3155,7 +3402,29 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::PendingAsksHub => {
+                self.open_asks_hub(window, cx);
+                cx.notify();
+                return;
+            }
+            PaletteCommand::ToggleAgentView => {
+                self.toggle_surface_mode(window, cx);
+                cx.notify();
+                return;
+            }
+            PaletteCommand::SettingsAndTools => {
+                self.open_settings(SettingsSection::General, window, cx);
+                cx.notify();
+                return;
+            }
+            PaletteCommand::RefreshControlPlane => {
+                self.daemon
+                    .refresh_control_plane(self.control_plane.timeline_filter_pane);
+            }
             PaletteCommand::FindInTerminal => {
+                if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+                    self.set_surface_mode(SurfaceMode::Terminal, window, cx);
+                }
                 self.open_find_bar(window, cx);
             }
             PaletteCommand::RestartShell => self.action_restart_shell(cx),
@@ -3340,7 +3609,163 @@ impl WorkspaceView {
             }
         }
 
-        // 4. System Monitor modal captures Escape and toggle shortcut cleanly.
+        // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
+        if self.control_plane.asks_hub.open {
+            if self.asks_hub_deny_reason_editing && !self.selected_ask_is_actionable() {
+                self.asks_hub_deny_reason_editing = false;
+            }
+            if self.asks_hub_deny_reason_editing {
+                match key {
+                    "escape" => {
+                        self.asks_hub_deny_reason_editing = false;
+                        self.control_plane.asks_hub.clear_deny_reason_draft();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        if let Some(ask_id) =
+                            self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                        {
+                            self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                        } else {
+                            self.asks_hub_deny_reason_editing = false;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" | "delete" => {
+                        if mods.platform || mods.control {
+                            self.control_plane.asks_hub.clear_deny_reason_draft();
+                        } else {
+                            self.pop_deny_reason_char();
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        if is_text_paste_shortcut(mods, key) {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                                && self.append_deny_reason_text(&text)
+                            {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if !mods.control
+                            && !mods.platform
+                            && !mods.alt
+                            && let Some(text) = ks.key_char.as_deref()
+                            && self.append_deny_reason_text(text)
+                        {
+                            cx.notify();
+                        }
+                        if !ks.is_modifier_key() {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if key == "escape"
+                || (is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("j"))
+            {
+                self.close_asks_hub(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            match key {
+                "up" => {
+                    self.control_plane.select_prev_ask();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.control_plane.select_next_ask();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(pane_id) = self
+                        .control_plane
+                        .selected_ask()
+                        .and_then(|ask| ask.pane_id)
+                    {
+                        self.jump_to_ask_pane(pane_id, window, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {
+                    if !mods.control && !mods.platform && !mods.alt && !mods.shift {
+                        match key.to_ascii_lowercase().as_str() {
+                            "s" => {
+                                if let Some(ask_id) =
+                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                                {
+                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "v" => {
+                                if let Some(ask_id) =
+                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                                {
+                                    self.control_plane.toggle_inspect_ask(&ask_id);
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "n" => {
+                                if let Some(ask_id) =
+                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                                {
+                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !ks.is_modifier_key() {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 5. Settings & Tools sheet captures Escape and toggle shortcut cleanly.
+        if self.control_plane.settings_open {
+            if key == "escape"
+                || (is_chrome_primary_modifier(mods) && is_settings_shortcut_key(key))
+            {
+                self.close_settings(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !ks.is_modifier_key() {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // 6. System Monitor modal captures Escape and toggle shortcut cleanly.
         if self.monitor_modal_open {
             if key == "escape"
                 || (is_chrome_secondary_shift_modifier(mods) && key.eq_ignore_ascii_case("m"))
@@ -3410,6 +3835,12 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "v" => {
+                    self.toggle_surface_mode(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -3457,7 +3888,22 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "j" => {
+                    self.toggle_asks_hub(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                k if is_settings_shortcut_key(k) => {
+                    self.toggle_settings(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "f" => {
+                    if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        self.set_surface_mode(SurfaceMode::Terminal, window, cx);
+                    }
                     self.toggle_find_bar(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -3614,6 +4060,156 @@ impl WorkspaceView {
             window_width,
             active_workspace,
             active_tab,
+            surface_mode: self.control_plane.surface_mode,
+            pending_asks_count: self.control_plane.total_pending_asks(),
+            highest_ask_priority: self.control_plane.highest_priority(),
+            asks_hub_open: self.control_plane.asks_hub.open,
+            settings_open: self.control_plane.settings_open,
+        }
+    }
+
+    fn build_asks_hub_model(&self) -> AsksHubModel {
+        let selected_id = self.control_plane.asks_hub.selected_ask_id.as_deref();
+        let expanded_id = self.control_plane.asks_hub.expanded_ask_id.as_deref();
+
+        let items = self
+            .control_plane
+            .pending_asks
+            .iter()
+            .map(|ask| {
+                let resolvable = is_ask_resolvable(ask);
+                let in_flight = ask
+                    .approval_id
+                    .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
+                let pane_label = ask
+                    .pane_id
+                    .filter(|pid| self.workspace.contains_pane(*pid))
+                    .map(|pid| SharedString::from(self.pane_display_title(pid)));
+                let title_sanitized = self.sanitize(&ask.title);
+                let title = if title_sanitized.trim().is_empty() {
+                    SharedString::from("Pending ask")
+                } else {
+                    SharedString::from(title_sanitized)
+                };
+                let summary_detail = SharedString::from(self.sanitize(&ask.detail));
+                let expanded = expanded_id == Some(ask.ask_id.as_str());
+                let expanded_detail = if expanded {
+                    SharedString::from(self.sanitize_control_plane_multiline(&ask.detail))
+                } else {
+                    SharedString::from("")
+                };
+                let sha256_short_prefix =
+                    format_sha256_short_prefix(ask.payload_sha256).map(SharedString::from);
+
+                AsksHubAskItem {
+                    ask_id: ask.ask_id.clone(),
+                    priority: ask.priority,
+                    source: ask.source,
+                    risk_level: ask.risk_level,
+                    pane_id: ask.pane_id,
+                    pane_label,
+                    title,
+                    summary_detail,
+                    expanded_detail,
+                    sha256_short_prefix,
+                    resolvable,
+                    in_flight,
+                    selected: selected_id == Some(ask.ask_id.as_str()),
+                    expanded,
+                }
+            })
+            .collect();
+
+        let feedback = self
+            .control_plane
+            .asks_hub
+            .last_feedback
+            .as_ref()
+            .map(|fb| {
+                let detail = fb
+                    .detail
+                    .as_deref()
+                    .map(|raw| self.sanitize(raw))
+                    .filter(|s| !s.trim().is_empty());
+                let message = match detail {
+                    Some(text) => SharedString::from(format!("{} · {text}", fb.approval_id)),
+                    None => SharedString::from(format!("{}", fb.approval_id)),
+                };
+                AsksHubFeedback {
+                    kind: fb.kind,
+                    message,
+                }
+            });
+
+        let deny_reason_editing =
+            self.asks_hub_deny_reason_editing && self.selected_ask_is_actionable();
+        let deny_reason_draft = if deny_reason_editing {
+            SharedString::from(self.sanitize(&self.control_plane.asks_hub.deny_reason_draft))
+        } else {
+            SharedString::from("")
+        };
+
+        AsksHubModel {
+            open_generation: self.asks_hub_generation,
+            total_count: self.control_plane.total_pending_asks(),
+            blocking_count: self.control_plane.blocking_ask_count(),
+            items,
+            feedback,
+            deny_reason_editing,
+            deny_reason_draft,
+        }
+    }
+
+    fn build_settings_sheet_model(&self, theme: &TermothTheme) -> SettingsSheetModel {
+        let hook_events = self
+            .control_plane
+            .hook_events
+            .iter()
+            .map(|ev| {
+                let agent = self.sanitize(&ev.agent_kind);
+                let agent_kind = if agent.trim().is_empty() {
+                    SharedString::from("agent")
+                } else {
+                    SharedString::from(agent)
+                };
+                let name = self.sanitize(&ev.hook_name);
+                let hook_name = if name.trim().is_empty() {
+                    SharedString::from("hook")
+                } else {
+                    SharedString::from(name)
+                };
+                let detail = SharedString::from(self.sanitize(&ev.detail));
+                let outcome = ev
+                    .outcome
+                    .as_deref()
+                    .map(|raw| self.sanitize(raw))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SharedString::from);
+
+                SettingsHookEventItem {
+                    hook_event_id: ev.hook_event_id,
+                    agent_kind,
+                    hook_name,
+                    detail,
+                    outcome,
+                    exit_code: ev.exit_code,
+                    duration_ms: ev.duration_ms,
+                    created_at_ms: ev.created_at_ms,
+                }
+            })
+            .collect();
+
+        SettingsSheetModel {
+            open_generation: self.settings_generation,
+            active_section: self.control_plane.settings_section,
+            daemon_state: self.daemon_state.clone(),
+            daemon_embedded: self.daemon_embedded,
+            font_size: self.font_size,
+            reduced_motion: theme.source.reduced_motion,
+            surface_mode: self.control_plane.surface_mode,
+            pending_asks_count: self.control_plane.total_pending_asks(),
+            hook_cmd_copied: self.hook_cmd_copied,
+            hook_events,
         }
     }
 
@@ -4127,6 +4723,264 @@ impl WorkspaceView {
             .child(content)
             .into_any_element()
     }
+
+    fn render_agent_view_placeholder(
+        &self,
+        theme: &TermothTheme,
+        view: WeakEntity<Self>,
+    ) -> AnyElement {
+        let (label_font, label_size, label_lh) = ui_label_font(theme);
+        let (body_font, body_size, body_lh) = ui_body_font(theme);
+        let (cap_font, cap_size, cap_lh) = caption_font(theme);
+        let (metric_font, _, _) = mono_metric_font(theme);
+
+        let pending_count = self.control_plane.total_pending_asks();
+        let blocking_count = self.control_plane.blocking_ask_count();
+        let peers_count = self.control_plane.mthop_peers.len();
+        let timeline_count = self.control_plane.timeline.len();
+        let panes_count = self.panes.len();
+
+        let asks_value_color = match self.control_plane.highest_priority() {
+            Some(PendingAskPriority::P0Critical) => theme.colors.erro,
+            Some(PendingAskPriority::P1Approval | PendingAskPriority::P2Reply) => {
+                theme.colors.cursor
+            }
+            _ => theme.colors.papel,
+        };
+
+        let metric_tile = |title: &'static str, value: usize, color: gpui::Hsla| {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.colors.noite)
+                .border_1()
+                .border_color(chrome_hairline(theme))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .truncate()
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.apagado)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font(metric_font.clone())
+                        .text_size(px(18.0))
+                        .line_height(px(22.0))
+                        .text_color(color)
+                        .child(SharedString::from(value.to_string())),
+                )
+        };
+
+        let refresh_view = view.clone();
+        let open_asks_view = view.clone();
+        let back_terminal_view = view;
+        let ghost_hover = theme.colors.papel.alpha(0.08);
+        let ghost_hover_fg = theme.colors.papel;
+        let primary_hover = if blocking_count > 0 {
+            theme.colors.dobra
+        } else {
+            theme.colors.papel.alpha(0.10)
+        };
+
+        let card = div()
+            .w(px(540.0))
+            .max_w_full()
+            .p(theme.geometry.spacing_lg)
+            .rounded(theme.geometry.radius_overlay)
+            .bg(theme.colors.carvao)
+            .border_1()
+            .border_color(chrome_hairline(theme))
+            .flex()
+            .flex_col()
+            .gap(theme.geometry.spacing_md)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font(label_font.clone())
+                                    .text_size(px(16.0))
+                                    .line_height(px(22.0))
+                                    .text_color(theme.colors.papel)
+                                    .child("Agent View"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(theme.geometry.radius_compact)
+                                    .bg(theme.colors.noite)
+                                    .border_1()
+                                    .border_color(chrome_hairline(theme))
+                                    .font(cap_font.clone())
+                                    .text_size(cap_size)
+                                    .text_color(theme.colors.apagado)
+                                    .child("Control Plane"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-view-refresh")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme.colors.noite)
+                            .border_1()
+                            .border_color(overlay_hairline(theme))
+                            .font(cap_font.clone())
+                            .text_size(cap_size)
+                            .text_color(theme.colors.texto)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ghost_hover).text_color(ghost_hover_fg))
+                            .on_click(move |_, _, cx| {
+                                let _ = refresh_view.update(cx, |this, cx| {
+                                    this.daemon.refresh_control_plane(
+                                        this.control_plane.timeline_filter_pane,
+                                    );
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .font(mono_font(FontWeight::NORMAL))
+                                    .text_size(px(10.0))
+                                    .child("\u{f021}"),
+                            )
+                            .child("Refresh"),
+                    ),
+            )
+            .child(
+                div()
+                    .font(body_font)
+                    .text_size(body_size)
+                    .line_height(body_lh)
+                    .text_color(theme.colors.apagado)
+                    .child(
+                        "Live control-plane telemetry for pending approvals, discovered mthop peers, redacted timeline events, and active terminal panes.",
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(8.0))
+                    .child(metric_tile("Pending Asks", pending_count, asks_value_color))
+                    .child(metric_tile("mthop Peers", peers_count, theme.colors.papel))
+                    .child(metric_tile("Timeline", timeline_count, theme.colors.papel))
+                    .child(metric_tile("Active Panes", panes_count, theme.colors.luz)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("agent-view-open-asks")
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.geometry.radius_control)
+                            .bg(if blocking_count > 0 {
+                                theme.colors.dobra.alpha(0.80)
+                            } else {
+                                theme.colors.grafite
+                            })
+                            .border_1()
+                            .border_color(if blocking_count > 0 {
+                                theme.colors.asa.alpha(0.60)
+                            } else {
+                                overlay_hairline(theme)
+                            })
+                            .font(label_font.clone())
+                            .text_size(label_size)
+                            .line_height(label_lh)
+                            .text_color(theme.colors.papel)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(primary_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = open_asks_view.update(cx, |this, cx| {
+                                    this.open_asks_hub(window, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .child(SharedString::from(format!(
+                                "Pending Asks Hub ({})",
+                                format_primary_shortcut("J")
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id("agent-view-back-terminal")
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.geometry.radius_control)
+                            .bg(theme.colors.noite)
+                            .border_1()
+                            .border_color(overlay_hairline(theme))
+                            .font(label_font)
+                            .text_size(label_size)
+                            .line_height(label_lh)
+                            .text_color(theme.colors.texto)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ghost_hover).text_color(ghost_hover_fg))
+                            .on_click(move |_, window, cx| {
+                                let _ = back_terminal_view.update(cx, |this, cx| {
+                                    this.set_surface_mode(SurfaceMode::Terminal, window, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .child(SharedString::from(format!(
+                                "Return to Terminal ({})",
+                                format_secondary_shift_shortcut("V")
+                            ))),
+                    ),
+            );
+
+        div()
+            .id("termoth-agent-view-placeholder")
+            .size_full()
+            .p(theme.geometry.spacing_lg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.noite)
+            .child(card)
+            .into_any_element()
+    }
 }
 
 impl Render for WorkspaceView {
@@ -4205,6 +5059,24 @@ impl Render for WorkspaceView {
                     });
                 })
             },
+            on_set_surface_mode: {
+                let view = view.clone();
+                Rc::new(move |mode, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.set_surface_mode(mode, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_asks_hub: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.toggle_asks_hub(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
             on_split_right: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -4223,6 +5095,15 @@ impl Render for WorkspaceView {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.action_split(SplitAxis::Vertical, cx);
                         this.sync_focus(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_settings: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.toggle_settings(window, cx);
                         cx.notify();
                     });
                 })
@@ -4385,6 +5266,10 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
+                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                                this.control_plane.set_surface_mode(SurfaceMode::Terminal);
+                                this.sync_control_plane_active();
+                            }
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_tab(project_id, tab_id);
                             this.evict_hidden_tab_images(Some(window), cx);
@@ -4512,6 +5397,10 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
+                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                                this.control_plane.set_surface_mode(SurfaceMode::Terminal);
+                                this.sync_control_plane_active();
+                            }
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_pane(pane_id);
                             this.evict_hidden_tab_images(Some(window), cx);
@@ -4643,8 +5532,10 @@ impl Render for WorkspaceView {
         };
         let footer = render_footer(&theme, &footer_model, footer_state, &footer_actions);
 
-        // Active split-tree canvas powered directly by 120Hz `Entity<TerminalCanvas>`.
-        let canvas_element = if let Some(active_tab) = self.workspace.active_tab() {
+        // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View preview.
+        let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+            self.render_agent_view_placeholder(&theme, view.clone())
+        } else if let Some(active_tab) = self.workspace.active_tab() {
             let active_tab_id = active_tab.id;
             let split_root = active_tab.root.clone();
             let active_pane = active_tab.active_pane;
@@ -4677,6 +5568,10 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
+                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                                this.control_plane.set_surface_mode(SurfaceMode::Terminal);
+                                this.sync_control_plane_active();
+                            }
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_pane(pane_id);
                             this.sync_find_after_pane_switch(prev_pane, cx);
@@ -4837,8 +5732,8 @@ impl Render for WorkspaceView {
             .active_tab()
             .is_some_and(|tab| tab.pane_count() >= 2 || tab.zoomed_pane.is_some());
 
-        // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar.
-        if self.find_bar.open {
+        // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar (Terminal surface only).
+        if self.find_bar.open && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
             let find_actions = FindBarActions {
                 on_focus: {
                     let view = view.clone();
@@ -4981,7 +5876,10 @@ impl Render for WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dismiss_inline_rename_if_active(window, cx);
-                    if !window.default_prevented() && !this.has_modal_or_inline_focus() {
+                    if !window.default_prevented()
+                        && !this.has_modal_or_inline_focus()
+                        && matches!(this.control_plane.surface_mode, SurfaceMode::Terminal)
+                    {
                         // Prevent root `.track_focus(&self.focus_handle)` from stealing focus
                         // off the active terminal canvas when clicking passive chrome surfaces.
                         window.prevent_default();
@@ -4992,7 +5890,10 @@ impl Render for WorkspaceView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
-                    if !window.default_prevented() && !this.has_modal_or_inline_focus() {
+                    if !window.default_prevented()
+                        && !this.has_modal_or_inline_focus()
+                        && matches!(this.control_plane.surface_mode, SurfaceMode::Terminal)
+                    {
                         window.prevent_default();
                         this.focus_active_canvas(window, cx);
                     }
@@ -5039,6 +5940,10 @@ impl Render for WorkspaceView {
                             this.dismiss_inline_rename_if_active(window, cx);
                             let prev_pane = this.workspace.active_pane();
                             this.monitor_modal_open = false;
+                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                                this.control_plane.set_surface_mode(SurfaceMode::Terminal);
+                                this.sync_control_plane_active();
+                            }
                             let _ = this.workspace.select_pane(pane_id);
                             this.evict_hidden_tab_images(Some(window), cx);
                             this.resync_visible_kitty_images(cx);
@@ -5065,6 +5970,208 @@ impl Render for WorkspaceView {
                 &modal_model,
                 viewport_size,
                 &modal_actions,
+            ));
+        }
+
+        // Opaque `Cmd+J` / `Ctrl+Shift+J` Pending Asks Hub overlay (zero backdrop blur).
+        if self.control_plane.asks_hub.open {
+            let asks_model = self.build_asks_hub_model();
+            let asks_actions = AsksHubActions {
+                on_dismiss: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_asks_hub(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_refresh: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.daemon
+                                .refresh_control_plane(this.control_plane.timeline_filter_pane);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_feedback: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.control_plane.asks_hub.clear_feedback();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_select_ask: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
+                                != Some(ask_id.as_str())
+                            {
+                                this.asks_hub_deny_reason_editing = false;
+                            }
+                            if this.control_plane.select_ask(&ask_id) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_approve: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_deny: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_inspect: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.control_plane.toggle_inspect_ask(&ask_id);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_jump_to_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.jump_to_ask_pane(pane_id, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_begin_deny_reason: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.control_plane.select_ask(&ask_id)
+                                && this.selected_ask_is_actionable()
+                            {
+                                this.asks_hub_deny_reason_editing = true;
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_cancel_deny_reason: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.asks_hub_deny_reason_editing = false;
+                            this.control_plane.asks_hub.clear_deny_reason_draft();
+                            cx.notify();
+                        });
+                    })
+                },
+            };
+            root = root.child(render_asks_hub(
+                &theme,
+                &asks_model,
+                viewport_size,
+                &asks_actions,
+            ));
+        }
+
+        // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
+        if self.control_plane.settings_open {
+            let settings_model = self.build_settings_sheet_model(&theme);
+            let settings_actions = SettingsSheetActions {
+                on_dismiss: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_settings(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_select_section: {
+                    let view = view.clone();
+                    Rc::new(move |section, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.select_settings_section(section);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_reduced_motion: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_reduced_motion(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_asks_hub: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_asks_hub(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_surface_mode: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_settings(window, cx);
+                            this.toggle_surface_mode(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_monitor: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_monitor_modal(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_copy_hook_command: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.copy_hook_setup_command(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_refresh_hooks: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.daemon
+                                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+                            cx.notify();
+                        });
+                    })
+                },
+            };
+            root = root.child(render_settings_sheet(
+                &theme,
+                &settings_model,
+                viewport_size,
+                &settings_actions,
             ));
         }
 
@@ -5141,6 +6248,14 @@ fn is_chrome_primary_modifier(mods: &gpui::Modifiers) -> bool {
         mods.platform && !mods.control && !mods.alt && !mods.shift
     } else {
         mods.control && mods.shift && !mods.platform && !mods.alt
+    }
+}
+
+fn is_settings_shortcut_key(key: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        key == ","
+    } else {
+        matches!(key, "," | "<")
     }
 }
 

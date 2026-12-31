@@ -4,11 +4,14 @@ use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, WindowControlArea, div, px,
 };
-use termoth_ui::{TermothTheme, mono_font};
+use termoth_protocol::PendingAskPriority;
+use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::{
-    UiAction, chrome_hairline, format_primary_shortcut, is_compact_chrome, srgb, ui_body_font,
+    UiAction, UiCallback, chrome_hairline, format_primary_shortcut, is_compact_chrome,
+    mono_metric_font, overlay_hairline, srgb, ui_body_font,
 };
+use crate::control_plane_state::SurfaceMode;
 
 /// Left inset reserved on macOS windowed mode for native traffic light buttons (`74px` span + `16px` gap).
 pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 90.0;
@@ -21,6 +24,42 @@ pub const TITLEBAR_COMPACT_LEFT_INSET_PX: f32 = 8.0;
 
 /// Calm single-row Window Command Header height (`40px`).
 pub const COMMAND_HEADER_HEIGHT_PX: f32 = 40.0;
+
+/// Minimum window width at which the Surface Mode Switcher displays labels alongside icons
+/// (when the sidebar is open so no hidden-sidebar breadcrumb competes for left-zone space).
+pub const MODE_SWITCHER_LABELED_MIN_WIDTH_PX: f32 = 940.0;
+
+/// Fixed width of the true window-centered `⌘K` pill on non-compact (`> 760px`) viewports.
+pub const CENTERED_COMMAND_PILL_WIDTH_PX: f32 = 300.0;
+
+/// Minimum non-macOS window width at which Split Down stays visible alongside CSD window controls
+/// without encroaching on the centered `300px` `⌘K` pill.
+pub const NON_MACOS_SPLIT_DOWN_MIN_WIDTH_PX: f32 = 840.0;
+
+/// Responsive presentation density for the left-zone Surface Mode Switcher (`Terminal` | `Agents`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitcherDensity {
+    /// Compact glyph + label (`Terminal` | `Agents`, `~136px` total width).
+    Labeled,
+    /// Crisp icon-only `24×20px` segments (`56px` total width).
+    IconOnly,
+}
+
+/// Pure geometric budget computed for the `40px` Window Command Header to guarantee zero overlap
+/// between left controls, the centered `300px` `⌘K` pill, and the right tool dock across widths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitlebarLayoutBudget {
+    pub compact: bool,
+    pub left_inset_px: f32,
+    pub right_pad_px: f32,
+    pub mode_switcher: ModeSwitcherDensity,
+    pub show_split_down: bool,
+    pub left_controls_min_w: f32,
+    pub right_controls_max_w: f32,
+    pub centered_pill_available_left: Option<f32>,
+    pub centered_pill_available_right: Option<f32>,
+    pub compact_command_pill_available: Option<f32>,
+}
 
 /// Computes the exact horizontal left inset (in logical pixels) for the integrated header:
 /// - macOS windowed: [`MACOS_TRAFFIC_LIGHT_INSET_PX`] (`90px`) to clear native traffic lights.
@@ -42,7 +81,122 @@ pub fn resolve_titlebar_left_inset_px(
     }
 }
 
-/// Responsive viewport and active-session context passed into [`render_titlebar`].
+/// Resolves whether the Surface Mode Switcher renders glyph+label segments or compact icon-only
+/// segments so it never collides with the centered `300px` `⌘K` pill or hidden-sidebar breadcrumb.
+#[must_use]
+pub fn resolve_mode_switcher_density(window_width: f32, sidebar_open: bool) -> ModeSwitcherDensity {
+    if window_width.is_finite()
+        && window_width >= MODE_SWITCHER_LABELED_MIN_WIDTH_PX
+        && sidebar_open
+    {
+        ModeSwitcherDensity::Labeled
+    } else {
+        ModeSwitcherDensity::IconOnly
+    }
+}
+
+/// Returns `true` when the Split Down button fits cleanly in the right tool dock without crowding
+/// the `⌘K` pill on compact (`<= 760px`) or narrow non-macOS CSD windows.
+#[must_use]
+pub fn should_show_split_down(is_macos: bool, window_width: f32) -> bool {
+    if is_compact_chrome(window_width) {
+        return false;
+    }
+    if is_macos || !window_width.is_finite() {
+        true
+    } else {
+        window_width >= NON_MACOS_SPLIT_DOWN_MIN_WIDTH_PX
+    }
+}
+
+/// Computes the exact horizontal collision budget for the `40px` header across platforms and widths.
+#[must_use]
+pub fn compute_titlebar_layout(
+    is_macos: bool,
+    is_fullscreen: bool,
+    window_width: f32,
+    sidebar_open: bool,
+    pending_asks_count: usize,
+) -> TitlebarLayoutBudget {
+    let compact = is_compact_chrome(window_width);
+    let left_inset_px = resolve_titlebar_left_inset_px(is_macos, is_fullscreen, window_width);
+    let right_pad_px = if compact { 8.0 } else { 12.0 };
+    let mode_switcher = resolve_mode_switcher_density(window_width, sidebar_open);
+    let show_split_down = should_show_split_down(is_macos, window_width);
+
+    // Sidebar toggle (`26px`) + `8px` gap + mode switcher (`<= 152px` labeled | `56px` icon-only).
+    let switcher_w = match mode_switcher {
+        ModeSwitcherDensity::Labeled => 152.0,
+        ModeSwitcherDensity::IconOnly => 56.0,
+    };
+    let left_controls_min_w = 26.0 + 8.0 + switcher_w;
+
+    // Right dock (`gap = 4px`): Asks (`26px` empty or up to `48px` for 3-digit pill) +
+    // Split Right (`26px`) + optional Split Down (`26px`) + Settings (`26px`) + non-macOS CSD (`98px`).
+    let asks_w = if pending_asks_count == 0 {
+        26.0
+    } else if pending_asks_count < 10 {
+        36.0
+    } else if pending_asks_count < 100 {
+        42.0
+    } else {
+        48.0
+    };
+    let split_down_w = if show_split_down { 4.0 + 26.0 } else { 0.0 };
+    let csd_w = if is_macos { 0.0 } else { 4.0 + 94.0 };
+    let right_controls_max_w = asks_w + 4.0 + 26.0 + split_down_w + 4.0 + 26.0 + csd_w;
+
+    if compact {
+        let remaining = if window_width.is_finite() {
+            (window_width
+                - left_inset_px
+                - left_controls_min_w
+                - 16.0
+                - right_controls_max_w
+                - right_pad_px)
+                .max(0.0)
+        } else {
+            120.0
+        };
+        TitlebarLayoutBudget {
+            compact,
+            left_inset_px,
+            right_pad_px,
+            mode_switcher,
+            show_split_down,
+            left_controls_min_w,
+            right_controls_max_w,
+            centered_pill_available_left: None,
+            centered_pill_available_right: None,
+            compact_command_pill_available: Some(remaining),
+        }
+    } else {
+        let half_pill = CENTERED_COMMAND_PILL_WIDTH_PX * 0.5;
+        let (avail_left, avail_right) = if window_width.is_finite() {
+            let half_w = window_width * 0.5;
+            (
+                (half_w - half_pill - left_inset_px - 12.0).max(0.0),
+                (half_w - half_pill - right_pad_px - 12.0).max(0.0),
+            )
+        } else {
+            (240.0, 240.0)
+        };
+        TitlebarLayoutBudget {
+            compact,
+            left_inset_px,
+            right_pad_px,
+            mode_switcher,
+            show_split_down,
+            left_controls_min_w,
+            right_controls_max_w,
+            centered_pill_available_left: Some(avail_left),
+            centered_pill_available_right: Some(avail_right),
+            compact_command_pill_available: None,
+        }
+    }
+}
+
+/// Responsive viewport, surface mode, and control-plane context passed into [`render_titlebar`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitlebarState {
     pub sidebar_open: bool,
@@ -50,14 +204,22 @@ pub struct TitlebarState {
     pub window_width: f32,
     pub active_workspace: Option<SharedString>,
     pub active_tab: Option<SharedString>,
+    pub surface_mode: SurfaceMode,
+    pub pending_asks_count: usize,
+    pub highest_ask_priority: Option<PendingAskPriority>,
+    pub asks_hub_open: bool,
+    pub settings_open: bool,
 }
 
 /// Callbacks wired from the `40px` Window Command Header back into `WorkspaceView`.
 pub struct TitlebarActions {
     pub on_dismiss_rename: UiAction,
     pub on_toggle_sidebar: UiAction,
+    pub on_set_surface_mode: UiCallback<SurfaceMode>,
+    pub on_toggle_asks_hub: UiAction,
     pub on_split_right: UiAction,
     pub on_split_down: UiAction,
+    pub on_toggle_settings: UiAction,
     pub on_toggle_palette: UiAction,
 }
 
@@ -87,12 +249,13 @@ fn render_sidebar_icon(stroke: Hsla, active_fill: Option<Hsla>) -> Div {
         .child(left_panel)
 }
 
-/// Renders the calm, minimalist `40px` Window Command Header (sidebar toggle + discreet hidden-
-/// sidebar breadcrumb, centered recessed Command/Search trigger pill, minimalist right tool dock,
+/// Renders the calm, minimalist `40px` Window Command Header (sidebar toggle + Surface Mode
+/// Switcher + discreet hidden-sidebar breadcrumb, centered recessed Command/Search trigger pill,
+/// minimalist right tool dock with Pending Asks pill, split controls, and Settings & Tools,
 /// full empty-surface window drag, and native macOS fullscreen gutter collapse).
 ///
 /// Session tabs live exclusively in the collapsible Sidebar so the top header stays uncluttered
-/// and reserved for navigation, commands, settings, and tools.
+/// and reserved for navigation, commands, control-plane attention, settings, and tools.
 #[must_use]
 pub fn render_titlebar(
     theme: &TermothTheme,
@@ -100,15 +263,21 @@ pub fn render_titlebar(
     actions: &TitlebarActions,
 ) -> AnyElement {
     let (body_font, _, _) = ui_body_font(theme);
-    let compact_chrome = is_compact_chrome(state.window_width);
-    let left_inset_px = resolve_titlebar_left_inset_px(
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let switcher_label_font = ui_font(FontWeight::MEDIUM, false);
+
+    let layout = compute_titlebar_layout(
         cfg!(target_os = "macos"),
         state.is_fullscreen,
         state.window_width,
+        state.sidebar_open,
+        state.pending_asks_count,
     );
-    let right_pad_px = if compact_chrome { 8.0 } else { 12.0 };
+    let compact_chrome = layout.compact;
+    let left_inset_px = layout.left_inset_px;
+    let right_pad_px = layout.right_pad_px;
 
-    // Left zone: Ghost sidebar toggle icon button (+ discreet session breadcrumb when sidebar is closed).
+    // Left zone: Ghost sidebar toggle + recessed Surface Mode Switcher (+ hidden-sidebar breadcrumb).
     let on_toggle_sidebar = Rc::clone(&actions.on_toggle_sidebar);
     let on_dismiss_sidebar = Rc::clone(&actions.on_dismiss_rename);
     let sidebar_hover_bg = theme.colors.papel.alpha(0.08);
@@ -145,6 +314,111 @@ pub fn render_titlebar(
         })
         .child(render_sidebar_icon(sidebar_stroke, sidebar_fill));
 
+    // Recessed Surface Mode Switcher (`Terminal` | `Agents`).
+    let well_bg = srgb(0x14, 0x15, 0x17);
+    let seg_hover_bg = theme.colors.papel.alpha(0.06);
+    let seg_hover_fg = theme.colors.texto;
+    let density = layout.mode_switcher;
+
+    let mode_segment = |id: &'static str,
+                        target: SurfaceMode,
+                        glyph: &'static str,
+                        glyph_size: f32,
+                        label: &'static str| {
+        let active = state.surface_mode == target;
+        let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
+        let on_set_mode = Rc::clone(&actions.on_set_surface_mode);
+
+        let mut seg = div()
+            .id(id)
+            .h(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_dismiss(window, cx);
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_set_mode(target, window, cx);
+            });
+
+        seg = match density {
+            ModeSwitcherDensity::Labeled => seg
+                .px(px(6.0))
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font(mono_font(FontWeight::SEMIBOLD))
+                        .text_size(px(glyph_size))
+                        .line_height(px(12.0))
+                        .child(glyph),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font(switcher_label_font.clone())
+                        .text_size(px(11.5))
+                        .line_height(px(14.0))
+                        .child(label),
+                ),
+            ModeSwitcherDensity::IconOnly => seg.w(px(24.0)).child(
+                div()
+                    .flex_shrink_0()
+                    .font(mono_font(FontWeight::SEMIBOLD))
+                    .text_size(px(glyph_size))
+                    .line_height(px(12.0))
+                    .child(glyph),
+            ),
+        };
+
+        if active {
+            seg.bg(theme.colors.grafite).text_color(theme.colors.papel)
+        } else {
+            seg.text_color(theme.colors.apagado)
+                .hover(move |s| s.bg(seg_hover_bg).text_color(seg_hover_fg))
+        }
+    };
+
+    let mode_switcher = div()
+        .id("titlebar-surface-switcher")
+        .h(px(26.0))
+        .p(px(2.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .bg(well_bg)
+        .border_1()
+        .border_color(chrome_hairline(theme))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(mode_segment(
+            "titlebar-mode-terminal",
+            SurfaceMode::Terminal,
+            ">_",
+            9.5,
+            "Terminal",
+        ))
+        .child(mode_segment(
+            "titlebar-mode-agents",
+            SurfaceMode::AgentView,
+            "\u{eb99}",
+            12.0,
+            "Agents",
+        ));
+
     let mut left_zone = div()
         .min_w(px(0.0))
         .h_full()
@@ -153,15 +427,13 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(8.0))
         .overflow_hidden()
-        .child(sidebar_btn);
+        .child(sidebar_btn)
+        .child(mode_switcher);
 
-    if !compact_chrome {
-        let left_zone_max_w = if state.window_width.is_finite() {
-            (state.window_width * 0.5 - 150.0 - left_inset_px - 12.0).max(26.0)
-        } else {
-            240.0
-        };
-        left_zone = left_zone.flex_shrink_1().max_w(px(left_zone_max_w));
+    if let Some(left_zone_max_w) = layout.centered_pill_available_left {
+        left_zone = left_zone
+            .flex_shrink_1()
+            .max_w(px(left_zone_max_w.max(layout.left_controls_min_w)));
     } else if !state.sidebar_open {
         left_zone = left_zone.flex_shrink_1();
     } else {
@@ -216,7 +488,7 @@ pub fn render_titlebar(
     // Center zone: Quiet recessed Command / Search trigger pill opening Command Palette.
     let on_palette = Rc::clone(&actions.on_toggle_palette);
     let on_dismiss_palette = Rc::clone(&actions.on_dismiss_rename);
-    let search_well_bg = srgb(0x14, 0x15, 0x17);
+    let search_well_bg = well_bg;
     let search_well_hover_bg = srgb(0x18, 0x1a, 0x1d);
     let search_well_hover_border = theme.colors.papel.alpha(0.14);
     let shortcut_hint = if !cfg!(target_os = "macos") && compact_chrome {
@@ -295,19 +567,25 @@ pub fn render_titlebar(
     if compact_chrome {
         command_pill = command_pill.flex_1().min_w(px(120.0)).max_w(px(240.0));
     } else {
-        command_pill = command_pill.w(px(300.0)).flex_shrink_0();
+        command_pill = command_pill
+            .w(px(CENTERED_COMMAND_PILL_WIDTH_PX))
+            .flex_shrink_0();
     }
 
-    // Right zone: Minimalist borderless tool dock (reserved cleanly for split & future tools).
+    // Right zone: Pending Asks trigger (`⌘J`) + Split Right/Down + Settings & Tools (`⌘,`).
+    let on_toggle_asks = Rc::clone(&actions.on_toggle_asks_hub);
+    let on_dismiss_asks = Rc::clone(&actions.on_dismiss_rename);
     let on_split_right = Rc::clone(&actions.on_split_right);
     let on_split_down = Rc::clone(&actions.on_split_down);
+    let on_toggle_settings = Rc::clone(&actions.on_toggle_settings);
+
     let tool_hover_bg = theme.colors.papel.alpha(0.08);
     let tool_hover_fg = theme.colors.papel;
     let tool_fg = theme.colors.papel.alpha(0.62);
 
-    let tool_btn = |id: &'static str, glyph: &'static str, handler: UiAction| {
+    let tool_btn = |id: &'static str, glyph: &'static str, active: bool, handler: UiAction| {
         let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
-        div()
+        let mut btn = div()
             .id(id)
             .w(px(26.0))
             .h(px(26.0))
@@ -319,10 +597,8 @@ pub fn render_titlebar(
             .font(mono_font(FontWeight::MEDIUM))
             .text_size(px(13.5))
             .line_height(px(14.0))
-            .text_color(tool_fg)
             .cursor_pointer()
             .occlude()
-            .hover(move |s| s.bg(tool_hover_bg).text_color(tool_hover_fg))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_dismiss(window, cx);
@@ -331,10 +607,119 @@ pub fn render_titlebar(
                 cx.stop_propagation();
                 handler(window, cx);
             })
-            .child(glyph)
+            .child(glyph);
+
+        if active {
+            btn = btn
+                .bg(theme.colors.grafite)
+                .border_1()
+                .border_color(overlay_hairline(theme))
+                .text_color(theme.colors.papel);
+        } else {
+            btn = btn
+                .text_color(tool_fg)
+                .hover(move |s| s.bg(tool_hover_bg).text_color(tool_hover_fg));
+        }
+        btn
     };
 
-    let right_zone = div()
+    let asks_trigger = if state.pending_asks_count == 0 {
+        tool_btn(
+            "titlebar-pending-asks",
+            "\u{f0f3}",
+            state.asks_hub_open,
+            on_toggle_asks,
+        )
+    } else {
+        let (pill_bg, pill_hover_bg, pill_border, dot_color, count_color) =
+            match state.highest_ask_priority {
+                Some(PendingAskPriority::P0Critical) => (
+                    theme
+                        .colors
+                        .erro
+                        .alpha(if state.asks_hub_open { 0.24 } else { 0.14 }),
+                    theme.colors.erro.alpha(0.22),
+                    theme
+                        .colors
+                        .erro
+                        .alpha(if state.asks_hub_open { 0.65 } else { 0.40 }),
+                    theme.colors.erro,
+                    theme.colors.papel,
+                ),
+                Some(PendingAskPriority::P1Approval | PendingAskPriority::P2Reply) => (
+                    theme
+                        .colors
+                        .cursor
+                        .alpha(if state.asks_hub_open { 0.24 } else { 0.14 }),
+                    theme.colors.cursor.alpha(0.22),
+                    theme
+                        .colors
+                        .cursor
+                        .alpha(if state.asks_hub_open { 0.62 } else { 0.38 }),
+                    theme.colors.cursor,
+                    theme.colors.papel,
+                ),
+                Some(PendingAskPriority::P3Decision) | None => (
+                    theme.colors.grafite,
+                    srgb(0x2f, 0x32, 0x35),
+                    if state.asks_hub_open {
+                        theme.colors.papel.alpha(0.24)
+                    } else {
+                        overlay_hairline(theme)
+                    },
+                    theme.colors.apagado,
+                    if state.asks_hub_open {
+                        theme.colors.papel
+                    } else {
+                        theme.colors.texto
+                    },
+                ),
+            };
+
+        div()
+            .id("titlebar-pending-asks")
+            .h(px(26.0))
+            .px(px(7.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .cursor_pointer()
+            .occlude()
+            .hover(move |s| s.bg(pill_hover_bg))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_dismiss_asks(window, cx);
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_toggle_asks(window, cx);
+            })
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(dot_color),
+            )
+            .child(
+                div()
+                    .font(metric_font)
+                    .text_size(px(11.5))
+                    .line_height(px(14.0))
+                    .text_color(count_color)
+                    .child(SharedString::from(state.pending_asks_count.to_string())),
+            )
+    };
+
+    let mut right_zone = div()
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -342,8 +727,29 @@ pub fn render_titlebar(
         .items_center()
         .justify_end()
         .gap(px(4.0))
-        .child(tool_btn("titlebar-split-right", "\u{eb56}", on_split_right))
-        .child(tool_btn("titlebar-split-down", "\u{eb57}", on_split_down));
+        .child(asks_trigger)
+        .child(tool_btn(
+            "titlebar-split-right",
+            "\u{eb56}",
+            false,
+            on_split_right,
+        ));
+
+    if layout.show_split_down {
+        right_zone = right_zone.child(tool_btn(
+            "titlebar-split-down",
+            "\u{eb57}",
+            false,
+            on_split_down,
+        ));
+    }
+
+    right_zone = right_zone.child(tool_btn(
+        "titlebar-settings",
+        "\u{f013}",
+        state.settings_open,
+        on_toggle_settings,
+    ));
 
     #[cfg(not(target_os = "macos"))]
     let right_zone = right_zone.child(render_csd_window_controls(theme));
@@ -450,4 +856,56 @@ fn render_csd_window_controls(theme: &TermothTheme) -> AnyElement {
                 .on_click(|_, window, _| window.remove_window()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_responsive_budget_guarantees_zero_collision_across_key_viewports() {
+        // Verify all key breakpoints (640px compact, 761px centered threshold, 940px labeled
+        // threshold, 1280px wide) under worst-case 3-digit pending asks pill on both macOS
+        // windowed (90px traffic lights) and non-macOS (CSD controls).
+        for is_macos in [true, false] {
+            for sidebar_open in [true, false] {
+                let w640 = compute_titlebar_layout(is_macos, false, 640.0, sidebar_open, 256);
+                assert!(w640.compact);
+                assert_eq!(w640.mode_switcher, ModeSwitcherDensity::IconOnly);
+                assert!(!w640.show_split_down);
+                assert!(
+                    w640.compact_command_pill_available
+                        .is_some_and(|avail| avail >= 120.0),
+                    "640px command pill starved (is_macos={is_macos}, sidebar_open={sidebar_open})"
+                );
+
+                for width in [761.0_f32, 940.0, 1280.0] {
+                    let b = compute_titlebar_layout(is_macos, false, width, sidebar_open, 256);
+                    assert!(!b.compact);
+                    let expected_density = if width >= 940.0 && sidebar_open {
+                        ModeSwitcherDensity::Labeled
+                    } else {
+                        ModeSwitcherDensity::IconOnly
+                    };
+                    assert_eq!(b.mode_switcher, expected_density);
+                    assert!(
+                        b.centered_pill_available_left
+                            .is_some_and(|avail| avail >= b.left_controls_min_w),
+                        "left collision at {width}px (is_macos={is_macos}, sidebar_open={sidebar_open})"
+                    );
+                    assert!(
+                        b.centered_pill_available_right
+                            .is_some_and(|avail| avail >= b.right_controls_max_w),
+                        "right collision at {width}px (is_macos={is_macos}, sidebar_open={sidebar_open})"
+                    );
+                }
+            }
+        }
+
+        // Non-finite widths fail safe to icon-only density without panicking.
+        assert_eq!(
+            resolve_mode_switcher_density(f32::NAN, true),
+            ModeSwitcherDensity::IconOnly
+        );
+    }
 }
