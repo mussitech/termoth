@@ -243,13 +243,14 @@ pub fn is_disallowed_ui_char(ch: char) -> bool {
     ch.is_control() || is_unsafe_unicode_format_char(ch)
 }
 
-/// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`], strips
-/// remaining control characters, and caps output length on a UTF-8 char boundary at `max_chars`.
+/// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`] both
+/// before and after collapsing whitespace control characters (`\n`/`\r`/`\t`), and caps output
+/// length on a UTF-8 char boundary at `max_chars`.
 #[must_use]
 pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -> String {
     // 1. Strip Bidi/zero-width/line-separator and non-whitespace C0/C1 controls BEFORE redaction
     // so attackers cannot split secret tokens with invisible characters, while retaining
-    // `\n`/`\r`/`\t` during redaction so multiline/PEM secrets still match.
+    // `\n`/`\r`/`\t` during the first redaction pass so multiline/PEM secrets still match.
     let pre_cleaned: String = raw
         .chars()
         .filter(|&ch| {
@@ -258,23 +259,26 @@ pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -
         })
         .collect();
 
-    // 2. Redact all matched secrets using the linear-time automaton.
-    let redacted = redactor.redact(&pre_cleaned);
+    // 2. First redaction pass (catches multiline/PEM and ordinary secrets).
+    let first_pass = redactor.redact(&pre_cleaned);
 
-    // 3. Strip remaining control chars and cap output length cleanly on a char boundary.
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in redacted.chars() {
-        if is_disallowed_ui_char(ch) {
-            continue;
-        }
-        if count >= max_chars {
-            break;
-        }
-        out.push(ch);
-        count += 1;
-    }
-    out
+    // 3. Strip remaining control/disallowed characters (`\n`, `\r`, `\t`, etc.).
+    let single_line: String = first_pass
+        .chars()
+        .filter(|&ch| !is_disallowed_ui_char(ch))
+        .collect();
+
+    // 4. Second redaction pass AFTER collapsing `\n`/`\r`/`\t` so secrets split across
+    // whitespace control characters (e.g. `ghp_\t...`, `AKIA\r...`, `API_KEY=su\nper...`)
+    // can never be reassembled into unredacted credentials.
+    let second_pass = redactor.redact(&single_line);
+
+    // 5. Cap output length cleanly on a UTF-8 char boundary.
+    second_pass
+        .chars()
+        .filter(|&ch| !is_disallowed_ui_char(ch))
+        .take(max_chars)
+        .collect()
 }
 
 /// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
@@ -305,25 +309,57 @@ mod tests {
     fn sanitize_display_text_strips_bidi_redacts_secrets_and_fails_closed()
     -> Result<(), Box<dyn std::error::Error>> {
         let redactor = Redactor::new()?;
-        let token = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
-        let split_token =
-            format!("ghp\u{200B}_\u{202E}0123456789abcdefghij\u{2066}0123456789abcdef\u{2069}");
+        let token = concat!("ghp", "_", "0123456789abcdefghij", "0123456789abcdef");
+        let aws_key = concat!("AKIA", "0123456789ABCDEF");
+        let split_token = concat!(
+            "ghp",
+            "\u{200B}",
+            "_",
+            "\u{202E}",
+            "0123456789abcdefghij",
+            "\u{2066}",
+            "0123456789abcdef",
+            "\u{2069}"
+        );
+        let tab_split_token = concat!("ghp", "_", "\t", "0123456789abcdefghij", "0123456789abcdef");
+        let cr_split_aws = concat!("AKIA", "\r", "0123456789ABCDEF");
+        let nl_split_env = concat!("API_KEY=su", "\n", "perSecretValue42");
+
         let hostile = format!(
             "\x1b]0;build\x07\u{202E}\u{061C}\u{FEFF}\u{2028} API_KEY=superSecretValue42 {split_token}\n\r\t"
         );
         let sanitized = sanitize_display_text(&redactor, &hostile, DEFAULT_MAX_DISPLAY_CHARS);
 
         assert!(!sanitized.contains("superSecretValue42"));
-        assert!(!sanitized.contains(&token));
+        assert!(!sanitized.contains(token));
         assert!(!sanitized.chars().any(is_disallowed_ui_char));
         assert!(sanitized.contains("[REDACTED:"));
+
+        // Secrets split by `\t`, `\r`, or `\n` must never reassemble after control stripping.
+        let tab_sanitized =
+            sanitize_display_text(&redactor, tab_split_token, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!tab_sanitized.contains(token));
+        assert!(tab_sanitized.contains("[REDACTED:"));
+        assert!(!tab_sanitized.chars().any(is_disallowed_ui_char));
+
+        let cr_sanitized =
+            sanitize_display_text(&redactor, cr_split_aws, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!cr_sanitized.contains(aws_key));
+        assert!(cr_sanitized.contains("[REDACTED:"));
+        assert!(!cr_sanitized.chars().any(is_disallowed_ui_char));
+
+        let nl_sanitized =
+            sanitize_display_text(&redactor, nl_split_env, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!nl_sanitized.contains("superSecretValue42"));
+        assert!(nl_sanitized.contains("[REDACTED:"));
+        assert!(!nl_sanitized.chars().any(is_disallowed_ui_char));
 
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);
 
-        let fail_closed = sanitize_display_text_opt(None, &token, DEFAULT_MAX_DISPLAY_CHARS);
+        let fail_closed = sanitize_display_text_opt(None, token, DEFAULT_MAX_DISPLAY_CHARS);
         assert_eq!(fail_closed, REDACTOR_UNAVAILABLE_PLACEHOLDER);
-        assert!(!fail_closed.contains(&token));
+        assert!(!fail_closed.contains(token));
         Ok(())
     }
 }

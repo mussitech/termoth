@@ -873,39 +873,46 @@ fn is_no_listener_error(err: &DaemonError) -> bool {
 
 /// Returns `true` for errors that may legitimately occur transiently while connecting to a
 /// newly bound in-process embedded server.
+#[cfg(windows)]
 fn is_embedded_retryable_error(err: &DaemonError) -> bool {
-    if is_no_listener_error(err) {
-        return true;
-    }
-    #[cfg(windows)]
-    if let DaemonError::Io(io_err) = err
-        && (io_err.kind() == io::ErrorKind::WouldBlock || io_err.raw_os_error() == Some(231))
-    {
-        return true;
-    }
-    false
+    is_no_listener_error(err)
+        || matches!(
+            err,
+            DaemonError::Io(io_err)
+                if io_err.kind() == io::ErrorKind::WouldBlock
+                    || io_err.raw_os_error() == Some(231)
+        )
+}
+
+/// Returns `true` for errors that may legitimately occur transiently while connecting to a
+/// newly bound in-process embedded server.
+#[cfg(not(windows))]
+fn is_embedded_retryable_error(err: &DaemonError) -> bool {
+    is_no_listener_error(err)
 }
 
 /// Returns `true` for errors that may legitimately occur transiently while polling a freshly
 /// spawned sibling `termothd` before it finishes binding and hardening its IPC endpoint.
+#[cfg(target_os = "macos")]
 fn is_post_spawn_retryable_error(err: &DaemonError) -> bool {
-    if is_embedded_retryable_error(err) {
-        return true;
-    }
     // On macOS, `bind()` creates the socket file before `harden_socket_file()` applies `0o600`.
     // Only tolerate that brief socket-mode window during post-spawn polling, never on initial
     // pre-spawn connect and never for parent directory permissions (`0o700`).
-    #[cfg(target_os = "macos")]
-    if matches!(
-        err,
-        DaemonError::InsecurePermissions {
-            expected: 0o600,
-            ..
-        }
-    ) {
-        return true;
-    }
-    false
+    is_embedded_retryable_error(err)
+        || matches!(
+            err,
+            DaemonError::InsecurePermissions {
+                expected: 0o600,
+                ..
+            }
+        )
+}
+
+/// Returns `true` for errors that may legitimately occur transiently while polling a freshly
+/// spawned sibling `termothd` before it finishes binding and hardening its IPC endpoint.
+#[cfg(not(target_os = "macos"))]
+fn is_post_spawn_retryable_error(err: &DaemonError) -> bool {
+    is_embedded_retryable_error(err)
 }
 
 fn validate_sibling_paths(parent: &Path, candidate: &Path, reference_exe: &Path) -> bool {

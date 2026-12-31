@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use gpui::{
@@ -37,12 +38,22 @@ impl Render for EmptyDragGhost {
     }
 }
 
-struct SplitRenderCtx<'a> {
-    tab_id: TabId,
-    active_pane: PaneId,
-    theme: &'a TermothTheme,
-    on_resize: &'a SplitResizeCallback,
-    render_pane: PaneRenderer<'a>,
+/// Shared rendering context passed into [`render_split_node`].
+pub struct SplitViewContext<'a> {
+    pub tab_id: TabId,
+    pub active_pane: PaneId,
+    pub theme: &'a TermothTheme,
+    pub on_resize: &'a SplitResizeCallback,
+    pub render_pane: PaneRenderer<'a>,
+}
+
+impl fmt::Debug for SplitViewContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitViewContext")
+            .field("tab_id", &self.tab_id)
+            .field("active_pane", &self.active_pane)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Renders a recursive binary [`SplitNode`] workspace tree with `1px` visual hairline dividers
@@ -51,30 +62,19 @@ struct SplitRenderCtx<'a> {
 #[must_use]
 pub fn render_split_node(
     node: &SplitNode,
-    tab_id: TabId,
-    active_pane: PaneId,
-    theme: &TermothTheme,
-    on_resize: &SplitResizeCallback,
-    render_pane: PaneRenderer<'_>,
+    ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let ctx = SplitRenderCtx {
-        tab_id,
-        active_pane,
-        theme,
-        on_resize,
-        render_pane,
-    };
     let mut path = Vec::new();
-    render_split_node_recursive(node, &mut path, 0, &ctx, window, cx)
+    render_split_node_recursive(node, &mut path, 0, ctx, window, cx)
 }
 
 fn render_split_node_recursive(
     node: &SplitNode,
     path: &mut Vec<SplitBranch>,
     depth: usize,
-    ctx: &SplitRenderCtx<'_>,
+    ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {

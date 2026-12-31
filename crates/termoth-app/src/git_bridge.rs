@@ -10,6 +10,9 @@ use termoth_git::{
     GitError, HeadRef, MAX_WATCHED_REPOS, RepoInspector, RepoSnapshot, RepoWatcher, WatchConfig,
     WatchEvent, WorktreeHealth,
 };
+use termoth_redact::Redactor;
+
+use crate::chrome::{DEFAULT_MAX_DISPLAY_CHARS, sanitize_display_text_opt};
 
 const GIT_CMD_QUEUE_CAPACITY: usize = 64;
 const GIT_UI_EVENT_CAPACITY: usize = 128;
@@ -371,6 +374,14 @@ impl Drop for GitBridge {
     }
 }
 
+fn sanitize_log_path(redactor: Option<&Redactor>, path: &Path) -> String {
+    sanitize_display_text_opt(redactor, &path.to_string_lossy(), DEFAULT_MAX_DISPLAY_CHARS)
+}
+
+fn sanitize_log_error(redactor: Option<&Redactor>, err: &GitError) -> String {
+    sanitize_display_text_opt(redactor, &err.to_string(), DEFAULT_MAX_DISPLAY_CHARS)
+}
+
 fn run_command_loop(
     mut watcher: RepoWatcher,
     cmd_rx: mpsc::Receiver<GitCommand>,
@@ -379,6 +390,16 @@ fn run_command_loop(
     shutdown: &AtomicBool,
 ) {
     let inspector = RepoInspector::new();
+    let redactor = match Redactor::new() {
+        Ok(redactor) => Some(redactor),
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to initialize git bridge log redactor; git debug logs will fail closed"
+            );
+            None
+        }
+    };
 
     while let Ok(cmd) = cmd_rx.recv() {
         if shutdown.load(Ordering::Acquire) {
@@ -453,9 +474,11 @@ fn run_command_loop(
                         };
                         for old_root in evicted_roots {
                             if let Err(err) = watcher.unwatch(&old_root) {
+                                let safe_path = sanitize_log_path(redactor.as_ref(), &old_root);
+                                let safe_err = sanitize_log_error(redactor.as_ref(), &err);
                                 tracing::debug!(
-                                    path = %old_root.display(),
-                                    error = %err,
+                                    path = %safe_path,
+                                    error = %safe_err,
                                     "failed to unwatch evicted git worktree"
                                 );
                             }
@@ -487,18 +510,23 @@ fn run_command_loop(
                                 });
                             }
                             Err(err) => {
+                                let safe_path =
+                                    sanitize_log_path(redactor.as_ref(), &worktree_root);
+                                let safe_err = sanitize_log_error(redactor.as_ref(), &err);
                                 tracing::debug!(
-                                    path = %worktree_root.display(),
-                                    error = %err,
+                                    path = %safe_path,
+                                    error = %safe_err,
                                     "failed to attach filesystem watcher to git worktree"
                                 );
                             }
                         }
                     }
                     Err(err) => {
+                        let safe_path = sanitize_log_path(redactor.as_ref(), &dir);
+                        let safe_err = sanitize_log_error(redactor.as_ref(), &err);
                         tracing::debug!(
-                            path = %dir.display(),
-                            error = %err,
+                            path = %safe_path,
+                            error = %safe_err,
                             "directory is not a git repository or could not be inspected"
                         );
                     }
@@ -517,7 +545,9 @@ fn run_command_loop(
                 if let Some(root) = removed_root
                     && let Err(err) = watcher.unwatch(&root)
                 {
-                    tracing::debug!(path = %root.display(), error = %err, "unwatch failed");
+                    let safe_path = sanitize_log_path(redactor.as_ref(), &root);
+                    let safe_err = sanitize_log_error(redactor.as_ref(), &err);
+                    tracing::debug!(path = %safe_path, error = %safe_err, "unwatch failed");
                 }
             }
             GitCommand::RefreshDir(dir) => {

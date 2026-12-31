@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, FontStyle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -15,11 +15,11 @@ use termoth_protocol::{
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
-use termoth_ui::layout::{LayoutRect, ProjectId, SplitAxis, SplitDirection, TabId, WorkspaceTree};
+use termoth_ui::layout::{ProjectId, SplitAxis, SplitDirection, TabId, WorkspaceTree};
 use termoth_ui::{
-    CommandBlockMarker, TerminalViewport, TermothTheme, ViewportRow, mono_font, rgb_to_hsla,
+    DEFAULT_TERMINAL_FONT_SIZE, TerminalCanvas, TerminalCanvasEvent, TerminalViewport,
+    TermothTheme, mono_font, sanitize_hyperlink_uri,
 };
-use termoth_vt::{KeyAction, KeyCode, KeyEventInput, KeyMods, UnderlineStyle};
 
 use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
 use crate::chrome::footer::{DaemonConnectionState, FooterActions, FooterModel, render_footer};
@@ -27,7 +27,7 @@ use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, rende
 use crate::chrome::sidebar::{
     SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabItem, render_sidebar,
 };
-use crate::chrome::split_view::{SplitResizeCallback, render_split_node};
+use crate::chrome::split_view::{SplitResizeCallback, SplitViewContext, render_split_node};
 use crate::chrome::titlebar::{TitlebarActions, TitlebarTabItem, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, aggregate_cursor_state,
@@ -44,14 +44,13 @@ const DEFAULT_ROWS: u16 = 24;
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
 const MAX_GIT_EVENT_BATCH: usize = 16;
 
-/// Approximate logical glyph cell metrics for `JetBrains Mono` at `14px` / `20px` line height.
-const TERMINAL_CELL_WIDTH_PX: f32 = 8.4;
-const TERMINAL_CELL_HEIGHT_PX: f32 = 20.0;
-const TERMINAL_PADDING_X_PX: f32 = 12.0;
-const TERMINAL_PADDING_Y_PX: f32 = 8.0;
+const MIN_ZOOM_FONT_SIZE: f32 = 10.0;
+const MAX_ZOOM_FONT_SIZE: f32 = 28.0;
+const FONT_ZOOM_STEP: f32 = 1.0;
 
 struct PaneEntry {
-    viewport: TerminalViewport,
+    canvas: Entity<TerminalCanvas>,
+    _canvas_sub: Subscription,
     status: PaneStatus,
     title: Option<String>,
     cwd: Option<String>,
@@ -62,16 +61,15 @@ struct PaneEntry {
 impl fmt::Debug for PaneEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PaneEntry")
-            .field("cols", &self.viewport.cols())
-            .field("rows", &self.viewport.rows())
+            .field("canvas_entity_id", &self.canvas.entity_id())
             .field("status", &self.status)
             .field("last_applied_seq", &self.last_applied_seq)
             .finish_non_exhaustive()
     }
 }
 
-/// Root GPUI desktop shell view owning the workspace split tree, live terminal viewport mirrors,
-/// `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, and canonical Termoth chrome.
+/// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
+/// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, and canonical chrome.
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
     workspace: WorkspaceTree,
@@ -88,8 +86,9 @@ pub struct WorkspaceView {
     sidebar_open: bool,
     palette: PaletteState,
     find_bar: FindState,
+    font_size: f32,
     default_cwd: PathBuf,
-    last_reported_sizes: HashMap<PaneId, (u16, u16)>,
+    last_reported_sizes: HashMap<PaneId, TerminalSize>,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
 }
@@ -102,6 +101,7 @@ impl fmt::Debug for WorkspaceView {
             .field("sidebar_open", &self.sidebar_open)
             .field("palette_open", &self.palette.open)
             .field("find_bar_open", &self.find_bar.open)
+            .field("font_size", &self.font_size)
             .finish_non_exhaustive()
     }
 }
@@ -166,7 +166,7 @@ impl WorkspaceView {
             }
         };
 
-        let daemon_pump = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             while let Ok(first) = daemon_rx.recv().await {
                 let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
                 batch.push(first);
@@ -176,13 +176,19 @@ impl WorkspaceView {
                         Err(_) => break,
                     }
                 }
-                let updated = this.update(cx, |view, cx| {
-                    for ev in batch {
-                        view.handle_daemon_event(ev);
-                    }
-                    cx.notify();
+                let updated = cx.update(|window, app| {
+                    let Some(entity) = this.upgrade() else {
+                        return false;
+                    };
+                    entity.update(app, |view, cx| {
+                        for ev in batch {
+                            view.handle_daemon_event(ev, window, cx);
+                        }
+                        cx.notify();
+                    });
+                    true
                 });
-                if updated.is_err() {
+                if !matches!(updated, Ok(true)) {
                     break;
                 }
             }
@@ -204,6 +210,7 @@ impl WorkspaceView {
             sidebar_open: true,
             palette: PaletteState::default(),
             find_bar: FindState::default(),
+            font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             last_reported_sizes: HashMap::new(),
             _daemon_pump: daemon_pump,
@@ -280,6 +287,25 @@ impl WorkspaceView {
         }
     }
 
+    fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane_id) = self.workspace.active_pane()
+            && let Some(entry) = self.panes.get(&pane_id)
+        {
+            let handle = entry.canvas.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open || self.find_bar.open {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.focus_active_canvas(window, cx);
+        }
+    }
+
     fn request_reconnect(&mut self) {
         if !matches!(self.daemon_state, DaemonConnectionState::Disconnected) {
             return;
@@ -296,7 +322,86 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_daemon_event(&mut self, event: DaemonUiEvent) {
+    fn handle_canvas_event(
+        &mut self,
+        pane_id: PaneId,
+        event: &TerminalCanvasEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalCanvasEvent::Input(bytes) => {
+                self.daemon.send_input_async(pane_id, bytes.clone());
+            }
+            TerminalCanvasEvent::Resize(size) => {
+                if self.last_reported_sizes.get(&pane_id) != Some(size) {
+                    self.last_reported_sizes.insert(pane_id, *size);
+                    self.daemon.resize_pane(pane_id, *size);
+                }
+            }
+            TerminalCanvasEvent::Focused(focused_pane_id) => {
+                let focused = *focused_pane_id;
+                let prev_pane = self.workspace.active_pane();
+                let changed = prev_pane != Some(focused);
+                if changed {
+                    let _ = self.workspace.select_pane(focused);
+                    self.sync_find_after_pane_switch(prev_pane, cx);
+                    cx.notify();
+                } else if self.find_bar.open {
+                    let prev_summary = (self.find_bar.active_index, self.find_bar.total_matches);
+                    self.sync_find_summary_from_active_canvas(cx);
+                    if prev_summary != (self.find_bar.active_index, self.find_bar.total_matches) {
+                        cx.notify();
+                    }
+                }
+            }
+            TerminalCanvasEvent::OpenHyperlink(uri) => {
+                if let Some(safe_uri) = sanitize_hyperlink_uri(uri) {
+                    cx.open_url(&safe_uri);
+                } else {
+                    tracing::debug!("blocked disallowed OSC 8 hyperlink URI");
+                }
+            }
+            TerminalCanvasEvent::ScrollLines(lines) => {
+                self.handle_canvas_scroll(pane_id, *lines, cx);
+            }
+        }
+    }
+
+    fn handle_canvas_scroll(&self, pane_id: PaneId, lines: i32, cx: &App) {
+        if lines == 0 {
+            return;
+        }
+        let Some(entry) = self.panes.get(&pane_id) else {
+            return;
+        };
+        let viewport = entry.canvas.read(cx).viewport();
+        if !viewport.alt_screen() {
+            return;
+        }
+        let steps = lines.unsigned_abs().min(5) as usize;
+        if steps == 0 {
+            return;
+        }
+        let app_cursor = viewport.key_mode_state().cursor_key_application;
+        let seq: &[u8] = match (lines > 0, app_cursor) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        let mut bytes = Vec::with_capacity(steps.saturating_mul(seq.len()));
+        for _ in 0..steps {
+            bytes.extend_from_slice(seq);
+        }
+        self.daemon.send_input_async(pane_id, bytes);
+    }
+
+    fn handle_daemon_event(
+        &mut self,
+        event: DaemonUiEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             DaemonUiEvent::Connected {
                 existing_panes,
@@ -310,7 +415,7 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
                 self.reset_connection_tracking();
-                self.sync_existing_panes(existing_panes);
+                self.sync_existing_panes(existing_panes, cx);
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
@@ -322,14 +427,14 @@ impl WorkspaceView {
                 self.reset_connection_tracking();
             }
             DaemonUiEvent::PaneList { panes } => {
-                self.sync_existing_panes(panes);
+                self.sync_existing_panes(panes, cx);
             }
             DaemonUiEvent::PaneSpawned {
                 pane_id,
                 purpose,
                 initial_size,
             } => {
-                self.on_pane_spawned(pane_id, purpose, initial_size);
+                self.on_pane_spawned(pane_id, purpose, initial_size, window, cx);
             }
             DaemonUiEvent::PaneAttached(attached) => {
                 let pane_id = attached.pane_id;
@@ -344,28 +449,46 @@ impl WorkspaceView {
                 let seq = attached.seq;
                 let cols = attached.frame.cols.max(1);
                 let rows = attached.frame.rows.max(1);
-                if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows) {
-                    if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
-                        return;
-                    }
-                    if let Err(err) = entry
-                        .viewport
-                        .apply_delta_with_modes(&attached.frame, attached.key_mode)
-                    {
-                        tracing::debug!(%pane_id, error = %err, "failed to apply initial viewport snapshot");
-                    }
-                    entry.status = attached.summary.status;
-                    entry.title = attached.summary.title.clone();
-                    entry.cwd = attached.summary.cwd.clone();
-                    entry.last_applied_seq = Some(seq);
+                let status = attached.summary.status;
+                let canvas_to_update =
+                    if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, cx) {
+                        if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
+                            return;
+                        }
+                        entry.status = status;
+                        entry.title = attached.summary.title.clone();
+                        entry.cwd = attached.summary.cwd.clone();
+                        entry.last_applied_seq = Some(seq);
+                        Some(entry.canvas.clone())
+                    } else {
+                        None
+                    };
+                if let Some(canvas) = canvas_to_update {
+                    canvas.update(cx, |canvas, cx| {
+                        if let Err(err) =
+                            canvas.apply_delta_with_modes(&attached.frame, attached.key_mode, cx)
+                        {
+                            tracing::debug!(
+                                %pane_id,
+                                error = %err,
+                                "failed to apply initial viewport snapshot"
+                            );
+                        }
+                        canvas.set_pane_status(status, cx);
+                    });
                 }
                 if let Some(cwd) = attached.summary.cwd.as_deref() {
                     self.watch_path(Path::new(cwd));
                 }
                 self.refresh_tab_metadata_for_pane(pane_id);
                 self.daemon.frame_ack(pane_id, seq);
-                if self.find_bar.open && self.workspace.active_pane() == Some(pane_id) {
-                    self.recompute_active_find_matches();
+                if self.workspace.active_pane() == Some(pane_id) {
+                    if !self.palette.open && !self.find_bar.open {
+                        self.focus_active_canvas(window, cx);
+                    }
+                    if self.find_bar.open {
+                        self.apply_find_query_to_active_canvas(cx);
+                    }
                 }
             }
             DaemonUiEvent::RenderDelta {
@@ -373,47 +496,66 @@ impl WorkspaceView {
                 seq,
                 delta,
             } => {
-                let Some(entry) = self.panes.get_mut(&pane_id) else {
-                    if !self.workspace.contains_pane(pane_id) {
-                        self.daemon.detach_pane(pane_id);
+                let canvas = {
+                    let Some(entry) = self.panes.get_mut(&pane_id) else {
+                        if !self.workspace.contains_pane(pane_id) {
+                            self.daemon.detach_pane(pane_id);
+                        }
+                        return;
+                    };
+                    if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
+                        return;
                     }
-                    return;
+                    entry.last_applied_seq = Some(seq);
+                    entry.canvas.clone()
                 };
-                if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
-                    return;
-                }
-                if let Err(err) = entry.viewport.apply_delta(&delta) {
-                    tracing::debug!(%pane_id, error = %err, "failed to apply render delta");
-                }
-                entry.last_applied_seq = Some(seq);
+                canvas.update(cx, |canvas, cx| {
+                    if let Err(err) = canvas.apply_delta(&delta, cx) {
+                        tracing::debug!(%pane_id, error = %err, "failed to apply render delta");
+                    }
+                });
                 self.daemon.frame_ack(pane_id, seq);
                 if self.find_bar.open && self.workspace.active_pane() == Some(pane_id) {
-                    self.recompute_active_find_matches();
+                    self.sync_find_summary_from_active_canvas(cx);
                 }
             }
             DaemonUiEvent::KeyModeChanged { pane_id, key_mode } => {
-                if let Some(entry) = self.panes.get_mut(&pane_id)
-                    && let Err(err) = entry.viewport.sync_key_modes(key_mode)
-                {
-                    tracing::debug!(%pane_id, error = %err, "failed to sync key mode state");
+                if let Some(canvas) = self.panes.get(&pane_id).map(|e| e.canvas.clone()) {
+                    canvas.update(cx, |canvas, cx| {
+                        if let Err(err) = canvas.sync_key_modes(key_mode, cx) {
+                            tracing::debug!(%pane_id, error = %err, "failed to sync key mode state");
+                        }
+                    });
                 }
             }
             DaemonUiEvent::PaneStatusUpdate(update) => {
-                self.apply_pane_status_update(update);
+                self.apply_pane_status_update(update, cx);
             }
             DaemonUiEvent::PaneClosed { pane_id, .. } => {
-                self.panes.remove(&pane_id);
+                let prev_pane = self.workspace.active_pane();
+                if let Some(removed) = self.panes.remove(&pane_id) {
+                    removed
+                        .canvas
+                        .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+                }
                 self.last_reported_sizes.remove(&pane_id);
                 let _ = self.workspace.close_pane(pane_id);
-                self.evict_hidden_tab_images();
-                self.resync_visible_kitty_images();
-                if self.find_bar.open {
-                    self.recompute_active_find_matches();
-                }
+                self.evict_hidden_tab_images(Some(window), cx);
+                self.resync_visible_kitty_images(cx);
+                self.sync_find_after_pane_switch(prev_pane, cx);
+                self.sync_focus(window, cx);
             }
             DaemonUiEvent::ApprovalRequest(req) => {
-                if let Some(entry) = self.panes.get_mut(&req.pane_id) {
+                let target_canvas = if let Some(entry) = self.panes.get_mut(&req.pane_id) {
                     entry.status = PaneStatus::NeedsYou;
+                    Some(entry.canvas.clone())
+                } else {
+                    None
+                };
+                if let Some(canvas) = target_canvas {
+                    canvas.update(cx, |canvas, cx| {
+                        canvas.set_pane_status(PaneStatus::NeedsYou, cx);
+                    });
                 }
                 self.refresh_tab_metadata_for_pane(req.pane_id);
             }
@@ -425,10 +567,10 @@ impl WorkspaceView {
         }
     }
 
-    fn sync_existing_panes(&mut self, existing: Vec<PaneSummary>) {
+    fn sync_existing_panes(&mut self, existing: Vec<PaneSummary>, cx: &mut Context<Self>) {
         if existing.is_empty() {
             if self.workspace.projects().is_empty() {
-                self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial);
+                self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial, cx);
             }
             return;
         }
@@ -438,10 +580,18 @@ impl WorkspaceView {
             let pane_id = summary.pane_id;
             let cols = summary.size.cols.max(1);
             let rows = summary.size.rows.max(1);
-            if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows) {
-                entry.status = summary.status;
+            let status = summary.status;
+            let target_canvas = if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, cx)
+            {
+                entry.status = status;
                 entry.title = summary.title.clone();
                 entry.cwd = summary.cwd.clone();
+                Some(entry.canvas.clone())
+            } else {
+                None
+            };
+            if let Some(canvas) = target_canvas {
+                canvas.update(cx, |canvas, cx| canvas.set_pane_status(status, cx));
             }
 
             let pane_cwd = summary
@@ -485,7 +635,7 @@ impl WorkspaceView {
         }
 
         if attached_any && self.find_bar.open {
-            self.recompute_active_find_matches();
+            self.apply_find_query_to_active_canvas(cx);
         }
     }
 
@@ -502,7 +652,9 @@ impl WorkspaceView {
         pane_id: PaneId,
         cols: u16,
         rows: u16,
+        cx: &mut Context<Self>,
     ) -> Option<&mut PaneEntry> {
+        let initial_font_size = self.font_size;
         match self.panes.entry(pane_id) {
             Entry::Occupied(entry) => Some(entry.into_mut()),
             Entry::Vacant(slot) => {
@@ -515,8 +667,17 @@ impl WorkspaceView {
                         return None;
                     }
                 };
+                let canvas = cx.new(|cx| {
+                    let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
+                    canvas.set_font_size(initial_font_size, cx);
+                    canvas
+                });
+                let canvas_sub = cx.subscribe(&canvas, move |view, _canvas, event, cx| {
+                    view.handle_canvas_event(pane_id, event, cx);
+                });
                 Some(slot.insert(PaneEntry {
-                    viewport,
+                    canvas,
+                    _canvas_sub: canvas_sub,
                     status: PaneStatus::Idle,
                     title: None,
                     cwd: None,
@@ -532,10 +693,13 @@ impl WorkspaceView {
         pane_id: PaneId,
         purpose: SpawnPurpose,
         initial_size: TerminalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        let prev_pane = self.workspace.active_pane();
         let cols = initial_size.cols.max(1);
         let rows = initial_size.rows.max(1);
-        let _ = self.ensure_pane_entry(pane_id, cols, rows);
+        let _ = self.ensure_pane_entry(pane_id, cols, rows, cx);
 
         match purpose {
             SpawnPurpose::Initial => {
@@ -619,7 +783,11 @@ impl WorkspaceView {
                     .is_ok()
                 {
                     let _ = self.workspace.close_pane(replacing_pane);
-                    self.panes.remove(&replacing_pane);
+                    if let Some(removed) = self.panes.remove(&replacing_pane) {
+                        removed
+                            .canvas
+                            .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+                    }
                     self.last_reported_sizes.remove(&replacing_pane);
                     self.daemon.close_pane(replacing_pane, false);
                 } else if let Some(project_id) = self.workspace.active_project_id() {
@@ -629,27 +797,39 @@ impl WorkspaceView {
             }
         }
 
-        self.evict_hidden_tab_images();
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
         self.daemon.attach_pane(pane_id, initial_size);
     }
 
-    fn apply_pane_status_update(&mut self, update: PaneStatusUpdate) {
+    fn apply_pane_status_update(&mut self, update: PaneStatusUpdate, cx: &mut Context<Self>) {
         let pane_id = update.pane_id;
+        let status = update.status;
+        let last_exit_code = update.last_exit_code;
         let new_cwd = update.cwd.clone();
-        if let Some(entry) = self.panes.get_mut(&pane_id) {
-            entry.status = update.status;
+        let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
+            entry.status = status;
             if update.title.is_some() {
                 entry.title = update.title;
             }
             if update.cwd.is_some() {
                 entry.cwd = update.cwd;
             }
-            if update.last_exit_code.is_some() {
-                entry.last_exit_code = update.last_exit_code;
-                entry
-                    .viewport
-                    .set_latest_command_exit_code(update.last_exit_code);
+            if last_exit_code.is_some() {
+                entry.last_exit_code = last_exit_code;
             }
+            Some(entry.canvas.clone())
+        } else {
+            None
+        };
+        if let Some(canvas) = target_canvas {
+            canvas.update(cx, |canvas, cx| {
+                canvas.set_pane_status(status, cx);
+                if last_exit_code.is_some() {
+                    canvas.set_latest_command_exit_code(last_exit_code, cx);
+                }
+            });
         }
         if let Some(cwd) = new_cwd.as_deref() {
             self.watch_path(Path::new(cwd));
@@ -735,13 +915,14 @@ impl WorkspaceView {
         self.default_cwd.clone()
     }
 
-    fn default_terminal_size(&self) -> TerminalSize {
+    fn default_terminal_size(&self, cx: &App) -> TerminalSize {
         if let Some(pane_id) = self.workspace.active_pane()
             && let Some(entry) = self.panes.get(&pane_id)
         {
+            let viewport = entry.canvas.read(cx).viewport();
             return TerminalSize {
-                cols: entry.viewport.cols().max(20),
-                rows: entry.viewport.rows().max(6),
+                cols: viewport.cols().max(20),
+                rows: viewport.rows().max(6),
                 pixel_width: 0,
                 pixel_height: 0,
             };
@@ -754,8 +935,14 @@ impl WorkspaceView {
         }
     }
 
-    fn spawn_pane_request(&self, cwd: PathBuf, title: Option<String>, purpose: SpawnPurpose) {
-        let size = self.default_terminal_size();
+    fn spawn_pane_request(
+        &self,
+        cwd: PathBuf,
+        title: Option<String>,
+        purpose: SpawnPurpose,
+        cx: &App,
+    ) {
+        let size = self.default_terminal_size(cx);
         let request = SpawnPaneRequest {
             cwd: Some(cwd.to_string_lossy().into_owned()),
             shell: None,
@@ -766,16 +953,16 @@ impl WorkspaceView {
         self.daemon.spawn_pane(request, title, purpose);
     }
 
-    fn action_new_tab(&mut self) {
+    fn action_new_tab(&mut self, cx: &App) {
         let cwd = self.active_cwd();
         if let Some(project_id) = self.workspace.active_project_id() {
-            self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id });
+            self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
         } else {
-            self.spawn_pane_request(cwd, None, SpawnPurpose::Initial);
+            self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
         }
     }
 
-    fn action_new_tab_in_project(&mut self, project_id: ProjectId) {
+    fn action_new_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
         let cwd = self
             .workspace
             .projects()
@@ -783,26 +970,27 @@ impl WorkspaceView {
             .find(|p| p.id == project_id)
             .map(|p| p.root_path.clone())
             .unwrap_or_else(|| self.default_cwd.clone());
-        self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id });
+        self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
-    fn action_split(&mut self, axis: SplitAxis) {
+    fn action_split(&mut self, axis: SplitAxis, cx: &App) {
         let Some(target_pane) = self.workspace.active_pane() else {
-            self.action_new_tab();
+            self.action_new_tab(cx);
             return;
         };
         let cwd = self.active_cwd();
-        self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis });
+        self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
 
-    fn action_close_active_pane(&mut self) {
+    fn action_close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane_id) = self.workspace.active_pane() else {
             return;
         };
-        self.close_pane_local_and_remote(pane_id);
+        self.close_pane_local_and_remote(pane_id, window, cx);
     }
 
-    fn action_close_tab(&mut self, tab_id: TabId) {
+    fn action_close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_pane = self.workspace.active_pane();
         if self.hovered_tab == Some(tab_id) {
             self.hovered_tab = None;
         }
@@ -816,30 +1004,42 @@ impl WorkspaceView {
             .unwrap_or_default();
         for pane_id in pane_ids {
             let _ = self.workspace.close_pane(pane_id);
-            self.panes.remove(&pane_id);
+            if let Some(removed) = self.panes.remove(&pane_id) {
+                removed
+                    .canvas
+                    .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+            }
             self.last_reported_sizes.remove(&pane_id);
             self.daemon.close_pane(pane_id, false);
         }
-        self.evict_hidden_tab_images();
-        self.resync_visible_kitty_images();
-        if self.find_bar.open {
-            self.recompute_active_find_matches();
-        }
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
     }
 
-    fn close_pane_local_and_remote(&mut self, pane_id: PaneId) {
+    fn close_pane_local_and_remote(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_pane = self.workspace.active_pane();
         let _ = self.workspace.close_pane(pane_id);
-        self.panes.remove(&pane_id);
+        if let Some(removed) = self.panes.remove(&pane_id) {
+            removed
+                .canvas
+                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        }
         self.last_reported_sizes.remove(&pane_id);
         self.daemon.close_pane(pane_id, false);
-        self.evict_hidden_tab_images();
-        self.resync_visible_kitty_images();
-        if self.find_bar.open {
-            self.recompute_active_find_matches();
-        }
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
     }
 
-    fn action_new_workspace(&mut self) {
+    fn action_new_workspace(&mut self, cx: &App) {
         let cwd = self.active_cwd();
         let idx = self.workspace.projects().len().saturating_add(1);
         let base_name = folder_display_name(&cwd);
@@ -860,12 +1060,13 @@ impl WorkspaceView {
                 name,
                 root_path: cwd,
             },
+            cx,
         );
     }
 
-    fn action_restart_shell(&mut self) {
+    fn action_restart_shell(&mut self, cx: &App) {
         let Some(active_pane) = self.workspace.active_pane() else {
-            self.action_new_tab();
+            self.action_new_tab(cx);
             return;
         };
         let cwd = self.active_cwd();
@@ -875,17 +1076,29 @@ impl WorkspaceView {
             SpawnPurpose::Restart {
                 replacing_pane: active_pane,
             },
+            cx,
         );
     }
 
-    fn action_focus_direction(&mut self, direction: SplitDirection) {
+    fn action_focus_direction(
+        &mut self,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_pane = self.workspace.active_pane();
         let _ = self.workspace.focus_direction(direction);
-        if self.find_bar.open {
-            self.recompute_active_find_matches();
-        }
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
     }
 
-    fn action_select_tab_index(&mut self, one_based_index: usize) {
+    fn action_select_tab_index(
+        &mut self,
+        one_based_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_pane = self.workspace.active_pane();
         let Some(project) = self.workspace.active_project() else {
             return;
         };
@@ -898,78 +1111,251 @@ impl WorkspaceView {
         let project_id = project.id;
         let tab_id = tab.id;
         let _ = self.workspace.select_tab(project_id, tab_id);
-        self.evict_hidden_tab_images();
-        self.resync_visible_kitty_images();
-        if self.find_bar.open {
-            self.recompute_active_find_matches();
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+    }
+
+    fn action_copy_active_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            return false;
+        };
+        canvas.update(cx, |canvas, cx| canvas.copy_selection(cx))
+    }
+
+    fn action_paste_to_active_canvas(&self, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            return false;
+        };
+        canvas.update(cx, |canvas, cx| canvas.paste_from_clipboard(cx))
+    }
+
+    fn set_workspace_font_size(&mut self, target_size: f32, cx: &mut Context<Self>) {
+        if !target_size.is_finite() {
+            return;
+        }
+        let clamped = target_size.clamp(MIN_ZOOM_FONT_SIZE, MAX_ZOOM_FONT_SIZE);
+        if (clamped - self.font_size).abs() <= f32::EPSILON {
+            return;
+        }
+        self.font_size = clamped;
+        let canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .values()
+            .map(|entry| entry.canvas.clone())
+            .collect();
+        for canvas in canvases {
+            canvas.update(cx, |canvas, cx| canvas.set_font_size(clamped, cx));
         }
     }
 
-    fn evict_hidden_tab_images(&mut self) {
+    fn action_adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_workspace_font_size(self.font_size + delta, cx);
+    }
+
+    fn action_reset_font_size(&mut self, cx: &mut Context<Self>) {
+        self.set_workspace_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+    }
+
+    fn evict_hidden_tab_images(&self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         let visible: HashSet<PaneId> = self
             .workspace
             .active_tab()
             .map(|tab| tab.root.pane_ids().into_iter().collect())
             .unwrap_or_default();
-        for (&pane_id, entry) in &mut self.panes {
-            if !visible.contains(&pane_id) && entry.viewport.cached_kitty_bytes() > 0 {
-                entry.viewport.evict_all_images();
+        let hidden_canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .iter()
+            .filter_map(|(&pane_id, entry)| {
+                (!visible.contains(&pane_id)).then(|| entry.canvas.clone())
+            })
+            .collect();
+        for canvas in hidden_canvases {
+            if let Some(win) = window.as_deref_mut() {
+                canvas.update(cx, |canvas, cx| canvas.evict_images_with_window(win, cx));
+            } else {
+                canvas.update(cx, |canvas, cx| canvas.evict_images(cx));
             }
         }
     }
 
-    fn resync_visible_kitty_images(&self) {
+    fn resync_visible_kitty_images(&self, cx: &App) {
         let Some(tab) = self.workspace.active_tab() else {
             return;
         };
         for pane_id in tab.root.pane_ids() {
-            if let Some(entry) = self.panes.get(&pane_id)
-                && entry.viewport.needs_kitty_resync()
-            {
-                let size = TerminalSize {
-                    cols: entry.viewport.cols(),
-                    rows: entry.viewport.rows(),
-                    pixel_width: 0,
-                    pixel_height: 0,
-                };
-                self.daemon.attach_pane(pane_id, size);
+            if let Some(entry) = self.panes.get(&pane_id) {
+                let viewport = entry.canvas.read(cx).viewport();
+                if viewport.needs_kitty_resync() {
+                    let size = TerminalSize {
+                        cols: viewport.cols(),
+                        rows: viewport.rows(),
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    };
+                    self.daemon.attach_pane(pane_id, size);
+                }
             }
         }
     }
 
-    fn recompute_active_find_matches(&mut self) {
-        let rows = active_pane_rows_from(&self.workspace, &self.panes);
-        self.find_bar.recompute_matches(rows);
+    fn clear_all_canvas_searches(&self, cx: &mut Context<Self>) {
+        let canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .values()
+            .map(|entry| entry.canvas.clone())
+            .collect();
+        for canvas in canvases {
+            canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
+        }
     }
 
-    fn execute_palette_command(&mut self, cmd: PaletteCommand, cx: &mut Context<Self>) {
+    fn apply_find_query_to_active_canvas(&mut self, cx: &mut Context<Self>) {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            self.find_bar.sync_summary((0, 0));
+            return;
+        };
+        let query = self.find_bar.query.clone();
+        let case_sensitive = self.find_bar.case_sensitive;
+        let summary = canvas.update(cx, |canvas, cx| {
+            canvas.set_search_query(query, case_sensitive, cx);
+            canvas.search_match_summary()
+        });
+        self.find_bar.sync_summary(summary);
+    }
+
+    fn sync_find_summary_from_active_canvas(&mut self, cx: &App) {
+        let summary = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map_or((0, 0), |entry| entry.canvas.read(cx).search_match_summary());
+        self.find_bar.sync_summary(summary);
+    }
+
+    fn sync_find_after_pane_switch(&mut self, prev_pane: Option<PaneId>, cx: &mut Context<Self>) {
+        if !self.find_bar.open {
+            return;
+        }
+        let current_pane = self.workspace.active_pane();
+        if prev_pane != current_pane
+            && let Some(old_id) = prev_pane
+            && let Some(old_canvas) = self.panes.get(&old_id).map(|e| e.canvas.clone())
+        {
+            old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
+        }
+        self.apply_find_query_to_active_canvas(cx);
+    }
+
+    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar.open();
+        self.apply_find_query_to_active_canvas(cx);
+        self.sync_focus(window, cx);
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_all_canvas_searches(cx);
+        self.find_bar.close();
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.open {
+            self.close_find_bar(window, cx);
+        } else {
+            self.open_find_bar(window, cx);
+        }
+    }
+
+    fn find_next_match(&mut self, cx: &mut Context<Self>) {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            self.find_bar.sync_summary((0, 0));
+            return;
+        };
+        let summary = canvas.update(cx, |canvas, cx| {
+            let _ = canvas.search_next(cx);
+            canvas.search_match_summary()
+        });
+        self.find_bar.sync_summary(summary);
+    }
+
+    fn find_prev_match(&mut self, cx: &mut Context<Self>) {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            self.find_bar.sync_summary((0, 0));
+            return;
+        };
+        let summary = canvas.update(cx, |canvas, cx| {
+            let _ = canvas.search_prev(cx);
+            canvas.search_match_summary()
+        });
+        self.find_bar.sync_summary(summary);
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette.close();
         match cmd {
-            PaletteCommand::NewTab => self.action_new_tab(),
-            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal),
-            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical),
-            PaletteCommand::ClosePane => self.action_close_active_pane(),
-            PaletteCommand::FocusLeft => self.action_focus_direction(SplitDirection::Left),
-            PaletteCommand::FocusRight => self.action_focus_direction(SplitDirection::Right),
-            PaletteCommand::FocusUp => self.action_focus_direction(SplitDirection::Up),
-            PaletteCommand::FocusDown => self.action_focus_direction(SplitDirection::Down),
+            PaletteCommand::NewTab => self.action_new_tab(cx),
+            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, cx),
+            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, cx),
+            PaletteCommand::ClosePane => self.action_close_active_pane(window, cx),
+            PaletteCommand::FocusLeft => {
+                self.action_focus_direction(SplitDirection::Left, window, cx)
+            }
+            PaletteCommand::FocusRight => {
+                self.action_focus_direction(SplitDirection::Right, window, cx)
+            }
+            PaletteCommand::FocusUp => self.action_focus_direction(SplitDirection::Up, window, cx),
+            PaletteCommand::FocusDown => {
+                self.action_focus_direction(SplitDirection::Down, window, cx)
+            }
             PaletteCommand::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
             }
             PaletteCommand::FindInTerminal => {
-                let rows = active_pane_rows_from(&self.workspace, &self.panes);
-                self.find_bar.open_with_rows(rows);
+                self.open_find_bar(window, cx);
             }
-            PaletteCommand::NewWorkspace => self.action_new_workspace(),
-            PaletteCommand::RestartShell => self.action_restart_shell(),
+            PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
+            PaletteCommand::RestartShell => self.action_restart_shell(cx),
         }
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
@@ -980,36 +1366,45 @@ impl WorkspaceView {
         if self.palette.open {
             if is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("k") {
                 self.palette.close();
+                self.sync_focus(window, cx);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
             match key {
                 "escape" => {
                     self.palette.close();
+                    self.sync_focus(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "up" => {
                     self.palette.move_up();
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "down" => {
                     self.palette.move_down();
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "enter" => {
                     if let Some(cmd) = self.palette.selected_command() {
-                        self.execute_palette_command(cmd, cx);
+                        self.execute_palette_command(cmd, window, cx);
                     } else {
                         self.palette.close();
+                        self.sync_focus(window, cx);
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "backspace" => {
                     self.palette.pop_char();
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -1023,13 +1418,14 @@ impl WorkspaceView {
                         self.palette.push_str(text);
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
             }
         }
 
-        // 2. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` on Linux/Windows so
-        // raw `Ctrl+W/D/B/F/K/T` always pass untouched to shell/tmux/vim).
+        // 2. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` / `Ctrl+Alt` on
+        // Linux/Windows so raw `Ctrl+W/D/B/F/K/T/C` always pass untouched to shell/tmux/vim).
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
                 "left" => Some(SplitDirection::Left),
@@ -1039,14 +1435,16 @@ impl WorkspaceView {
                 _ => None,
             };
             if let Some(direction) = dir {
-                self.action_focus_direction(direction);
+                self.action_focus_direction(direction, window, cx);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
         }
 
         if is_chrome_split_down_modifier(mods) && key.eq_ignore_ascii_case("d") {
-            self.action_split(SplitAxis::Vertical);
+            self.action_split(SplitAxis::Vertical, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1054,12 +1452,14 @@ impl WorkspaceView {
         if is_chrome_shift_action_modifier(mods) {
             match key.to_ascii_lowercase().as_str() {
                 "n" => {
-                    self.action_new_workspace();
+                    self.action_new_workspace(cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "r" => {
-                    self.action_restart_shell();
+                    self.action_restart_shell(cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -1067,42 +1467,90 @@ impl WorkspaceView {
             }
         }
 
+        // Font zoom (`Cmd/Ctrl+Plus`, `Cmd/Ctrl+Minus`, `Cmd/Ctrl+0`).
+        if is_zoom_in_shortcut(mods, key) {
+            self.action_adjust_font_size(FONT_ZOOM_STEP, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if is_zoom_out_shortcut(mods, key) {
+            self.action_adjust_font_size(-FONT_ZOOM_STEP, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if is_zoom_reset_shortcut(mods, key) {
+            self.action_reset_font_size(cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if is_chrome_primary_modifier(mods) {
             if let Some(tab_index) = parse_tab_shortcut_index(key) {
-                self.action_select_tab_index(tab_index);
+                self.action_select_tab_index(tab_index, window, cx);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
             match key.to_ascii_lowercase().as_str() {
                 "k" => {
                     self.palette.toggle();
+                    self.sync_focus(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "f" => {
-                    let rows = active_pane_rows_from(&self.workspace, &self.panes);
-                    self.find_bar.toggle(rows);
+                    self.toggle_find_bar(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "b" => {
                     self.sidebar_open = !self.sidebar_open;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "t" => {
-                    self.action_new_tab();
+                    self.action_new_tab(cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "w" => {
-                    self.action_close_active_pane();
+                    self.action_close_active_pane(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "d" => {
-                    self.action_split(SplitAxis::Horizontal);
+                    self.action_split(SplitAxis::Horizontal, cx);
+                    cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                "c" => {
+                    let copied = self.action_copy_active_selection(cx);
+                    if copied || !cfg!(target_os = "macos") {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                "v" => {
+                    if self.find_bar.open {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                            && self.find_bar.push_str(&text)
+                        {
+                            self.apply_find_query_to_active_canvas(cx);
+                            cx.notify();
+                        }
+                    } else {
+                        let _ = self.action_paste_to_active_canvas(cx);
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 _ => {}
@@ -1113,22 +1561,26 @@ impl WorkspaceView {
         if self.find_bar.open {
             match key {
                 "escape" => {
-                    self.find_bar.close();
+                    self.close_find_bar(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "enter" => {
                     if mods.shift {
-                        self.find_bar.prev_match();
+                        self.find_prev_match(cx);
                     } else {
-                        self.find_bar.next_match();
+                        self.find_next_match(cx);
                     }
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "backspace" => {
-                    let rows = active_pane_rows_from(&self.workspace, &self.panes);
-                    self.find_bar.pop_char(rows);
+                    if self.find_bar.pop_char() {
+                        self.apply_find_query_to_active_canvas(cx);
+                    }
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -1138,97 +1590,21 @@ impl WorkspaceView {
                         && !mods.alt
                         && let Some(text) = ks.key_char.as_deref()
                         && !text.chars().all(is_disallowed_ui_char)
+                        && self.find_bar.push_str(text)
                     {
-                        let rows = active_pane_rows_from(&self.workspace, &self.panes);
-                        self.find_bar.push_str(text, rows);
+                        self.apply_find_query_to_active_canvas(cx);
                         cx.notify();
-                        return;
                     }
+                    if !ks.is_modifier_key() {
+                        cx.stop_propagation();
+                    }
+                    return;
                 }
             }
         }
 
-        // 4. 0-RTT local VT/Kitty key encoding forwarded directly to the active PTY pane.
-        let Some(active_pane_id) = self.workspace.active_pane() else {
-            return;
-        };
-        if ks.is_modifier_key() {
-            return;
-        }
-        let encoded = match self.panes.get_mut(&active_pane_id) {
-            Some(entry) => encode_gpui_key_event(&mut entry.viewport, event),
-            None => Vec::new(),
-        };
-        if !encoded.is_empty() {
-            self.daemon.send_input_async(active_pane_id, encoded);
-        }
-    }
-
-    fn handle_pane_scroll(&mut self, pane_id: PaneId, event: &ScrollEvent) {
-        let Some(entry) = self.panes.get(&pane_id) else {
-            return;
-        };
-        if !entry.viewport.alt_screen() {
-            return;
-        }
-        let lines_y = match event.delta {
-            ScrollDelta::Lines(delta) => delta.y,
-            ScrollDelta::Pixels(delta) => f32::from(delta.y) / TERMINAL_CELL_HEIGHT_PX,
-        };
-        let steps = lines_y.abs().round().clamp(0.0, 5.0) as usize;
-        if steps == 0 {
-            return;
-        }
-        let seq: &[u8] = if lines_y > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
-        let mut bytes = Vec::with_capacity(steps.saturating_mul(seq.len()));
-        for _ in 0..steps {
-            bytes.extend_from_slice(seq);
-        }
-        self.daemon.send_input_async(pane_id, bytes);
-    }
-
-    fn sync_visible_pane_sizes(&mut self, window: &Window, theme: &TermothTheme) {
-        let viewport = window.viewport_size();
-        let sidebar_w = if self.sidebar_open {
-            f32::from(theme.geometry.sidebar_width)
-        } else {
-            0.0
-        };
-        let canvas_w = (f32::from(viewport.width) - sidebar_w).max(0.0);
-        let canvas_h = (f32::from(viewport.height)
-            - f32::from(theme.geometry.titlebar_height)
-            - f32::from(theme.geometry.footer_height))
-        .max(0.0);
-
-        if canvas_w < 64.0 || canvas_h < 48.0 {
-            return;
-        }
-
-        let rect = LayoutRect::new(0.0, 0.0, canvas_w, canvas_h);
-        let Ok(pane_rects) = self.workspace.compute_pane_rects(rect) else {
-            return;
-        };
-
-        for pane_rect in pane_rects {
-            let inner_w = (pane_rect.rect.width - (TERMINAL_PADDING_X_PX * 2.0)).max(20.0);
-            let inner_h = (pane_rect.rect.height - (TERMINAL_PADDING_Y_PX * 2.0)).max(20.0);
-            let cols = ((inner_w / TERMINAL_CELL_WIDTH_PX).floor() as u16).clamp(16, 400);
-            let rows = ((inner_h / TERMINAL_CELL_HEIGHT_PX).floor() as u16).clamp(4, 200);
-
-            if self.last_reported_sizes.get(&pane_rect.pane_id) != Some(&(cols, rows)) {
-                self.last_reported_sizes
-                    .insert(pane_rect.pane_id, (cols, rows));
-                self.daemon.resize_pane(
-                    pane_rect.pane_id,
-                    TerminalSize {
-                        cols,
-                        rows,
-                        pixel_width: inner_w.clamp(0.0, f32::from(u16::MAX)) as u16,
-                        pixel_height: inner_h.clamp(0.0, f32::from(u16::MAX)) as u16,
-                    },
-                );
-            }
-        }
+        // 4. All remaining terminal keystrokes (including IME / dead-key composition) propagate
+        // untouched to the focused `TerminalCanvas`.
     }
 
     fn build_titlebar_items(&self) -> Vec<TitlebarTabItem> {
@@ -1304,7 +1680,7 @@ impl WorkspaceView {
             .collect()
     }
 
-    fn build_footer_model(&self) -> FooterModel {
+    fn build_footer_model(&self, cx: &App) -> FooterModel {
         let cwd = self.active_cwd();
         let cwd_display = SharedString::from(self.sanitize(&cwd.to_string_lossy()));
         let git = self.git_snapshot_for_path(&cwd);
@@ -1314,11 +1690,10 @@ impl WorkspaceView {
             .active_pane()
             .and_then(|pane_id| self.panes.get(&pane_id))
         {
-            Some(entry) => (
-                entry.viewport.cols(),
-                entry.viewport.rows(),
-                Some(entry.status),
-            ),
+            Some(entry) => {
+                let viewport = entry.canvas.read(cx).viewport();
+                (viewport.cols(), viewport.rows(), Some(entry.status))
+            }
             None => (DEFAULT_COLS, DEFAULT_ROWS, None),
         };
 
@@ -1447,7 +1822,7 @@ impl WorkspaceView {
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_, _, cx| {
                                 let _ = new_tab_view.update(cx, |this, cx| {
-                                    this.action_new_tab();
+                                    this.action_new_tab(cx);
                                     cx.notify();
                                 });
                             })
@@ -1473,8 +1848,6 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<TermothTheme>().clone();
-        self.sync_visible_pane_sizes(window, &theme);
-
         let view = cx.entity().downgrade();
 
         // Titlebar wiring.
@@ -1482,15 +1855,15 @@ impl Render for WorkspaceView {
         let titlebar_actions = TitlebarActions {
             on_select_tab: {
                 let view = view.clone();
-                Arc::new(move |tab_id, _, cx| {
+                Arc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        let prev_pane = this.workspace.active_pane();
                         if let Some(project_id) = this.workspace.active_project_id() {
                             let _ = this.workspace.select_tab(project_id, tab_id);
-                            this.evict_hidden_tab_images();
-                            this.resync_visible_kitty_images();
-                            if this.find_bar.open {
-                                this.recompute_active_find_matches();
-                            }
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         }
                     });
@@ -1498,9 +1871,9 @@ impl Render for WorkspaceView {
             },
             on_close_tab: {
                 let view = view.clone();
-                Arc::new(move |tab_id, _, cx| {
+                Arc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.action_close_tab(tab_id);
+                        this.action_close_tab(tab_id, window, cx);
                         cx.notify();
                     });
                 })
@@ -1523,45 +1896,50 @@ impl Render for WorkspaceView {
             },
             on_new_tab: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.action_new_tab();
+                        this.action_new_tab(cx);
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_toggle_sidebar: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.sidebar_open = !this.sidebar_open;
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_split_right: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.action_split(SplitAxis::Horizontal);
+                        this.action_split(SplitAxis::Horizontal, cx);
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_split_down: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.action_split(SplitAxis::Vertical);
+                        this.action_split(SplitAxis::Vertical, cx);
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_toggle_palette: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.palette.toggle();
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
@@ -1576,28 +1954,28 @@ impl Render for WorkspaceView {
             let sidebar_actions = SidebarActions {
                 on_select_project: {
                     let view = view.clone();
-                    Arc::new(move |project_id, _, cx| {
+                    Arc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_project(project_id);
-                            this.evict_hidden_tab_images();
-                            this.resync_visible_kitty_images();
-                            if this.find_bar.open {
-                                this.recompute_active_find_matches();
-                            }
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_select_tab: {
                     let view = view.clone();
-                    Arc::new(move |project_id, tab_id, _, cx| {
+                    Arc::new(move |project_id, tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_tab(project_id, tab_id);
-                            this.evict_hidden_tab_images();
-                            this.resync_visible_kitty_images();
-                            if this.find_bar.open {
-                                this.recompute_active_find_matches();
-                            }
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
@@ -1606,40 +1984,41 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Arc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_pane(pane_id);
-                            window.focus(&this.focus_handle, cx);
-                            this.evict_hidden_tab_images();
-                            this.resync_visible_kitty_images();
-                            if this.find_bar.open {
-                                this.recompute_active_find_matches();
-                            }
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_close_tab: {
                     let view = view.clone();
-                    Arc::new(move |tab_id, _, cx| {
+                    Arc::new(move |tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.action_close_tab(tab_id);
+                            this.action_close_tab(tab_id, window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_new_tab_in_project: {
                     let view = view.clone();
-                    Arc::new(move |project_id, _, cx| {
+                    Arc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.action_new_tab_in_project(project_id);
+                            this.action_new_tab_in_project(project_id, cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_new_workspace: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.action_new_workspace();
+                            this.action_new_workspace(cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
@@ -1651,7 +2030,7 @@ impl Render for WorkspaceView {
         };
 
         // Footer wiring.
-        let footer_model = self.build_footer_model();
+        let footer_model = self.build_footer_model(cx);
         let footer_actions = FooterActions {
             on_reconnect: {
                 let view = view.clone();
@@ -1664,9 +2043,10 @@ impl Render for WorkspaceView {
             },
             on_toggle_palette: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Arc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.palette.toggle();
+                        this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
@@ -1674,7 +2054,7 @@ impl Render for WorkspaceView {
         };
         let footer = render_footer(&theme, &footer_model, &footer_actions);
 
-        // Active split-tree canvas (plug-in ready for `TerminalCanvas` on 1 line).
+        // Active split-tree canvas powered directly by 120Hz `Entity<TerminalCanvas>`.
         let canvas_element = if let Some(active_tab) = self.workspace.active_tab() {
             let active_tab_id = active_tab.id;
             let split_root = active_tab.root.clone();
@@ -1697,35 +2077,29 @@ impl Render for WorkspaceView {
             };
 
             let panes = &self.panes;
-            let find_bar = &self.find_bar;
-            let pane_view = view.clone();
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
                                is_focused: bool,
                                _window: &mut Window,
                                _cx: &mut App|
              -> AnyElement {
-                render_viewport_pane(
+                render_pane_canvas(
                     pane_id,
                     is_focused,
                     split_pane_count > 1,
-                    panes.get(&pane_id),
-                    if is_focused { Some(find_bar) } else { None },
+                    panes.get(&pane_id).map(|entry| entry.canvas.clone()),
                     &pane_theme,
-                    pane_view.clone(),
                 )
             };
 
-            render_split_node(
-                &split_root,
-                active_tab_id,
+            let split_ctx = SplitViewContext {
+                tab_id: active_tab_id,
                 active_pane,
-                &theme,
-                &on_resize,
-                &render_pane,
-                window,
-                cx,
-            )
+                theme: &theme,
+                on_resize: &on_resize,
+                render_pane: &render_pane,
+            };
+            render_split_node(&split_root, &split_ctx, window, cx)
         } else {
             self.render_empty_or_status_canvas(&theme, view.clone())
         };
@@ -1744,37 +2118,40 @@ impl Render for WorkspaceView {
             let find_actions = FindBarActions {
                 on_toggle_case: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            let rows = active_pane_rows_from(&this.workspace, &this.panes);
-                            this.find_bar.toggle_case_sensitive(rows);
+                            this.find_bar.toggle_case_sensitive();
+                            this.apply_find_query_to_active_canvas(cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_prev: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.find_bar.prev_match();
+                            this.find_prev_match(cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_next: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.find_bar.next_match();
+                            this.find_next_match(cx);
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
                 on_close: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.find_bar.close();
+                            this.close_find_bar(window, cx);
                             cx.notify();
                         });
                     })
@@ -1806,7 +2183,7 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .text_color(theme.colors.texto)
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::handle_key_down))
             .child(titlebar)
             .child(middle_row)
             .child(footer);
@@ -1816,17 +2193,18 @@ impl Render for WorkspaceView {
             let palette_actions = PaletteActions {
                 on_execute: {
                     let view = view.clone();
-                    Arc::new(move |cmd, _, cx| {
+                    Arc::new(move |cmd, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.execute_palette_command(cmd, cx);
+                            this.execute_palette_command(cmd, window, cx);
                         });
                     })
                 },
                 on_dismiss: {
                     let view = view.clone();
-                    Arc::new(move |_, cx| {
+                    Arc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.palette.close();
+                            this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
@@ -1839,28 +2217,39 @@ impl Render for WorkspaceView {
     }
 }
 
-/// Renders a live [`TerminalViewport`] inside `split_view` with canonical `JetBrains Mono`
-/// typography, flat `2px` OSC 133 command-block left rails (zero boxed cards), active pane focus,
-/// and `on_scroll` (`ScrollEvent`) integration.
-///
-/// Designed as a clean 1-line plug-in boundary for `termoth_ui::TerminalCanvas`.
-fn render_viewport_pane(
+/// Renders a live 120Hz [`TerminalCanvas`] entity inside `split_view`, adding a subtle `1px` top
+/// accent hairline when multiple split panes are visible.
+fn render_pane_canvas(
     pane_id: PaneId,
     is_focused: bool,
     show_focus_accent: bool,
-    entry: Option<&PaneEntry>,
-    find_state: Option<&FindState>,
+    canvas: Option<Entity<TerminalCanvas>>,
     theme: &TermothTheme,
-    view: WeakEntity<WorkspaceView>,
 ) -> AnyElement {
-    let click_view = view.clone();
-    let scroll_view = view;
-    let term_style = theme.source.typography.terminal_default;
-    let (term_size, term_lh) = TermothTheme::type_style_metrics(term_style);
-    let regular_mono = mono_font(FontWeight::NORMAL);
-    let bold_mono = mono_font(FontWeight::BOLD);
+    let Some(canvas) = canvas else {
+        let (term_size, _) =
+            TermothTheme::type_style_metrics(theme.source.typography.terminal_default);
+        return div()
+            .id(SharedString::from(format!("terminal-pane-{}", pane_id.0)))
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.noite)
+            .font(mono_font(FontWeight::NORMAL))
+            .text_size(term_size)
+            .text_color(theme.colors.apagado)
+            .child("Starting shell…")
+            .into_any_element();
+    };
 
-    let mut pane_box = div()
+    if !show_focus_accent {
+        return canvas.into_any_element();
+    }
+
+    div()
         .id(SharedString::from(format!("terminal-pane-{}", pane_id.0)))
         .size_full()
         .min_w(px(0.0))
@@ -1869,181 +2258,22 @@ fn render_viewport_pane(
         .flex()
         .flex_col()
         .bg(theme.colors.noite)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            let _ = click_view.update(cx, |this, cx| {
-                let _ = this.workspace.select_pane(pane_id);
-                window.focus(&this.focus_handle, cx);
-                if this.find_bar.open {
-                    this.recompute_active_find_matches();
-                }
-                cx.notify();
-            });
-        })
-        .on_scroll(move |event: &ScrollEvent, _, cx| {
-            let _ = scroll_view.update(cx, |this, _| {
-                this.handle_pane_scroll(pane_id, event);
-            });
-        });
-
-    if show_focus_accent {
-        pane_box = pane_box.border_t_1().border_color(if is_focused {
+        .border_t_1()
+        .border_color(if is_focused {
             theme.colors.asa
         } else {
             gpui::transparent_black()
-        });
-    }
-
-    let Some(entry) = entry else {
-        return pane_box
-            .items_center()
-            .justify_center()
-            .font(regular_mono)
-            .text_size(term_size)
-            .text_color(theme.colors.apagado)
-            .child("Starting shell…")
-            .into_any_element();
-    };
-
-    let viewport = &entry.viewport;
-    let cursor = viewport.cursor();
-    let cursor_color = theme.cursor_color(pane_status_to_cursor_state(entry.status));
-    let blocks = viewport.command_blocks();
-
-    let mut rows_col = div()
-        .flex_1()
-        .min_h(px(0.0))
-        .w_full()
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .px(px(TERMINAL_PADDING_X_PX))
-        .py(px(TERMINAL_PADDING_Y_PX))
-        .font(regular_mono.clone())
-        .text_size(term_size)
-        .line_height(term_lh);
-
-    for (row_idx, row) in viewport.grid_rows().iter().enumerate() {
-        let row_u16 = u16::try_from(row_idx).unwrap_or(u16::MAX);
-        let rail_color = block_rail_color(blocks, row_u16, theme);
-        let is_active_find_row = find_state.is_some_and(|f| f.row_is_active_match(row_idx));
-        let is_find_row =
-            !is_active_find_row && find_state.is_some_and(|f| f.row_has_match(row_idx));
-
-        let mut row_el = div()
-            .w_full()
-            .h(term_lh)
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .pl(px(6.0))
-            .border_l_2()
-            .border_color(rail_color.unwrap_or_else(gpui::transparent_black));
-
-        if is_active_find_row {
-            row_el = row_el.bg(theme.colors.cursor.alpha(0.22));
-        } else if is_find_row {
-            row_el = row_el.bg(theme.colors.dobra.alpha(0.22));
-        }
-
-        if row.runs.is_empty() {
-            row_el = row_el.child(" ");
-        } else {
-            for run in &row.runs {
-                if run.text.is_empty() {
-                    continue;
-                }
-                let mut fg = run.style.fg.map(rgb_to_hsla).unwrap_or(theme.colors.texto);
-                let mut bg = run.style.bg.map(rgb_to_hsla);
-                if run.style.inverse {
-                    let prev_fg = fg;
-                    fg = bg.unwrap_or(theme.colors.noite);
-                    bg = Some(prev_fg);
-                }
-                if run.style.faint {
-                    fg = fg.alpha(0.65);
-                }
-                if run.style.invisible {
-                    fg = gpui::transparent_black();
-                }
-
-                let mut span_font = if run.style.bold {
-                    bold_mono.clone()
-                } else {
-                    regular_mono.clone()
-                };
-                if run.style.italic {
-                    span_font.style = FontStyle::Italic;
-                }
-
-                let mut span = div()
-                    .flex_shrink_0()
-                    .font(span_font)
-                    .text_color(fg)
-                    .child(SharedString::from(run.text.clone()));
-
-                if let Some(bg_color) = bg {
-                    span = span.bg(bg_color);
-                }
-                if run.selected {
-                    span = span.bg(theme.colors.dobra.alpha(0.45));
-                }
-                if run.style.underline != UnderlineStyle::None {
-                    span = span.underline();
-                }
-                if run.style.strikethrough {
-                    span = span.line_through();
-                }
-
-                row_el = row_el.child(span);
-            }
-        }
-
-        // Subtle terminal cursor indicator on the active cursor row.
-        if is_focused && cursor.visible && cursor.row == row_u16 {
-            let cursor_x = px(8.0 + (f32::from(cursor.col) * TERMINAL_CELL_WIDTH_PX));
-            row_el = row_el.relative().child(
-                div()
-                    .absolute()
-                    .left(cursor_x)
-                    .top(px(2.0))
-                    .w(px(2.0))
-                    .h(px(16.0))
-                    .bg(cursor_color),
-            );
-        }
-
-        rows_col = rows_col.child(row_el);
-    }
-
-    pane_box.child(rows_col).into_any_element()
-}
-
-fn block_rail_color(
-    blocks: &[CommandBlockMarker],
-    row_index: u16,
-    theme: &TermothTheme,
-) -> Option<gpui::Hsla> {
-    let block = blocks
-        .iter()
-        .find(|b| row_index >= b.start_row && row_index <= b.end_row)?;
-    match block.exit_code {
-        Some(code) if code != 0 => Some(theme.colors.erro),
-        Some(0) => Some(theme.colors.linha),
-        _ => Some(theme.colors.asa),
-    }
-}
-
-fn active_pane_rows_from<'a>(
-    workspace: &WorkspaceTree,
-    panes: &'a HashMap<PaneId, PaneEntry>,
-) -> &'a [ViewportRow] {
-    workspace
-        .active_pane()
-        .and_then(|id| panes.get(&id))
-        .map_or(&[], |entry| entry.viewport.grid_rows())
+        })
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(canvas.into_any_element()),
+        )
+        .into_any_element()
 }
 
 fn is_chrome_primary_modifier(mods: &gpui::Modifiers) -> bool {
@@ -2076,6 +2306,26 @@ fn is_chrome_focus_modifier(mods: &gpui::Modifiers) -> bool {
     } else {
         mods.control && mods.alt && !mods.platform && !mods.shift
     }
+}
+
+fn is_zoom_modifier(mods: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform && !mods.control && !mods.alt
+    } else {
+        mods.control && !mods.platform && !mods.alt
+    }
+}
+
+fn is_zoom_in_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    is_zoom_modifier(mods) && matches!(key, "+" | "=")
+}
+
+fn is_zoom_out_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    is_zoom_modifier(mods) && !mods.shift && key == "-"
+}
+
+fn is_zoom_reset_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    is_zoom_modifier(mods) && !mods.shift && key == "0"
 }
 
 fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
@@ -2117,127 +2367,4 @@ fn folder_display_name(path: &Path) -> String {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| "workspace".to_owned())
-}
-
-fn encode_gpui_key_event(viewport: &mut TerminalViewport, event: &KeyDownEvent) -> Vec<u8> {
-    let ks = &event.keystroke;
-    let mut mods = KeyMods::NONE;
-    if ks.modifiers.shift {
-        mods = mods.union(KeyMods::SHIFT);
-    }
-    if ks.modifiers.control {
-        mods = mods.union(KeyMods::CTRL);
-    }
-    if ks.modifiers.alt {
-        mods = mods.union(KeyMods::ALT);
-    }
-    if ks.modifiers.platform {
-        mods = mods.union(KeyMods::SUPER);
-    }
-
-    let key_code = gpui_key_to_vt_code(ks.key.as_str());
-    let utf8 = ks
-        .key_char
-        .as_deref()
-        .filter(|s| !s.is_empty() && !ks.modifiers.control && !ks.modifiers.platform);
-    let unshifted_codepoint = ks
-        .key
-        .chars()
-        .next()
-        .filter(|_| ks.key.chars().count() == 1);
-
-    let input = KeyEventInput {
-        action: if event.is_held {
-            KeyAction::Repeat
-        } else {
-            KeyAction::Press
-        },
-        key: key_code,
-        mods,
-        consumed_mods: KeyMods::NONE,
-        composing: false,
-        utf8,
-        unshifted_codepoint,
-    };
-
-    if let Ok(bytes) = viewport.encode_key(&input)
-        && !bytes.is_empty()
-    {
-        return bytes;
-    }
-
-    // Fallback for keys not directly mapped in `KeyCode` (punctuation, non-ASCII UTF-8, Ctrl+letter).
-    if ks.modifiers.control
-        && !ks.modifiers.platform
-        && ks.key.len() == 1
-        && let Some(&first_byte) = ks.key.as_bytes().first()
-    {
-        let lower = first_byte.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() {
-            return vec![lower - b'a' + 1];
-        }
-    }
-    if let Some(text) = utf8 {
-        return text.as_bytes().to_vec();
-    }
-    Vec::new()
-}
-
-fn gpui_key_to_vt_code(key: &str) -> KeyCode {
-    match key {
-        "a" | "A" => KeyCode::A,
-        "b" | "B" => KeyCode::B,
-        "c" | "C" => KeyCode::C,
-        "d" | "D" => KeyCode::D,
-        "e" | "E" => KeyCode::E,
-        "f" | "F" => KeyCode::F,
-        "g" | "G" => KeyCode::G,
-        "h" | "H" => KeyCode::H,
-        "i" | "I" => KeyCode::I,
-        "j" | "J" => KeyCode::J,
-        "k" | "K" => KeyCode::K,
-        "l" | "L" => KeyCode::L,
-        "m" | "M" => KeyCode::M,
-        "n" | "N" => KeyCode::N,
-        "o" | "O" => KeyCode::O,
-        "p" | "P" => KeyCode::P,
-        "q" | "Q" => KeyCode::Q,
-        "r" | "R" => KeyCode::R,
-        "s" | "S" => KeyCode::S,
-        "t" | "T" => KeyCode::T,
-        "u" | "U" => KeyCode::U,
-        "v" | "V" => KeyCode::V,
-        "w" | "W" => KeyCode::W,
-        "x" | "X" => KeyCode::X,
-        "y" | "Y" => KeyCode::Y,
-        "z" | "Z" => KeyCode::Z,
-        "enter" => KeyCode::ENTER,
-        "escape" => KeyCode::ESCAPE,
-        "backspace" => KeyCode::BACKSPACE,
-        "tab" => KeyCode::TAB,
-        "space" => KeyCode::SPACE,
-        "up" => KeyCode::ARROW_UP,
-        "down" => KeyCode::ARROW_DOWN,
-        "left" => KeyCode::ARROW_LEFT,
-        "right" => KeyCode::ARROW_RIGHT,
-        "home" => KeyCode::HOME,
-        "end" => KeyCode::END,
-        "pageup" => KeyCode::PAGE_UP,
-        "pagedown" => KeyCode::PAGE_DOWN,
-        "insert" => KeyCode::INSERT,
-        "delete" => KeyCode::DELETE,
-        "f1" => KeyCode::F1,
-        "f2" => KeyCode::F2,
-        "f3" => KeyCode::F3,
-        "f4" => KeyCode::F4,
-        "f5" => KeyCode::F5,
-        "f6" => KeyCode::F6,
-        "f7" => KeyCode::F7,
-        "f8" => KeyCode::F8,
-        "f9" => KeyCode::F9,
-        "f10" => KeyCode::F10,
-        "f11" => KeyCode::F11,
-        "f12" => KeyCode::F12,
-        _ => KeyCode::UNIDENTIFIED,
-    }
 }

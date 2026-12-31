@@ -12,7 +12,7 @@
 //!   interactive `1px`/`8px` split-tree dividers, 100% opaque Command Palette, and 100% opaque
 //!   terminal find bar).
 //! - [`workspace_view`]: root GPUI [`WorkspaceView`] entity orchestrating workspace state,
-//!   keyboard shortcuts, 0-RTT local VT key encoding, and live viewport rendering.
+//!   keyboard shortcuts, and live 120Hz `termoth_ui::TerminalCanvas` panes.
 
 pub mod chrome;
 pub mod git_bridge;
