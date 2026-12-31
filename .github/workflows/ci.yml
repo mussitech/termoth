@@ -314,6 +314,16 @@ jobs:
           echo "TERMOTH_VT_PREBUILT_DIR=$(cygpath -w "$vt_dir")" >> "$GITHUB_ENV"
           cygpath -w "$vt_dir/bin" >> "$GITHUB_PATH"
 
+      - name: Stage and verify ConPTY side-by-side binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          conpty_stage="$(cygpath -u "$RUNNER_TEMP")/conpty-stage"
+          cargo --locked xtask stage-conpty --arch x64 --out-dir "$(cygpath -w "$conpty_stage")"
+          test -f "$conpty_stage/conpty.dll"
+          test -f "$conpty_stage/OpenConsole.exe"
+          cargo --locked xtask stage-conpty --arch x64 --out-dir "$(cygpath -w "$conpty_stage")"
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 

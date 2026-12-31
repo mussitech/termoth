@@ -1,0 +1,388 @@
+//! Minimal, tightly audited OS process-tree control and interruptible PTY reader helpers.
+//!
+//! All `unsafe` interactions in `termoth-pty` are strictly confined to this module and
+//! documented with explicit `// SAFETY:` invariants.
+
+#[cfg(unix)]
+pub(crate) fn send_sigterm(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
+    send_unix_signal(fg_pgid, child_pid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+pub(crate) fn send_sigkill(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
+    send_unix_signal(fg_pgid, child_pid, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn send_unix_signal(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>, signal: libc::c_int) {
+    // SAFETY: `getpgrp` takes no arguments, has no pointer preconditions, and is always safe to call.
+    let caller_pgrp = unsafe { libc::getpgrp() };
+
+    let mut signaled_group: Option<libc::pid_t> = None;
+
+    if let Some(pgid) = fg_pgid
+        && pgid > 1
+        && pgid != caller_pgrp
+    {
+        // SAFETY: `pgid > 1` guarantees `-pgid` is strictly negative and never `-1` (all
+        // processes) or `0` (caller's process group); `libc::kill` accepts plain integer IDs.
+        let _ = unsafe { libc::kill(-pgid, signal) };
+        signaled_group = Some(pgid);
+    }
+
+    if let Some(pid) = child_pid.and_then(|p| libc::pid_t::try_from(p).ok())
+        && pid > 1
+        && pid != caller_pgrp
+    {
+        if signaled_group != Some(pid) {
+            // SAFETY: Child was spawned with `setsid()`, making `pid` its own process-group
+            // leader; `pid > 1 && pid != caller_pgrp` guarantees `-pid` targets only that group.
+            let _ = unsafe { libc::kill(-pid, signal) };
+        }
+        // SAFETY: `pid > 1` is a positive process identifier; `libc::kill` takes plain integers.
+        let _ = unsafe { libc::kill(pid, signal) };
+    }
+}
+
+#[cfg(unix)]
+pub(crate) mod unix_reader {
+    use std::fmt;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Owned wakeup pipe write-end paired with [`UnixPtyReader`] so teardown interrupts a
+    /// blocked `poll()` immediately even when an orphaned grandchild still holds the slave PTY.
+    pub(crate) struct UnixReaderWakeup {
+        write_end: OwnedFd,
+    }
+
+    impl fmt::Debug for UnixReaderWakeup {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("UnixReaderWakeup")
+                .field("fd", &self.write_end.as_raw_fd())
+                .finish()
+        }
+    }
+
+    impl UnixReaderWakeup {
+        /// Writes a single non-blocking byte to wake the reader thread's `poll()` call.
+        pub(crate) fn wake(&self) {
+            let byte: [u8; 1] = [1];
+            // SAFETY: `self.write_end` is an owned non-blocking pipe fd valid for the lifetime of
+            // `self`, and `byte` is a 1-byte readable buffer.
+            let _ = unsafe { libc::write(self.write_end.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        }
+    }
+
+    /// Interruptible POSIX PTY master reader backed by `poll(2)` + a self-pipe wakeup channel.
+    ///
+    /// Leaves the underlying PTY master file description in blocking mode so shared open file
+    /// description flags (`O_NONBLOCK`) never disturb the master or writer descriptors.
+    pub(crate) struct UnixPtyReader {
+        pty_fd: OwnedFd,
+        wake_read: OwnedFd,
+    }
+
+    impl fmt::Debug for UnixPtyReader {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("UnixPtyReader")
+                .field("pty_fd", &self.pty_fd.as_raw_fd())
+                .finish()
+        }
+    }
+
+    impl UnixPtyReader {
+        /// Duplicates `master_fd` with `FD_CLOEXEC` and constructs a non-blocking `FD_CLOEXEC`
+        /// wakeup pipe pair.
+        pub(crate) fn from_master_fd(master_fd: RawFd) -> io::Result<(Self, UnixReaderWakeup)> {
+            let pty_fd = dup_cloexec(master_fd)?;
+            let (wake_read, wake_write) = create_wakeup_pipe()?;
+            Ok((
+                Self { pty_fd, wake_read },
+                UnixReaderWakeup {
+                    write_end: wake_write,
+                },
+            ))
+        }
+
+        /// Waits for PTY output or a teardown stop signal.
+        ///
+        /// Returns:
+        /// - `Ok(None)` when `stop` was requested (or the wakeup pipe closed).
+        /// - `Ok(Some(0))` on natural PTY EOF (or Linux `EIO` when all slave fds close).
+        /// - `Ok(Some(n))` with `n > 0` bytes written into `buf`.
+        pub(crate) fn read_interruptible(
+            &mut self,
+            buf: &mut [u8],
+            stop: &AtomicBool,
+        ) -> io::Result<Option<usize>> {
+            if buf.is_empty() {
+                return Ok(Some(0));
+            }
+
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.pty_fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+
+                // SAFETY: `fds` is a valid, initialized 2-element `pollfd` array whose fds remain
+                // open and owned by `self` across the `poll(2)` call.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+
+                let wake_revents = fds[1].revents;
+                if (wake_revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return Ok(None);
+                }
+                if (wake_revents & libc::POLLIN) != 0 {
+                    let mut drain = [0u8; 32];
+                    // SAFETY: `self.wake_read` is an owned non-blocking fd and `drain` is a valid
+                    // writable stack buffer.
+                    let _ = unsafe {
+                        libc::read(
+                            self.wake_read.as_raw_fd(),
+                            drain.as_mut_ptr().cast(),
+                            drain.len(),
+                        )
+                    };
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                }
+
+                let pty_revents = fds[0].revents;
+                if (pty_revents & libc::POLLNVAL) != 0 {
+                    return Ok(Some(0));
+                }
+                if (pty_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    // SAFETY: `self.pty_fd` is an owned open fd and `buf` is valid writable memory
+                    // for `buf.len()` bytes.
+                    let n = unsafe {
+                        libc::read(self.pty_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.raw_os_error() == Some(libc::EIO) {
+                            // Linux reports EIO on PTY master read once all slave descriptors close.
+                            return Ok(Some(0));
+                        }
+                        return Err(err);
+                    }
+                    return Ok(Some(usize::try_from(n).unwrap_or(0)));
+                }
+            }
+        }
+    }
+
+    fn dup_cloexec(master_fd: RawFd) -> io::Result<OwnedFd> {
+        if master_fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PTY master file descriptor",
+            ));
+        }
+        // SAFETY: `master_fd >= 0` is a live open descriptor borrowed from `MasterPty`;
+        // `F_DUPFD_CLOEXEC` atomically duplicates it with `FD_CLOEXEC` set or returns `-1`.
+        let dup_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup_fd >= 0` is a newly created, exclusively owned descriptor from `fcntl`.
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
+    }
+
+    fn create_wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid writable 2-element `c_int` array as required by `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Wrap immediately in `OwnedFd` so any subsequent `fcntl` failure closes both descriptors.
+        // SAFETY: `pipe(2)` succeeded and returned two newly allocated, exclusively owned fds.
+        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe(2)` succeeded and returned two newly allocated, exclusively owned fds.
+        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        set_cloexec_and_nonblock(&read_end)?;
+        set_cloexec_and_nonblock(&write_end)?;
+        Ok((read_end, write_end))
+    }
+
+    fn set_cloexec_and_nonblock(fd: &OwnedFd) -> io::Result<()> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a valid open descriptor owned by `fd`.
+        let fd_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid open descriptor owned by `fd`.
+        if unsafe { libc::fcntl(raw, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `raw` is a valid open descriptor owned by `fd`.
+        let fl_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if fl_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid open descriptor owned by `fd`.
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::fmt;
+    use std::io;
+    use std::os::windows::io::RawHandle;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    fn is_valid_handle(handle: HANDLE) -> bool {
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    }
+
+    /// Owned Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so
+    /// child process trees are deterministically terminated on close or unexpected exit.
+    pub(crate) struct WindowsJobObject {
+        handle: HANDLE,
+    }
+
+    // SAFETY: A Windows kernel job object `HANDLE` is thread-agnostic; ownership is guarded by
+    // a `Mutex<Option<WindowsJobObject>>` so `CloseHandle` is called at most once on drop.
+    unsafe impl Send for WindowsJobObject {}
+
+    impl fmt::Debug for WindowsJobObject {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("WindowsJobObject")
+                .field("assigned", &is_valid_handle(self.handle))
+                .finish()
+        }
+    }
+
+    impl WindowsJobObject {
+        /// Creates an anonymous Job Object with `KILL_ON_JOB_CLOSE` and assigns `process_handle`.
+        ///
+        /// Returns `None` if job creation or assignment is disallowed by the host environment,
+        /// allowing callers to gracefully fall back to direct process termination.
+        pub(crate) fn create_and_assign(process_handle: RawHandle) -> Option<Self> {
+            if !is_valid_handle(process_handle) {
+                return None;
+            }
+
+            // SAFETY: Both pointers are null (default security descriptor, unnamed job object),
+            // which is explicitly documented as valid for `CreateJobObjectW`.
+            let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if !is_valid_handle(job) {
+                let err = io::Error::last_os_error();
+                tracing::debug!(
+                    error = %err,
+                    "CreateJobObjectW failed; falling back to direct child kill"
+                );
+                return None;
+            }
+
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            let Ok(info_len) =
+                u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            else {
+                // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+                let _ = unsafe { CloseHandle(job) };
+                return None;
+            };
+
+            // SAFETY: `job` is a valid handle we exclusively own, `info` is an initialized
+            // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` struct matching `JobObjectExtendedLimitInformation`,
+            // and `info_len` equals its exact byte size.
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    ptr::from_ref(&info).cast(),
+                    info_len,
+                )
+            };
+            if set_ok == 0 {
+                let err = io::Error::last_os_error();
+                tracing::debug!(
+                    error = %err,
+                    "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed; falling back to direct child kill"
+                );
+                // SAFETY: `job` is a valid handle we exclusively own.
+                let _ = unsafe { CloseHandle(job) };
+                return None;
+            }
+
+            // SAFETY: `job` is a valid job object handle and `process_handle` is a live process
+            // handle borrowed from the spawned `portable_pty::Child`.
+            let assigned = unsafe { AssignProcessToJobObject(job, process_handle) };
+            if assigned == 0 {
+                let err = io::Error::last_os_error();
+                tracing::debug!(
+                    error = %err,
+                    "AssignProcessToJobObject failed; falling back to direct child kill"
+                );
+                // SAFETY: `job` is a valid handle we exclusively own.
+                let _ = unsafe { CloseHandle(job) };
+                return None;
+            }
+
+            Some(Self { handle: job })
+        }
+
+        /// Forcefully terminates all processes assigned to this Job Object.
+        pub(crate) fn terminate(&self, exit_code: u32) {
+            if is_valid_handle(self.handle) {
+                // SAFETY: `self.handle` is a valid Job Object handle owned for the lifetime of `self`.
+                let _ = unsafe { TerminateJobObject(self.handle, exit_code) };
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            if is_valid_handle(self.handle) {
+                // SAFETY: `self.handle` is exclusively owned by `self` and closed exactly once here.
+                let _ = unsafe { CloseHandle(self.handle) };
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
