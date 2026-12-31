@@ -160,26 +160,35 @@ fn load_vt_manifest(root: &Path) -> Result<Manifest, Box<dyn Error>> {
         .parse()
         .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
 
-    let version = doc
+    let meta = doc
         .get("meta")
-        .and_then(toml::Value::as_table)
-        .and_then(|meta| meta.get("version"))
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-        .ok_or("artifacts.toml missing [meta].version")?;
+        .ok_or("artifacts.toml missing [meta] section")?
+        .as_table()
+        .ok_or("invalid [meta] section in artifacts.toml: expected table")?;
+    let version = meta
+        .get("version")
+        .ok_or("artifacts.toml missing [meta].version")?
+        .as_str()
+        .ok_or("invalid [meta].version in artifacts.toml: expected string")?
+        .to_owned();
 
     let mut targets = BTreeMap::new();
-    if let Some(target_map) = doc.get("target").and_then(toml::Value::as_table) {
+    if let Some(val) = doc.get("target") {
+        let Some(target_map) = val.as_table() else {
+            return Err("invalid [target] section in artifacts.toml: expected table".into());
+        };
         for (triple, val) in target_map {
             let table = val
                 .as_table()
                 .ok_or_else(|| format!("artifacts.toml [target.{triple}] must be a table"))?;
             let get = |key: &str| -> Result<String, Box<dyn Error>> {
-                table
+                let entry = table
                     .get(key)
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("artifacts.toml missing [target.{triple}].{key}").into())
+                    .ok_or_else(|| format!("artifacts.toml missing [target.{triple}].{key}"))?;
+                entry.as_str().map(str::to_owned).ok_or_else(|| {
+                    format!("invalid [target.{triple}].{key} in artifacts.toml: expected string")
+                        .into()
+                })
             };
             targets.insert(
                 triple.clone(),

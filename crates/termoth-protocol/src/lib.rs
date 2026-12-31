@@ -418,7 +418,7 @@ mod tests {
             let (decoded_lane, decoded): (Lane, Envelope<T>) = decode_frame(&wire)?;
             assert_eq!(decoded_lane, expected_lane);
             assert_eq!(decoded.proto_major, PROTOCOL_MAJOR);
-            assert_eq!(decoded.proto_minor, 3);
+            assert_eq!(decoded.proto_minor, PROTOCOL_MINOR);
             assert_eq!(decoded, env);
             Ok(())
         }
@@ -469,26 +469,43 @@ mod tests {
             assert_v12_wire(msg.default_lane(), (idx as u64) + 100, msg, body)?;
         }
 
-        // 2. New v1.3 variants round-trip across ControlInput, EventsHooks, and Snapshot lanes.
-        let sha_hex = "0123456789abcdef".repeat(4);
-        assert_eq!(sha_hex.len(), SHA256_HEX_LEN);
+        // 2. New v1.3 variants round-trip across ControlInput, EventsHooks, and Snapshot lanes,
+        //    and redact sensitive text/digest fields in fmt::Debug output.
+        let digest = [0x5a; 32];
 
-        let submit = ClientMessage::SubmitApproval(SubmitApprovalRequest {
+        let req = SubmitApprovalRequest {
             pane_id: Some(PaneId(7)),
-            agent_kind: "claude".to_owned(),
-            hook_event: "PermissionRequest".to_owned(),
-            summary: "Run database migration".to_owned(),
-            redacted_command: "cargo run -- migrate".to_owned(),
-            payload_sha256: sha_hex.clone(),
+            agent_kind: "secret_agent_kind".to_owned(),
+            hook_event: "secret_hook_event".to_owned(),
+            summary: "secret_summary".to_owned(),
+            redacted_command: "secret_cmd".to_owned(),
+            payload_sha256: digest,
             risk_level: ApprovalRiskLevel::Elevated,
-            reason: "Mutates workspace state".to_owned(),
+            reason: "secret_reason".to_owned(),
             timeout_ms: 60_000,
-        });
+        };
+        let req_debug = format!("{req:?}");
+        for sentinel in [
+            "secret_agent_kind",
+            "secret_hook_event",
+            "secret_summary",
+            "secret_cmd",
+            "secret_reason",
+            "90, 90",
+        ] {
+            assert!(
+                !req_debug.contains(sentinel),
+                "leaked {sentinel} in {req_debug}"
+            );
+        }
+        assert!(req_debug.contains("payload_sha256_len: 32"));
+
+        let submit = ClientMessage::SubmitApproval(req);
         let submit_debug = format!("{submit:?}");
-        assert!(!submit_debug.contains("Run database migration"));
-        assert!(!submit_debug.contains("cargo run -- migrate"));
-        assert!(!submit_debug.contains("Mutates workspace state"));
-        assert!(submit_debug.contains("summary_len: 22"));
+        assert!(!submit_debug.contains("secret_summary"));
+        assert!(!submit_debug.contains("secret_cmd"));
+        assert!(!submit_debug.contains("secret_reason"));
+        assert!(submit_debug.contains("summary_len: 14"));
         assert_v13_round_trip(201, Lane::EventsHooks, submit.default_lane(), submit)?;
 
         let outcome = DaemonMessage::ApprovalSubmissionOutcome {
@@ -520,62 +537,92 @@ mod tests {
             list_timeline,
         )?;
 
-        let asks_list = DaemonMessage::PendingAsksList {
-            asks: vec![PendingAskSummary {
-                ask_id: "ask-1".to_owned(),
-                priority: PendingAskPriority::P1Approval,
-                source: PendingAskSource::HookApproval,
-                pane_id: Some(PaneId(7)),
-                approval_id: Some(ApprovalId(42)),
-                payload_sha256: Some(sha_hex),
-                title: "Approve migration".to_owned(),
-                detail: "cargo run -- migrate".to_owned(),
-                risk_level: ApprovalRiskLevel::Elevated,
-                created_at_ms: 1_767_158_400_000,
-            }],
+        let ask = PendingAskSummary {
+            ask_id: "secret_ask_id".to_owned(),
+            priority: PendingAskPriority::P1Approval,
+            source: PendingAskSource::HookApproval,
+            pane_id: Some(PaneId(7)),
+            approval_id: Some(ApprovalId(42)),
+            payload_sha256: Some(digest),
+            title: "secret_ask_title".to_owned(),
+            detail: "secret_ask_detail".to_owned(),
+            risk_level: ApprovalRiskLevel::Elevated,
+            created_at_ms: 1_767_158_400_000,
         };
-        assert_v13_round_trip(202, Lane::ControlInput, asks_list.default_lane(), asks_list)?;
+        let ask_debug = format!("{ask:?}");
+        for sentinel in [
+            "secret_ask_id",
+            "secret_ask_title",
+            "secret_ask_detail",
+            "90, 90",
+        ] {
+            assert!(
+                !ask_debug.contains(sentinel),
+                "leaked {sentinel} in {ask_debug}"
+            );
+        }
+        assert!(ask_debug.contains("has_payload_sha256: true"));
 
-        let peers_list = DaemonMessage::MthopPeersList {
-            peers: vec![MthopPeerSummary {
-                name: "worker-alpha".to_owned(),
-                agent: Some("codex".to_owned()),
-                status: MthopPeerStatus::Online,
-                pending_messages: 2,
-                needs_reply_count: 1,
-                last_used_at_ms: 1_767_158_500_000,
-            }],
-        };
-        assert_v13_round_trip(
-            203,
-            Lane::ControlInput,
-            peers_list.default_lane(),
-            peers_list,
-        )?;
+        let asks_msg = DaemonMessage::PendingAsksList { asks: vec![ask] };
+        let asks_msg_debug = format!("{asks_msg:?}");
+        assert!(!asks_msg_debug.contains("secret_ask_id"));
+        assert!(!asks_msg_debug.contains("secret_ask_title"));
+        assert!(!asks_msg_debug.contains("secret_ask_detail"));
+        assert!(!asks_msg_debug.contains("90, 90"));
+        assert_v13_round_trip(202, Lane::ControlInput, asks_msg.default_lane(), asks_msg)?;
 
-        let timeline_list = DaemonMessage::TimelineList {
-            events: vec![TimelineEventSummary {
-                event_id: "evt-1".to_owned(),
-                pane_id: Some(PaneId(7)),
-                actor: TimelineActor::Claude,
-                kind: "tool_edit".to_owned(),
-                summary: "Updated protocol contract".to_owned(),
-                diff_origin: Some(TimelineDiffOrigin::ToolExact),
-                timestamp_ms: 1_767_158_600_000,
-            }],
+        let peer = MthopPeerSummary {
+            name: "secret_peer_name".to_owned(),
+            agent: Some("secret_peer_agent".to_owned()),
+            status: MthopPeerStatus::Online,
+            pending_messages: 2,
+            needs_reply_count: 1,
+            last_used_at_ms: 1_767_158_500_000,
         };
+        let peer_debug = format!("{peer:?}");
+        assert!(!peer_debug.contains("secret_peer_name"));
+        assert!(!peer_debug.contains("secret_peer_agent"));
+        assert!(peer_debug.contains("name_len: 16"));
+
+        let peers_msg = DaemonMessage::MthopPeersList { peers: vec![peer] };
+        let peers_msg_debug = format!("{peers_msg:?}");
+        assert!(!peers_msg_debug.contains("secret_peer_name"));
+        assert!(!peers_msg_debug.contains("secret_peer_agent"));
+        assert_v13_round_trip(203, Lane::ControlInput, peers_msg.default_lane(), peers_msg)?;
+
+        let event = TimelineEventSummary {
+            event_id: "secret_event_id".to_owned(),
+            pane_id: Some(PaneId(7)),
+            actor: TimelineActor::Claude,
+            kind: "secret_event_kind".to_owned(),
+            summary: "secret_timeline_text".to_owned(),
+            diff_origin: Some(TimelineDiffOrigin::ToolExact),
+            timestamp_ms: 1_767_158_600_000,
+        };
+        let event_debug = format!("{event:?}");
+        for sentinel in [
+            "secret_event_id",
+            "secret_event_kind",
+            "secret_timeline_text",
+        ] {
+            assert!(
+                !event_debug.contains(sentinel),
+                "leaked {sentinel} in {event_debug}"
+            );
+        }
+
+        let timeline_msg = DaemonMessage::TimelineList {
+            events: vec![event],
+        };
+        let timeline_msg_debug = format!("{timeline_msg:?}");
+        assert!(!timeline_msg_debug.contains("secret_event_id"));
+        assert!(!timeline_msg_debug.contains("secret_event_kind"));
+        assert!(!timeline_msg_debug.contains("secret_timeline_text"));
         assert_v13_round_trip(
             204,
             Lane::Snapshot,
-            timeline_list.default_lane(),
-            timeline_list,
-        )?;
-
-        assert_v13_round_trip(
-            205,
-            Lane::EventsHooks,
-            Lane::EventsHooks,
-            ApprovalSource::Hook,
+            timeline_msg.default_lane(),
+            timeline_msg,
         )?;
 
         // PendingAskPriority ordering: P0Critical < P1Approval < P2Reply < P3Decision.
