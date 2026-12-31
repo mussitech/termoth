@@ -853,10 +853,6 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::Focused(focused_pane_id) => {
-                if self.inline_rename.is_some() {
-                    self.commit_inline_rename(window, cx);
-                    cx.notify();
-                }
                 let focused = *focused_pane_id;
                 let prev_pane = self.workspace.active_pane();
                 let changed = prev_pane != Some(focused);
@@ -871,7 +867,10 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
-                if self.has_modal_or_inline_focus() {
+                if self.inline_rename.is_some() {
+                    self.commit_inline_rename(window, cx);
+                    cx.notify();
+                } else if changed || self.has_modal_or_inline_focus() {
                     self.sync_focus(window, cx);
                 }
             }
@@ -1528,6 +1527,7 @@ impl WorkspaceView {
                     }
                     self.last_reported_sizes.remove(&replacing_pane);
                     self.daemon.close_pane(replacing_pane, false);
+                    self.prune_stale_overlays();
                 } else {
                     let tab_id = self.alloc_tab_id();
                     let name = folder_display_name(&effective_cwd, self.home_dir.as_deref());

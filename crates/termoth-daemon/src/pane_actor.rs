@@ -1573,7 +1573,7 @@ fn terminal_size_to_grid_px(size: TerminalSize) -> GridSizePx {
     GridSizePx::new(size.cols, size.rows, cell_width_px, cell_height_px)
 }
 
-const fn is_disallowed_cwd_char(ch: char) -> bool {
+fn is_disallowed_cwd_char(ch: char) -> bool {
     ch == '\0'
         || ch.is_control()
         || matches!(
