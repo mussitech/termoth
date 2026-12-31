@@ -6,8 +6,8 @@ use termoth_theme::{
 };
 use termoth_vt::RgbColor;
 
-/// Top-rim specular alpha for primary chrome surfaces (`#f2f5ef` @ 7%).
-pub const TOP_RIM_CHROME_ALPHA: f32 = 0.07;
+/// Top-rim specular alpha for primary chrome surfaces derived from [`Palette::top_rim_specular`].
+pub const TOP_RIM_CHROME_ALPHA: f32 = Palette::DARK.top_rim_specular().to_f32_rgba()[3];
 
 /// Top-rim specular alpha for elevated opaque overlays (`#f2f5ef` @ 9%).
 pub const TOP_RIM_OVERLAY_ALPHA: f32 = 0.09;
@@ -31,7 +31,7 @@ pub fn rgb_to_hsla(rgb: RgbColor) -> Hsla {
 }
 
 /// Native GPUI [`Hsla`] representation of all 12 official Termoth dark palette tokens
-/// plus Fresta top-rim specular and opaque overlay shadow colors.
+/// plus tonal elevation top-rim specular and opaque overlay shadow colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {
     /// Deepest terminal canvas and root backdrop (`#121315`).
@@ -58,9 +58,9 @@ pub struct ThemePalette {
     pub cursor: Hsla,
     /// Muted coral red for `Stuck` state, errors, and destructive warnings (`#e0736b`).
     pub erro: Hsla,
-    /// Fresta top-rim specular highlight for chrome surfaces (`#f2f5ef` @ 7%).
+    /// Top-rim specular highlight for chrome surfaces derived from [`Palette::top_rim_specular`].
     pub top_rim_chrome: Hsla,
-    /// Fresta top-rim specular highlight for elevated opaque overlays (`#f2f5ef` @ 9%).
+    /// Top-rim specular highlight for elevated opaque overlays (`#f2f5ef` @ 9%).
     pub top_rim_overlay: Hsla,
     /// Crisp contact shadow framing opaque overlays.
     pub overlay_shadow_contact: Hsla,
@@ -86,7 +86,7 @@ impl ThemePalette {
             luz: color_to_hsla(palette.luz),
             cursor: color_to_hsla(palette.cursor),
             erro: color_to_hsla(palette.erro),
-            top_rim_chrome: papel.alpha(TOP_RIM_CHROME_ALPHA),
+            top_rim_chrome: color_to_hsla(palette.top_rim_specular()),
             top_rim_overlay: papel.alpha(TOP_RIM_OVERLAY_ALPHA),
             overlay_shadow_contact: Hsla::from(Rgba {
                 r: 0.0,
@@ -290,10 +290,10 @@ impl TermothTheme {
         }
     }
 
-    /// Returns the Fresta `inset 0 1px 0` top-rim specular shadow for elevated planes.
+    /// Returns the `inset 0 1px 0` top-rim specular shadow for elevated tonal planes.
     ///
     /// - `Elevation::Canvas`: `None`
-    /// - `Elevation::Chrome`: `#f2f5ef` @ 7%
+    /// - `Elevation::Chrome`: derived from [`Palette::top_rim_specular`]
     /// - `Elevation::Overlay`: `#f2f5ef` @ 9%
     #[must_use]
     pub fn top_rim_shadow(&self, elevation: Elevation) -> Option<BoxShadow> {
@@ -305,16 +305,16 @@ impl TermothTheme {
         Some(BoxShadow::new(px(0.0), px(1.0), tint).inset())
     }
 
-    /// Returns the Fresta shadow stack for chrome surfaces (top-rim specular only).
+    /// Returns the tonal elevation shadow stack for chrome surfaces (top-rim specular only).
     #[must_use]
     pub fn chrome_shadows(&self) -> Vec<BoxShadow> {
         self.top_rim_shadow(Elevation::Chrome).into_iter().collect()
     }
 
-    /// Returns the Fresta opaque overlay shadow stack:
+    /// Returns the opaque overlay shadow stack:
     /// 1. `inset 0 1px 0` top-rim specular (`#f2f5ef` @ 9%)
     /// 2. Crisp contact drop shadow separating overlay edges from terminal cells
-    /// 3. Ambient `16px` shadow gutter (strictly opaque surface framing, zero blur)
+    /// 3. Ambient `16px` shadow gutter (strictly opaque surface framing, zero backdrop blur)
     #[must_use]
     pub fn overlay_shadows(&self) -> Vec<BoxShadow> {
         let mut shadows = Vec::with_capacity(3);

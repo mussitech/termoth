@@ -2,10 +2,13 @@ use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{App, Font, FontFeatures, FontWeight, font};
-use harfrust::{Buffer, Font as HarfFont, ShapeOptions, ShaperFont};
+use harfrust::{Buffer, Direction, Font as HarfFont, ShapeOptions, ShapePlan, ShaperFont};
 use thiserror::Error;
 
 pub use termoth_theme::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
+
+/// Maximum UTF-8 byte length accepted per monospace shaping call (`4 KiB`).
+pub const MAX_SHAPED_RUN_BYTES: usize = 4096;
 
 const FIGTREE_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/figtree/Figtree-Regular.ttf");
 const FIGTREE_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/figtree/Figtree-Medium.ttf");
@@ -21,6 +24,29 @@ const JETBRAINS_MONO_SEMIBOLD: &[u8] =
     include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-SemiBold.ttf");
 const JETBRAINS_MONO_BOLD: &[u8] =
     include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf");
+
+static REGULAR_FONT: LazyLock<Option<HarfFont>> =
+    LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_REGULAR, 0));
+static BOLD_FONT: LazyLock<Option<HarfFont>> =
+    LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_BOLD, 0));
+
+static REGULAR_PLAN: LazyLock<Option<ShapePlan>> = LazyLock::new(|| {
+    REGULAR_FONT
+        .as_ref()
+        .map(|font| ShapePlan::new(font, Direction::LeftToRight, None, None, &[]))
+});
+static BOLD_PLAN: LazyLock<Option<ShapePlan>> = LazyLock::new(|| {
+    BOLD_FONT
+        .as_ref()
+        .map(|font| ShapePlan::new(font, Direction::LeftToRight, None, None, &[]))
+});
+
+thread_local! {
+    static REGULAR_SHAPER: Option<ShaperFont<'static, 'static>> =
+        REGULAR_FONT.as_ref().map(ShaperFont::new);
+    static BOLD_SHAPER: Option<ShaperFont<'static, 'static>> =
+        BOLD_FONT.as_ref().map(ShaperFont::new);
+}
 
 /// All 8 bundled static TrueType font faces (`Figtree` v2.0.3 + `JetBrains Mono` v2.304, SIL OFL 1.1).
 pub const BUNDLED_FONT_FACES: [(&str, &[u8]); 8] = [
@@ -43,6 +69,9 @@ pub enum FontLoadError {
     /// Embedded TTF bytes failed OpenType parsing or shaping.
     #[error("failed to shape bundled font face: {0}")]
     ShapingFailed(String),
+    /// Input text run exceeded [`MAX_SHAPED_RUN_BYTES`].
+    #[error("text run length {len} bytes exceeds maximum {MAX_SHAPED_RUN_BYTES} bytes")]
+    RunTooLong { len: usize },
 }
 
 /// Positioned glyph output produced by pure-Rust OpenType shaping via `harfrust`.
@@ -54,6 +83,15 @@ pub struct ShapedGlyph {
     pub y_advance: i32,
     pub x_offset: i32,
     pub y_offset: i32,
+}
+
+/// Shaped monospace text run carrying positioned glyphs and the face's `units_per_em`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapedRun {
+    /// Font design units per em used to scale glyph advances and offsets into pixels.
+    pub units_per_em: u16,
+    /// Positioned glyphs produced in explicit left-to-right terminal order.
+    pub glyphs: Vec<ShapedGlyph>,
 }
 
 /// Returns all 8 embedded static TTF byte slices as zero-copy `Cow::Borrowed` blobs
@@ -113,44 +151,59 @@ pub fn mono_font(weight: FontWeight) -> Font {
 
 /// Shapes a UTF-8 terminal text run against the bundled `JetBrains Mono` static TTF
 /// using `harfrust` (pure-Rust OpenType shaping, zero platform shaper drift).
-pub fn shape_mono_run(text: &str, bold: bool) -> Result<Vec<ShapedGlyph>, FontLoadError> {
-    if text.is_empty() {
-        return Ok(Vec::new());
+///
+/// Enforces [`MAX_SHAPED_RUN_BYTES`], sets explicit [`Direction::LeftToRight`] so untrusted
+/// terminal output cannot trigger unexpected RTL reordering, and reuses cached face/shaper data.
+pub fn shape_mono_run(text: &str, bold: bool) -> Result<ShapedRun, FontLoadError> {
+    if text.len() > MAX_SHAPED_RUN_BYTES {
+        return Err(FontLoadError::RunTooLong { len: text.len() });
     }
 
-    static REGULAR_FONT: LazyLock<Option<HarfFont>> =
-        LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_REGULAR.to_vec(), 0));
-    static BOLD_FONT: LazyLock<Option<HarfFont>> =
-        LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_BOLD.to_vec(), 0));
-
-    let (face_name, font_opt) = if bold {
-        ("JetBrainsMono-Bold.ttf", &*BOLD_FONT)
+    let (face_name, shaper_key, plan) = if bold {
+        ("JetBrainsMono-Bold.ttf", &BOLD_SHAPER, BOLD_PLAN.as_ref())
     } else {
-        ("JetBrainsMono-Regular.ttf", &*REGULAR_FONT)
+        (
+            "JetBrainsMono-Regular.ttf",
+            &REGULAR_SHAPER,
+            REGULAR_PLAN.as_ref(),
+        )
     };
-    let harf_font = font_opt.as_ref().ok_or_else(|| {
-        FontLoadError::ShapingFailed(format!("failed to parse bundled face {face_name}"))
-    })?;
 
-    let shaper = ShaperFont::new(harf_font);
-    let mut buffer = Buffer::new();
-    buffer.push_str(text);
-    buffer.guess_segment_properties();
-    harfrust::shape(&shaper, &mut buffer, ShapeOptions::new())
-        .map_err(|err| FontLoadError::ShapingFailed(err.to_string()))?;
+    shaper_key.with(|shaper_opt| {
+        let shaper = shaper_opt.as_ref().ok_or_else(|| {
+            FontLoadError::ShapingFailed(format!("failed to parse bundled face {face_name}"))
+        })?;
+        let units_per_em = shaper.units_per_em();
 
-    let infos = buffer.glyph_infos();
-    let positions = buffer.glyph_positions();
-    let mut out = Vec::with_capacity(infos.len());
-    for (info, pos) in infos.iter().zip(positions.iter()) {
-        out.push(ShapedGlyph {
-            glyph_id: info.glyph_id,
-            cluster: info.cluster,
-            x_advance: pos.x_advance,
-            y_advance: pos.y_advance,
-            x_offset: pos.x_offset,
-            y_offset: pos.y_offset,
-        });
-    }
-    Ok(out)
+        if text.is_empty() {
+            return Ok(ShapedRun {
+                units_per_em,
+                glyphs: Vec::new(),
+            });
+        }
+
+        let mut buffer = Buffer::new();
+        buffer.push_str(text);
+        buffer.set_direction(Direction::LeftToRight);
+        harfrust::shape(shaper, &mut buffer, ShapeOptions::new().plan(plan))
+            .map_err(|err| FontLoadError::ShapingFailed(err.to_string()))?;
+
+        let infos = buffer.glyph_infos();
+        let positions = buffer.glyph_positions();
+        let mut glyphs = Vec::with_capacity(infos.len());
+        for (info, pos) in infos.iter().zip(positions.iter()) {
+            glyphs.push(ShapedGlyph {
+                glyph_id: info.glyph_id,
+                cluster: info.cluster,
+                x_advance: pos.x_advance,
+                y_advance: pos.y_advance,
+                x_offset: pos.x_offset,
+                y_offset: pos.y_offset,
+            });
+        }
+        Ok(ShapedRun {
+            units_per_em,
+            glyphs,
+        })
+    })
 }

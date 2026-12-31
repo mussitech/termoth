@@ -16,6 +16,9 @@ pub const MAX_SPLIT_RATIO: f32 = 0.85;
 /// Default ratio when creating a new binary split (`50%`).
 pub const DEFAULT_SPLIT_RATIO: f32 = 0.50;
 
+/// Maximum permitted nesting depth of a [`SplitNode`] tree (guards recursive traversals).
+pub const MAX_SPLIT_DEPTH: usize = 64;
+
 /// Unique identifier for a tab inside a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
@@ -120,7 +123,7 @@ impl LayoutRect {
         self.width * self.height
     }
 
-    /// Returns `true` when all coordinates are finite and dimensions are strictly positive.
+    /// Returns `true` when all coordinates and edges are finite and dimensions are strictly positive.
     #[must_use]
     pub fn is_valid_viewport(self) -> bool {
         self.x.is_finite()
@@ -129,6 +132,8 @@ impl LayoutRect {
             && self.height.is_finite()
             && self.width > 0.0
             && self.height > 0.0
+            && self.right().is_finite()
+            && self.bottom().is_finite()
     }
 
     /// Returns `true` if the interiors of `self` and `other` strictly overlap beyond `eps`.
@@ -164,6 +169,10 @@ pub enum LayoutError {
     DuplicatePane(PaneId),
     #[error("split ratio {0} is not finite")]
     InvalidRatio(f32),
+    #[error("workspace has no active tab")]
+    NoActiveTab,
+    #[error("split tree exceeds maximum nesting depth of {MAX_SPLIT_DEPTH}")]
+    MaxSplitDepthExceeded,
     #[error("split path does not reference an internal split node")]
     InvalidSplitPath,
     #[error("viewport rectangle must have finite coordinates and positive dimensions")]
@@ -217,40 +226,60 @@ impl SplitNode {
         Self::Leaf(pane_id)
     }
 
-    /// Returns `true` if `pane_id` appears anywhere in this subtree.
+    /// Returns `true` if `pane_id` appears anywhere in this subtree (within [`MAX_SPLIT_DEPTH`]).
     #[must_use]
     pub fn contains_pane(&self, pane_id: PaneId) -> bool {
+        self.contains_pane_depth(pane_id, 0)
+    }
+
+    fn contains_pane_depth(&self, pane_id: PaneId, depth: usize) -> bool {
+        if depth > MAX_SPLIT_DEPTH {
+            return false;
+        }
         match self {
             Self::Leaf(id) => *id == pane_id,
             Self::Split { first, second, .. } => {
-                first.contains_pane(pane_id) || second.contains_pane(pane_id)
+                first.contains_pane_depth(pane_id, depth + 1)
+                    || second.contains_pane_depth(pane_id, depth + 1)
             }
         }
     }
 
-    /// Counts the total number of pane leaves in this subtree.
+    /// Counts the total number of pane leaves in this subtree (within [`MAX_SPLIT_DEPTH`]).
     #[must_use]
     pub fn pane_count(&self) -> usize {
+        self.pane_count_depth(0)
+    }
+
+    fn pane_count_depth(&self, depth: usize) -> usize {
+        if depth > MAX_SPLIT_DEPTH {
+            return 0;
+        }
         match self {
             Self::Leaf(_) => 1,
-            Self::Split { first, second, .. } => first.pane_count() + second.pane_count(),
+            Self::Split { first, second, .. } => first
+                .pane_count_depth(depth + 1)
+                .saturating_add(second.pane_count_depth(depth + 1)),
         }
     }
 
     /// Collects all pane IDs in deterministic left-to-right / top-to-bottom order.
     #[must_use]
     pub fn pane_ids(&self) -> Vec<PaneId> {
-        let mut out = Vec::with_capacity(self.pane_count());
-        self.collect_pane_ids(&mut out);
+        let mut out = Vec::with_capacity(self.pane_count().min(1024));
+        self.collect_pane_ids(&mut out, 0);
         out
     }
 
-    fn collect_pane_ids(&self, out: &mut Vec<PaneId>) {
+    fn collect_pane_ids(&self, out: &mut Vec<PaneId>, depth: usize) {
+        if depth > MAX_SPLIT_DEPTH {
+            return;
+        }
         match self {
             Self::Leaf(id) => out.push(*id),
             Self::Split { first, second, .. } => {
-                first.collect_pane_ids(out);
-                second.collect_pane_ids(out);
+                first.collect_pane_ids(out, depth + 1);
+                second.collect_pane_ids(out, depth + 1);
             }
         }
     }
@@ -258,18 +287,26 @@ impl SplitNode {
     /// Returns the first leaf in pre-order traversal.
     #[must_use]
     pub fn first_leaf(&self) -> PaneId {
-        match self {
+        let mut current = self;
+        while let Self::Split { first, .. } = current {
+            current = first.as_ref();
+        }
+        match current {
             Self::Leaf(id) => *id,
-            Self::Split { first, .. } => first.first_leaf(),
+            Self::Split { .. } => PaneId(0),
         }
     }
 
     /// Returns the last leaf in pre-order traversal.
     #[must_use]
     pub fn last_leaf(&self) -> PaneId {
-        match self {
+        let mut current = self;
+        while let Self::Split { second, .. } = current {
+            current = second.as_ref();
+        }
+        match current {
             Self::Leaf(id) => *id,
-            Self::Split { second, .. } => second.last_leaf(),
+            Self::Split { .. } => PaneId(0),
         }
     }
 
@@ -283,33 +320,54 @@ impl SplitNode {
         if self.contains_pane(new_pane) {
             return Err(LayoutError::DuplicatePane(new_pane));
         }
-        if self.split_pane_inner(target, axis, new_pane) {
+        if self.split_pane_inner(target, axis, new_pane, 0)? {
             Ok(())
         } else {
             Err(LayoutError::PaneNotFound(target))
         }
     }
 
-    fn split_pane_inner(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {
+    fn split_pane_inner(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        new_pane: PaneId,
+        depth: usize,
+    ) -> Result<bool, LayoutError> {
+        if depth > MAX_SPLIT_DEPTH {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
         match self {
             Self::Leaf(id) if *id == target => {
+                if depth >= MAX_SPLIT_DEPTH {
+                    return Err(LayoutError::MaxSplitDepthExceeded);
+                }
                 *self = Self::Split {
                     axis,
                     ratio: DEFAULT_SPLIT_RATIO,
                     first: Box::new(Self::Leaf(target)),
                     second: Box::new(Self::Leaf(new_pane)),
                 };
-                true
+                Ok(true)
             }
-            Self::Leaf(_) => false,
+            Self::Leaf(_) => Ok(false),
             Self::Split { first, second, .. } => {
-                first.split_pane_inner(target, axis, new_pane)
-                    || second.split_pane_inner(target, axis, new_pane)
+                if first.split_pane_inner(target, axis, new_pane, depth + 1)? {
+                    return Ok(true);
+                }
+                second.split_pane_inner(target, axis, new_pane, depth + 1)
             }
         }
     }
 
     fn remove_leaf(&mut self, target: PaneId) -> RemoveLeafResult {
+        self.remove_leaf_depth(target, 0)
+    }
+
+    fn remove_leaf_depth(&mut self, target: PaneId, depth: usize) -> RemoveLeafResult {
+        if depth > MAX_SPLIT_DEPTH {
+            return RemoveLeafResult::NotFound;
+        }
         let promote_side = match self {
             Self::Leaf(id) => {
                 return if *id == target {
@@ -324,8 +382,10 @@ impl SplitNode {
                 } else if matches!(second.as_ref(), Self::Leaf(id) if *id == target) {
                     Some(SplitBranch::First)
                 } else {
-                    match first.remove_leaf(target) {
-                        RemoveLeafResult::NotFound => return second.remove_leaf(target),
+                    match first.remove_leaf_depth(target, depth + 1) {
+                        RemoveLeafResult::NotFound => {
+                            return second.remove_leaf_depth(target, depth + 1);
+                        }
                         other => return other,
                     }
                 }
@@ -412,23 +472,37 @@ impl SplitNode {
         if !viewport.is_valid_viewport() {
             return Err(LayoutError::InvalidViewportRect);
         }
-        let mut rects = Vec::with_capacity(self.pane_count());
-        self.compute_pane_rects_into(viewport, &mut rects);
+        let mut rects = Vec::with_capacity(self.pane_count().min(1024));
+        self.compute_pane_rects_into(viewport, 0, &mut rects)?;
         Ok(rects)
     }
 
-    fn compute_pane_rects_into(&self, rect: LayoutRect, out: &mut Vec<PaneRect>) {
+    fn compute_pane_rects_into(
+        &self,
+        rect: LayoutRect,
+        depth: usize,
+        out: &mut Vec<PaneRect>,
+    ) -> Result<(), LayoutError> {
+        if depth > MAX_SPLIT_DEPTH {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
         match self {
-            Self::Leaf(pane_id) => out.push(PaneRect {
-                pane_id: *pane_id,
-                rect,
-            }),
+            Self::Leaf(pane_id) => {
+                out.push(PaneRect {
+                    pane_id: *pane_id,
+                    rect,
+                });
+                Ok(())
+            }
             Self::Split {
                 axis,
                 ratio,
                 first,
                 second,
             } => {
+                if !ratio.is_finite() {
+                    return Err(LayoutError::InvalidRatio(*ratio));
+                }
                 let r = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
                 let (first_rect, second_rect) = match axis {
                     SplitAxis::Horizontal => {
@@ -448,20 +522,24 @@ impl SplitNode {
                         )
                     }
                 };
-                first.compute_pane_rects_into(first_rect, out);
-                second.compute_pane_rects_into(second_rect, out);
+                first.compute_pane_rects_into(first_rect, depth + 1, out)?;
+                second.compute_pane_rects_into(second_rect, depth + 1, out)?;
+                Ok(())
             }
         }
     }
 
-    /// Verifies structural invariants: unique pane IDs and valid finite ratios in `0.15..=0.85`.
+    /// Verifies structural invariants: unique pane IDs, bounded depth, and valid finite ratios in `0.15..=0.85`.
     #[must_use]
     pub fn invariants_hold(&self) -> bool {
         let mut seen = BTreeSet::new();
-        self.check_invariants_inner(&mut seen)
+        self.check_invariants_inner(&mut seen, 0)
     }
 
-    fn check_invariants_inner(&self, seen: &mut BTreeSet<PaneId>) -> bool {
+    fn check_invariants_inner(&self, seen: &mut BTreeSet<PaneId>, depth: usize) -> bool {
+        if depth > MAX_SPLIT_DEPTH {
+            return false;
+        }
         match self {
             Self::Leaf(id) => seen.insert(*id),
             Self::Split {
@@ -473,8 +551,8 @@ impl SplitNode {
                 ratio.is_finite()
                     && *ratio >= MIN_SPLIT_RATIO
                     && *ratio <= MAX_SPLIT_RATIO
-                    && first.check_invariants_inner(seen)
-                    && second.check_invariants_inner(seen)
+                    && first.check_invariants_inner(seen, depth + 1)
+                    && second.check_invariants_inner(seen, depth + 1)
             }
         }
     }
@@ -546,15 +624,16 @@ impl TabState {
     ) -> Option<PaneId> {
         let rects = self.root.compute_pane_rects(viewport).ok()?;
         let active = rects.iter().find(|p| p.pane_id == self.active_pane)?;
-        let scale = viewport.width.max(viewport.height).max(1.0);
-        let eps = 1e-4 * scale;
+        let eps_x = 1e-4 * viewport.width;
+        let eps_y = 1e-4 * viewport.height;
 
         let mut best: Option<(f32, f32, PaneId)> = None;
         for candidate in &rects {
             if candidate.pane_id == active.pane_id {
                 continue;
             }
-            let metrics = directional_candidate(active.rect, candidate.rect, direction, eps);
+            let metrics =
+                directional_candidate(active.rect, candidate.rect, direction, eps_x, eps_y);
             if let Some((primary_dist, secondary_dist)) = metrics {
                 let candidate_key = (primary_dist, secondary_dist, candidate.pane_id);
                 let replace = match best {
@@ -580,15 +659,16 @@ fn directional_candidate(
     active: LayoutRect,
     candidate: LayoutRect,
     direction: SplitDirection,
-    eps: f32,
+    eps_x: f32,
+    eps_y: f32,
 ) -> Option<(f32, f32)> {
     match direction {
         SplitDirection::Right => {
-            if candidate.x < active.right() - eps {
+            if candidate.x < active.right() - eps_x {
                 return None;
             }
             let overlap = active.bottom().min(candidate.bottom()) - active.y.max(candidate.y);
-            if overlap <= eps {
+            if overlap <= eps_y {
                 return None;
             }
             let primary = (candidate.x - active.right()).max(0.0);
@@ -596,11 +676,11 @@ fn directional_candidate(
             Some((primary, secondary))
         }
         SplitDirection::Left => {
-            if candidate.right() > active.x + eps {
+            if candidate.right() > active.x + eps_x {
                 return None;
             }
             let overlap = active.bottom().min(candidate.bottom()) - active.y.max(candidate.y);
-            if overlap <= eps {
+            if overlap <= eps_y {
                 return None;
             }
             let primary = (active.x - candidate.right()).max(0.0);
@@ -608,11 +688,11 @@ fn directional_candidate(
             Some((primary, secondary))
         }
         SplitDirection::Down => {
-            if candidate.y < active.bottom() - eps {
+            if candidate.y < active.bottom() - eps_y {
                 return None;
             }
             let overlap = active.right().min(candidate.right()) - active.x.max(candidate.x);
-            if overlap <= eps {
+            if overlap <= eps_x {
                 return None;
             }
             let primary = (candidate.y - active.bottom()).max(0.0);
@@ -620,11 +700,11 @@ fn directional_candidate(
             Some((primary, secondary))
         }
         SplitDirection::Up => {
-            if candidate.bottom() > active.y + eps {
+            if candidate.bottom() > active.y + eps_y {
                 return None;
             }
             let overlap = active.right().min(candidate.right()) - active.x.max(candidate.x);
-            if overlap <= eps {
+            if overlap <= eps_x {
                 return None;
             }
             let primary = (active.y - candidate.bottom()).max(0.0);
@@ -877,14 +957,29 @@ impl WorkspaceTree {
             return Err(LayoutError::PaneNotFound(target));
         };
 
-        let project_id = self.projects[p_idx].id;
-        let tab_id = self.projects[p_idx].tabs[t_idx].id;
-        let outcome = self.projects[p_idx].tabs[t_idx].root.remove_leaf(target);
+        let (project_id, tab_id, outcome) = {
+            let project = self
+                .projects
+                .get_mut(p_idx)
+                .ok_or(LayoutError::PaneNotFound(target))?;
+            let project_id = project.id;
+            let tab = project
+                .tabs
+                .get_mut(t_idx)
+                .ok_or(LayoutError::PaneNotFound(target))?;
+            let tab_id = tab.id;
+            let outcome = tab.root.remove_leaf(target);
+            (project_id, tab_id, outcome)
+        };
 
         match outcome {
             RemoveLeafResult::NotFound => Err(LayoutError::PaneNotFound(target)),
             RemoveLeafResult::Removed { promoted_neighbor } => {
-                let tab = &mut self.projects[p_idx].tabs[t_idx];
+                let tab = self
+                    .projects
+                    .get_mut(p_idx)
+                    .and_then(|p| p.tabs.get_mut(t_idx))
+                    .ok_or(LayoutError::PaneNotFound(target))?;
                 if tab.active_pane == target || !tab.root.contains_pane(tab.active_pane) {
                     tab.active_pane = promoted_neighbor;
                 }
@@ -896,46 +991,58 @@ impl WorkspaceTree {
                 })
             }
             RemoveLeafResult::RemovedSelf => {
-                let project = &mut self.projects[p_idx];
-                project.tabs.remove(t_idx);
-
-                if !project.tabs.is_empty() {
-                    if project.active_tab == tab_id {
-                        let fallback_idx = t_idx.min(project.tabs.len() - 1);
-                        project.active_tab = project.tabs[fallback_idx].id;
+                {
+                    let project = self
+                        .projects
+                        .get_mut(p_idx)
+                        .ok_or(LayoutError::ProjectNotFound(project_id))?;
+                    if t_idx < project.tabs.len() {
+                        project.tabs.remove(t_idx);
                     }
-                    let new_active_tab = project.active_tab;
-                    let new_active_pane = project.active_tab().map(|t| t.active_pane);
+
+                    if !project.tabs.is_empty() {
+                        if project.active_tab == tab_id {
+                            let fallback_idx = t_idx.min(project.tabs.len().saturating_sub(1));
+                            if let Some(fallback_tab) = project.tabs.get(fallback_idx) {
+                                project.active_tab = fallback_tab.id;
+                            }
+                        }
+                        let new_active_tab = project.active_tab;
+                        let new_active_pane = project.active_tab().map(|t| t.active_pane);
+                        return Ok(ClosePaneOutcome::TabClosed {
+                            project_id,
+                            closed_tab: tab_id,
+                            new_active_tab: Some(new_active_tab),
+                            new_active_pane,
+                        });
+                    }
+                }
+
+                if p_idx < self.projects.len() {
+                    self.projects.remove(p_idx);
+                }
+
+                if self.projects.is_empty() {
+                    self.active_project = None;
                     Ok(ClosePaneOutcome::TabClosed {
                         project_id,
                         closed_tab: tab_id,
-                        new_active_tab: Some(new_active_tab),
-                        new_active_pane,
+                        new_active_tab: None,
+                        new_active_pane: None,
                     })
                 } else {
-                    self.projects.remove(p_idx);
-                    if self.projects.is_empty() {
-                        self.active_project = None;
-                        Ok(ClosePaneOutcome::TabClosed {
-                            project_id,
-                            closed_tab: tab_id,
-                            new_active_tab: None,
-                            new_active_pane: None,
-                        })
-                    } else {
-                        if self.active_project == Some(project_id) {
-                            let fallback_p = p_idx.min(self.projects.len() - 1);
-                            self.active_project = Some(self.projects[fallback_p].id);
-                        }
-                        let new_active_tab = self.active_tab().map(|t| t.id);
-                        let new_active_pane = self.active_pane();
-                        Ok(ClosePaneOutcome::TabClosed {
-                            project_id,
-                            closed_tab: tab_id,
-                            new_active_tab,
-                            new_active_pane,
-                        })
+                    if self.active_project == Some(project_id) {
+                        let fallback_p = p_idx.min(self.projects.len().saturating_sub(1));
+                        self.active_project = self.projects.get(fallback_p).map(|p| p.id);
                     }
+                    let new_active_tab = self.active_tab().map(|t| t.id);
+                    let new_active_pane = self.active_pane();
+                    Ok(ClosePaneOutcome::TabClosed {
+                        project_id,
+                        closed_tab: tab_id,
+                        new_active_tab,
+                        new_active_pane,
+                    })
                 }
             }
         }
@@ -947,9 +1054,7 @@ impl WorkspaceTree {
         path: &[SplitBranch],
         ratio: f32,
     ) -> Result<f32, LayoutError> {
-        let tab = self
-            .active_tab_mut()
-            .ok_or(LayoutError::TabNotFound(TabId(0)))?;
+        let tab = self.active_tab_mut().ok_or(LayoutError::NoActiveTab)?;
         tab.set_split_ratio(path, ratio)
     }
 
@@ -970,9 +1075,7 @@ impl WorkspaceTree {
 
     /// Computes exact geometric pane rectangles for the currently active tab inside `viewport`.
     pub fn compute_pane_rects(&self, viewport: LayoutRect) -> Result<Vec<PaneRect>, LayoutError> {
-        let tab = self
-            .active_tab()
-            .ok_or(LayoutError::TabNotFound(TabId(0)))?;
+        let tab = self.active_tab().ok_or(LayoutError::NoActiveTab)?;
         tab.compute_pane_rects(viewport)
     }
 

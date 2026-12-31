@@ -143,7 +143,6 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
-            mesa-vulkan-drivers \
             pkg-config
 
       - name: Install Rust toolchain
