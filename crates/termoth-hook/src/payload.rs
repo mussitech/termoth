@@ -699,22 +699,6 @@ fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     input.get(start..).unwrap_or_default()
 }
 
-fn floor_utf8_boundary(input: &str, idx: usize) -> usize {
-    let mut pos = idx.min(input.len());
-    while pos > 0 && !input.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn ceil_utf8_boundary(input: &str, idx: usize) -> usize {
-    let mut pos = idx.min(input.len());
-    while pos < input.len() && !input.is_char_boundary(pos) {
-        pos += 1;
-    }
-    pos
-}
-
 fn probe_cross_arg_secret_kind(
     prev_window: &[String],
     arg_len: usize,
@@ -726,19 +710,22 @@ fn probe_cross_arg_secret_kind(
     let prev = prev_window.last()?;
     let prev_trimmed = prev.trim_end();
 
-    if prev_trimmed.ends_with('=') && arg_len >= 4 {
-        let mut probe = String::new();
-        if prev_trimmed == "="
-            && let Some(before_eq) = prev_window
+    if let Some(before_eq_in_arg) = prev_trimmed.strip_suffix('=')
+        && arg_len >= 4
+    {
+        let lhs = before_eq_in_arg.trim_end();
+        let lhs_slice = if lhs.is_empty() {
+            prev_window
                 .len()
                 .checked_sub(2)
                 .and_then(|i| prev_window.get(i))
-        {
-            probe.push_str(suffix_utf8_bytes(before_eq, MAX_PREFIX_TAIL));
-            probe.push(' ');
-        }
-        probe.push_str(suffix_utf8_bytes(prev_trimmed, MAX_PREFIX_TAIL));
-        probe.push_str(" \"");
+                .map_or("", |s| s.trim_end())
+        } else {
+            lhs
+        };
+        let mut probe = String::new();
+        probe.push_str(suffix_utf8_bytes(lhs_slice, MAX_PREFIX_TAIL));
+        probe.push_str("= \"");
         let token_start = probe.len();
         probe.push_str(PROBE_TOKEN);
         let token_end = probe.len();
@@ -754,7 +741,8 @@ fn probe_cross_arg_secret_kind(
         }
     }
 
-    let bearer_tail = prev_trimmed.trim_end_matches(['"', '\'']);
+    let bearer_tail =
+        prev_trimmed.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
     if bearer_tail.len() >= 6
         && bearer_tail
             .get(bearer_tail.len() - 6..)
@@ -766,12 +754,12 @@ fn probe_cross_arg_secret_kind(
             if i > 0 {
                 probe.push(' ');
             }
-            let slice = if i + 1 == prev_window.len() {
-                suffix_utf8_bytes(prev_trimmed, MAX_PREFIX_TAIL)
+            let trimmed = if i + 1 == prev_window.len() {
+                bearer_tail
             } else {
-                suffix_utf8_bytes(item, MAX_PREFIX_TAIL)
+                item.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             };
-            probe.push_str(slice);
+            probe.push_str(suffix_utf8_bytes(trimmed, MAX_PREFIX_TAIL));
         }
         probe.push(' ');
         let token_start = probe.len();
@@ -795,8 +783,8 @@ fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> Str
     let mut normalized: Vec<(usize, usize, &str)> = edits
         .iter()
         .filter_map(|(start, end, tag)| {
-            let s = floor_utf8_boundary(arg, *start);
-            let e = ceil_utf8_boundary(arg, *end);
+            let s = arg.floor_char_boundary(*start);
+            let e = arg.ceil_char_boundary(*end);
             (s < e).then_some((s, e, tag.as_str()))
         })
         .collect();

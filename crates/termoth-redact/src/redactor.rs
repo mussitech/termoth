@@ -1101,14 +1101,6 @@ impl Redactor {
             (collapsed.len(), findings)
         };
 
-        let (cross_lf_len, report_cross_lf_collapsed) = if lf_clean.contains('\n') {
-            let collapsed = build_collapsed_view(&lf_clean, false);
-            let findings = self.redact_collapsed_with_report(&collapsed).findings;
-            (collapsed.len(), findings)
-        } else {
-            (0, Vec::new())
-        };
-
         let nl_view = has_synthetic_line_sep.then(|| build_pre_cleaned_view(raw));
         let report_nl = match nl_view.as_deref() {
             Some(view) => self.redact_with_report(view).findings,
@@ -1121,17 +1113,17 @@ impl Redactor {
             None => Vec::new(),
         };
 
-        let total_findings = report_raw.findings.len()
+        let has_lf = lf_clean.contains('\n');
+        let base_findings = report_raw.findings.len()
             + report_lf.len()
             + report_intra_collapsed.len()
-            + report_cross_lf_collapsed.len()
             + report_nl.len()
             + report_boundary.len();
-        if total_findings == 0 {
+        if base_findings == 0 && !has_lf {
             return lf_clean;
         }
 
-        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
+        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(base_findings);
 
         if !report_raw.findings.is_empty() {
             if has_lf_clean {
@@ -1181,14 +1173,9 @@ impl Redactor {
         );
 
         let mut merged = merge_intervals(intervals);
-        if !report_cross_lf_collapsed.is_empty() {
-            let accepted_cross_lf = collect_cross_lf_collapsed_findings(
-                &lf_clean,
-                cross_lf_len,
-                report_cross_lf_collapsed,
-                &merged,
-                5,
-            );
+        if has_lf {
+            let accepted_cross_lf =
+                collect_cross_lf_collapsed_findings(self, &lf_clean, &merged, 5);
             if !accepted_cross_lf.is_empty() {
                 merged.extend(accepted_cross_lf);
                 merged = merge_intervals(merged);
@@ -1795,49 +1782,166 @@ fn push_collapsed_findings(
     );
 }
 
-fn is_markdown_punct_only_suffix(span: &str) -> bool {
-    let Some((_, suffix)) = span.rsplit_once('\n') else {
-        return false;
-    };
-    suffix
-        .chars()
-        .all(|ch| matches!(ch, '-' | '|' | '#' | '`') || ch.is_whitespace())
+fn extend_matching_quotes(input: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = input.as_bytes();
+    let mut open_scan = start;
+    while open_scan > 0 && bytes.get(open_scan - 1) == Some(&b'\n') {
+        open_scan -= 1;
+    }
+    if let Some(open_idx) = open_scan.checked_sub(1)
+        && let Some(&open) = bytes.get(open_idx)
+        && matches!(open, b'"' | b'\'')
+    {
+        let mut close_idx = end;
+        while bytes.get(close_idx) == Some(&b'\n') {
+            close_idx += 1;
+        }
+        if bytes.get(close_idx) == Some(&open) {
+            return (open_idx, close_idx + 1);
+        }
+    }
+    (start, end)
 }
 
-fn overlaps_disjoint_intervals(
-    sorted_disjoint: &[(usize, usize, u8, String)],
+fn build_masked_lf_view<'a>(
+    lf_clean: &'a str,
+    existing_disjoint: &[(usize, usize, u8, String)],
+) -> Cow<'a, str> {
+    const MARKER_PREFIX: &str = "[REDACTED:";
+
+    let mut masked_ranges: Vec<(usize, usize)> = Vec::with_capacity(existing_disjoint.len());
+    for &(start, end, _, _) in existing_disjoint {
+        masked_ranges.push(extend_matching_quotes(lf_clean, start, end));
+    }
+
+    let mut cursor = 0usize;
+    let mut next_close: Option<usize> = None;
+    while let Some(rest) = lf_clean.get(cursor..) {
+        let Some(rel_start) = rest.find(MARKER_PREFIX) else {
+            break;
+        };
+        let start = cursor + rel_start;
+        let search_from = start + MARKER_PREFIX.len();
+        if next_close.is_none_or(|close| close < search_from) {
+            next_close = lf_clean
+                .get(search_from..)
+                .and_then(|tail| tail.find(']').map(|rel| search_from + rel));
+        }
+        let Some(close_idx) = next_close else {
+            break;
+        };
+        let end = close_idx + 1;
+        if let Some(candidate) = lf_clean.get(start..end)
+            && is_redaction_marker(candidate)
+        {
+            masked_ranges.push(extend_matching_quotes(lf_clean, start, end));
+            cursor = end;
+        } else {
+            cursor = search_from;
+        }
+    }
+
+    if masked_ranges.is_empty() {
+        return Cow::Borrowed(lf_clean);
+    }
+
+    masked_ranges.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
+    let mut merged_masks: Vec<(usize, usize)> = Vec::with_capacity(masked_ranges.len());
+    for (start, end) in masked_ranges {
+        let s = lf_clean.floor_char_boundary(start.min(lf_clean.len()));
+        let e = lf_clean.ceil_char_boundary(end.min(lf_clean.len()));
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = merged_masks.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged_masks.push((s, e));
+        }
+    }
+
+    if merged_masks.is_empty() {
+        return Cow::Borrowed(lf_clean);
+    }
+
+    let mut out = String::with_capacity(lf_clean.len());
+    let mut pos = 0usize;
+    for (m_start, m_end) in merged_masks {
+        if let Some(prefix) = lf_clean.get(pos..m_start) {
+            out.push_str(prefix);
+        }
+        if let Some(pad) = m_end.saturating_sub(m_start).checked_sub(1) {
+            out.push('x');
+            out.extend(std::iter::repeat_n(' ', pad));
+        }
+        pos = m_end;
+    }
+    if let Some(tail) = lf_clean.get(pos..) {
+        out.push_str(tail);
+    }
+
+    Cow::Owned(out)
+}
+
+fn is_short_unquoted_env_markdown_gluing(
+    lf_clean: &str,
     start: usize,
     end: usize,
+    kind: &str,
 ) -> bool {
-    let idx = sorted_disjoint.partition_point(|entry| entry.1 <= start);
-    sorted_disjoint.get(idx).is_some_and(|entry| entry.0 < end)
+    if kind != "env_secret" {
+        return false;
+    }
+    if start
+        .checked_sub(1)
+        .and_then(|idx| lf_clean.as_bytes().get(idx))
+        .is_some_and(|&b| matches!(b, b'"' | b'\''))
+    {
+        return false;
+    }
+    let Some(span) = lf_clean.get(start..end) else {
+        return false;
+    };
+    let Some((pre_lf, post_lf)) = span.split_once('\n') else {
+        return false;
+    };
+    pre_lf.len() < 4
+        && !post_lf.is_empty()
+        && post_lf
+            .chars()
+            .all(|ch| ch.is_whitespace() || matches!(ch, '-' | '|' | '#' | '`'))
 }
 
 fn collect_cross_lf_collapsed_findings(
+    redactor: &Redactor,
     lf_clean: &str,
-    collapsed_len: usize,
-    findings: Vec<RedactionFinding>,
     existing_disjoint: &[(usize, usize, u8, String)],
     priority: u8,
 ) -> Vec<(usize, usize, u8, String)> {
-    if findings.is_empty() || collapsed_len == lf_clean.len() {
+    let masked_lf = build_masked_lf_view(lf_clean, existing_disjoint);
+    let cross_lf_collapsed = build_collapsed_view(&masked_lf, false);
+    if cross_lf_collapsed.len() == masked_lf.len() {
         return Vec::new();
     }
+    let findings = redactor
+        .redact_collapsed_with_report(&cross_lf_collapsed)
+        .findings;
+    if findings.is_empty() {
+        return Vec::new();
+    }
+    let max_lf = lf_clean.len();
     let mut accepted = Vec::new();
     map_collapsed_findings(
-        lf_clean,
-        collapsed_len,
+        &masked_lf,
+        cross_lf_collapsed.len(),
         false,
         findings,
-        |start, end, kind| {
-            let Some(span) = lf_clean.get(start..end) else {
-                return;
-            };
-            if !span.contains('\n')
-                || span.contains("[REDACTED:")
-                || overlaps_disjoint_intervals(existing_disjoint, start, end)
-                || is_markdown_punct_only_suffix(span)
-            {
+        |raw_start, raw_end, kind| {
+            let start = lf_clean.floor_char_boundary(raw_start.min(max_lf));
+            let end = lf_clean.ceil_char_boundary(raw_end.min(max_lf));
+            if start >= end || is_short_unquoted_env_markdown_gluing(lf_clean, start, end, &kind) {
                 return;
             }
             accepted.push((start, end, priority, kind));
@@ -2356,6 +2460,190 @@ mod tests {
             split_out.bytes().filter(|&b| b == b'\n').count(),
             split_md.bytes().filter(|&b| b == b'\n').count()
         );
+
+        // Unvalidated `[REDACTED:` literals inside secrets must NOT bypass cross-LF redaction.
+        let spoof_db = "postgres://admin:super\n[REDACTED:Secret99@db.local/app";
+        let spoof_db_out = redactor.redact_and_sanitize_preserving_lf(spoof_db);
+        assert_eq!(
+            spoof_db_out.as_ref(),
+            format!(
+                "postgres://admin:[REDACTED:db_password:{}]\n@db.local/app",
+                sha256_prefix4(b"super\n[REDACTED:Secret99")
+            )
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&spoof_db_out)
+                .as_ref(),
+            spoof_db_out.as_ref()
+        );
+
+        let spoof_env_unquoted = "API_KEY=ab\n[REDACTED:x]realSecret99";
+        let spoof_env_unquoted_out = redactor.redact_and_sanitize_preserving_lf(spoof_env_unquoted);
+        assert_eq!(
+            spoof_env_unquoted_out.as_ref(),
+            format!(
+                "API_KEY=[REDACTED:env_secret:{}]\n",
+                sha256_prefix4(b"ab\n[REDACTED:x]realSecret99")
+            )
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&spoof_env_unquoted_out)
+                .as_ref(),
+            spoof_env_unquoted_out.as_ref()
+        );
+
+        let spoof_env_quoted = "API_KEY=\"ab\n[REDACTED:fake]realSecret99\"";
+        let spoof_env_quoted_out = redactor.redact_and_sanitize_preserving_lf(spoof_env_quoted);
+        assert_eq!(
+            spoof_env_quoted_out.as_ref(),
+            format!(
+                "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
+                sha256_prefix4(b"ab\n[REDACTED:fake]realSecret99")
+            )
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&spoof_env_quoted_out)
+                .as_ref(),
+            spoof_env_quoted_out.as_ref()
+        );
+
+        // Already-matched secrets and valid redaction markers act as 1-to-1 barriers so a
+        // subsequent cross-LF secret is still redacted while valid markers stay intact.
+        let env_then_aws = format!("API_KEY=temp1234\n{split_secret}");
+        let env_then_aws_out = redactor.redact_and_sanitize_preserving_lf(&env_then_aws);
+        assert_eq!(
+            env_then_aws_out.as_ref(),
+            format!(
+                "API_KEY={expected_temp_tag}\n[REDACTED:aws_key:{}]\n",
+                sha256_prefix4(split_secret.as_bytes())
+            )
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&env_then_aws_out)
+                .as_ref(),
+            env_then_aws_out.as_ref()
+        );
+
+        let marker_then_aws = format!("API_KEY=[REDACTED:env_secret:abcd]\n{split_secret}");
+        let marker_then_aws_out = redactor.redact_and_sanitize_preserving_lf(&marker_then_aws);
+        assert_eq!(
+            marker_then_aws_out.as_ref(),
+            format!(
+                "API_KEY=[REDACTED:env_secret:abcd]\n[REDACTED:aws_key:{}]\n",
+                sha256_prefix4(split_secret.as_bytes())
+            )
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&marker_then_aws_out)
+                .as_ref(),
+            marker_then_aws_out.as_ref()
+        );
+
+        // Split prefixes, trailing-LF/punct quoted values, DB passwords with trailing dashes,
+        // and multi-line secrets followed by markdown bullets must all redact cleanly & idempotently.
+        let anth_left = ["sk-", "ant-", "api03-abcd"].concat();
+        let anth_split_bullet = format!("{anth_left}\nefghijklmnop\n- done");
+        for (input, expected, forbidden) in [
+            (
+                "API_\nKEY=superSecret99",
+                format!(
+                    "API_\nKEY=[REDACTED:env_secret:{}]",
+                    sha256_prefix4(b"superSecret99")
+                ),
+                "superSecret99",
+            ),
+            (
+                "Authori\nzation: Bearer superSecret99",
+                format!(
+                    "Authori\nzation: Bearer [REDACTED:bearer_token:{}]",
+                    sha256_prefix4(b"superSecret99")
+                ),
+                "superSecret99",
+            ),
+            (
+                "Authorization: Bea\nrer superSecret99",
+                format!(
+                    "Authorization: Bea\nrer [REDACTED:bearer_token:{}]",
+                    sha256_prefix4(b"superSecret99")
+                ),
+                "superSecret99",
+            ),
+            (
+                "post\ngres://admin:superSecret99@db/app",
+                format!(
+                    "post\ngres://admin:[REDACTED:db_password:{}]@db/app",
+                    sha256_prefix4(b"superSecret99")
+                ),
+                "superSecret99",
+            ),
+            (
+                "API_KEY=\"mySecretPass\n\"",
+                format!(
+                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"mySecretPass")
+                ),
+                "mySecretPass",
+            ),
+            (
+                "API_KEY=\"mySecretPass\n----\"",
+                format!(
+                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"mySecretPass\n----")
+                ),
+                "mySecretPass",
+            ),
+            (
+                "API_KEY=\"mySecretPass\n \"",
+                format!(
+                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"mySecretPass\n ")
+                ),
+                "mySecretPass",
+            ),
+            (
+                "postgres://admin:mySecretPass\n---@db/app",
+                format!(
+                    "postgres://admin:[REDACTED:db_password:{}]\n@db/app",
+                    sha256_prefix4(b"mySecretPass\n---")
+                ),
+                "mySecretPass",
+            ),
+            (
+                "API_KEY=ab\ncdSuperSecret99\n- next bullet",
+                format!(
+                    "API_KEY=[REDACTED:env_secret:{}]\n\n next bullet",
+                    sha256_prefix4(b"ab\ncdSuperSecret99\n-")
+                ),
+                "SuperSecret99",
+            ),
+            (
+                anth_split_bullet.as_str(),
+                format!(
+                    "[REDACTED:anthropic_key:{}]\n\n done",
+                    sha256_prefix4(format!("{anth_left}\nefghijklmnop\n-").as_bytes())
+                ),
+                "efghijklmnop",
+            ),
+        ] {
+            let out = redactor.redact_and_sanitize_preserving_lf(input);
+            assert_eq!(out.as_ref(), expected, "input: {input:?}");
+            assert!(!out.contains(forbidden), "leaked {forbidden} in {out:?}");
+            assert_eq!(
+                out.bytes().filter(|&b| b == b'\n').count(),
+                input.bytes().filter(|&b| b == b'\n').count(),
+                "LF count mismatch for {input:?}"
+            );
+            assert_eq!(
+                redactor.redact_and_sanitize_preserving_lf(&out).as_ref(),
+                out.as_ref(),
+                "not idempotent for {input:?}"
+            );
+        }
 
         Ok(())
     }

@@ -664,6 +664,8 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
 
     // Cross-arg secrets must be redacted BEFORE POSIX quoting so space-bearing headers,
     // punctuation-bearing tokens, or quote-bearing env values never leak past formatting.
+    let padded_env_lhs = format!("API_KEY{}=", " ".repeat(140));
+    let padded_env_argv = ["env", padded_env_lhs.as_str(), "a'mySecretPass99"];
     for (argv, raw_secret, leaked_substring, expected_kind) in [
         (
             &[
@@ -695,7 +697,31 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
             "bearer_token",
         ),
         (
+            &["curl", "-H", "Authorization: Bearer\"", "secretToken99"][..],
+            "secretToken99",
+            "secretToken99",
+            "bearer_token",
+        ),
+        (
+            &["curl", "-H", "Authorization: \"Bearer\"", "secretToken99"][..],
+            "secretToken99",
+            "secretToken99",
+            "bearer_token",
+        ),
+        (
+            &["curl", "-H", "Authorization: Bearer \"", "secretToken99"][..],
+            "secretToken99",
+            "secretToken99",
+            "bearer_token",
+        ),
+        (
             &["env", "API_KEY=", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+        (
+            padded_env_argv.as_slice(),
             "a'mySecretPass99",
             "mySecretPass99",
             "env_secret",
