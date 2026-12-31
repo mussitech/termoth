@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERIFIED_STAMP_FILE: &str = ".verified-sha256";
 const CONPTY_VERSION: &str = "1.25.261218001";
@@ -1665,9 +1669,28 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn Error>> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn sha256_lf_normalized(path: &Path) -> Result<String, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let mut hasher = Sha256::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            hasher.update(&bytes[start..i]);
+            start = i + 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    hasher.update(&bytes[start..]);
+    Ok(hex::encode(hasher.finalize()))
+}
+
 const ICON_MASTER_SVG: &str = "termoth-icon.svg";
 
 const REQUIRED_ICON_FILES: &[&str] = &[
+    ICON_MASTER_SVG,
     "termoth-1024.png",
     "termoth-512.png",
     "termoth-256.png",
@@ -1678,6 +1701,13 @@ const REQUIRED_ICON_FILES: &[&str] = &[
     "Termoth.icns",
     "termoth.ico",
 ];
+
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_BIN: &str = "/usr/bin/codesign";
+
+const MAX_TEMP_DIR_ATTEMPTS: usize = 32;
+
+static TEMP_NAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct MacosBundleInputs {
@@ -1740,7 +1770,13 @@ fn verify_icons_dir(icons_dir: &Path) -> Result<usize, Box<dyn Error>> {
         }
 
         let target = verify_regular_file_under(icons_dir, &[file_name])?;
-        let actual_sha = sha256_file(&target)?;
+        let actual_sha = if file_name == ICON_MASTER_SVG {
+            // Normalize CRLF -> LF for the XML text master so Windows `core.autocrlf=true`
+            // checkouts verify against the canonical LF SHA-256 digest in `SHA256SUMS`.
+            sha256_lf_normalized(&target)?
+        } else {
+            sha256_file(&target)?
+        };
         if actual_sha != expected_sha {
             return Err(format!(
                 "SHA-256 mismatch for {}\n  expected: {expected_sha}\n  actual:   {actual_sha}",
@@ -1790,7 +1826,7 @@ fn verify_icons_dir(icons_dir: &Path) -> Result<usize, Box<dyn Error>> {
         let Some(name_str) = name.to_str() else {
             return Err(format!("non-UTF-8 filename in icon directory: {}", path.display()).into());
         };
-        if name_str != "SHA256SUMS" && name_str != ICON_MASTER_SVG && !verified.contains(name_str) {
+        if name_str != "SHA256SUMS" && !verified.contains(name_str) {
             return Err(format!(
                 "untracked icon file missing from SHA256SUMS: {}",
                 path.display()
@@ -1844,6 +1880,9 @@ fn cmd_bundle_macos(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     validate_profile_name(&profile)?;
+    if install && !cfg!(target_os = "macos") {
+        return Err("--install is only supported on macOS".into());
+    }
 
     let root = workspace_root()?;
     let cargo_target_dir = target_dir
@@ -1908,6 +1947,7 @@ fn resolve_macos_bundle_inputs(
 
     let info_plist = verify_regular_file_under(root, &["assets", "macos", "Info.plist"])?;
     let icns_icon = verify_regular_file_under(root, &["assets", "icons", "Termoth.icns"])?;
+    let _ = verify_icons_dir(&root.join("assets").join("icons"))?;
 
     Ok(MacosBundleInputs {
         app_bin,
@@ -1959,7 +1999,6 @@ fn resolve_user_applications_dir() -> Result<PathBuf, Box<dyn Error>> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(&apps_dir)?;
-            set_unix_mode(&apps_dir, 0o755)?;
         }
         Err(err) => return Err(err.into()),
     }
@@ -2013,16 +2052,61 @@ fn copy_regular_verified(src: &Path, dst: &Path, mode: u32) -> Result<(), Box<dy
     Ok(())
 }
 
+fn unpredictable_suffix() -> String {
+    let seq = TEMP_NAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher_a = RandomState::new().build_hasher();
+    hasher_a.write_u32(pid);
+    hasher_a.write_u128(nanos);
+    hasher_a.write_u64(seq);
+    let rand_a = hasher_a.finish();
+    let mut hasher_b = RandomState::new().build_hasher();
+    hasher_b.write_u64(rand_a);
+    hasher_b.write_u64(seq.wrapping_add(1));
+    let rand_b = hasher_b.finish();
+    format!("{pid}-{seq}-{rand_a:016x}{rand_b:016x}")
+}
+
+fn create_unique_sibling_dir(
+    parent: &Path,
+    bundle_name: &str,
+    kind: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+        let candidate = parent.join(format!(".{bundle_name}.{kind}.{}", unpredictable_suffix()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary {kind} directory {}: {err}",
+                    candidate.display()
+                )
+                .into());
+            }
+        }
+    }
+    Err(format!(
+        "exhausted {MAX_TEMP_DIR_ATTEMPTS} attempts to create unique {kind} directory in {}",
+        parent.display()
+    )
+    .into())
+}
+
 fn populate_macos_bundle_dir(
     stage_dir: &Path,
     inputs: &MacosBundleInputs,
 ) -> Result<(), Box<dyn Error>> {
-    fs::create_dir(stage_dir)?;
     set_unix_mode(stage_dir, 0o755)?;
 
     let contents = stage_dir.join("Contents");
     let macos_dir = contents.join("MacOS");
     let resources_dir = contents.join("Resources");
+    let resources_bin_dir = resources_dir.join("bin");
 
     fs::create_dir(&contents)?;
     set_unix_mode(&contents, 0o755)?;
@@ -2030,6 +2114,8 @@ fn populate_macos_bundle_dir(
     set_unix_mode(&macos_dir, 0o755)?;
     fs::create_dir(&resources_dir)?;
     set_unix_mode(&resources_dir, 0o755)?;
+    fs::create_dir(&resources_bin_dir)?;
+    set_unix_mode(&resources_bin_dir, 0o755)?;
 
     let pkg_info = contents.join("PkgInfo");
     fs::write(&pkg_info, b"APPL????")?;
@@ -2043,39 +2129,51 @@ fn populate_macos_bundle_dir(
     )?;
     copy_regular_verified(&inputs.app_bin, &macos_dir.join("Termoth"), 0o755)?;
     copy_regular_verified(&inputs.daemon_bin, &macos_dir.join("termothd"), 0o755)?;
-    copy_regular_verified(&inputs.cli_bin, &macos_dir.join("termoth"), 0o755)?;
+    copy_regular_verified(&inputs.cli_bin, &resources_bin_dir.join("termoth"), 0o755)?;
 
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn adhoc_codesign_target(target: &Path) -> Result<(), Box<dyn Error>> {
+    let out = Command::new(MACOS_CODESIGN_BIN)
+        .args(["--force", "--sign", "-", "--"])
+        .arg(target)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute '{MACOS_CODESIGN_BIN}' for {}: {err}",
+                target.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "'{MACOS_CODESIGN_BIN}' failed with {} for {}: {}",
+            out.status,
+            target.display(),
+            stderr.trim()
+        )
+        .into());
+    }
     Ok(())
 }
 
 fn adhoc_codesign_macos_bundle(bundle_dir: &Path) -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "macos")]
     {
-        match Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
-            .arg(bundle_dir)
-            .output()
-        {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                Err(format!(
-                    "codesign failed with {} for {}: {}",
-                    out.status,
-                    bundle_dir.display(),
-                    stderr.trim()
-                )
-                .into())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!(
-                    "bundle-macos: warning: 'codesign' not found; skipping ad-hoc signature for {}",
-                    bundle_dir.display()
-                );
-                Ok(())
-            }
-            Err(err) => Err(format!("failed to execute 'codesign': {err}").into()),
-        }
+        // Sign nested helper executables inside-out before signing the app bundle itself,
+        // avoiding Apple's deprecated `--deep` option and failing closed if codesign is absent.
+        adhoc_codesign_target(&bundle_dir.join("Contents").join("MacOS").join("termothd"))?;
+        adhoc_codesign_target(
+            &bundle_dir
+                .join("Contents")
+                .join("Resources")
+                .join("bin")
+                .join("termoth"),
+        )?;
+        adhoc_codesign_target(bundle_dir)?;
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2120,9 +2218,7 @@ fn stage_and_swap_macos_bundle(
         .into());
     }
 
-    let pid = std::process::id();
-    let stage_dir = parent.join(format!(".{bundle_name}.stage.{pid}"));
-    remove_path_cleanly(&stage_dir)?;
+    let stage_dir = create_unique_sibling_dir(parent, bundle_name, "stage")?;
 
     if let Err(err) = populate_macos_bundle_dir(&stage_dir, inputs) {
         let _ = remove_path_cleanly(&stage_dir);
@@ -2144,18 +2240,42 @@ fn stage_and_swap_macos_bundle(
             Ok(())
         }
         Ok(meta) if meta.file_type().is_dir() => {
-            let backup_dir = parent.join(format!(".{bundle_name}.old.{pid}"));
-            remove_path_cleanly(&backup_dir)?;
+            let backup_holder = match create_unique_sibling_dir(parent, bundle_name, "old") {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = remove_path_cleanly(&stage_dir);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = set_unix_mode(&backup_holder, 0o700) {
+                let _ = remove_path_cleanly(&backup_holder);
+                let _ = remove_path_cleanly(&stage_dir);
+                return Err(err);
+            }
+            let backup_dir = backup_holder.join(bundle_name);
             if let Err(err) = fs::rename(dst_bundle, &backup_dir) {
+                let _ = remove_path_cleanly(&backup_holder);
                 let _ = remove_path_cleanly(&stage_dir);
                 return Err(err.into());
             }
-            if let Err(err) = fs::rename(&stage_dir, dst_bundle) {
-                let _ = fs::rename(&backup_dir, dst_bundle);
+            if let Err(swap_err) = fs::rename(&stage_dir, dst_bundle) {
                 let _ = remove_path_cleanly(&stage_dir);
-                return Err(err.into());
+                if let Err(rollback_err) = fs::rename(&backup_dir, dst_bundle) {
+                    return Err(format!(
+                        "failed to swap new bundle into {}: {swap_err}; rollback from {} also failed: {rollback_err}",
+                        dst_bundle.display(),
+                        backup_dir.display()
+                    )
+                    .into());
+                }
+                let _ = remove_path_cleanly(&backup_holder);
+                return Err(format!(
+                    "failed to swap new bundle into {} (rolled back previous bundle): {swap_err}",
+                    dst_bundle.display()
+                )
+                .into());
             }
-            let _ = remove_path_cleanly(&backup_dir);
+            let _ = remove_path_cleanly(&backup_holder);
             Ok(())
         }
         Ok(_) => {
@@ -2176,7 +2296,6 @@ fn stage_and_swap_macos_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2210,6 +2329,17 @@ mod tests {
         fs::write(tmp.join("termoth-16.png"), b"corrupted-icon-bytes")?;
         assert!(verify_icons_dir(&tmp).is_err());
 
+        // Restore PNG, then tamper with the SVG master and verify SHA-256 catches it.
+        fs::copy(
+            repo_icons.join("termoth-16.png"),
+            tmp.join("termoth-16.png"),
+        )?;
+        fs::write(
+            tmp.join(ICON_MASTER_SVG),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- tampered --></svg>\n",
+        )?;
+        assert!(verify_icons_dir(&tmp).is_err());
+
         remove_path_cleanly(&tmp)?;
         Ok(())
     }
@@ -2231,6 +2361,34 @@ mod tests {
         fs::write(&cli_bin, b"cli-binary-v1")?;
         fs::write(&info_plist, b"<plist/>")?;
         fs::write(&icns_icon, b"icns-payload")?;
+
+        // Verify resolve_macos_bundle_inputs validates real repo icons and rejects tampering.
+        let repo_root = workspace_root()?;
+        let resolved = resolve_macos_bundle_inputs(&repo_root, &src_dir, "release")?;
+        assert_eq!(resolved.app_bin, app_bin);
+
+        let bad_root = tmp.join("bad-root");
+        fs::create_dir_all(bad_root.join("assets").join("macos"))?;
+        fs::create_dir_all(bad_root.join("assets").join("icons"))?;
+        fs::copy(
+            repo_root.join("assets").join("macos").join("Info.plist"),
+            bad_root.join("assets").join("macos").join("Info.plist"),
+        )?;
+        for entry in fs::read_dir(repo_root.join("assets").join("icons"))? {
+            let entry = entry?;
+            fs::copy(
+                entry.path(),
+                bad_root
+                    .join("assets")
+                    .join("icons")
+                    .join(entry.file_name()),
+            )?;
+        }
+        fs::write(
+            bad_root.join("assets").join("icons").join("Termoth.icns"),
+            b"tampered-icns",
+        )?;
+        assert!(resolve_macos_bundle_inputs(&bad_root, &src_dir, "release").is_err());
 
         let inputs = MacosBundleInputs {
             app_bin: app_bin.clone(),
@@ -2256,7 +2414,7 @@ mod tests {
             b"daemon-binary-v1"
         );
         assert_eq!(
-            fs::read(bundle.join("Contents/MacOS/termoth"))?,
+            fs::read(bundle.join("Contents/Resources/bin/termoth"))?,
             b"cli-binary-v1"
         );
         assert_eq!(fs::read(bundle.join("Contents/Info.plist"))?, b"<plist/>");
@@ -2264,17 +2422,24 @@ mod tests {
             fs::read(bundle.join("Contents/Resources/Termoth.icns"))?,
             b"icns-payload"
         );
+        assert_eq!(fs::read(bundle.join("Contents/PkgInfo"))?, b"APPL????");
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
 
-            let macos_mode = fs::symlink_metadata(bundle.join("Contents/MacOS"))?
-                .permissions()
-                .mode();
-            assert_eq!(macos_mode & 0o022, 0);
-            for bin_name in ["Termoth", "termothd", "termoth"] {
-                let bin_mode = fs::symlink_metadata(bundle.join("Contents/MacOS").join(bin_name))?
+            for dir_rel in ["Contents/MacOS", "Contents/Resources/bin"] {
+                let dir_mode = fs::symlink_metadata(bundle.join(dir_rel))?
+                    .permissions()
+                    .mode();
+                assert_eq!(dir_mode & 0o022, 0);
+            }
+            for bin_rel in [
+                "Contents/MacOS/Termoth",
+                "Contents/MacOS/termothd",
+                "Contents/Resources/bin/termoth",
+            ] {
+                let bin_mode = fs::symlink_metadata(bundle.join(bin_rel))?
                     .permissions()
                     .mode();
                 assert_ne!(bin_mode & 0o111, 0);
@@ -2289,6 +2454,16 @@ mod tests {
             fs::read(bundle.join("Contents/MacOS/Termoth"))?,
             b"app-binary-v2"
         );
+        assert_eq!(
+            fs::read(bundle.join("Contents/Resources/bin/termoth"))?,
+            b"cli-binary-v1"
+        );
+
+        let mut out_entries: Vec<String> = fs::read_dir(&out_dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, std::io::Error>>()?;
+        out_entries.sort();
+        assert_eq!(out_entries, vec!["Termoth.app"]);
 
         // Symlinked destination must be rejected.
         #[cfg(unix)]
