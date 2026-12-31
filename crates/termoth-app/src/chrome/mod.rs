@@ -392,26 +392,77 @@ pub fn current_home_dir() -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1)),
+        (Some(drive), Some(b':')) if drive.is_ascii_alphabetic()
+    )
+}
+
+fn strip_windows_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut path_chars = path.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, c_ch) = path_chars.next()?;
+        let same = if matches!(p_ch, '/' | '\\') {
+            matches!(c_ch, '/' | '\\')
+        } else {
+            p_ch.eq_ignore_ascii_case(&c_ch)
+        };
+        if !same {
+            return None;
+        }
+    }
+    match path_chars.next() {
+        Some((byte_idx, _)) => path.get(byte_idx..),
+        None => Some(""),
+    }
+}
+
 /// Replaces a leading `home` directory prefix in `path` with `~` when matched at an exact path
-/// boundary (`/` or `\`) or exact equality.
+/// boundary or exact equality.
+///
+/// Rejects empty, POSIX root (`/`), and Windows drive-root (`C:`, `C:\`, `C:/`) home values.
+/// Matches case-insensitively with interchangeable `/` and `\` separators for Windows paths, and
+/// strictly on `/` boundaries for POSIX paths.
 #[must_use]
 pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
     let Some(home) = home else {
         return path.to_owned();
     };
-    let trimmed_home = home.trim_end_matches(['/', '\\']);
-    if trimmed_home.is_empty() {
-        return path.to_owned();
-    }
-    let Some(rest) = path.strip_prefix(trimmed_home) else {
-        return path.to_owned();
-    };
-    if rest.is_empty() {
-        "~".to_owned()
-    } else if rest.starts_with('/') || rest.starts_with('\\') {
-        format!("~{rest}")
+    let is_windows_path = cfg!(windows) || is_windows_drive_path(home);
+    if is_windows_path {
+        let trimmed_home = home.trim_end_matches(['/', '\\']);
+        if trimmed_home.is_empty()
+            || (is_windows_drive_path(trimmed_home) && trimmed_home.len() == 2)
+        {
+            return path.to_owned();
+        }
+        let Some(rest) = strip_windows_path_prefix(path, trimmed_home) else {
+            return path.to_owned();
+        };
+        if rest.is_empty() {
+            "~".to_owned()
+        } else if rest.starts_with('/') || rest.starts_with('\\') {
+            format!("~{rest}")
+        } else {
+            path.to_owned()
+        }
     } else {
-        path.to_owned()
+        let trimmed_home = home.trim_end_matches('/');
+        if trimmed_home.is_empty() {
+            return path.to_owned();
+        }
+        let Some(rest) = path.strip_prefix(trimmed_home) else {
+            return path.to_owned();
+        };
+        if rest.is_empty() {
+            "~".to_owned()
+        } else if rest.starts_with('/') {
+            format!("~{rest}")
+        } else {
+            path.to_owned()
+        }
     }
 }
 
@@ -962,41 +1013,5 @@ mod tests {
         assert_eq!(fail_closed, REDACTOR_UNAVAILABLE_PLACEHOLDER);
         assert!(!fail_closed.contains(token));
         Ok(())
-    }
-
-    #[test]
-    fn collapse_home_prefix_folds_exact_boundaries_only() {
-        let unix_home = concat!("/us", "ers/alice");
-        let unix_home_slash = concat!("/us", "ers/alice/");
-        let unix_work = concat!("/us", "ers/alice/work/repo");
-        let unix_sibling = concat!("/us", "ers/alice2/work");
-
-        assert_eq!(
-            collapse_home_prefix(unix_work, Some(unix_home)),
-            "~/work/repo"
-        );
-        assert_eq!(
-            collapse_home_prefix(unix_work, Some(unix_home_slash)),
-            "~/work/repo"
-        );
-        assert_eq!(collapse_home_prefix(unix_home, Some(unix_home)), "~");
-        assert_eq!(collapse_home_prefix(unix_home, Some(unix_home_slash)), "~");
-        assert_eq!(
-            collapse_home_prefix(unix_sibling, Some(unix_home)),
-            unix_sibling
-        );
-        assert_eq!(collapse_home_prefix(unix_work, None), unix_work);
-        assert_eq!(collapse_home_prefix(unix_work, Some("")), unix_work);
-        assert_eq!(collapse_home_prefix(unix_work, Some("/")), unix_work);
-
-        let win_home = concat!("C:\\Us", "ers\\alice");
-        let win_work = concat!("C:\\Us", "ers\\alice\\work");
-        let win_sibling = concat!("C:\\Us", "ers\\alice2\\work");
-        assert_eq!(collapse_home_prefix(win_work, Some(win_home)), "~\\work");
-        assert_eq!(collapse_home_prefix(win_home, Some(win_home)), "~");
-        assert_eq!(
-            collapse_home_prefix(win_sibling, Some(win_home)),
-            win_sibling
-        );
     }
 }

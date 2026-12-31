@@ -65,6 +65,10 @@ fn grid_size(bounds: Bounds<Pixels>) -> Size<Pixels> {
     size(px(avail_w), px(avail_h))
 }
 
+fn grid_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(grid_origin(bounds), grid_size(bounds))
+}
+
 const MAX_SCROLL_LINES_PER_EVENT: i32 = 256;
 const MAX_SCROLL_LINES_F32: f32 = MAX_SCROLL_LINES_PER_EVENT as f32;
 
@@ -576,6 +580,45 @@ impl TerminalCanvas {
         Some(GridPoint::new(row, col))
     }
 
+    /// Maps `position` to an exact grid cell only when strictly inside the padded inner cell grid
+    /// (returns `None` inside the canvas padding gutter or beyond rendered rows/columns).
+    fn point_in_grid(&self, position: Point<Pixels>) -> Option<GridPoint> {
+        let bounds = self.last_bounds?;
+        let cell_w = self.last_cell_size.width.as_f32();
+        let cell_h = self.last_cell_size.height.as_f32();
+        let pos_x = position.x.as_f32();
+        let pos_y = position.y.as_f32();
+        if !cell_w.is_finite()
+            || !cell_h.is_finite()
+            || !pos_x.is_finite()
+            || !pos_y.is_finite()
+            || cell_w < 1.0
+            || cell_h < 1.0
+        {
+            return None;
+        }
+
+        let inner = grid_bounds(bounds);
+        let rel_x = pos_x - inner.origin.x.as_f32();
+        let rel_y = pos_y - inner.origin.y.as_f32();
+        if !rel_x.is_finite()
+            || !rel_y.is_finite()
+            || rel_x < 0.0
+            || rel_y < 0.0
+            || rel_x >= inner.size.width.as_f32()
+            || rel_y >= inner.size.height.as_f32()
+        {
+            return None;
+        }
+
+        let col = (rel_x / cell_w).floor() as u32;
+        let row = (rel_y / cell_h).floor() as u32;
+        if col >= u32::from(self.viewport.cols()) || row >= u32::from(self.viewport.rows()) {
+            return None;
+        }
+        Some(GridPoint::new(row as u16, col as u16))
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -639,19 +682,21 @@ impl TerminalCanvas {
             cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
         }
 
-        let Some(grid_pt) = self.point_to_grid(event.position) else {
-            return;
-        };
-
-        // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink without starting text selection.
+        // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink only when clicking directly on the cell
+        // (never from the empty canvas padding gutter), without starting text selection.
         if (event.modifiers.platform || event.modifiers.control)
-            && let Some(uri) = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col)
+            && let Some(link_pt) = self.point_in_grid(event.position)
+            && let Some(uri) = hyperlink_at(&self.viewport, link_pt.row, link_pt.col)
         {
             self.selection_dragging = false;
             cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
             cx.stop_propagation();
             return;
         }
+
+        let Some(grid_pt) = self.point_to_grid(event.position) else {
+            return;
+        };
 
         match event.click_count {
             0 | 1 => {
@@ -693,16 +738,11 @@ impl TerminalCanvas {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(grid_pt) = self.point_to_grid(event.position) else {
-            if self.hovered_hyperlink.take().is_some() {
-                cx.notify();
-            }
-            return;
-        };
-
         let mut dirty = false;
 
-        let next_link = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col);
+        let next_link = self
+            .point_in_grid(event.position)
+            .and_then(|pt| hyperlink_at(&self.viewport, pt.row, pt.col));
         if self.hovered_hyperlink != next_link {
             self.hovered_hyperlink = next_link;
             dirty = true;
@@ -711,50 +751,52 @@ impl TerminalCanvas {
         if self.selection_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.selection_dragging = false;
-            } else if let Some(mut sel) = self.selection {
-                match sel.mode {
-                    SelectionMode::Normal => {
-                        sel.head = grid_pt;
-                    }
-                    SelectionMode::Word => {
-                        let target_span =
-                            TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
-                        let anchor_span = self
-                            .drag_anchor_word_span
-                            .unwrap_or_else(|| sel.normalized());
-                        if target_span.0 >= anchor_span.0 {
-                            sel.anchor = anchor_span.0;
-                            sel.head = target_span.1;
-                        } else {
-                            sel.anchor = anchor_span.1;
-                            sel.head = target_span.0;
+            } else if let Some(grid_pt) = self.point_to_grid(event.position) {
+                if let Some(mut sel) = self.selection {
+                    match sel.mode {
+                        SelectionMode::Normal => {
+                            sel.head = grid_pt;
+                        }
+                        SelectionMode::Word => {
+                            let target_span =
+                                TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
+                            let anchor_span = self
+                                .drag_anchor_word_span
+                                .unwrap_or_else(|| sel.normalized());
+                            if target_span.0 >= anchor_span.0 {
+                                sel.anchor = anchor_span.0;
+                                sel.head = target_span.1;
+                            } else {
+                                sel.anchor = anchor_span.1;
+                                sel.head = target_span.0;
+                            }
+                        }
+                        SelectionMode::Line => {
+                            let anchor_row = self.drag_anchor.map_or(sel.anchor.row, |pt| pt.row);
+                            let max_col = self.viewport.cols().saturating_sub(1);
+                            if grid_pt.row >= anchor_row {
+                                sel.anchor = GridPoint::new(anchor_row, 0);
+                                sel.head = GridPoint::new(grid_pt.row, max_col);
+                            } else {
+                                sel.anchor = GridPoint::new(anchor_row, max_col);
+                                sel.head = GridPoint::new(grid_pt.row, 0);
+                            }
                         }
                     }
-                    SelectionMode::Line => {
-                        let anchor_row = self.drag_anchor.map_or(sel.anchor.row, |pt| pt.row);
-                        let max_col = self.viewport.cols().saturating_sub(1);
-                        if grid_pt.row >= anchor_row {
-                            sel.anchor = GridPoint::new(anchor_row, 0);
-                            sel.head = GridPoint::new(grid_pt.row, max_col);
-                        } else {
-                            sel.anchor = GridPoint::new(anchor_row, max_col);
-                            sel.head = GridPoint::new(grid_pt.row, 0);
-                        }
+                    if self.selection != Some(sel) {
+                        self.selection = Some(sel);
+                        dirty = true;
                     }
-                }
-                if self.selection != Some(sel) {
-                    self.selection = Some(sel);
+                } else if let Some(anchor) = self.drag_anchor
+                    && grid_pt != anchor
+                {
+                    self.selection = Some(TerminalSelection::new(
+                        anchor,
+                        grid_pt,
+                        SelectionMode::Normal,
+                    ));
                     dirty = true;
                 }
-            } else if let Some(anchor) = self.drag_anchor
-                && grid_pt != anchor
-            {
-                self.selection = Some(TerminalSelection::new(
-                    anchor,
-                    grid_pt,
-                    SelectionMode::Normal,
-                ));
-                dirty = true;
             }
         }
 
@@ -1419,7 +1461,7 @@ fn compute_kitty_call(
     }
 
     let dest_bounds = Bounds::new(point(dest_x, dest_y), size(dest_w, dest_h));
-    let clip_bounds = dest_bounds.intersect(&metrics.canvas_bounds);
+    let clip_bounds = dest_bounds.intersect(&grid_bounds(metrics.canvas_bounds));
     if clip_bounds.size.width <= Pixels::ZERO || clip_bounds.size.height <= Pixels::ZERO {
         return None;
     }

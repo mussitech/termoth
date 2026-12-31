@@ -24,9 +24,16 @@ Termoth builds upon the following open-source projects and typefaces. All respec
 
 ## `Symbols Nerd Font Mono` (`NerdFontsSymbolsOnly`)
 
-- **License:** MIT License — full text in [`assets/fonts/nerd-symbols/LICENSE`](./assets/fonts/nerd-symbols/LICENSE) (bundles unmodified permissive icon glyphs from upstream sets under MIT, Apache-2.0, SIL OFL-1.1, CC-BY-4.0 — including Microsoft Codicons and Font Awesome Free — and The Unlicense)
+- **License:** MIT License — full text in [`assets/fonts/nerd-symbols/LICENSE`](./assets/fonts/nerd-symbols/LICENSE). Redistributed unmodified; incorporates icon glyphs from upstream open-source sets under MIT, Apache-2.0, SIL OFL-1.1, The Unlicense, and Creative Commons Attribution 4.0 International (CC BY 4.0: <https://creativecommons.org/licenses/by/4.0/>).
 - **Version:** `v3.5.1` (bundled static TTF: `SymbolsNerdFontMono-Regular.ttf`)
-- **Upstream:** <https://github.com/ryanoasis/nerd-fonts>
+- **Upstream:** <https://github.com/ryanoasis/nerd-fonts> (upstream license & attribution notices maintained in the Nerd Fonts repository and `assets/fonts/nerd-symbols/LICENSE`)
+- **Upstream Icon-Set Attributions:**
+  - **Microsoft Codicons** (`0.0.45`, <https://github.com/microsoft/vscode-codicons>) — CC BY 4.0 (<https://creativecommons.org/licenses/by/4.0/>)
+  - **Font Awesome Free** (`6.5.1`, <https://github.com/FortAwesome/Font-Awesome>) — CC BY 4.0 (<https://creativecommons.org/licenses/by/4.0/>)
+  - **Material Design Icons** (<https://github.com/Templarian/MaterialDesign-Font>) — Apache License 2.0
+  - **Pomicons** (`1.001`, <https://github.com/gabrielelana/pomicons>) and **Weather Icons** (`2.0.10`, <https://github.com/erikflowers/weather-icons>) — SIL Open Font License 1.1
+  - **Devicons** (`2.17.0`), **GitHub Octicons** (`18.3.0`), **Seti UI**, **Powerline Symbols**, **Powerline Extra Symbols**, **Font Awesome Extension**, **Hack Extra Glyphs**, and **IEC Power Symbols** — MIT License
+  - **Font Logos** (`1.3.0`, <https://github.com/lukas-w/font-logos>) — The Unlicense
 - **Role in Termoth:** Monospace Nerd Font symbol fallback typeface for terminal prompt glyphs, git indicators, and CLI icons.
 
 ## `gpui`

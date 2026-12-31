@@ -661,6 +661,7 @@ fn pty_overrides_inherited_dumb_term_and_honors_explicit_override() -> Result<()
         .env("TERM", "dumb")
         .env("COLORTERM", "none")
         .env("TERM_PROGRAM", "foreign")
+        .env("TERM_PROGRAM_VERSION", "legacy")
         .output()?;
 
     assert!(
