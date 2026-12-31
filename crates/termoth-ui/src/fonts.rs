@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{App, Font, FontFeatures, FontWeight, font};
+use harfrust::{Buffer, Font as HarfFont, ShapeOptions, ShaperFont};
 use thiserror::Error;
 
 pub use termoth_theme::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
@@ -33,12 +34,26 @@ pub const BUNDLED_FONT_FACES: [(&str, &[u8]); 8] = [
     ("JetBrainsMono-Bold.ttf", JETBRAINS_MONO_BOLD),
 ];
 
-/// Errors returned while registering bundled fonts with GPUI's text system.
+/// Errors returned while registering or shaping bundled fonts.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FontLoadError {
     /// Platform text system rejected one or more embedded font faces.
     #[error("failed to register bundled fonts with GPUI text system: {0}")]
     RegistrationFailed(String),
+    /// Embedded TTF bytes failed OpenType parsing or shaping.
+    #[error("failed to shape bundled font face: {0}")]
+    ShapingFailed(String),
+}
+
+/// Positioned glyph output produced by pure-Rust OpenType shaping via `harfrust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapedGlyph {
+    pub glyph_id: u32,
+    pub cluster: u32,
+    pub x_advance: i32,
+    pub y_advance: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
 }
 
 /// Returns all 8 embedded static TTF byte slices as zero-copy `Cow::Borrowed` blobs
@@ -94,4 +109,48 @@ pub fn mono_font(weight: FontWeight) -> Font {
     resolved.weight = weight;
     resolved.features = tabular_nums_features();
     resolved
+}
+
+/// Shapes a UTF-8 terminal text run against the bundled `JetBrains Mono` static TTF
+/// using `harfrust` (pure-Rust OpenType shaping, zero platform shaper drift).
+pub fn shape_mono_run(text: &str, bold: bool) -> Result<Vec<ShapedGlyph>, FontLoadError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    static REGULAR_FONT: LazyLock<Option<HarfFont>> =
+        LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_REGULAR.to_vec(), 0));
+    static BOLD_FONT: LazyLock<Option<HarfFont>> =
+        LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_BOLD.to_vec(), 0));
+
+    let (face_name, font_opt) = if bold {
+        ("JetBrainsMono-Bold.ttf", &*BOLD_FONT)
+    } else {
+        ("JetBrainsMono-Regular.ttf", &*REGULAR_FONT)
+    };
+    let harf_font = font_opt.as_ref().ok_or_else(|| {
+        FontLoadError::ShapingFailed(format!("failed to parse bundled face {face_name}"))
+    })?;
+
+    let shaper = ShaperFont::new(harf_font);
+    let mut buffer = Buffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    harfrust::shape(&shaper, &mut buffer, ShapeOptions::new())
+        .map_err(|err| FontLoadError::ShapingFailed(err.to_string()))?;
+
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
+    let mut out = Vec::with_capacity(infos.len());
+    for (info, pos) in infos.iter().zip(positions.iter()) {
+        out.push(ShapedGlyph {
+            glyph_id: info.glyph_id,
+            cluster: info.cluster,
+            x_advance: pos.x_advance,
+            y_advance: pos.y_advance,
+            x_offset: pos.x_offset,
+            y_offset: pos.y_offset,
+        });
+    }
+    Ok(out)
 }

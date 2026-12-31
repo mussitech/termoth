@@ -20,8 +20,9 @@ pub mod theme;
 pub mod viewport;
 
 pub use fonts::{
-    BUNDLED_FONT_FACES, FontLoadError, MONO_FONT_FAMILY, UI_FONT_FAMILY, bundled_font_blobs,
-    load_bundled_fonts, mono_font, tabular_nums_features, ui_font,
+    BUNDLED_FONT_FACES, FontLoadError, MONO_FONT_FAMILY, ShapedGlyph, UI_FONT_FAMILY,
+    bundled_font_blobs, load_bundled_fonts, mono_font, shape_mono_run, tabular_nums_features,
+    ui_font,
 };
 pub use layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutError, LayoutRect, MAX_SPLIT_RATIO,
