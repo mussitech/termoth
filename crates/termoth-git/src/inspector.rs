@@ -237,14 +237,14 @@ fn resolve_head_ref(repo: &gix::Repository) -> Result<HeadRef, GitError> {
         context: "head",
         detail: err.to_string(),
     })?;
-    let resolved = match head.kind {
-        gix::head::Kind::Symbolic(reference) => {
+    let resolved = match head.detach_repo() {
+        gix::HeadOwned::Symbolic(reference) => {
             HeadRef::Branch(reference.name.shorten().to_str_lossy().into_owned())
         }
-        gix::head::Kind::Detached { target, peeled } => {
+        gix::HeadOwned::Detached { target, peeled } => {
             HeadRef::Detached(peeled.unwrap_or(target).to_hex().to_string())
         }
-        gix::head::Kind::Unborn(full_name) => {
+        gix::HeadOwned::Unborn(full_name) => {
             let short = full_name.shorten().to_str_lossy().into_owned();
             HeadRef::Unborn((!short.is_empty()).then_some(short))
         }
