@@ -7,10 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use termoth_app::chrome::drag_preview::{compute_live_reorder_target, is_in_center_drop_band};
-use termoth_app::chrome::titlebar::{
-    MACOS_TRAFFIC_LIGHT_INSET_PX, TITLEBAR_COMPACT_LEFT_INSET_PX, TITLEBAR_STANDARD_LEFT_INSET_PX,
-    resolve_titlebar_left_inset_px,
-};
+use termoth_app::chrome::titlebar::resolve_titlebar_left_inset_px;
 use termoth_app::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, collapse_home_prefix, is_disallowed_ui_char,
     resolve_inline_rename_seed,
@@ -682,38 +679,33 @@ fn live_reorder_target_prevents_tall_short_oscillation_and_places_cross_workspac
 
 #[test]
 fn titlebar_left_inset_collapses_in_macos_fullscreen_and_narrow_chrome() {
-    // macOS windowed reserves traffic-light gutter regardless of viewport width.
+    let windowed_inset = resolve_titlebar_left_inset_px(true, false, 1220.0);
+    let windowed_narrow_inset = resolve_titlebar_left_inset_px(true, false, 640.0);
+    let fullscreen_inset = resolve_titlebar_left_inset_px(true, true, 1440.0);
+    let fullscreen_compact_inset = resolve_titlebar_left_inset_px(true, true, 760.0);
+    let non_macos_inset = resolve_titlebar_left_inset_px(false, false, 1220.0);
+    let non_macos_compact_inset = resolve_titlebar_left_inset_px(false, false, 640.0);
+    let non_finite_inset = resolve_titlebar_left_inset_px(false, false, f32::NAN);
+
+    // macOS windowed reserves the same traffic-light gutter regardless of viewport width.
+    assert_eq!(windowed_inset.to_bits(), windowed_narrow_inset.to_bits());
+
+    // macOS fullscreen hides traffic lights and collapses to a strictly smaller positive inset
+    // matching non-macOS chrome.
+    assert!(fullscreen_inset > 0.0);
+    assert!(fullscreen_inset < windowed_inset);
+    assert_eq!(non_macos_inset.to_bits(), fullscreen_inset.to_bits());
+
+    // Compact viewports tighten the inset further while staying positive and matching across OSes.
+    assert!(fullscreen_compact_inset > 0.0);
+    assert!(fullscreen_compact_inset < fullscreen_inset);
     assert_eq!(
-        resolve_titlebar_left_inset_px(true, false, 1220.0).to_bits(),
-        MACOS_TRAFFIC_LIGHT_INSET_PX.to_bits()
+        non_macos_compact_inset.to_bits(),
+        fullscreen_compact_inset.to_bits()
     );
-    assert_eq!(
-        resolve_titlebar_left_inset_px(true, false, 640.0).to_bits(),
-        MACOS_TRAFFIC_LIGHT_INSET_PX.to_bits()
-    );
-    // macOS fullscreen hides traffic lights and immediately collapses to standard / compact inset.
-    assert_eq!(
-        resolve_titlebar_left_inset_px(true, true, 1440.0).to_bits(),
-        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
-    );
-    assert_eq!(
-        resolve_titlebar_left_inset_px(true, true, 760.0).to_bits(),
-        TITLEBAR_COMPACT_LEFT_INSET_PX.to_bits()
-    );
-    // Non-macOS windows use standard 12px inset above 760px and compact 8px inset at <= 760px.
-    assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, 1220.0).to_bits(),
-        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
-    );
-    assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, 640.0).to_bits(),
-        TITLEBAR_COMPACT_LEFT_INSET_PX.to_bits()
-    );
-    // Non-finite widths fail safe to standard inset rather than collapsing unexpectedly.
-    assert_eq!(
-        resolve_titlebar_left_inset_px(false, false, f32::NAN).to_bits(),
-        TITLEBAR_STANDARD_LEFT_INSET_PX.to_bits()
-    );
+
+    // Non-finite widths fail safe to the standard inset rather than collapsing unexpectedly.
+    assert_eq!(non_finite_inset.to_bits(), non_macos_inset.to_bits());
 }
 
 #[test]

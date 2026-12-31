@@ -4,12 +4,13 @@ use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_ui::TermothTheme;
+use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, chrome_hairline, format_primary_alt_shortcut,
-    format_primary_shortcut, format_secondary_shift_shortcut, format_split_down_shortcut,
-    is_disallowed_ui_char, keycap_badge, overlay_hairline, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, bounded_utf8_prefix, chrome_hairline,
+    format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
+    format_split_down_shortcut, is_disallowed_ui_char, keycap_badge, overlay_hairline,
+    ui_body_font, ui_label_font,
 };
 
 /// Maximum number of characters accepted in the command palette search query.
@@ -182,9 +183,10 @@ impl PaletteState {
     /// Appends filtered text (capped at [`MAX_PALETTE_QUERY_CHARS`]) to the filter query and
     /// resets selection to the top match.
     pub fn push_str(&mut self, text: &str) {
+        let bounded = bounded_utf8_prefix(text, MAX_PASTE_BYTES);
         let mut current_chars = self.query.chars().count();
         let mut appended = false;
-        for ch in text.chars() {
+        for ch in bounded.chars() {
             if current_chars >= MAX_PALETTE_QUERY_CHARS {
                 break;
             }

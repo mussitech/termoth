@@ -4,11 +4,11 @@ use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_ui::TermothTheme;
+use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, UiAction, is_disallowed_ui_char, mono_metric_font, overlay_hairline,
-    ui_body_font,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, bounded_utf8_prefix, is_disallowed_ui_char,
+    mono_metric_font, overlay_hairline, ui_body_font,
 };
 
 /// Maximum number of characters allowed in the terminal find query input.
@@ -46,9 +46,10 @@ impl FindState {
     ///
     /// Returns `true` when at least one character was appended.
     pub fn push_str(&mut self, text: &str) -> bool {
+        let bounded = bounded_utf8_prefix(text, MAX_PASTE_BYTES);
         let mut current_chars = self.query.chars().count();
         let mut appended = false;
-        for ch in text.chars() {
+        for ch in bounded.chars() {
             if current_chars >= MAX_QUERY_CHARS {
                 break;
             }

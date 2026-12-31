@@ -30,8 +30,8 @@ const MAX_PENDING_ACK_PANES: usize = 1024;
 const MAX_PENDING_RESIZES: usize = 1024;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// Extended settle window used during macOS native Fullscreen Space animations (~500 ms with
-/// >90 ms pauses between resize frames) so shells receive one settled `SIGWINCH` instead of
-/// intermediate mid-animation reflows.
+/// pauses exceeding 90 ms between resize frames) so shells receive one settled `SIGWINCH`
+/// instead of intermediate mid-animation reflows.
 const FULLSCREEN_RESIZE_SETTLE: Duration = Duration::from_millis(480);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
