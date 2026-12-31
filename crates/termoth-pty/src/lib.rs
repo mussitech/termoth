@@ -1,0 +1,25 @@
+//! Cross-platform pseudoterminal (PTY) session management for Termoth.
+//!
+//! Provides:
+//! - [`PtySession`] and decoupled [`PtyWriter`] handles with bounded byte-budget backpressure
+//!   ([`BoundedOutputQueue`]) so input writes (`Ctrl+C`, resize) never block when output is paused.
+//! - A single-close Drain-on-Close lifecycle state machine ([`PtyState`]) preventing double-close
+//!   corruption and ConPTY `ClosePseudoConsole` deadlocks across macOS, Linux, and Windows.
+//! - Non-blocking cross-platform shell discovery ([`discover_shells`], [`default_shell`]).
+//! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
+
+mod error;
+mod queue;
+mod session;
+mod shell;
+mod sys;
+mod types;
+
+pub use error::PtyError;
+pub use queue::{BoundedOutputQueue, PtyRead};
+pub use session::{PtySession, PtyWriter};
+pub use shell::{ShellInfo, ShellKind, default_shell, discover_shells};
+pub use types::{
+    BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
+    ExitStatus, PtyConfig, PtySize, PtyState, is_scrubbed_nested_agent_env_key,
+};

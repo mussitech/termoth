@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const VERIFIED_STAMP_FILE: &str = ".verified-sha256";
+const CONPTY_VERSION: &str = "1.25.261218001";
+const CONPTY_NUPKG_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.25.261218001/microsoft.windows.console.conpty.1.25.261218001.nupkg";
+const CONPTY_NUPKG_SHA256: &str =
+    "86e2d70f26646b6d717471d31d3c66651de9c2d96fd3e893a798e1682c9054ed";
 
 const POWERSHELL_SAFE_UNZIP_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -83,6 +87,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "fetch-vt" => cmd_fetch_vt(&rest),
         "check-oss-hygiene" => cmd_check_oss_hygiene(&rest),
         "stage-dlls" => cmd_stage_dlls(&rest),
+        "stage-conpty" => cmd_stage_conpty(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -101,7 +106,8 @@ fn print_usage() {
          USAGE:\n\
            cargo xtask fetch-vt [--target <triple>] [--force]\n\
            cargo xtask check-oss-hygiene\n\
-           cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n"
+           cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
+           cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n"
     );
 }
 
@@ -862,6 +868,249 @@ fn cmd_stage_dlls(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    Ok(())
+}
+
+fn resolve_conpty_cache_root() -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(custom) = non_empty_env("TERMOTH_CONPTY_CACHE_DIR") {
+        return Ok(PathBuf::from(custom));
+    }
+    if cfg!(windows) {
+        if let Some(local) = non_empty_env("LOCALAPPDATA") {
+            return Ok(PathBuf::from(local)
+                .join("termoth")
+                .join("cache")
+                .join("conpty"));
+        }
+        if let Some(profile) = non_empty_env("USERPROFILE") {
+            return Ok(PathBuf::from(profile)
+                .join(".cache")
+                .join("termoth")
+                .join("conpty"));
+        }
+    } else {
+        if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+            return Ok(PathBuf::from(xdg).join("termoth").join("conpty"));
+        }
+        if let Some(home) = non_empty_env("HOME") {
+            return Ok(PathBuf::from(home)
+                .join(".cache")
+                .join("termoth")
+                .join("conpty"));
+        }
+    }
+    Err("could not determine ConPTY cache directory; set TERMOTH_CONPTY_CACHE_DIR or HOME/LOCALAPPDATA".into())
+}
+
+fn default_conpty_arch() -> &'static str {
+    match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "x64",
+    }
+}
+
+fn normalize_conpty_arch(raw: &str) -> Result<&'static str, Box<dyn Error>> {
+    match raw.to_ascii_lowercase().as_str() {
+        "x64" | "x86_64" => Ok("x64"),
+        "arm64" | "aarch64" => Ok("arm64"),
+        "x86" | "i686" => Ok("x86"),
+        other => Err(format!("unsupported --arch '{other}' (expected x64, arm64, or x86)").into()),
+    }
+}
+
+fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut profile = "debug".to_owned();
+    let mut target_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut arch_arg: Option<String> = None;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--profile requires a value".into());
+                };
+                profile = val.clone();
+            }
+            "--target-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--target-dir requires a value".into());
+                };
+                target_dir = Some(PathBuf::from(val));
+            }
+            "--out-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--out-dir requires a value".into());
+                };
+                out_dir = Some(PathBuf::from(val));
+            }
+            "--arch" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--arch requires a value".into());
+                };
+                arch_arg = Some(val.clone());
+            }
+            "--force" => force = true,
+            other => return Err(format!("unknown flag '{other}' for stage-conpty").into()),
+        }
+        i += 1;
+    }
+
+    validate_profile_name(&profile)?;
+    let arch = match arch_arg {
+        Some(raw) => normalize_conpty_arch(&raw)?,
+        None => default_conpty_arch(),
+    };
+
+    if !cfg!(windows) && out_dir.is_none() {
+        println!(
+            "stage-conpty: no Windows ConPTY staging required on {} (pass --out-dir <dir> to stage anyway).",
+            env::consts::OS
+        );
+        return Ok(());
+    }
+
+    let (url, expected_sha) = if let Some(override_url) = non_empty_env("TERMOTH_CONPTY_NUPKG_URL")
+    {
+        let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
+            "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
+        )?;
+        (override_url, override_sha.trim().to_ascii_lowercase())
+    } else {
+        (CONPTY_NUPKG_URL.to_owned(), CONPTY_NUPKG_SHA256.to_owned())
+    };
+
+    validate_https_url(&url)?;
+    validate_sha256_lowercase(&expected_sha)?;
+
+    let cache_root = resolve_conpty_cache_root()?;
+    let version_dir = cache_root.join(CONPTY_VERSION);
+    fs::create_dir_all(&version_dir)?;
+
+    // Store the verified NuGet package with a `.zip` suffix so Windows `Expand-Archive`
+    // fallback works identically to `tar.exe` and Unix `unzip`.
+    let archive_path = version_dir.join(format!(
+        "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
+        &expected_sha[..16]
+    ));
+    let extract_dir = keyed_extract_dir(&version_dir, "nupkg", &expected_sha);
+
+    if force {
+        remove_path_cleanly(&archive_path)?;
+        remove_path_cleanly(&extract_dir)?;
+    }
+
+    let need_download = if archive_path.is_file() {
+        sha256_file(&archive_path)? != expected_sha
+    } else {
+        true
+    };
+
+    if need_download {
+        println!("Downloading Microsoft.Windows.Console.ConPTY {CONPTY_VERSION}...");
+        let tmp_path = archive_path.with_extension(format!("part.{}", std::process::id()));
+        remove_path_cleanly(&tmp_path)?;
+        download_file(&url, &tmp_path)?;
+        let actual = sha256_file(&tmp_path)?;
+        if actual != expected_sha {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "SHA-256 verification failed for {url}\n  expected: {expected_sha}\n  actual:   {actual}"
+            )
+            .into());
+        }
+        fs::rename(&tmp_path, &archive_path)?;
+    }
+
+    let cache_valid = extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha);
+    if !cache_valid {
+        remove_path_cleanly(&extract_dir)?;
+        let tmp_dir = version_dir.join(format!(
+            "nupkg-{}.tmp.{}",
+            &expected_sha[..16],
+            std::process::id()
+        ));
+        remove_path_cleanly(&tmp_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+        if let Err(err) = extract_and_verify_archive(&archive_path, "zip", &tmp_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        fs::write(
+            tmp_dir.join(VERIFIED_STAMP_FILE),
+            format!("{expected_sha}\n"),
+        )?;
+        if let Err(err) = fs::rename(&tmp_dir, &extract_dir) {
+            if extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+            } else {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(err.into());
+            }
+        }
+    }
+
+    let conpty_dll = extract_dir
+        .join("runtimes")
+        .join(format!("win-{arch}"))
+        .join("native")
+        .join("conpty.dll");
+    let openconsole_exe = extract_dir
+        .join("build")
+        .join("native")
+        .join("runtimes")
+        .join(arch)
+        .join("OpenConsole.exe");
+
+    for (label, src) in [
+        ("conpty.dll", &conpty_dll),
+        ("OpenConsole.exe", &openconsole_exe),
+    ] {
+        if !src.is_file() {
+            return Err(format!(
+                "verified ConPTY package {CONPTY_VERSION} is missing {label} for '{arch}' at {}",
+                src.display()
+            )
+            .into());
+        }
+    }
+
+    let destinations: Vec<PathBuf> = if let Some(dir) = out_dir {
+        vec![dir]
+    } else {
+        let root = workspace_root()?;
+        let cargo_target_dir = target_dir
+            .or_else(|| non_empty_env("CARGO_TARGET_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| root.join("target"));
+        let profile_dir = cargo_target_dir.join(&profile);
+        let deps_dir = profile_dir.join("deps");
+        vec![profile_dir, deps_dir]
+    };
+
+    for dst_dir in &destinations {
+        fs::create_dir_all(dst_dir)?;
+        // Copy unmodified package binaries verbatim so Microsoft Authenticode signatures
+        // and same-build pairing between conpty.dll and OpenConsole.exe are preserved.
+        fs::copy(&conpty_dll, dst_dir.join("conpty.dll"))?;
+        fs::copy(&openconsole_exe, dst_dir.join("OpenConsole.exe"))?;
+    }
+
+    println!(
+        "Staged Microsoft.Windows.Console.ConPTY {CONPTY_VERSION} ({arch}, {}) -> {}",
+        &expected_sha[..12],
+        destinations
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(())
 }
 

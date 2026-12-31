@@ -35,8 +35,9 @@ Termoth builds upon the following open-source projects and typefaces. All respec
 ## `Microsoft.Windows.Console.ConPTY`
 
 - **License:** MIT License
+- **Version:** `1.25.261218001` (pinned NuGet package verified by SHA-256 via `cargo xtask stage-conpty`)
 - **Upstream:** <https://github.com/microsoft/terminal>
-- **Role in Termoth:** Windows ConPTY pseudoconsole host support.
+- **Role in Termoth:** Windows ConPTY pseudoconsole host support (`conpty.dll` and matching `OpenConsole.exe`, staged unmodified preserving Microsoft Authenticode signatures).
 
 ---
 
