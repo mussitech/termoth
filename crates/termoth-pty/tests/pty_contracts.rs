@@ -643,3 +643,107 @@ fn pty_bounded_backpressure_watermark_contract() -> Result<(), Box<dyn Error>> {
 
     Ok(())
 }
+
+#[test]
+fn pty_overrides_inherited_dumb_term_and_honors_explicit_override() -> Result<(), Box<dyn Error>> {
+    if std::env::var_os("TERMOTH_TERM_ENV_CHILD_MODE").is_some() {
+        return verify_term_env_defaults_and_override_inside_pty();
+    }
+
+    let exe = std::env::current_exe()?;
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "pty_overrides_inherited_dumb_term_and_honors_explicit_override",
+            "--test-threads=1",
+        ])
+        .env("TERMOTH_TERM_ENV_CHILD_MODE", "1")
+        .env("TERM", "dumb")
+        .env("COLORTERM", "none")
+        .env("TERM_PROGRAM", "foreign")
+        .env("TERM_PROGRAM_VERSION", "legacy")
+        .output()?;
+
+    assert!(
+        output.status.success(),
+        "TERM env override subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
+fn verify_term_env_defaults_and_override_inside_pty() -> Result<(), Box<dyn Error>> {
+    assert_eq!(std::env::var("TERM").as_deref(), Ok("dumb"));
+
+    let version = env!("CARGO_PKG_VERSION");
+
+    // 1. Default PtyConfig overrides inherited TERM=dumb, COLORTERM, and TERM_PROGRAM.
+    let mut default_cfg = PtyConfig::default();
+    #[cfg(unix)]
+    {
+        default_cfg.program = Some("/bin/sh".to_owned());
+        default_cfg.args = vec![
+            "-c".to_owned(),
+            r#"printf 'DEFAULT_ENV=%s,%s,%s,%s\n' "$TERM" "$COLORTERM" "$TERM_PROGRAM" "$TERM_PROGRAM_VERSION""#
+                .to_owned(),
+        ];
+    }
+    #[cfg(windows)]
+    {
+        default_cfg.program = Some("cmd.exe".to_owned());
+        default_cfg.args = vec![
+            "/Q".to_owned(),
+            "/C".to_owned(),
+            "echo DEFAULT_ENV=%TERM%,%COLORTERM%,%TERM_PROGRAM%,%TERM_PROGRAM_VERSION%".to_owned(),
+        ];
+    }
+
+    let default_session = PtySession::spawn(default_cfg)?;
+    let mut default_raw = Vec::new();
+    let expected_default = format!("DEFAULT_ENV=xterm-256color,truecolor,Termoth,{version}");
+    let _ = read_until_contains(
+        &default_session,
+        &mut default_raw,
+        &expected_default,
+        Duration::from_secs(10),
+    )?;
+    let _ = default_session.close()?;
+
+    // 2. Explicit PtyConfig::env TERM override is honored while remaining defaults still apply.
+    let mut explicit_cfg = PtyConfig {
+        env: vec![("TERM".to_owned(), "vt220".to_owned())],
+        ..PtyConfig::default()
+    };
+    #[cfg(unix)]
+    {
+        explicit_cfg.program = Some("/bin/sh".to_owned());
+        explicit_cfg.args = vec![
+            "-c".to_owned(),
+            r#"printf 'EXPLICIT_ENV=%s,%s,%s,%s\n' "$TERM" "$COLORTERM" "$TERM_PROGRAM" "$TERM_PROGRAM_VERSION""#
+                .to_owned(),
+        ];
+    }
+    #[cfg(windows)]
+    {
+        explicit_cfg.program = Some("cmd.exe".to_owned());
+        explicit_cfg.args = vec![
+            "/Q".to_owned(),
+            "/C".to_owned(),
+            "echo EXPLICIT_ENV=%TERM%,%COLORTERM%,%TERM_PROGRAM%,%TERM_PROGRAM_VERSION%".to_owned(),
+        ];
+    }
+
+    let explicit_session = PtySession::spawn(explicit_cfg)?;
+    let mut explicit_raw = Vec::new();
+    let expected_explicit = format!("EXPLICIT_ENV=vt220,truecolor,Termoth,{version}");
+    let _ = read_until_contains(
+        &explicit_session,
+        &mut explicit_raw,
+        &expected_explicit,
+        Duration::from_secs(10),
+    )?;
+    let _ = explicit_session.close()?;
+
+    Ok(())
+}

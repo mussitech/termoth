@@ -1,11 +1,14 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use gpui::{App, Font, FontFeatures, FontWeight, font};
+use gpui::{App, Font, FontFallbacks, FontFeatures, FontWeight, font};
 use harfrust::{Buffer, Direction, Font as HarfFont, ShapeOptions, ShapePlan, ShaperFont};
 use thiserror::Error;
 
 pub use termoth_theme::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
+
+/// Family name of the bundled `NerdFontsSymbolsOnly` monospace symbol fallback face.
+pub const NERD_SYMBOLS_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
 
 /// Maximum UTF-8 byte length accepted per monospace shaping call (`4 KiB`).
 pub const MAX_SHAPED_RUN_BYTES: usize = 4096;
@@ -24,6 +27,21 @@ const JETBRAINS_MONO_SEMIBOLD: &[u8] =
     include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-SemiBold.ttf");
 const JETBRAINS_MONO_BOLD: &[u8] =
     include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf");
+const SYMBOLS_NERD_FONT_MONO_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf");
+
+#[cfg(target_os = "macos")]
+const OS_MONO_FALLBACKS: &[&str] = &["Apple Symbols", "Apple Color Emoji"];
+#[cfg(target_os = "windows")]
+const OS_MONO_FALLBACKS: &[&str] = &["Segoe UI Symbol", "Segoe UI Emoji"];
+#[cfg(all(unix, not(target_os = "macos")))]
+const OS_MONO_FALLBACKS: &[&str] = &[
+    "Noto Sans Symbols 2",
+    "Noto Color Emoji",
+    "DejaVu Sans Mono",
+];
+#[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+const OS_MONO_FALLBACKS: &[&str] = &[];
 
 static REGULAR_FONT: LazyLock<Option<HarfFont>> =
     LazyLock::new(|| HarfFont::new(JETBRAINS_MONO_REGULAR, 0));
@@ -48,8 +66,9 @@ thread_local! {
         BOLD_FONT.as_ref().map(ShaperFont::new);
 }
 
-/// All 8 bundled static TrueType font faces (`Figtree` v2.0.3 + `JetBrains Mono` v2.304, SIL OFL 1.1).
-pub const BUNDLED_FONT_FACES: [(&str, &[u8]); 8] = [
+/// All 9 bundled static TrueType font faces (`Figtree` v2.0.3 + `JetBrains Mono` v2.304,
+/// SIL OFL 1.1; `Symbols Nerd Font Mono` v3.5.1, MIT).
+pub const BUNDLED_FONT_FACES: [(&str, &[u8]); 9] = [
     ("Figtree-Regular.ttf", FIGTREE_REGULAR),
     ("Figtree-Medium.ttf", FIGTREE_MEDIUM),
     ("Figtree-SemiBold.ttf", FIGTREE_SEMIBOLD),
@@ -58,6 +77,10 @@ pub const BUNDLED_FONT_FACES: [(&str, &[u8]); 8] = [
     ("JetBrainsMono-Medium.ttf", JETBRAINS_MONO_MEDIUM),
     ("JetBrainsMono-SemiBold.ttf", JETBRAINS_MONO_SEMIBOLD),
     ("JetBrainsMono-Bold.ttf", JETBRAINS_MONO_BOLD),
+    (
+        "SymbolsNerdFontMono-Regular.ttf",
+        SYMBOLS_NERD_FONT_MONO_REGULAR,
+    ),
 ];
 
 /// Errors returned while registering or shaping bundled fonts.
@@ -94,7 +117,7 @@ pub struct ShapedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// Returns all 8 embedded static TTF byte slices as zero-copy `Cow::Borrowed` blobs
+/// Returns all 9 embedded static TTF byte slices as zero-copy `Cow::Borrowed` blobs
 /// ready for [`gpui::TextSystem::add_fonts`].
 #[must_use]
 pub fn bundled_font_blobs() -> Vec<Cow<'static, [u8]>> {
@@ -104,8 +127,8 @@ pub fn bundled_font_blobs() -> Vec<Cow<'static, [u8]>> {
         .collect()
 }
 
-/// Registers all 8 bundled static TTF faces (`Figtree` + `JetBrains Mono`) into
-/// GPUI's platform text system.
+/// Registers all 9 bundled static TTF faces (`Figtree` + `JetBrains Mono` +
+/// `Symbols Nerd Font Mono`) into GPUI's platform text system.
 pub fn load_bundled_fonts(cx: &App) -> Result<(), FontLoadError> {
     let blobs = bundled_font_blobs();
     let count = blobs.len();
@@ -116,6 +139,7 @@ pub fn load_bundled_fonts(cx: &App) -> Result<(), FontLoadError> {
         font_count = count,
         ui_family = UI_FONT_FAMILY,
         mono_family = MONO_FONT_FAMILY,
+        symbols_family = NERD_SYMBOLS_FONT_FAMILY,
         "registered bundled desktop fonts"
     );
     Ok(())
@@ -129,6 +153,25 @@ pub fn tabular_nums_features() -> FontFeatures {
     FontFeatures(Arc::clone(&TABULAR_NUMS))
 }
 
+/// Shared ordered Nerd Font, symbol, and emoji fallback list for Termoth's monospace family.
+#[must_use]
+pub fn mono_font_fallbacks() -> FontFallbacks {
+    static MONO_FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
+        let families = [
+            NERD_SYMBOLS_FONT_FAMILY,
+            "JetBrainsMono Nerd Font Mono",
+            "MesloLGS NF",
+            "Hack Nerd Font Mono",
+        ]
+        .into_iter()
+        .chain(OS_MONO_FALLBACKS.iter().copied())
+        .map(str::to_owned)
+        .collect();
+        FontFallbacks::from_fonts(families)
+    });
+    MONO_FALLBACKS.clone()
+}
+
 /// Constructs a GPUI [`Font`] configured for Termoth's UI sans family (`Figtree`).
 #[must_use]
 pub fn ui_font(weight: FontWeight, tabular_nums: bool) -> Font {
@@ -140,12 +183,14 @@ pub fn ui_font(weight: FontWeight, tabular_nums: bool) -> Font {
     resolved
 }
 
-/// Constructs a GPUI [`Font`] configured for Termoth's monospace family (`JetBrains Mono`).
+/// Constructs a GPUI [`Font`] configured for Termoth's monospace family (`JetBrains Mono`)
+/// with Nerd Font, symbol, and emoji fallbacks attached.
 #[must_use]
 pub fn mono_font(weight: FontWeight) -> Font {
     let mut resolved = font(MONO_FONT_FAMILY);
     resolved.weight = weight;
     resolved.features = tabular_nums_features();
+    resolved.fallbacks = Some(mono_font_fallbacks());
     resolved
 }
 

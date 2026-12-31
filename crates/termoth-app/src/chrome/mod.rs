@@ -381,6 +381,104 @@ fn push_single_line_text(out: &mut String, slice: &str) {
     }
 }
 
+/// Resolves the current user's home directory from environment variables (`HOME` on Unix,
+/// `USERPROFILE` on Windows).
+#[must_use]
+pub fn current_home_dir() -> Option<String> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1)),
+        (Some(drive), Some(b':')) if drive.is_ascii_alphabetic()
+    )
+}
+
+fn strip_windows_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut path_chars = path.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, c_ch) = path_chars.next()?;
+        let same = if matches!(p_ch, '/' | '\\') {
+            matches!(c_ch, '/' | '\\')
+        } else {
+            p_ch.eq_ignore_ascii_case(&c_ch)
+        };
+        if !same {
+            return None;
+        }
+    }
+    match path_chars.next() {
+        Some((byte_idx, _)) => path.get(byte_idx..),
+        None => Some(""),
+    }
+}
+
+/// Replaces a leading `home` directory prefix in `path` with `~` when matched at an exact path
+/// boundary or exact equality.
+///
+/// Rejects empty, POSIX root (`/`), and Windows drive-root (`C:`, `C:\`, `C:/`) home values.
+/// Matches case-insensitively with interchangeable `/` and `\` separators for Windows paths, and
+/// strictly on `/` boundaries for POSIX paths.
+#[must_use]
+pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home else {
+        return path.to_owned();
+    };
+    let is_windows_path = cfg!(windows) || is_windows_drive_path(home);
+    if is_windows_path {
+        let trimmed_home = home.trim_end_matches(['/', '\\']);
+        if trimmed_home.is_empty()
+            || (is_windows_drive_path(trimmed_home) && trimmed_home.len() == 2)
+        {
+            return path.to_owned();
+        }
+        let Some(rest) = strip_windows_path_prefix(path, trimmed_home) else {
+            return path.to_owned();
+        };
+        if rest.is_empty() {
+            "~".to_owned()
+        } else if rest.starts_with('/') || rest.starts_with('\\') {
+            format!("~{rest}")
+        } else {
+            path.to_owned()
+        }
+    } else {
+        let trimmed_home = home.trim_end_matches('/');
+        if trimmed_home.is_empty() {
+            return path.to_owned();
+        }
+        let Some(rest) = path.strip_prefix(trimmed_home) else {
+            return path.to_owned();
+        };
+        if rest.is_empty() {
+            "~".to_owned()
+        } else if rest.starts_with('/') {
+            format!("~{rest}")
+        } else {
+            path.to_owned()
+        }
+    }
+}
+
+/// Folds any leading `home` directory prefix into `~` and then applies fail-closed display
+/// sanitization via [`sanitize_display_text_opt`].
+#[must_use]
+pub fn format_display_path(
+    redactor: Option<&Redactor>,
+    path: &str,
+    home: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let folded = collapse_home_prefix(path, home);
+    sanitize_display_text_opt(redactor, &folded, max_chars)
+}
+
 /// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
 /// [`REDACTOR_UNAVAILABLE_PLACEHOLDER`] rather than passing raw unredacted text through.
 #[must_use]

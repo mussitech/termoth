@@ -22,7 +22,9 @@ use termoth_ui::{
 };
 
 use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
-use crate::chrome::footer::{DaemonConnectionState, FooterActions, FooterModel, render_footer};
+use crate::chrome::footer::{
+    DaemonConnectionState, FooterActions, FooterModel, format_footer_cwd, render_footer,
+};
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
 use crate::chrome::sidebar::{
     SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabItem, render_sidebar,
@@ -30,9 +32,9 @@ use crate::chrome::sidebar::{
 use crate::chrome::split_view::{SplitResizeCallback, SplitViewContext, render_split_node};
 use crate::chrome::titlebar::{TitlebarActions, TitlebarTabItem, render_titlebar};
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, aggregate_cursor_state,
-    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    sanitize_display_text_opt, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, aggregate_cursor_state, collapse_home_prefix,
+    current_home_dir, format_display_path, format_primary_shortcut, is_disallowed_ui_char,
+    pane_status_to_cursor_state, sanitize_display_text_opt, ui_body_font, ui_label_font,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -88,6 +90,7 @@ pub struct WorkspaceView {
     find_bar: FindState,
     font_size: f32,
     default_cwd: PathBuf,
+    home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
@@ -123,6 +126,7 @@ impl WorkspaceView {
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
 
         let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home_dir = current_home_dir();
         let redactor = match Redactor::new() {
             Ok(redactor) => Some(redactor),
             Err(err) => {
@@ -212,6 +216,7 @@ impl WorkspaceView {
             find_bar: FindState::default(),
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
+            home_dir,
             last_reported_sizes: HashMap::new(),
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
@@ -232,6 +237,15 @@ impl WorkspaceView {
 
     fn sanitize(&self, raw: &str) -> String {
         sanitize_display_text_opt(self.redactor.as_ref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
+    }
+
+    fn sanitize_path(&self, raw: &str) -> String {
+        format_display_path(
+            self.redactor.as_ref(),
+            raw,
+            self.home_dir.as_deref(),
+            DEFAULT_MAX_DISPLAY_CHARS,
+        )
     }
 
     fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot) -> SanitizedGitSummary {
@@ -276,7 +290,7 @@ impl WorkspaceView {
                     .insert(watch_keys, canonical_worktree_root, *snapshot);
             }
             GitUiEvent::Error { path, message } => {
-                let safe_path = self.sanitize(&path.to_string_lossy());
+                let safe_path = self.sanitize_path(&path.to_string_lossy());
                 let safe_message = self.sanitize(&message);
                 tracing::debug!(
                     path = %safe_path,
@@ -627,8 +641,8 @@ impl WorkspaceView {
                     .title
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .map(|s| self.sanitize(s))
-                    .unwrap_or_else(|| folder_display_name(&pane_cwd));
+                    .map(|s| self.sanitize_path(s))
+                    .unwrap_or_else(|| folder_display_name(&pane_cwd, self.home_dir.as_deref()));
 
                 if let Some(existing_project_id) = self.find_project_by_path(&pane_cwd) {
                     let tab_id = self.alloc_tab_id();
@@ -638,7 +652,7 @@ impl WorkspaceView {
                 } else {
                     let project_id = self.alloc_project_id();
                     let tab_id = self.alloc_tab_id();
-                    let project_name = folder_display_name(&pane_cwd);
+                    let project_name = folder_display_name(&pane_cwd, self.home_dir.as_deref());
                     let _ = self.workspace.add_project(
                         project_id,
                         project_name,
@@ -728,7 +742,7 @@ impl WorkspaceView {
             SpawnPurpose::Initial => {
                 let project_id = self.alloc_project_id();
                 let tab_id = self.alloc_tab_id();
-                let name = folder_display_name(&self.default_cwd);
+                let name = folder_display_name(&self.default_cwd, self.home_dir.as_deref());
                 let _ = self.workspace.add_project(
                     project_id,
                     name.clone(),
@@ -774,7 +788,7 @@ impl WorkspaceView {
                         let _ = self.workspace.add_tab(project_id, tab_id, "shell", pane_id);
                     } else {
                         let project_id = self.alloc_project_id();
-                        let name = folder_display_name(&self.default_cwd);
+                        let name = folder_display_name(&self.default_cwd, self.home_dir.as_deref());
                         let _ = self.workspace.add_project(
                             project_id,
                             name.clone(),
@@ -869,7 +883,7 @@ impl WorkspaceView {
                 if raw.is_empty() {
                     return None;
                 }
-                Some((id, self.sanitize(raw)))
+                Some((id, self.sanitize_path(raw)))
             })
             .collect();
 
@@ -1065,7 +1079,7 @@ impl WorkspaceView {
     fn action_new_workspace(&mut self, cx: &App) {
         let cwd = self.active_cwd();
         let idx = self.workspace.projects().len().saturating_add(1);
-        let base_name = folder_display_name(&cwd);
+        let base_name = folder_display_name(&cwd, self.home_dir.as_deref());
         let name = if self
             .workspace
             .projects()
@@ -1634,7 +1648,7 @@ impl WorkspaceView {
             .iter()
             .map(|tab| TitlebarTabItem {
                 id: tab.id,
-                title: SharedString::from(self.sanitize(&tab.title)),
+                title: SharedString::from(self.sanitize_path(&tab.title)),
                 active: tab.id == project.active_tab,
                 hovered: self.hovered_tab == Some(tab.id),
                 cursor_state: tab.cursor_state,
@@ -1664,7 +1678,7 @@ impl WorkspaceView {
                                 let label = entry
                                     .and_then(|e| e.title.as_deref())
                                     .filter(|s| !s.trim().is_empty())
-                                    .map(|s| self.sanitize(s))
+                                    .map(|s| self.sanitize_path(s))
                                     .unwrap_or_else(|| pane_id.to_string());
                                 SidebarPaneItem {
                                     id: pane_id,
@@ -1679,7 +1693,7 @@ impl WorkspaceView {
 
                         SidebarTabItem {
                             id: tab.id,
-                            title: SharedString::from(self.sanitize(&tab.title)),
+                            title: SharedString::from(self.sanitize_path(&tab.title)),
                             active: tab.id == project.active_tab,
                             cursor_state: tab.cursor_state,
                             panes,
@@ -1689,7 +1703,7 @@ impl WorkspaceView {
 
                 SidebarProjectItem {
                     id: project.id,
-                    name: SharedString::from(self.sanitize(&project.name)),
+                    name: SharedString::from(self.sanitize_path(&project.name)),
                     active: is_active_project,
                     git,
                     tabs,
@@ -1700,7 +1714,11 @@ impl WorkspaceView {
 
     fn build_footer_model(&self, cx: &App) -> FooterModel {
         let cwd = self.active_cwd();
-        let cwd_display = SharedString::from(self.sanitize(&cwd.to_string_lossy()));
+        let cwd_display = format_footer_cwd(
+            self.redactor.as_ref(),
+            &cwd.to_string_lossy(),
+            self.home_dir.as_deref(),
+        );
         let git = self.git_snapshot_for_path(&cwd);
 
         let (cols, rows, pane_status) = match self
@@ -2387,7 +2405,10 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
     }
 }
 
-fn folder_display_name(path: &Path) -> String {
+fn folder_display_name(path: &Path, home: Option<&str>) -> String {
+    if collapse_home_prefix(&path.to_string_lossy(), home) == "~" {
+        return "~".to_owned();
+    }
     path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())

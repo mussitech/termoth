@@ -977,12 +977,32 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
         }
     }
 
-    let explicit_term = config
-        .env
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("TERM"));
-    if !explicit_term && cmd.get_env("TERM").is_none() {
-        cmd.env("TERM", "xterm-256color");
+    let has_explicit_env = |name: &str| {
+        config.env.iter().any(|(k, _)| {
+            #[cfg(windows)]
+            {
+                k.eq_ignore_ascii_case(name)
+            }
+            #[cfg(not(windows))]
+            {
+                k == name
+            }
+        })
+    };
+
+    // Unconditionally advertise Termoth's VT capabilities instead of inheriting a parent
+    // `TERM=dumb` or foreign `TERM_PROGRAM`, unless explicitly overridden in `PtyConfig::env`.
+    for (key, value) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "Termoth"),
+    ] {
+        if !has_explicit_env(key) {
+            cmd.env(key, value);
+        }
+    }
+    if !has_explicit_env("TERM_PROGRAM") && !has_explicit_env("TERM_PROGRAM_VERSION") {
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     }
 
     // Apply explicit overrides last so caller-provided values are always honored.

@@ -44,11 +44,30 @@ const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = Typography::DEFAULT.terminal_default.l
 const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
 const MAX_TERMINAL_FONT_SIZE: f32 = 48.0;
 
-const GRID_PAD_LEFT: f32 = 8.0;
-const GRID_PAD_RIGHT: f32 = 6.0;
-const GRID_PAD_TOP: f32 = 4.0;
-const GRID_PAD_BOTTOM: f32 = 4.0;
-const RAIL_LEFT_INSET: f32 = 2.0;
+/// Horizontal inner padding in logical pixels on each side of the terminal grid.
+pub const CANVAS_PADDING_X: f32 = 14.0;
+
+/// Vertical inner padding in logical pixels on the top and bottom of the terminal grid.
+pub const CANVAS_PADDING_Y: f32 = 10.0;
+
+const RAIL_LEFT_INSET: f32 = 4.0;
+
+fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        bounds.origin.x + px(CANVAS_PADDING_X),
+        bounds.origin.y + px(CANVAS_PADDING_Y),
+    )
+}
+
+fn grid_size(bounds: Bounds<Pixels>) -> Size<Pixels> {
+    let avail_w = (bounds.size.width.as_f32() - CANVAS_PADDING_X * 2.0).max(0.0);
+    let avail_h = (bounds.size.height.as_f32() - CANVAS_PADDING_Y * 2.0).max(0.0);
+    size(px(avail_w), px(avail_h))
+}
+
+fn grid_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(grid_origin(bounds), grid_size(bounds))
+}
 
 const MAX_SCROLL_LINES_PER_EVENT: i32 = 256;
 const MAX_SCROLL_LINES_F32: f32 = MAX_SCROLL_LINES_PER_EVENT as f32;
@@ -547,8 +566,9 @@ impl TerminalCanvas {
             return None;
         }
 
-        let rel_x = (pos_x - (bounds.origin.x.as_f32() + GRID_PAD_LEFT)).max(0.0);
-        let rel_y = (pos_y - (bounds.origin.y.as_f32() + GRID_PAD_TOP)).max(0.0);
+        let origin = grid_origin(bounds);
+        let rel_x = (pos_x - origin.x.as_f32()).max(0.0);
+        let rel_y = (pos_y - origin.y.as_f32()).max(0.0);
         if !rel_x.is_finite() || !rel_y.is_finite() {
             return None;
         }
@@ -558,6 +578,45 @@ impl TerminalCanvas {
         let col = ((rel_x / cell_w).floor() as u32).min(u32::from(max_col)) as u16;
         let row = ((rel_y / cell_h).floor() as u32).min(u32::from(max_row)) as u16;
         Some(GridPoint::new(row, col))
+    }
+
+    /// Maps `position` to an exact grid cell only when strictly inside the padded inner cell grid
+    /// (returns `None` inside the canvas padding gutter or beyond rendered rows/columns).
+    fn point_in_grid(&self, position: Point<Pixels>) -> Option<GridPoint> {
+        let bounds = self.last_bounds?;
+        let cell_w = self.last_cell_size.width.as_f32();
+        let cell_h = self.last_cell_size.height.as_f32();
+        let pos_x = position.x.as_f32();
+        let pos_y = position.y.as_f32();
+        if !cell_w.is_finite()
+            || !cell_h.is_finite()
+            || !pos_x.is_finite()
+            || !pos_y.is_finite()
+            || cell_w < 1.0
+            || cell_h < 1.0
+        {
+            return None;
+        }
+
+        let inner = grid_bounds(bounds);
+        let rel_x = pos_x - inner.origin.x.as_f32();
+        let rel_y = pos_y - inner.origin.y.as_f32();
+        if !rel_x.is_finite()
+            || !rel_y.is_finite()
+            || rel_x < 0.0
+            || rel_y < 0.0
+            || rel_x >= inner.size.width.as_f32()
+            || rel_y >= inner.size.height.as_f32()
+        {
+            return None;
+        }
+
+        let col = (rel_x / cell_w).floor() as u32;
+        let row = (rel_y / cell_h).floor() as u32;
+        if col >= u32::from(self.viewport.cols()) || row >= u32::from(self.viewport.rows()) {
+            return None;
+        }
+        Some(GridPoint::new(row as u16, col as u16))
     }
 
     fn handle_key_down(
@@ -623,19 +682,21 @@ impl TerminalCanvas {
             cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
         }
 
-        let Some(grid_pt) = self.point_to_grid(event.position) else {
-            return;
-        };
-
-        // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink without starting text selection.
+        // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink only when clicking directly on the cell
+        // (never from the empty canvas padding gutter), without starting text selection.
         if (event.modifiers.platform || event.modifiers.control)
-            && let Some(uri) = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col)
+            && let Some(link_pt) = self.point_in_grid(event.position)
+            && let Some(uri) = hyperlink_at(&self.viewport, link_pt.row, link_pt.col)
         {
             self.selection_dragging = false;
             cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
             cx.stop_propagation();
             return;
         }
+
+        let Some(grid_pt) = self.point_to_grid(event.position) else {
+            return;
+        };
 
         match event.click_count {
             0 | 1 => {
@@ -677,16 +738,11 @@ impl TerminalCanvas {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(grid_pt) = self.point_to_grid(event.position) else {
-            if self.hovered_hyperlink.take().is_some() {
-                cx.notify();
-            }
-            return;
-        };
-
         let mut dirty = false;
 
-        let next_link = hyperlink_at(&self.viewport, grid_pt.row, grid_pt.col);
+        let next_link = self
+            .point_in_grid(event.position)
+            .and_then(|pt| hyperlink_at(&self.viewport, pt.row, pt.col));
         if self.hovered_hyperlink != next_link {
             self.hovered_hyperlink = next_link;
             dirty = true;
@@ -695,50 +751,52 @@ impl TerminalCanvas {
         if self.selection_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.selection_dragging = false;
-            } else if let Some(mut sel) = self.selection {
-                match sel.mode {
-                    SelectionMode::Normal => {
-                        sel.head = grid_pt;
-                    }
-                    SelectionMode::Word => {
-                        let target_span =
-                            TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
-                        let anchor_span = self
-                            .drag_anchor_word_span
-                            .unwrap_or_else(|| sel.normalized());
-                        if target_span.0 >= anchor_span.0 {
-                            sel.anchor = anchor_span.0;
-                            sel.head = target_span.1;
-                        } else {
-                            sel.anchor = anchor_span.1;
-                            sel.head = target_span.0;
+            } else if let Some(grid_pt) = self.point_to_grid(event.position) {
+                if let Some(mut sel) = self.selection {
+                    match sel.mode {
+                        SelectionMode::Normal => {
+                            sel.head = grid_pt;
+                        }
+                        SelectionMode::Word => {
+                            let target_span =
+                                TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
+                            let anchor_span = self
+                                .drag_anchor_word_span
+                                .unwrap_or_else(|| sel.normalized());
+                            if target_span.0 >= anchor_span.0 {
+                                sel.anchor = anchor_span.0;
+                                sel.head = target_span.1;
+                            } else {
+                                sel.anchor = anchor_span.1;
+                                sel.head = target_span.0;
+                            }
+                        }
+                        SelectionMode::Line => {
+                            let anchor_row = self.drag_anchor.map_or(sel.anchor.row, |pt| pt.row);
+                            let max_col = self.viewport.cols().saturating_sub(1);
+                            if grid_pt.row >= anchor_row {
+                                sel.anchor = GridPoint::new(anchor_row, 0);
+                                sel.head = GridPoint::new(grid_pt.row, max_col);
+                            } else {
+                                sel.anchor = GridPoint::new(anchor_row, max_col);
+                                sel.head = GridPoint::new(grid_pt.row, 0);
+                            }
                         }
                     }
-                    SelectionMode::Line => {
-                        let anchor_row = self.drag_anchor.map_or(sel.anchor.row, |pt| pt.row);
-                        let max_col = self.viewport.cols().saturating_sub(1);
-                        if grid_pt.row >= anchor_row {
-                            sel.anchor = GridPoint::new(anchor_row, 0);
-                            sel.head = GridPoint::new(grid_pt.row, max_col);
-                        } else {
-                            sel.anchor = GridPoint::new(anchor_row, max_col);
-                            sel.head = GridPoint::new(grid_pt.row, 0);
-                        }
+                    if self.selection != Some(sel) {
+                        self.selection = Some(sel);
+                        dirty = true;
                     }
-                }
-                if self.selection != Some(sel) {
-                    self.selection = Some(sel);
+                } else if let Some(anchor) = self.drag_anchor
+                    && grid_pt != anchor
+                {
+                    self.selection = Some(TerminalSelection::new(
+                        anchor,
+                        grid_pt,
+                        SelectionMode::Normal,
+                    ));
                     dirty = true;
                 }
-            } else if let Some(anchor) = self.drag_anchor
-                && grid_pt != anchor
-            {
-                self.selection = Some(TerminalSelection::new(
-                    anchor,
-                    grid_pt,
-                    SelectionMode::Normal,
-                ));
-                dirty = true;
             }
         }
 
@@ -932,10 +990,9 @@ impl EntityInputHandler for TerminalCanvas {
         } else {
             cursor.col
         };
-        let x =
-            element_bounds.origin.x + px(GRID_PAD_LEFT + f32::from(cursor_col) * cell_w.as_f32());
-        let y =
-            element_bounds.origin.y + px(GRID_PAD_TOP + f32::from(cursor.row) * cell_h.as_f32());
+        let origin = grid_origin(element_bounds);
+        let x = origin.x + px(f32::from(cursor_col) * cell_w.as_f32());
+        let y = origin.y + px(f32::from(cursor.row) * cell_h.as_f32());
         let width_cells = self
             .ime_marked_text
             .as_deref()
@@ -1136,10 +1193,7 @@ impl Element for TerminalGridElement {
 
         let metrics = GridPaintMetrics {
             canvas_bounds: bounds,
-            grid_origin: point(
-                bounds.origin.x + px(GRID_PAD_LEFT),
-                bounds.origin.y + px(GRID_PAD_TOP),
-            ),
+            grid_origin: grid_origin(bounds),
             cell_w: prepaint.cell_size.width,
             line_h: prepaint.cell_size.height,
             font_size: prepaint.font_size,
@@ -1320,8 +1374,9 @@ fn compute_terminal_size(bounds: Bounds<Pixels>, cell_size: Size<Pixels>) -> Opt
         return None;
     }
 
-    let grid_w = (raw_w - GRID_PAD_LEFT - GRID_PAD_RIGHT).max(0.0);
-    let grid_h = (raw_h - GRID_PAD_TOP - GRID_PAD_BOTTOM).max(0.0);
+    let available = grid_size(bounds);
+    let grid_w = available.width.as_f32();
+    let grid_h = available.height.as_f32();
     if !grid_w.is_finite() || !grid_h.is_finite() || grid_w < cell_w || grid_h < cell_h {
         return None;
     }
@@ -1406,7 +1461,7 @@ fn compute_kitty_call(
     }
 
     let dest_bounds = Bounds::new(point(dest_x, dest_y), size(dest_w, dest_h));
-    let clip_bounds = dest_bounds.intersect(&metrics.canvas_bounds);
+    let clip_bounds = dest_bounds.intersect(&grid_bounds(metrics.canvas_bounds));
     if clip_bounds.size.width <= Pixels::ZERO || clip_bounds.size.height <= Pixels::ZERO {
         return None;
     }
