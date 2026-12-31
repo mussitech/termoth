@@ -8,10 +8,14 @@
 //! - Non-blocking cross-platform shell discovery ([`discover_shells`], [`default_shell`]).
 //! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
 
+#![deny(unsafe_code)]
+
 mod error;
 mod queue;
 mod session;
 mod shell;
+// Minimal OS process-control and interruptible PTY reader `unsafe` is strictly confined to `sys.rs`.
+#[allow(unsafe_code)]
 mod sys;
 mod types;
 

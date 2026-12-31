@@ -99,6 +99,10 @@ fn read_until_contains(
 
 #[test]
 fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Error>> {
+    if std::env::var_os("TERMOTH_ENV_SCRUB_CHILD_MODE").is_some() {
+        return verify_inherited_claude_env_scrubbing_inside_pty();
+    }
+
     // 1. Cross-platform shell discovery contract.
     let shells = discover_shells();
     assert!(
@@ -125,6 +129,45 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
     ));
     assert!(is_scrubbed_nested_agent_env_key("CLAUDECODE"));
     assert!(!is_scrubbed_nested_agent_env_key("TERMOTH_EXPLICIT_PROBE"));
+
+    // Reject NUL bytes and '=' in env keys/values before spawn.
+    for invalid_env in [
+        ("BAD=KEY", "ok"),
+        ("BAD\0KEY", "ok"),
+        ("OK_KEY", "bad\0val"),
+        ("", "ok"),
+    ] {
+        let bad_cfg = PtyConfig {
+            env: vec![(invalid_env.0.to_owned(), invalid_env.1.to_owned())],
+            ..PtyConfig::default()
+        };
+        assert!(matches!(
+            bad_cfg.validate(),
+            Err(PtyError::InvalidConfig(_))
+        ));
+    }
+
+    // End-to-end inherited `CLAUDE_CODE_CHILD_SESSION` / `CLAUDECODE` / `CLAUDE_CODE_*`
+    // env scrubbing in a real spawned child process (race-free via subprocess re-exec).
+    let exe = std::env::current_exe()?;
+    let scrub_out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "pty_roundtrip_utf8_resize_and_exit_status_contract",
+            "--test-threads=1",
+        ])
+        .env("TERMOTH_ENV_SCRUB_CHILD_MODE", "1")
+        .env("CLAUDE_CODE_CHILD_SESSION", "leaked_parent_session_val")
+        .env("CLAUDECODE", "leaked_parent_claudecode_val")
+        .env("CLAUDE_CODE_CUSTOM_NESTED", "leaked_parent_custom_val")
+        .env("TERMOTH_KEEP_INHERITED", "kept_parent_val")
+        .output()?;
+    assert!(
+        scrub_out.status.success(),
+        "end-to-end inherited env scrubbing subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&scrub_out.stdout),
+        String::from_utf8_lossy(&scrub_out.stderr),
+    );
 
     // 3. Interactive PTY spawn -> UTF-8 input/output roundtrip -> explicit env override ->
     //    resize -> clean exit code 0 contract.
@@ -239,6 +282,114 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
     assert_eq!(reaped_nz.code, Some(42));
     assert_eq!(nz_session.state(), PtyState::Reaped);
 
+    Ok(())
+}
+
+fn verify_inherited_claude_env_scrubbing_inside_pty() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        std::env::var("CLAUDE_CODE_CHILD_SESSION").as_deref(),
+        Ok("leaked_parent_session_val")
+    );
+    assert_eq!(
+        std::env::var("CLAUDECODE").as_deref(),
+        Ok("leaked_parent_claudecode_val")
+    );
+    assert_eq!(
+        std::env::var("CLAUDE_CODE_CUSTOM_NESTED").as_deref(),
+        Ok("leaked_parent_custom_val")
+    );
+
+    let mut cfg = PtyConfig {
+        clear_inherited_claude_env: true,
+        ..PtyConfig::default()
+    };
+
+    #[cfg(unix)]
+    {
+        cfg.program = Some("/bin/sh".to_owned());
+        cfg.args = vec![
+            "-c".to_owned(),
+            concat!(
+                r#"[ -z "${CLAUDE_CODE_CHILD_SESSION+x}" ] && echo SCRUB_CCS_OK || echo LEAK_CCS; "#,
+                r#"[ -z "${CLAUDECODE+x}" ] && echo SCRUB_CC_OK || echo LEAK_CC; "#,
+                r#"[ -z "${CLAUDE_CODE_CUSTOM_NESTED+x}" ] && echo SCRUB_CUSTOM_OK || echo LEAK_CUSTOM; "#,
+                r#"printf 'SCRUB_KEEP=%s\n' "$TERMOTH_KEEP_INHERITED""#,
+            )
+            .to_owned(),
+        ];
+    }
+    #[cfg(windows)]
+    {
+        cfg.program = Some("cmd.exe".to_owned());
+        cfg.args = vec![
+            "/Q".to_owned(),
+            "/C".to_owned(),
+            concat!(
+                "(if defined CLAUDE_CODE_CHILD_SESSION (echo LEAK_CCS) else (echo SCRUB_CCS_OK)) & ",
+                "(if defined CLAUDECODE (echo LEAK_CC) else (echo SCRUB_CC_OK)) & ",
+                "(if defined CLAUDE_CODE_CUSTOM_NESTED (echo LEAK_CUSTOM) else (echo SCRUB_CUSTOM_OK)) & ",
+                "echo SCRUB_KEEP=%TERMOTH_KEEP_INHERITED%",
+            )
+            .to_owned(),
+        ];
+    }
+
+    let session = PtySession::spawn(cfg)?;
+    let mut captured = Vec::new();
+    let stripped = read_until_contains(
+        &session,
+        &mut captured,
+        "SCRUB_KEEP=kept_parent_val",
+        Duration::from_secs(10),
+    )?;
+    let _ = session.close()?;
+
+    assert!(
+        stripped.contains("SCRUB_CCS_OK"),
+        "CLAUDE_CODE_CHILD_SESSION was not scrubbed (output: {stripped:?})"
+    );
+    assert!(
+        stripped.contains("SCRUB_CC_OK"),
+        "CLAUDECODE was not scrubbed (output: {stripped:?})"
+    );
+    assert!(
+        stripped.contains("SCRUB_CUSTOM_OK"),
+        "CLAUDE_CODE_* dynamic env was not scrubbed (output: {stripped:?})"
+    );
+    assert!(!stripped.contains("LEAK_CCS"));
+    assert!(!stripped.contains("LEAK_CC"));
+    assert!(!stripped.contains("LEAK_CUSTOM"));
+    assert!(!stripped.contains("leaked_parent_"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_unix_grandchild_holding_slave_does_not_hang_close() -> Result<(), Box<dyn Error>> {
+    let cfg = PtyConfig {
+        program: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), "sleep 30 & exit 0".to_owned()],
+        grace_period_ms: 200,
+        ..PtyConfig::default()
+    };
+
+    let session = PtySession::spawn(cfg)?;
+    let exit_status = session
+        .wait_timeout(Duration::from_secs(5))?
+        .ok_or("parent shell did not exit within 5s")?;
+    assert_eq!(exit_status, ExitStatus::exited(0));
+
+    let started = Instant::now();
+    let closed_status = session.close()?;
+    let elapsed = started.elapsed();
+
+    assert_eq!(closed_status, ExitStatus::exited(0));
+    assert_eq!(session.state(), PtyState::Reaped);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "close() hung waiting on orphaned grandchild holding slave PTY (took {elapsed:?})"
+    );
     Ok(())
 }
 
@@ -393,7 +544,7 @@ fn pty_bounded_backpressure_watermark_contract() -> Result<(), Box<dyn Error>> {
             cfg.program = Some("/bin/sh".to_owned());
             cfg.args = vec![
                 "-c".to_owned(),
-                "i=0; while [ $i -lt 1500 ]; do printf 'BP_LINE_%04d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' $i; i=$((i+1)); done; printf 'BP_DONE_SENTINEL\\n'"
+                "stty -echo 2>/dev/null; i=0; while [ $i -lt 1500 ]; do printf 'BP_LINE_%04d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' $i; i=$((i+1)); done; printf 'BP_DONE_SENTINEL\\n'"
                     .to_owned(),
             ];
         }
@@ -427,7 +578,7 @@ fn pty_bounded_backpressure_watermark_contract() -> Result<(), Box<dyn Error>> {
 
         // Writer operations must remain unblocked while output reading is paused.
         writer.resize(PtySize::new(96, 28))?;
-        writer.write_all(b"")?;
+        writer.write_all(b"ping")?;
 
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut raw = Vec::new();

@@ -295,7 +295,9 @@ jobs:
           trap 'rm -rf "$tmp_dir"' EXIT
           curl --proto '=https' --tlsv1.2 -fsSL "$VT_WIN_X64_URL" -o "$tmp_dir/win.zip"
           echo "${VT_WIN_X64_SHA256}  $tmp_dir/win.zip" | sha256sum -c -
-          unzip -q "$tmp_dir/win.zip" -d "$tmp_dir/unpack"
+          mkdir -p "$tmp_dir/unpack"
+          sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
+          "$sysroot/System32/tar.exe" -xf "$(cygpath -w "$tmp_dir/win.zip")" -C "$(cygpath -w "$tmp_dir/unpack")"
           rm -rf "$vt_dir"
           mkdir -p "$vt_dir"
           cp -r "$tmp_dir/unpack/ghostty-vt-${VT_VERSION}-x86_64-windows-gnu/." "$vt_dir/"
@@ -311,6 +313,16 @@ jobs:
           vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-windows-gnu"
           echo "TERMOTH_VT_PREBUILT_DIR=$(cygpath -w "$vt_dir")" >> "$GITHUB_ENV"
           cygpath -w "$vt_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Stage and verify ConPTY side-by-side binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          conpty_stage="$(cygpath -u "$RUNNER_TEMP")/conpty-stage"
+          cargo --locked xtask stage-conpty --arch x64 --out-dir "$(cygpath -w "$conpty_stage")"
+          test -f "$conpty_stage/conpty.dll"
+          test -f "$conpty_stage/OpenConsole.exe"
+          cargo --locked xtask stage-conpty --arch x64 --out-dir "$(cygpath -w "$conpty_stage")"
 
       - name: Run workspace tests
         run: cargo test --workspace --locked

@@ -208,15 +208,37 @@ impl Default for PtyConfig {
 }
 
 impl PtyConfig {
-    /// Validates sizes, program string, and backpressure watermarks.
+    /// Validates sizes, program string, environment entries, and backpressure watermarks.
     pub fn validate(&self) -> Result<(), PtyError> {
         self.size.validate()?;
-        if let Some(program) = &self.program
-            && program.trim().is_empty()
-        {
-            return Err(PtyError::InvalidConfig(
-                "program path cannot be empty or whitespace".to_owned(),
-            ));
+        if let Some(program) = &self.program {
+            if program.trim().is_empty() {
+                return Err(PtyError::InvalidConfig(
+                    "program path cannot be empty or whitespace".to_owned(),
+                ));
+            }
+            if program.contains('\0') {
+                return Err(PtyError::InvalidConfig(
+                    "program path cannot contain NUL bytes".to_owned(),
+                ));
+            }
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() {
+                return Err(PtyError::InvalidConfig(
+                    "environment variable key cannot be empty".to_owned(),
+                ));
+            }
+            if key.contains('\0') || key.contains('=') {
+                return Err(PtyError::InvalidConfig(
+                    "environment variable key cannot contain NUL or '='".to_owned(),
+                ));
+            }
+            if value.contains('\0') {
+                return Err(PtyError::InvalidConfig(format!(
+                    "environment variable '{key}' value cannot contain NUL"
+                )));
+            }
         }
         if self.high_water_bytes == 0 {
             return Err(PtyError::InvalidConfig(
@@ -264,12 +286,16 @@ impl fmt::Debug for PtyConfig {
     }
 }
 
+pub(crate) fn is_scrubbed_nested_agent_env_key_bytes(key: &[u8]) -> bool {
+    key.eq_ignore_ascii_case(b"CLAUDECODE")
+        || key
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"CLAUDE_CODE_"))
+}
+
 /// Returns `true` if `key` is an inherited nested agent session variable that should be
 /// scrubbed when [`PtyConfig::clear_inherited_claude_env`] is enabled.
 #[must_use]
 pub fn is_scrubbed_nested_agent_env_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("CLAUDECODE")
-        || key
-            .get(..12)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CLAUDE_CODE_"))
+    is_scrubbed_nested_agent_env_key_bytes(key.as_bytes())
 }

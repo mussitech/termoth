@@ -51,19 +51,18 @@ pub struct BoundedOutputQueue {
 
 impl fmt::Debug for BoundedOutputQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let stats = self.stats();
         let inner = lock_unpoisoned(&self.inner);
         f.debug_struct("BoundedOutputQueue")
-            .field("buffered_bytes", &stats.buffered_bytes)
-            .field("high_water_bytes", &stats.high_water_bytes)
-            .field("low_water_bytes", &stats.low_water_bytes)
-            .field("paused", &stats.paused)
-            .field("pause_events", &stats.pause_events)
+            .field("buffered_bytes", &inner.buffered_bytes)
+            .field("high_water_bytes", &inner.high_water_bytes)
+            .field("low_water_bytes", &inner.low_water_bytes)
+            .field("paused", &inner.paused)
+            .field("pause_events", &inner.pause_events)
             .field("draining", &inner.draining)
             .field("eof", &inner.eof)
             .field(
                 "discarded_during_drain_bytes",
-                &stats.discarded_during_drain_bytes,
+                &inner.discarded_during_drain_bytes,
             )
             .finish()
     }
@@ -117,7 +116,7 @@ impl BoundedOutputQueue {
     /// paused state if `buffered_bytes >= high_water_bytes`.
     /// In drain mode, never blocks: buffers up to `high_water_bytes` and discards overflow so
     /// the OS output pipe keeps draining freely.
-    pub fn push(&self, chunk: Vec<u8>) {
+    pub fn push(&self, mut chunk: Vec<u8>) {
         if chunk.is_empty() {
             return;
         }
@@ -134,15 +133,35 @@ impl BoundedOutputQueue {
             }
         }
 
+        let chunk_len = chunk.len();
         if inner.draining && inner.buffered_bytes >= inner.high_water_bytes {
             inner.discarded_during_drain_bytes = inner
                 .discarded_during_drain_bytes
-                .saturating_add(chunk.len() as u64);
+                .saturating_add(chunk_len as u64);
             return;
         }
 
-        inner.buffered_bytes = inner.buffered_bytes.saturating_add(chunk.len());
-        inner.chunks.push_back(chunk);
+        // Coalesce small consecutive chunks so 1-byte drips cannot amplify per-Vec heap
+        // overhead beyond a tiny fraction of `high_water_bytes`.
+        let coalesce_cap = (inner.high_water_bytes / 8)
+            .clamp(64, 1024)
+            .min(inner.high_water_bytes);
+        let coalesced = if let Some(back) = inner.chunks.back_mut()
+            && back.len().saturating_add(chunk_len) <= coalesce_cap
+        {
+            back.extend_from_slice(&chunk);
+            true
+        } else {
+            false
+        };
+        if !coalesced {
+            if chunk.capacity() > chunk_len.saturating_mul(2) && chunk.capacity() > 64 {
+                chunk.shrink_to_fit();
+            }
+            inner.chunks.push_back(chunk);
+        }
+
+        inner.buffered_bytes = inner.buffered_bytes.saturating_add(chunk_len);
         if !inner.draining && inner.buffered_bytes >= inner.high_water_bytes && !inner.paused {
             inner.paused = true;
             inner.pause_events = inner.pause_events.saturating_add(1);
@@ -159,6 +178,9 @@ impl BoundedOutputQueue {
     }
 
     /// Waits up to `timeout` for the next queued chunk or EOF.
+    ///
+    /// Durations that overflow [`Instant`] (such as [`Duration::MAX`]) are treated as an
+    /// unbounded wait.
     #[must_use]
     pub fn pop_timeout(&self, timeout: Duration) -> PtyRead {
         let deadline = Instant::now().checked_add(timeout);
@@ -170,18 +192,23 @@ impl BoundedOutputQueue {
                 ready => return ready,
             }
 
-            let Some(remaining) = deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
-            else {
-                return PtyRead::WouldBlock;
-            };
-            if remaining.is_zero() {
-                return PtyRead::WouldBlock;
-            }
+            match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return PtyRead::WouldBlock;
+                    }
 
-            let (guard, timed_out) = wait_timeout_unpoisoned(&self.not_empty, inner, remaining);
-            inner = guard;
-            if timed_out {
-                return self.pop_locked(&mut inner);
+                    let (guard, timed_out) =
+                        wait_timeout_unpoisoned(&self.not_empty, inner, remaining);
+                    inner = guard;
+                    if timed_out {
+                        return self.pop_locked(&mut inner);
+                    }
+                }
+                None => {
+                    inner = wait_unpoisoned(&self.not_empty, inner);
+                }
             }
         }
     }
@@ -253,6 +280,9 @@ impl BoundedOutputQueue {
     /// Waits on a condition variable until the producer enters the backpressure-paused state
     /// (or until `timeout` expires / EOF or drain mode occurs).
     ///
+    /// Durations that overflow [`Instant`] (such as [`Duration::MAX`]) are treated as an
+    /// unbounded wait.
+    ///
     /// Returns `true` if the queue is paused.
     #[must_use]
     pub fn wait_until_paused(&self, timeout: Duration) -> bool {
@@ -266,17 +296,22 @@ impl BoundedOutputQueue {
             if inner.eof || inner.draining {
                 return false;
             }
-            let Some(remaining) = deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
-            else {
-                return inner.paused;
-            };
-            if remaining.is_zero() {
-                return inner.paused;
-            }
-            let (guard, timed_out) = wait_timeout_unpoisoned(&self.state_changed, inner, remaining);
-            inner = guard;
-            if timed_out {
-                return inner.paused;
+            match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return inner.paused;
+                    }
+                    let (guard, timed_out) =
+                        wait_timeout_unpoisoned(&self.state_changed, inner, remaining);
+                    inner = guard;
+                    if timed_out {
+                        return inner.paused;
+                    }
+                }
+                None => {
+                    inner = wait_unpoisoned(&self.state_changed, inner);
+                }
             }
         }
     }
@@ -290,6 +325,35 @@ impl BoundedOutputQueue {
         }
         let (guard, _) = wait_timeout_unpoisoned(&self.state_changed, inner, timeout);
         guard.eof
+    }
+
+    /// Waits on the state condition variable until EOF is marked or `timeout` elapses,
+    /// handling spurious wakeups and `Duration::MAX` cleanly.
+    pub(crate) fn wait_for_eof_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut inner = lock_unpoisoned(&self.inner);
+        loop {
+            if inner.eof {
+                return true;
+            }
+            match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return inner.eof;
+                    }
+                    let (guard, timed_out) =
+                        wait_timeout_unpoisoned(&self.state_changed, inner, remaining);
+                    inner = guard;
+                    if timed_out {
+                        return inner.eof;
+                    }
+                }
+                None => {
+                    inner = wait_unpoisoned(&self.state_changed, inner);
+                }
+            }
+        }
     }
 
     fn pop_locked(&self, inner: &mut QueueInner) -> PtyRead {

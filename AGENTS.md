@@ -11,6 +11,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-protocol`: Binary IPC frame headers, lane routing, versioned `Envelope<T>`, and message schemas (`ClientMessage`, `DaemonMessage`, `CtlRequest`, `CtlResponse`). `#![forbid(unsafe_code)]`. Enforce `MAGIC`, `PROTOCOL_MAJOR`, and `MAX_FRAME_BYTES` (16 MiB) before allocating payload buffers.
 - `crates/termoth-vt-sys`: Low-level FFI bindings to `libghostty-vt` with SHA-256 verified artifacts.
 - `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
+- `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
 - `xtask`: Workspace build/check automation.
 
 Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.
@@ -32,7 +33,7 @@ Public contracts are additive: add optional fields or new variants rather than b
   - `clippy.dbg_macro = "deny"`
   - `clippy.todo = "deny"`
   - `clippy.unimplemented = "deny"`
-- **No `unsafe` outside FFI:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys` and `termoth-vt` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
+- **No `unsafe` outside FFI and isolated OS process control:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys`, `termoth-vt`, and `crates/termoth-pty/src/sys.rs` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
 - **No panic paths in production code:** Parse and return typed `thiserror` errors instead of calling `unwrap`, `expect`, or unchecked indexing.
 
 ## 4. Essential Testing Discipline

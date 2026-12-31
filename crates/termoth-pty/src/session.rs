@@ -3,20 +3,28 @@ use crate::queue::{BoundedOutputQueue, PtyRead, lock_unpoisoned, wait_unpoisoned
 use crate::shell::default_shell;
 #[cfg(unix)]
 use crate::sys;
+#[cfg(unix)]
+use crate::sys::unix_reader::{UnixPtyReader, UnixReaderWakeup};
 #[cfg(windows)]
 use crate::sys::win::WindowsJobObject;
-use crate::types::{
-    BackpressureStats, ExitStatus, PtyConfig, PtySize, PtyState, is_scrubbed_nested_agent_env_key,
-};
+#[cfg(not(unix))]
+use crate::types::is_scrubbed_nested_agent_env_key;
+#[cfg(unix)]
+use crate::types::is_scrubbed_nested_agent_env_key_bytes;
+use crate::types::{BackpressureStats, ExitStatus, PtyConfig, PtySize, PtyState};
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const CONPTY_STARTUP_SCAN_LIMIT: usize = 1024;
 #[cfg(windows)]
 const CONPTY_STARTUP_DSR_QUERY: &[u8] = b"\x1b[6n";
 #[cfg(windows)]
@@ -28,29 +36,181 @@ struct StateInner {
     reaped: bool,
 }
 
+struct ChildSlot {
+    handle: Option<Box<dyn Child + Send + Sync>>,
+    /// Once `true`, the child has been reaped (`try_wait() == Ok(Some(_))`), wait failed
+    /// (`try_wait() == Err(_)`), or teardown took ownership. Once disarmed, we must never signal
+    /// `self.pid` or its process group again to prevent Unix PID-reuse kill races.
+    signaling_disarmed: bool,
+}
+
+enum PtyReaderStream {
+    #[cfg(unix)]
+    Unix(UnixPtyReader),
+    Generic(Box<dyn Read + Send>),
+}
+
+/// Shared state across [`PtySession`], [`PtyWriter`], and the background reader thread.
+///
+/// Strict lock hierarchy (never invert):
+/// `child` -> `master` -> `job` -> `state`.
+///
+/// `writer` is NEVER locked blocking during teardown or from the reader thread; teardown only
+/// inspects it via `try_lock()` so a caller stalled in `write_all()` can never block signaling
+/// or force-killing the child.
 struct SessionShared {
     state: Mutex<StateInner>,
     reaped_cv: Condvar,
     close_started: AtomicBool,
     soft_close_sent: AtomicBool,
+    writer_closed: AtomicBool,
+    reader_stop: AtomicBool,
     grace_period_ms: u64,
     pid: Option<u32>,
     queue: Arc<BoundedOutputQueue>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    child: Mutex<ChildSlot>,
+    #[cfg(unix)]
+    reader_wakeup: Option<UnixReaderWakeup>,
     #[cfg(windows)]
     job: Mutex<Option<WindowsJobObject>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn default_forced_exit_status() -> ExitStatus {
+    if cfg!(unix) {
+        ExitStatus::signaled("SIGKILL")
+    } else {
+        ExitStatus::exited(1)
+    }
+}
+
+/// Ensures `state.reaped = true` and `reaped_cv.notify_all()` always fire even if teardown
+/// unwinds on a panic, so concurrent callers waiting in `close_with_grace` can never hang.
+struct CloseReapGuard<'a> {
+    shared: &'a SessionShared,
+    completed: bool,
+}
+
+impl Drop for CloseReapGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.shared.writer_closed.store(true, Ordering::Release);
+            self.shared.queue.enter_drain_mode();
+            self.shared.signal_reader_stop();
+            self.shared.queue.mark_eof(None);
+            let mut state = lock_unpoisoned(&self.shared.state);
+            if state.exit_status.is_none() {
+                state.exit_status = Some(default_forced_exit_status());
+            }
+            state.current = PtyState::Reaped;
+            state.reaped = true;
+            self.shared.reaped_cv.notify_all();
+        }
+    }
+}
+
+struct ReaderExitGuard {
+    shared: Arc<SessionShared>,
+    read_error: Option<String>,
+}
+
+impl Drop for ReaderExitGuard {
+    fn drop(&mut self) {
+        self.shared.queue.mark_eof(self.read_error.take());
+    }
+}
+
 impl SessionShared {
+    fn is_closing_or_writer_closed(&self) -> bool {
+        self.close_started.load(Ordering::Acquire) || self.writer_closed.load(Ordering::Acquire)
+    }
+
     fn current_state(&self) -> PtyState {
         lock_unpoisoned(&self.state).current.clone()
     }
 
     fn set_state(&self, next: PtyState) {
-        lock_unpoisoned(&self.state).current = next;
+        let mut state = lock_unpoisoned(&self.state);
+        if !state.reaped {
+            state.current = next;
+        }
+    }
+
+    fn is_signaling_disarmed(&self) -> bool {
+        lock_unpoisoned(&self.child).signaling_disarmed
+    }
+
+    /// Records the first observed exit status without overwriting an earlier one and without
+    /// ever transitioning backwards after `Reaped`.
+    fn record_exit_status(&self, status: ExitStatus) -> ExitStatus {
+        let mut state = lock_unpoisoned(&self.state);
+        let recorded = state
+            .exit_status
+            .get_or_insert_with(|| status.clone())
+            .clone();
+        if !state.reaped && !state.current.is_closing_or_closed() {
+            state.current = PtyState::Exited(recorded.clone());
+        }
+        recorded
+    }
+
+    fn signal_reader_stop(&self) {
+        self.reader_stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(wakeup) = &self.reader_wakeup {
+            wakeup.wake();
+        }
+    }
+
+    fn take_writer_nonblocking(&self) -> Option<Box<dyn Write + Send>> {
+        match self.writer.try_lock() {
+            Ok(mut guard) => guard.take(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn drop_writer_nonblocking(&self) {
+        self.writer_closed.store(true, Ordering::Release);
+        let Some(writer) = self.take_writer_nonblocking() else {
+            return;
+        };
+
+        #[cfg(unix)]
+        {
+            // `portable_pty`'s Unix writer drop writes `\n` + VEOF to the master PTY fd, which
+            // could block if the child stopped reading stdin and filled the input buffer.
+            // Drop off-thread so teardown never stalls before `SIGKILL`.
+            let _ = thread::Builder::new()
+                .name("termoth-pty-writer-drop".to_owned())
+                .spawn(move || drop(writer));
+        }
+
+        #[cfg(not(unix))]
+        {
+            drop(writer);
+        }
+    }
+
+    #[cfg(windows)]
+    fn send_windows_etx_and_drop_writer_nonblocking(&self) {
+        self.writer_closed.store(true, Ordering::Release);
+        let Some(mut writer) = self.take_writer_nonblocking() else {
+            return;
+        };
+
+        // Send Ctrl+C (ETX) off-thread so a full/stalled ConPTY input pipe can never block
+        // `close_with_grace` before Job Object escalation. If thread creation fails, the
+        // closure drops `writer` immediately to close the input pipe.
+        let _ = thread::Builder::new()
+            .name("termoth-pty-etx".to_owned())
+            .spawn(move || {
+                let _ = writer.write_all(&[0x03]);
+                let _ = writer.flush();
+                drop(writer);
+            });
     }
 
     fn try_wait_child(&self) -> Result<Option<ExitStatus>, PtyError> {
@@ -64,25 +224,44 @@ impl SessionShared {
             }
         }
 
-        let polled = {
-            let mut child_guard = lock_unpoisoned(&self.child);
-            match child_guard.as_mut() {
-                Some(child) => child.try_wait().map_err(PtyError::WaitFailed)?,
-                None => None,
+        let mut child_slot = lock_unpoisoned(&self.child);
+        if child_slot.signaling_disarmed {
+            let state = lock_unpoisoned(&self.state);
+            if let Some(status) = &state.exit_status {
+                return Ok(Some(status.clone()));
             }
-        };
-
-        if let Some(raw_status) = polled {
-            let status = ExitStatus::from(raw_status);
-            let mut state = lock_unpoisoned(&self.state);
-            state.exit_status = Some(status.clone());
-            if !state.reaped && !state.current.is_closing_or_closed() {
-                state.current = PtyState::Exited(status.clone());
+            if state.reaped {
+                return Ok(Some(ExitStatus::exited(0)));
             }
-            return Ok(Some(status));
+            if child_slot.handle.is_some() {
+                return Err(PtyError::WaitFailed(io::Error::other(
+                    "child process wait previously failed",
+                )));
+            }
+            return Ok(None);
         }
 
-        Ok(None)
+        let Some(child) = child_slot.handle.as_mut() else {
+            child_slot.signaling_disarmed = true;
+            return Ok(None);
+        };
+
+        match child.try_wait() {
+            Ok(Some(raw_status)) => {
+                // Disarm signaling BEFORE releasing `self.child` so no concurrent caller can
+                // ever signal a reaped (and potentially recycled) Unix PID.
+                child_slot.signaling_disarmed = true;
+                let recorded = self.record_exit_status(ExitStatus::from(raw_status));
+                Ok(Some(recorded))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                // Disarm signaling on wait error as well: an `ECHILD` or OS wait failure means
+                // the child may already be gone and its PID eligible for reuse.
+                child_slot.signaling_disarmed = true;
+                Err(PtyError::WaitFailed(err))
+            }
+        }
     }
 
     fn wait_timeout(&self, timeout: Duration) -> Result<Option<ExitStatus>, PtyError> {
@@ -94,15 +273,20 @@ impl SessionShared {
         let mut poll_step = Duration::from_millis(2);
 
         loop {
-            let Some(remaining) = deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
-            else {
-                return Ok(None);
+            let wait_slice = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return self.try_wait_child();
+                    }
+                    remaining.min(poll_step)
+                }
+                None => {
+                    // Overflowed `Instant` (e.g. `Duration::MAX`): treat as an unbounded wait.
+                    poll_step
+                }
             };
-            if remaining.is_zero() {
-                return self.try_wait_child();
-            }
 
-            let wait_slice = remaining.min(poll_step);
             let _ = self.queue.wait_for_eof_notification(wait_slice);
 
             if let Some(status) = self.try_wait_child()? {
@@ -114,7 +298,8 @@ impl SessionShared {
     }
 
     /// Initiates a non-blocking soft close: unblocks backpressure into drain mode, sends a
-    /// soft termination signal, and closes the input writer handle.
+    /// soft termination signal (only if the child is still unreaped), and closes the input
+    /// writer handle without blocking behind a stalled writer.
     fn request_soft_close(&self) {
         if self.close_started.load(Ordering::Acquire) {
             return;
@@ -123,75 +308,167 @@ impl SessionShared {
             return;
         }
 
-        {
+        self.queue.enter_drain_mode();
+        self.writer_closed.store(true, Ordering::Release);
+
+        let already_exited = {
             let mut state = lock_unpoisoned(&self.state);
-            if matches!(state.current, PtyState::Spawning | PtyState::Running) {
-                state.current = PtyState::SoftClosing;
+            if state.exit_status.is_some() || state.reaped {
+                true
+            } else {
+                if matches!(state.current, PtyState::Spawning | PtyState::Running) {
+                    state.current = PtyState::SoftClosing;
+                }
+                false
             }
+        };
+
+        if already_exited {
+            self.drop_writer_nonblocking();
+            return;
         }
 
-        self.queue.enter_drain_mode();
         self.send_soft_termination_and_drop_writer();
     }
 
     fn send_soft_termination_and_drop_writer(&self) {
-        #[cfg(windows)]
-        {
-            let mut writer_opt = lock_unpoisoned(&self.writer).take();
-            if let Some(writer) = writer_opt.as_mut() {
-                // Send Ctrl+C (ETX) before closing the ConPTY input pipe so interactive
-                // shells/tools receive a graceful interrupt signal.
-                let _ = writer.write_all(&[0x03]);
-                let _ = writer.flush();
-            }
-            drop(writer_opt);
-        }
+        self.writer_closed.store(true, Ordering::Release);
 
         #[cfg(unix)]
         {
-            let writer_opt = lock_unpoisoned(&self.writer).take();
-            drop(writer_opt);
+            // Serialize signaling under `self.child` and verify the child is still unreaped
+            // before sending SIGTERM, never blocking on `self.writer` first.
+            {
+                let mut child_slot = lock_unpoisoned(&self.child);
+                if !child_slot.signaling_disarmed {
+                    let should_signal = match child_slot.handle.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(raw)) => {
+                                child_slot.signaling_disarmed = true;
+                                let _ = self.record_exit_status(ExitStatus::from(raw));
+                                false
+                            }
+                            Ok(None) => true,
+                            Err(_) => {
+                                child_slot.signaling_disarmed = true;
+                                false
+                            }
+                        },
+                        None => {
+                            child_slot.signaling_disarmed = true;
+                            false
+                        }
+                    };
 
-            let fg_pgid = {
-                let master_guard = lock_unpoisoned(&self.master);
-                master_guard
-                    .as_ref()
-                    .and_then(|master| master.process_group_leader())
+                    if should_signal {
+                        let fg_pgid = {
+                            let master_guard = lock_unpoisoned(&self.master);
+                            master_guard
+                                .as_ref()
+                                .and_then(|master| master.process_group_leader())
+                        };
+                        sys::send_sigterm(fg_pgid, self.pid);
+                    }
+                }
+            }
+
+            self.drop_writer_nonblocking();
+        }
+
+        #[cfg(windows)]
+        {
+            let still_running = {
+                let mut child_slot = lock_unpoisoned(&self.child);
+                if child_slot.signaling_disarmed {
+                    false
+                } else {
+                    match child_slot.handle.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(raw)) => {
+                                child_slot.signaling_disarmed = true;
+                                let _ = self.record_exit_status(ExitStatus::from(raw));
+                                false
+                            }
+                            Ok(None) => true,
+                            Err(_) => {
+                                child_slot.signaling_disarmed = true;
+                                false
+                            }
+                        },
+                        None => {
+                            child_slot.signaling_disarmed = true;
+                            false
+                        }
+                    }
+                }
             };
-            sys::send_sigterm(fg_pgid, self.pid);
+
+            if still_running {
+                self.send_windows_etx_and_drop_writer_nonblocking();
+            } else {
+                self.drop_writer_nonblocking();
+            }
         }
 
         #[cfg(not(any(unix, windows)))]
         {
-            let writer_opt = lock_unpoisoned(&self.writer).take();
-            drop(writer_opt);
+            self.drop_writer_nonblocking();
         }
     }
 
     fn force_kill_child(&self) {
-        #[cfg(unix)]
-        {
-            let fg_pgid = {
-                let master_guard = lock_unpoisoned(&self.master);
-                master_guard
-                    .as_ref()
-                    .and_then(|master| master.process_group_leader())
-            };
-            sys::send_sigkill(fg_pgid, self.pid);
-        }
+        self.writer_closed.store(true, Ordering::Release);
 
-        #[cfg(windows)]
         {
-            let job_guard = lock_unpoisoned(&self.job);
-            if let Some(job) = job_guard.as_ref() {
-                job.terminate(1);
+            let mut child_slot = lock_unpoisoned(&self.child);
+            if !child_slot.signaling_disarmed {
+                let should_kill = match child_slot.handle.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(raw)) => {
+                            child_slot.signaling_disarmed = true;
+                            let _ = self.record_exit_status(ExitStatus::from(raw));
+                            false
+                        }
+                        Ok(None) => true,
+                        Err(_) => {
+                            child_slot.signaling_disarmed = true;
+                            false
+                        }
+                    },
+                    None => {
+                        child_slot.signaling_disarmed = true;
+                        false
+                    }
+                };
+
+                if should_kill {
+                    #[cfg(unix)]
+                    {
+                        let fg_pgid = {
+                            let master_guard = lock_unpoisoned(&self.master);
+                            master_guard
+                                .as_ref()
+                                .and_then(|master| master.process_group_leader())
+                        };
+                        sys::send_sigkill(fg_pgid, self.pid);
+                    }
+
+                    #[cfg(windows)]
+                    {
+                        let job_guard = lock_unpoisoned(&self.job);
+                        if let Some(job) = job_guard.as_ref() {
+                            job.terminate(1);
+                        }
+                    }
+
+                    if let Some(child) = child_slot.handle.as_mut() {
+                        let _ = child.kill();
+                    }
+                }
             }
         }
 
-        let mut child_guard = lock_unpoisoned(&self.child);
-        if let Some(child) = child_guard.as_mut() {
-            let _ = child.kill();
-        }
+        self.drop_writer_nonblocking();
     }
 
     /// Executes the single-close Drain-on-Close FSM:
@@ -212,67 +489,109 @@ impl SessionShared {
                 .unwrap_or_else(|| ExitStatus::exited(0)));
         }
 
+        let mut reap_guard = CloseReapGuard {
+            shared: self,
+            completed: false,
+        };
+
         // Always lift backpressure pause immediately so the dedicated reader thread keeps
         // draining the OS output pipe concurrently with child shutdown and ConPTY closure.
         self.queue.enter_drain_mode();
+        self.writer_closed.store(true, Ordering::Release);
 
-        let mut final_status = self.try_wait_child().ok().flatten();
+        let (mut final_status, wait_failed) = match self.try_wait_child() {
+            Ok(status) => (status, false),
+            Err(_) => (None, true),
+        };
 
-        if final_status.is_none() {
+        if final_status.is_none() && !wait_failed {
             self.set_state(PtyState::SoftClosing);
             if !self.soft_close_sent.swap(true, Ordering::AcqRel) {
                 self.send_soft_termination_and_drop_writer();
             } else {
-                let writer_opt = lock_unpoisoned(&self.writer).take();
-                drop(writer_opt);
+                self.drop_writer_nonblocking();
             }
 
-            self.set_state(PtyState::Draining);
-            final_status = self.wait_timeout(grace).ok().flatten();
+            final_status = lock_unpoisoned(&self.state).exit_status.clone();
 
             if final_status.is_none() {
+                self.set_state(PtyState::Draining);
+                final_status = match self.wait_timeout(grace) {
+                    Ok(status) => status,
+                    Err(_) => lock_unpoisoned(&self.state).exit_status.clone(),
+                };
+            }
+
+            if final_status.is_none() && !self.is_signaling_disarmed() {
                 self.set_state(PtyState::Killed);
                 self.force_kill_child();
-                final_status = self.wait_timeout(FORCE_KILL_REAP_TIMEOUT).ok().flatten();
+                final_status = lock_unpoisoned(&self.state).exit_status.clone();
+                if final_status.is_none() {
+                    final_status = self
+                        .wait_timeout(FORCE_KILL_REAP_TIMEOUT)
+                        .ok()
+                        .flatten()
+                        .or_else(|| lock_unpoisoned(&self.state).exit_status.clone());
+                }
             }
         } else {
             self.set_state(PtyState::Draining);
-            let writer_opt = lock_unpoisoned(&self.writer).take();
-            drop(writer_opt);
+            self.drop_writer_nonblocking();
         }
 
-        let status = final_status.unwrap_or_else(|| {
-            if cfg!(unix) {
-                ExitStatus::signaled("SIGKILL")
-            } else {
-                ExitStatus::exited(1)
-            }
-        });
-        {
+        let fallback_status = final_status.unwrap_or_else(default_forced_exit_status);
+        let status = {
             let mut state = lock_unpoisoned(&self.state);
-            state.current = PtyState::Exited(status.clone());
-            state.exit_status = Some(status.clone());
-        }
+            let recorded = state
+                .exit_status
+                .get_or_insert_with(|| fallback_status.clone())
+                .clone();
+            if !state.reaped {
+                state.current = PtyState::Exited(recorded.clone());
+            }
+            recorded
+        };
 
         // CRITICAL ConPTY & POSIX teardown order:
-        // Drop the master PTY handle OUTSIDE any lock WHILE the reader thread is still running
-        // and draining output. On Windows ConPTY, `ClosePseudoConsole` blocks until the output
-        // pipe drains; joining the reader thread before dropping `master` would deadlock.
-        let master = lock_unpoisoned(&self.master).take();
-        drop(master);
-
-        let child = lock_unpoisoned(&self.child).take();
-        drop(child);
-
+        // - On Windows, drop the Job Object (`KILL_ON_JOB_CLOSE`) BEFORE dropping `master` so
+        //   all descendants terminate before `ClosePseudoConsole` runs, while the reader thread
+        //   is still running and draining the output pipe.
+        // - On Unix, drop `master` and `child`, then wake & stop the interruptible reader so
+        //   orphaned grandchildren holding the slave PTY cannot hang `reader_handle.join()`.
         #[cfg(windows)]
         {
             let job = lock_unpoisoned(&self.job).take();
             drop(job);
         }
 
-        let reader_handle = lock_unpoisoned(&self.reader_handle).take();
-        if let Some(handle) = reader_handle {
-            let _ = handle.join();
+        let master = lock_unpoisoned(&self.master).take();
+        drop(master);
+
+        let child = {
+            let mut child_slot = lock_unpoisoned(&self.child);
+            child_slot.signaling_disarmed = true;
+            child_slot.handle.take()
+        };
+        drop(child);
+
+        self.drop_writer_nonblocking();
+        self.signal_reader_stop();
+
+        let has_reader = lock_unpoisoned(&self.reader_handle).is_some();
+        if has_reader {
+            if self.queue.wait_for_eof_timeout(READER_JOIN_TIMEOUT) {
+                let reader_handle = lock_unpoisoned(&self.reader_handle).take();
+                if let Some(handle) = reader_handle {
+                    let _ = handle.join();
+                }
+            } else {
+                // Bounded teardown guard: if an escaped descendant still holds a pipe handle
+                // open past the timeout, detach the handle rather than deadlocking `close()`.
+                let _ = lock_unpoisoned(&self.reader_handle).take();
+                self.queue.mark_eof(None);
+            }
+        } else {
+            self.queue.mark_eof(None);
         }
 
         {
@@ -281,6 +600,7 @@ impl SessionShared {
             state.reaped = true;
             self.reaped_cv.notify_all();
         }
+        reap_guard.completed = true;
 
         Ok(status)
     }
@@ -308,15 +628,26 @@ impl fmt::Debug for PtyWriter {
 impl PtyWriter {
     /// Writes all bytes to the PTY input stream and flushes immediately.
     pub fn write_all(&self, data: &[u8]) -> Result<(), PtyError> {
-        if self.shared.close_started.load(Ordering::Acquire) {
+        if self.shared.is_closing_or_writer_closed() {
             return Err(PtyError::Closed);
         }
         let mut writer_guard = lock_unpoisoned(&self.shared.writer);
+        if self.shared.is_closing_or_writer_closed() {
+            let stale = writer_guard.take();
+            drop(writer_guard);
+            drop(stale);
+            return Err(PtyError::Closed);
+        }
         let Some(writer) = writer_guard.as_mut() else {
             return Err(PtyError::Closed);
         };
-        writer.write_all(data)?;
-        writer.flush()?;
+        let res = writer.write_all(data).and_then(|()| writer.flush());
+        if self.shared.is_closing_or_writer_closed() {
+            let stale = writer_guard.take();
+            drop(writer_guard);
+            drop(stale);
+        }
+        res?;
         Ok(())
     }
 
@@ -350,8 +681,7 @@ impl PtyWriter {
     /// Returns `true` if the session has begun closing or has already closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.shared.close_started.load(Ordering::Acquire)
-            || lock_unpoisoned(&self.shared.writer).is_none()
+        self.shared.is_closing_or_writer_closed()
     }
 }
 
@@ -385,10 +715,28 @@ impl PtySession {
             .openpty(config.size.into())
             .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
 
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
+        #[cfg(unix)]
+        let (reader, reader_wakeup) = match pair.master.as_raw_fd() {
+            Some(master_fd) => {
+                let (unix_reader, wakeup) = UnixPtyReader::from_master_fd(master_fd)
+                    .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
+                (PtyReaderStream::Unix(unix_reader), Some(wakeup))
+            }
+            None => {
+                let fallback = pair
+                    .master
+                    .try_clone_reader()
+                    .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
+                (PtyReaderStream::Generic(fallback), None)
+            }
+        };
+        #[cfg(not(unix))]
+        let reader = PtyReaderStream::Generic(
+            pair.master
+                .try_clone_reader()
+                .map_err(|err| PtyError::OpenFailed(err.to_string()))?,
+        );
+
         let writer = pair
             .master
             .take_writer()
@@ -427,12 +775,19 @@ impl PtySession {
             reaped_cv: Condvar::new(),
             close_started: AtomicBool::new(false),
             soft_close_sent: AtomicBool::new(false),
+            writer_closed: AtomicBool::new(false),
+            reader_stop: AtomicBool::new(false),
             grace_period_ms: config.grace_period_ms,
             pid,
             queue,
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pair.master)),
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(ChildSlot {
+                handle: Some(child),
+                signaling_disarmed: false,
+            }),
+            #[cfg(unix)]
+            reader_wakeup,
             #[cfg(windows)]
             job: Mutex::new(job),
             reader_handle: Mutex::new(None),
@@ -581,6 +936,19 @@ fn resolve_program(config: &PtyConfig) -> String {
     }
 }
 
+fn is_scrubbed_nested_agent_env_os_key(key: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        is_scrubbed_nested_agent_env_key_bytes(key.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = key.to_string_lossy();
+        is_scrubbed_nested_agent_env_key(lossy.as_ref())
+    }
+}
+
 fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(program);
     cmd.args(&config.args);
@@ -592,9 +960,7 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
     if config.clear_inherited_claude_env {
         // Scrub leaked nested agent session variables from the inherited environment.
         for (key, _) in std::env::vars_os() {
-            if let Some(key_str) = key.to_str()
-                && is_scrubbed_nested_agent_env_key(key_str)
-            {
+            if is_scrubbed_nested_agent_env_os_key(&key) {
                 cmd.env_remove(&key);
             }
         }
@@ -627,37 +993,43 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
     cmd
 }
 
-fn run_reader_loop(
-    mut reader: Box<dyn Read + Send>,
-    shared: Arc<SessionShared>,
-    chunk_capacity: usize,
-) {
+fn run_reader_loop(mut reader: PtyReaderStream, shared: Arc<SessionShared>, chunk_capacity: usize) {
+    let mut exit_guard = ReaderExitGuard {
+        shared: Arc::clone(&shared),
+        read_error: None,
+    };
     let mut buf = vec![0u8; chunk_capacity];
-    let mut read_error: Option<String> = None;
 
     #[cfg(windows)]
-    let mut startup_cpr_handled = false;
-    #[cfg(windows)]
-    let mut startup_bytes_seen: usize = 0;
+    let mut startup_dsr = ConPtyStartupDsrFilter::new();
 
     loop {
+        if shared.reader_stop.load(Ordering::Acquire) {
+            break;
+        }
         shared.queue.wait_while_paused();
+        if shared.reader_stop.load(Ordering::Acquire) {
+            break;
+        }
 
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
+        let read_result: io::Result<Option<usize>> = match &mut reader {
+            #[cfg(unix)]
+            PtyReaderStream::Unix(unix_reader) => {
+                unix_reader.read_interruptible(&mut buf, &shared.reader_stop)
+            }
+            PtyReaderStream::Generic(generic) => generic.read(&mut buf).map(Some),
+        };
+
+        match read_result {
+            Ok(None | Some(0)) => break,
+            Ok(Some(n)) => {
                 #[cfg(windows)]
                 let chunk = {
-                    let mut chunk = buf[..n].to_vec();
-                    if !startup_cpr_handled && startup_bytes_seen < 1024 {
-                        if let Some(pos) = find_subslice(&chunk, CONPTY_STARTUP_DSR_QUERY) {
-                            startup_cpr_handled = true;
-                            reply_windows_startup_cpr(&shared);
-                            chunk.drain(pos..pos + CONPTY_STARTUP_DSR_QUERY.len());
-                        }
-                        startup_bytes_seen = startup_bytes_seen.saturating_add(n);
+                    let (filtered, should_reply) = startup_dsr.process(&buf[..n]);
+                    if should_reply {
+                        reply_windows_startup_cpr(&shared);
                     }
-                    chunk
+                    filtered
                 };
                 #[cfg(not(windows))]
                 let chunk = buf[..n].to_vec();
@@ -669,13 +1041,22 @@ fn run_reader_loop(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if is_eof_io_error(&err) => break,
             Err(err) => {
-                read_error = Some(err.to_string());
+                exit_guard.read_error = Some(err.to_string());
                 break;
             }
         }
     }
 
-    shared.queue.mark_eof(read_error);
+    #[cfg(windows)]
+    {
+        let trailing = startup_dsr.finish();
+        if !trailing.is_empty() {
+            shared.queue.push(trailing);
+        }
+    }
+
+    drop(reader);
+    drop(exit_guard);
 }
 
 fn is_eof_io_error(err: &io::Error) -> bool {
@@ -695,6 +1076,86 @@ fn is_eof_io_error(err: &io::Error) -> bool {
 }
 
 #[cfg(windows)]
+struct ConPtyStartupDsrFilter {
+    done: bool,
+    bytes_scanned: usize,
+    pending: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl ConPtyStartupDsrFilter {
+    fn new() -> Self {
+        Self {
+            done: false,
+            bytes_scanned: 0,
+            pending: Vec::with_capacity(CONPTY_STARTUP_DSR_QUERY.len() - 1),
+        }
+    }
+
+    /// Scans up to the first `CONPTY_STARTUP_SCAN_LIMIT` bytes of ConPTY startup output for
+    /// `\x1b[6n` (even when split across consecutive `read()` calls), strips the first match,
+    /// and reports whether the one-shot `\x1b[1;1R` reply should be dispatched.
+    fn process(&mut self, incoming: &[u8]) -> (Vec<u8>, bool) {
+        if self.done {
+            return (incoming.to_vec(), false);
+        }
+
+        let remaining = CONPTY_STARTUP_SCAN_LIMIT.saturating_sub(self.bytes_scanned);
+        if remaining == 0 {
+            self.done = true;
+            let mut out = std::mem::take(&mut self.pending);
+            out.extend_from_slice(incoming);
+            return (out, false);
+        }
+
+        let scan_len = incoming.len().min(remaining);
+        let (to_scan, tail_after_limit) = incoming.split_at(scan_len);
+        self.bytes_scanned = self.bytes_scanned.saturating_add(scan_len);
+
+        let mut combined = Vec::with_capacity(self.pending.len() + scan_len);
+        combined.extend_from_slice(&self.pending);
+        self.pending.clear();
+        combined.extend_from_slice(to_scan);
+
+        if let Some(pos) = find_subslice(&combined, CONPTY_STARTUP_DSR_QUERY) {
+            self.done = true;
+            combined.drain(pos..pos + CONPTY_STARTUP_DSR_QUERY.len());
+            combined.extend_from_slice(tail_after_limit);
+            return (combined, true);
+        }
+
+        if self.bytes_scanned >= CONPTY_STARTUP_SCAN_LIMIT {
+            self.done = true;
+            combined.extend_from_slice(tail_after_limit);
+            return (combined, false);
+        }
+
+        let hold = trailing_dsr_prefix_len(&combined);
+        if hold > 0 {
+            let split_at = combined.len().saturating_sub(hold);
+            self.pending.extend_from_slice(&combined[split_at..]);
+            combined.truncate(split_at);
+        }
+        (combined, false)
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        self.done = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(windows)]
+fn trailing_dsr_prefix_len(buf: &[u8]) -> usize {
+    for len in (1..CONPTY_STARTUP_DSR_QUERY.len()).rev() {
+        if buf.ends_with(&CONPTY_STARTUP_DSR_QUERY[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+#[cfg(windows)]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -705,13 +1166,30 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(windows)]
-fn reply_windows_startup_cpr(shared: &SessionShared) {
-    if shared.close_started.load(Ordering::Acquire) {
+fn reply_windows_startup_cpr(shared: &Arc<SessionShared>) {
+    if shared.is_closing_or_writer_closed() {
         return;
     }
-    let mut writer_guard = lock_unpoisoned(&shared.writer);
-    if let Some(writer) = writer_guard.as_mut() {
-        let _ = writer.write_all(CONPTY_STARTUP_DSR_REPLY);
-        let _ = writer.flush();
-    }
+    // Dispatch the one-shot 6-byte CPR reply off the reader thread so output draining never
+    // stalls behind a contended or blocked ConPTY input pipe (preventing ClosePseudoConsole
+    // deadlocks).
+    let reply_shared = Arc::clone(shared);
+    let _ = thread::Builder::new()
+        .name("termoth-pty-cpr".to_owned())
+        .spawn(move || {
+            if reply_shared.is_closing_or_writer_closed() {
+                return;
+            }
+            let mut writer_guard = lock_unpoisoned(&reply_shared.writer);
+            if reply_shared.is_closing_or_writer_closed() {
+                let stale = writer_guard.take();
+                drop(writer_guard);
+                drop(stale);
+                return;
+            }
+            if let Some(writer) = writer_guard.as_mut() {
+                let _ = writer.write_all(CONPTY_STARTUP_DSR_REPLY);
+                let _ = writer.flush();
+            }
+        });
 }

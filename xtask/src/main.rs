@@ -20,6 +20,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $src = $env:TERMOTH_ARCHIVE_SRC
 $dst = $env:TERMOTH_ARCHIVE_DST
+$forbidSymlinks = $env:TERMOTH_FORBID_SYMLINKS -eq '1'
 if ([string]::IsNullOrEmpty($src) -or [string]::IsNullOrEmpty($dst)) {
     throw 'TERMOTH_ARCHIVE_SRC and TERMOTH_ARCHIVE_DST must be set'
 }
@@ -39,6 +40,12 @@ try {
                 throw "Zip path traversal entry rejected: $name"
             }
         }
+        if ($forbidSymlinks) {
+            $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            if ($unixMode -eq 0xA000) {
+                throw "Zip symlink entry rejected: $name"
+            }
+        }
         $targetPath = [System.IO.Path]::GetFullPath((Join-Path $dstFull $name))
         if (-not $targetPath.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Zip entry escapes destination: $name"
@@ -49,6 +56,24 @@ try {
 }
 Expand-Archive -LiteralPath $src -DestinationPath $dst -Force
 "#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymlinkPolicy {
+    AllowWithinDestination,
+    ForbidAll,
+}
+
+struct VerifiedArchiveRequest<'a> {
+    label: &'a str,
+    url: &'a str,
+    expected_sha256: &'a str,
+    archive_kind: &'a str,
+    version_dir: &'a Path,
+    archive_filename: &'a str,
+    extract_key: &'a str,
+    force: bool,
+    symlink_policy: SymlinkPolicy,
+}
 
 #[derive(Debug, Clone)]
 struct TargetSpec {
@@ -187,8 +212,8 @@ fn default_host_target() -> Result<&'static str, Box<dyn Error>> {
     }
 }
 
-fn resolve_cache_root() -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(custom) = non_empty_env("TERMOTH_VT_CACHE_DIR") {
+fn resolve_cache_root(env_var: &str, subdir: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(custom) = non_empty_env(env_var) {
         return Ok(PathBuf::from(custom));
     }
     if cfg!(windows) {
@@ -196,26 +221,29 @@ fn resolve_cache_root() -> Result<PathBuf, Box<dyn Error>> {
             return Ok(PathBuf::from(local)
                 .join("termoth")
                 .join("cache")
-                .join("vt"));
+                .join(subdir));
         }
         if let Some(profile) = non_empty_env("USERPROFILE") {
             return Ok(PathBuf::from(profile)
                 .join(".cache")
                 .join("termoth")
-                .join("vt"));
+                .join(subdir));
         }
     } else {
         if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
-            return Ok(PathBuf::from(xdg).join("termoth").join("vt"));
+            return Ok(PathBuf::from(xdg).join("termoth").join(subdir));
         }
         if let Some(home) = non_empty_env("HOME") {
             return Ok(PathBuf::from(home)
                 .join(".cache")
                 .join("termoth")
-                .join("vt"));
+                .join(subdir));
         }
     }
-    Err("could not determine cache directory; set TERMOTH_VT_CACHE_DIR or HOME/LOCALAPPDATA".into())
+    Err(
+        format!("could not determine {subdir} cache directory; set {env_var} or HOME/LOCALAPPDATA")
+            .into(),
+    )
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -276,8 +304,22 @@ fn keyed_extract_dir(version_dir: &Path, cache_dir: &str, expected_sha: &str) ->
     version_dir.join(format!("{cache_dir}-{prefix}"))
 }
 
+fn is_regular_file_not_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn is_real_dir_not_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
 fn is_verified_stamp(dir: &Path, expected_sha: &str) -> bool {
+    if !is_real_dir_not_symlink(dir) {
+        return false;
+    }
     let stamp = dir.join(VERIFIED_STAMP_FILE);
+    if !is_regular_file_not_symlink(&stamp) {
+        return false;
+    }
     match fs::read_to_string(stamp) {
         Ok(contents) => contents.trim().eq_ignore_ascii_case(expected_sha),
         Err(_) => false,
@@ -297,6 +339,196 @@ fn remove_path_cleanly(path: &Path) -> Result<(), Box<dyn Error>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+fn replace_file_atomically(tmp_src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        if fs::rename(tmp_src, dst).is_err() {
+            remove_path_cleanly(dst)?;
+            if let Err(err) = fs::rename(tmp_src, dst) {
+                let _ = remove_path_cleanly(tmp_src);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(tmp_src, dst) {
+            let _ = remove_path_cleanly(tmp_src);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+/// Verifies `src` is a regular non-symlink file, compares SHA-256 against `dst`, and replaces
+/// `dst` via a same-directory temp file + rename only when missing, symlinked, or changed.
+fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, Box<dyn Error>> {
+    if !is_regular_file_not_symlink(src) {
+        return Err(format!(
+            "refusing to stage non-regular or symlinked source file: {}",
+            src.display()
+        )
+        .into());
+    }
+    let src_sha = sha256_file(src)?;
+    if is_regular_file_not_symlink(dst) && sha256_file(dst)? == src_sha {
+        return Ok(false);
+    }
+
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("destination path missing file name: {}", dst.display()))?;
+    let tmp_dst = dst.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    remove_path_cleanly(&tmp_dst)?;
+
+    if let Err(err) = fs::copy(src, &tmp_dst) {
+        let _ = remove_path_cleanly(&tmp_dst);
+        return Err(err.into());
+    }
+
+    let copied_sha = sha256_file(&tmp_dst)?;
+    if copied_sha != src_sha {
+        let _ = remove_path_cleanly(&tmp_dst);
+        return Err(format!(
+            "integrity mismatch while staging {} -> {} (expected {src_sha}, got {copied_sha})",
+            src.display(),
+            dst.display()
+        )
+        .into());
+    }
+
+    replace_file_atomically(&tmp_dst, dst)?;
+    Ok(true)
+}
+
+/// Walks `relative_parts` beneath `root`, verifying via `symlink_metadata` that `root` and every
+/// intermediate component are real directories (never symlinks) and the leaf is a real regular file.
+fn verify_regular_file_under(
+    root: &Path,
+    relative_parts: &[&str],
+) -> Result<PathBuf, Box<dyn Error>> {
+    if !is_real_dir_not_symlink(root) {
+        return Err(format!(
+            "cache directory is missing or is a symlink: {}",
+            root.display()
+        )
+        .into());
+    }
+    let Some((leaf, parents)) = relative_parts.split_last() else {
+        return Err("empty relative path for cache file verification".into());
+    };
+    let mut current = root.to_path_buf();
+    for dir in parents {
+        current.push(dir);
+        let meta = fs::symlink_metadata(&current).map_err(|err| {
+            format!(
+                "verified package directory component missing at {}: {err}",
+                current.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "rejected non-directory or symlinked package component at {}",
+                current.display()
+            )
+            .into());
+        }
+    }
+    current.push(leaf);
+    let meta = fs::symlink_metadata(&current).map_err(|err| {
+        format!(
+            "verified package file missing at {}: {err}",
+            current.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "rejected non-regular or symlinked package file at {}",
+            current.display()
+        )
+        .into());
+    }
+    Ok(current)
+}
+
+fn fetch_and_extract_verified_archive(
+    req: &VerifiedArchiveRequest<'_>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    validate_https_url(req.url)?;
+    validate_sha256_lowercase(req.expected_sha256)?;
+    fs::create_dir_all(req.version_dir)?;
+
+    let archive_path = req.version_dir.join(req.archive_filename);
+    let extract_dir = keyed_extract_dir(req.version_dir, req.extract_key, req.expected_sha256);
+
+    if req.force {
+        remove_path_cleanly(&archive_path)?;
+        remove_path_cleanly(&extract_dir)?;
+    }
+
+    let need_download = if is_regular_file_not_symlink(&archive_path) {
+        sha256_file(&archive_path)? != req.expected_sha256
+    } else {
+        true
+    };
+
+    if need_download {
+        println!("Downloading {}...", req.label);
+        let tmp_path = archive_path.with_extension(format!("part.{}", std::process::id()));
+        remove_path_cleanly(&tmp_path)?;
+        download_file(req.url, &tmp_path)?;
+        let actual = sha256_file(&tmp_path)?;
+        if actual != req.expected_sha256 {
+            let _ = remove_path_cleanly(&tmp_path);
+            return Err(format!(
+                "SHA-256 verification failed for {}\n  expected: {}\n  actual:   {actual}",
+                req.url, req.expected_sha256
+            )
+            .into());
+        }
+        replace_file_atomically(&tmp_path, &archive_path)?;
+    }
+
+    let cache_valid = is_verified_stamp(&extract_dir, req.expected_sha256);
+    if !cache_valid {
+        remove_path_cleanly(&extract_dir)?;
+        let tmp_dir = req.version_dir.join(format!(
+            "{}-{}.tmp.{}",
+            req.extract_key,
+            &req.expected_sha256[..16],
+            std::process::id()
+        ));
+        remove_path_cleanly(&tmp_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+        if let Err(err) = extract_and_verify_archive(
+            &archive_path,
+            req.archive_kind,
+            &tmp_dir,
+            req.symlink_policy,
+        ) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        fs::write(
+            tmp_dir.join(VERIFIED_STAMP_FILE),
+            format!("{}\n", req.expected_sha256),
+        )?;
+        if let Err(err) = fs::rename(&tmp_dir, &extract_dir) {
+            if is_verified_stamp(&extract_dir, req.expected_sha256) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+            } else {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(err.into());
+            }
+        }
+    }
+
+    Ok(extract_dir)
 }
 
 fn cmd_fetch_vt(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -358,10 +590,8 @@ fn cmd_fetch_vt(args: &[String]) -> Result<(), Box<dyn Error>> {
     validate_https_url(&url)?;
     validate_sha256_lowercase(&expected_sha)?;
 
-    let cache_root = resolve_cache_root()?;
+    let cache_root = resolve_cache_root("TERMOTH_VT_CACHE_DIR", "vt")?;
     let version_dir = cache_root.join(&manifest.version);
-    fs::create_dir_all(&version_dir)?;
-
     let archive_name = if is_override {
         let ext = if archive_kind == "zip" {
             "zip"
@@ -372,67 +602,19 @@ fn cmd_fetch_vt(args: &[String]) -> Result<(), Box<dyn Error>> {
     } else {
         spec.filename.clone()
     };
-    let archive_path = version_dir.join(&archive_name);
-    let extract_dir = keyed_extract_dir(&version_dir, &spec.cache_dir, &expected_sha);
 
-    if force {
-        remove_path_cleanly(&archive_path)?;
-        remove_path_cleanly(&extract_dir)?;
-    }
-
-    let need_download = if archive_path.is_file() {
-        sha256_file(&archive_path)? != expected_sha
-    } else {
-        true
-    };
-
-    if need_download {
-        println!(
-            "Downloading libghostty-vt {} for {target}...",
-            manifest.version
-        );
-        let tmp_path = archive_path.with_extension(format!("part.{}", std::process::id()));
-        remove_path_cleanly(&tmp_path)?;
-        download_file(&url, &tmp_path)?;
-        let actual = sha256_file(&tmp_path)?;
-        if actual != expected_sha {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "SHA-256 verification failed for {url}\n  expected: {expected_sha}\n  actual:   {actual}"
-            )
-            .into());
-        }
-        fs::rename(&tmp_path, &archive_path)?;
-    }
-
-    let cache_valid = extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha);
-    if !cache_valid {
-        remove_path_cleanly(&extract_dir)?;
-        let tmp_dir = version_dir.join(format!(
-            "{}-{}.tmp.{}",
-            spec.cache_dir,
-            &expected_sha[..16],
-            std::process::id()
-        ));
-        remove_path_cleanly(&tmp_dir)?;
-        fs::create_dir_all(&tmp_dir)?;
-        if let Err(err) = extract_and_verify_archive(&archive_path, &archive_kind, &tmp_dir) {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(err);
-        }
-        fs::write(
-            tmp_dir.join(VERIFIED_STAMP_FILE),
-            format!("{expected_sha}\n"),
-        )?;
-        if let Err(err) = fs::rename(&tmp_dir, &extract_dir) {
-            if extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-            } else {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(err.into());
-            }
-        }
-    }
+    let label = format!("libghostty-vt {} for {target}", manifest.version);
+    let extract_dir = fetch_and_extract_verified_archive(&VerifiedArchiveRequest {
+        label: &label,
+        url: &url,
+        expected_sha256: &expected_sha,
+        archive_kind: &archive_kind,
+        version_dir: &version_dir,
+        archive_filename: &archive_name,
+        extract_key: &spec.cache_dir,
+        force,
+        symlink_policy: SymlinkPolicy::AllowWithinDestination,
+    })?;
 
     println!(
         "Verified libghostty-vt {} ({}) -> {}",
@@ -871,37 +1053,6 @@ fn cmd_stage_dlls(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn resolve_conpty_cache_root() -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(custom) = non_empty_env("TERMOTH_CONPTY_CACHE_DIR") {
-        return Ok(PathBuf::from(custom));
-    }
-    if cfg!(windows) {
-        if let Some(local) = non_empty_env("LOCALAPPDATA") {
-            return Ok(PathBuf::from(local)
-                .join("termoth")
-                .join("cache")
-                .join("conpty"));
-        }
-        if let Some(profile) = non_empty_env("USERPROFILE") {
-            return Ok(PathBuf::from(profile)
-                .join(".cache")
-                .join("termoth")
-                .join("conpty"));
-        }
-    } else {
-        if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
-            return Ok(PathBuf::from(xdg).join("termoth").join("conpty"));
-        }
-        if let Some(home) = non_empty_env("HOME") {
-            return Ok(PathBuf::from(home)
-                .join(".cache")
-                .join("termoth")
-                .join("conpty"));
-        }
-    }
-    Err("could not determine ConPTY cache directory; set TERMOTH_CONPTY_CACHE_DIR or HOME/LOCALAPPDATA".into())
-}
-
 fn default_conpty_arch() -> &'static str {
     match env::consts::ARCH {
         "aarch64" => "arm64",
@@ -990,97 +1141,38 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
     validate_https_url(&url)?;
     validate_sha256_lowercase(&expected_sha)?;
 
-    let cache_root = resolve_conpty_cache_root()?;
+    let cache_root = resolve_cache_root("TERMOTH_CONPTY_CACHE_DIR", "conpty")?;
     let version_dir = cache_root.join(CONPTY_VERSION);
-    fs::create_dir_all(&version_dir)?;
-
     // Store the verified NuGet package with a `.zip` suffix so Windows `Expand-Archive`
     // fallback works identically to `tar.exe` and Unix `unzip`.
-    let archive_path = version_dir.join(format!(
+    let archive_name = format!(
         "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
         &expected_sha[..16]
-    ));
-    let extract_dir = keyed_extract_dir(&version_dir, "nupkg", &expected_sha);
+    );
+    let label = format!("Microsoft.Windows.Console.ConPTY {CONPTY_VERSION}");
+    let extract_dir = fetch_and_extract_verified_archive(&VerifiedArchiveRequest {
+        label: &label,
+        url: &url,
+        expected_sha256: &expected_sha,
+        archive_kind: "zip",
+        version_dir: &version_dir,
+        archive_filename: &archive_name,
+        extract_key: "nupkg",
+        force,
+        symlink_policy: SymlinkPolicy::ForbidAll,
+    })?;
 
-    if force {
-        remove_path_cleanly(&archive_path)?;
-        remove_path_cleanly(&extract_dir)?;
-    }
-
-    let need_download = if archive_path.is_file() {
-        sha256_file(&archive_path)? != expected_sha
-    } else {
-        true
-    };
-
-    if need_download {
-        println!("Downloading Microsoft.Windows.Console.ConPTY {CONPTY_VERSION}...");
-        let tmp_path = archive_path.with_extension(format!("part.{}", std::process::id()));
-        remove_path_cleanly(&tmp_path)?;
-        download_file(&url, &tmp_path)?;
-        let actual = sha256_file(&tmp_path)?;
-        if actual != expected_sha {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "SHA-256 verification failed for {url}\n  expected: {expected_sha}\n  actual:   {actual}"
-            )
-            .into());
-        }
-        fs::rename(&tmp_path, &archive_path)?;
-    }
-
-    let cache_valid = extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha);
-    if !cache_valid {
-        remove_path_cleanly(&extract_dir)?;
-        let tmp_dir = version_dir.join(format!(
-            "nupkg-{}.tmp.{}",
-            &expected_sha[..16],
-            std::process::id()
-        ));
-        remove_path_cleanly(&tmp_dir)?;
-        fs::create_dir_all(&tmp_dir)?;
-        if let Err(err) = extract_and_verify_archive(&archive_path, "zip", &tmp_dir) {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(err);
-        }
-        fs::write(
-            tmp_dir.join(VERIFIED_STAMP_FILE),
-            format!("{expected_sha}\n"),
-        )?;
-        if let Err(err) = fs::rename(&tmp_dir, &extract_dir) {
-            if extract_dir.is_dir() && is_verified_stamp(&extract_dir, &expected_sha) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-            } else {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(err.into());
-            }
-        }
-    }
-
-    let conpty_dll = extract_dir
-        .join("runtimes")
-        .join(format!("win-{arch}"))
-        .join("native")
-        .join("conpty.dll");
-    let openconsole_exe = extract_dir
-        .join("build")
-        .join("native")
-        .join("runtimes")
-        .join(arch)
-        .join("OpenConsole.exe");
-
-    for (label, src) in [
-        ("conpty.dll", &conpty_dll),
-        ("OpenConsole.exe", &openconsole_exe),
-    ] {
-        if !src.is_file() {
-            return Err(format!(
-                "verified ConPTY package {CONPTY_VERSION} is missing {label} for '{arch}' at {}",
-                src.display()
-            )
-            .into());
-        }
-    }
+    // Re-verify both cached binaries and every intermediate directory component via
+    // `symlink_metadata` on every run (including cache hits), rejecting any symlink.
+    let win_arch = format!("win-{arch}");
+    let conpty_dll = verify_regular_file_under(
+        &extract_dir,
+        &["runtimes", &win_arch, "native", "conpty.dll"],
+    )?;
+    let openconsole_exe = verify_regular_file_under(
+        &extract_dir,
+        &["build", "native", "runtimes", arch, "OpenConsole.exe"],
+    )?;
 
     let destinations: Vec<PathBuf> = if let Some(dir) = out_dir {
         vec![dir]
@@ -1096,10 +1188,10 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     for dst_dir in &destinations {
         fs::create_dir_all(dst_dir)?;
-        // Copy unmodified package binaries verbatim so Microsoft Authenticode signatures
-        // and same-build pairing between conpty.dll and OpenConsole.exe are preserved.
-        fs::copy(&conpty_dll, dst_dir.join("conpty.dll"))?;
-        fs::copy(&openconsole_exe, dst_dir.join("OpenConsole.exe"))?;
+        // Copy unmodified package binaries verbatim via SHA-256 atomic temp+rename so
+        // Microsoft Authenticode signatures and same-build pairing are preserved.
+        let _ = copy_if_changed(&conpty_dll, &dst_dir.join("conpty.dll"))?;
+        let _ = copy_if_changed(&openconsole_exe, &dst_dir.join("OpenConsole.exe"))?;
     }
 
     println!(
@@ -1125,7 +1217,7 @@ fn resolve_windows_bin_dir(
     if let Some(env_dir) = non_empty_env("TERMOTH_VT_PREBUILT_DIR") {
         roots.push(PathBuf::from(env_dir));
     }
-    if let Ok(cache_root) = resolve_cache_root() {
+    if let Ok(cache_root) = resolve_cache_root("TERMOTH_VT_CACHE_DIR", "vt") {
         let triple = if env::consts::ARCH == "aarch64" {
             "aarch64-pc-windows-msvc"
         } else {
@@ -1262,19 +1354,21 @@ fn validate_relative_link_target(entry_path: &str, target: &str) -> Result<(), B
 }
 
 fn validate_tar_listing(
-    tar: &str,
+    tar: &Path,
     list_flag: &str,
     verbose_flag: &str,
     archive_path: &Path,
+    symlink_policy: SymlinkPolicy,
 ) -> Result<(), Box<dyn Error>> {
     let list_out = Command::new(tar)
         .arg(list_flag)
         .arg(archive_path)
         .output()
-        .map_err(|err| format!("failed to inspect archive with '{tar}': {err}"))?;
+        .map_err(|err| format!("failed to inspect archive with '{}': {err}", tar.display()))?;
     if !list_out.status.success() {
         return Err(format!(
-            "'{tar} {list_flag}' failed with {} for {}",
+            "'{} {list_flag}' failed with {} for {}",
+            tar.display(),
             list_out.status,
             archive_path.display()
         )
@@ -1293,10 +1387,16 @@ fn validate_tar_listing(
         .arg(verbose_flag)
         .arg(archive_path)
         .output()
-        .map_err(|err| format!("failed to inspect archive metadata with '{tar}': {err}"))?;
+        .map_err(|err| {
+            format!(
+                "failed to inspect archive metadata with '{}': {err}",
+                tar.display()
+            )
+        })?;
     if !verbose_out.status.success() {
         return Err(format!(
-            "'{tar} {verbose_flag}' failed with {} for {}",
+            "'{} {verbose_flag}' failed with {} for {}",
+            tar.display(),
             verbose_out.status,
             archive_path.display()
         )
@@ -1315,6 +1415,11 @@ fn validate_tar_listing(
                 );
             }
             b'l' | b'h' => {
+                if symlink_policy == SymlinkPolicy::ForbidAll {
+                    return Err(
+                        format!("archive contains disallowed symlink/link entry: {line}").into(),
+                    );
+                }
                 let (entry_spec, target) = if let Some((lhs, rhs)) = line.rsplit_once(" -> ") {
                     (lhs, rhs)
                 } else if let Some((lhs, rhs)) = line.rsplit_once(" link to ") {
@@ -1378,17 +1483,31 @@ fn validate_zip_unix(archive_path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn verify_extracted_tree(dst_dir: &Path) -> Result<(), Box<dyn Error>> {
+fn verify_extracted_tree(
+    dst_dir: &Path,
+    symlink_policy: SymlinkPolicy,
+) -> Result<(), Box<dyn Error>> {
     let canonical_root = fs::canonicalize(dst_dir)?;
-    verify_tree_recursive(&canonical_root, &canonical_root)
+    verify_tree_recursive(&canonical_root, &canonical_root, symlink_policy)
 }
 
-fn verify_tree_recursive(canonical_root: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
+fn verify_tree_recursive(
+    canonical_root: &Path,
+    dir: &Path,
+    symlink_policy: SymlinkPolicy,
+) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
+            if symlink_policy == SymlinkPolicy::ForbidAll {
+                return Err(format!(
+                    "extracted archive contains disallowed symlink {}",
+                    path.display()
+                )
+                .into());
+            }
             let resolved = fs::canonicalize(&path).map_err(|err| {
                 format!(
                     "extracted symlink {} could not be resolved safely: {err}",
@@ -1404,19 +1523,32 @@ fn verify_tree_recursive(canonical_root: &Path, dir: &Path) -> Result<(), Box<dy
                 .into());
             }
         } else if meta.file_type().is_dir() {
-            verify_tree_recursive(canonical_root, &path)?;
+            verify_tree_recursive(canonical_root, &path, symlink_policy)?;
         }
     }
     Ok(())
+}
+
+fn windows_system_tar_exe() -> PathBuf {
+    let sysroot = non_empty_env("SystemRoot")
+        .or_else(|| non_empty_env("SYSTEMROOT"))
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+    let candidate = PathBuf::from(sysroot).join("System32").join("tar.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("tar.exe")
+    }
 }
 
 fn extract_and_verify_archive(
     archive_path: &Path,
     archive_kind: &str,
     dst_dir: &Path,
+    symlink_policy: SymlinkPolicy,
 ) -> Result<(), Box<dyn Error>> {
-    extract_archive(archive_path, archive_kind, dst_dir)?;
-    verify_extracted_tree(dst_dir)?;
+    extract_archive(archive_path, archive_kind, dst_dir, symlink_policy)?;
+    verify_extracted_tree(dst_dir, symlink_policy)?;
     Ok(())
 }
 
@@ -1424,18 +1556,20 @@ fn extract_archive(
     archive_path: &Path,
     archive_kind: &str,
     dst_dir: &Path,
+    symlink_policy: SymlinkPolicy,
 ) -> Result<(), Box<dyn Error>> {
     match archive_kind {
         "zip" => {
             if cfg!(windows) {
-                let has_tar_exe = Command::new("tar.exe")
+                let tar_exe = windows_system_tar_exe();
+                let has_tar_exe = Command::new(&tar_exe)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if has_tar_exe {
-                    validate_tar_listing("tar.exe", "-tf", "-tvf", archive_path)?;
-                    let tar_status = Command::new("tar.exe")
+                    validate_tar_listing(&tar_exe, "-tf", "-tvf", archive_path, symlink_policy)?;
+                    let tar_status = Command::new(&tar_exe)
                         .arg("-xf")
                         .arg(archive_path)
                         .arg("-C")
@@ -1445,9 +1579,15 @@ fn extract_archive(
                         return Ok(());
                     }
                 }
+                let forbid_symlinks = if symlink_policy == SymlinkPolicy::ForbidAll {
+                    "1"
+                } else {
+                    "0"
+                };
                 let ps_status = Command::new("powershell")
                     .env("TERMOTH_ARCHIVE_SRC", archive_path)
                     .env("TERMOTH_ARCHIVE_DST", dst_dir)
+                    .env("TERMOTH_FORBID_SYMLINKS", forbid_symlinks)
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
@@ -1481,9 +1621,13 @@ fn extract_archive(
             Ok(())
         }
         "tar.gz" => {
-            let tar = if cfg!(windows) { "tar.exe" } else { "tar" };
-            validate_tar_listing(tar, "-tzf", "-tvzf", archive_path)?;
-            let status = Command::new(tar)
+            let tar = if cfg!(windows) {
+                windows_system_tar_exe()
+            } else {
+                PathBuf::from("tar")
+            };
+            validate_tar_listing(&tar, "-tzf", "-tvzf", archive_path, symlink_policy)?;
+            let status = Command::new(&tar)
                 .arg("-xzf")
                 .arg(archive_path)
                 .arg("-C")
@@ -1491,7 +1635,8 @@ fn extract_archive(
                 .status()?;
             if !status.success() {
                 return Err(format!(
-                    "'{tar}' exited with {status} for {}",
+                    "'{}' exited with {status} for {}",
+                    tar.display(),
                     archive_path.display()
                 )
                 .into());
