@@ -6345,6 +6345,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "termoth-adapters"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "notify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "termoth-protocol",
+ "termoth-redact",
+ "thiserror 2.0.28",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "termoth-app"
 version = "0.1.0"
 dependencies = [
