@@ -137,6 +137,13 @@ pub struct PaneSummary {
     pub size: TerminalSize,
 }
 
+/// Lightweight mapping from a daemon-managed pane to its spawned shell OS process ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanePidInfo {
+    pub pane_id: PaneId,
+    pub shell_pid: Option<u32>,
+}
+
 /// Incremental rendered grid delta emitted by the daemon for an attached pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderDeltaPayload {
@@ -242,6 +249,8 @@ pub enum ClientMessage {
     },
     /// Forward an external or shell-integration hook event into a pane timeline.
     EmitHookEvent(HookEventNotice),
+    /// Query the daemon PID and spawned shell PIDs of all live daemon-managed panes.
+    ListPanePids,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -312,6 +321,7 @@ impl fmt::Debug for ClientMessage {
                 .field("detail_len", &notice.detail.len())
                 .field("timestamp_ms", &notice.timestamp_ms)
                 .finish(),
+            Self::ListPanePids => f.write_str("ListPanePids"),
         }
     }
 }
@@ -332,6 +342,7 @@ impl ClientMessage {
             | Self::KeyEvent { .. }
             | Self::Ping
             | Self::ListPanes
+            | Self::ListPanePids
             | Self::Shutdown
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
@@ -387,6 +398,11 @@ pub enum DaemonMessage {
     },
     /// Acknowledgment emitted before the daemon begins graceful shutdown.
     ShutdownAck,
+    /// Reply to [`ClientMessage::ListPanePids`].
+    PanePids {
+        daemon_pid: u32,
+        panes: Vec<PanePidInfo>,
+    },
 }
 
 impl DaemonMessage {
@@ -406,6 +422,7 @@ impl DaemonMessage {
             | Self::Error { .. }
             | Self::Pong { .. }
             | Self::PaneList { .. }
+            | Self::PanePids { .. }
             | Self::Ack
             | Self::ShutdownAck => Lane::ControlInput,
         }

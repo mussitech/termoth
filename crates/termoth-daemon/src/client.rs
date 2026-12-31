@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, Envelope, PaneId, PaneSummary, SpawnPaneRequest, TerminalSize,
-    encode_frame,
+    ClientMessage, DaemonMessage, Envelope, PaneId, PanePidInfo, PaneSummary, SpawnPaneRequest,
+    TerminalSize, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -333,6 +333,14 @@ impl DaemonClient {
         }
     }
 
+    /// Returns `(daemon_pid, panes)` mapping all currently live panes to their spawned shell PIDs.
+    pub async fn list_pane_pids(&self) -> Result<(u32, Vec<PanePidInfo>), DaemonError> {
+        match self.request(ClientMessage::ListPanePids).await? {
+            DaemonMessage::PanePids { daemon_pid, panes } => Ok((daemon_pid, panes)),
+            other => Err(unexpected_reply("PanePids", &other)),
+        }
+    }
+
     /// Spawns a new persistent PTY/VT pane and returns its [`PaneId`].
     pub async fn spawn_pane(
         &self,
@@ -509,6 +517,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PaneDetached { .. }
         | DaemonMessage::Pong { .. }
         | DaemonMessage::PaneList { .. }
+        | DaemonMessage::PanePids { .. }
         | DaemonMessage::Ack
         | DaemonMessage::ShutdownAck => None,
     }
@@ -528,6 +537,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::Error { .. } => "Error",
         DaemonMessage::Pong { .. } => "Pong",
         DaemonMessage::PaneList { .. } => "PaneList",
+        DaemonMessage::PanePids { .. } => "PanePids",
         DaemonMessage::Ack => "Ack",
         DaemonMessage::KeyModeChanged { .. } => "KeyModeChanged",
         DaemonMessage::ShutdownAck => "ShutdownAck",

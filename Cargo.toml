@@ -9,6 +9,7 @@ members = [
     "crates/termoth-store",
     "crates/termoth-pty",
     "crates/termoth-git",
+    "crates/termoth-monitor",
     "crates/termoth-daemon",
     "crates/termoth-cli",
     "crates/termoth-ui",
@@ -78,5 +79,6 @@ gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 harfrust = "0.16.2"
 async-channel = "2"
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 image = { version = "0.25.1", default-features = false }
 smallvec = "1"

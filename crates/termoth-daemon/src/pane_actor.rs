@@ -157,6 +157,7 @@ pub(crate) enum PaneCmd {
 #[derive(Clone)]
 pub(crate) struct PaneHandle {
     pane_id: PaneId,
+    shell_pid: Option<u32>,
     cmd_tx: mpsc::Sender<PaneCmd>,
     input_tx: mpsc::Sender<InputPacket>,
     input_budget: Arc<Semaphore>,
@@ -167,6 +168,7 @@ impl fmt::Debug for PaneHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PaneHandle")
             .field("pane_id", &self.pane_id)
+            .field("shell_pid", &self.shell_pid)
             .field("closed", &self.cmd_tx.is_closed())
             .finish()
     }
@@ -229,6 +231,7 @@ impl PaneHandle {
         };
 
         let pty = Arc::new(PtySession::spawn(pty_cfg)?);
+        let shell_pid = pty.pid();
         let pty_writer = pty.writer();
 
         let now = now_unix_ms();
@@ -327,11 +330,18 @@ impl PaneHandle {
 
         Ok(Self {
             pane_id: params.pane_id,
+            shell_pid,
             cmd_tx,
             input_tx,
             input_budget,
             done_rx,
         })
+    }
+
+    /// Returns the OS process identifier of the spawned shell child captured at spawn time.
+    #[must_use]
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
     }
 
     /// Registers `client_id` as a subscriber and enqueues the initial `PaneAttached` snapshot
