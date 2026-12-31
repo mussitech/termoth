@@ -1958,15 +1958,17 @@ fn resolve_macos_bundle_inputs(
     })
 }
 
+fn has_app_bundle_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
 fn resolve_macos_bundle_out(out_arg: Option<PathBuf>, profile_dir: &Path) -> PathBuf {
     match out_arg {
         None => profile_dir.join("Termoth.app"),
         Some(path) => {
-            let is_app_bundle = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
-            if is_app_bundle {
+            if has_app_bundle_extension(&path) {
                 path
             } else {
                 path.join("Termoth.app")
@@ -1975,11 +1977,27 @@ fn resolve_macos_bundle_out(out_arg: Option<PathBuf>, profile_dir: &Path) -> Pat
     }
 }
 
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
 fn resolve_user_applications_dir() -> Result<PathBuf, Box<dyn Error>> {
     let home = non_empty_env("HOME")
         .ok_or("HOME environment variable is unset; cannot install into ~/Applications")?;
-    let home_dir = PathBuf::from(home);
-    if !is_real_dir_not_symlink(&home_dir) {
+    ensure_user_applications_dir(Path::new(&home))
+}
+
+fn ensure_user_applications_dir(home_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    if !is_real_dir_not_symlink(home_dir) {
         return Err(format!(
             "refusing non-directory or symlinked HOME path: {}",
             home_dir.display()
@@ -1996,9 +2014,23 @@ fn resolve_user_applications_dir() -> Result<PathBuf, Box<dyn Error>> {
                 )
                 .into());
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let mode = meta.permissions().mode();
+                if mode & 0o022 != 0 {
+                    let perm_bits = mode & 0o7777;
+                    return Err(format!(
+                        "refusing group- or world-writable install root {} (mode {perm_bits:04o}; expected no group/other write bits)",
+                        apps_dir.display()
+                    )
+                    .into());
+                }
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(&apps_dir)?;
+            create_private_dir(&apps_dir)?;
         }
         Err(err) => return Err(err.into()),
     }
@@ -2078,7 +2110,7 @@ fn create_unique_sibling_dir(
 ) -> Result<PathBuf, Box<dyn Error>> {
     for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
         let candidate = parent.join(format!(".{bundle_name}.{kind}.{}", unpredictable_suffix()));
-        match fs::create_dir(&candidate) {
+        match create_private_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -2218,48 +2250,58 @@ fn stage_and_swap_macos_bundle(
         .into());
     }
 
-    let stage_dir = create_unique_sibling_dir(parent, bundle_name, "stage")?;
+    let stage_holder = create_unique_sibling_dir(parent, bundle_name, "stage")?;
+    let stage_bundle_name = if has_app_bundle_extension(Path::new(bundle_name)) {
+        bundle_name
+    } else {
+        "Termoth.app"
+    };
+    let stage_bundle = stage_holder.join(stage_bundle_name);
 
-    if let Err(err) = populate_macos_bundle_dir(&stage_dir, inputs) {
-        let _ = remove_path_cleanly(&stage_dir);
+    if let Err(err) = fs::create_dir(&stage_bundle) {
+        let _ = remove_path_cleanly(&stage_holder);
+        return Err(err.into());
+    }
+
+    if let Err(err) = populate_macos_bundle_dir(&stage_bundle, inputs) {
+        let _ = remove_path_cleanly(&stage_holder);
         return Err(err);
     }
 
-    if sign_bundle && let Err(err) = adhoc_codesign_macos_bundle(&stage_dir) {
-        let _ = remove_path_cleanly(&stage_dir);
+    if sign_bundle && let Err(err) = adhoc_codesign_macos_bundle(&stage_bundle) {
+        let _ = remove_path_cleanly(&stage_holder);
         return Err(err);
     }
 
-    refuse_symlink_path(dst_bundle, "macOS bundle destination")?;
+    if let Err(err) = refuse_symlink_path(dst_bundle, "macOS bundle destination") {
+        let _ = remove_path_cleanly(&stage_holder);
+        return Err(err);
+    }
     match fs::symlink_metadata(dst_bundle) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(rename_err) = fs::rename(&stage_dir, dst_bundle) {
-                let _ = remove_path_cleanly(&stage_dir);
+            if let Err(rename_err) = fs::rename(&stage_bundle, dst_bundle) {
+                let _ = remove_path_cleanly(&stage_holder);
                 return Err(rename_err.into());
             }
+            let _ = remove_path_cleanly(&stage_holder);
             Ok(())
         }
         Ok(meta) if meta.file_type().is_dir() => {
             let backup_holder = match create_unique_sibling_dir(parent, bundle_name, "old") {
                 Ok(dir) => dir,
                 Err(err) => {
-                    let _ = remove_path_cleanly(&stage_dir);
+                    let _ = remove_path_cleanly(&stage_holder);
                     return Err(err);
                 }
             };
-            if let Err(err) = set_unix_mode(&backup_holder, 0o700) {
-                let _ = remove_path_cleanly(&backup_holder);
-                let _ = remove_path_cleanly(&stage_dir);
-                return Err(err);
-            }
             let backup_dir = backup_holder.join(bundle_name);
             if let Err(err) = fs::rename(dst_bundle, &backup_dir) {
                 let _ = remove_path_cleanly(&backup_holder);
-                let _ = remove_path_cleanly(&stage_dir);
+                let _ = remove_path_cleanly(&stage_holder);
                 return Err(err.into());
             }
-            if let Err(swap_err) = fs::rename(&stage_dir, dst_bundle) {
-                let _ = remove_path_cleanly(&stage_dir);
+            if let Err(swap_err) = fs::rename(&stage_bundle, dst_bundle) {
+                let _ = remove_path_cleanly(&stage_holder);
                 if let Err(rollback_err) = fs::rename(&backup_dir, dst_bundle) {
                     return Err(format!(
                         "failed to swap new bundle into {}: {swap_err}; rollback from {} also failed: {rollback_err}",
@@ -2275,11 +2317,12 @@ fn stage_and_swap_macos_bundle(
                 )
                 .into());
             }
+            let _ = remove_path_cleanly(&stage_holder);
             let _ = remove_path_cleanly(&backup_holder);
             Ok(())
         }
         Ok(_) => {
-            let _ = remove_path_cleanly(&stage_dir);
+            let _ = remove_path_cleanly(&stage_holder);
             Err(format!(
                 "refusing to overwrite non-directory bundle path: {}",
                 dst_bundle.display()
@@ -2287,7 +2330,7 @@ fn stage_and_swap_macos_bundle(
             .into())
         }
         Err(err) => {
-            let _ = remove_path_cleanly(&stage_dir);
+            let _ = remove_path_cleanly(&stage_holder);
             Err(err.into())
         }
     }
@@ -2405,6 +2448,12 @@ mod tests {
         // Stage without codesign since fixture binaries are synthetic byte payloads.
         stage_and_swap_macos_bundle(&inputs, &bundle, false)?;
 
+        let mut fresh_entries: Vec<String> = fs::read_dir(&out_dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, std::io::Error>>()?;
+        fresh_entries.sort();
+        assert_eq!(fresh_entries, vec!["Termoth.app"]);
+
         assert_eq!(
             fs::read(bundle.join("Contents/MacOS/Termoth"))?,
             b"app-binary-v1"
@@ -2465,14 +2514,28 @@ mod tests {
         out_entries.sort();
         assert_eq!(out_entries, vec!["Termoth.app"]);
 
-        // Symlinked destination must be rejected.
+        // Symlinked destination and group/world-writable ~/Applications must be rejected.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt as _;
+
             let real_dir = tmp.join("real-target");
             fs::create_dir_all(&real_dir)?;
             let symlink_bundle = tmp.join("Symlinked.app");
             std::os::unix::fs::symlink(&real_dir, &symlink_bundle)?;
             assert!(stage_and_swap_macos_bundle(&inputs, &symlink_bundle, false).is_err());
+
+            let fake_home = tmp.join("fake-home");
+            fs::create_dir_all(&fake_home)?;
+            let apps_dir = ensure_user_applications_dir(&fake_home)?;
+            assert_eq!(
+                fs::symlink_metadata(&apps_dir)?.permissions().mode() & 0o777,
+                0o700
+            );
+            set_unix_mode(&apps_dir, 0o775)?;
+            assert!(ensure_user_applications_dir(&fake_home).is_err());
+            set_unix_mode(&apps_dir, 0o755)?;
+            assert_eq!(ensure_user_applications_dir(&fake_home)?, apps_dir);
         }
 
         remove_path_cleanly(&tmp)?;
