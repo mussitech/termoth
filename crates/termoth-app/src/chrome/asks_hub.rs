@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size,
+    Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful,
     StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_protocol::{
@@ -284,6 +284,606 @@ const fn read_only_hint(source: PendingAskSource) -> &'static str {
     }
 }
 
+/// Stable unique element key derived strictly from `source` + `ask_id` (never list index) so
+/// live ask reorder/insertion can never retarget a GPUI click handler to another ask.
+pub(crate) fn ask_item_key(item: &AsksHubAskItem) -> String {
+    format!("{}-{}", source_id_tag(item.source), item.ask_id)
+}
+
+/// Shared resolution feedback banner reused by both the Pending Asks Hub and Page 2 Agent View.
+///
+/// Callers supply a unique `id_prefix` (`"asks-hub"` vs `"agent-view"`) and outer border/padding
+/// styling so both surfaces share one source of truth with disjoint GPUI element IDs.
+pub(crate) fn render_feedback_banner(
+    theme: &TermothTheme,
+    feedback: &AsksHubFeedback,
+    id_prefix: &str,
+    on_dismiss: UiAction,
+) -> Div {
+    let (body_font, _, _) = ui_body_font(theme);
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let (badge_label, accent) = match feedback.kind {
+        ResolutionFeedbackKind::Applied => ("Applied", theme.colors.luz),
+        ResolutionFeedbackKind::NotApplied => ("Not applied", theme.colors.cursor),
+        ResolutionFeedbackKind::Failed => ("Failed", theme.colors.erro),
+    };
+    let ghost_hover_bg = theme.colors.papel.alpha(0.10);
+    let ghost_hover_fg = theme.colors.papel;
+
+    div()
+        .w_full()
+        .py(px(7.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .bg(accent.alpha(0.11))
+        .border_color(accent.alpha(0.32))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .flex_shrink_0()
+                        .rounded(theme.geometry.radius_pill)
+                        .bg(accent),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font(cap_font)
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(accent)
+                        .child(badge_label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font(body_font)
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.colors.texto)
+                        .child(feedback.message.clone()),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-dismiss-feedback")))
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .text_size(px(12.0))
+                .text_color(theme.colors.apagado)
+                .cursor_pointer()
+                .hover(move |s| s.bg(ghost_hover_bg).text_color(ghost_hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(window, cx);
+                })
+                .child("×"),
+        )
+}
+
+/// Shared ask metadata badge row (priority, source, risk, optional truncation indicator, and pane
+/// label) reused by both Pending Asks Hub and Page 2 Agent View.
+pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let (prio_label, prio_bg, prio_border, prio_fg) = priority_badge_spec(theme, item.priority);
+    let (risk_label, risk_bg, risk_border, risk_fg) = risk_badge_spec(theme, item.risk_level);
+
+    let badge_chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
+        div()
+            .flex_shrink_0()
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(theme.geometry.radius_compact)
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .font(metric_font.clone())
+            .text_size(px(10.5))
+            .line_height(px(14.0))
+            .text_color(fg)
+            .child(text)
+    };
+
+    let mut meta_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_hidden()
+        .child(badge_chip(
+            SharedString::from(prio_label),
+            prio_bg,
+            prio_border,
+            prio_fg,
+        ))
+        .child(badge_chip(
+            SharedString::from(source_label(item.source)),
+            theme.colors.noite,
+            chrome_hairline(theme),
+            theme.colors.texto,
+        ))
+        .child(badge_chip(
+            SharedString::from(risk_label),
+            risk_bg,
+            risk_border,
+            risk_fg,
+        ));
+
+    if item.payload_may_be_truncated {
+        let escalated = is_ask_escalated(item.priority, item.risk_level);
+        let warn_accent = if escalated {
+            theme.colors.erro
+        } else {
+            theme.colors.cursor
+        };
+        meta_row = meta_row.child(badge_chip(
+            SharedString::from("truncated"),
+            warn_accent.alpha(0.14),
+            warn_accent.alpha(0.38),
+            warn_accent,
+        ));
+    }
+
+    if let Some(pane_label) = item.pane_label.as_ref() {
+        meta_row = meta_row.child(
+            div()
+                .flex_shrink_1()
+                .min_w(px(0.0))
+                .truncate()
+                .font(cap_font)
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.apagado)
+                .child(SharedString::from(format!("· {pane_label}"))),
+        );
+    }
+
+    meta_row
+}
+
+/// Shared single-line collapsed redacted command summary box for an ask card.
+pub(crate) fn render_ask_summary_preview(
+    theme: &TermothTheme,
+    summary_detail: &SharedString,
+) -> Div {
+    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    div()
+        .w_full()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(chrome_hairline(theme))
+        .truncate()
+        .font(metric_font)
+        .text_size(metric_size)
+        .line_height(metric_lh)
+        .text_color(theme.colors.texto)
+        .child(summary_detail.clone())
+}
+
+/// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
+/// `MAX_INSPECT_LINES` (`512`) line rendering, and explicit truncation warning footer.
+pub(crate) fn render_cas_inspect_box(
+    theme: &TermothTheme,
+    item: &AsksHubAskItem,
+    id_prefix: &str,
+    max_h_px: f32,
+) -> Stateful<Div> {
+    let (cap_font, _, _) = caption_font(theme);
+    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let item_key = ask_item_key(item);
+    let escalated = is_ask_escalated(item.priority, item.risk_level);
+    let payload_text = if item.expanded_detail.is_empty() {
+        "(no payload preview)"
+    } else {
+        item.expanded_detail.as_ref()
+    };
+    let truncation = analyze_inspect_payload_truncation(
+        payload_text,
+        if item.payload_may_be_truncated {
+            MAX_PROTOCOL_TEXT_BYTES
+        } else {
+            item.expanded_detail.len()
+        },
+    );
+    let is_truncated = truncation.is_truncated();
+    let warn_accent = if escalated {
+        theme.colors.erro
+    } else {
+        theme.colors.cursor
+    };
+
+    let mut inspect_box = div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-inspect-body-{item_key}"
+        )))
+        .w_full()
+        .flex_shrink_0()
+        .max_h(px(max_h_px))
+        .overflow_y_scroll()
+        .p(px(8.0))
+        .rounded(px(6.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(if escalated {
+            theme.colors.erro.alpha(0.32)
+        } else if is_truncated {
+            theme.colors.cursor.alpha(0.40)
+        } else {
+            chrome_hairline(theme)
+        })
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+
+    if item.sha256_short_prefix.is_some() || is_truncated {
+        let mut header_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .pb(px(4.0))
+            .border_b_1()
+            .border_color(chrome_hairline(theme))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font(cap_font.clone())
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .text_color(if is_truncated {
+                        warn_accent
+                    } else {
+                        theme.colors.apagado
+                    })
+                    .child(if is_truncated {
+                        if item.resolvable {
+                            "CAS PAYLOAD · TRUNCATED PREVIEW"
+                        } else {
+                            "PAYLOAD · TRUNCATED PREVIEW"
+                        }
+                    } else {
+                        "CAS VERIFIED PAYLOAD"
+                    }),
+            );
+        if let Some(prefix) = item.sha256_short_prefix.as_ref() {
+            header_row = header_row.child(
+                div()
+                    .flex_shrink_0()
+                    .font(metric_font.clone())
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(warn_accent)
+                    .child(prefix.clone()),
+            );
+        }
+        inspect_box = inspect_box.child(header_row);
+    }
+
+    for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
+        inspect_box = inspect_box.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_shrink_0()
+                .font(metric_font.clone())
+                .text_size(metric_size)
+                .line_height(metric_lh)
+                .text_color(theme.colors.texto)
+                .child(SharedString::from(if line.is_empty() {
+                    " ".to_owned()
+                } else {
+                    line.to_owned()
+                })),
+        );
+    }
+
+    if is_truncated {
+        let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
+            (true, true) => SharedString::from(format!(
+                "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
+                truncation.shown_lines, truncation.total_lines
+            )),
+            (true, false) => SharedString::from(format!(
+                "Showing {} of {} lines — payload truncated",
+                truncation.shown_lines, truncation.total_lines
+            )),
+            (false, true) => SharedString::from(
+                "Payload truncated at protocol size limit — inspect via `termoth asks list` before approving",
+            ),
+            (false, false) => SharedString::from("Payload truncated at protocol size limit"),
+        };
+        inspect_box = inspect_box.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .mt(px(2.0))
+                .px(px(6.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .bg(warn_accent.alpha(0.12))
+                .border_1()
+                .border_color(warn_accent.alpha(0.42))
+                .font(cap_font)
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(warn_accent)
+                .child(truncation_notice),
+        );
+    }
+
+    inspect_box
+}
+
+/// Shared zero-CLS CAS action button cluster (`Resolving…` vs `Approve`/`Inspect`/`Deny`, or
+/// read-only hint + `Inspect` for non-resolvable items) keyed strictly on
+/// `{id_prefix}-{kind}-{item_key}` so Pending Asks Hub and Agent View element IDs remain disjoint.
+pub(crate) fn render_cas_action_buttons(
+    theme: &TermothTheme,
+    item: &AsksHubAskItem,
+    id_prefix: &str,
+    compact: bool,
+    on_approve: UiCallback<String>,
+    on_inspect: UiCallback<String>,
+    on_deny: UiCallback<String>,
+) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let item_key = ask_item_key(item);
+
+    let approve_bg = theme.colors.dobra.alpha(0.78);
+    let approve_hover_bg = theme.colors.dobra;
+    let approve_border = theme.colors.asa.alpha(0.55);
+    let deny_bg = theme.colors.erro.alpha(0.16);
+    let deny_hover_bg = theme.colors.erro.alpha(0.28);
+    let deny_border = theme.colors.erro.alpha(0.45);
+    let subtle_btn_hover_bg = theme.colors.papel.alpha(0.10);
+    let subtle_btn_hover_fg = theme.colors.papel;
+
+    let (approve_w, inspect_w, deny_w, resolving_w) = if compact {
+        // `72 + 6 + 68 + 6 + 68 = 220px` exact zero-CLS in-flight width match.
+        (72.0, 68.0, 68.0, 220.0)
+    } else {
+        // `84 + 6 + 76 + 6 + 64 = 236px` exact zero-CLS in-flight width match.
+        (84.0, 76.0, 64.0, 236.0)
+    };
+    let approve_label = if compact { "Approve" } else { "Approve (s)" };
+    let inspect_label = match (compact, item.expanded) {
+        (true, true) => "Hide",
+        (true, false) => "Inspect",
+        (false, true) => "Hide (v)",
+        (false, false) => "Inspect (v)",
+    };
+    let deny_label = if compact { "Deny" } else { "Deny (n)" };
+
+    let mut primary_actions = div().flex().flex_row().items_center().gap(px(6.0));
+
+    if item.resolvable {
+        if item.in_flight {
+            primary_actions = primary_actions.child(
+                div()
+                    .w(px(resolving_w))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(theme.colors.noite)
+                    .border_1()
+                    .border_color(chrome_hairline(theme))
+                    .font(cap_font)
+                    .text_size(cap_size)
+                    .line_height(cap_lh)
+                    .text_color(theme.colors.apagado)
+                    .child("Resolving…"),
+            );
+        } else {
+            let approve_id = item.ask_id.clone();
+            let inspect_id = item.ask_id.clone();
+            let deny_id = item.ask_id.clone();
+
+            primary_actions = primary_actions
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-approve-btn-{item_key}"
+                        )))
+                        .w(px(approve_w))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(approve_bg)
+                        .border_1()
+                        .border_color(approve_border)
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.papel)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(approve_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_approve(approve_id.clone(), window, cx);
+                        })
+                        .child(approve_label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-inspect-btn-{item_key}"
+                        )))
+                        .w(px(inspect_w))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(if item.expanded {
+                            theme.colors.noite
+                        } else {
+                            theme.colors.grafite
+                        })
+                        .border_1()
+                        .border_color(if item.expanded {
+                            theme.colors.asa.alpha(0.55)
+                        } else {
+                            overlay_hairline(theme)
+                        })
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(if item.expanded {
+                            theme.colors.papel
+                        } else {
+                            theme.colors.texto
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_inspect(inspect_id.clone(), window, cx);
+                        })
+                        .child(inspect_label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-deny-btn-{item_key}"
+                        )))
+                        .w(px(deny_w))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(deny_bg)
+                        .border_1()
+                        .border_color(deny_border)
+                        .font(cap_font)
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.erro)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(deny_hover_bg).text_color(subtle_btn_hover_fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_deny(deny_id.clone(), window, cx);
+                        })
+                        .child(deny_label),
+                );
+        }
+    } else {
+        // Non-resolvable asks (P2 mthop, P3 decision, or missing/zero digest) NEVER render
+        // Approve or Deny controls.
+        let inspect_id = item.ask_id.clone();
+        primary_actions = primary_actions
+            .child(
+                div()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(theme.colors.noite)
+                    .border_1()
+                    .border_color(chrome_hairline(theme))
+                    .font(cap_font.clone())
+                    .text_size(cap_size)
+                    .line_height(cap_lh)
+                    .text_color(theme.colors.apagado)
+                    .child(read_only_hint(item.source)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-inspect-btn-{item_key}"
+                    )))
+                    .w(px(inspect_w))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(if item.expanded {
+                        theme.colors.noite
+                    } else {
+                        theme.colors.grafite
+                    })
+                    .border_1()
+                    .border_color(if item.expanded {
+                        theme.colors.asa.alpha(0.55)
+                    } else {
+                        overlay_hairline(theme)
+                    })
+                    .font(cap_font)
+                    .text_size(cap_size)
+                    .line_height(cap_lh)
+                    .text_color(if item.expanded {
+                        theme.colors.papel
+                    } else {
+                        theme.colors.texto
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_inspect(inspect_id.clone(), window, cx);
+                    })
+                    .child(inspect_label),
+            );
+    }
+
+    primary_actions
+}
+
 /// Renders the strictly **100% opaque** (`grafite` `#26282a` + `1px` `overlay_hairline` +
 /// top-rim specular + ambient `overlay_shadows()`, ZERO backdrop blur) **Pending Asks Hub** modal.
 #[must_use]
@@ -297,7 +897,7 @@ pub fn render_asks_hub(
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
 
     let on_refresh = Rc::clone(&actions.on_refresh);
     let on_dismiss_btn = Rc::clone(&actions.on_dismiss);
@@ -425,86 +1025,14 @@ pub fn render_asks_hub(
         );
 
     let feedback_banner = model.feedback.as_ref().map(|fb| {
-        let (badge_label, accent) = match fb.kind {
-            ResolutionFeedbackKind::Applied => ("Applied", theme.colors.luz),
-            ResolutionFeedbackKind::NotApplied => ("Not applied", theme.colors.cursor),
-            ResolutionFeedbackKind::Failed => ("Failed", theme.colors.erro),
-        };
-        let on_dismiss_fb = Rc::clone(&actions.on_dismiss_feedback);
-        div()
-            .w_full()
-            .px(theme.geometry.spacing_md)
-            .py(px(7.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .bg(accent.alpha(0.11))
-            .border_b_1()
-            .border_color(accent.alpha(0.32))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .flex_shrink_0()
-                            .rounded(theme.geometry.radius_pill)
-                            .bg(accent),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font(cap_font.clone())
-                            .text_size(cap_size)
-                            .line_height(cap_lh)
-                            .text_color(accent)
-                            .child(badge_label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font(body_font.clone())
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .text_color(theme.colors.texto)
-                            .child(fb.message.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .id("asks-hub-dismiss-feedback")
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.colors.apagado)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(ghost_hover_bg).text_color(ghost_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_dismiss_fb(window, cx);
-                    })
-                    .child("×"),
-            )
+        render_feedback_banner(
+            theme,
+            fb,
+            "asks-hub",
+            Rc::clone(&actions.on_dismiss_feedback),
+        )
+        .px(theme.geometry.spacing_md)
+        .border_b_1()
     });
 
     let mut list = div()
@@ -553,9 +1081,6 @@ pub fn render_asks_hub(
     } else {
         let selected_bg = srgb(0x2f, 0x32, 0x35);
         let unselected_hover_bg = srgb(0x2b, 0x2d, 0x30);
-        let approve_bg = theme.colors.dobra.alpha(0.78);
-        let approve_hover_bg = theme.colors.dobra;
-        let approve_border = theme.colors.asa.alpha(0.55);
         let deny_bg = theme.colors.erro.alpha(0.16);
         let deny_hover_bg = theme.colors.erro.alpha(0.28);
         let deny_border = theme.colors.erro.alpha(0.45);
@@ -565,7 +1090,7 @@ pub fn render_asks_hub(
         for item in &model.items {
             // Stable element identity keyed strictly on source + ask_id (never list index) so
             // live reorder/insertion can never retarget a GPUI click handler to another ask.
-            let item_key = format!("{}-{}", source_id_tag(item.source), item.ask_id);
+            let item_key = ask_item_key(item);
             let escalated = is_ask_escalated(item.priority, item.risk_level);
             let rail_accent = if escalated {
                 theme.colors.erro
@@ -578,67 +1103,6 @@ pub fn render_asks_hub(
                 theme.colors.asa
             };
 
-            let (prio_label, prio_bg, prio_border, prio_fg) =
-                priority_badge_spec(theme, item.priority);
-            let (risk_label, risk_bg, risk_border, risk_fg) =
-                risk_badge_spec(theme, item.risk_level);
-
-            let badge_chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
-                div()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(theme.geometry.radius_compact)
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
-                    .font(metric_font.clone())
-                    .text_size(px(10.5))
-                    .line_height(px(14.0))
-                    .text_color(fg)
-                    .child(text)
-            };
-
-            let mut meta_row = div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .overflow_hidden()
-                .child(badge_chip(
-                    SharedString::from(prio_label),
-                    prio_bg,
-                    prio_border,
-                    prio_fg,
-                ))
-                .child(badge_chip(
-                    SharedString::from(source_label(item.source)),
-                    theme.colors.noite,
-                    chrome_hairline(theme),
-                    theme.colors.texto,
-                ))
-                .child(badge_chip(
-                    SharedString::from(risk_label),
-                    risk_bg,
-                    risk_border,
-                    risk_fg,
-                ));
-
-            if let Some(pane_label) = item.pane_label.as_ref() {
-                meta_row = meta_row.child(
-                    div()
-                        .flex_shrink_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .font(cap_font.clone())
-                        .text_size(cap_size)
-                        .line_height(cap_lh)
-                        .text_color(theme.colors.apagado)
-                        .child(SharedString::from(format!("· {pane_label}"))),
-                );
-            }
-
             let mut card_content = div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -646,7 +1110,7 @@ pub fn render_asks_hub(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(meta_row)
+                .child(render_ask_meta_badges(theme, item))
                 .child(
                     div()
                         .w_full()
@@ -658,167 +1122,11 @@ pub fn render_asks_hub(
                 );
 
             if item.expanded {
-                let payload_text = if item.expanded_detail.is_empty() {
-                    "(no payload preview)"
-                } else {
-                    item.expanded_detail.as_ref()
-                };
-                let truncation = analyze_inspect_payload_truncation(
-                    payload_text,
-                    if item.payload_may_be_truncated {
-                        MAX_PROTOCOL_TEXT_BYTES
-                    } else {
-                        item.expanded_detail.len()
-                    },
-                );
-                let is_truncated = truncation.is_truncated();
-                let warn_accent = if escalated {
-                    theme.colors.erro
-                } else {
-                    theme.colors.cursor
-                };
-
-                let mut inspect_box = div()
-                    .id(SharedString::from(format!(
-                        "asks-hub-inspect-body-{item_key}"
-                    )))
-                    .w_full()
-                    .flex_shrink_0()
-                    .max_h(px(164.0))
-                    .overflow_y_scroll()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(theme.colors.noite)
-                    .border_1()
-                    .border_color(if escalated {
-                        theme.colors.erro.alpha(0.32)
-                    } else if is_truncated {
-                        theme.colors.cursor.alpha(0.40)
-                    } else {
-                        chrome_hairline(theme)
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0));
-
-                if item.sha256_short_prefix.is_some() || is_truncated {
-                    let mut header_row = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .pb(px(4.0))
-                        .border_b_1()
-                        .border_color(chrome_hairline(theme))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .font(cap_font.clone())
-                                .text_size(px(10.5))
-                                .line_height(px(14.0))
-                                .text_color(if is_truncated {
-                                    warn_accent
-                                } else {
-                                    theme.colors.apagado
-                                })
-                                .child(if is_truncated {
-                                    if item.resolvable {
-                                        "CAS PAYLOAD · TRUNCATED PREVIEW"
-                                    } else {
-                                        "PAYLOAD · TRUNCATED PREVIEW"
-                                    }
-                                } else {
-                                    "CAS VERIFIED PAYLOAD"
-                                }),
-                        );
-                    if let Some(prefix) = item.sha256_short_prefix.as_ref() {
-                        header_row = header_row.child(
-                            div()
-                                .flex_shrink_0()
-                                .font(metric_font.clone())
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(warn_accent)
-                                .child(prefix.clone()),
-                        );
-                    }
-                    inspect_box = inspect_box.child(header_row);
-                }
-
-                for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
-                    inspect_box = inspect_box.child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_shrink_0()
-                            .font(metric_font.clone())
-                            .text_size(metric_size)
-                            .line_height(metric_lh)
-                            .text_color(theme.colors.texto)
-                            .child(SharedString::from(if line.is_empty() {
-                                " ".to_owned()
-                            } else {
-                                line.to_owned()
-                            })),
-                    );
-                }
-
-                if is_truncated {
-                    let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
-                        (true, true) => SharedString::from(format!(
-                            "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
-                            truncation.shown_lines, truncation.total_lines
-                        )),
-                        (true, false) => SharedString::from(format!(
-                            "Showing {} of {} lines — payload truncated",
-                            truncation.shown_lines, truncation.total_lines
-                        )),
-                        (false, true) => SharedString::from(
-                            "Payload truncated at protocol size limit — inspect via `termoth asks list` before approving",
-                        ),
-                        (false, false) => {
-                            SharedString::from("Payload truncated at protocol size limit")
-                        }
-                    };
-                    inspect_box = inspect_box.child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .mt(px(2.0))
-                            .px(px(6.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .bg(warn_accent.alpha(0.12))
-                            .border_1()
-                            .border_color(warn_accent.alpha(0.42))
-                            .font(cap_font.clone())
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(warn_accent)
-                            .child(truncation_notice),
-                    );
-                }
-
-                card_content = card_content.child(inspect_box);
+                card_content =
+                    card_content.child(render_cas_inspect_box(theme, item, "asks-hub", 164.0));
             } else if !item.summary_detail.is_empty() {
-                card_content = card_content.child(
-                    div()
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
-                        .bg(theme.colors.noite)
-                        .border_1()
-                        .border_color(chrome_hairline(theme))
-                        .truncate()
-                        .font(metric_font.clone())
-                        .text_size(metric_size)
-                        .line_height(metric_lh)
-                        .text_color(theme.colors.texto)
-                        .child(item.summary_detail.clone()),
-                );
+                card_content =
+                    card_content.child(render_ask_summary_preview(theme, &item.summary_detail));
             }
 
             // Action strip with strictly fixed-width slots for zero CLS across states.
@@ -831,212 +1139,15 @@ pub fn render_asks_hub(
                 .justify_between()
                 .gap(px(8.0));
 
-            let mut primary_actions = div().flex().flex_row().items_center().gap(px(6.0));
-
-            if item.resolvable {
-                if item.in_flight {
-                    primary_actions = primary_actions.child(
-                        div()
-                            .w(px(236.0))
-                            .h(px(24.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.0))
-                            .bg(theme.colors.noite)
-                            .border_1()
-                            .border_color(chrome_hairline(theme))
-                            .font(cap_font.clone())
-                            .text_size(cap_size)
-                            .line_height(cap_lh)
-                            .text_color(theme.colors.apagado)
-                            .child("Resolving…"),
-                    );
-                } else {
-                    let approve_id = item.ask_id.clone();
-                    let on_approve = Rc::clone(&actions.on_approve);
-                    let inspect_id = item.ask_id.clone();
-                    let on_inspect = Rc::clone(&actions.on_toggle_inspect);
-                    let deny_id = item.ask_id.clone();
-                    let on_deny = Rc::clone(&actions.on_deny);
-
-                    primary_actions = primary_actions
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "asks-hub-approve-btn-{item_key}"
-                                )))
-                                .w(px(84.0))
-                                .h(px(24.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .bg(approve_bg)
-                                .border_1()
-                                .border_color(approve_border)
-                                .font(cap_font.clone())
-                                .text_size(cap_size)
-                                .line_height(cap_lh)
-                                .text_color(theme.colors.papel)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(approve_hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_approve(approve_id.clone(), window, cx);
-                                })
-                                .child("Approve (s)"),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("asks-hub-inspect-{item_key}")))
-                                .w(px(76.0))
-                                .h(px(24.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .bg(if item.expanded {
-                                    theme.colors.noite
-                                } else {
-                                    theme.colors.grafite
-                                })
-                                .border_1()
-                                .border_color(if item.expanded {
-                                    theme.colors.asa.alpha(0.55)
-                                } else {
-                                    overlay_hairline(theme)
-                                })
-                                .font(cap_font.clone())
-                                .text_size(cap_size)
-                                .line_height(cap_lh)
-                                .text_color(if item.expanded {
-                                    theme.colors.papel
-                                } else {
-                                    theme.colors.texto
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_inspect(inspect_id.clone(), window, cx);
-                                })
-                                .child(if item.expanded {
-                                    "Hide (v)"
-                                } else {
-                                    "Inspect (v)"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("asks-hub-deny-btn-{item_key}")))
-                                .w(px(64.0))
-                                .h(px(24.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .bg(deny_bg)
-                                .border_1()
-                                .border_color(deny_border)
-                                .font(cap_font.clone())
-                                .text_size(cap_size)
-                                .line_height(cap_lh)
-                                .text_color(theme.colors.erro)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(deny_hover_bg).text_color(subtle_btn_hover_fg))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_deny(deny_id.clone(), window, cx);
-                                })
-                                .child("Deny (n)"),
-                        );
-                }
-            } else {
-                // Non-resolvable asks (P2 mthop, P3 decision, or missing/zero digest) NEVER render
-                // Approve or Deny controls.
-                let inspect_id = item.ask_id.clone();
-                let on_inspect = Rc::clone(&actions.on_toggle_inspect);
-                primary_actions = primary_actions
-                    .child(
-                        div()
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.0))
-                            .bg(theme.colors.noite)
-                            .border_1()
-                            .border_color(chrome_hairline(theme))
-                            .font(cap_font.clone())
-                            .text_size(cap_size)
-                            .line_height(cap_lh)
-                            .text_color(theme.colors.apagado)
-                            .child(read_only_hint(item.source)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("asks-hub-inspect-{item_key}")))
-                            .w(px(76.0))
-                            .h(px(24.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.0))
-                            .bg(if item.expanded {
-                                theme.colors.noite
-                            } else {
-                                theme.colors.grafite
-                            })
-                            .border_1()
-                            .border_color(if item.expanded {
-                                theme.colors.asa.alpha(0.55)
-                            } else {
-                                overlay_hairline(theme)
-                            })
-                            .font(cap_font.clone())
-                            .text_size(cap_size)
-                            .line_height(cap_lh)
-                            .text_color(if item.expanded {
-                                theme.colors.papel
-                            } else {
-                                theme.colors.texto
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_inspect(inspect_id.clone(), window, cx);
-                            })
-                            .child(if item.expanded {
-                                "Hide (v)"
-                            } else {
-                                "Inspect (v)"
-                            }),
-                    );
-            }
+            let primary_actions = render_cas_action_buttons(
+                theme,
+                item,
+                "asks-hub",
+                false,
+                Rc::clone(&actions.on_approve),
+                Rc::clone(&actions.on_toggle_inspect),
+                Rc::clone(&actions.on_deny),
+            );
 
             let mut secondary_actions = div().flex().flex_row().items_center().gap(px(6.0));
             if item.selected && item.resolvable && !item.in_flight && !model.deny_reason_editing {
