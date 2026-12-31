@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
-use termoth_redact::sha256_prefix4;
+use termoth_redact::{CustomRule, Redactor, sha256_prefix4};
 use termoth_store::{
     ApprovalOutcome, ApprovalRiskLevel, CURRENT_SCHEMA_VERSION, MAX_PENDING_ASKS,
     NewApprovalRecord, NewCommandBlock, NewHookEventRecord, NewNotification,
@@ -640,7 +640,6 @@ fn schema_v1_to_v2_upgrade_preserves_existing_rows() -> Result<(), Box<dyn Error
     // Re-open with v2 Store and verify seamless upgrade without losing v1 rows.
     {
         let store = Store::open(&db_path)?;
-        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
         assert_eq!(store.schema_version()?, 2);
 
         let project = store
@@ -1175,6 +1174,171 @@ fn v2_redaction_first_dedup_bounded_retention_and_redacted_debug() -> Result<(),
         .collect();
     assert_eq!(hook_names, ["Hook4", "Hook3"]);
     assert!(bounded.list_hook_events(0)?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("v2-evasion")?;
+    let db_path = temp.path().join("evasion").join("state.db");
+    let custom_redactor =
+        Redactor::with_custom_rules([CustomRule::new("custom_vault", r"\bVAULT_[A-Z0-9]{12}\b")
+            .with_prefilter_hints(["VAULT_"])])?;
+
+    // Assemble synthetic secrets dynamically so static scanners never flag test fixtures.
+    let aws_left = ["AKIA", "012345"].concat();
+    let aws_right = "6789ABCDEF";
+    let aws_cf_raw = format!("{aws_left}\u{206A}{aws_right}");
+    let aws_vs_raw = format!("{aws_left}\u{FE0F}{aws_right}");
+    let aws_cr_raw = format!("status ok\r{aws_left}\r{aws_right}");
+    let vault_secret = ["VAULT_", "ABCDEF123456"].concat();
+    let expected_vault_tag = format!(
+        "[REDACTED:custom_vault:{}]",
+        sha256_prefix4(vault_secret.as_bytes())
+    );
+    let nul_vault_raw = format!("prefix\x00{vault_secret}\x00suffix");
+    let utf8_nul_vault_raw = format!("café\x00{vault_secret}\x00日本語");
+
+    {
+        let store = Store::open_with_redactor(&db_path, custom_redactor)?;
+        assert!(store.insert_timeline_event(&NewTimelineEventRecord {
+            event_id: "evt-evasion-1".to_owned(),
+            pane_id: Some(7),
+            actor: TimelineActor::Hook,
+            kind: "evasion_check".to_owned(),
+            title: format!("check {aws_cf_raw} and {nul_vault_raw}"),
+            body: format!(
+                "{aws_cf_raw} | {aws_vs_raw} | {aws_cr_raw} | {nul_vault_raw} | {utf8_nul_vault_raw}"
+            ),
+            diff_origin: None,
+            diff_path: None,
+            diff_additions: 0,
+            diff_deletions: 0,
+            timestamp_ms: 1_000,
+        })?);
+
+        let events = store.list_timeline_events(Some(7), 10)?;
+        assert_eq!(events.len(), 1);
+        let saved = &events[0];
+
+        assert!(saved.title.contains("[REDACTED:aws_key:"));
+        assert!(
+            saved
+                .title
+                .contains(&format!("prefix{expected_vault_tag}suffix"))
+        );
+        assert!(saved.body.contains("[REDACTED:aws_key:"));
+        assert!(
+            saved
+                .body
+                .contains(&format!("prefix{expected_vault_tag}suffix"))
+        );
+        assert!(
+            saved
+                .body
+                .contains(&format!("café{expected_vault_tag}日本語"))
+        );
+        assert!(!saved.body.contains('\r'));
+        assert!(!saved.body.contains('\x00'));
+        assert!(!saved.body.contains('\u{206A}'));
+        assert!(!saved.body.contains('\u{FE0F}'));
+
+        for forbidden in [aws_left.as_str(), aws_right, vault_secret.as_str()] {
+            assert!(!saved.title.contains(forbidden));
+            assert!(!saved.body.contains(forbidden));
+        }
+    }
+
+    let raw_conn = Connection::open(&db_path)?;
+    let (stored_title, stored_body): (String, String) = raw_conn.query_row(
+        "SELECT title, body FROM timeline_events WHERE event_id = 'evt-evasion-1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    for forbidden in [aws_left.as_str(), aws_right, vault_secret.as_str()] {
+        assert!(!stored_title.contains(forbidden));
+        assert!(!stored_body.contains(forbidden));
+    }
+    assert!(!stored_body.contains('\r'));
+
+    Ok(())
+}
+
+#[test]
+fn prune_resolved_approvals_removes_oldest_resolved_and_preserves_pending()
+-> Result<(), Box<dyn Error>> {
+    let store = Store::open_in_memory()?;
+    let digest = [0x33u8; 32];
+
+    // Pending rows (including one older than every resolved row) must never be pruned.
+    for (approval_id, created_at_ms) in [(1u64, 100u64), (2, 500)] {
+        store.record_approval(&NewApprovalRecord {
+            approval_id,
+            pane_id: Some(1),
+            agent_kind: "claude".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: format!("pending {approval_id}"),
+            redacted_command: "git status".to_owned(),
+            payload_sha256: digest,
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: "pending".to_owned(),
+            created_at_ms,
+            deadline_ms: created_at_ms + 60_000,
+        })?;
+    }
+
+    for (approval_id, created_at_ms, resolved_at_ms) in [
+        (10u64, 200u64, 1_000u64),
+        (11, 210, 3_000),
+        (12, 220, 2_000),
+        (13, 230, 2_500),
+    ] {
+        store.record_approval(&NewApprovalRecord {
+            approval_id,
+            pane_id: Some(1),
+            agent_kind: "codex".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: format!("resolved {approval_id}"),
+            redacted_command: "cargo check".to_owned(),
+            payload_sha256: digest,
+            risk_level: ApprovalRiskLevel::Elevated,
+            reason: "resolved".to_owned(),
+            created_at_ms,
+            deadline_ms: created_at_ms + 60_000,
+        })?;
+        assert!(store.resolve_approval_cas(
+            approval_id,
+            &digest,
+            ApprovalOutcome::Approved,
+            Some("ok"),
+            resolved_at_ms,
+        )?);
+    }
+
+    assert_eq!(store.prune_resolved_approvals(2)?, 2);
+    assert!(store.get_approval(10)?.is_none());
+    assert!(store.get_approval(12)?.is_none());
+    assert!(store.get_approval(11)?.is_some());
+    assert!(store.get_approval(13)?.is_some());
+
+    let pending_after_first = store.list_pending_approvals(10)?;
+    let pending_ids: Vec<u64> = pending_after_first
+        .iter()
+        .map(|row| row.approval_id)
+        .collect();
+    assert_eq!(pending_ids, [1, 2]);
+
+    assert_eq!(store.prune_resolved_approvals(0)?, 2);
+    assert!(store.get_approval(11)?.is_none());
+    assert!(store.get_approval(13)?.is_none());
+
+    let pending_after_zero = store.list_pending_approvals(10)?;
+    let pending_ids_zero: Vec<u64> = pending_after_zero
+        .iter()
+        .map(|row| row.approval_id)
+        .collect();
+    assert_eq!(pending_ids_zero, [1, 2]);
 
     Ok(())
 }

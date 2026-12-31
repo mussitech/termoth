@@ -44,8 +44,8 @@ pub use models::{
     TimelineActor, TimelineDiffOrigin, TimelineEventRecord, Workspace,
 };
 pub use v2_queries::{
-    MAX_HOOK_EVENTS, MAX_PENDING_ASKS, MAX_STORED_HOOK_EVENTS, MAX_STORED_TIMELINE_EVENTS,
-    MAX_TIMELINE_EVENTS,
+    MAX_HOOK_EVENTS, MAX_PENDING_ASKS, MAX_STORED_HOOK_EVENTS, MAX_STORED_RESOLVED_APPROVALS,
+    MAX_STORED_TIMELINE_EVENTS, MAX_TIMELINE_EVENTS,
 };
 
 /// Errors returned while opening, migrating, hardening, or querying [`Store`].
@@ -97,6 +97,7 @@ pub struct Store {
     path: Option<PathBuf>,
     max_stored_timeline_events: usize,
     max_stored_hook_events: usize,
+    max_stored_resolved_approvals: usize,
 }
 
 impl fmt::Debug for Store {
@@ -109,6 +110,10 @@ impl fmt::Debug for Store {
                 &self.max_stored_timeline_events,
             )
             .field("max_stored_hook_events", &self.max_stored_hook_events)
+            .field(
+                "max_stored_resolved_approvals",
+                &self.max_stored_resolved_approvals,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +150,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
             max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
+            max_stored_resolved_approvals: MAX_STORED_RESOLVED_APPROVALS,
         })
     }
 
@@ -164,6 +170,7 @@ impl Store {
             path: None,
             max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
             max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
+            max_stored_resolved_approvals: MAX_STORED_RESOLVED_APPROVALS,
         })
     }
 
