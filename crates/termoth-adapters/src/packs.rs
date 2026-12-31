@@ -203,7 +203,7 @@ pub fn parse_workflow_pack(toml_src: &str) -> Result<WorkflowPack, AdapterError>
             max: MAX_PACK_BYTES,
         });
     }
-    let pack: WorkflowPack = toml::from_str(toml_src).map_err(|err| {
+    let mut pack: WorkflowPack = toml::from_str(toml_src).map_err(|err| {
         let message = match err.span() {
             Some(span) => {
                 let (line, col) = line_col_for_byte_offset(toml_src, span.start);
@@ -216,7 +216,7 @@ pub fn parse_workflow_pack(toml_src: &str) -> Result<WorkflowPack, AdapterError>
         };
         AdapterError::TomlParse { message }
     })?;
-    validate_pack(&pack)?;
+    validate_pack(&mut pack)?;
     Ok(pack)
 }
 
@@ -272,7 +272,7 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError
     Ok(packs)
 }
 
-fn validate_pack(pack: &WorkflowPack) -> Result<(), AdapterError> {
+fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {
     validate_slug(&pack.pack.id, "pack.id", MAX_PACK_ID_BYTES)?;
     validate_non_empty_plain(&pack.pack.name, "pack.name", MAX_PACK_NAME_BYTES)?;
     validate_version(&pack.pack.version)?;
@@ -292,7 +292,7 @@ fn validate_pack(pack: &WorkflowPack) -> Result<(), AdapterError> {
             reason: format!("watch_files count exceeds maximum of {MAX_PACK_WATCH_FILES}"),
         });
     }
-    for (idx, wf) in pack.watch_files.iter().enumerate() {
+    for (idx, wf) in pack.watch_files.iter_mut().enumerate() {
         validate_watch_file(wf, idx)?;
     }
 
@@ -400,7 +400,7 @@ fn validate_hook(hook: &PackHook, idx: usize) -> Result<(), AdapterError> {
     Ok(())
 }
 
-fn validate_watch_file(wf: &PackWatchFile, idx: usize) -> Result<(), AdapterError> {
+fn validate_watch_file(wf: &mut PackWatchFile, idx: usize) -> Result<(), AdapterError> {
     validate_non_empty_plain(
         &wf.path,
         &format!("watch_files[{idx}].path"),
@@ -412,6 +412,9 @@ fn validate_watch_file(wf: &PackWatchFile, idx: usize) -> Result<(), AdapterErro
             reason: format!("watch_files[{idx}].path {reason}"),
         });
     }
+    if trimmed.len() != wf.path.len() {
+        wf.path = trimmed.to_owned();
+    }
     Ok(())
 }
 
@@ -419,13 +422,8 @@ fn unsafe_watch_path_reason(path_str: &str) -> Option<&'static str> {
     if path_str.starts_with('/') || path_str.starts_with('\\') {
         return Some("must be a workspace-relative local path without leading '/' or '\\'");
     }
-    if path_str.as_bytes().get(1) == Some(&b':')
-        && path_str
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-    {
-        return Some("must be a workspace-relative local path without drive prefix");
+    if path_str.contains(':') {
+        return Some("must not contain ':' (drive specifiers or NTFS alternate data streams)");
     }
     let path = Path::new(path_str);
     if path.is_absolute() {

@@ -9,7 +9,9 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 
 use crate::AdapterError;
-use crate::fs_guard::{read_bounded_utf8_file, redact_single_line, truncate_utf8};
+use crate::fs_guard::{
+    read_bounded_utf8_file, redact_single_line, redact_single_line_unbounded, truncate_utf8,
+};
 
 /// Maximum byte size accepted when reading a work-state or pending-decisions markdown file (256 KiB).
 pub const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
@@ -150,18 +152,21 @@ pub fn parse_work_state_markdown(content: &str, redactor: &Redactor) -> WorkStat
             continue;
         }
 
-        let item_raw = if let Some(bullet) = extract_bullet_body(trimmed, true) {
+        // Redact the full line before splitting columns on `|` so secrets containing
+        // literal pipe characters cannot be split into unredacted halves.
+        let redacted_line = redact_single_line_unbounded(raw_line, redactor);
+        let item_redacted = if let Some(bullet) = extract_bullet_body(&redacted_line, true) {
             Some(bullet)
-        } else if trimmed.starts_with('|') {
-            extract_table_cells(trimmed)
+        } else if redacted_line.starts_with('|') {
+            extract_table_cells(&redacted_line)
                 .filter(|cells| !cells.is_empty())
                 .map(|cells| cells.join(" | "))
         } else {
             None
         };
 
-        if let Some(raw_item) = item_raw {
-            let redacted = redact_single_line(&raw_item, redactor, MAX_PROTOCOL_TEXT_BYTES);
+        if let Some(item) = item_redacted {
+            let redacted = redact_single_line(&item, redactor, MAX_PROTOCOL_TEXT_BYTES);
             if !redacted.is_empty() {
                 match section {
                     WorkSection::OpenItems => summary.open_items.push(redacted),
@@ -243,8 +248,11 @@ pub fn parse_decision_entries(content: &str, redactor: &Redactor) -> Vec<Decisio
             continue;
         }
 
-        if trimmed.starts_with('|') {
-            if let Some(cells) = extract_table_cells(trimmed)
+        // Redact the full line before splitting columns on `|` so secrets containing
+        // literal pipe characters cannot be split into unredacted halves.
+        let redacted_line = redact_single_line_unbounded(raw_line, redactor);
+        if redacted_line.starts_with('|') {
+            if let Some(cells) = extract_table_cells(&redacted_line)
                 && let Some(entry) = decision_from_parts(&cells, line_number, redactor)
             {
                 entries.push(entry);
@@ -254,7 +262,7 @@ pub fn parse_decision_entries(content: &str, redactor: &Redactor) -> Vec<Decisio
         }
 
         // Ignore completed checkbox tasks (`- [x] ...`) when projecting pending decisions.
-        if let Some(bullet_body) = extract_bullet_body(trimmed, false) {
+        if let Some(bullet_body) = extract_bullet_body(&redacted_line, false) {
             let parts: Vec<String> = bullet_body
                 .split('|')
                 .map(|part| part.trim().to_owned())

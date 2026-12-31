@@ -7,10 +7,7 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 
 use crate::AdapterError;
-use crate::fs_guard::{
-    is_disallowed_control, parse_timestamp_ms, redact_single_line, redact_text_bounded,
-    truncate_utf8,
-};
+use crate::fs_guard::{parse_timestamp_ms, redact_single_line, redact_text_bounded};
 use crate::traits::{
     AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, NormalizedHookPayload,
     NormalizedTranscriptRecord,
@@ -19,9 +16,9 @@ use crate::traits::{
 /// Hard cap on a single JSONL transcript line parsed by built-in adapters (256 KiB).
 pub const MAX_JSONL_LINE_BYTES: usize = 256 * 1024;
 
-/// Maximum raw bytes extracted or serialized from an individual hook JSON field before
-/// redaction (64 KiB = 8x `MAX_PROTOCOL_TEXT_BYTES`, preventing unbounded allocations
-/// while preserving full secret-match headroom across the kept output window).
+/// Maximum raw bytes permitted for an individual extracted hook JSON field or serialized
+/// `tool_input` fallback (64 KiB = 8x `MAX_PROTOCOL_TEXT_BYTES`). Payloads exceeding this
+/// bound are rejected fail-closed before redaction instead of being pre-truncated.
 const MAX_HOOK_RAW_FIELD_BYTES: usize = 64 * 1024;
 
 /// Built-in adapter for Claude Code JSONL transcripts and interactive permission/lifecycle hooks.
@@ -617,81 +614,92 @@ fn parse_standard_hook_json(
         });
     };
 
-    let raw_event = obj
+    let raw_event_str = obj
         .get("hook_event_name")
         .or_else(|| obj.get("hook_event"))
         .or_else(|| obj.get("event"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .ok_or(AdapterError::InvalidHookPayload {
             reason: "missing non-empty hook_event_name",
         })?;
-    let hook_event = redact_single_line(
-        cap_hook_text_for_redaction(raw_event),
-        redactor,
-        MAX_PROTOCOL_TAG_BYTES,
-    );
+    ensure_hook_field_within_limit(raw_event_str)?;
+    let raw_event = raw_event_str.trim();
+    if raw_event.is_empty() {
+        return Err(AdapterError::InvalidHookPayload {
+            reason: "missing non-empty hook_event_name",
+        });
+    }
+    let hook_event = redact_single_line(raw_event, redactor, MAX_PROTOCOL_TAG_BYTES);
     if hook_event.is_empty() {
         return Err(AdapterError::InvalidHookPayload {
             reason: "hook_event_name must contain printable characters",
         });
     }
 
-    let raw_tool_name = obj
+    let raw_tool_name = match obj
         .get("tool_name")
         .or_else(|| obj.get("tool"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    {
+        Some(raw_name) => {
+            ensure_hook_field_within_limit(raw_name)?;
+            let trimmed = raw_name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        None => None,
+    };
     let tool_name = raw_tool_name
-        .map(|name| {
-            redact_single_line(
-                cap_hook_text_for_redaction(name),
-                redactor,
-                MAX_PROTOCOL_TAG_BYTES,
-            )
-        })
+        .map(|name| redact_single_line(name, redactor, MAX_PROTOCOL_TAG_BYTES))
         .filter(|name| !name.is_empty());
 
     let tool_input = obj.get("tool_input").or_else(|| obj.get("input"));
-    let (input_cmd, input_path) = extract_tool_args_fields(tool_input);
+    let (input_cmd, input_path) =
+        extract_tool_args_fields_bounded(tool_input, Some(MAX_HOOK_RAW_FIELD_BYTES))?;
 
-    let raw_path = input_path.or_else(|| {
-        obj.get("file_path")
+    let raw_path = match input_path {
+        Some(path) => Some(path),
+        None => match obj
+            .get("file_path")
             .or_else(|| obj.get("path"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| cap_hook_text_for_redaction(s).to_owned())
-    });
+        {
+            Some(raw_p) => {
+                ensure_hook_field_within_limit(raw_p)?;
+                let trimmed = raw_p.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        },
+    };
     let file_path = raw_path
         .as_deref()
         .map(|p| redact_single_line(p, redactor, MAX_PROTOCOL_TEXT_BYTES))
         .filter(|p| !p.is_empty());
 
-    let raw_command = input_cmd
-        .or_else(|| extract_command_value(obj.get("command").or_else(|| obj.get("cmd"))))
-        .or_else(|| raw_path.clone())
-        .or_else(|| {
-            obj.get("message")
-                .or_else(|| obj.get("reason"))
-                .and_then(Value::as_str)
-                .map(|s| cap_hook_text_for_redaction(s).to_owned())
-        })
-        .or_else(|| {
-            tool_input
-                .filter(|v| !v.is_null())
-                .map(|v| serialize_value_bounded(v, MAX_HOOK_RAW_FIELD_BYTES))
-        })
-        .unwrap_or_default();
-    let command_or_input = redact_text_bounded(
-        cap_hook_text_for_redaction(&raw_command),
-        redactor,
-        MAX_PROTOCOL_TEXT_BYTES,
-    );
+    let raw_command = if let Some(cmd) = input_cmd {
+        cmd
+    } else if let Some(cmd) = extract_command_value_bounded(
+        obj.get("command").or_else(|| obj.get("cmd")),
+        Some(MAX_HOOK_RAW_FIELD_BYTES),
+    )? {
+        cmd
+    } else if let Some(path) = raw_path {
+        path
+    } else if let Some(msg) = obj
+        .get("message")
+        .or_else(|| obj.get("reason"))
+        .and_then(Value::as_str)
+    {
+        ensure_hook_field_within_limit(msg)?;
+        msg.to_owned()
+    } else if let Some(val) = tool_input.filter(|v| !v.is_null()) {
+        serialize_value_within_limit(val, MAX_HOOK_RAW_FIELD_BYTES)?
+    } else {
+        String::new()
+    };
+    let command_or_input = redact_text_bounded(&raw_command, redactor, MAX_PROTOCOL_TEXT_BYTES);
 
-    let raw_summary = obj
+    let explicit_summary = obj
         .get("summary")
         .or_else(|| obj.get("message"))
         .and_then(Value::as_str)
@@ -700,14 +708,19 @@ fn parse_standard_hook_json(
                 .and_then(Value::as_object)
                 .and_then(|m| m.get("description"))
                 .and_then(Value::as_str)
-        })
-        .map(|s| cap_hook_text_for_redaction(s).to_owned())
-        .unwrap_or_else(|| match (tool_name.as_deref(), command_or_input.as_str()) {
+        });
+    let raw_summary = match explicit_summary {
+        Some(raw_s) => {
+            ensure_hook_field_within_limit(raw_s)?;
+            raw_s.to_owned()
+        }
+        None => match (tool_name.as_deref(), command_or_input.as_str()) {
             (Some(tool), cmd) if !cmd.is_empty() => format!("{hook_event} ({tool}): {cmd}"),
             (Some(tool), _) => format!("{hook_event} ({tool})"),
             (None, cmd) if !cmd.is_empty() => format!("{hook_event}: {cmd}"),
             (None, _) => hook_event.clone(),
-        });
+        },
+    };
     let summary = redact_single_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
 
     let requires_approval = if hook_event == "PermissionRequest" {
@@ -740,56 +753,101 @@ fn parse_jsonl_object(line: &str) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
+fn ensure_hook_field_within_limit(raw: &str) -> Result<(), AdapterError> {
+    if raw.len() > MAX_HOOK_RAW_FIELD_BYTES {
+        return Err(AdapterError::InvalidHookPayload {
+            reason: "hook payload field exceeds maximum allowed size",
+        });
+    }
+    Ok(())
+}
+
+fn check_optional_limit(len: usize, max_bytes: Option<usize>) -> Result<(), AdapterError> {
+    if let Some(limit) = max_bytes
+        && len > limit
+    {
+        return Err(AdapterError::InvalidHookPayload {
+            reason: "hook payload field exceeds maximum allowed size",
+        });
+    }
+    Ok(())
+}
+
 fn extract_tool_args_fields(args: Option<&Value>) -> (Option<String>, Option<String>) {
+    extract_tool_args_fields_bounded(args, None).unwrap_or((None, None))
+}
+
+fn extract_tool_args_fields_bounded(
+    args: Option<&Value>,
+    max_bytes: Option<usize>,
+) -> Result<(Option<String>, Option<String>), AdapterError> {
     let Some(val) = args else {
-        return (None, None);
+        return Ok((None, None));
     };
     if let Some(obj) = val.as_object() {
-        return extract_fields_from_object(obj);
+        return extract_fields_from_object_bounded(obj, max_bytes);
     }
     if let Some(raw_str) = val.as_str() {
+        check_optional_limit(raw_str.len(), max_bytes)?;
         let trimmed = raw_str.trim();
         if trimmed.len() <= MAX_JSONL_LINE_BYTES
             && let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(trimmed)
         {
-            let (cmd, path) = extract_fields_from_object(&parsed);
+            let (cmd, path) = extract_fields_from_object_bounded(&parsed, max_bytes)?;
             if cmd.is_some() || path.is_some() {
-                return (cmd, path);
+                return Ok((cmd, path));
             }
         }
         if !trimmed.is_empty() {
-            return (Some(cap_hook_text_for_redaction(trimmed).to_owned()), None);
+            return Ok((Some(trimmed.to_owned()), None));
         }
     }
-    (None, None)
+    Ok((None, None))
 }
 
-fn extract_fields_from_object(
+fn extract_fields_from_object_bounded(
     obj: &serde_json::Map<String, Value>,
-) -> (Option<String>, Option<String>) {
-    let cmd = extract_command_value(
+    max_bytes: Option<usize>,
+) -> Result<(Option<String>, Option<String>), AdapterError> {
+    let cmd = extract_command_value_bounded(
         obj.get("command")
             .or_else(|| obj.get("cmd"))
             .or_else(|| obj.get("patch"))
             .or_else(|| obj.get("input")),
-    );
-    let path = obj
+        max_bytes,
+    )?;
+    let path = match obj
         .get("file_path")
         .or_else(|| obj.get("path"))
         .or_else(|| obj.get("target_file"))
         .or_else(|| obj.get("notebook_path"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| cap_hook_text_for_redaction(s).to_owned());
-    (cmd, path)
+    {
+        Some(raw_p) => {
+            check_optional_limit(raw_p.len(), max_bytes)?;
+            let trimmed = raw_p.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => None,
+    };
+    Ok((cmd, path))
 }
 
 fn extract_command_value(val: Option<&Value>) -> Option<String> {
-    let v = val?;
+    extract_command_value_bounded(val, None).ok().flatten()
+}
+
+fn extract_command_value_bounded(
+    val: Option<&Value>,
+    max_bytes: Option<usize>,
+) -> Result<Option<String>, AdapterError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
     if let Some(s) = v.as_str() {
+        check_optional_limit(s.len(), max_bytes)?;
         let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| cap_hook_text_for_redaction(trimmed).to_owned());
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
     }
     if let Some(arr) = v.as_array() {
         let mut out = String::new();
@@ -797,78 +855,38 @@ fn extract_command_value(val: Option<&Value>) -> Option<String> {
             let Some(part) = item.as_str() else {
                 continue;
             };
-            if !out.is_empty() {
-                if out.len() >= MAX_HOOK_RAW_FIELD_BYTES {
-                    break;
-                }
+            let sep = usize::from(!out.is_empty());
+            let next_len = out.len().saturating_add(sep).saturating_add(part.len());
+            check_optional_limit(next_len, max_bytes)?;
+            if sep > 0 {
                 out.push(' ');
             }
-            let remaining = MAX_HOOK_RAW_FIELD_BYTES.saturating_sub(out.len());
-            if remaining == 0 {
-                break;
-            }
-            if part.len() <= remaining {
-                out.push_str(part);
-            } else {
-                out.push_str(cap_slice_at_limit(part, remaining));
-                break;
-            }
+            out.push_str(part);
         }
         if !out.is_empty() {
-            return Some(out);
+            return Ok(Some(out));
         }
     }
-    None
-}
-
-fn cap_hook_text_for_redaction(raw: &str) -> &str {
-    cap_slice_at_limit(raw, MAX_HOOK_RAW_FIELD_BYTES)
-}
-
-/// Bounds an arbitrarily large hook input string to `limit` bytes before redaction.
-/// When truncation occurs and whitespace/control characters are present, trims back to
-/// the last whitespace/control boundary so a control-padded secret straddling the cap
-/// cannot be cut into an unredacted prefix fragment.
-fn cap_slice_at_limit(raw: &str, limit: usize) -> &str {
-    if raw.len() <= limit {
-        return raw;
-    }
-    let cut = truncate_utf8(raw, limit);
-    if let Some((idx, _)) = cut
-        .char_indices()
-        .rev()
-        .find(|&(_, ch)| ch.is_whitespace() || is_disallowed_control(ch))
-    {
-        return cut.get(..idx).unwrap_or("");
-    }
-    cut
+    Ok(None)
 }
 
 struct BoundedByteWriter {
     buf: Vec<u8>,
     limit: usize,
+    exceeded: bool,
 }
 
 impl Write for BoundedByteWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let remaining = self.limit.saturating_sub(self.buf.len());
-        if remaining == 0 {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "bounded writer limit reached",
             ));
         }
-        let take = data.len().min(remaining);
-        if let Some(slice) = data.get(..take) {
-            self.buf.extend_from_slice(slice);
-        }
-        if take < data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "bounded writer limit reached",
-            ));
-        }
-        Ok(take)
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -876,20 +894,22 @@ impl Write for BoundedByteWriter {
     }
 }
 
-fn serialize_value_bounded(value: &Value, max_bytes: usize) -> String {
+fn serialize_value_within_limit(value: &Value, max_bytes: usize) -> Result<String, AdapterError> {
     let mut writer = BoundedByteWriter {
         buf: Vec::with_capacity(max_bytes.min(1024)),
         limit: max_bytes,
+        exceeded: false,
     };
-    let _ = serde_json::to_writer(&mut writer, value);
-    match String::from_utf8(writer.buf) {
-        Ok(text) => text,
-        Err(err) => {
-            let valid_len = err.utf8_error().valid_up_to();
-            let mut bytes = err.into_bytes();
-            bytes.truncate(valid_len);
-            String::from_utf8(bytes).unwrap_or_default()
-        }
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => String::from_utf8(writer.buf).map_err(|_| AdapterError::InvalidHookPayload {
+            reason: "hook tool_input could not be serialized as UTF-8",
+        }),
+        Err(_) if writer.exceeded => Err(AdapterError::InvalidHookPayload {
+            reason: "hook tool_input exceeds maximum allowed size",
+        }),
+        Err(_) => Err(AdapterError::InvalidHookPayload {
+            reason: "hook tool_input could not be serialized",
+        }),
     }
 }
 

@@ -12,8 +12,8 @@ use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
     MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
-    load_packs_from_dir, load_workflow_pack_file, parse_decisions_markdown, parse_workflow_pack,
-    read_decisions_file, read_work_state_file,
+    load_packs_from_dir, load_workflow_pack_file, parse_decisions_markdown,
+    parse_work_state_markdown, parse_workflow_pack, read_decisions_file, read_work_state_file,
 };
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
@@ -172,7 +172,7 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
                 Option::<String>::None
             ],
         )?;
-        // Forgotten and reserved rows must be skipped cleanly.
+        // Forgotten (including uppercase suffix) and reserved rows must be skipped cleanly.
         conn.execute(
             "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -184,6 +184,20 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
                 Option::<i64>::None,
                 Option::<String>::None,
                 0_i64,
+                Option::<String>::None
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "older-peer (FORGOTTEN)",
+                "acct-z2",
+                "/workspace/z2",
+                1007_i64,
+                Option::<i64>::None,
+                Some("claude"),
+                1_767_158_400_000_i64,
                 Option::<String>::None
             ],
         )?;
@@ -452,7 +466,16 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         let target = tmp.path().join("outside-wal");
         fs::write(&target, b"decoy")?;
         let bad_wal = tmp.path().join("bus-sidecar.db-wal");
+
+        // Open before sidecar appears, then verify snapshot re-checks sidecar non-symlink invariant.
+        let opened_before_wal = MthopBridge::open(&sidecar_db)?;
         std::os::unix::fs::symlink(&target, &bad_wal)?;
+        assert!(matches!(
+            opened_before_wal.snapshot(now_ms, &redactor),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+        drop(opened_before_wal);
+
         assert!(matches!(
             MthopBridge::open(&sidecar_db),
             Err(AdapterError::UnsafePath { .. })
@@ -579,14 +602,16 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
         assert_eq!(ts_rec.timestamp_ms, 0, "expected 0 for invalid ts {bad_ts}");
     }
 
-    // Sanitized hook_event_name prevents control-char bypass of PermissionRequest approval,
-    // control-char-split secrets in command_or_input are redacted, and oversized fallback
-    // tool_input is safely capped.
+    // Sanitized hook_event_name prevents control-char and zero-width Cf bypass of
+    // PermissionRequest approval, split secrets in command_or_input are redacted, and
+    // oversized hook fields or tool_input fallbacks fail closed.
+    let zwsp_aws_clean = ["AK", "IA", "1122334455667788"].concat();
+    let split_zwsp_aws = ["A\u{200B}K", "IA", "1122334455667788"].concat();
     let bypass_hook = claude.parse_hook_json(
         &json!({
-            "hook_event_name": "Permission\u{0000}Request",
+            "hook_event_name": "Permission\u{0000}\u{200B}Request",
             "tool_name": "Bash",
-            "tool_input": { "command": format!("echo {split_nul_aws}") }
+            "tool_input": { "command": format!("echo {split_nul_aws} {split_zwsp_aws}") }
         }),
         &redactor,
     )?;
@@ -594,16 +619,58 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
     assert!(bypass_hook.requires_approval);
     assert!(bypass_hook.command_or_input.contains("[REDACTED:aws_key:"));
     assert!(!bypass_hook.command_or_input.contains(&aws_secret));
+    assert!(!bypass_hook.command_or_input.contains(&zwsp_aws_clean));
+    assert!(!bypass_hook.command_or_input.contains('\u{200B}'));
 
-    let oversized_hook = claude.parse_hook_json(
-        &json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "CustomTool",
-            "tool_input": { "blob": "z".repeat(200_000) }
-        }),
-        &redactor,
-    )?;
-    assert!(oversized_hook.command_or_input.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(matches!(
+        claude.parse_hook_json(
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "CustomTool",
+                "tool_input": { "blob": "z".repeat(200_000) }
+            }),
+            &redactor,
+        ),
+        Err(AdapterError::InvalidHookPayload { .. })
+    ));
+
+    // Regression: >64 KiB BiDi-padded DB secret inside a valid <=256 KiB JSONL line must be
+    // redacted completely with zero pre-truncation, while parse_hook_json fails closed.
+    let padded_db_secret = "s3cr3tDbPass!";
+    let padded_db_url = format!(
+        "postgres://admin:{}{padded_db_secret}\u{202E}@host/db",
+        "\u{202E}".repeat(21_834)
+    );
+    let padded_jsonl = serde_json::to_string(&json!({
+        "type": "assistant",
+        "uuid": "rec-claude-padded-db",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{
+                "type": "tool_use",
+                "name": "Bash",
+                "input": { "command": format!("psql {padded_db_url}") }
+            }]
+        }
+    }))?;
+    let padded_rec = claude
+        .parse_jsonl_line(&padded_jsonl, &redactor)
+        .ok_or("expected padded-db Claude record")?;
+    assert!(padded_rec.summary.contains("[REDACTED:db_password:"));
+    assert!(!padded_rec.summary.contains(padded_db_secret));
+    assert!(!padded_rec.summary.contains('\u{202E}'));
+    assert!(padded_rec.summary.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(matches!(
+        claude.parse_hook_json(
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": padded_db_url }
+            }),
+            &redactor,
+        ),
+        Err(AdapterError::InvalidHookPayload { .. })
+    ));
 
     // Malformed & oversized JSONL lines never panic and return None.
     assert!(
@@ -777,6 +844,56 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
     assert_eq!(tagged_asks.len(), 1);
     assert!(!tagged_asks[0].ask_id.contains(&aws_secret.to_lowercase()));
 
+    // Regression: full markdown lines are redacted BEFORE pipe splitting so secrets containing
+    // literal `|` never leak either half into WorkStateSummary or PendingAskSummary.
+    let pipe_work_md = "\
+## Open Items
+- [ ] Update API_KEY=\"my|secret\" | Yes | Yes
+| Fix postgres://admin:pa|ss@db.local/app | A | B |
+";
+    let pipe_ws = parse_work_state_markdown(pipe_work_md, &redactor);
+    assert_eq!(pipe_ws.open_items.len(), 2);
+    assert!(
+        pipe_ws.open_items[0].starts_with("Update API_KEY=\"[REDACTED:env_secret:")
+            && pipe_ws.open_items[0].ends_with("]\" | Yes | Yes")
+    );
+    assert!(!pipe_ws.open_items[0].contains("my|secret"));
+    assert!(!pipe_ws.open_items[0].contains("\"my"));
+    assert!(!pipe_ws.open_items[0].contains("secret\""));
+    assert!(
+        pipe_ws.open_items[1].starts_with("Fix postgres://admin:[REDACTED:db_password:")
+            && pipe_ws.open_items[1].ends_with("]@db.local/app | A | B")
+    );
+    assert!(!pipe_ws.open_items[1].contains("pa|ss"));
+    assert!(!pipe_ws.open_items[1].contains(":pa"));
+    assert!(!pipe_ws.open_items[1].contains("ss@"));
+
+    let pipe_decisions_md = "\
+- [ ] Update API_KEY=\"my|secret\" | Yes | Yes
+| Fix postgres://admin:pa|ss@db.local/app | A | B |
+";
+    let pipe_asks =
+        parse_decisions_markdown(pipe_decisions_md, "decisions", 1_767_158_700_000, &redactor);
+    assert_eq!(pipe_asks.len(), 2);
+    assert!(
+        pipe_asks[0]
+            .title
+            .starts_with("Update API_KEY=\"[REDACTED:env_secret:")
+            && pipe_asks[0].title.ends_with("]\"")
+    );
+    assert_eq!(pipe_asks[0].detail, "Options: Yes | Recommendation: Yes");
+    assert!(!pipe_asks[0].title.contains("\"my"));
+    assert!(!pipe_asks[0].title.contains("secret\""));
+    assert!(
+        pipe_asks[1]
+            .title
+            .starts_with("Fix postgres://admin:[REDACTED:db_password:")
+            && pipe_asks[1].title.ends_with("]@db.local/app")
+    );
+    assert_eq!(pipe_asks[1].detail, "Options: A | Recommendation: B");
+    assert!(!pipe_asks[1].title.contains(":pa"));
+    assert!(!pipe_asks[1].title.contains("ss@"));
+
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");
     fs::create_dir_all(&packs_dir)?;
@@ -798,7 +915,7 @@ timeout_ms = 15000
 
 [[watch_files]]
 kind = "work_state"
-path = "docs/work-state.md"
+path = "  docs/work-state.md  "
 
 [[watch_files]]
 kind = "decisions"
@@ -814,6 +931,7 @@ night_limit = 6
     assert_eq!(pack.hooks.len(), 1);
     assert_eq!(pack.watch_files.len(), 2);
     assert_eq!(pack.watch_files[0].kind, WatchFileKind::WorkState);
+    assert_eq!(pack.watch_files[0].path, "docs/work-state.md");
     assert_eq!(pack.watch_files[1].kind, WatchFileKind::Decisions);
     assert_eq!(pack.agent_caps.and_then(|c| c.day_limit), Some(3));
     assert_eq!(pack.agent_caps.and_then(|c| c.night_limit), Some(6));
@@ -882,7 +1000,9 @@ path = 'docs\..\outside.md'
         r#"'\Windows\win.ini'"#,
         r#"'\\server\share\state.md'"#,
         r#"'C:\docs\state.md'"#,
+        r#""docs/state.md:$DATA""#,
         r#""docs/\u202Estate.md""#,
+        r#""docs/\u200Bstate.md""#,
     ] {
         let bad_watch_toml = format!(
             "[pack]\nid = \"bad-watch\"\nname = \"Bad Watch\"\nversion = \"0.1.0\"\n\n\

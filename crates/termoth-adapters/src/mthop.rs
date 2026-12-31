@@ -32,6 +32,7 @@ use crate::{AdapterError, format_notify_error_kind};
 pub const MTHOP_SCHEMA_VERSION: i32 = 5;
 
 const BUSY_TIMEOUT_MS: i64 = 5_000;
+const MAX_AGGREGATE_RECIPIENT_ROWS: i64 = 1024;
 const FORGOTTEN_SUFFIX: &str = " (forgotten)";
 const RESERVED_NAMES: [&str; 3] = ["cli", "mthop", "all"];
 
@@ -104,6 +105,7 @@ impl fmt::Debug for MthopSnapshot {
 ///   without touching a single byte on disk.
 pub struct MthopBridge {
     conn: Connection,
+    db_path: PathBuf,
 }
 
 impl fmt::Debug for MthopBridge {
@@ -120,21 +122,7 @@ impl MthopBridge {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AdapterError> {
         let path = path.as_ref();
         validate_absolute_local_path(path)?;
-        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return Err(AdapterError::UnsafePath {
-                reason: "database path must have a parent directory",
-            });
-        };
-        let _parent_meta = validate_real_dir_not_symlink(parent)?;
-
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = sidecar_path(path, suffix);
-            match validate_regular_file_not_symlink(&sidecar) {
-                Ok(_) => {}
-                Err(AdapterError::Io(err)) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
+        validate_parent_and_sidecars(path)?;
 
         let (pre_file, pre_meta) = open_verified_regular_file(path)?;
         #[cfg(unix)]
@@ -157,11 +145,27 @@ impl MthopBridge {
         }
         #[cfg(not(unix))]
         let _ = post_meta;
-        drop(pre_file);
 
+        // Keep `pre_file` alive across `verify_schema_version` so SQLite's initial file/WAL
+        // access runs while the original inode is pinned, then re-verify non-symlink invariants.
         verify_schema_version(&conn)?;
 
-        Ok(Self { conn })
+        validate_parent_and_sidecars(path)?;
+        let verified_meta = validate_regular_file_not_symlink(path)?;
+        #[cfg(unix)]
+        if unix_file_identity(&verified_meta) != expected_id {
+            return Err(AdapterError::UnsafePath {
+                reason: "database file changed concurrently while verifying schema",
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = verified_meta;
+        drop(pre_file);
+
+        Ok(Self {
+            conn,
+            db_path: path.to_path_buf(),
+        })
     }
 
     /// Reads the current `PRAGMA user_version` without modifying the database.
@@ -190,6 +194,9 @@ impl MthopBridge {
     where
         F: Fn(u32) -> bool,
     {
+        validate_parent_and_sidecars(&self.db_path)?;
+        let _db_meta = validate_regular_file_not_symlink(&self.db_path)?;
+
         let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
         verify_schema_version(&self.conn)?;
 
@@ -239,6 +246,25 @@ impl Drop for ReadTransactionGuard<'_> {
     }
 }
 
+fn validate_parent_and_sidecars(path: &Path) -> Result<(), AdapterError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(AdapterError::UnsafePath {
+            reason: "database path must have a parent directory",
+        });
+    };
+    let _parent_meta = validate_real_dir_not_symlink(parent)?;
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_path(path, suffix);
+        match validate_regular_file_not_symlink(&sidecar) {
+            Ok(_) => {}
+            Err(AdapterError::Io(err)) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
@@ -256,8 +282,16 @@ fn verify_schema_version(conn: &Connection) -> Result<(), AdapterError> {
     Ok(())
 }
 
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
 fn is_skipped_peer_name(name: &str) -> bool {
-    name.ends_with(FORGOTTEN_SUFFIX) || RESERVED_NAMES.contains(&name)
+    ends_with_ignore_ascii_case(name, FORGOTTEN_SUFFIX) || RESERVED_NAMES.contains(&name)
 }
 
 fn derive_peer_status<F>(
@@ -294,9 +328,12 @@ fn query_pending_counts(conn: &Connection) -> Result<HashMap<String, u32>, Adapt
         "SELECT recipient, COUNT(*) AS total \
          FROM messages \
          WHERE delivered_at IS NULL \
-         GROUP BY recipient",
+           AND recipient NOT LIKE '% (forgotten)' \
+         GROUP BY recipient \
+         ORDER BY recipient ASC \
+         LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([MAX_AGGREGATE_RECIPIENT_ROWS], |row| {
         let recipient: String = row.get(0)?;
         let total: i64 = row.get(1)?;
         Ok((recipient, u32::try_from(total).unwrap_or(u32::MAX)))
@@ -321,9 +358,11 @@ fn query_open_reply_counts(conn: &Connection) -> Result<HashMap<String, u32>, Ad
                SELECT 1 FROM messages AS r \
                WHERE r.reply_to = m.id AND r.sender = m.recipient \
            ) \
-         GROUP BY m.recipient",
+         GROUP BY m.recipient \
+         ORDER BY m.recipient ASC \
+         LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([MAX_AGGREGATE_RECIPIENT_ROWS], |row| {
         let recipient: String = row.get(0)?;
         let total: i64 = row.get(1)?;
         Ok((recipient, u32::try_from(total).unwrap_or(u32::MAX)))

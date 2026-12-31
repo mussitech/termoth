@@ -15,9 +15,16 @@ pub(crate) fn is_bidi_control(ch: char) -> bool {
     )
 }
 
-/// Returns `true` for Unicode control characters or BiDi override/isolate characters.
+/// Returns `true` for Unicode control characters, BiDi override/isolate characters,
+/// or zero-width/invisible format (`Cf`) characters (`U+00AD`, `U+200B..=U+200D`,
+/// `U+2060`, `U+FEFF`).
 pub(crate) fn is_disallowed_control(ch: char) -> bool {
-    ch.is_control() || is_bidi_control(ch)
+    ch.is_control()
+        || is_bidi_control(ch)
+        || matches!(
+            ch,
+            '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
 }
 
 fn reject_parent_dir_and_control_bytes(path: &Path) -> Result<(), AdapterError> {
@@ -329,13 +336,23 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
 }
 
 /// Redacts `raw` first (catching multiline secrets such as PEM blocks), normalizes into a
-/// control- and BiDi-free single line, re-runs collapsed redaction to catch control-char-split
-/// secrets, and bounds the result to `max_bytes`.
-pub(crate) fn redact_single_line(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
+/// control-, BiDi-, and zero-width-free single line, and re-runs collapsed redaction to catch
+/// control-char-split secrets without truncating the result.
+pub(crate) fn redact_single_line_unbounded(raw: &str, redactor: &Redactor) -> String {
     let redacted = redactor.redact(raw);
     let clean = sanitize_single_line(redacted.as_ref());
-    let final_text = redactor.redact_collapsed_with_report(&clean).text;
-    truncate_utf8(final_text.as_ref(), max_bytes).to_owned()
+    redactor
+        .redact_collapsed_with_report(&clean)
+        .text
+        .into_owned()
+}
+
+/// Redacts `raw` first (catching multiline secrets such as PEM blocks), normalizes into a
+/// control-, BiDi-, and zero-width-free single line, re-runs collapsed redaction to catch
+/// control-char-split secrets, and bounds the result to `max_bytes`.
+pub(crate) fn redact_single_line(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
+    let final_text = redact_single_line_unbounded(raw, redactor);
+    truncate_utf8(&final_text, max_bytes).to_owned()
 }
 
 /// Redacts `raw` first, strips disallowed control/BiDi characters (preserving `\n` and `\t`),
