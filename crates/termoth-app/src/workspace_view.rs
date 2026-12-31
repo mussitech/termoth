@@ -62,6 +62,14 @@ use crate::state_persist::{
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
+/// Sentinel passed to `AttachPane` so `PaneActor` attaches without forcing a stale resize;
+/// `DaemonBridge`'s serialized `resize_task` remains the single authoritative source of resizes.
+const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
+    cols: 0,
+    rows: 0,
+    pixel_width: 0,
+    pixel_height: 0,
+};
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
 const MAX_GIT_EVENT_BATCH: usize = 16;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -825,10 +833,21 @@ impl WorkspaceView {
         self.daemon.reconnect();
     }
 
-    fn reset_connection_tracking(&mut self) {
+    fn reset_connection_tracking(&mut self, cx: &mut Context<Self>) {
         self.last_reported_sizes.clear();
-        for entry in self.panes.values_mut() {
-            entry.last_applied_seq = None;
+        let canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .values_mut()
+            .map(|entry| {
+                entry.last_applied_seq = None;
+                entry.canvas.clone()
+            })
+            .collect();
+        for canvas in canvases {
+            canvas.update(cx, |canvas, cx| {
+                canvas.reset_reported_size();
+                cx.notify();
+            });
         }
         if let Some(monitor) = self.monitor.as_ref() {
             monitor.clear_targets();
@@ -847,9 +866,11 @@ impl WorkspaceView {
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
             TerminalCanvasEvent::Resize(size) => {
-                if self.last_reported_sizes.get(&pane_id) != Some(size) {
+                let prev = self.last_reported_sizes.get(&pane_id).copied();
+                if prev != Some(*size) {
+                    let immediate = prev.is_none();
                     self.last_reported_sizes.insert(pane_id, *size);
-                    self.daemon.resize_pane(pane_id, *size);
+                    self.daemon.resize_pane(pane_id, *size, immediate);
                 }
             }
             TerminalCanvasEvent::Focused(focused_pane_id) => {
@@ -934,18 +955,18 @@ impl WorkspaceView {
                 );
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
                 self.sync_existing_panes(existing_panes, window, cx);
                 self.daemon.list_pane_pids();
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_error = Some(self.sanitize(&message));
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::Disconnected => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::PaneList { panes } => {
                 self.sync_existing_panes(panes, window, cx);
@@ -1024,6 +1045,14 @@ impl WorkspaceView {
                 }
                 self.refresh_tab_metadata_for_pane(pane_id);
                 self.daemon.frame_ack(pane_id, seq);
+                if !is_stale_seq
+                    && let Some(&live_size) = self.last_reported_sizes.get(&pane_id)
+                    && (live_size != attached.summary.size
+                        || live_size.cols != attached.frame.cols
+                        || live_size.rows != attached.frame.rows)
+                {
+                    self.daemon.resize_pane(pane_id, live_size, true);
+                }
                 if self.workspace.active_pane() == Some(pane_id) {
                     if !self.has_modal_or_inline_focus() {
                         self.focus_active_canvas(window, cx);
@@ -1314,7 +1343,7 @@ impl WorkspaceView {
             }
 
             self.refresh_tab_metadata_for_pane(pane_id);
-            self.daemon.attach_pane(pane_id, summary.size);
+            self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
         }
 
@@ -1551,7 +1580,7 @@ impl WorkspaceView {
         self.evict_hidden_tab_images(Some(window), cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.daemon.attach_pane(pane_id, initial_size);
+        self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
         self.daemon.list_pane_pids();
         self.schedule_ui_state_save();
     }
@@ -2067,17 +2096,10 @@ impl WorkspaceView {
             return;
         };
         for pane_id in tab.root.pane_ids() {
-            if let Some(entry) = self.panes.get(&pane_id) {
-                let viewport = entry.canvas.read(cx).viewport();
-                if viewport.needs_kitty_resync() {
-                    let size = TerminalSize {
-                        cols: viewport.cols(),
-                        rows: viewport.rows(),
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    };
-                    self.daemon.attach_pane(pane_id, size);
-                }
+            if let Some(entry) = self.panes.get(&pane_id)
+                && entry.canvas.read(cx).viewport().needs_kitty_resync()
+            {
+                self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             }
         }
     }

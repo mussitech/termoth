@@ -449,6 +449,14 @@ impl TerminalCanvas {
         self.focus_handle.clone()
     }
 
+    /// Clears the last reported terminal size so the next paint re-emits
+    /// [`TerminalCanvasEvent::Resize`] even when canvas bounds have not changed.
+    ///
+    /// Used after daemon reconnects to re-synchronize live pane geometry with `termothd`.
+    pub fn reset_reported_size(&mut self) {
+        self.last_reported_size = None;
+    }
+
     fn after_viewport_update(&mut self, prev_cols: u16, prev_rows: u16, prev_alt: bool) {
         if self.viewport.cols() != prev_cols
             || self.viewport.rows() != prev_rows
@@ -1383,8 +1391,12 @@ fn compute_terminal_size(bounds: Bounds<Pixels>, cell_size: Size<Pixels>) -> Opt
 
     let cols = ((grid_w / cell_w).floor() as u32).clamp(1, u32::from(MAX_VIEWPORT_COLS)) as u16;
     let rows = ((grid_h / cell_h).floor() as u32).clamp(1, u32::from(MAX_VIEWPORT_ROWS)) as u16;
-    let pixel_width = grid_w.round().clamp(1.0, f32::from(u16::MAX)) as u16;
-    let pixel_height = grid_h.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    let pixel_width = (f32::from(cols) * cell_w)
+        .round()
+        .clamp(f32::from(cols), f32::from(u16::MAX)) as u16;
+    let pixel_height = (f32::from(rows) * cell_h)
+        .round()
+        .clamp(f32::from(rows), f32::from(u16::MAX)) as u16;
 
     Some(TerminalSize {
         cols,

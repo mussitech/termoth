@@ -27,6 +27,8 @@ use tokio::task::JoinHandle;
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
 const MAX_PENDING_ACK_PANES: usize = 1024;
+const MAX_PENDING_RESIZES: usize = 1024;
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
@@ -303,28 +305,146 @@ impl PendingFrameAcks {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResizeEntry {
+    size: TerminalSize,
+    deadline: tokio::time::Instant,
+}
+
+/// Serialized trailing-edge coalescing queue for `ResizePane` RPCs.
+///
+/// First-reported pane geometry (`immediate = true`) flushes with zero delay so newly spawned
+/// or reattached shells start at the live grid size immediately; subsequent interactive resizes
+/// coalesce behind a trailing-edge [`RESIZE_DEBOUNCE`] window so smooth window animations and
+/// split drags emit a single settled `SIGWINCH` in strict order.
+#[derive(Default)]
+struct PendingResizes {
+    by_pane: StdMutex<BTreeMap<PaneId, PendingResizeEntry>>,
+    notify: Notify,
+}
+
+impl PendingResizes {
+    fn record(&self, pane_id: PaneId, size: TerminalSize, immediate: bool) {
+        self.record_at(
+            pane_id,
+            size,
+            immediate,
+            tokio::time::Instant::from_std(std::time::Instant::now()),
+        );
+    }
+
+    fn record_at(
+        &self,
+        pane_id: PaneId,
+        size: TerminalSize,
+        immediate: bool,
+        now: tokio::time::Instant,
+    ) {
+        let new_deadline = if immediate {
+            now
+        } else {
+            now + RESIZE_DEBOUNCE
+        };
+        {
+            let mut map = self
+                .by_pane
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let len = map.len();
+            match map.entry(pane_id) {
+                BTreeEntry::Occupied(mut occupied) => {
+                    let existing = occupied.get_mut();
+                    existing.size = size;
+                    existing.deadline = if existing.deadline <= now {
+                        existing.deadline.min(new_deadline)
+                    } else {
+                        new_deadline
+                    };
+                }
+                BTreeEntry::Vacant(vacant) => {
+                    if len < MAX_PENDING_RESIZES {
+                        vacant.insert(PendingResizeEntry {
+                            size,
+                            deadline: new_deadline,
+                        });
+                    }
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn cancel_pane(&self, pane_id: PaneId) {
+        let removed = {
+            let mut map = self
+                .by_pane
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&pane_id).is_some()
+        };
+        if removed {
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_ready(&self) -> (Vec<(PaneId, TerminalSize)>, Option<tokio::time::Instant>) {
+        self.take_ready_at(tokio::time::Instant::from_std(std::time::Instant::now()))
+    }
+
+    fn take_ready_at(
+        &self,
+        now: tokio::time::Instant,
+    ) -> (Vec<(PaneId, TerminalSize)>, Option<tokio::time::Instant>) {
+        let mut map = self
+            .by_pane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ready = Vec::new();
+        let mut next_deadline: Option<tokio::time::Instant> = None;
+        map.retain(|&pane_id, entry| {
+            if entry.deadline <= now {
+                ready.push((pane_id, entry.size));
+                false
+            } else {
+                next_deadline = Some(match next_deadline {
+                    Some(cur) => cur.min(entry.deadline),
+                    None => entry.deadline,
+                });
+                true
+            }
+        });
+        (ready, next_deadline)
+    }
+}
+
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
+    pending_resizes: Option<Arc<PendingResizes>>,
     embedded_shutdown: Option<oneshot::Sender<()>>,
     embedded_task: Option<JoinHandle<()>>,
     pump_task: Option<JoinHandle<()>>,
     input_task: Option<JoinHandle<()>>,
     ack_task: Option<JoinHandle<()>>,
+    resize_task: Option<JoinHandle<()>>,
 }
 
 fn clear_active_connection(guard: &mut ConnectionState) {
     guard.client = None;
     guard.input_tx = None;
     guard.pending_acks = None;
+    guard.pending_resizes = None;
     if let Some(input_task) = guard.input_task.take() {
         input_task.abort();
     }
     if let Some(ack_task) = guard.ack_task.take() {
         ack_task.abort();
+    }
+    if let Some(resize_task) = guard.resize_task.take() {
+        resize_task.abort();
     }
 }
 
@@ -426,6 +546,8 @@ impl DaemonBridge {
 
             let (input_tx, mut input_rx) = mpsc::channel::<InputCommand>(FAST_INPUT_QUEUE_CAPACITY);
             let pending_acks = Arc::new(PendingFrameAcks::default());
+            let pending_resizes = Arc::new(PendingResizes::default());
+            let pump_pending_resizes = Arc::clone(&pending_resizes);
 
             struct EmbeddedHandles {
                 shutdown_tx: Option<oneshot::Sender<()>>,
@@ -488,12 +610,56 @@ impl DaemonBridge {
                         }
                     });
 
+                    let resize_client = Arc::clone(&client);
+                    let resize_state = Arc::clone(&pending_resizes);
+                    let resize_task = rt.spawn(async move {
+                        loop {
+                            let (ready, next_deadline) = resize_state.take_ready();
+                            if !ready.is_empty() {
+                                for (pane_id, size) in ready {
+                                    if let Err(err) =
+                                        run_rpc(resize_client.resize_pane(pane_id, size)).await
+                                    {
+                                        tracing::debug!(
+                                            %pane_id,
+                                            cols = size.cols,
+                                            rows = size.rows,
+                                            error = %err,
+                                            "resize_pane failed"
+                                        );
+                                        if matches!(
+                                            err,
+                                            DaemonError::Disconnected | DaemonError::ShuttingDown
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            match next_deadline {
+                                Some(deadline) => {
+                                    tokio::select! {
+                                        () = tokio::time::sleep_until(deadline) => {}
+                                        () = resize_state.notify.notified() => {}
+                                    }
+                                }
+                                None => {
+                                    resize_state.notify.notified().await;
+                                }
+                            }
+                        }
+                    });
+
                     clear_active_connection(&mut guard);
                     guard.client = Some(Arc::clone(&client));
                     guard.input_tx = Some(input_tx);
                     guard.pending_acks = Some(pending_acks);
+                    guard.pending_resizes = Some(pending_resizes);
                     guard.input_task = Some(input_task);
                     guard.ack_task = Some(ack_task);
+                    guard.resize_task = Some(resize_task);
 
                     let replaced = if let Some((shutdown_tx, server_task)) = embedded {
                         let prev_tx = guard.embedded_shutdown.replace(shutdown_tx);
@@ -560,6 +726,9 @@ impl DaemonBridge {
 
             if let Some(mut stream) = event_stream {
                 while let Some(ev) = stream.recv().await {
+                    if let DaemonEvent::PaneClosed { pane_id, .. } = &ev {
+                        pump_pending_resizes.cancel_pane(*pane_id);
+                    }
                     if event_tx.send(map_daemon_event(ev)).await.is_err() {
                         break;
                     }
@@ -699,8 +868,21 @@ impl DaemonBridge {
         });
     }
 
+    fn cancel_pending_resize(&self, pane_id: PaneId) {
+        let pending_resizes = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_resizes
+            .clone();
+        if let Some(resizes) = pending_resizes {
+            resizes.cancel_pane(pane_id);
+        }
+    }
+
     /// Detaches UI subscriptions from `pane_id` without closing its underlying shell process.
     pub fn detach_pane(&self, pane_id: PaneId) {
+        self.cancel_pending_resize(pane_id);
         let Some(client) = self.current_client() else {
             return;
         };
@@ -729,16 +911,21 @@ impl DaemonBridge {
         }
     }
 
-    /// Updates both VT screen and PTY kernel dimensions for `pane_id`.
-    pub fn resize_pane(&self, pane_id: PaneId, size: TerminalSize) {
-        let Some(client) = self.current_client() else {
-            return;
-        };
-        self.rt.spawn(async move {
-            if let Err(err) = run_rpc(client.resize_pane(pane_id, size)).await {
-                tracing::debug!(%pane_id, cols = size.cols, rows = size.rows, error = %err, "resize_pane failed");
-            }
-        });
+    /// Schedules a serialized terminal size update for `pane_id`.
+    ///
+    /// Pass `immediate = true` on a pane's first reported geometry (after spawn, attach, or
+    /// reconnect) to flush with zero delay; pass `immediate = false` for subsequent interactive
+    /// resizes so bursts coalesce behind a trailing-edge debounce window.
+    pub fn resize_pane(&self, pane_id: PaneId, size: TerminalSize, immediate: bool) {
+        let pending_resizes = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_resizes
+            .clone();
+        if let Some(resizes) = pending_resizes {
+            resizes.record(pane_id, size, immediate);
+        }
     }
 
     /// Losslessly coalesces and forwards presentation of frame `seq` so `termothd` can release
@@ -757,6 +944,7 @@ impl DaemonBridge {
 
     /// Closes `pane_id` through the daemon's Drain-on-Close lifecycle.
     pub fn close_pane(&self, pane_id: PaneId, force: bool) {
+        self.cancel_pending_resize(pane_id);
         let Some(client) = self.current_client() else {
             return;
         };
@@ -1288,5 +1476,69 @@ mod tests {
 
         assert_eq!(acks.take_all(), vec![(PaneId(1), 9), (PaneId(2), 1)]);
         assert!(acks.take_all().is_empty());
+    }
+
+    #[test]
+    fn pending_resizes_immediate_first_trailing_debounce_and_cancel() {
+        let resizes = PendingResizes::default();
+        let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+        let initial = TerminalSize {
+            cols: 112,
+            rows: 34,
+            pixel_width: 941,
+            pixel_height: 680,
+        };
+        let mid = TerminalSize {
+            cols: 145,
+            rows: 42,
+            pixel_width: 1218,
+            pixel_height: 840,
+        };
+        let settled = TerminalSize {
+            cols: 181,
+            rows: 52,
+            pixel_width: 1520,
+            pixel_height: 1040,
+        };
+
+        // First reported size flushes immediately (0 ms delay).
+        resizes.record_at(PaneId(1), initial, true, t0);
+        let (ready, next) = resizes.take_ready_at(t0);
+        assert_eq!(ready, vec![(PaneId(1), initial)]);
+        assert_eq!(next, None);
+
+        // Subsequent animation frames coalesce behind a trailing-edge debounce window
+        // so only the single final settled size is ever emitted.
+        let t1 = t0 + Duration::from_millis(10);
+        resizes.record_at(PaneId(1), mid, false, t1);
+        let (ready, next) = resizes.take_ready_at(t1);
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(t1 + RESIZE_DEBOUNCE));
+
+        let t2 = t0 + Duration::from_millis(50);
+        resizes.record_at(PaneId(1), settled, false, t2);
+        let (ready, next) = resizes.take_ready_at(t1 + RESIZE_DEBOUNCE);
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(t2 + RESIZE_DEBOUNCE));
+
+        // Closed panes cancel cleanly before their debounce deadline fires, while
+        // multiple ready panes flush in deterministic PaneId order.
+        resizes.record_at(PaneId(3), initial, false, t2);
+        resizes.record_at(PaneId(2), mid, false, t2);
+        resizes.cancel_pane(PaneId(2));
+
+        let (ready, next) = resizes.take_ready_at(t2 + RESIZE_DEBOUNCE);
+        assert_eq!(ready, vec![(PaneId(1), settled), (PaneId(3), initial)]);
+        assert_eq!(next, None);
+
+        // An un-flushed immediate resize preserves its immediate deadline when a debounced
+        // animated resize arrives right behind it instead of being postponed by RESIZE_DEBOUNCE.
+        let t3 = t2 + RESIZE_DEBOUNCE + Duration::from_millis(10);
+        resizes.record_at(PaneId(4), initial, true, t3);
+        let t4 = t3 + Duration::from_millis(5);
+        resizes.record_at(PaneId(4), settled, false, t4);
+        let (ready, next) = resizes.take_ready_at(t4);
+        assert_eq!(ready, vec![(PaneId(4), settled)]);
+        assert_eq!(next, None);
     }
 }
