@@ -519,7 +519,11 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PaneList { .. }
         | DaemonMessage::PanePids { .. }
         | DaemonMessage::Ack
-        | DaemonMessage::ShutdownAck => None,
+        | DaemonMessage::ShutdownAck
+        | DaemonMessage::ApprovalSubmissionOutcome { .. }
+        | DaemonMessage::PendingAsksList { .. }
+        | DaemonMessage::MthopPeersList { .. }
+        | DaemonMessage::TimelineList { .. } => None,
     }
 }
 
@@ -541,6 +545,10 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::Ack => "Ack",
         DaemonMessage::KeyModeChanged { .. } => "KeyModeChanged",
         DaemonMessage::ShutdownAck => "ShutdownAck",
+        DaemonMessage::ApprovalSubmissionOutcome { .. } => "ApprovalSubmissionOutcome",
+        DaemonMessage::PendingAsksList { .. } => "PendingAsksList",
+        DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
+        DaemonMessage::TimelineList { .. } => "TimelineList",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

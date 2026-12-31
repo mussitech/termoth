@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, KeyEvent, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
-    SpawnPaneRequest,
+    ApprovalId, ApprovalOutcome, ClientMessage, DaemonMessage, KeyEvent, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PaneId, PanePidInfo, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -617,6 +617,22 @@ async fn dispatch_client_message(
                 applied: false,
                 reason: Some("no pending approval matches that id".to_owned()),
             })
+        }
+        ClientMessage::SubmitApproval(_) => {
+            DispatchOutcome::Reply(DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(0),
+                outcome: ApprovalOutcome::TimedOut,
+                reason: Some("approval broker unavailable".to_owned()),
+            })
+        }
+        ClientMessage::ListPendingAsks => {
+            DispatchOutcome::Reply(DaemonMessage::PendingAsksList { asks: Vec::new() })
+        }
+        ClientMessage::ListMthopPeers => {
+            DispatchOutcome::Reply(DaemonMessage::MthopPeersList { peers: Vec::new() })
+        }
+        ClientMessage::ListTimeline { .. } => {
+            DispatchOutcome::Reply(DaemonMessage::TimelineList { events: Vec::new() })
         }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }

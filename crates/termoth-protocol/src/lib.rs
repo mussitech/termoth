@@ -15,9 +15,14 @@ pub use frame::{
     MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, decode_payload, encode_frame,
 };
 pub use messages::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, ClientMessage, CtlRequest,
-    CtlResponse, DaemonMessage, HookEventNotice, KeyEvent, KeyModifiers, PaneId, PanePidInfo,
-    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
+    ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DaemonMessage, HookEventNotice,
+    KeyEvent, KeyModifiers, MAX_APPROVAL_TIMEOUT_MS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus,
+    MthopPeerSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -361,5 +366,236 @@ mod tests {
             encode_frame(Lane::Snapshot, &oversized_msg),
             Err(ProtocolError::FrameTooLarge { max, .. }) if max == MAX_FRAME_BYTES
         ));
+    }
+
+    #[test]
+    fn v13_wire_compat_preserves_v12_discriminants_and_round_trips_m3_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn assert_v12_wire<T>(
+            lane: Lane,
+            req_id: u64,
+            msg: T,
+            expected_body: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error>>
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let mut env_header = EnvelopeHeader::new(req_id);
+            env_header.proto_minor = 2;
+            let payload_len = ENVELOPE_HEADER_LEN + expected_body.len();
+            let frame_header = FrameHeader::new(payload_len, lane)?;
+            let mut wire = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
+            wire.extend_from_slice(&frame_header.encode());
+            wire.extend_from_slice(&env_header.encode());
+            wire.extend_from_slice(expected_body);
+
+            let (decoded_lane, decoded): (Lane, Envelope<T>) = decode_frame(&wire)?;
+            assert_eq!(decoded_lane, lane);
+            assert_eq!(decoded.proto_major, PROTOCOL_MAJOR);
+            assert_eq!(decoded.proto_minor, 2);
+            assert_eq!(decoded.payload, msg);
+
+            let reencoded = encode_frame(lane, &Envelope::new(req_id, msg))?;
+            let actual_body = reencoded
+                .get(FRAME_HEADER_LEN + ENVELOPE_HEADER_LEN..)
+                .ok_or("missing encoded body")?;
+            assert_eq!(actual_body, expected_body);
+            Ok(())
+        }
+
+        fn assert_v13_round_trip<T>(
+            req_id: u64,
+            expected_lane: Lane,
+            actual_lane: Lane,
+            payload: T,
+        ) -> Result<(), Box<dyn std::error::Error>>
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            assert_eq!(actual_lane, expected_lane);
+            let env = Envelope::new(req_id, payload);
+            let wire = encode_frame(actual_lane, &env)?;
+            let (decoded_lane, decoded): (Lane, Envelope<T>) = decode_frame(&wire)?;
+            assert_eq!(decoded_lane, expected_lane);
+            assert_eq!(decoded.proto_major, PROTOCOL_MAJOR);
+            assert_eq!(decoded.proto_minor, 3);
+            assert_eq!(decoded, env);
+            Ok(())
+        }
+
+        // 1. Regression guard: existing v1.2 postcard discriminants and layouts stay bit-identical.
+        let v12_clients: [(ClientMessage, &[u8]); 5] = [
+            (
+                ClientMessage::DetachPane { pane_id: PaneId(7) },
+                &[0x02, 0x07],
+            ),
+            (ClientMessage::Ping, &[0x09]),
+            (ClientMessage::ListPanes, &[0x0a]),
+            (ClientMessage::Shutdown, &[0x0b]),
+            (ClientMessage::ListPanePids, &[0x0f]),
+        ];
+        for (idx, (msg, body)) in v12_clients.into_iter().enumerate() {
+            assert_v12_wire(msg.default_lane(), (idx as u64) + 1, msg, body)?;
+        }
+
+        let v12_daemons: [(DaemonMessage, &[u8]); 7] = [
+            (
+                DaemonMessage::PaneSpawned { pane_id: PaneId(1) },
+                &[0x00, 0x01],
+            ),
+            (
+                DaemonMessage::PaneDetached { pane_id: PaneId(2) },
+                &[0x02, 0x02],
+            ),
+            (
+                DaemonMessage::Pong {
+                    proto_major: 1,
+                    proto_minor: 2,
+                },
+                &[0x0a, 0x01, 0x02],
+            ),
+            (DaemonMessage::PaneList { panes: Vec::new() }, &[0x0b, 0x00]),
+            (DaemonMessage::Ack, &[0x0c]),
+            (DaemonMessage::ShutdownAck, &[0x0e]),
+            (
+                DaemonMessage::PanePids {
+                    daemon_pid: 42,
+                    panes: Vec::new(),
+                },
+                &[0x0f, 0x2a, 0x00],
+            ),
+        ];
+        for (idx, (msg, body)) in v12_daemons.into_iter().enumerate() {
+            assert_v12_wire(msg.default_lane(), (idx as u64) + 100, msg, body)?;
+        }
+
+        // 2. New v1.3 variants round-trip across ControlInput, EventsHooks, and Snapshot lanes.
+        let sha_hex = "0123456789abcdef".repeat(4);
+        assert_eq!(sha_hex.len(), SHA256_HEX_LEN);
+
+        let submit = ClientMessage::SubmitApproval(SubmitApprovalRequest {
+            pane_id: Some(PaneId(7)),
+            agent_kind: "claude".to_owned(),
+            hook_event: "PermissionRequest".to_owned(),
+            summary: "Run database migration".to_owned(),
+            redacted_command: "cargo run -- migrate".to_owned(),
+            payload_sha256: sha_hex.clone(),
+            risk_level: ApprovalRiskLevel::Elevated,
+            reason: "Mutates workspace state".to_owned(),
+            timeout_ms: 60_000,
+        });
+        let submit_debug = format!("{submit:?}");
+        assert!(!submit_debug.contains("Run database migration"));
+        assert!(!submit_debug.contains("cargo run -- migrate"));
+        assert!(!submit_debug.contains("Mutates workspace state"));
+        assert!(submit_debug.contains("summary_len: 22"));
+        assert_v13_round_trip(201, Lane::EventsHooks, submit.default_lane(), submit)?;
+
+        let outcome = DaemonMessage::ApprovalSubmissionOutcome {
+            approval_id: ApprovalId(42),
+            outcome: ApprovalOutcome::Approved,
+            reason: Some("approved by user".to_owned()),
+        };
+        assert_v13_round_trip(201, Lane::EventsHooks, outcome.default_lane(), outcome)?;
+
+        let list_asks = ClientMessage::ListPendingAsks;
+        assert_v13_round_trip(202, Lane::ControlInput, list_asks.default_lane(), list_asks)?;
+
+        let list_peers = ClientMessage::ListMthopPeers;
+        assert_v13_round_trip(
+            203,
+            Lane::ControlInput,
+            list_peers.default_lane(),
+            list_peers,
+        )?;
+
+        let list_timeline = ClientMessage::ListTimeline {
+            pane_id: Some(PaneId(7)),
+            limit: 50,
+        };
+        assert_v13_round_trip(
+            204,
+            Lane::ControlInput,
+            list_timeline.default_lane(),
+            list_timeline,
+        )?;
+
+        let asks_list = DaemonMessage::PendingAsksList {
+            asks: vec![PendingAskSummary {
+                ask_id: "ask-1".to_owned(),
+                priority: PendingAskPriority::P1Approval,
+                source: PendingAskSource::HookApproval,
+                pane_id: Some(PaneId(7)),
+                approval_id: Some(ApprovalId(42)),
+                payload_sha256: Some(sha_hex),
+                title: "Approve migration".to_owned(),
+                detail: "cargo run -- migrate".to_owned(),
+                risk_level: ApprovalRiskLevel::Elevated,
+                created_at_ms: 1_767_158_400_000,
+            }],
+        };
+        assert_v13_round_trip(202, Lane::ControlInput, asks_list.default_lane(), asks_list)?;
+
+        let peers_list = DaemonMessage::MthopPeersList {
+            peers: vec![MthopPeerSummary {
+                name: "worker-alpha".to_owned(),
+                agent: Some("codex".to_owned()),
+                status: MthopPeerStatus::Online,
+                pending_messages: 2,
+                needs_reply_count: 1,
+                last_used_at_ms: 1_767_158_500_000,
+            }],
+        };
+        assert_v13_round_trip(
+            203,
+            Lane::ControlInput,
+            peers_list.default_lane(),
+            peers_list,
+        )?;
+
+        let timeline_list = DaemonMessage::TimelineList {
+            events: vec![TimelineEventSummary {
+                event_id: "evt-1".to_owned(),
+                pane_id: Some(PaneId(7)),
+                actor: TimelineActor::Claude,
+                kind: "tool_edit".to_owned(),
+                summary: "Updated protocol contract".to_owned(),
+                diff_origin: Some(TimelineDiffOrigin::ToolExact),
+                timestamp_ms: 1_767_158_600_000,
+            }],
+        };
+        assert_v13_round_trip(
+            204,
+            Lane::Snapshot,
+            timeline_list.default_lane(),
+            timeline_list,
+        )?;
+
+        assert_v13_round_trip(
+            205,
+            Lane::EventsHooks,
+            Lane::EventsHooks,
+            ApprovalSource::Hook,
+        )?;
+
+        // PendingAskPriority ordering: P0Critical < P1Approval < P2Reply < P3Decision.
+        let mut priorities = [
+            PendingAskPriority::P3Decision,
+            PendingAskPriority::P1Approval,
+            PendingAskPriority::P2Reply,
+            PendingAskPriority::P0Critical,
+        ];
+        priorities.sort();
+        assert_eq!(
+            priorities,
+            [
+                PendingAskPriority::P0Critical,
+                PendingAskPriority::P1Approval,
+                PendingAskPriority::P2Reply,
+                PendingAskPriority::P3Decision,
+            ]
+        );
+
+        Ok(())
     }
 }
