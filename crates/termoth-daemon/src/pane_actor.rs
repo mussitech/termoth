@@ -1076,8 +1076,10 @@ impl PaneActor {
 
         // Preserve any un-extracted dirty rows for already-attached subscribers before
         // `render_full_delta` resets `render_state` dirty flags.
+        let mut extracted_existing = false;
         if !self.subscribers.is_empty() && (self.has_vt_dirty || self.force_full_next_render) {
             self.extract_dirty_into_subscribers();
+            extracted_existing = true;
         }
 
         let attach_res = (|| -> Result<(u64, FrameMeta, KeyModeState), DaemonError> {
@@ -1113,10 +1115,13 @@ impl PaneActor {
         let (seq, next_meta, key_mode) = match attach_res {
             Ok(ok) => ok,
             Err(err) => {
-                // If this failed attach already resized the pane for existing subscribers and no
-                // post-resize hold timer is active to flush them later, flush them now so existing
-                // clients are never stranded.
-                if resized_existing && self.post_resize_hold_deadline.is_none() {
+                // If this failed attach already resized or extracted dirty rows for existing
+                // subscribers and neither hold timer is active to flush them later, flush them now
+                // so existing clients are never stranded.
+                if (resized_existing || extracted_existing)
+                    && self.post_resize_hold_deadline.is_none()
+                    && self.sync_hold_deadline.is_none()
+                {
                     self.flush_render_deltas();
                 }
                 return Err(err);

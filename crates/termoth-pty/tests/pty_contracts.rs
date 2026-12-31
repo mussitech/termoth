@@ -1200,10 +1200,11 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         let optout_session = PtySession::spawn(optout_cfg)?;
         let optout_writer = optout_session.writer();
         let mut optout_raw = Vec::new();
+        // Zsh natively discards a bare trailing `%` in PS1 when integration is disabled.
         let _ = read_until_contains(
             &optout_session,
             &mut optout_raw,
-            "TERMOTH_ZPROMPT%",
+            "TERMOTH_ZPROMPT",
             Duration::from_secs(10),
         )?;
         optout_writer

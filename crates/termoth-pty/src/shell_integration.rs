@@ -28,6 +28,8 @@ const FISH_VENDOR_SCRIPT_NAME: &str = "termoth-integration.fish";
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static STAGE_LOCK: Mutex<()> = Mutex::new(());
@@ -258,6 +260,9 @@ _termoth_bash_loaded=1
 _termoth_in_cmd=0
 _termoth_at_prompt=0
 _termoth_last_exit=0
+_termoth_empty=("")
+_termoth_ps0_pv='${_termoth_empty[$((_termoth_in_cmd=1, 0))]}'$'\033]133;C\007'
+_termoth_ps0_plain=$'\033]133;C\007'
 _termoth_ps1_open=$'\[\033]133;A;redraw=last;cl=line;aid='"${BASHPID}"$'\007\]'
 _termoth_ps1_close=$'\[\033]133;B\007\]'
 _termoth_ps2_open=$'\[\033]133;P;k=s\007\]'
@@ -279,18 +284,21 @@ _termoth_emit_osc7() {
           encoded+="$ch"
           ;;
         *)
-          printf -v hex '%%%02X' "'$ch"
+          builtin printf -v hex '%%%02X' "'$ch"
           encoded+="$hex"
           ;;
       esac
     done
   fi
-  printf '\033]7;file://localhost%s\007' "$encoded"
+  builtin printf '\033]7;file://localhost%s\007' "$encoded"
 }
 
 _termoth_unwrap_prompts() {
+  PS0="${PS0:-}"
   PS1="${PS1:-}"
   PS2="${PS2:-}"
+  PS0="${PS0//"$_termoth_ps0_pv"/}"
+  PS0="${PS0//"$_termoth_ps0_plain"/}"
   PS1="${PS1//"$_termoth_ps1_open"/}"
   PS1="${PS1//"$_termoth_ps1_close"/}"
   PS2="${PS2//"$_termoth_ps2_open"/}"
@@ -304,13 +312,18 @@ _termoth_pre_prompt() {
 
 _termoth_post_prompt() {
   if (( _termoth_in_cmd )); then
-    printf '\033]133;D;%d\007' "$_termoth_last_exit"
+    builtin printf '\033]133;D;%d\007' "$_termoth_last_exit"
     _termoth_in_cmd=0
   fi
   _termoth_emit_osc7
   _termoth_unwrap_prompts
   PS1="${_termoth_ps1_open}${PS1}${_termoth_ps1_close}"
   PS2="${_termoth_ps2_open}${PS2}${_termoth_ps2_close}"
+  if builtin shopt -q promptvars; then
+    PS0="${_termoth_ps0_pv}${PS0}"
+  else
+    PS0="${_termoth_ps0_plain}${PS0}"
+  fi
   _termoth_at_prompt=1
 }
 
@@ -344,15 +357,17 @@ _termoth_debug_trap() {
         ;;
       *)
         _termoth_at_prompt=0
-        _termoth_in_cmd=1
+        if (( ! _termoth_in_cmd )); then
+          _termoth_in_cmd=1
+        fi
         _termoth_unwrap_prompts
-        printf '\033]133;C\007'
         ;;
     esac
   fi
   if [[ -n "${_termoth_orig_debug_trap:-}" ]]; then
     _termoth_set_rc "$_termoth_rc"
     eval "$_termoth_orig_debug_trap"
+    return $?
   fi
   return "$_termoth_rc"
 }
@@ -490,7 +505,7 @@ function global:prompt {
         $segments = @($rawPath -split '/')
         $encodedParts = for ($i = 0; $i -lt $segments.Length; $i++) {
             $seg = $segments[$i]
-            if ($i -eq 0 -and $seg -match '^[A-Za-z]:$') {
+            if ($i -eq 0 -and $seg -match '\A[A-Za-z]:\z') {
                 $seg
             } else {
                 [System.Uri]::EscapeDataString($seg)
@@ -608,6 +623,7 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
 
     // Defense-in-depth: ensure no unexpected startup files exist in auto-loaded shell directories.
     verify_exact_dir_entries(&zsh_dir, &[".zshenv", ".zprofile", ".zshrc"])?;
+    verify_exact_dir_entries(&fish_dir, &["vendor_conf.d"])?;
     verify_exact_dir_entries(&fish_vendor_dir, &[FISH_VENDOR_SCRIPT_NAME])?;
 
     Ok(StagedShellIntegration {
@@ -1318,6 +1334,18 @@ fn ensure_non_symlink_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+fn open_non_reparse_readonly(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
 fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Result<PathBuf> {
     let target = dir.join(file_name);
     let max_read = (content.len() as u64).saturating_add(1);
@@ -1336,7 +1364,7 @@ fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Re
                     "shell integration file path is not a regular file",
                 ));
             }
-            let existing = fs::File::open(&target)?;
+            let existing = open_non_reparse_readonly(&target)?;
             let fd_meta = existing.metadata()?;
             if !fd_meta.is_file() || is_reparse_point(&fd_meta) {
                 return Err(io::Error::new(
@@ -1408,7 +1436,11 @@ fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Re
         let _ = fs::remove_file(&tmp_path);
         // On Windows, a concurrent shell reading the already-updated target may reject rename;
         // accept if the target handle is a non-reparse regular file already holding exact bytes.
-        if let Ok(existing) = fs::File::open(&target)
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && !meta.file_type().is_symlink()
+            && !is_reparse_point(&meta)
+            && meta.is_file()
+            && let Ok(existing) = open_non_reparse_readonly(&target)
             && let Ok(fd_meta) = existing.metadata()
             && fd_meta.is_file()
             && !is_reparse_point(&fd_meta)
@@ -1422,7 +1454,7 @@ fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Re
         return Err(err);
     }
 
-    let final_file = fs::File::open(&target)?;
+    let final_file = open_non_reparse_readonly(&target)?;
     let final_meta = final_file.metadata()?;
     if !final_meta.is_file() || is_reparse_point(&final_meta) {
         return Err(io::Error::new(

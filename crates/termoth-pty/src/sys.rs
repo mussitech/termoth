@@ -21,12 +21,25 @@ pub(crate) fn verify_owner_only_dir(
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.ends_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell integration directory path must not end with trailing slash",
+        ));
+    }
+    let c_path = CString::new(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "shell integration directory path contains NUL byte",
         )
     })?;
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing symlinked shell integration directory",
+        ));
+    }
 
     // SAFETY: `c_path` is a valid NUL-terminated C string; `open(2)` with `O_RDONLY` requires no
     // mode argument and returns either a newly opened fd >= 0 or `-1` with errno set.
@@ -63,7 +76,7 @@ pub(crate) fn verify_owner_only_dir(
             "shell integration directory is not owned by current user",
         ));
     }
-    if (stat.st_mode & 0o077) != 0 || (stat.st_mode & 0o700) != 0o700 {
+    if (stat.st_mode & 0o7777) != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "shell integration directory does not have owner-only 0700 permissions",
