@@ -3,9 +3,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Empty, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, relative,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Empty, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::CursorState;
@@ -16,8 +16,8 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
 use crate::chrome::{
-    InlineRenameState, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
-    render_inline_rename_input, session_badge_with_status, ui_label_font,
+    InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
+    render_inline_rename_input, session_glyph_with_status, ui_label_font,
 };
 
 /// Callback invoked continuously while dragging a split divider handle.
@@ -40,7 +40,9 @@ pub struct SplitPaneActions {
     pub on_split_pane: UiCallback2<PaneId, SplitAxis>,
     pub on_toggle_zoom: UiCallback2<TabId, PaneId>,
     pub on_close_pane: UiCallback<PaneId>,
+    pub on_start_drag_pane: UiCallback2<TabId, PaneId>,
     pub on_swap_panes: UiCallback3<TabId, PaneId, PaneId>,
+    pub on_finish_drag: UiAction,
     pub on_start_rename_pane: UiCallback<PaneId>,
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_dismiss_rename: UiAction,
@@ -78,6 +80,7 @@ pub struct SplitViewContext<'a> {
     pub pane_count: usize,
     pub pane_headers: &'a HashMap<PaneId, PaneHeaderInfo>,
     pub inline_rename: Option<&'a InlineRenameState>,
+    pub dragging_pane: Option<PaneId>,
     pub theme: &'a TermothTheme,
     pub on_resize: &'a SplitResizeCallback,
     pub pane_actions: &'a SplitPaneActions,
@@ -91,14 +94,15 @@ impl fmt::Debug for SplitViewContext<'_> {
             .field("active_pane", &self.active_pane)
             .field("zoomed_pane", &self.zoomed_pane)
             .field("pane_count", &self.pane_count)
+            .field("dragging_pane", &self.dragging_pane)
             .finish_non_exhaustive()
     }
 }
 
-/// Renders a recursive binary [`SplitNode`] workspace tree with `1px` visual hairline dividers
-/// (`theme.colors.linha`) centered inside an `8px` interactive drag hitbox, plus `26px` per-pane
-/// usability bars (hidden on single unzoomed panes) supporting inline rename, drag-to-swap,
-/// 1-click split, zoom/unzoom, and close.
+/// Renders a recursive binary [`SplitNode`] workspace tree with single-pixel `1px` structural
+/// hairlines centered inside an `8px` interactive drag hitbox, unified full-pane active focus
+/// framing across header + terminal canvas (zero double borders, zero layout shift on focus
+/// change), and pixel-aligned `26px` per-pane usability bars (hidden on single unzoomed panes).
 #[must_use]
 pub fn render_split_node(
     node: &SplitNode,
@@ -124,6 +128,7 @@ fn render_pane_leaf(
     cx: &mut App,
 ) -> AnyElement {
     let show_header = ctx.pane_count >= 2 || ctx.zoomed_pane.is_some();
+    let is_tiled_multi = ctx.pane_count >= 2 && ctx.zoomed_pane.is_none();
     let canvas_el = (ctx.render_pane)(pane_id, is_focused, window, cx);
 
     if !show_header {
@@ -136,9 +141,18 @@ fn render_pane_leaf(
             .into_any_element();
     }
 
-    let header_bar = render_pane_header_bar(pane_id, is_focused, ctx);
+    let theme = ctx.theme;
+    let tab_id = ctx.tab_id;
+    let header_bar = render_pane_header_bar(pane_id, is_focused, is_tiled_multi, ctx);
+    let drop_highlight = theme.colors.luz;
+    let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
+    let on_finish_drag = Rc::clone(&ctx.pane_actions.on_finish_drag);
 
-    div()
+    // Unified full-pane panel: in multi-pane mode BOTH active and inactive reserve an exact `1px`
+    // border box so focus switches cause 0px layout shift while inactive panes stay transparent
+    // (avoiding double borders against the shared 1px split hairline) and the active pane gets a
+    // single continuous moss perimeter wrapping header + terminal canvas as one cohesive panel.
+    let mut container = div()
         .id(SharedString::from(format!(
             "split-pane-container-{}",
             pane_id.0
@@ -149,7 +163,30 @@ fn render_pane_leaf(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(ctx.theme.colors.noite)
+        .bg(theme.colors.noite)
+        .can_drop(move |drag_any, _, _| {
+            drag_any
+                .downcast_ref::<DraggedPane>()
+                .is_some_and(|drag| drag.tab_id == tab_id && drag.pane_id != pane_id)
+        })
+        .drag_over::<DraggedPane>(move |s, _, _, _| s.border_color(drop_highlight))
+        .on_drop::<DraggedPane>(move |drag, window, cx| {
+            if drag.tab_id == tab_id && drag.pane_id != pane_id {
+                on_swap(tab_id, drag.pane_id, pane_id, window, cx);
+            } else {
+                on_finish_drag(window, cx);
+            }
+        });
+
+    if is_tiled_multi {
+        container = container.border_1().border_color(if is_focused {
+            theme.colors.luz.alpha(0.55)
+        } else {
+            gpui::transparent_black()
+        });
+    }
+
+    container
         .child(header_bar)
         .child(
             div()
@@ -166,14 +203,16 @@ fn render_pane_leaf(
 fn render_pane_header_bar(
     pane_id: PaneId,
     is_focused: bool,
+    is_tiled_multi: bool,
     ctx: &SplitViewContext<'_>,
 ) -> AnyElement {
     let theme = ctx.theme;
     let tab_id = ctx.tab_id;
     let is_zoomed = ctx.zoomed_pane == Some(pane_id);
+    let is_dragged_source = ctx.dragging_pane == Some(pane_id);
     let (label_font, _, _) = ui_label_font(theme);
 
-    let fallback_title = SharedString::from(pane_id.to_string());
+    let fallback_title = SharedString::from("Shell");
     let (title, badge, cursor_state) = match ctx.pane_headers.get(&pane_id) {
         Some(info) => (info.title.clone(), info.badge, info.cursor_state),
         None => (fallback_title, SessionBadgeKind::Shell, CursorState::Idle),
@@ -184,19 +223,23 @@ fn render_pane_header_bar(
     } else {
         theme.colors.carvao
     };
-    let drop_highlight = theme.colors.luz;
-    let drop_bg = theme.colors.dobra.alpha(0.35);
+    let header_bottom_border = if is_focused && is_tiled_multi {
+        theme.colors.linha.alpha(0.8)
+    } else {
+        theme.colors.linha.alpha(0.5)
+    };
 
     let drag_payload = DraggedPane {
         tab_id,
         pane_id,
         title: title.clone(),
         badge,
+        cursor_state,
     };
 
     let on_focus = Rc::clone(&ctx.pane_actions.on_focus_pane);
     let on_rename = Rc::clone(&ctx.pane_actions.on_start_rename_pane);
-    let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
+    let on_start_drag = Rc::clone(&ctx.pane_actions.on_start_drag_pane);
     let on_menu = Rc::clone(&ctx.pane_actions.on_open_pane_menu);
     let on_split_right = Rc::clone(&ctx.pane_actions.on_split_pane);
     let on_split_down = Rc::clone(&ctx.pane_actions.on_split_pane);
@@ -205,40 +248,57 @@ fn render_pane_header_bar(
     let on_dismiss_header = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
     let on_dismiss_close = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
 
+    // Single-surface zero-CLS inline rename: mounts ONLY when initiated on PaneHeader.
     let is_renaming = ctx
         .inline_rename
-        .is_some_and(|r| r.target == RenameTarget::Pane(pane_id));
+        .is_some_and(|r| r.matches(RenameTarget::Pane(pane_id), RenameSurface::PaneHeader));
 
     let title_el = if is_renaming && let Some(rename) = ctx.inline_rename {
-        render_inline_rename_input(theme, &rename.draft, label_font, px(12.0), px(16.0))
-            .into_any_element()
+        render_inline_rename_input(theme, rename, label_font, px(12.0), px(16.0)).into_any_element()
     } else {
         div()
             .flex_1()
             .min_w(px(0.0))
-            .truncate()
-            .font(label_font)
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .text_color(if is_focused {
-                theme.colors.papel
-            } else {
-                theme.colors.apagado
-            })
-            .child(title)
+            .h(px(20.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .font(label_font)
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(if is_focused {
+                        theme.colors.papel
+                    } else {
+                        theme.colors.apagado.alpha(0.82)
+                    })
+                    .child(title),
+            )
             .into_any_element()
     };
 
-    let hover_bg = theme.colors.linha.alpha(0.5);
+    let hover_bg = if is_focused {
+        theme.colors.linha.alpha(0.45)
+    } else {
+        theme.colors.grafite
+    };
     let hover_fg = theme.colors.papel;
-    let close_hover_bg = theme.colors.erro.alpha(0.26);
+    let close_hover_bg = theme.colors.erro.alpha(0.24);
+    let close_hover_fg = theme.colors.erro;
+    let inactive_icon_fg = theme
+        .colors
+        .apagado
+        .alpha(if is_focused { 0.9 } else { 0.72 });
 
     let action_btn = |id: SharedString, symbol: &'static str, active: bool| {
         let on_dismiss = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
         let mut btn = div()
             .id(id)
             .w(px(20.0))
-            .h(px(18.0))
+            .h(px(20.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -246,6 +306,7 @@ fn render_pane_header_bar(
             .rounded(theme.geometry.radius_compact)
             .font(mono_font(FontWeight::MEDIUM))
             .text_size(px(11.0))
+            .line_height(px(12.0))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -253,11 +314,11 @@ fn render_pane_header_bar(
             });
         if active {
             btn = btn
-                .bg(theme.colors.dobra.alpha(0.55))
+                .bg(theme.colors.dobra.alpha(0.5))
                 .text_color(theme.colors.luz);
         } else {
             btn = btn
-                .text_color(theme.colors.apagado)
+                .text_color(inactive_icon_fg)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
         }
         btn.child(symbol)
@@ -296,16 +357,17 @@ fn render_pane_header_bar(
     let close_btn = div()
         .id(SharedString::from(format!("pane-hdr-close-{}", pane_id.0)))
         .w(px(20.0))
-        .h(px(18.0))
+        .h(px(20.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .rounded(theme.geometry.radius_compact)
         .text_size(px(12.0))
-        .text_color(theme.colors.apagado)
+        .line_height(px(12.0))
+        .text_color(inactive_icon_fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(close_hover_bg).text_color(hover_fg))
+        .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss_close(window, cx);
@@ -316,25 +378,25 @@ fn render_pane_header_bar(
         })
         .child("×");
 
-    div()
+    let header_group = SharedString::from(format!("pane-header-grp-{}", pane_id.0));
+    let grip_hover_color = theme.colors.texto;
+    let drop_header_bg = theme.colors.dobra.alpha(0.32);
+
+    let mut bar = div()
         .id(SharedString::from(format!("pane-header-{}", pane_id.0)))
+        .group(header_group.clone())
         .w_full()
         .h(theme.geometry.pane_header_height)
         .flex_shrink_0()
-        .px(px(8.0))
+        .px(px(7.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(6.0))
         .bg(header_bg)
-        .border_t_2()
         .border_b_1()
-        .border_color(if is_focused {
-            theme.colors.luz
-        } else {
-            theme.colors.linha
-        })
+        .border_color(header_bottom_border)
         .cursor_grab()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
@@ -352,15 +414,16 @@ fn render_pane_header_bar(
                 on_focus(pane_id, window, cx);
             }
         })
-        .on_drag(drag_payload, |drag, _, _, cx| {
+        .on_drag(drag_payload, move |drag, _, window, cx| {
+            on_start_drag(tab_id, pane_id, window, cx);
             cx.new(|_| DragPreviewView::pane(drag))
         })
-        .drag_over::<DraggedPane>(move |s, _, _, _| s.border_color(drop_highlight).bg(drop_bg))
-        .on_drop::<DraggedPane>(move |drag, window, cx| {
-            if drag.tab_id == tab_id && drag.pane_id != pane_id {
-                on_swap(tab_id, drag.pane_id, pane_id, window, cx);
-            }
+        .can_drop(move |drag_any, _, _| {
+            drag_any
+                .downcast_ref::<DraggedPane>()
+                .is_some_and(|drag| drag.tab_id == tab_id && drag.pane_id != pane_id)
         })
+        .drag_over::<DraggedPane>(move |s, _, _, _| s.bg(drop_header_bg))
         .child(
             div()
                 .flex_1()
@@ -373,15 +436,17 @@ fn render_pane_header_bar(
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.0))
-                        .text_color(theme.colors.apagado.alpha(0.75))
+                        .line_height(px(12.0))
+                        .text_color(theme.colors.apagado.alpha(0.55))
+                        .group_hover(header_group, move |s| s.text_color(grip_hover_color))
                         .child("⋮⋮"),
                 )
-                .child(session_badge_with_status(
+                .child(session_glyph_with_status(
                     theme,
                     badge,
                     cursor_state,
-                    header_bg,
-                    16.0,
+                    14.0,
+                    is_focused,
                 ))
                 .child(title_el),
         )
@@ -396,8 +461,19 @@ fn render_pane_header_bar(
                 .child(split_d_btn)
                 .child(zoom_btn)
                 .child(close_btn),
-        )
-        .into_any_element()
+        );
+
+    if is_focused && is_tiled_multi {
+        // Subtle 1px inset top accent reinforcing the unified moss pane perimeter without adding layout height.
+        bar = bar.shadow(vec![
+            BoxShadow::new(px(0.0), px(1.0), theme.colors.luz.alpha(0.85)).inset(),
+        ]);
+    }
+    if is_dragged_source {
+        bar = bar.opacity(0.45);
+    }
+
+    bar.into_any_element()
 }
 
 fn render_split_node_recursive(
@@ -462,17 +538,18 @@ fn render_split_node_recursive(
                 .child(second_elem);
 
             let visual_px = ctx.theme.geometry.split_divider_visual;
+            let divider_color = ctx.theme.colors.linha.alpha(0.6);
             let hairline = match *axis {
                 SplitAxis::Horizontal => div()
                     .w(visual_px)
                     .h_full()
                     .flex_shrink_0()
-                    .bg(ctx.theme.colors.linha),
+                    .bg(divider_color),
                 SplitAxis::Vertical => div()
                     .h(visual_px)
                     .w_full()
                     .flex_shrink_0()
-                    .bg(ctx.theme.colors.linha),
+                    .bg(divider_color),
             };
 
             let divider_overlay = build_divider_overlay(

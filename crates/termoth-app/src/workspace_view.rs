@@ -29,6 +29,9 @@ use termoth_ui::{
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
+use crate::chrome::drag_preview::{
+    DragSurface, DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
+};
 use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
 use crate::chrome::footer::{
     DaemonConnectionState, FooterActions, FooterModel, FooterTelemetry, format_footer_cwd,
@@ -39,17 +42,21 @@ use crate::chrome::monitor_modal::{
 };
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
 use crate::chrome::sidebar::{
-    SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabItem, render_sidebar,
+    SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabDragMove, SidebarTabItem,
+    SidebarWorkspaceDragMove, render_sidebar,
 };
 use crate::chrome::split_view::{
     PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
 };
-use crate::chrome::titlebar::{TitlebarActions, TitlebarTabItem, render_titlebar};
+use crate::chrome::titlebar::{
+    TitlebarActions, TitlebarTabDragMove, TitlebarTabItem, render_titlebar,
+};
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, RenameTarget, SanitizedGitSummary,
+    DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary,
     aggregate_cursor_state, collapse_home_prefix, current_home_dir, format_display_path,
     format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    sanitize_display_text_opt, tab_shortcut_hint, ui_body_font, ui_label_font,
+    resolve_inline_rename_seed, sanitize_display_text_opt, tab_shortcut_hint, ui_body_font,
+    ui_label_font,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -107,6 +114,116 @@ pub fn sanitize_local_cwd(raw: &str) -> Option<PathBuf> {
     termoth_daemon::normalize_local_cwd(raw).map(PathBuf::from)
 }
 
+fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// Resolves the startup working directory safely across CLI launches and macOS LaunchServices
+/// (Dock/Spotlight/Finder launches where `std::env::current_dir()` defaults to `/`):
+/// 1. Valid local non-root `process_cwd`
+/// 2. Valid local non-root user home directory (`$HOME` / `%USERPROFILE%`)
+/// 3. Valid local `process_cwd` (e.g. minimal container without `$HOME`)
+/// 4. Platform root directory fallback
+#[must_use]
+pub fn resolve_startup_cwd(process_cwd: Option<&Path>, home_dir: Option<&str>) -> PathBuf {
+    let valid_process_cwd = process_cwd
+        .and_then(Path::to_str)
+        .and_then(sanitize_local_cwd);
+    if let Some(ref cwd) = valid_process_cwd
+        && !is_filesystem_root(cwd)
+    {
+        return cwd.clone();
+    }
+    if let Some(home) = home_dir.and_then(sanitize_local_cwd)
+        && !is_filesystem_root(&home)
+    {
+        return home;
+    }
+    if let Some(cwd) = valid_process_cwd {
+        return cwd;
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
+/// Derives a friendly default workspace card name from `path` (never `"/"` or lowercase
+/// `"workspace"`): maps the user's home directory to `"Home"`, uses the directory basename when
+/// present (e.g. `"termoth"`), and falls back to `"Workspace"`.
+#[must_use]
+pub fn default_workspace_name(path: &Path, home: Option<&str>) -> String {
+    if collapse_home_prefix(&path.to_string_lossy(), home) == "~" {
+        return "Home".to_owned();
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "/" && *name != "\\")
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Workspace".to_owned())
+}
+
+fn default_tab_fallback_title(path: &Path, home: Option<&str>) -> String {
+    if collapse_home_prefix(&path.to_string_lossy(), home) == "~" {
+        return "~".to_owned();
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "/" && *name != "\\")
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Shell".to_owned())
+}
+
+/// Resolves the secondary muted sidebar subline `(git_branch, detail_text)` without repeating
+/// `display_title` directly beneath itself (e.g. avoids showing `"~"` below `"~"` or `"/"` below
+/// `"/"` by falling back to the clean active shell/process name or badge label).
+#[must_use]
+pub fn resolve_tab_subline(
+    display_title: &str,
+    git_branch: Option<&str>,
+    folded_path: &str,
+    foreground_process: Option<&str>,
+    badge: SessionBadgeKind,
+) -> (Option<SharedString>, SharedString) {
+    if let Some(branch) = git_branch.map(str::trim).filter(|b| !b.is_empty()) {
+        return (
+            Some(SharedString::from(branch.to_owned())),
+            SharedString::from(folded_path.to_owned()),
+        );
+    }
+
+    let title_trimmed = display_title.trim();
+    let path_trimmed = folded_path.trim();
+    if !path_trimmed.is_empty() && !path_trimmed.eq_ignore_ascii_case(title_trimmed) {
+        return (None, SharedString::from(path_trimmed.to_owned()));
+    }
+
+    if let Some(proc_name) = foreground_process {
+        let base = proc_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(proc_name)
+            .trim_start_matches('-')
+            .trim();
+        if !base.is_empty() && !base.eq_ignore_ascii_case(title_trimmed) {
+            return (None, SharedString::from(base.to_owned()));
+        }
+    }
+
+    let badge_label = badge.label();
+    if !badge_label.eq_ignore_ascii_case(title_trimmed) {
+        (None, SharedString::from(badge_label))
+    } else {
+        (None, SharedString::from("Shell"))
+    }
+}
+
 /// Resolves the initial working directory for a Quick Terminal (and new-tab / split actions)
 /// using strict priority after validating every candidate through [`sanitize_local_cwd`]:
 /// 1. Live valid local CWD of the last active pane
@@ -133,6 +250,41 @@ pub fn resolve_quick_terminal_cwd(
         return home;
     }
     fallback_cwd.to_path_buf()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveDragKind {
+    Workspace(ProjectId),
+    Tab { tab_id: TabId, surface: DragSurface },
+    Pane { tab_id: TabId, pane_id: PaneId },
+}
+
+struct LiveDragState {
+    kind: LiveDragKind,
+    pre_drag_workspace: WorkspaceTree,
+    pre_drag_panes: HashSet<PaneId>,
+    last_pointer_x: Option<f32>,
+    last_pointer_y: Option<f32>,
+    mutated: bool,
+}
+
+impl fmt::Debug for LiveDragState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveDragState")
+            .field("kind", &self.kind)
+            .field("mutated", &self.mutated)
+            .finish_non_exhaustive()
+    }
+}
+
+fn collect_workspace_pane_ids(workspace: &WorkspaceTree) -> HashSet<PaneId> {
+    let mut panes = HashSet::new();
+    for project in workspace.projects() {
+        for tab in &project.tabs {
+            panes.extend(tab.root.pane_ids());
+        }
+    }
+    panes
 }
 
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
@@ -164,6 +316,7 @@ pub struct WorkspaceView {
     find_bar: FindState,
     inline_rename: Option<InlineRenameState>,
     context_menu: Option<ContextMenuState>,
+    live_drag: Option<LiveDragState>,
     font_size: f32,
     default_cwd: PathBuf,
     home_dir: Option<String>,
@@ -185,6 +338,7 @@ impl fmt::Debug for WorkspaceView {
             .field("monitor_modal_open", &self.monitor_modal_open)
             .field("inline_rename_active", &self.inline_rename.is_some())
             .field("context_menu_open", &self.context_menu.is_some())
+            .field("live_drag_active", &self.live_drag.is_some())
             .field("font_size", &self.font_size)
             .finish_non_exhaustive()
     }
@@ -207,8 +361,9 @@ impl WorkspaceView {
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
 
-        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let home_dir = current_home_dir();
+        let process_cwd = std::env::current_dir().ok();
+        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let redactor = match Redactor::new() {
             Ok(redactor) => Some(redactor),
             Err(err) => {
@@ -362,6 +517,7 @@ impl WorkspaceView {
             find_bar: FindState::default(),
             inline_rename: None,
             context_menu: None,
+            live_drag: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             home_dir,
@@ -526,39 +682,62 @@ impl WorkspaceView {
         best.map_or(SessionBadgeKind::Shell, |(_, badge)| badge)
     }
 
-    fn pane_display_title(&self, pane_id: PaneId) -> String {
-        let custom = self
-            .workspace
-            .pane_custom_title(pane_id)
-            .map(|raw| self.sanitize(raw));
+    fn pane_auto_display_title(&self, pane_id: PaneId) -> String {
         let entry = self.panes.get(&pane_id);
         let osc = entry
             .and_then(|e| e.title.as_deref())
             .map(|raw| self.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
-            .map(|raw| self.sanitize(raw));
-        let fallback = pane_id.to_string();
-        smart_session_title(custom.as_deref(), osc.as_deref(), cwd.as_deref(), &fallback)
+            .map(|raw| self.sanitize_path(raw));
+        let fallback = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
+            .map(|p| default_tab_fallback_title(&p.root_path, self.home_dir.as_deref()))
+            .unwrap_or_else(|| "Shell".to_owned());
+        smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
-    fn tab_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
-        let custom = tab.custom_title.as_deref().map(|raw| self.sanitize(raw));
+    fn pane_display_title(&self, pane_id: PaneId) -> String {
+        if let Some(custom) = self
+            .workspace
+            .pane_custom_title(pane_id)
+            .map(|raw| self.sanitize(raw))
+            .filter(|s| !s.trim().is_empty())
+        {
+            return smart_session_title(Some(&custom), None, None, "Shell");
+        }
+        self.pane_auto_display_title(pane_id)
+    }
+
+    fn tab_auto_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
         let entry = self.panes.get(&tab.active_pane);
         let osc = entry
             .and_then(|e| e.title.as_deref())
             .map(|raw| self.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
-            .map(|raw| self.sanitize(raw));
-        let fallback = if !tab.title.trim().is_empty() {
+            .map(|raw| self.sanitize_path(raw));
+        let fallback = if !tab.title.trim().is_empty() && tab.title.trim() != "/" {
             self.sanitize(&tab.title)
-        } else if !project.name.trim().is_empty() {
-            self.sanitize(&project.name)
         } else {
-            "shell".to_owned()
+            default_tab_fallback_title(&project.root_path, self.home_dir.as_deref())
         };
-        smart_session_title(custom.as_deref(), osc.as_deref(), cwd.as_deref(), &fallback)
+        smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
+    }
+
+    fn tab_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
+        if let Some(custom) = tab
+            .custom_title
+            .as_deref()
+            .map(|raw| self.sanitize(raw))
+            .filter(|s| !s.trim().is_empty())
+        {
+            return smart_session_title(Some(&custom), None, None, "Shell");
+        }
+        self.tab_auto_display_title(tab, project)
     }
 
     fn pane_cwd_or_project(&self, pane_id: PaneId, project: &ProjectState) -> PathBuf {
@@ -576,6 +755,7 @@ impl WorkspaceView {
     fn start_inline_rename(
         &mut self,
         target: RenameTarget,
+        surface: RenameSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -583,29 +763,44 @@ impl WorkspaceView {
             return;
         }
         self.close_transient_overlays();
-        let initial = match target {
-            RenameTarget::Workspace(project_id) => self
-                .workspace
-                .projects()
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| self.sanitize(&p.name))
-                .unwrap_or_default(),
+        let (initial, placeholder) = match target {
+            RenameTarget::Workspace(project_id) => {
+                let current = self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| self.sanitize(&p.name))
+                    .unwrap_or_default();
+                (current.clone(), current)
+            }
             RenameTarget::Tab(tab_id) => self
                 .workspace
                 .projects()
                 .iter()
                 .find_map(|project| {
-                    project
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .map(|tab| self.tab_display_title(tab, project))
+                    project.tabs.iter().find(|t| t.id == tab_id).map(|tab| {
+                        let custom = tab.custom_title.as_deref().map(|raw| self.sanitize(raw));
+                        let auto_title = self.tab_auto_display_title(tab, project);
+                        resolve_inline_rename_seed(custom.as_deref(), &auto_title)
+                    })
                 })
                 .unwrap_or_default(),
-            RenameTarget::Pane(pane_id) => self.pane_display_title(pane_id),
+            RenameTarget::Pane(pane_id) => {
+                let custom = self
+                    .workspace
+                    .pane_custom_title(pane_id)
+                    .map(|raw| self.sanitize(raw));
+                let auto_title = self.pane_auto_display_title(pane_id);
+                resolve_inline_rename_seed(custom.as_deref(), &auto_title)
+            }
         };
-        self.inline_rename = Some(InlineRenameState::start(target, &initial));
+        self.inline_rename = Some(InlineRenameState::start(
+            target,
+            surface,
+            &initial,
+            &placeholder,
+        ));
         self.sync_focus(window, cx);
     }
 
@@ -713,15 +908,40 @@ impl WorkspaceView {
 
     fn prune_stale_overlays(&mut self) {
         if let Some(rename) = self.inline_rename.as_ref() {
-            let valid = match rename.target {
-                RenameTarget::Workspace(pid) => {
+            let valid = match (rename.target, rename.surface) {
+                (RenameTarget::Workspace(pid), RenameSurface::Sidebar) => {
                     self.sidebar_open && self.workspace.projects().iter().any(|p| p.id == pid)
                 }
-                RenameTarget::Tab(tid) => self.workspace.projects().iter().any(|p| {
-                    p.tabs.iter().any(|t| t.id == tid)
-                        && (!p.collapsed || self.workspace.active_project_id() == Some(p.id))
-                }),
-                RenameTarget::Pane(pane_id) => self.workspace.contains_pane(pane_id),
+                (RenameTarget::Workspace(_), _) => false,
+                (RenameTarget::Tab(tid), RenameSurface::Sidebar) => {
+                    self.sidebar_open
+                        && self
+                            .workspace
+                            .projects()
+                            .iter()
+                            .any(|p| !p.collapsed && p.tabs.iter().any(|t| t.id == tid))
+                }
+                (RenameTarget::Tab(tid), RenameSurface::Titlebar) => self
+                    .workspace
+                    .active_project()
+                    .is_some_and(|p| p.tabs.iter().any(|t| t.id == tid)),
+                (RenameTarget::Tab(_), RenameSurface::PaneHeader) => false,
+                (RenameTarget::Pane(pane_id), RenameSurface::Sidebar) => {
+                    self.sidebar_open
+                        && self.workspace.projects().iter().any(|p| {
+                            !p.collapsed
+                                && p.tabs
+                                    .iter()
+                                    .any(|t| t.pane_count() > 1 && t.root.contains_pane(pane_id))
+                        })
+                }
+                (RenameTarget::Pane(pane_id), RenameSurface::PaneHeader) => {
+                    self.workspace.active_tab().is_some_and(|t| {
+                        t.root.contains_pane(pane_id)
+                            && (t.pane_count() >= 2 || t.zoomed_pane == Some(pane_id))
+                    })
+                }
+                (RenameTarget::Pane(_), RenameSurface::Titlebar) => false,
             };
             if !valid {
                 self.inline_rename = None;
@@ -752,6 +972,330 @@ impl WorkspaceView {
             if !valid {
                 self.context_menu = None;
             }
+        }
+    }
+
+    fn start_live_drag(&mut self, kind: LiveDragKind) {
+        self.close_transient_overlays();
+        self.live_drag = Some(LiveDragState {
+            kind,
+            pre_drag_workspace: self.workspace.clone(),
+            pre_drag_panes: collect_workspace_pane_ids(&self.workspace),
+            last_pointer_x: None,
+            last_pointer_y: None,
+            mutated: false,
+        });
+    }
+
+    fn ensure_live_drag(&mut self, kind: LiveDragKind) {
+        if self.live_drag.is_none() {
+            self.start_live_drag(kind);
+        }
+    }
+
+    fn locate_tab(&self, tab_id: TabId) -> Option<(ProjectId, usize, bool)> {
+        for project in self.workspace.projects() {
+            if let Some((idx, tab)) = project
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(_, tab)| tab.id == tab_id)
+            {
+                return Some((project.id, idx, tab.pinned));
+            }
+        }
+        None
+    }
+
+    fn clamp_tab_destination(
+        &self,
+        tab_id: TabId,
+        tab_pinned: bool,
+        target_project_id: ProjectId,
+        raw_index: usize,
+    ) -> Option<usize> {
+        let project = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.id == target_project_id)?;
+        let already_in_target = project.tabs.iter().any(|t| t.id == tab_id);
+        let post_len = if already_in_target {
+            project.tabs.len().saturating_sub(1)
+        } else {
+            project.tabs.len()
+        };
+        let pinned_other = project
+            .tabs
+            .iter()
+            .filter(|t| t.id != tab_id && t.pinned)
+            .count();
+        if tab_pinned {
+            Some(raw_index.min(pinned_other))
+        } else {
+            Some(raw_index.clamp(pinned_other, post_len))
+        }
+    }
+
+    fn handle_live_workspace_drag_move(&mut self, mv: SidebarWorkspaceDragMove) -> bool {
+        self.ensure_live_drag(LiveDragKind::Workspace(mv.dragged_project_id));
+        let current_idx = self
+            .workspace
+            .projects()
+            .iter()
+            .position(|p| p.id == mv.dragged_project_id);
+        let last_y = self.live_drag.as_ref().and_then(|d| d.last_pointer_y);
+        if let Some(drag) = self.live_drag.as_mut() {
+            drag.last_pointer_y = Some(mv.pointer_y);
+        }
+        let Some(dest_idx) = compute_live_reorder_target(
+            current_idx,
+            mv.target_index,
+            mv.pointer_y,
+            last_y,
+            mv.bounds_top,
+            mv.bounds_height,
+        ) else {
+            return false;
+        };
+        if current_idx == Some(dest_idx) {
+            return false;
+        }
+        if self
+            .workspace
+            .reorder_project(mv.dragged_project_id, dest_idx)
+            .is_ok()
+        {
+            if let Some(drag) = self.live_drag.as_mut() {
+                drag.mutated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_live_workspace_drag_to_end(&mut self, dragged_project_id: ProjectId) -> bool {
+        self.ensure_live_drag(LiveDragKind::Workspace(dragged_project_id));
+        let last_slot = self.workspace.projects().len().saturating_sub(1);
+        let current_idx = self
+            .workspace
+            .projects()
+            .iter()
+            .position(|p| p.id == dragged_project_id);
+        if current_idx.is_none_or(|idx| idx >= last_slot) {
+            return false;
+        }
+        if self
+            .workspace
+            .reorder_project(dragged_project_id, last_slot)
+            .is_ok()
+        {
+            if let Some(drag) = self.live_drag.as_mut() {
+                drag.mutated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_live_sidebar_tab_drag_move(&mut self, mv: SidebarTabDragMove) -> bool {
+        self.ensure_live_drag(LiveDragKind::Tab {
+            tab_id: mv.dragged_tab_id,
+            surface: DragSurface::Sidebar,
+        });
+        let Some((cur_pid, cur_idx, tab_pinned)) = self.locate_tab(mv.dragged_tab_id) else {
+            return false;
+        };
+        let same_project_idx = if cur_pid == mv.target_project_id {
+            Some(cur_idx)
+        } else {
+            None
+        };
+        let last_y = self.live_drag.as_ref().and_then(|d| d.last_pointer_y);
+        if let Some(drag) = self.live_drag.as_mut() {
+            drag.last_pointer_y = Some(mv.pointer_y);
+        }
+        let Some(raw_dest) = compute_live_reorder_target(
+            same_project_idx,
+            mv.target_index,
+            mv.pointer_y,
+            last_y,
+            mv.bounds_top,
+            mv.bounds_height,
+        ) else {
+            return false;
+        };
+        let Some(dest_idx) = self.clamp_tab_destination(
+            mv.dragged_tab_id,
+            tab_pinned,
+            mv.target_project_id,
+            raw_dest,
+        ) else {
+            return false;
+        };
+        if cur_pid == mv.target_project_id && cur_idx == dest_idx {
+            return false;
+        }
+        if self
+            .workspace
+            .reorder_tab(mv.dragged_tab_id, mv.target_project_id, dest_idx)
+            .is_ok()
+        {
+            let _ = self
+                .workspace
+                .set_project_collapsed(mv.target_project_id, false);
+            if let Some(drag) = self.live_drag.as_mut() {
+                drag.mutated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_live_sidebar_card_enter(
+        &mut self,
+        tab_id: TabId,
+        target_project_id: ProjectId,
+    ) -> bool {
+        self.ensure_live_drag(LiveDragKind::Tab {
+            tab_id,
+            surface: DragSurface::Sidebar,
+        });
+        let Some((cur_pid, _, tab_pinned)) = self.locate_tab(tab_id) else {
+            return false;
+        };
+        if cur_pid == target_project_id {
+            return false;
+        }
+        let Some(dest_idx) = self.clamp_tab_destination(tab_id, tab_pinned, target_project_id, 0)
+        else {
+            return false;
+        };
+        if self
+            .workspace
+            .reorder_tab(tab_id, target_project_id, dest_idx)
+            .is_ok()
+        {
+            let _ = self
+                .workspace
+                .set_project_collapsed(target_project_id, false);
+            if let Some(drag) = self.live_drag.as_mut() {
+                drag.mutated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_live_titlebar_tab_drag_move(&mut self, mv: TitlebarTabDragMove) -> bool {
+        self.ensure_live_drag(LiveDragKind::Tab {
+            tab_id: mv.dragged_tab_id,
+            surface: DragSurface::Titlebar,
+        });
+        let Some((cur_pid, cur_idx, tab_pinned)) = self.locate_tab(mv.dragged_tab_id) else {
+            return false;
+        };
+        let same_project_idx = if cur_pid == mv.target_project_id {
+            Some(cur_idx)
+        } else {
+            None
+        };
+        let last_x = self.live_drag.as_ref().and_then(|d| d.last_pointer_x);
+        if let Some(drag) = self.live_drag.as_mut() {
+            drag.last_pointer_x = Some(mv.pointer_x);
+        }
+        let Some(raw_dest) = compute_live_reorder_target(
+            same_project_idx,
+            mv.target_index,
+            mv.pointer_x,
+            last_x,
+            mv.bounds_left,
+            mv.bounds_width,
+        ) else {
+            return false;
+        };
+        let Some(dest_idx) = self.clamp_tab_destination(
+            mv.dragged_tab_id,
+            tab_pinned,
+            mv.target_project_id,
+            raw_dest,
+        ) else {
+            return false;
+        };
+        if cur_pid == mv.target_project_id && cur_idx == dest_idx {
+            return false;
+        }
+        if self
+            .workspace
+            .reorder_tab(mv.dragged_tab_id, mv.target_project_id, dest_idx)
+            .is_ok()
+        {
+            if let Some(drag) = self.live_drag.as_mut() {
+                drag.mutated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn finish_live_drag(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(drag) = self.live_drag.take() else {
+            return;
+        };
+        if drag.mutated {
+            self.evict_hidden_tab_images(window, cx);
+            self.resync_visible_kitty_images(cx);
+            self.schedule_ui_state_save();
+        }
+    }
+
+    fn finish_live_drag_from_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.live_drag.take() else {
+            return;
+        };
+        if drag.mutated {
+            self.schedule_ui_state_save();
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.evict_hidden_tab_images(Some(window), cx);
+                    this.resync_visible_kitty_images(cx);
+                    this.sync_focus(window, cx);
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    fn cancel_live_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.live_drag.take() else {
+            return;
+        };
+        cx.stop_active_drag(window);
+        if drag.mutated {
+            let current_panes = collect_workspace_pane_ids(&self.workspace);
+            if current_panes == drag.pre_drag_panes {
+                self.workspace = drag.pre_drag_workspace;
+            } else {
+                // Safe partial rollback when panes spawned or exited concurrently mid-drag:
+                // restore project order and surviving tab placement without dropping/resurrecting panes.
+                for (p_idx, saved_proj) in drag.pre_drag_workspace.projects().iter().enumerate() {
+                    let _ = self.workspace.reorder_project(saved_proj.id, p_idx);
+                    let _ = self
+                        .workspace
+                        .set_project_collapsed(saved_proj.id, saved_proj.collapsed);
+                    for (t_idx, saved_tab) in saved_proj.tabs.iter().enumerate() {
+                        if self.workspace.contains_tab(saved_tab.id) {
+                            let _ = self
+                                .workspace
+                                .reorder_tab(saved_tab.id, saved_proj.id, t_idx);
+                        }
+                    }
+                }
+            }
+            self.evict_hidden_tab_images(Some(window), cx);
+            self.resync_visible_kitty_images(cx);
+            self.sync_focus(window, cx);
         }
     }
 
@@ -1231,10 +1775,10 @@ impl WorkspaceView {
                     })
                     .unwrap_or_else(|| self.default_cwd.clone());
                 self.watch_path(&root_path);
-                let ws_name = if !ws.name.trim().is_empty() {
+                let ws_name = if !ws.name.trim().is_empty() && ws.name.trim() != "/" {
                     ws.name.clone()
                 } else {
-                    folder_display_name(&root_path, self.home_dir.as_deref())
+                    default_workspace_name(&root_path, self.home_dir.as_deref())
                 };
 
                 let mut project_created = false;
@@ -1318,10 +1862,10 @@ impl WorkspaceView {
                     let saved_meta = self.persisted_ui.find_workspace_by_root(&pane_cwd).cloned();
                     let project_name = saved_meta
                         .as_ref()
-                        .filter(|ws| !ws.name.trim().is_empty())
+                        .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
                         .map(|ws| ws.name.clone())
                         .unwrap_or_else(|| {
-                            folder_display_name(&pane_cwd, self.home_dir.as_deref())
+                            default_workspace_name(&pane_cwd, self.home_dir.as_deref())
                         });
                     let _ = self.workspace.add_project(
                         project_id,
@@ -1362,8 +1906,8 @@ impl WorkspaceView {
             .map(|raw| self.sanitize(raw));
         let cwd = summary
             .and_then(|s| s.cwd.as_deref())
-            .map(|raw| self.sanitize(raw));
-        let fallback = folder_display_name(fallback_cwd, self.home_dir.as_deref());
+            .map(|raw| self.sanitize_path(raw));
+        let fallback = default_tab_fallback_title(fallback_cwd, self.home_dir.as_deref());
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
@@ -1461,18 +2005,21 @@ impl WorkspaceView {
                             .cloned()
                     })
                     .flatten();
-                let default_name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                let default_ws_name =
+                    default_workspace_name(&effective_cwd, self.home_dir.as_deref());
+                let default_tab_title =
+                    default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
                 let project_name = saved_meta
                     .as_ref()
-                    .filter(|ws| !ws.name.trim().is_empty())
+                    .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
                     .map(|ws| ws.name.clone())
-                    .unwrap_or_else(|| default_name.clone());
+                    .unwrap_or(default_ws_name);
                 let _ = self.workspace.add_project(
                     project_id,
                     project_name,
                     effective_cwd,
                     tab_id,
-                    default_name,
+                    default_tab_title,
                     pane_id,
                 );
                 if let Some(ws) = saved_meta {
@@ -1487,19 +2034,21 @@ impl WorkspaceView {
             }
             SpawnPurpose::NewTab { project_id } => {
                 let tab_id = self.alloc_tab_id();
-                let title = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                let tab_title =
+                    default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
                 if self
                     .workspace
-                    .add_tab(project_id, tab_id, title.clone(), pane_id)
+                    .add_tab(project_id, tab_id, tab_title.clone(), pane_id)
                     .is_err()
                 {
                     let new_project_id = self.alloc_project_id();
+                    let ws_name = default_workspace_name(&effective_cwd, self.home_dir.as_deref());
                     let _ = self.workspace.add_project(
                         new_project_id,
-                        title.clone(),
+                        ws_name,
                         effective_cwd,
                         tab_id,
-                        title,
+                        tab_title,
                         pane_id,
                     );
                 } else {
@@ -1513,17 +2062,22 @@ impl WorkspaceView {
                     .is_err()
                 {
                     let tab_id = self.alloc_tab_id();
-                    let name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                    let tab_title =
+                        default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
                     if let Some(project_id) = self.workspace.active_project_id() {
-                        let _ = self.workspace.add_tab(project_id, tab_id, name, pane_id);
+                        let _ = self
+                            .workspace
+                            .add_tab(project_id, tab_id, tab_title, pane_id);
                     } else {
                         let project_id = self.alloc_project_id();
+                        let ws_name =
+                            default_workspace_name(&effective_cwd, self.home_dir.as_deref());
                         let _ = self.workspace.add_project(
                             project_id,
-                            name.clone(),
+                            ws_name,
                             effective_cwd,
                             tab_id,
-                            name,
+                            tab_title,
                             pane_id,
                         );
                     }
@@ -1533,14 +2087,10 @@ impl WorkspaceView {
                 let project_id = self.alloc_project_id();
                 let tab_id = self.alloc_tab_id();
                 self.watch_path(&root_path);
-                let _ = self.workspace.add_project(
-                    project_id,
-                    name.clone(),
-                    root_path,
-                    tab_id,
-                    name,
-                    pane_id,
-                );
+                let tab_title = default_tab_fallback_title(&root_path, self.home_dir.as_deref());
+                let _ = self
+                    .workspace
+                    .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
             }
             SpawnPurpose::Restart { replacing_pane } => {
                 if self
@@ -1559,17 +2109,22 @@ impl WorkspaceView {
                     self.prune_stale_overlays();
                 } else {
                     let tab_id = self.alloc_tab_id();
-                    let name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                    let tab_title =
+                        default_tab_fallback_title(&effective_cwd, self.home_dir.as_deref());
                     if let Some(project_id) = self.workspace.active_project_id() {
-                        let _ = self.workspace.add_tab(project_id, tab_id, name, pane_id);
+                        let _ = self
+                            .workspace
+                            .add_tab(project_id, tab_id, tab_title, pane_id);
                     } else {
                         let project_id = self.alloc_project_id();
+                        let ws_name =
+                            default_workspace_name(&effective_cwd, self.home_dir.as_deref());
                         let _ = self.workspace.add_project(
                             project_id,
-                            name.clone(),
+                            ws_name,
                             effective_cwd,
                             tab_id,
-                            name,
+                            tab_title,
                             pane_id,
                         );
                     }
@@ -1643,7 +2198,7 @@ impl WorkspaceView {
 
         let resolved_title = self.panes.get(&tab_active_pane).and_then(|entry| {
             let osc = entry.title.as_deref().map(|raw| self.sanitize(raw));
-            let cwd = entry.cwd.as_deref().map(|raw| self.sanitize(raw));
+            let cwd = entry.cwd.as_deref().map(|raw| self.sanitize_path(raw));
             let resolved = smart_session_title(None, osc.as_deref(), cwd.as_deref(), "");
             (!resolved.is_empty()).then_some(resolved)
         });
@@ -1937,21 +2492,32 @@ impl WorkspaceView {
 
     fn action_new_workspace(&mut self, cx: &App) {
         let cwd = self.active_cwd();
-        let idx = self.workspace.projects().len().saturating_add(1);
-        let base_name = folder_display_name(&cwd, self.home_dir.as_deref());
+        let base_name = default_workspace_name(&cwd, self.home_dir.as_deref());
         let name = if self
             .workspace
             .projects()
             .iter()
-            .any(|p| p.name == base_name)
+            .any(|p| p.name.eq_ignore_ascii_case(&base_name))
         {
-            format!("{base_name} #{idx}")
+            let mut n = self.workspace.projects().len().saturating_add(1).max(2);
+            loop {
+                let candidate = format!("Workspace {n}");
+                if !self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&candidate))
+                {
+                    break candidate;
+                }
+                n = n.saturating_add(1);
+            }
         } else {
             base_name
         };
         self.spawn_pane_request(
             cwd.clone(),
-            Some(name.clone()),
+            None,
             SpawnPurpose::NewWorkspace {
                 name,
                 root_path: cwd,
@@ -2226,7 +2792,12 @@ impl WorkspaceView {
             PaletteCommand::RenameWorkspace => {
                 if let Some(project_id) = self.workspace.active_project_id() {
                     self.sidebar_open = true;
-                    self.start_inline_rename(RenameTarget::Workspace(project_id), window, cx);
+                    self.start_inline_rename(
+                        RenameTarget::Workspace(project_id),
+                        RenameSurface::Sidebar,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -2234,14 +2805,48 @@ impl WorkspaceView {
             PaletteCommand::RenameTab => {
                 if let Some(tab) = self.workspace.active_tab() {
                     let tab_id = tab.id;
-                    self.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                    let surface = if self.sidebar_open
+                        && self
+                            .workspace
+                            .active_project()
+                            .is_some_and(|p| !p.collapsed)
+                    {
+                        RenameSurface::Sidebar
+                    } else {
+                        RenameSurface::Titlebar
+                    };
+                    self.start_inline_rename(RenameTarget::Tab(tab_id), surface, window, cx);
                     cx.notify();
                     return;
                 }
             }
             PaletteCommand::RenamePane => {
-                if let Some(pane_id) = self.workspace.active_pane() {
-                    self.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                if let Some(tab) = self.workspace.active_tab() {
+                    let pane_id = tab.active_pane;
+                    let has_pane_header = tab.pane_count() >= 2 || tab.zoomed_pane.is_some();
+                    if has_pane_header {
+                        self.start_inline_rename(
+                            RenameTarget::Pane(pane_id),
+                            RenameSurface::PaneHeader,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    // Single-pane unzoomed tab has no pane header bar: rename the active tab cleanly.
+                    let tab_id = tab.id;
+                    let surface = if self.sidebar_open
+                        && self
+                            .workspace
+                            .active_project()
+                            .is_some_and(|p| !p.collapsed)
+                    {
+                        RenameSurface::Sidebar
+                    } else {
+                        RenameSurface::Titlebar
+                    };
+                    self.start_inline_rename(RenameTarget::Tab(tab_id), surface, window, cx);
                     cx.notify();
                     return;
                 }
@@ -2294,7 +2899,15 @@ impl WorkspaceView {
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
 
-        // 1. Inline rename captures all typing, Enter, Esc, Backspace, and Paste cleanly.
+        // 0. Escape cancels an active live-reordering drag and restores pre-drag order cleanly.
+        if key == "escape" && self.live_drag.is_some() {
+            self.cancel_live_drag(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // 1. Inline rename captures all typing, Enter, Esc, Backspace, Delete, Select All, and Paste.
         if self.inline_rename.is_some() {
             match key {
                 "escape" => {
@@ -2309,7 +2922,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "backspace" => {
+                "backspace" | "delete" => {
                     if let Some(rename) = self.inline_rename.as_mut() {
                         if mods.platform || mods.control {
                             rename.clear();
@@ -2321,7 +2934,25 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "left" | "right" | "home" | "end" => {
+                    if let Some(rename) = self.inline_rename.as_mut()
+                        && rename.clear_selection()
+                    {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 _ => {
+                    if is_text_select_all_shortcut(mods, key) {
+                        if let Some(rename) = self.inline_rename.as_mut()
+                            && rename.select_all()
+                        {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if is_text_paste_shortcut(mods, key) {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && let Some(rename) = self.inline_rename.as_mut()
@@ -2658,6 +3289,31 @@ impl WorkspaceView {
         // untouched to the focused `TerminalCanvas`.
     }
 
+    fn build_tab_subline(
+        &self,
+        tab: &TabState,
+        project: &ProjectState,
+        display_title: &str,
+        badge: SessionBadgeKind,
+    ) -> (Option<SharedString>, SharedString) {
+        let tab_cwd = self.pane_cwd_or_project(tab.active_pane, project);
+        let git_branch = self
+            .git_snapshot_for_path(&tab_cwd)
+            .map(|summary| summary.head_label);
+        let folded_path = self.sanitize_path(&tab_cwd.to_string_lossy());
+        let foreground_proc = self
+            .monitor_state
+            .foreground_process(tab.active_pane)
+            .map(|raw| self.sanitize(raw));
+        resolve_tab_subline(
+            display_title,
+            git_branch.as_deref(),
+            &folded_path,
+            foreground_proc.as_deref(),
+            badge,
+        )
+    }
+
     fn build_titlebar_items(&self) -> Vec<TitlebarTabItem> {
         let Some(project) = self.workspace.active_project() else {
             return Vec::new();
@@ -2665,15 +3321,24 @@ impl WorkspaceView {
         project
             .tabs
             .iter()
-            .map(|tab| TitlebarTabItem {
-                id: tab.id,
-                project_id: project.id,
-                title: SharedString::from(self.tab_display_title(tab, project)),
-                badge: self.tab_badge(tab),
-                pinned: tab.pinned,
-                active: tab.id == project.active_tab,
-                hovered: self.hovered_tab == Some(tab.id),
-                cursor_state: tab.cursor_state,
+            .map(|tab| {
+                let title = self.tab_display_title(tab, project);
+                let badge = self.tab_badge(tab);
+                let (subline_branch, subline_detail) =
+                    self.build_tab_subline(tab, project, &title, badge);
+                TitlebarTabItem {
+                    id: tab.id,
+                    project_id: project.id,
+                    card_color: project.color,
+                    title: SharedString::from(title),
+                    subline_branch,
+                    subline_detail,
+                    badge,
+                    pinned: tab.pinned,
+                    active: tab.id == project.active_tab,
+                    hovered: self.hovered_tab == Some(tab.id),
+                    cursor_state: tab.cursor_state,
+                }
             })
             .collect()
     }
@@ -2712,12 +3377,10 @@ impl WorkspaceView {
                             })
                             .collect();
 
-                        let tab_cwd = self.pane_cwd_or_project(tab.active_pane, project);
-                        let subline_branch = self
-                            .git_snapshot_for_path(&tab_cwd)
-                            .map(|summary| summary.head_label);
-                        let subline_path =
-                            SharedString::from(self.sanitize_path(&tab_cwd.to_string_lossy()));
+                        let title = self.tab_display_title(tab, project);
+                        let badge = self.tab_badge(tab);
+                        let (subline_branch, subline_detail) =
+                            self.build_tab_subline(tab, project, &title, badge);
                         let shortcut_hint = if is_active_project {
                             tab_shortcut_hint(tab_idx.saturating_add(1))
                         } else {
@@ -2726,10 +3389,10 @@ impl WorkspaceView {
 
                         SidebarTabItem {
                             id: tab.id,
-                            title: SharedString::from(self.tab_display_title(tab, project)),
+                            title: SharedString::from(title),
                             subline_branch,
-                            subline_path,
-                            badge: self.tab_badge(tab),
+                            subline_detail,
+                            badge,
                             pinned: tab.pinned,
                             shortcut_hint,
                             active: tab.id == project.active_tab,
@@ -2892,7 +3555,13 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |project_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_inline_rename(RenameTarget::Workspace(project_id), window, cx);
+                        this.sidebar_open = true;
+                        this.start_inline_rename(
+                            RenameTarget::Workspace(project_id),
+                            RenameSurface::Sidebar,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     });
                 })
@@ -2952,9 +3621,9 @@ impl WorkspaceView {
             },
             on_rename_tab: {
                 let view = view.clone();
-                Rc::new(move |tab_id, window, cx| {
+                Rc::new(move |tab_id, surface, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                        this.start_inline_rename(RenameTarget::Tab(tab_id), surface, window, cx);
                         cx.notify();
                     });
                 })
@@ -3003,9 +3672,9 @@ impl WorkspaceView {
             },
             on_rename_pane: {
                 let view = view.clone();
-                Rc::new(move |pane_id, window, cx| {
+                Rc::new(move |pane_id, surface, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                        this.start_inline_rename(RenameTarget::Pane(pane_id), surface, window, cx);
                         cx.notify();
                     });
                 })
@@ -3195,15 +3864,55 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Safety net: if a drag ended outside any drop target (or outside the window), clean up
+        // the ghost placeholder immediately on the very next frame and persist any live reorder.
+        if self.live_drag.is_some() && !cx.has_active_drag() {
+            self.finish_live_drag_from_render(window, cx);
+        }
+
         let theme = cx.global::<TermothTheme>().clone();
         let view = cx.entity().downgrade();
         let viewport_size = window.viewport_size();
+
+        let dragging_workspace = match self.live_drag.as_ref().map(|d| d.kind) {
+            Some(LiveDragKind::Workspace(pid)) => Some(pid),
+            _ => None,
+        };
+        let dragging_sidebar_tab = match self.live_drag.as_ref().map(|d| d.kind) {
+            Some(LiveDragKind::Tab {
+                tab_id,
+                surface: DragSurface::Sidebar,
+            }) => Some(tab_id),
+            _ => None,
+        };
+        let dragging_titlebar_tab = match self.live_drag.as_ref().map(|d| d.kind) {
+            Some(LiveDragKind::Tab {
+                tab_id,
+                surface: DragSurface::Titlebar,
+            }) => Some(tab_id),
+            _ => None,
+        };
+        let dragging_pane = match self.live_drag.as_ref().map(|d| d.kind) {
+            Some(LiveDragKind::Pane { pane_id, .. }) => Some(pane_id),
+            _ => None,
+        };
 
         let on_dismiss_rename: crate::chrome::UiAction = {
             let view = view.clone();
             Rc::new(move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.dismiss_inline_rename_if_active(window, cx);
+                });
+            })
+        };
+
+        let on_finish_drag: crate::chrome::UiAction = {
+            let view = view.clone();
+            Rc::new(move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.finish_live_drag(Some(window), cx);
+                    this.sync_focus(window, cx);
+                    cx.notify();
                 });
             })
         };
@@ -3248,40 +3957,39 @@ impl Render for WorkspaceView {
                     });
                 })
             },
-            on_reorder_tab: {
+            on_start_drag_tab: {
                 let view = view.clone();
-                Rc::new(move |tab_id, target_project_id, target_index, window, cx| {
+                Rc::new(move |tab_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.dismiss_inline_rename_if_active(window, cx);
-                        let prev_pane = this.workspace.active_pane();
-                        let same_project_from_idx = this
-                            .workspace
-                            .projects()
-                            .iter()
-                            .find(|p| p.id == target_project_id)
-                            .and_then(|p| p.tabs.iter().position(|t| t.id == tab_id));
-                        let adjusted_idx =
-                            adjusted_insert_before_index(same_project_from_idx, target_index);
-                        if this
-                            .workspace
-                            .reorder_tab(tab_id, target_project_id, adjusted_idx)
-                            .is_ok()
-                        {
-                            this.evict_hidden_tab_images(Some(window), cx);
-                            this.resync_visible_kitty_images(cx);
-                            this.sync_find_after_pane_switch(prev_pane, cx);
-                            this.schedule_ui_state_save();
-                            this.sync_focus(window, cx);
+                        this.start_live_drag(LiveDragKind::Tab {
+                            tab_id,
+                            surface: DragSurface::Titlebar,
+                        });
+                        cx.notify();
+                    });
+                })
+            },
+            on_drag_move_tab: {
+                let view = view.clone();
+                Rc::new(move |mv, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.handle_live_titlebar_tab_drag_move(mv) {
                             cx.notify();
                         }
                     });
                 })
             },
+            on_finish_drag: Rc::clone(&on_finish_drag),
             on_start_rename_tab: {
                 let view = view.clone();
                 Rc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                        this.start_inline_rename(
+                            RenameTarget::Tab(tab_id),
+                            RenameSurface::Titlebar,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     });
                 })
@@ -3302,6 +4010,7 @@ impl Render for WorkspaceView {
                                 project_id,
                                 tab_id,
                                 pinned,
+                                surface: RenameSurface::Titlebar,
                             },
                             pos,
                             window,
@@ -3391,6 +4100,7 @@ impl Render for WorkspaceView {
             &titlebar_tabs,
             self.sidebar_open,
             self.inline_rename.as_ref(),
+            dragging_titlebar_tab,
             &titlebar_actions,
         );
 
@@ -3431,24 +4141,30 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_reorder_project: {
+                on_start_drag_workspace: {
                     let view = view.clone();
-                    Rc::new(move |project_id, target_index, window, cx| {
+                    Rc::new(move |project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            let from_idx = this
-                                .workspace
-                                .projects()
-                                .iter()
-                                .position(|p| p.id == project_id);
-                            let adjusted_idx = adjusted_insert_before_index(from_idx, target_index);
-                            if this
-                                .workspace
-                                .reorder_project(project_id, adjusted_idx)
-                                .is_ok()
-                            {
-                                this.schedule_ui_state_save();
-                                this.sync_focus(window, cx);
+                            this.start_live_drag(LiveDragKind::Workspace(project_id));
+                            cx.notify();
+                        });
+                    })
+                },
+                on_drag_move_workspace: {
+                    let view = view.clone();
+                    Rc::new(move |mv, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.handle_live_workspace_drag_move(mv) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_drag_workspace_to_end: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.handle_live_workspace_drag_to_end(project_id) {
                                 cx.notify();
                             }
                         });
@@ -3460,6 +4176,7 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.start_inline_rename(
                                 RenameTarget::Workspace(project_id),
+                                RenameSurface::Sidebar,
                                 window,
                                 cx,
                             );
@@ -3545,43 +4262,49 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_reorder_tab: {
+                on_start_drag_tab: {
                     let view = view.clone();
-                    Rc::new(move |tab_id, target_project_id, target_index, window, cx| {
+                    Rc::new(move |tab_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            let prev_pane = this.workspace.active_pane();
-                            let same_project_from_idx = this
-                                .workspace
-                                .projects()
-                                .iter()
-                                .find(|p| p.id == target_project_id)
-                                .and_then(|p| p.tabs.iter().position(|t| t.id == tab_id));
-                            let adjusted_idx =
-                                adjusted_insert_before_index(same_project_from_idx, target_index);
-                            if this
-                                .workspace
-                                .reorder_tab(tab_id, target_project_id, adjusted_idx)
-                                .is_ok()
-                            {
-                                let _ = this
-                                    .workspace
-                                    .set_project_collapsed(target_project_id, false);
-                                this.evict_hidden_tab_images(Some(window), cx);
-                                this.resync_visible_kitty_images(cx);
-                                this.sync_find_after_pane_switch(prev_pane, cx);
-                                this.schedule_ui_state_save();
-                                this.sync_focus(window, cx);
+                            this.start_live_drag(LiveDragKind::Tab {
+                                tab_id,
+                                surface: DragSurface::Sidebar,
+                            });
+                            cx.notify();
+                        });
+                    })
+                },
+                on_drag_move_tab: {
+                    let view = view.clone();
+                    Rc::new(move |mv, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.handle_live_sidebar_tab_drag_move(mv) {
                                 cx.notify();
                             }
                         });
                     })
                 },
+                on_drag_enter_card: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, target_project_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.handle_live_sidebar_card_enter(tab_id, target_project_id) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_finish_drag: Rc::clone(&on_finish_drag),
                 on_start_rename_tab: {
                     let view = view.clone();
                     Rc::new(move |tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                            this.start_inline_rename(
+                                RenameTarget::Tab(tab_id),
+                                RenameSurface::Sidebar,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         });
                     })
@@ -3602,6 +4325,7 @@ impl Render for WorkspaceView {
                                     project_id,
                                     tab_id,
                                     pinned,
+                                    surface: RenameSurface::Sidebar,
                                 },
                                 pos,
                                 window,
@@ -3646,7 +4370,12 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                            this.start_inline_rename(
+                                RenameTarget::Pane(pane_id),
+                                RenameSurface::Sidebar,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         });
                     })
@@ -3670,6 +4399,7 @@ impl Render for WorkspaceView {
                                     pane_id,
                                     zoomed,
                                     can_zoom,
+                                    surface: RenameSurface::Sidebar,
                                 },
                                 pos,
                                 window,
@@ -3718,6 +4448,8 @@ impl Render for WorkspaceView {
                 &theme,
                 &sidebar_projects,
                 self.inline_rename.as_ref(),
+                dragging_workspace,
+                dragging_sidebar_tab,
                 &sidebar_actions,
             ))
         } else {
@@ -3836,11 +4568,21 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_start_drag_pane: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, pane_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.start_live_drag(LiveDragKind::Pane { tab_id, pane_id });
+                            cx.notify();
+                        });
+                    })
+                },
                 on_swap_panes: {
                     let view = view.clone();
                     Rc::new(move |tab_id, pane_a, pane_b, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
+                            this.live_drag = None;
                             if this.workspace.swap_panes(tab_id, pane_a, pane_b).is_ok() {
                                 this.schedule_ui_state_save();
                                 this.sync_focus(window, cx);
@@ -3849,11 +4591,17 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_finish_drag: Rc::clone(&on_finish_drag),
                 on_start_rename_pane: {
                     let view = view.clone();
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                            this.start_inline_rename(
+                                RenameTarget::Pane(pane_id),
+                                RenameSurface::PaneHeader,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         });
                     })
@@ -3877,6 +4625,7 @@ impl Render for WorkspaceView {
                                     pane_id,
                                     zoomed,
                                     can_zoom,
+                                    surface: RenameSurface::PaneHeader,
                                 },
                                 pos,
                                 window,
@@ -3910,6 +4659,7 @@ impl Render for WorkspaceView {
                 pane_count: split_pane_count,
                 pane_headers: &pane_headers,
                 inline_rename: self.inline_rename.as_ref(),
+                dragging_pane,
                 theme: &theme,
                 on_resize: &on_resize,
                 pane_actions: &pane_actions,
@@ -4018,6 +4768,21 @@ impl Render for WorkspaceView {
                     this.dismiss_inline_rename_if_active(window, cx);
                 }),
             )
+            .on_drop::<DraggedWorkspace>(cx.listener(|this, _, window, cx| {
+                this.finish_live_drag(Some(window), cx);
+                this.sync_focus(window, cx);
+                cx.notify();
+            }))
+            .on_drop::<DraggedTab>(cx.listener(|this, _, window, cx| {
+                this.finish_live_drag(Some(window), cx);
+                this.sync_focus(window, cx);
+                cx.notify();
+            }))
+            .on_drop::<DraggedPane>(cx.listener(|this, _, window, cx| {
+                this.finish_live_drag(Some(window), cx);
+                this.sync_focus(window, cx);
+                cx.notify();
+            }))
             .capture_key_down(cx.listener(Self::handle_key_down))
             .child(titlebar)
             .child(middle_row)
@@ -4174,6 +4939,15 @@ fn is_text_paste_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
     paste_mod && key.eq_ignore_ascii_case("v")
 }
 
+fn is_text_select_all_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    let select_mod = if cfg!(target_os = "macos") {
+        mods.platform && !mods.control && !mods.alt && !mods.shift
+    } else {
+        mods.control && !mods.platform && !mods.alt && !mods.shift
+    };
+    select_mod && key.eq_ignore_ascii_case("a")
+}
+
 fn is_zoom_modifier(mods: &gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         mods.platform && !mods.control && !mods.alt
@@ -4225,25 +4999,4 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
         "(" => Some(9),
         _ => None,
     }
-}
-
-/// Adjusts a pre-removal "insert before `target_index`" drag-drop target into a post-removal
-/// index so forward drags (`from_idx < target_index`) land directly before the highlighted target.
-#[must_use]
-const fn adjusted_insert_before_index(from_idx: Option<usize>, target_index: usize) -> usize {
-    match from_idx {
-        Some(from) if from < target_index => target_index.saturating_sub(1),
-        _ => target_index,
-    }
-}
-
-fn folder_display_name(path: &Path, home: Option<&str>) -> String {
-    if collapse_home_prefix(&path.to_string_lossy(), home) == "~" {
-        return "~".to_owned();
-    }
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "workspace".to_owned())
 }

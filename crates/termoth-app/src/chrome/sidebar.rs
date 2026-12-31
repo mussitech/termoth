@@ -9,12 +9,37 @@ use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::drag_preview::{DragPreviewView, DraggedTab, DraggedWorkspace};
-use crate::chrome::{
-    InlineRenameState, RenameTarget, SanitizedGitSummary, UiAction, UiCallback, UiCallback2,
-    UiCallback3, caption_font, mono_metric_font, render_inline_rename_input,
-    session_badge_with_status, ui_body_font, ui_label_font,
+use crate::chrome::drag_preview::{
+    DragPreviewView, DragSurface, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
+    MAX_WORKSPACE_DRAG_PREVIEW_TABS,
 };
+use crate::chrome::{
+    InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
+    UiCallback2, UiCallback3, caption_font, mono_metric_font, render_inline_rename_input,
+    session_badge_with_status, session_glyph_with_status, ui_body_font, ui_label_font,
+    ui_semibold_font,
+};
+
+/// Live vertical drag-move geometry when a dragged workspace card hovers over another card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarWorkspaceDragMove {
+    pub dragged_project_id: ProjectId,
+    pub target_index: usize,
+    pub pointer_y: f32,
+    pub bounds_top: f32,
+    pub bounds_height: f32,
+}
+
+/// Live vertical drag-move geometry when a dragged tab hovers over a sidebar tab row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarTabDragMove {
+    pub dragged_tab_id: TabId,
+    pub target_project_id: ProjectId,
+    pub target_index: usize,
+    pub pointer_y: f32,
+    pub bounds_top: f32,
+    pub bounds_height: f32,
+}
 
 /// Pane leaf summary displayed beneath a split tab in the sidebar tree.
 #[derive(Debug, Clone)]
@@ -32,7 +57,7 @@ pub struct SidebarTabItem {
     pub id: TabId,
     pub title: SharedString,
     pub subline_branch: Option<SharedString>,
-    pub subline_path: SharedString,
+    pub subline_detail: SharedString,
     pub badge: SessionBadgeKind,
     pub pinned: bool,
     pub shortcut_hint: Option<SharedString>,
@@ -60,14 +85,19 @@ pub struct SidebarActions {
     pub on_select_project: UiCallback<ProjectId>,
     pub on_toggle_collapse_project: UiCallback<ProjectId>,
     pub on_close_project: UiCallback<ProjectId>,
-    pub on_reorder_project: UiCallback2<ProjectId, usize>,
+    pub on_start_drag_workspace: UiCallback<ProjectId>,
+    pub on_drag_move_workspace: UiCallback<SidebarWorkspaceDragMove>,
+    pub on_drag_workspace_to_end: UiCallback<ProjectId>,
     pub on_start_rename_workspace: UiCallback<ProjectId>,
     pub on_open_workspace_menu: UiCallback2<ProjectId, Point<Pixels>>,
     pub on_hover_project: UiCallback2<ProjectId, bool>,
     pub on_select_tab: UiCallback2<ProjectId, TabId>,
     pub on_close_tab: UiCallback<TabId>,
     pub on_toggle_pin_tab: UiCallback<TabId>,
-    pub on_reorder_tab: UiCallback3<TabId, ProjectId, usize>,
+    pub on_start_drag_tab: UiCallback<TabId>,
+    pub on_drag_move_tab: UiCallback<SidebarTabDragMove>,
+    pub on_drag_enter_card: UiCallback2<TabId, ProjectId>,
+    pub on_finish_drag: UiAction,
     pub on_start_rename_tab: UiCallback<TabId>,
     pub on_open_tab_menu: UiCallback3<ProjectId, TabId, Point<Pixels>>,
     pub on_hover_tab: UiCallback2<TabId, bool>,
@@ -87,28 +117,32 @@ impl std::fmt::Debug for SidebarActions {
 }
 
 /// Renders the collapsible `244px` Workspaces sidebar with curated dark tinted cards (`10px`
-/// radius), inline rename, circular `SessionBadgeKind` tool/agent icons with live status overlays,
-/// zero-CLS right shortcut/action slots, full vertical & cross-workspace drag-and-drop, and
-/// empty-background double-click Quick Terminal trigger.
+/// radius), single-surface zero-CLS inline rename, circular `SessionBadgeKind` tool/agent icons
+/// with cleanly inset status overlays, zero-CLS right shortcut/action slots, fluid live-reordering
+/// drag-and-drop with recessed ghost placeholder slots, and empty-canvas double-click Quick
+/// Terminal trigger.
 #[must_use]
 pub fn render_sidebar(
     theme: &TermothTheme,
     projects: &[SidebarProjectItem],
     inline_rename: Option<&InlineRenameState>,
+    dragging_workspace: Option<ProjectId>,
+    dragging_tab: Option<TabId>,
     actions: &SidebarActions,
 ) -> AnyElement {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let (label_font, label_size, label_lh) = ui_label_font(theme);
+    let (semibold_font, _, _) = ui_semibold_font(theme);
+    let (label_font, _, _) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
 
-    let drop_highlight = theme.colors.luz;
     let right_slot_width = if cfg!(target_os = "macos") {
         px(46.0)
     } else {
         px(54.0)
     };
 
+    // Single `+ Workspace` trigger cleanly placed in the WORKSPACES header row (no duplicate footer button).
     let on_new_ws_header = Rc::clone(&actions.on_new_workspace);
     let on_dismiss_header_btn = Rc::clone(&actions.on_dismiss_rename);
     let header_hover_bg = theme.colors.linha.alpha(0.45);
@@ -136,7 +170,7 @@ pub fn render_sidebar(
             div()
                 .id("sidebar-header-new-ws")
                 .h(px(22.0))
-                .px(px(7.0))
+                .px(px(8.0))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
@@ -220,22 +254,49 @@ pub fn render_sidebar(
         } else {
             SharedString::from(format!("{tab_count} tabs"))
         };
+        let is_dragged_ws = dragging_workspace == Some(project_id);
+
+        let preview_tabs: Vec<DraggedWorkspaceTabPreview> = project
+            .tabs
+            .iter()
+            .take(MAX_WORKSPACE_DRAG_PREVIEW_TABS)
+            .map(|t| DraggedWorkspaceTabPreview {
+                title: t.title.clone(),
+                subline_branch: t.subline_branch.clone(),
+                subline_detail: t.subline_detail.clone(),
+                badge: t.badge,
+                cursor_state: t.cursor_state,
+                active: t.active && project.active,
+            })
+            .collect();
 
         let ws_drag = DraggedWorkspace {
             project_id,
             name: project.name.clone(),
             color: project.color,
+            collapsed: project.collapsed,
             tab_count,
+            preview_tabs,
         };
-        let on_reorder_project = Rc::clone(&actions.on_reorder_project);
-        let on_drop_tab_to_card = Rc::clone(&actions.on_reorder_tab);
+        let on_start_drag_ws = Rc::clone(&actions.on_start_drag_workspace);
+        let on_drag_move_ws = Rc::clone(&actions.on_drag_move_workspace);
+        let on_finish_drag_ws = Rc::clone(&actions.on_finish_drag);
+        let on_finish_drag_tab_card = Rc::clone(&actions.on_finish_drag);
         let on_hover_project = Rc::clone(&actions.on_hover_project);
         let on_dismiss_card = Rc::clone(&actions.on_dismiss_rename);
 
-        let border_color = if project.active {
+        let border_color = if is_dragged_ws {
+            theme.colors.luz.alpha(0.55)
+        } else if project.active {
             card_colors.swatch.alpha(0.55)
         } else {
             card_colors.card_border
+        };
+
+        let card_bg = if is_dragged_ws {
+            theme.colors.noite.alpha(0.45)
+        } else {
+            card_colors.card_bg
         };
 
         let mut card = div()
@@ -245,12 +306,9 @@ pub fn render_sidebar(
             )))
             .w_full()
             .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .p(px(7.0))
+            .p(px(8.0))
             .rounded(px(10.0))
-            .bg(card_colors.card_bg)
+            .bg(card_bg)
             .border_1()
             .border_color(border_color)
             .on_hover(move |&is_hovered, window, cx| {
@@ -260,24 +318,44 @@ pub fn render_sidebar(
                 cx.stop_propagation();
                 on_dismiss_card(window, cx);
             })
-            .on_drag(ws_drag, |drag, _, _, cx| {
+            .on_drag(ws_drag, move |drag, _, window, cx| {
+                on_start_drag_ws(project_id, window, cx);
                 cx.new(|_| DragPreviewView::workspace(drag))
             })
-            .drag_over::<DraggedWorkspace>(move |s, _, _, _| {
-                s.border_t_2().border_color(drop_highlight)
-            })
-            .on_drop::<DraggedWorkspace>(move |drag, window, cx| {
-                if drag.project_id != project_id {
-                    on_reorder_project(drag.project_id, project_idx, window, cx);
+            .on_drag_move::<DraggedWorkspace>(move |ev, window, cx| {
+                if !ev.bounds.contains(&ev.event.position) {
+                    return;
                 }
+                let drag = ev.drag(cx);
+                if drag.project_id == project_id {
+                    return;
+                }
+                on_drag_move_ws(
+                    SidebarWorkspaceDragMove {
+                        dragged_project_id: drag.project_id,
+                        target_index: project_idx,
+                        pointer_y: f32::from(ev.event.position.y),
+                        bounds_top: f32::from(ev.bounds.origin.y),
+                        bounds_height: f32::from(ev.bounds.size.height),
+                    },
+                    window,
+                    cx,
+                );
             })
-            .drag_over::<DraggedTab>(move |s, _, _, _| s.border_color(drop_highlight))
-            .on_drop::<DraggedTab>(move |drag, window, cx| {
-                on_drop_tab_to_card(drag.tab_id, project_id, tab_count, window, cx);
+            .on_drop::<DraggedWorkspace>(move |_, window, cx| {
+                on_finish_drag_ws(window, cx);
+            })
+            .on_drop::<DraggedTab>(move |_, window, cx| {
+                on_finish_drag_tab_card(window, cx);
             });
 
-        if project.active {
+        if project.active && !is_dragged_ws {
             card = card.shadow(theme.chrome_shadows());
+        }
+
+        let mut card_content = div().w_full().flex().flex_col().gap(px(5.0));
+        if is_dragged_ws {
+            card_content = card_content.opacity(0.22);
         }
 
         // Card header: collapse chevron, editable workspace name + tab count, fixed-width hover ⋮ + ×.
@@ -288,6 +366,7 @@ pub fn render_sidebar(
         let on_open_ws_menu_ctx = Rc::clone(&actions.on_open_workspace_menu);
         let on_close_ws = Rc::clone(&actions.on_close_project);
         let on_dismiss_chevron = Rc::clone(&actions.on_dismiss_rename);
+        let on_drag_enter_header = Rc::clone(&actions.on_drag_enter_card);
         let icon_hover_bg = theme.colors.linha.alpha(0.5);
         let icon_hover_fg = theme.colors.papel;
         let close_hover_bg = theme.colors.erro.alpha(0.24);
@@ -318,30 +397,28 @@ pub fn render_sidebar(
             })
             .child(if project.collapsed { "›" } else { "⌄" });
 
-        let is_renaming_ws =
-            inline_rename.is_some_and(|r| r.target == RenameTarget::Workspace(project_id));
+        // Single-surface zero-CLS workspace header: keeps exact 34px (20px name + 14px count) while editing.
+        let is_renaming_ws = inline_rename.is_some_and(|r| {
+            r.matches(RenameTarget::Workspace(project_id), RenameSurface::Sidebar)
+        });
 
-        let title_block = if is_renaming_ws && let Some(rename) = inline_rename {
-            render_inline_rename_input(
-                theme,
-                &rename.draft,
-                label_font.clone(),
-                label_size,
-                label_lh,
-            )
-            .into_any_element()
+        let title_top_line = if is_renaming_ws && let Some(rename) = inline_rename {
+            render_inline_rename_input(theme, rename, semibold_font.clone(), px(13.0), px(17.0))
+                .into_any_element()
         } else {
             div()
-                .flex_1()
-                .min_w(px(0.0))
+                .w_full()
+                .h(px(20.0))
                 .flex()
-                .flex_col()
+                .items_center()
+                .overflow_hidden()
                 .child(
                     div()
+                        .w_full()
                         .truncate()
-                        .font(label_font.clone())
-                        .text_size(label_size)
-                        .line_height(px(16.0))
+                        .font(semibold_font.clone())
+                        .text_size(px(13.0))
+                        .line_height(px(17.0))
                         .text_color(if project.active {
                             theme.colors.papel
                         } else {
@@ -349,20 +426,29 @@ pub fn render_sidebar(
                         })
                         .child(project.name.clone()),
                 )
-                .child(
-                    div()
-                        .font(cap_font.clone())
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(theme.colors.apagado)
-                        .child(tab_count_label),
-                )
                 .into_any_element()
         };
 
-        // Fixed-width zero-CLS header action slot: interactive buttons mount only while hovered so
-        // invisible controls can never intercept pointer clicks.
-        let header_actions = if project.hovered {
+        let title_block = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .child(title_top_line)
+            .child(
+                div()
+                    .h(px(14.0))
+                    .flex()
+                    .items_center()
+                    .font(cap_font.clone())
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(theme.colors.apagado)
+                    .child(tab_count_label),
+            );
+
+        // Fixed-width zero-CLS header action slot: interactive buttons mount only while hovered.
+        let header_actions = if project.hovered && !is_dragged_ws {
             let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
             let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
             div()
@@ -458,19 +544,28 @@ pub fn render_sidebar(
                     on_select_project(project_id, window, cx);
                 }
             })
+            .on_drag_move::<DraggedTab>(move |ev, window, cx| {
+                if !ev.bounds.contains(&ev.event.position) {
+                    return;
+                }
+                let drag = ev.drag(cx);
+                on_drag_enter_header(drag.tab_id, project_id, window, cx);
+            })
             .child(chevron_btn)
             .child(title_block)
             .child(header_actions);
 
-        card = card.child(project_header);
+        card_content = card_content.child(project_header);
 
         if project.collapsed {
+            card = card.child(card_content);
             project_list = project_list.child(card);
             continue;
         }
 
         // Compact git status / broken-worktree alert row when present.
         if let Some(git) = project.git.as_ref() {
+            let on_drag_enter_git = Rc::clone(&actions.on_drag_enter_card);
             let mut git_row = div()
                 .w_full()
                 .px(px(4.0))
@@ -479,7 +574,14 @@ pub fn render_sidebar(
                 .items_center()
                 .gap(px(5.0))
                 .min_w(px(0.0))
-                .overflow_hidden();
+                .overflow_hidden()
+                .on_drag_move::<DraggedTab>(move |ev, window, cx| {
+                    if !ev.bounds.contains(&ev.event.position) {
+                        return;
+                    }
+                    let drag = ev.drag(cx);
+                    on_drag_enter_git(drag.tab_id, project_id, window, cx);
+                });
 
             let mut branch_pill = div()
                 .px(px(5.0))
@@ -545,10 +647,10 @@ pub fn render_sidebar(
                 );
             }
 
-            card = card.child(git_row);
+            card_content = card_content.child(git_row);
 
             if git.broken_worktree {
-                card = card.child(
+                card_content = card_content.child(
                     div()
                         .mx(px(4.0))
                         .px(px(6.0))
@@ -567,11 +669,12 @@ pub fn render_sidebar(
         }
 
         // Tabs list inside the workspace card.
-        let mut tabs_col = div().w_full().flex().flex_col().gap(px(3.0)).mt(px(2.0));
+        let mut tabs_col = div().w_full().flex().flex_col().gap(px(3.0));
 
         if project.tabs.is_empty() {
             let on_new_tab_empty = Rc::clone(&actions.on_new_tab_in_project);
             let on_dismiss_empty = Rc::clone(&actions.on_dismiss_rename);
+            let on_drag_enter_empty = Rc::clone(&actions.on_drag_enter_card);
             let empty_hover_bg = card_colors.tab_active_bg.alpha(0.65);
             tabs_col = tabs_col.child(
                 div()
@@ -580,8 +683,10 @@ pub fn render_sidebar(
                         project_id.0
                     )))
                     .w_full()
+                    .h(px(36.0))
                     .px(px(8.0))
-                    .py(px(6.0))
+                    .flex()
+                    .items_center()
                     .rounded(theme.geometry.radius_control)
                     .border_1()
                     .border_color(card_colors.card_border)
@@ -599,6 +704,13 @@ pub fn render_sidebar(
                         cx.stop_propagation();
                         on_new_tab_empty(project_id, window, cx);
                     })
+                    .on_drag_move::<DraggedTab>(move |ev, window, cx| {
+                        if !ev.bounds.contains(&ev.event.position) {
+                            return;
+                        }
+                        let drag = ev.drag(cx);
+                        on_drag_enter_empty(drag.tab_id, project_id, window, cx);
+                    })
                     .child("Drop tab here or click to open"),
             );
         }
@@ -606,7 +718,10 @@ pub fn render_sidebar(
         for (tab_idx, tab) in project.tabs.iter().enumerate() {
             let tab_id = tab.id;
             let is_tab_active = tab.active && project.active;
-            let row_bg = if is_tab_active {
+            let is_dragged_ghost = dragging_tab == Some(tab_id);
+            let row_bg = if is_dragged_ghost {
+                theme.colors.noite.alpha(0.45)
+            } else if is_tab_active {
                 card_colors.tab_active_bg
             } else {
                 card_colors.card_bg
@@ -616,14 +731,21 @@ pub fn render_sidebar(
             let tab_drag = DraggedTab {
                 tab_id,
                 source_project_id: project_id,
+                surface: DragSurface::Sidebar,
                 title: tab.title.clone(),
+                subline_branch: tab.subline_branch.clone(),
+                subline_detail: tab.subline_detail.clone(),
                 badge: tab.badge,
+                cursor_state: tab.cursor_state,
                 pinned: tab.pinned,
+                card_color: project.color,
             };
 
             let on_select_tab = Rc::clone(&actions.on_select_tab);
             let on_start_rename_tab = Rc::clone(&actions.on_start_rename_tab);
-            let on_reorder_tab = Rc::clone(&actions.on_reorder_tab);
+            let on_start_drag_tab = Rc::clone(&actions.on_start_drag_tab);
+            let on_drag_move_tab = Rc::clone(&actions.on_drag_move_tab);
+            let on_finish_drag_tab = Rc::clone(&actions.on_finish_drag);
             let on_open_tab_menu_ctx = Rc::clone(&actions.on_open_tab_menu);
             let on_open_tab_menu_btn = Rc::clone(&actions.on_open_tab_menu);
             let on_close_tab = Rc::clone(&actions.on_close_tab);
@@ -634,15 +756,16 @@ pub fn render_sidebar(
             let mut tab_row = div()
                 .id(SharedString::from(format!("sidebar-tab-row-{}", tab_id.0)))
                 .w_full()
-                .h(px(40.0))
-                .px(px(6.0))
+                .h(px(46.0))
+                .px(px(7.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
                 .rounded(theme.geometry.radius_control)
                 .border_1()
-                .border_color(if is_tab_active {
+                .border_color(if is_dragged_ghost {
+                    theme.colors.luz.alpha(0.55)
+                } else if is_tab_active {
                     card_colors.card_border
                 } else {
                     gpui::transparent_black()
@@ -667,64 +790,86 @@ pub fn render_sidebar(
                         on_select_tab(project_id, tab_id, window, cx);
                     }
                 })
-                .on_drag(tab_drag, |drag, _, _, cx| {
+                .on_drag(tab_drag, move |drag, _, window, cx| {
+                    on_start_drag_tab(tab_id, window, cx);
                     cx.new(|_| DragPreviewView::tab(drag))
                 })
-                .drag_over::<DraggedTab>(move |s, _, _, _| {
-                    s.border_t_2().border_color(drop_highlight)
-                })
-                .on_drop::<DraggedTab>(move |drag, window, cx| {
-                    if drag.tab_id != tab_id {
-                        on_reorder_tab(drag.tab_id, project_id, tab_idx, window, cx);
+                .on_drag_move::<DraggedTab>(move |ev, window, cx| {
+                    if !ev.bounds.contains(&ev.event.position) {
+                        return;
                     }
+                    let drag = ev.drag(cx);
+                    if drag.tab_id == tab_id {
+                        return;
+                    }
+                    on_drag_move_tab(
+                        SidebarTabDragMove {
+                            dragged_tab_id: drag.tab_id,
+                            target_project_id: project_id,
+                            target_index: tab_idx,
+                            pointer_y: f32::from(ev.event.position.y),
+                            bounds_top: f32::from(ev.bounds.origin.y),
+                            bounds_height: f32::from(ev.bounds.size.height),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .on_drop::<DraggedTab>(move |_, window, cx| {
+                    on_finish_drag_tab(window, cx);
                 });
 
-            if is_tab_active {
+            if is_dragged_ghost {
+                tab_row = tab_row.bg(theme.colors.noite.alpha(0.45));
+            } else if is_tab_active {
                 tab_row = tab_row.bg(card_colors.tab_active_bg);
             } else {
                 tab_row = tab_row.hover(move |s| s.bg(hover_bg));
             }
 
-            // Left: 24px circular tool/agent badge with bottom-right status dot overlay.
+            // Left: 24px circular tool/agent badge with cleanly inset 9px dark-ringed status dot.
             let badge_el =
                 session_badge_with_status(theme, tab.badge, tab.cursor_state, row_bg, 24.0);
 
-            // Middle: smart title (or inline rename input) + muted branch / folded path sub-line.
-            let is_renaming_tab =
-                inline_rename.is_some_and(|r| r.target == RenameTarget::Tab(tab_id));
+            // Middle: smart title (or zero-CLS single-surface inline rename) + deduplicated subline.
+            let is_renaming_tab = inline_rename
+                .is_some_and(|r| r.matches(RenameTarget::Tab(tab_id), RenameSurface::Sidebar));
 
             let title_line = if is_renaming_tab && let Some(rename) = inline_rename {
-                render_inline_rename_input(
-                    theme,
-                    &rename.draft,
-                    body_font.clone(),
-                    body_size,
-                    body_lh,
-                )
-                .into_any_element()
+                render_inline_rename_input(theme, rename, label_font.clone(), px(12.5), px(16.0))
+                    .into_any_element()
             } else {
                 div()
                     .w_full()
-                    .truncate()
-                    .font(if is_tab_active {
-                        label_font.clone()
-                    } else {
-                        body_font.clone()
-                    })
-                    .text_size(px(12.5))
-                    .line_height(px(16.0))
-                    .text_color(if is_tab_active {
-                        theme.colors.papel
-                    } else {
-                        theme.colors.texto
-                    })
-                    .child(tab.title.clone())
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .font(if is_tab_active {
+                                label_font.clone()
+                            } else {
+                                body_font.clone()
+                            })
+                            .text_size(px(12.5))
+                            .line_height(px(16.0))
+                            .text_color(if is_tab_active {
+                                theme.colors.papel
+                            } else {
+                                theme.colors.texto
+                            })
+                            .child(tab.title.clone()),
+                    )
                     .into_any_element()
             };
 
             let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
                 div()
                     .w_full()
+                    .h(px(14.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -754,12 +899,20 @@ pub fn render_sidebar(
             } else {
                 div()
                     .w_full()
-                    .truncate()
-                    .font(cap_font.clone())
-                    .text_size(px(10.5))
-                    .line_height(px(13.0))
-                    .text_color(theme.colors.apagado)
-                    .child(tab.subline_path.clone())
+                    .h(px(14.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .font(cap_font.clone())
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.colors.apagado)
+                            .child(tab.subline_detail.clone()),
+                    )
             };
 
             let middle_col = div()
@@ -772,9 +925,9 @@ pub fn render_sidebar(
                 .child(title_line)
                 .child(subline_el);
 
-            // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin icon when unhovered
-            // and opaque `⋮ ×` / `⋮ pin` action pill ONLY when hovered (never invisible buttons).
-            let right_slot = if tab.hovered {
+            // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin when unhovered
+            // and opaque `⋮ ×` / `⋮ pin` action pill ONLY when hovered.
+            let right_slot = if tab.hovered && !is_dragged_ghost && !is_dragged_ws {
                 let action_hover_bg = theme.colors.linha.alpha(0.55);
                 let action_hover_fg = theme.colors.papel;
                 let tab_close_hover_bg = theme.colors.erro.alpha(0.24);
@@ -939,10 +1092,25 @@ pub fn render_sidebar(
                 default_meta
             };
 
-            tab_row = tab_row.child(badge_el).child(middle_col).child(right_slot);
+            let mut row_inner = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(badge_el)
+                .child(middle_col)
+                .child(right_slot);
+
+            if is_dragged_ghost {
+                row_inner = row_inner.opacity(0.25);
+            }
+
+            tab_row = tab_row.child(row_inner);
             tabs_col = tabs_col.child(tab_row);
 
-            // Individual split panes underneath when the tab is split.
+            // Pixel-aligned indented split sub-pane rows underneath when the tab is split.
             if tab.panes.len() > 1 {
                 for pane in &tab.panes {
                     let pane_id = pane.id;
@@ -951,15 +1119,16 @@ pub fn render_sidebar(
                     let on_pane_menu = Rc::clone(&actions.on_open_pane_menu);
                     let on_dismiss_pane = Rc::clone(&actions.on_dismiss_rename);
                     let pane_hover_bg = card_colors.tab_active_bg.alpha(0.5);
-                    let is_renaming_pane =
-                        inline_rename.is_some_and(|r| r.target == RenameTarget::Pane(pane_id));
+                    let is_renaming_pane = inline_rename.is_some_and(|r| {
+                        r.matches(RenameTarget::Pane(pane_id), RenameSurface::Sidebar)
+                    });
 
                     let pane_label_el = if is_renaming_pane && let Some(rename) = inline_rename {
                         render_inline_rename_input(
                             theme,
-                            &rename.draft,
+                            rename,
                             metric_font.clone(),
-                            px(11.0),
+                            px(11.5),
                             px(15.0),
                         )
                         .into_any_element()
@@ -967,8 +1136,11 @@ pub fn render_sidebar(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .truncate()
-                            .child(pane.label.clone())
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(div().w_full().truncate().child(pane.label.clone()))
                             .into_any_element()
                     };
 
@@ -978,23 +1150,17 @@ pub fn render_sidebar(
                             pane_id.0
                         )))
                         .w_full()
-                        .h(px(24.0))
-                        .pl(px(14.0))
+                        .h(px(26.0))
+                        .pl(px(10.0))
                         .pr(px(6.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .rounded(theme.geometry.radius_compact)
-                        .border_l_2()
-                        .border_color(if pane.active {
-                            theme.colors.luz
-                        } else {
-                            card_colors.card_border
-                        })
+                        .rounded(px(6.0))
                         .cursor_pointer()
                         .font(metric_font.clone())
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .line_height(px(15.0))
                         .hover(move |s| s.bg(pane_hover_bg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1013,12 +1179,26 @@ pub fn render_sidebar(
                                 on_select_pane(pane_id, window, cx);
                             }
                         })
-                        .child(session_badge_with_status(
+                        // Vertically centered 2px moss active indicator bar.
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .rounded(theme.geometry.radius_pill)
+                                .bg(if pane.active {
+                                    theme.colors.luz
+                                } else {
+                                    card_colors.card_border
+                                }),
+                        )
+                        // Clean inline 14px glyph + 6px status dot (zero clipped circular dots).
+                        .child(session_glyph_with_status(
                             theme,
                             pane.badge,
                             pane.cursor_state,
-                            card_colors.card_bg,
-                            16.0,
+                            14.0,
+                            pane.active,
                         ))
                         .child(pane_label_el);
 
@@ -1033,69 +1213,33 @@ pub fn render_sidebar(
             }
         }
 
-        card = card.child(tabs_col);
+        card_content = card_content.child(tabs_col);
+        card = card.child(card_content);
         project_list = project_list.child(card);
     }
 
-    // Flexible empty-space zone: double-click opens Quick Terminal; dropping a workspace card here
-    // moves it to the end of the sidebar list.
-    let project_count = projects.len();
-    let on_reorder_project_end = Rc::clone(&actions.on_reorder_project);
+    // Spacious empty-canvas zone below workspace cards:
+    // - Double-click opens a Quick Terminal cleanly.
+    // - Dragging a workspace card past the last card live-reorders it to the end.
+    let on_drag_ws_tail = Rc::clone(&actions.on_drag_workspace_to_end);
+    let on_finish_drag_tail = Rc::clone(&actions.on_finish_drag);
     project_list = project_list.child(
         div()
             .id("sidebar-empty-drop-tail")
             .flex_1()
-            .min_h(px(28.0))
+            .min_h(px(48.0))
             .w_full()
-            .drag_over::<DraggedWorkspace>(move |s, _, _, _| {
-                s.border_t_2().border_color(drop_highlight)
+            .on_drag_move::<DraggedWorkspace>(move |ev, window, cx| {
+                if !ev.bounds.contains(&ev.event.position) {
+                    return;
+                }
+                let drag = ev.drag(cx);
+                on_drag_ws_tail(drag.project_id, window, cx);
             })
-            .on_drop::<DraggedWorkspace>(move |drag, window, cx| {
-                on_reorder_project_end(drag.project_id, project_count, window, cx);
+            .on_drop::<DraggedWorkspace>(move |_, window, cx| {
+                on_finish_drag_tail(window, cx);
             }),
     );
-
-    let on_new_ws_footer = Rc::clone(&actions.on_new_workspace);
-    let on_dismiss_footer_btn = Rc::clone(&actions.on_dismiss_rename);
-    let new_ws_hover_bg = theme.colors.linha.alpha(0.4);
-    let footer_btn = div()
-        .w_full()
-        .flex_shrink_0()
-        .p(theme.geometry.spacing_sm)
-        .border_t_1()
-        .border_color(theme.colors.linha)
-        .child(
-            div()
-                .id("sidebar-new-workspace-btn")
-                .w_full()
-                .h(px(30.0))
-                .px(theme.geometry.spacing_sm)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .rounded(theme.geometry.radius_control)
-                .bg(theme.colors.grafite)
-                .border_1()
-                .border_color(theme.colors.linha)
-                .shadow(theme.chrome_shadows())
-                .cursor_pointer()
-                .font(label_font)
-                .text_size(label_size)
-                .line_height(label_lh)
-                .text_color(theme.colors.papel)
-                .hover(move |s| s.bg(new_ws_hover_bg))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_dismiss_footer_btn(window, cx);
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_new_ws_footer(window, cx);
-                })
-                .child("+ New Workspace"),
-        );
 
     div()
         .id("termoth-sidebar")
@@ -1110,6 +1254,5 @@ pub fn render_sidebar(
         .shadow(theme.chrome_shadows())
         .child(header)
         .child(project_list)
-        .child(footer_btn)
         .into_any_element()
 }

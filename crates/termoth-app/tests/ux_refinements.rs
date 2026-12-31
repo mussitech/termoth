@@ -5,17 +5,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use termoth_app::chrome::drag_preview::compute_live_reorder_target;
+use termoth_app::chrome::{
+    InlineRenameState, RenameSurface, RenameTarget, resolve_inline_rename_seed,
+};
 use termoth_app::monitor_bridge::MonitorState;
 use termoth_app::state_persist::{
     MAX_UI_STATE_BYTES, PersistedTab, PersistedUiState, PersistedWorkspace, StatePersistError,
     UI_STATE_SCHEMA_VERSION, load_ui_state, load_ui_state_or_default, save_ui_state,
 };
-use termoth_app::workspace_view::{resolve_quick_terminal_cwd, sanitize_local_cwd};
+use termoth_app::workspace_view::{
+    default_workspace_name, resolve_quick_terminal_cwd, resolve_startup_cwd, resolve_tab_subline,
+    sanitize_local_cwd,
+};
 use termoth_monitor::{MAX_TRACKED_PANES, PaneResourceUsage, SystemMonitorSnapshot};
 use termoth_protocol::PaneId;
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
-use termoth_ui::layout::{ProjectId, SplitAxis, TabId, WorkspaceTree};
+use termoth_ui::SessionBadgeKind;
+use termoth_ui::layout::{LayoutError, ProjectId, SplitAxis, TabId, WorkspaceTree};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -397,4 +405,200 @@ fn monitor_state_bounds_panes_sorts_deterministically_and_deduplicates_embedded_
     assert_eq!(second.pane_id, PaneId(3));
 
     Ok(())
+}
+
+#[test]
+fn startup_cwd_and_default_naming_avoid_root_and_duplicate_sublines() {
+    #[cfg(windows)]
+    let (root_path, home_str, project_path) = (
+        Path::new(r"C:\"),
+        r"C:\var\home",
+        Path::new(r"C:\workspace\termoth"),
+    );
+    #[cfg(not(windows))]
+    let (root_path, home_str, project_path) =
+        (Path::new("/"), "/var/home", Path::new("/workspace/termoth"));
+
+    // LaunchServices / shortcut launches with root CWD fall back to user home directory.
+    assert_eq!(
+        resolve_startup_cwd(Some(root_path), Some(home_str)),
+        PathBuf::from(home_str)
+    );
+    assert_eq!(
+        resolve_startup_cwd(None, Some(home_str)),
+        PathBuf::from(home_str)
+    );
+    // Valid non-root CLI CWD is preserved over home directory.
+    assert_eq!(
+        resolve_startup_cwd(Some(project_path), Some(home_str)),
+        project_path.to_path_buf()
+    );
+    // Root CWD without a valid home still resolves cleanly without panicking.
+    assert_eq!(
+        resolve_startup_cwd(Some(root_path), None),
+        root_path.to_path_buf()
+    );
+
+    // Friendly default workspace names never fall back to "/" or generic lowercase "workspace".
+    assert_eq!(
+        default_workspace_name(Path::new(home_str), Some(home_str)),
+        "Home"
+    );
+    assert_eq!(
+        default_workspace_name(project_path, Some(home_str)),
+        "termoth"
+    );
+    assert_eq!(
+        default_workspace_name(root_path, Some(home_str)),
+        "Workspace"
+    );
+
+    // Sidebar tab subline never duplicates "~" under "~"; prefers git branch or distinct path/shell.
+    let (branch, detail) =
+        resolve_tab_subline("~", None, "~", Some("-zsh"), SessionBadgeKind::Shell);
+    assert_eq!(branch, None);
+    assert_eq!(detail.as_ref(), "zsh");
+
+    let (branch, detail) = resolve_tab_subline("~", None, "~", None, SessionBadgeKind::Shell);
+    assert_eq!(branch, None);
+    assert_eq!(detail.as_ref(), "Shell");
+
+    let (branch, detail) =
+        resolve_tab_subline("Backend", None, "~", Some("zsh"), SessionBadgeKind::Shell);
+    assert_eq!(branch, None);
+    assert_eq!(detail.as_ref(), "~");
+
+    let (branch, _) = resolve_tab_subline(
+        "termoth",
+        Some("main"),
+        "~/dev/termoth",
+        Some("cargo"),
+        SessionBadgeKind::Rust,
+    );
+    assert_eq!(branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn inline_rename_seed_single_surface_and_empty_commit_invariants()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Tab/pane with no custom title opens empty with auto title as muted placeholder.
+    assert_eq!(
+        resolve_inline_rename_seed(None, "~"),
+        (String::new(), "~".to_owned())
+    );
+    assert_eq!(
+        resolve_inline_rename_seed(Some("   "), "termoth"),
+        (String::new(), "termoth".to_owned())
+    );
+    // Existing custom title pre-fills draft for direct editing.
+    assert_eq!(
+        resolve_inline_rename_seed(Some("Backend"), "~"),
+        ("Backend".to_owned(), "~".to_owned())
+    );
+
+    // Single-surface isolation: renaming in Sidebar never renders on Titlebar or PaneHeader.
+    let mut rename = InlineRenameState::start(
+        RenameTarget::Tab(TabId(7)),
+        RenameSurface::Sidebar,
+        "Backend",
+        "~",
+    );
+    assert!(rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::Sidebar));
+    assert!(!rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::Titlebar));
+    assert!(!rename.matches(RenameTarget::Tab(TabId(7)), RenameSurface::PaneHeader));
+
+    // Select-all replaces entire draft on next printable input and clears on backspace.
+    assert!(rename.select_all());
+    assert!(rename.is_all_selected());
+    assert!(rename.push_str("API"));
+    assert_eq!(rename.draft, "API");
+    assert!(!rename.is_all_selected());
+    assert!(rename.select_all());
+    assert!(rename.pop_char());
+    assert_eq!(rename.trimmed_draft(), None);
+
+    // Empty commit clears tab/pane custom titles back to auto path while keeping workspace name.
+    let mut tree = WorkspaceTree::new();
+    tree.add_project(
+        ProjectId(1),
+        "Home",
+        PathBuf::from("/workspace/home"),
+        TabId(10),
+        "~",
+        PaneId(100),
+    )?;
+    tree.rename_tab(TabId(10), Some("Custom Tab".to_owned()))?;
+    tree.rename_pane(PaneId(100), Some("Custom Pane".to_owned()))?;
+    tree.rename_tab(TabId(10), None)?;
+    tree.rename_pane(PaneId(100), None)?;
+    let tab = tree.active_tab().ok_or("missing active tab")?;
+    assert_eq!(tab.custom_title, None);
+    assert_eq!(tree.pane_custom_title(PaneId(100)), None);
+    assert_eq!(
+        tree.rename_project(ProjectId(1), "   "),
+        Err(LayoutError::InvalidName)
+    );
+    assert_eq!(tree.active_project().map(|p| p.name.as_str()), Some("Home"));
+
+    Ok(())
+}
+
+#[test]
+fn live_reorder_target_prevents_tall_short_oscillation_and_places_cross_workspace() {
+    // Tall-vs-short stability: short card A (60px, idx 0) dragging down over tall card B
+    // (250px, idx 1, y = 68..318, center = 193, hysteresis = 12).
+    assert_eq!(
+        compute_live_reorder_target(Some(0), 1, 200.0, Some(190.0), 68.0, 250.0),
+        None
+    );
+    // Crossing past `193 + 12 = 205` moving downward swaps A past B to index 1.
+    assert_eq!(
+        compute_live_reorder_target(Some(0), 1, 206.0, Some(200.0), 68.0, 250.0),
+        Some(1)
+    );
+    // Immediately after swap, B sits at idx 0 (y = 0..250, center = 125) and A at idx 1.
+    // Pointer remaining at 206, jittering to 205, or drifting up to 150 must NEVER oscillate back.
+    assert_eq!(
+        compute_live_reorder_target(Some(1), 0, 206.0, Some(206.0), 0.0, 250.0),
+        None
+    );
+    assert_eq!(
+        compute_live_reorder_target(Some(1), 0, 205.0, Some(206.0), 0.0, 250.0),
+        None
+    );
+    assert_eq!(
+        compute_live_reorder_target(Some(1), 0, 150.0, Some(205.0), 0.0, 250.0),
+        None
+    );
+    // Only crossing above B's new upper hysteresis threshold (`125 - 12 = 113`) moving up swaps back.
+    assert_eq!(
+        compute_live_reorder_target(Some(1), 0, 110.0, Some(150.0), 0.0, 250.0),
+        Some(0)
+    );
+
+    // Monotonic direction guard: crossing threshold while moving backward does not trigger forward swap.
+    assert_eq!(
+        compute_live_reorder_target(Some(0), 1, 206.0, Some(212.0), 68.0, 250.0),
+        None
+    );
+
+    // Cross-workspace entry seats cleanly before or after the hovered tab row.
+    assert_eq!(
+        compute_live_reorder_target(None, 1, 60.0, Some(55.0), 50.0, 46.0),
+        Some(1)
+    );
+    assert_eq!(
+        compute_live_reorder_target(None, 1, 85.0, Some(80.0), 50.0, 46.0),
+        Some(2)
+    );
+
+    // Non-finite or zero-extent bounds fail closed without panicking.
+    assert_eq!(
+        compute_live_reorder_target(Some(0), 1, f32::NAN, None, 0.0, 46.0),
+        None
+    );
+    assert_eq!(
+        compute_live_reorder_target(Some(0), 1, 20.0, None, 0.0, 0.0),
+        None
+    );
 }
