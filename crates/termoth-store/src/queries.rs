@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{
     CommandBlock, NewCommandBlock, NewNotification, Notification, NotificationSeverity, Pane,
@@ -150,36 +150,56 @@ impl Store {
     }
 
     /// Inserts or updates a pane in place without triggering cascade deletes.
+    ///
+    /// Unconditionally passes `title` and `cwd` through `termoth-redact` before
+    /// writing to SQLite. If an existing pane moves to a different workspace,
+    /// any stale `active_pane_id` pointer on another workspace is cleared
+    /// atomically within the same transaction.
     pub fn upsert_pane(&self, pane: &Pane) -> Result<(), StoreError> {
         require_non_empty(&pane.id, "pane id must not be empty")?;
         require_non_empty(&pane.workspace_id, "pane workspace_id must not be empty")?;
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO panes (
-                 id, workspace_id, title, cwd, shell, status, exit_code,
-                 created_at_ms, updated_at_ms, closed_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                 workspace_id = excluded.workspace_id,
-                 title = excluded.title,
-                 cwd = excluded.cwd,
-                 shell = excluded.shell,
-                 status = excluded.status,
-                 exit_code = excluded.exit_code,
-                 updated_at_ms = excluded.updated_at_ms,
-                 closed_at_ms = excluded.closed_at_ms",
-        )?;
-        stmt.execute(params![
-            pane.id,
-            pane.workspace_id,
-            pane.title,
-            pane.cwd,
-            pane.shell,
-            pane.status.as_str(),
-            pane.exit_code,
-            pane.created_at_ms,
-            pane.updated_at_ms,
-            pane.closed_at_ms,
-        ])?;
+        let title_redacted = self.redactor.redact(&pane.title);
+        let cwd_redacted = self.redactor.redact(&pane.cwd);
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO panes (
+                     id, workspace_id, title, cwd, shell, status, exit_code,
+                     created_at_ms, updated_at_ms, closed_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                     workspace_id = excluded.workspace_id,
+                     title = excluded.title,
+                     cwd = excluded.cwd,
+                     shell = excluded.shell,
+                     status = excluded.status,
+                     exit_code = excluded.exit_code,
+                     updated_at_ms = excluded.updated_at_ms,
+                     closed_at_ms = excluded.closed_at_ms",
+            )?;
+            stmt.execute(params![
+                pane.id,
+                pane.workspace_id,
+                title_redacted.as_ref(),
+                cwd_redacted.as_ref(),
+                pane.shell,
+                pane.status.as_str(),
+                pane.exit_code,
+                pane.created_at_ms,
+                pane.updated_at_ms,
+                pane.closed_at_ms,
+            ])?;
+        }
+        {
+            let mut clear_stmt = tx.prepare_cached(
+                "UPDATE workspaces
+                 SET active_pane_id = NULL
+                 WHERE active_pane_id = ?1 AND id != ?2",
+            )?;
+            clear_stmt.execute(params![pane.id, pane.workspace_id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -236,22 +256,34 @@ impl Store {
         Ok(updated > 0)
     }
 
-    /// Deletes a pane by ID, cascading to its command blocks.
+    /// Deletes a pane by ID, clearing any workspace `active_pane_id` pointer
+    /// and cascading to its command blocks within a transaction.
     pub fn delete_pane(&self, id: &str) -> Result<bool, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("DELETE FROM panes WHERE id = ?1")?;
-        let deleted = stmt.execute(params![id])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut clear_stmt = tx.prepare_cached(
+                "UPDATE workspaces
+                 SET active_pane_id = NULL
+                 WHERE active_pane_id = ?1",
+            )?;
+            clear_stmt.execute(params![id])?;
+        }
+        let deleted = {
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM panes WHERE id = ?1")?;
+            delete_stmt.execute(params![id])?
+        };
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
-    /// Records a command block metadata entry after unconditionally redacting `command`.
+    /// Records a command block metadata entry after unconditionally redacting `command` and `cwd`.
     pub fn insert_command_block(
         &self,
         block: &NewCommandBlock,
     ) -> Result<CommandBlock, StoreError> {
         require_non_empty(&block.pane_id, "command block pane_id must not be empty")?;
         let command_redacted = self.redactor.redact(&block.command).into_owned();
+        let cwd_redacted = self.redactor.redact(&block.cwd).into_owned();
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO command_blocks (
                  pane_id, command_redacted, cwd, exit_code, started_at_ms, finished_at_ms
@@ -260,7 +292,7 @@ impl Store {
         stmt.execute(params![
             block.pane_id,
             command_redacted,
-            block.cwd,
+            cwd_redacted,
             block.exit_code,
             block.started_at_ms,
             block.finished_at_ms,
@@ -270,7 +302,7 @@ impl Store {
             id,
             pane_id: block.pane_id.clone(),
             command_redacted,
-            cwd: block.cwd.clone(),
+            cwd: cwd_redacted,
             exit_code: block.exit_code,
             started_at_ms: block.started_at_ms,
             finished_at_ms: block.finished_at_ms,
@@ -337,7 +369,7 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Records a notification after unconditionally redacting both `title` and `body`.
+    /// Records a notification after unconditionally redacting `source`, `title`, and `body`.
     pub fn insert_notification(
         &self,
         notification: &NewNotification,
@@ -346,6 +378,7 @@ impl Store {
             &notification.source,
             "notification source must not be empty",
         )?;
+        let source_redacted = self.redactor.redact(&notification.source).into_owned();
         let title_redacted = self.redactor.redact(&notification.title).into_owned();
         let body_redacted = self.redactor.redact(&notification.body).into_owned();
         let mut stmt = self.conn.prepare_cached(
@@ -356,7 +389,7 @@ impl Store {
         )?;
         stmt.execute(params![
             notification.pane_id,
-            notification.source,
+            source_redacted,
             notification.severity.as_str(),
             title_redacted,
             body_redacted,
@@ -366,7 +399,7 @@ impl Store {
         Ok(Notification {
             id,
             pane_id: notification.pane_id.clone(),
-            source: notification.source.clone(),
+            source: source_redacted,
             severity: notification.severity,
             title_redacted,
             body_redacted,
@@ -417,18 +450,18 @@ impl Store {
         Ok(notifications)
     }
 
-    /// Marks a notification as read at `read_at_ms`.
+    /// Marks a notification as read at `read_at_ms`, preserving any existing read timestamp.
     pub fn mark_notification_read(&self, id: i64, read_at_ms: i64) -> Result<bool, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "UPDATE notifications
-             SET read_at_ms = ?2
+             SET read_at_ms = COALESCE(read_at_ms, ?2)
              WHERE id = ?1",
         )?;
         let updated = stmt.execute(params![id, read_at_ms])?;
         Ok(updated > 0)
     }
 
-    /// Marks a notification as resolved at `resolved_at_ms`.
+    /// Marks a notification as resolved at `resolved_at_ms`, preserving any existing resolved timestamp.
     pub fn mark_notification_resolved(
         &self,
         id: i64,
@@ -436,7 +469,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "UPDATE notifications
-             SET resolved_at_ms = ?2
+             SET resolved_at_ms = COALESCE(resolved_at_ms, ?2)
              WHERE id = ?1",
         )?;
         let updated = stmt.execute(params![id, resolved_at_ms])?;

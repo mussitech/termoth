@@ -8,25 +8,30 @@ const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// Resolves the default owner-only path for Termoth's SQLite state database.
 ///
 /// - On Unix: `$XDG_STATE_HOME/termoth/state.db` when `XDG_STATE_HOME` is an
-///   absolute path, otherwise `$HOME/.termoth/state.db`.
+///   absolute path, otherwise `$HOME/.termoth/state.db` when `HOME` is absolute.
 /// - On Windows: `%LOCALAPPDATA%\termoth\state.db` (falling back to
-///   `%USERPROFILE%\AppData\Local\termoth\state.db`), keeping state strictly
-///   inside the current user's local profile directory whose default NTFS ACL
-///   grants access only to the owner and system administrators.
+///   `%USERPROFILE%\AppData\Local\termoth\state.db`), requiring a local non-UNC
+///   absolute drive path so state stays strictly inside the current user's local
+///   profile directory whose default NTFS ACL grants access only to the owner
+///   and system administrators.
 pub fn default_db_path() -> Result<PathBuf, StoreError> {
     #[cfg(windows)]
     {
         if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
-            return Ok(PathBuf::from(local_app_data)
-                .join("termoth")
-                .join("state.db"));
+            let base = PathBuf::from(local_app_data);
+            if is_local_non_unc_absolute(&base) {
+                return Ok(base.join("termoth").join("state.db"));
+            }
         }
         if let Some(user_profile) = non_empty_env_os("USERPROFILE") {
-            return Ok(PathBuf::from(user_profile)
-                .join("AppData")
-                .join("Local")
-                .join("termoth")
-                .join("state.db"));
+            let base = PathBuf::from(user_profile);
+            if is_local_non_unc_absolute(&base) {
+                return Ok(base
+                    .join("AppData")
+                    .join("Local")
+                    .join("termoth")
+                    .join("state.db"));
+            }
         }
         Err(StoreError::MissingHomeDirectory)
     }
@@ -40,7 +45,10 @@ pub fn default_db_path() -> Result<PathBuf, StoreError> {
             }
         }
         if let Some(home) = non_empty_env_os("HOME") {
-            return Ok(PathBuf::from(home).join(".termoth").join("state.db"));
+            let home_path = PathBuf::from(home);
+            if home_path.is_absolute() {
+                return Ok(home_path.join(".termoth").join("state.db"));
+            }
         }
         Err(StoreError::MissingHomeDirectory)
     }
@@ -50,11 +58,51 @@ fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
     env::var_os(name).filter(|value| !value.is_empty())
 }
 
+#[cfg(windows)]
+fn is_local_non_unc_absolute(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    if !path.is_absolute() {
+        return false;
+    }
+    if let Some(raw) = path.to_str()
+        && (raw.starts_with(r"\\") || raw.starts_with("//"))
+    {
+        return false;
+    }
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    )
+}
+
 fn validate_db_path(path: &Path) -> Result<(), StoreError> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(StoreError::InvalidArgument(
             "database path must include a non-empty file name",
         ));
+    }
+    if !path.is_absolute() {
+        return Err(StoreError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "database path must be absolute",
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        let is_local_disk = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        );
+        if !is_local_disk {
+            return Err(StoreError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "database path must reside on a local disk (UNC and device paths are not permitted)",
+            });
+        }
     }
     Ok(())
 }
@@ -68,12 +116,12 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
 /// Validates and prepares the parent directory, database file, and any existing
 /// SQLite sidecars before opening SQLite.
 ///
-/// - On Unix, creates missing parent directories with `0o700`, hardens or refuses
-///   overly permissive parent/database/sidecar modes, rejects symlinks, and
-///   pre-creates a new database file atomically with mode `0o600`.
-/// - On Windows, rejects symlinks and ensures the parent directory exists inside
-///   the user-local storage tree (`%LOCALAPPDATA%\termoth` by default) in pure
-///   safe Rust (`#![forbid(unsafe_code)]`).
+/// - Rejects relative paths (and UNC/device paths on Windows) before touching the filesystem.
+/// - On Unix, creates missing parent directories with exact `0o700`, hardens or refuses
+///   overly permissive or special-mode (`0o7000`) parent/database/sidecar paths, rejects
+///   symlinks and hardlinks, and pre-creates a new database file atomically with mode `0o600`.
+/// - On Windows, rejects symlinks and NTFS reparse points / junctions (`FILE_ATTRIBUTE_REPARSE_POINT`)
+///   before and after directory creation in pure safe Rust (`#![forbid(unsafe_code)]`).
 pub(crate) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
     validate_db_path(path)?;
 
@@ -98,8 +146,7 @@ pub(crate) fn harden_database_files(path: &Path) -> Result<(), StoreError> {
 
     #[cfg(not(unix))]
     {
-        let _ = path;
-        Ok(())
+        non_unix::harden_database_files(path)
     }
 }
 
@@ -107,7 +154,7 @@ pub(crate) fn harden_database_files(path: &Path) -> Result<(), StoreError> {
 mod unix {
     use std::fs::{self, DirBuilder, Metadata, OpenOptions, Permissions};
     use std::io::ErrorKind;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
     use crate::StoreError;
@@ -115,13 +162,28 @@ mod unix {
 
     const DIR_MODE_OWNER_ONLY: u32 = 0o700;
     const FILE_MODE_OWNER_ONLY: u32 = 0o600;
-    const GROUP_OR_OTHER_BITS: u32 = 0o077;
-    const FILE_DISALLOWED_BITS: u32 = 0o177;
+    const MODE_BITS_MASK: u32 = 0o7777;
+    const DIR_DISALLOWED_BITS: u32 = 0o7077;
+    const FILE_DISALLOWED_BITS: u32 = 0o7177;
+
+    fn is_secure_dir_mode(mode: u32) -> bool {
+        let masked = mode & MODE_BITS_MASK;
+        (masked & DIR_DISALLOWED_BITS) == 0 && masked == DIR_MODE_OWNER_ONLY
+    }
+
+    fn is_secure_file_mode(mode: u32) -> bool {
+        let masked = mode & MODE_BITS_MASK;
+        (masked & FILE_DISALLOWED_BITS) == 0 && masked == FILE_MODE_OWNER_ONLY
+    }
 
     pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            ensure_owner_only_dir(parent)?;
-        }
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(StoreError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "database path must have a parent directory",
+            });
+        };
+        ensure_owner_only_dir(parent)?;
         ensure_owner_only_db_file(path)?;
         harden_existing_sidecars(path)?;
         Ok(())
@@ -159,27 +221,7 @@ mod unix {
                     path: dir.to_path_buf(),
                     source,
                 })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(StoreError::UnsafePath {
-                        path: dir.to_path_buf(),
-                        reason: "store parent path is not a regular directory",
-                    });
-                }
-                // Explicitly apply exact 0o700 on freshly created directory regardless of umask.
-                if (meta.permissions().mode() & 0o777) != DIR_MODE_OWNER_ONLY {
-                    fs::set_permissions(dir, Permissions::from_mode(DIR_MODE_OWNER_ONLY)).map_err(
-                        |_| StoreError::InsecurePermissions {
-                            path: dir.to_path_buf(),
-                            mode: meta.permissions().mode() & 0o7777,
-                            expected: DIR_MODE_OWNER_ONLY,
-                        },
-                    )?;
-                }
-                let verified = fs::symlink_metadata(dir).map_err(|source| StoreError::Io {
-                    path: dir.to_path_buf(),
-                    source,
-                })?;
-                verify_or_harden_dir(dir, &verified)
+                verify_or_harden_dir(dir, &meta)
             }
             Err(source) => Err(StoreError::Io {
                 path: dir.to_path_buf(),
@@ -202,8 +244,8 @@ mod unix {
             });
         }
 
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & GROUP_OR_OTHER_BITS) != 0 {
+        let mode = meta.permissions().mode() & MODE_BITS_MASK;
+        if !is_secure_dir_mode(mode) {
             fs::set_permissions(dir, Permissions::from_mode(DIR_MODE_OWNER_ONLY)).map_err(
                 |_| StoreError::InsecurePermissions {
                     path: dir.to_path_buf(),
@@ -222,8 +264,8 @@ mod unix {
                     reason: "store parent directory changed unexpectedly",
                 });
             }
-            let verified_mode = recheck.permissions().mode() & 0o7777;
-            if (verified_mode & GROUP_OR_OTHER_BITS) != 0 {
+            let verified_mode = recheck.permissions().mode() & MODE_BITS_MASK;
+            if !is_secure_dir_mode(verified_mode) {
                 return Err(StoreError::InsecurePermissions {
                     path: dir.to_path_buf(),
                     mode: verified_mode,
@@ -244,28 +286,70 @@ mod unix {
                     .mode(FILE_MODE_OWNER_ONLY)
                     .open(path)
                 {
-                    Ok(_file) => {
-                        let meta = fs::symlink_metadata(path).map_err(|source| StoreError::Io {
+                    Ok(file) => {
+                        let meta = file.metadata().map_err(|source| StoreError::Io {
                             path: path.to_path_buf(),
                             source,
                         })?;
-                        if !meta.file_type().is_symlink()
-                            && meta.file_type().is_file()
-                            && (meta.permissions().mode() & 0o777) != FILE_MODE_OWNER_ONLY
-                        {
-                            fs::set_permissions(path, Permissions::from_mode(FILE_MODE_OWNER_ONLY))
+                        if !meta.file_type().is_file() || meta.nlink() > 1 {
+                            return Err(StoreError::UnsafePath {
+                                path: path.to_path_buf(),
+                                reason: "created store file is not an exclusive regular file",
+                            });
+                        }
+                        let mode = meta.permissions().mode() & MODE_BITS_MASK;
+                        if !is_secure_file_mode(mode) {
+                            file.set_permissions(Permissions::from_mode(FILE_MODE_OWNER_ONLY))
                                 .map_err(|_| StoreError::InsecurePermissions {
                                     path: path.to_path_buf(),
-                                    mode: meta.permissions().mode() & 0o7777,
+                                    mode,
                                     expected: FILE_MODE_OWNER_ONLY,
                                 })?;
+                            let verified = file.metadata().map_err(|source| StoreError::Io {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                            if !verified.file_type().is_file() || verified.nlink() > 1 {
+                                return Err(StoreError::UnsafePath {
+                                    path: path.to_path_buf(),
+                                    reason: "created store file changed unexpectedly",
+                                });
+                            }
+                            let verified_mode = verified.permissions().mode() & MODE_BITS_MASK;
+                            if !is_secure_file_mode(verified_mode) {
+                                return Err(StoreError::InsecurePermissions {
+                                    path: path.to_path_buf(),
+                                    mode: verified_mode,
+                                    expected: FILE_MODE_OWNER_ONLY,
+                                });
+                            }
                         }
-                        let verified =
+
+                        let path_meta =
                             fs::symlink_metadata(path).map_err(|source| StoreError::Io {
                                 path: path.to_path_buf(),
                                 source,
                             })?;
-                        harden_existing_regular_file(path, &verified)
+                        if path_meta.file_type().is_symlink()
+                            || !path_meta.file_type().is_file()
+                            || path_meta.nlink() > 1
+                            || path_meta.ino() != meta.ino()
+                            || path_meta.dev() != meta.dev()
+                        {
+                            return Err(StoreError::UnsafePath {
+                                path: path.to_path_buf(),
+                                reason: "store file changed unexpectedly",
+                            });
+                        }
+                        let path_mode = path_meta.permissions().mode() & MODE_BITS_MASK;
+                        if !is_secure_file_mode(path_mode) {
+                            return Err(StoreError::InsecurePermissions {
+                                path: path.to_path_buf(),
+                                mode: path_mode,
+                                expected: FILE_MODE_OWNER_ONLY,
+                            });
+                        }
+                        Ok(())
                     }
                     Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
                         let meta = fs::symlink_metadata(path).map_err(|source| StoreError::Io {
@@ -317,9 +401,15 @@ mod unix {
                 reason: "store path is not a regular file",
             });
         }
+        if meta.nlink() > 1 {
+            return Err(StoreError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "hardlinked files are not permitted for store files",
+            });
+        }
 
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & FILE_DISALLOWED_BITS) != 0 {
+        let mode = meta.permissions().mode() & MODE_BITS_MASK;
+        if !is_secure_file_mode(mode) {
             fs::set_permissions(path, Permissions::from_mode(FILE_MODE_OWNER_ONLY)).map_err(
                 |_| StoreError::InsecurePermissions {
                     path: path.to_path_buf(),
@@ -332,14 +422,17 @@ mod unix {
                 path: path.to_path_buf(),
                 source,
             })?;
-            if recheck.file_type().is_symlink() || !recheck.file_type().is_file() {
+            if recheck.file_type().is_symlink()
+                || !recheck.file_type().is_file()
+                || recheck.nlink() > 1
+            {
                 return Err(StoreError::UnsafePath {
                     path: path.to_path_buf(),
                     reason: "store file changed unexpectedly",
                 });
             }
-            let verified_mode = recheck.permissions().mode() & 0o7777;
-            if (verified_mode & FILE_DISALLOWED_BITS) != 0 {
+            let verified_mode = recheck.permissions().mode() & MODE_BITS_MASK;
+            if !is_secure_file_mode(verified_mode) {
                 return Err(StoreError::InsecurePermissions {
                     path: path.to_path_buf(),
                     mode: verified_mode,
@@ -353,59 +446,96 @@ mod unix {
 
 #[cfg(not(unix))]
 mod non_unix {
-    use std::fs;
+    use std::fs::{self, Metadata};
     use std::io::ErrorKind;
     use std::path::Path;
 
     use crate::StoreError;
     use crate::fs_security::{SQLITE_SIDECAR_SUFFIXES, sidecar_path};
 
-    pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            match fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(StoreError::UnsafePath {
-                            path: parent.to_path_buf(),
-                            reason: "symlinks are not permitted for store directories",
-                        });
-                    }
-                    if !meta.file_type().is_dir() {
-                        return Err(StoreError::UnsafePath {
-                            path: parent.to_path_buf(),
-                            reason: "store parent path is not a directory",
-                        });
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
-                }
-                Err(source) => {
-                    return Err(StoreError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    });
-                }
-            }
-        }
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-        reject_symlink_or_non_file(path)?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+    #[cfg(windows)]
+    fn is_reparse_point(meta: &Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    #[cfg(not(windows))]
+    fn is_reparse_point(_meta: &Metadata) -> bool {
+        false
+    }
+
+    fn validate_parent_dir(parent: &Path, meta: &Metadata) -> Result<(), StoreError> {
+        if meta.file_type().is_symlink() || is_reparse_point(meta) {
+            return Err(StoreError::UnsafePath {
+                path: parent.to_path_buf(),
+                reason: "symlinks and reparse points are not permitted for store directories",
+            });
+        }
+        if !meta.file_type().is_dir() {
+            return Err(StoreError::UnsafePath {
+                path: parent.to_path_buf(),
+                reason: "store parent path is not a directory",
+            });
         }
         Ok(())
     }
 
-    fn reject_symlink_or_non_file(path: &Path) -> Result<(), StoreError> {
+    pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(StoreError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "database path must have a parent directory",
+            });
+        };
+
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => validate_parent_dir(parent, &meta)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+                let created_meta =
+                    fs::symlink_metadata(parent).map_err(|source| StoreError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+                validate_parent_dir(parent, &created_meta)?;
+            }
+            Err(source) => {
+                return Err(StoreError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        reject_unsafe_file(path)?;
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            reject_unsafe_file(&sidecar_path(path, suffix))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn harden_database_files(path: &Path) -> Result<(), StoreError> {
+        reject_unsafe_file(path)?;
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            reject_unsafe_file(&sidecar_path(path, suffix))?;
+        }
+        Ok(())
+    }
+
+    fn reject_unsafe_file(path: &Path) -> Result<(), StoreError> {
         match fs::symlink_metadata(path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                     return Err(StoreError::UnsafePath {
                         path: path.to_path_buf(),
-                        reason: "symlinks are not permitted for store files",
+                        reason: "symlinks and reparse points are not permitted for store files",
                     });
                 }
                 if !meta.file_type().is_file() {

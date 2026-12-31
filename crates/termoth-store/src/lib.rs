@@ -3,17 +3,23 @@
 //! Owner-only SQLite persistence with automatic secret redaction for Termoth.
 //!
 //! Security boundaries enforced by construction:
-//! - Unix parent directories are created/hardened to `0o700` and database plus
-//!   SQLite WAL/SHM sidecar files to `0o600`; symlinks and un-hardenable
-//!   permissive paths are refused fail-closed.
+//! - Database paths must be absolute (and on a local non-UNC disk on Windows).
+//! - Unix parent directories are created/hardened to exact `0o700` and database
+//!   plus SQLite WAL/SHM/journal sidecar files to exact `0o600` (disallowing
+//!   group/other/exec and `0o7000` special mode bits, symlinks, and hardlinks);
+//!   unsafe or un-hardenable paths are refused fail-closed.
 //! - Windows state defaults to user-local `%LOCALAPPDATA%\termoth\state.db`
-//!   (inheriting the current user's profile ACLs) with zero `unsafe` FFI.
-//! - Schema migrations run inside `BEGIN IMMEDIATE` transactions and refuse any
-//!   database with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` without
-//!   modifying the file.
+//!   (inheriting the current user's profile ACLs) and rejects symlinks and NTFS
+//!   reparse points / directory junctions in pure safe Rust (`#![forbid(unsafe_code)]`).
+//! - Connection safety enables `PRAGMA trusted_schema = OFF`,
+//!   `PRAGMA foreign_keys = ON`, and `PRAGMA secure_delete = ON`. Steady-state
+//!   opens at `CURRENT_SCHEMA_VERSION` avoid taking a write lock; migrations run
+//!   inside `BEGIN IMMEDIATE` transactions only when upgrading, and databases
+//!   with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` are refused fail-closed
+//!   without modifying the file.
 //! - [`Store`] owns a [`termoth_redact::Redactor`] and unconditionally redacts
-//!   command text, notification titles, and notification bodies before writing
-//!   to SQLite.
+//!   pane titles/cwds, command text/cwds, and notification sources/titles/bodies
+//!   before writing to SQLite.
 
 mod fs_security;
 mod migrations;
@@ -105,9 +111,17 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conn = Connection::open_with_flags(path, flags)?;
-        migrations::configure_and_migrate(&mut conn, true)?;
-        fs_security::harden_database_files(path)?;
+        let mut conn = match Connection::open_with_flags(path, flags) {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = fs_security::harden_database_files(path);
+                return Err(err.into());
+            }
+        };
+        let migrate_result = migrations::configure_and_migrate(&mut conn, true);
+        let harden_result = fs_security::harden_database_files(path);
+        migrate_result?;
+        harden_result?;
 
         Ok(Self {
             conn,

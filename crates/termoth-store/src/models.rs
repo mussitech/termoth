@@ -104,7 +104,12 @@ pub struct Workspace {
 }
 
 /// Persisted terminal pane record belonging to a [`Workspace`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`crate::Store::upsert_pane`] unconditionally passes `title` and `cwd`
+/// through `termoth-redact` before writing to SQLite. Raw `title` and `cwd`
+/// values are omitted from [`fmt::Debug`] output (only byte lengths are logged)
+/// so callers logging an unredacted [`Pane`] before persistence cannot leak secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pane {
     pub id: String,
     pub workspace_id: String,
@@ -118,11 +123,28 @@ pub struct Pane {
     pub closed_at_ms: Option<i64>,
 }
 
+impl fmt::Debug for Pane {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pane")
+            .field("id", &self.id)
+            .field("workspace_id", &self.workspace_id)
+            .field("title_len", &self.title.len())
+            .field("cwd_len", &self.cwd.len())
+            .field("shell", &self.shell)
+            .field("status", &self.status)
+            .field("exit_code", &self.exit_code)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field("closed_at_ms", &self.closed_at_ms)
+            .finish()
+    }
+}
+
 /// Unredacted input for recording a new command block metadata entry.
 ///
-/// [`crate::Store::insert_command_block`] unconditionally passes `command` through
-/// `termoth-redact` before writing to SQLite. Raw command text is also omitted
-/// from [`fmt::Debug`] output so structured logs never leak secrets.
+/// [`crate::Store::insert_command_block`] unconditionally passes `command` and
+/// `cwd` through `termoth-redact` before writing to SQLite. Raw command text and
+/// `cwd` are also omitted from [`fmt::Debug`] output so structured logs never leak secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewCommandBlock {
     pub pane_id: String,
@@ -138,7 +160,7 @@ impl fmt::Debug for NewCommandBlock {
         f.debug_struct("NewCommandBlock")
             .field("pane_id", &self.pane_id)
             .field("command_len", &self.command.len())
-            .field("cwd", &self.cwd)
+            .field("cwd_len", &self.cwd.len())
             .field("exit_code", &self.exit_code)
             .field("started_at_ms", &self.started_at_ms)
             .field("finished_at_ms", &self.finished_at_ms)
@@ -160,9 +182,9 @@ pub struct CommandBlock {
 
 /// Unredacted input for recording a new notification.
 ///
-/// [`crate::Store::insert_notification`] unconditionally passes `title` and `body`
-/// through `termoth-redact` before writing to SQLite. Raw text is also omitted from
-/// [`fmt::Debug`] output so structured logs never leak secrets.
+/// [`crate::Store::insert_notification`] unconditionally passes `source`, `title`,
+/// and `body` through `termoth-redact` before writing to SQLite. Raw text is also
+/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewNotification {
     pub pane_id: Option<String>,
@@ -177,7 +199,7 @@ impl fmt::Debug for NewNotification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewNotification")
             .field("pane_id", &self.pane_id)
-            .field("source", &self.source)
+            .field("source_len", &self.source.len())
             .field("severity", &self.severity)
             .field("title_len", &self.title.len())
             .field("body_len", &self.body.len())

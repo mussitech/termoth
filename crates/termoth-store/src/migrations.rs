@@ -83,25 +83,39 @@ CREATE INDEX IF NOT EXISTS idx_notifications_pane_id
 ///
 /// Checks `PRAGMA user_version` read-only before changing `journal_mode` so a
 /// database written by a newer Termoth release is rejected fail-closed without
-/// mutating even a single header byte.
+/// mutating even a single header byte. When the database is already at
+/// `CURRENT_SCHEMA_VERSION`, returns immediately without taking a
+/// `BEGIN IMMEDIATE` write lock.
 pub(crate) fn configure_and_migrate(
     conn: &mut Connection,
     file_backed: bool,
 ) -> Result<(), StoreError> {
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     let precheck_version = read_user_version(conn)?;
     validate_supported_version(precheck_version)?;
 
-    let journal_mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if file_backed && !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(StoreError::UnsupportedJournalMode {
-            actual: journal_mode,
-        });
+    conn.pragma_update(None, "secure_delete", "ON")?;
+
+    if file_backed {
+        let current_mode: String = conn.pragma_query_one(None, "journal_mode")?;
+        if !current_mode.eq_ignore_ascii_case("wal") {
+            let journal_mode: String =
+                conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                return Err(StoreError::UnsupportedJournalMode {
+                    actual: journal_mode,
+                });
+            }
+        }
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+    if precheck_version == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = read_user_version(&tx)?;
