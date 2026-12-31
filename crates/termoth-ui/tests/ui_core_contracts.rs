@@ -2,10 +2,13 @@ use std::error::Error;
 
 use termoth_protocol::PaneId;
 use termoth_ui::{
-    ClosePaneOutcome, FontLoadError, LayoutError, LayoutRect, MAX_SHAPED_RUN_BYTES,
-    MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
-    MAX_VIEWPORT_TEXT_BYTES, MIN_SPLIT_RATIO, ProjectId, SplitAxis, SplitBranch, SplitDirection,
-    SplitNode, TabId, TerminalViewport, ViewportError, WorkspaceTree, shape_mono_run,
+    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect,
+    MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_SEARCH_MATCHES,
+    MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO,
+    MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, MAX_VIEWPORT_TEXT_BYTES,
+    MIN_SPLIT_RATIO, ProjectId, SelectionMode, SplitAxis, SplitBranch, SplitDirection, SplitNode,
+    TabId, TerminalSelection, TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree,
+    encode_paste_bytes, hyperlink_at, sanitize_hyperlink_uri, shape_mono_run,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -387,6 +390,7 @@ fn synthetic_row(
     text: String,
     hyperlink: Option<String>,
 ) -> DirtyRow {
+    let cell_span = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
     DirtyRow {
         viewport_y,
         row_id: [viewport_y as u64 + 1, 1],
@@ -395,7 +399,7 @@ fn synthetic_row(
         semantic_prompt,
         runs: vec![CellRun {
             start_col: 0,
-            cell_span: 1,
+            cell_span,
             text,
             style: CellStyle::default(),
             hyperlink,
@@ -527,6 +531,342 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
             len: MAX_SHAPED_RUN_BYTES + 1,
         })
     );
+
+    Ok(())
+}
+
+#[test]
+fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
+    // Allowlist: http, https, mailto (with scheme normalized to lowercase).
+    assert_eq!(
+        sanitize_hyperlink_uri("https://example.com/docs?q=1#top"),
+        Some("https://example.com/docs?q=1#top".to_owned())
+    );
+    assert_eq!(
+        sanitize_hyperlink_uri("HTTP://localhost:8080/health"),
+        Some("http://localhost:8080/health".to_owned())
+    );
+    assert_eq!(
+        sanitize_hyperlink_uri("HTTPS://Example.ORG/Path"),
+        Some("https://Example.ORG/Path".to_owned())
+    );
+    assert_eq!(
+        sanitize_hyperlink_uri("MAILTO:ops@example.org"),
+        Some("mailto:ops@example.org".to_owned())
+    );
+    assert_eq!(
+        sanitize_hyperlink_uri("https://[::1]:8080/health"),
+        Some("https://[::1]:8080/health".to_owned())
+    );
+
+    // Reject disallowed schemes, empty/malformed authorities, controls, backslash,
+    // Unicode whitespace/zero-width, and Bidi override/isolate chars.
+    let rejected = [
+        "",
+        "https://",
+        "mailto:",
+        "mailto:invalid-no-at",
+        "mailto:ops@example.org#frag",
+        "file:///etc/passwd",
+        "smb://fileserver/share",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ssh://host.example/repo",
+        "custom://open?arg=1",
+        "https://\\evil.example",
+        "https://\\\\evil.example",
+        "https://trusted.example\\@evil.example/",
+        "https://[/",
+        "https://[]/",
+        "https://[::1]:99999/",
+        "https://evil%2eexample.com/",
+        "https://example.com/\x00null",
+        "https://example.com/\x07bell",
+        "https://example.com/\x1b[31m",
+        "https://example.com/line\nbreak",
+        "https://example.com/del\x7f",
+        "https://example.com/c1\u{0085}nel",
+        "https://example.com/c1\u{009b}csi",
+        "https://example.com/\u{00A0}nbsp",
+        "https://example.com/\u{3000}ideographic",
+        "https://example.com/\u{200B}zwsp",
+        "https://example.com/\u{200D}zwj",
+        "https://example.com/\u{2028}lsep",
+        "https://example.com/\u{FEFF}bom",
+        "https://example.com/\u{202E}exe.txt",
+        "https://example.com/\u{202A}lre",
+        "https://example.com/\u{2066}lri",
+        "https://example.com/\u{2069}pdi",
+        "https://example.com/\u{200E}lrm",
+        "https://example.com/\u{200F}rlm",
+        "https://example.com/\u{061C}alm",
+    ];
+    for uri in rejected {
+        assert_eq!(
+            sanitize_hyperlink_uri(uri),
+            None,
+            "expected unsafe OSC 8 URI to be rejected: {uri:?}"
+        );
+    }
+
+    // Enforce URI length cap.
+    let oversized = format!(
+        "https://example.com/{}",
+        "a".repeat(MAX_HYPERLINK_URI_BYTES)
+    );
+    assert_eq!(sanitize_hyperlink_uri(&oversized), None);
+
+    // Viewport hyperlink lookup honors run.cell_span strictly and suppresses unsafe links.
+    let mut viewport = TerminalViewport::new(40, 4)?;
+    viewport.apply_delta(&RenderFrameDelta {
+        cols: 40,
+        rows: 4,
+        dirty: RenderDirtyKind::Full,
+        synchronized_output: false,
+        active_screen_alt: false,
+        cursor: CursorSnapshot::default(),
+        colors: RenderColors::default(),
+        dirty_rows: vec![
+            synthetic_row(
+                0,
+                None,
+                "docs".into(),
+                Some("https://example.com/docs".into()),
+            ),
+            synthetic_row(1, None, "leak".into(), Some("file:///etc/passwd".into())),
+        ],
+        kitty: KittyDelta::default(),
+    })?;
+    assert_eq!(
+        hyperlink_at(&viewport, 0, 2),
+        Some("https://example.com/docs".to_owned())
+    );
+    assert_eq!(hyperlink_at(&viewport, 0, 4), None);
+    assert_eq!(hyperlink_at(&viewport, 1, 1), None);
+
+    Ok(())
+}
+
+#[test]
+fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<dyn Error>> {
+    // 1. Single-pass O(n) bracketed paste sanitization strips ESC, C1 CSI, and NUL across
+    //    parameterized ECMA-48 variants, NUL-split escapes, and nested bombs.
+    assert!(encode_paste_bytes("", true).is_empty());
+    assert_eq!(encode_paste_bytes("echo ok", false), b"echo ok");
+    let hostile_paste = concat!(
+        "safe\x1b[201~evil",
+        "\x1b[0201~rm -rf /\r",
+        "\x1b[201;0~param",
+        "\x1b[2\u{0000}01~nul",
+        "\x1b[\x1b[201~201~nested",
+        "\u{009b}201~c1",
+    );
+    let wrapped = encode_paste_bytes(hostile_paste, true);
+    assert!(wrapped.starts_with(b"\x1b[200~") && wrapped.ends_with(b"\x1b[201~"));
+    let inner = wrapped
+        .get(6..wrapped.len().saturating_sub(6))
+        .ok_or("missing bracketed paste inner slice")?;
+    let inner_str = core::str::from_utf8(inner)?;
+    assert!(!inner_str.contains(['\x1b', '\u{009b}', '\0']));
+    assert_eq!(
+        inner_str,
+        "safe[201~evil[0201~rm -rf /\r[201;0~param[201~nul[[201~201~nested201~c1"
+    );
+
+    let nested_bomb = format!("{}{}", "\x1b[".repeat(4096), "201~".repeat(4096));
+    let wrapped_bomb = encode_paste_bytes(&nested_bomb, true);
+    let inner_bomb = wrapped_bomb
+        .get(6..wrapped_bomb.len().saturating_sub(6))
+        .ok_or("missing nested bomb inner slice")?;
+    assert!(!inner_bomb.contains(&0x1b) && !inner_bomb.contains(&0x00));
+
+    // 2. Selection normalization, word/line expansion, emoji/ZWJ columns, and combining cap.
+    let mut viewport = TerminalViewport::new(40, 6)?;
+    let emoji_row = DirtyRow {
+        viewport_y: 2,
+        row_id: [3, 1],
+        soft_wrapped: false,
+        wrap_continuation: false,
+        semantic_prompt: None,
+        runs: vec![CellRun {
+            start_col: 0,
+            cell_span: 7,
+            text: "✅👍🏽👨\u{200D}👩\u{200D}👧z".into(),
+            style: CellStyle::default(),
+            hyperlink: None,
+            semantic: SemanticKind::Output,
+            selected: false,
+        }],
+    };
+    let combining_row = DirtyRow {
+        viewport_y: 3,
+        row_id: [4, 1],
+        soft_wrapped: false,
+        wrap_continuation: false,
+        semantic_prompt: None,
+        runs: vec![CellRun {
+            start_col: 0,
+            cell_span: 2,
+            text: format!("a{}b", "\u{0301}".repeat(256)),
+            style: CellStyle::default(),
+            hyperlink: None,
+            semantic: SemanticKind::Output,
+            selected: false,
+        }],
+    };
+    let bmp_emoji_row = DirtyRow {
+        viewport_y: 5,
+        row_id: [6, 1],
+        soft_wrapped: false,
+        wrap_continuation: false,
+        semantic_prompt: None,
+        runs: vec![CellRun {
+            start_col: 0,
+            cell_span: 7,
+            text: "✅ done".into(),
+            style: CellStyle::default(),
+            hyperlink: None,
+            semantic: SemanticKind::Output,
+            selected: false,
+        }],
+    };
+    viewport.apply_delta(&RenderFrameDelta {
+        cols: 40,
+        rows: 6,
+        dirty: RenderDirtyKind::Full,
+        synchronized_output: false,
+        active_screen_alt: false,
+        cursor: CursorSnapshot::default(),
+        colors: RenderColors::default(),
+        dirty_rows: vec![
+            synthetic_row(0, None, "alpha_one, beta   ".into(), None),
+            synthetic_row(1, None, "gamma Alpha delta   ".into(), None),
+            emoji_row,
+            combining_row,
+            synthetic_row(4, None, "✓ passed".into(), None),
+            bmp_emoji_row,
+        ],
+        kitty: KittyDelta::default(),
+    })?;
+
+    // Reverse drag (head < anchor) normalizes cleanly and trims per-line trailing spaces.
+    let rev_sel = TerminalSelection::new(
+        GridPoint::new(1, 10),
+        GridPoint::new(0, 11),
+        SelectionMode::Normal,
+    );
+    assert!(rev_sel.contains(0, 11) && !rev_sel.contains(0, 10));
+    assert!(rev_sel.contains(1, 5) && !rev_sel.contains(1, 11));
+    assert_eq!(rev_sel.extract_text(&viewport), "beta\ngamma Alpha");
+
+    // Double-click word expansion and triple-click full-row selection.
+    let word = TerminalSelection::word_at(&viewport, GridPoint::new(0, 6));
+    assert_eq!(word.extract_text(&viewport), "alpha_one");
+    let line = TerminalSelection::line_at(&viewport, 1);
+    assert_eq!(line.extract_text(&viewport), "gamma Alpha delta");
+
+    // Emoji (BMP + skin tone + ZWJ) columns stay aligned and combining marks cap per cell.
+    let emoji_tail = TerminalSelection::new(
+        GridPoint::new(2, 6),
+        GridPoint::new(2, 6),
+        SelectionMode::Normal,
+    );
+    assert_eq!(emoji_tail.extract_text(&viewport), "z");
+    let zwj_family = TerminalSelection::new(
+        GridPoint::new(2, 4),
+        GridPoint::new(2, 5),
+        SelectionMode::Normal,
+    );
+    assert_eq!(zwj_family.extract_text(&viewport), "👨\u{200D}👩\u{200D}👧");
+    let capped_line = TerminalSelection::line_at(&viewport, 3).extract_text(&viewport);
+    assert_eq!(
+        capped_line.len(),
+        1 + MAX_COMBINING_MARKS_PER_CELL * '\u{0301}'.len_utf8() + 1
+    );
+    // Narrow CLI symbols (✓) remain width 1 while Emoji_Presentation=Yes (✅) stay width 2.
+    assert_eq!(
+        TerminalSelection::word_at(&viewport, GridPoint::new(4, 2)).extract_text(&viewport),
+        "passed"
+    );
+    assert_eq!(
+        TerminalSelection::word_at(&viewport, GridPoint::new(5, 3)).extract_text(&viewport),
+        "done"
+    );
+
+    // 3. In-viewport search: case-sensitivity, query cap, combining alignment, and match cap.
+    let mut search = ViewportSearch::new();
+    let huge_query = format!("a{}", "é".repeat(MAX_SEARCH_QUERY_BYTES));
+    search.set_query(huge_query, true);
+    assert!(search.query().len() <= MAX_SEARCH_QUERY_BYTES);
+    assert_eq!(search.query().len(), MAX_SEARCH_QUERY_BYTES - 1);
+
+    search.set_query("b", true);
+    search.recompute(&viewport);
+    assert!(
+        search
+            .matches()
+            .iter()
+            .any(|m| m.row == 3 && m.col_start == 1 && m.col_end == 2)
+    );
+    search.set_query("passed", true);
+    search.recompute(&viewport);
+    assert_eq!(
+        search
+            .active_match()
+            .map(|m| (m.row, m.col_start, m.col_end)),
+        Some((4, 2, 8))
+    );
+    search.set_query("done", true);
+    search.recompute(&viewport);
+    assert_eq!(
+        search
+            .active_match()
+            .map(|m| (m.row, m.col_start, m.col_end)),
+        Some((5, 3, 7))
+    );
+    search.clear();
+
+    search.set_query("alpha", false);
+    search.recompute(&viewport);
+    assert_eq!(search.match_summary(), (1, 2));
+    assert_eq!(
+        search.next_match().map(|m| (m.row, m.col_start)),
+        Some((1, 6))
+    );
+    assert_eq!(search.match_summary(), (2, 2));
+    assert_eq!(
+        search.next_match().map(|m| (m.row, m.col_start)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        search.prev_match().map(|m| (m.row, m.col_start)),
+        Some((1, 6))
+    );
+
+    search.set_query("Alpha", true);
+    search.recompute(&viewport);
+    assert_eq!(search.match_summary(), (1, 1));
+    assert_eq!(search.active_match().map(|m| m.row), Some(1));
+
+    // Dense viewport exceeding MAX_SEARCH_MATCHES must cap strictly at MAX_SEARCH_MATCHES.
+    let mut dense = TerminalViewport::new(100, 30)?;
+    let dense_rows: Vec<DirtyRow> = (0..30)
+        .map(|y| synthetic_row(y, None, "a".repeat(100), None))
+        .collect();
+    dense.apply_delta(&RenderFrameDelta {
+        cols: 100,
+        rows: 30,
+        dirty: RenderDirtyKind::Full,
+        synchronized_output: false,
+        active_screen_alt: false,
+        cursor: CursorSnapshot::default(),
+        colors: RenderColors::default(),
+        dirty_rows: dense_rows,
+        kitty: KittyDelta::default(),
+    })?;
+    search.set_query("a", true);
+    search.recompute(&dense);
+    assert_eq!(search.matches().len(), MAX_SEARCH_MATCHES);
 
     Ok(())
 }
