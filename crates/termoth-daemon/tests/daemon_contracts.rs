@@ -325,6 +325,24 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     };
     client2.resize_pane(pane_id, pixel_only).await?;
 
+    // Attaching with `0x0` preserves the live pane dimensions without forcing a stale resize
+    // while still returning an authoritative Full snapshot.
+    let no_resize_attach = client2
+        .attach_pane(
+            pane_id,
+            TerminalSize {
+                cols: 0,
+                rows: 0,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        )
+        .await?;
+    assert_eq!(no_resize_attach.frame.dirty, RenderDirtyKind::Full);
+    assert_eq!(no_resize_attach.frame.cols, pixel_only.cols);
+    assert_eq!(no_resize_attach.frame.rows, pixel_only.rows);
+    assert_eq!(no_resize_attach.summary.size, pixel_only);
+
     // Cleanly close pane and verify it disappears from live pane listings.
     let _exit_code = client2.close_pane(pane_id, false).await?;
     let after_close = client2.list_panes().await?;

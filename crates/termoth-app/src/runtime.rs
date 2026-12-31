@@ -340,7 +340,7 @@ impl PendingResizes {
         immediate: bool,
         now: tokio::time::Instant,
     ) {
-        let deadline = if immediate {
+        let new_deadline = if immediate {
             now
         } else {
             now + RESIZE_DEBOUNCE
@@ -353,11 +353,20 @@ impl PendingResizes {
             let len = map.len();
             match map.entry(pane_id) {
                 BTreeEntry::Occupied(mut occupied) => {
-                    occupied.insert(PendingResizeEntry { size, deadline });
+                    let existing = occupied.get_mut();
+                    existing.size = size;
+                    existing.deadline = if existing.deadline <= now {
+                        existing.deadline.min(new_deadline)
+                    } else {
+                        new_deadline
+                    };
                 }
                 BTreeEntry::Vacant(vacant) => {
                     if len < MAX_PENDING_RESIZES {
-                        vacant.insert(PendingResizeEntry { size, deadline });
+                        vacant.insert(PendingResizeEntry {
+                            size,
+                            deadline: new_deadline,
+                        });
                     }
                 }
             }
@@ -1520,6 +1529,16 @@ mod tests {
 
         let (ready, next) = resizes.take_ready_at(t2 + RESIZE_DEBOUNCE);
         assert_eq!(ready, vec![(PaneId(1), settled), (PaneId(3), initial)]);
+        assert_eq!(next, None);
+
+        // An un-flushed immediate resize preserves its immediate deadline when a debounced
+        // animated resize arrives right behind it instead of being postponed by RESIZE_DEBOUNCE.
+        let t3 = t2 + RESIZE_DEBOUNCE + Duration::from_millis(10);
+        resizes.record_at(PaneId(4), initial, true, t3);
+        let t4 = t3 + Duration::from_millis(5);
+        resizes.record_at(PaneId(4), settled, false, t4);
+        let (ready, next) = resizes.take_ready_at(t4);
+        assert_eq!(ready, vec![(PaneId(4), settled)]);
         assert_eq!(next, None);
     }
 }

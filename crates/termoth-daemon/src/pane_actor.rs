@@ -8,7 +8,7 @@ use termoth_protocol::{
     DaemonMessage, HookEventNotice, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
     RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
 };
-use termoth_pty::{PtyConfig, PtySession, PtySize, PtyWriter};
+use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
 use termoth_store::{
     NewNotification, NotificationSeverity, Pane as StorePane, PaneStatus as StorePaneStatus,
@@ -16,7 +16,7 @@ use termoth_store::{
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
     KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind,
-    RenderFrameDelta, SemanticEventKind, VtEffect, VtEngine,
+    RenderFrameDelta, SemanticEventKind, VtEffect, VtEngine, VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -964,10 +964,7 @@ impl PaneActor {
             PaneCmd::Resize { size, reply } => {
                 let batch = coalesce_queued_resizes(&mut self.cmd_rx, size, reply);
                 let res = self.handle_resize(batch.latest_size);
-                for superseded in batch.superseded_replies {
-                    let _ = superseded.send(Ok(()));
-                }
-                let _ = batch.latest_reply.send(res);
+                reply_coalesced_resizes(batch.superseded_replies, batch.latest_reply, res);
                 batch.deferred_cmd
             }
             PaneCmd::FrameAck { client_id, seq } => {
@@ -1107,6 +1104,7 @@ impl PaneActor {
             return Ok(false);
         }
         let grid_changed = size.cols != self.size.cols || size.rows != self.size.rows;
+        let prev_grid = terminal_size_to_grid_px(self.size);
         let grid = terminal_size_to_grid_px(size);
         let pty_size = PtySize {
             cols: size.cols,
@@ -1118,15 +1116,18 @@ impl PaneActor {
             pty_size.validate()?;
         }
         let effects = self.vt.resize(grid)?;
-        self.handle_vt_effects(&effects);
+        if grid_changed && let Err(err) = self.pty_writer.resize(pty_size) {
+            let _ = self.vt.resize(prev_grid);
+            return Err(err.into());
+        }
+        self.size = size;
         // `ghostty_terminal_resize` clears DEC 2026 synchronized output mode.
         self.sync_hold_deadline = None;
         self.has_vt_dirty = true;
         if grid_changed {
             self.force_full_next_render = true;
-            self.pty_writer.resize(pty_size)?;
         }
-        self.size = size;
+        self.handle_vt_effects(&effects);
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
         Ok(true)
@@ -1790,7 +1791,10 @@ fn coalesce_queued_resizes(
     let mut latest_reply = first_reply;
     let mut deferred_cmd = None;
 
-    while let Ok(next) = cmd_rx.try_recv() {
+    for _ in 0..CMD_QUEUE_CAPACITY {
+        let Ok(next) = cmd_rx.try_recv() else {
+            break;
+        };
         match next {
             PaneCmd::Resize {
                 size: next_size,
@@ -1812,6 +1816,99 @@ fn coalesce_queued_resizes(
         superseded_replies,
         latest_reply,
         deferred_cmd,
+    }
+}
+
+fn clone_resize_error(err: &DaemonError) -> DaemonError {
+    match err {
+        DaemonError::InvalidRequest(msg) => DaemonError::InvalidRequest(*msg),
+        DaemonError::LimitExceeded(msg) => DaemonError::LimitExceeded(*msg),
+        DaemonError::PaneNotFound(id) => DaemonError::PaneNotFound(*id),
+        DaemonError::ShuttingDown => DaemonError::ShuttingDown,
+        DaemonError::Disconnected => DaemonError::Disconnected,
+        DaemonError::InternalClosed => DaemonError::InternalClosed,
+        DaemonError::Remote { code, message } => DaemonError::Remote {
+            code: code.clone(),
+            message: message.clone(),
+        },
+        DaemonError::Pty(pty_err) => match pty_err {
+            PtyError::InvalidConfig(msg) => DaemonError::Pty(PtyError::InvalidConfig(msg.clone())),
+            PtyError::ResizeFailed { cols, rows, reason } => {
+                DaemonError::Pty(PtyError::ResizeFailed {
+                    cols: *cols,
+                    rows: *rows,
+                    reason: reason.clone(),
+                })
+            }
+            PtyError::Closed => DaemonError::Pty(PtyError::Closed),
+            PtyError::Io(io_err) => DaemonError::Pty(PtyError::Io(std::io::Error::new(
+                io_err.kind(),
+                io_err.to_string(),
+            ))),
+            _ => DaemonError::Remote {
+                code: "resize_failed".to_owned(),
+                message: err.to_string(),
+            },
+        },
+        DaemonError::Vt(vt_err) => match vt_err {
+            VtError::OutOfMemory { context } => {
+                DaemonError::Vt(VtError::OutOfMemory { context: *context })
+            }
+            VtError::InvalidValue { context } => {
+                DaemonError::Vt(VtError::InvalidValue { context: *context })
+            }
+            VtError::OutOfSpace { context } => {
+                DaemonError::Vt(VtError::OutOfSpace { context: *context })
+            }
+            VtError::NoValue { context } => DaemonError::Vt(VtError::NoValue { context: *context }),
+            VtError::IoError { context } => DaemonError::Vt(VtError::IoError { context: *context }),
+            VtError::LimitExceeded { context } => {
+                DaemonError::Vt(VtError::LimitExceeded { context: *context })
+            }
+            VtError::Rejected { context } => {
+                DaemonError::Vt(VtError::Rejected { context: *context })
+            }
+            VtError::Unsupported { context } => {
+                DaemonError::Vt(VtError::Unsupported { context: *context })
+            }
+            VtError::UnknownCode { context, code } => DaemonError::Vt(VtError::UnknownCode {
+                context: *context,
+                code: *code,
+            }),
+            VtError::ZeroDimension { cols, rows } => DaemonError::Vt(VtError::ZeroDimension {
+                cols: *cols,
+                rows: *rows,
+            }),
+            _ => DaemonError::Remote {
+                code: "resize_failed".to_owned(),
+                message: err.to_string(),
+            },
+        },
+        other => DaemonError::Remote {
+            code: "resize_failed".to_owned(),
+            message: other.to_string(),
+        },
+    }
+}
+
+fn reply_coalesced_resizes(
+    superseded_replies: Vec<oneshot::Sender<Result<(), DaemonError>>>,
+    latest_reply: oneshot::Sender<Result<(), DaemonError>>,
+    res: Result<(), DaemonError>,
+) {
+    match res {
+        Ok(()) => {
+            for superseded in superseded_replies {
+                let _ = superseded.send(Ok(()));
+            }
+            let _ = latest_reply.send(Ok(()));
+        }
+        Err(err) => {
+            for superseded in superseded_replies {
+                let _ = superseded.send(Err(clone_resize_error(&err)));
+            }
+            let _ = latest_reply.send(Err(err));
+        }
     }
 }
 
@@ -1887,12 +1984,47 @@ mod tests {
             Some(PaneCmd::GetSummary { .. })
         ));
 
-        for reply in batch.superseded_replies {
-            let _ = reply.send(Ok(()));
+        reply_coalesced_resizes(
+            batch.superseded_replies,
+            batch.latest_reply,
+            Err(DaemonError::Pty(PtyError::ResizeFailed {
+                cols: size_c.cols,
+                rows: size_c.rows,
+                reason: "ioctl failed".to_owned(),
+            })),
+        );
+        for rx_item in [&mut rx_a, &mut rx_b, &mut rx_c] {
+            let err = rx_item
+                .try_recv()
+                .ok()
+                .and_then(Result::err)
+                .map(|e| e.to_string());
+            assert!(
+                err.as_deref()
+                    .is_some_and(|msg| msg.contains("ioctl failed")),
+                "expected propagated resize error, got {err:?}"
+            );
         }
-        let _ = batch.latest_reply.send(Ok(()));
-        assert!(matches!(rx_a.try_recv(), Ok(Ok(()))));
-        assert!(matches!(rx_b.try_recv(), Ok(Ok(()))));
-        assert!(matches!(rx_c.try_recv(), Ok(Ok(()))));
+
+        // Coalescing must be strictly bounded to CMD_QUEUE_CAPACITY iterations.
+        let (bounded_tx, mut bounded_rx) = mpsc::channel(CMD_QUEUE_CAPACITY + 2);
+        let (first_tx, mut first_rx) = oneshot::channel();
+        for _ in 0..=CMD_QUEUE_CAPACITY {
+            let (tx_item, _rx_item) = oneshot::channel();
+            assert!(
+                bounded_tx
+                    .try_send(PaneCmd::Resize {
+                        size: size_b,
+                        reply: tx_item
+                    })
+                    .is_ok()
+            );
+        }
+        let bounded = coalesce_queued_resizes(&mut bounded_rx, size_a, first_tx);
+        assert_eq!(bounded.superseded_replies.len(), CMD_QUEUE_CAPACITY);
+        assert!(bounded.deferred_cmd.is_none());
+        assert!(bounded_rx.try_recv().is_ok());
+        reply_coalesced_resizes(bounded.superseded_replies, bounded.latest_reply, Ok(()));
+        assert!(matches!(first_rx.try_recv(), Ok(Ok(()))));
     }
 }
