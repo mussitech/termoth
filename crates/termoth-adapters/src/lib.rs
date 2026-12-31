@@ -24,6 +24,7 @@ pub mod traits;
 pub mod work_state;
 
 pub use agents::{AgyAdapter, ClaudeAdapter, CodexAdapter, MAX_JSONL_LINE_BYTES, builtin_adapters};
+pub use fs_guard::validate_real_directory;
 pub use mthop::{
     MTHOP_SCHEMA_VERSION, MthopBridge, MthopSnapshot, MthopWalWatcher, MthopWatchSignal,
     default_mthop_db_path,

@@ -6,10 +6,12 @@ use sha2::{Digest, Sha256};
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     MAX_APPROVAL_TIMEOUT_MS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
-    PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary, SHA256_HEX_LEN,
-    SubmitApprovalRequest,
+    PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary, SubmitApprovalRequest,
+    decode_sha256_hex, encode_sha256_hex,
 };
-use termoth_redact::{Redactor, RiskClassifier, RiskLevel};
+use termoth_redact::{
+    Redactor, RiskAssessment, RiskClassifier, RiskLevel, strip_terminal_escapes_and_invisibles,
+};
 
 use crate::TimelineError;
 use crate::model::{redact_event_text, truncate_utf8};
@@ -39,17 +41,26 @@ pub fn compute_payload_sha256(payload: &[u8]) -> [u8; 32] {
 /// Formats a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
 #[must_use]
 pub fn encode_payload_sha256_hex(digest: &[u8; 32]) -> String {
-    hex::encode(digest)
+    encode_sha256_hex(digest)
 }
 
 /// Parses a 64-character hexadecimal SHA-256 digest string into a 32-byte array.
 pub fn decode_payload_sha256_hex(hex_str: &str) -> Result<[u8; 32], TimelineError> {
-    if hex_str.len() != SHA256_HEX_LEN {
-        return Err(TimelineError::InvalidSha256Hex);
+    decode_sha256_hex(hex_str).map_err(|_| TimelineError::InvalidSha256Hex)
+}
+
+fn classify_command_defensive(classifier: &RiskClassifier, raw: &str) -> RiskAssessment {
+    let raw_assessment = classifier.classify_command(raw);
+    let stripped = strip_terminal_escapes_and_invisibles(raw, false);
+    if stripped == raw {
+        return raw_assessment;
     }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(hex_str, &mut out).map_err(|_| TimelineError::InvalidSha256Hex)?;
-    Ok(out)
+    let stripped_assessment = classifier.classify_command(&stripped);
+    if stripped_assessment.level > raw_assessment.level {
+        stripped_assessment
+    } else {
+        raw_assessment
+    }
 }
 
 /// Constant-time equality comparison for 32-byte SHA-256 digests.
@@ -160,6 +171,55 @@ impl fmt::Debug for PendingApproval {
             .field("created_at_ms", &self.created_at_ms)
             .field("deadline_ms", &self.deadline_ms)
             .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Pre-classified and pre-redacted approval payload produced outside any broker mutex lock
+/// via [`ApprovalBrokerState::prepare_submission`].
+///
+/// Free-form text and digest bytes are redacted in [`fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedApproval {
+    pane_id: Option<PaneId>,
+    agent_kind: String,
+    hook_event: String,
+    summary: String,
+    redacted_command: String,
+    payload_sha256: [u8; 32],
+    caller_risk_level: ApprovalRiskLevel,
+    risk_level: ApprovalRiskLevel,
+    reason: String,
+    timeout_ms: u64,
+}
+
+impl PreparedApproval {
+    /// Returns the sanitized `agent_kind` tag.
+    #[must_use]
+    pub fn agent_kind(&self) -> &str {
+        &self.agent_kind
+    }
+
+    /// Returns the sanitized `hook_event` tag.
+    #[must_use]
+    pub fn hook_event(&self) -> &str {
+        &self.hook_event
+    }
+}
+
+impl fmt::Debug for PreparedApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedApproval")
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_event_len", &self.hook_event.len())
+            .field("summary_len", &self.summary.len())
+            .field("redacted_command_len", &self.redacted_command.len())
+            .field("payload_sha256_len", &self.payload_sha256.len())
+            .field("caller_risk_level", &self.caller_risk_level)
+            .field("risk_level", &self.risk_level)
+            .field("reason_len", &self.reason.len())
+            .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
 }
@@ -303,12 +363,68 @@ impl ApprovalBrokerState {
         self.entries.get(&approval_id)
     }
 
-    /// Validates bounds, redacts all free-form text, enforces monotonic risk escalation via
-    /// [`RiskClassifier::classify_command`], allocates a monotonic non-zero [`ApprovalId`],
-    /// and registers a new [`PendingApproval`].
-    pub fn submit(
-        &mut self,
+    /// Runs defensive command risk classification (taking `max(raw, escape/invisible-stripped)`)
+    /// and unified multi-pass secret redaction/sanitization outside any broker mutex lock.
+    #[must_use]
+    pub fn prepare_submission(
+        redactor: &Redactor,
+        risk_classifier: &RiskClassifier,
         request: &SubmitApprovalRequest,
+    ) -> PreparedApproval {
+        // Classify risk BEFORE redaction (over both raw and escape/invisible-stripped views)
+        // so neither secret placeholders nor ZWSP/soft-hyphen/ANSI splits can downgrade a
+        // destructive command.
+        let assessment = classify_command_defensive(risk_classifier, &request.redacted_command);
+        let classifier_risk = map_risk_level(assessment.level);
+        let risk_level = request.risk_level.max(classifier_risk);
+
+        let agent_kind =
+            redactor.redact_and_sanitize(&request.agent_kind, true, MAX_PROTOCOL_TAG_BYTES);
+        let hook_event =
+            redactor.redact_and_sanitize(&request.hook_event, true, MAX_PROTOCOL_TAG_BYTES);
+        let summary =
+            redactor.redact_and_sanitize(&request.summary, false, MAX_PROTOCOL_TEXT_BYTES);
+        let redacted_command =
+            redactor.redact_and_sanitize(&request.redacted_command, false, MAX_PROTOCOL_TEXT_BYTES);
+        let caller_reason =
+            redactor.redact_and_sanitize(&request.reason, false, MAX_PROTOCOL_TEXT_BYTES);
+
+        let reason = match assessment.primary_reason() {
+            Some(classifier_reason) if classifier_risk > request.risk_level => {
+                if caller_reason.is_empty() {
+                    truncate_utf8(classifier_reason, MAX_PROTOCOL_TEXT_BYTES).to_owned()
+                } else {
+                    let combined = format!("{classifier_reason} ({caller_reason})");
+                    redactor.redact_and_sanitize(&combined, false, MAX_PROTOCOL_TEXT_BYTES)
+                }
+            }
+            Some(classifier_reason) if caller_reason.is_empty() => {
+                truncate_utf8(classifier_reason, MAX_PROTOCOL_TEXT_BYTES).to_owned()
+            }
+            _ => caller_reason,
+        };
+
+        let timeout_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
+
+        PreparedApproval {
+            pane_id: request.pane_id,
+            agent_kind,
+            hook_event,
+            summary,
+            redacted_command,
+            payload_sha256: request.payload_sha256,
+            caller_risk_level: request.risk_level,
+            risk_level,
+            reason,
+            timeout_ms,
+        }
+    }
+
+    /// Registers a [`PreparedApproval`] without performing any regex scanning or risk
+    /// classification under the caller's lock.
+    pub fn submit_prepared(
+        &mut self,
+        prepared: PreparedApproval,
         now_ms: u64,
     ) -> Result<(ApprovalId, ApprovalRequest), TimelineError> {
         if self.pending_count >= self.max_pending {
@@ -322,78 +438,39 @@ impl ApprovalBrokerState {
             .checked_add(1)
             .ok_or(TimelineError::ApprovalIdExhausted)?;
 
-        // Classify risk BEFORE redaction so secret placeholders cannot obscure destructive
-        // command tokens, and take max(caller_risk, classifier_risk) so callers can never
-        // downgrade a Critical command to Normal.
-        let assessment = self
-            .risk_classifier
-            .classify_command(&request.redacted_command);
-        let classifier_risk = map_risk_level(assessment.level);
-        let risk_level = request.risk_level.max(classifier_risk);
-
-        let (agent_kind, _) =
-            redact_event_text(&self.redactor, &request.agent_kind, MAX_PROTOCOL_TAG_BYTES);
-        let (hook_event, _) =
-            redact_event_text(&self.redactor, &request.hook_event, MAX_PROTOCOL_TAG_BYTES);
-        let (summary, _) =
-            redact_event_text(&self.redactor, &request.summary, MAX_PROTOCOL_TEXT_BYTES);
-        let (redacted_command, _) = redact_event_text(
-            &self.redactor,
-            &request.redacted_command,
-            MAX_PROTOCOL_TEXT_BYTES,
-        );
-        let (caller_reason, _) =
-            redact_event_text(&self.redactor, &request.reason, MAX_PROTOCOL_TEXT_BYTES);
-
-        let reason = match assessment.primary_reason() {
-            Some(classifier_reason) if classifier_risk > request.risk_level => {
-                if caller_reason.is_empty() {
-                    truncate_utf8(classifier_reason, MAX_PROTOCOL_TEXT_BYTES).to_owned()
-                } else {
-                    let combined = format!("{classifier_reason} ({caller_reason})");
-                    truncate_utf8(&combined, MAX_PROTOCOL_TEXT_BYTES).to_owned()
-                }
-            }
-            Some(classifier_reason) if caller_reason.is_empty() => {
-                truncate_utf8(classifier_reason, MAX_PROTOCOL_TEXT_BYTES).to_owned()
-            }
-            _ => caller_reason,
-        };
-
-        let timeout_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
-        let deadline_ms = now_ms.saturating_add(timeout_ms);
+        let deadline_ms = now_ms.saturating_add(prepared.timeout_ms);
         let approval_id = ApprovalId(raw_id);
         self.next_approval_id = next_id;
 
-        if classifier_risk > request.risk_level {
+        if prepared.risk_level > prepared.caller_risk_level {
             tracing::warn!(
                 approval_id = %approval_id,
-                caller_risk = ?request.risk_level,
-                escalated_risk = ?risk_level,
+                caller_risk = ?prepared.caller_risk_level,
+                escalated_risk = ?prepared.risk_level,
                 "escalated approval risk level based on command classifier"
             );
         }
 
         let wire_request = ApprovalRequest {
             approval_id,
-            pane_id: request.pane_id.unwrap_or(UNBOUND_PANE_ID),
-            summary: summary.clone(),
-            redacted_command: redacted_command.clone(),
-            payload_sha256: request.payload_sha256,
-            risk_level,
-            reason: reason.clone(),
+            pane_id: prepared.pane_id.unwrap_or(UNBOUND_PANE_ID),
+            summary: prepared.summary.clone(),
+            redacted_command: prepared.redacted_command.clone(),
+            payload_sha256: prepared.payload_sha256,
+            risk_level: prepared.risk_level,
+            reason: prepared.reason.clone(),
         };
 
         let pending = PendingApproval {
             approval_id,
-            pane_id: request.pane_id,
-            agent_kind,
-            hook_event,
-            summary,
-            redacted_command,
-            payload_sha256: request.payload_sha256,
-            risk_level,
-            reason,
+            pane_id: prepared.pane_id,
+            agent_kind: prepared.agent_kind,
+            hook_event: prepared.hook_event,
+            summary: prepared.summary,
+            redacted_command: prepared.redacted_command,
+            payload_sha256: prepared.payload_sha256,
+            risk_level: prepared.risk_level,
+            reason: prepared.reason,
             created_at_ms: now_ms,
             deadline_ms,
             state: ApprovalState::Pending,
@@ -403,6 +480,67 @@ impl ApprovalBrokerState {
         self.pending_count = self.pending_count.saturating_add(1);
 
         Ok((approval_id, wire_request))
+    }
+
+    /// Validates bounds, redacts all free-form text, enforces monotonic risk escalation via
+    /// [`RiskClassifier::classify_command`], allocates a monotonic non-zero [`ApprovalId`],
+    /// and registers a new [`PendingApproval`].
+    pub fn submit(
+        &mut self,
+        request: &SubmitApprovalRequest,
+        now_ms: u64,
+    ) -> Result<(ApprovalId, ApprovalRequest), TimelineError> {
+        let prepared = Self::prepare_submission(&self.redactor, &self.risk_classifier, request);
+        self.submit_prepared(prepared, now_ms)
+    }
+
+    /// Verifies that `approval_id` is currently [`ApprovalState::Pending`], has not expired at
+    /// `now_ms`, and matches `expected_payload_sha256` in constant time, **without** mutating state.
+    ///
+    /// Used by two-phase durable brokers to claim and commit SQLite CAS before transitioning
+    /// in-memory state.
+    pub fn check_pending_cas(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        now_ms: u64,
+    ) -> Result<&PendingApproval, CasRejectReason> {
+        let Some(entry) = self.entries.get(&approval_id) else {
+            return Err(CasRejectReason::NotFound);
+        };
+        if let ApprovalState::Resolved(existing) = &entry.state {
+            return Err(CasRejectReason::AlreadyResolved(existing.outcome));
+        }
+        if now_ms >= entry.deadline_ms {
+            return Err(CasRejectReason::Expired);
+        }
+        if !constant_time_eq_32(&expected_payload_sha256, &entry.payload_sha256) {
+            tracing::warn!(
+                approval_id = %approval_id,
+                "CAS approval resolution rejected: payload digest mismatch"
+            );
+            return Err(CasRejectReason::DigestMismatch);
+        }
+        Ok(entry)
+    }
+
+    /// Commits a pre-verified, already-persisted [`ApprovalResolution`] onto a currently
+    /// [`ApprovalState::Pending`] entry. Returns `true` if the transition occurred.
+    pub fn commit_resolved(
+        &mut self,
+        approval_id: ApprovalId,
+        resolution: ApprovalResolution,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&approval_id) else {
+            return false;
+        };
+        if !matches!(entry.state, ApprovalState::Pending) {
+            return false;
+        }
+        entry.state = ApprovalState::Resolved(resolution);
+        self.pending_count = self.pending_count.saturating_sub(1);
+        self.record_resolved(approval_id);
+        true
     }
 
     /// Resolves a pending approval using compare-and-swap verification on `expected_payload_sha256`.
@@ -590,7 +728,8 @@ impl ApprovalBrokerState {
                     entry.summary.clone()
                 } else {
                     let fallback = format!("{} ({})", entry.agent_kind, entry.hook_event);
-                    truncate_utf8(&fallback, MAX_PROTOCOL_TEXT_BYTES).to_owned()
+                    self.redactor
+                        .redact_and_sanitize(&fallback, true, MAX_PROTOCOL_TEXT_BYTES)
                 };
                 let detail_full = match (entry.redacted_command.is_empty(), entry.reason.is_empty())
                 {
@@ -599,7 +738,9 @@ impl ApprovalBrokerState {
                     (true, false) => entry.reason.clone(),
                     (true, true) => String::new(),
                 };
-                let detail = truncate_utf8(&detail_full, MAX_PROTOCOL_TEXT_BYTES).to_owned();
+                let detail =
+                    self.redactor
+                        .redact_and_sanitize(&detail_full, false, MAX_PROTOCOL_TEXT_BYTES);
 
                 PendingAskSummary {
                     ask_id: format!("approval-{}", entry.approval_id.0),

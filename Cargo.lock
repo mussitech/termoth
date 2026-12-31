@@ -6390,6 +6390,7 @@ dependencies = [
  "serde_json",
  "termoth-daemon",
  "termoth-protocol",
+ "termoth-redact",
  "tokio",
 ]
 

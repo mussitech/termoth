@@ -43,6 +43,59 @@ pub const MAX_MTHOP_PEERS: usize = 256;
 /// [`crate::MAX_FRAME_BYTES`] before payload allocation.
 pub const MAX_TIMELINE_EVENTS: usize = 1000;
 
+/// Maximum number of [`HookEventSummary`] entries requested or returned in a single [`DaemonMessage::HookEventsList`].
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_HOOK_EVENTS: usize = 5_000;
+
+const fn encode_hex_nibble(nibble: u8) -> char {
+    match nibble & 0x0f {
+        n @ 0..=9 => (b'0' + n) as char,
+        n => (b'a' + (n - 10)) as char,
+    }
+}
+
+const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Formats a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn encode_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(SHA256_HEX_LEN);
+    for &byte in digest {
+        out.push(encode_hex_nibble(byte >> 4));
+        out.push(encode_hex_nibble(byte));
+    }
+    out
+}
+
+/// Strictly parses a 64-character hexadecimal SHA-256 digest into `[u8; 32]` without panicking.
+pub fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32], crate::ProtocolError> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != SHA256_HEX_LEN {
+        return Err(crate::ProtocolError::InvalidSha256Hex);
+    }
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(crate::ProtocolError::InvalidSha256Hex);
+    }
+    let mut out = [0u8; 32];
+    for (dst, &[hi_byte, lo_byte]) in out.iter_mut().zip(pairs.iter()) {
+        let (Some(hi), Some(lo)) = (decode_hex_nibble(hi_byte), decode_hex_nibble(lo_byte)) else {
+            return Err(crate::ProtocolError::InvalidSha256Hex);
+        };
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
 /// Opaque unique identifier for a daemon-managed terminal pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
@@ -209,7 +262,9 @@ pub struct PaneStatusUpdate {
 ///
 /// The `payload_sha256` digest binds the displayed redacted preview to the exact
 /// underlying payload so [`ClientMessage::ResolveApproval`] can enforce compare-and-swap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Free-text and digest fields are redacted in [`fmt::Debug`] output (printing byte lengths
+/// only) so structured logs never leak prompt text or digests.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub approval_id: ApprovalId,
     pub pane_id: PaneId,
@@ -220,13 +275,75 @@ pub struct ApprovalRequest {
     pub reason: String,
 }
 
+impl fmt::Debug for ApprovalRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRequest")
+            .field("approval_id", &self.approval_id)
+            .field("pane_id", &self.pane_id)
+            .field("summary_len", &self.summary.len())
+            .field("redacted_command_len", &self.redacted_command.len())
+            .field("payload_sha256_len", &self.payload_sha256.len())
+            .field("risk_level", &self.risk_level)
+            .field("reason_len", &self.reason.len())
+            .finish()
+    }
+}
+
 /// External or shell-integration hook event emitted into a pane timeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Free-text fields (`hook_name`, `detail`) are redacted in [`fmt::Debug`] output (printing
+/// byte lengths only) so structured logs never leak hook payloads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookEventNotice {
     pub pane_id: PaneId,
     pub hook_name: String,
     pub detail: String,
     pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for HookEventNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookEventNotice")
+            .field("pane_id", &self.pane_id)
+            .field("hook_name_len", &self.hook_name.len())
+            .field("detail_len", &self.detail.len())
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+/// Redacted summary of a persisted external or shell hook execution event returned by
+/// [`DaemonMessage::HookEventsList`].
+///
+/// Free-text fields (`hook_name`, `agent_kind`, `detail`, `outcome`) are redacted in
+/// [`fmt::Debug`] output (printing byte lengths only) so structured logs never leak hook text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEventSummary {
+    pub hook_event_id: u64,
+    pub pane_id: Option<PaneId>,
+    pub hook_name: String,
+    pub agent_kind: String,
+    pub detail: String,
+    pub outcome: Option<String>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for HookEventSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookEventSummary")
+            .field("hook_event_id", &self.hook_event_id)
+            .field("pane_id", &self.pane_id)
+            .field("hook_name_len", &self.hook_name.len())
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("detail_len", &self.detail.len())
+            .field("outcome_len", &self.outcome.as_ref().map(String::len))
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
 }
 
 /// Terminal resolution state for an interactive approval request.
@@ -498,6 +615,10 @@ pub enum ClientMessage {
         decision: ApprovalDecision,
         reason: Option<String>,
     },
+    /// Query recent redacted hook execution events from `hook_events` (newest first).
+    ListHookEvents {
+        limit: Option<u32>,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -545,7 +666,10 @@ impl fmt::Debug for ClientMessage {
             } => f
                 .debug_struct("ResolveApproval")
                 .field("approval_id", approval_id)
-                .field("expected_payload_sha256", expected_payload_sha256)
+                .field(
+                    "expected_payload_sha256_len",
+                    &expected_payload_sha256.len(),
+                )
                 .field("decision", decision)
                 .finish(),
             Self::Ping => f.write_str("Ping"),
@@ -592,6 +716,10 @@ impl fmt::Debug for ClientMessage {
                 .field("decision", decision)
                 .field("reason_len", &reason.as_ref().map(String::len))
                 .finish(),
+            Self::ListHookEvents { limit } => f
+                .debug_struct("ListHookEvents")
+                .field("limit", limit)
+                .finish(),
         }
     }
 }
@@ -604,7 +732,8 @@ impl ClientMessage {
             Self::ResolveApproval { .. }
             | Self::ResolveApprovalWithReason { .. }
             | Self::EmitHookEvent(_)
-            | Self::SubmitApproval(_) => Lane::EventsHooks,
+            | Self::SubmitApproval(_)
+            | Self::ListHookEvents { .. } => Lane::EventsHooks,
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }
@@ -626,7 +755,11 @@ impl ClientMessage {
 }
 
 /// Messages emitted from the local Termoth daemon to a connected client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Free-text, byte-buffer, and digest fields are redacted in [`fmt::Debug`] output (printing
+/// byte or item lengths only) so structured logs never leak terminal output, approval payloads,
+/// hook details, or error messages.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonMessage {
     PaneSpawned {
         pane_id: PaneId,
@@ -697,6 +830,127 @@ pub enum DaemonMessage {
     TimelineList {
         events: Vec<TimelineEventSummary>,
     },
+    /// Reply to [`ClientMessage::ListHookEvents`].
+    HookEventsList {
+        events: Vec<HookEventSummary>,
+    },
+}
+
+impl fmt::Debug for DaemonMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PaneSpawned { pane_id } => f
+                .debug_struct("PaneSpawned")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::PaneAttached {
+                pane_id,
+                snapshot,
+                seq,
+            } => f
+                .debug_struct("PaneAttached")
+                .field("pane_id", pane_id)
+                .field("snapshot_len", &snapshot.len())
+                .field("seq", seq)
+                .finish(),
+            Self::PaneDetached { pane_id } => f
+                .debug_struct("PaneDetached")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::PaneClosed { pane_id, exit_code } => f
+                .debug_struct("PaneClosed")
+                .field("pane_id", pane_id)
+                .field("exit_code", exit_code)
+                .finish(),
+            Self::RenderDelta(delta) => f
+                .debug_struct("RenderDelta")
+                .field("pane_id", &delta.pane_id)
+                .field("seq", &delta.seq)
+                .field("dirty_rows_len", &delta.dirty_rows.len())
+                .field("encoded_cells_len", &delta.encoded_cells.len())
+                .finish(),
+            Self::PaneStatusUpdate(update) => f
+                .debug_struct("PaneStatusUpdate")
+                .field("pane_id", &update.pane_id)
+                .field("status", &update.status)
+                .field("title_len", &update.title.as_ref().map(String::len))
+                .field("cwd_len", &update.cwd.as_ref().map(String::len))
+                .field("last_exit_code", &update.last_exit_code)
+                .finish(),
+            Self::ApprovalRequest(req) => f.debug_tuple("ApprovalRequest").field(req).finish(),
+            Self::ApprovalResolved {
+                approval_id,
+                applied,
+                reason,
+            } => f
+                .debug_struct("ApprovalResolved")
+                .field("approval_id", approval_id)
+                .field("applied", applied)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
+            Self::HookEventNotice(notice) => {
+                f.debug_tuple("HookEventNotice").field(notice).finish()
+            }
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message_len", &message.len())
+                .finish(),
+            Self::Pong {
+                proto_major,
+                proto_minor,
+            } => f
+                .debug_struct("Pong")
+                .field("proto_major", proto_major)
+                .field("proto_minor", proto_minor)
+                .finish(),
+            Self::PaneList { panes } => f
+                .debug_struct("PaneList")
+                .field("panes_len", &panes.len())
+                .finish(),
+            Self::Ack => f.write_str("Ack"),
+            Self::KeyModeChanged {
+                pane_id,
+                encoded_key_mode,
+            } => f
+                .debug_struct("KeyModeChanged")
+                .field("pane_id", pane_id)
+                .field("encoded_key_mode_len", &encoded_key_mode.len())
+                .finish(),
+            Self::ShutdownAck => f.write_str("ShutdownAck"),
+            Self::PanePids { daemon_pid, panes } => f
+                .debug_struct("PanePids")
+                .field("daemon_pid", daemon_pid)
+                .field("panes_len", &panes.len())
+                .finish(),
+            Self::ApprovalSubmissionOutcome {
+                approval_id,
+                outcome,
+                reason,
+            } => f
+                .debug_struct("ApprovalSubmissionOutcome")
+                .field("approval_id", approval_id)
+                .field("outcome", outcome)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
+            Self::PendingAsksList { asks } => f
+                .debug_struct("PendingAsksList")
+                .field("asks_len", &asks.len())
+                .finish(),
+            Self::MthopPeersList { peers } => f
+                .debug_struct("MthopPeersList")
+                .field("peers_len", &peers.len())
+                .finish(),
+            Self::TimelineList { events } => f
+                .debug_struct("TimelineList")
+                .field("events_len", &events.len())
+                .finish(),
+            Self::HookEventsList { events } => f
+                .debug_struct("HookEventsList")
+                .field("events_len", &events.len())
+                .finish(),
+        }
+    }
 }
 
 impl DaemonMessage {
@@ -710,6 +964,7 @@ impl DaemonMessage {
             | Self::ApprovalResolved { .. }
             | Self::ApprovalSubmissionOutcome { .. }
             | Self::HookEventNotice(_)
+            | Self::HookEventsList { .. }
             | Self::KeyModeChanged { .. } => Lane::EventsHooks,
             Self::PaneSpawned { .. }
             | Self::PaneDetached { .. }
@@ -784,7 +1039,10 @@ impl fmt::Debug for CtlRequest {
             } => f
                 .debug_struct("ResolveApproval")
                 .field("approval_id", approval_id)
-                .field("expected_payload_sha256", expected_payload_sha256)
+                .field(
+                    "expected_payload_sha256_len",
+                    &expected_payload_sha256.len(),
+                )
                 .field("decision", decision)
                 .finish(),
             Self::EmitHookEvent(notice) => f

@@ -329,7 +329,11 @@ pub struct AttachedPane {
 }
 
 /// Asynchronous server-pushed event delivered by [`DaemonClient::recv_event`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Free-text fields, terminal cell buffers, and digests are redacted in [`fmt::Debug`] output
+/// (printing byte lengths or metadata only) so structured logs never leak terminal output or
+/// approval/hook payloads.
+#[derive(Clone, PartialEq, Eq)]
 pub enum DaemonEvent {
     RenderDelta {
         pane_id: PaneId,
@@ -356,6 +360,55 @@ pub enum DaemonEvent {
         code: String,
         message: String,
     },
+}
+
+impl fmt::Debug for DaemonEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RenderDelta { pane_id, seq, .. } => f
+                .debug_struct("RenderDelta")
+                .field("pane_id", pane_id)
+                .field("seq", seq)
+                .finish(),
+            Self::KeyModeChanged { pane_id, key_mode } => f
+                .debug_struct("KeyModeChanged")
+                .field("pane_id", pane_id)
+                .field("key_mode", key_mode)
+                .finish(),
+            Self::PaneStatusUpdate(update) => f
+                .debug_struct("PaneStatusUpdate")
+                .field("pane_id", &update.pane_id)
+                .field("status", &update.status)
+                .field("title_len", &update.title.as_ref().map(String::len))
+                .field("cwd_len", &update.cwd.as_ref().map(String::len))
+                .field("last_exit_code", &update.last_exit_code)
+                .finish(),
+            Self::PaneClosed { pane_id, exit_code } => f
+                .debug_struct("PaneClosed")
+                .field("pane_id", pane_id)
+                .field("exit_code", exit_code)
+                .finish(),
+            Self::ApprovalRequest(req) => f.debug_tuple("ApprovalRequest").field(req).finish(),
+            Self::ApprovalResolved {
+                approval_id,
+                applied,
+                reason,
+            } => f
+                .debug_struct("ApprovalResolved")
+                .field("approval_id", approval_id)
+                .field("applied", applied)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
+            Self::HookEventNotice(notice) => {
+                f.debug_tuple("HookEventNotice").field(notice).finish()
+            }
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message_len", &message.len())
+                .finish(),
+        }
+    }
 }
 
 /// Encodes a [`PaneSnapshotPayload`] into compact binary bytes for `DaemonMessage::PaneAttached`.

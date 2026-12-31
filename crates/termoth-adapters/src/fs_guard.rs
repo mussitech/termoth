@@ -212,6 +212,15 @@ pub(crate) fn validate_real_dir_not_symlink(dir: &Path) -> Result<Metadata, Adap
     Ok(meta)
 }
 
+/// Validates that `dir` is an absolute local path resolving to a real non-symlink directory
+/// (rejecting `..` traversal, control characters, UNC/device paths, Unix symlinks, and
+/// Windows NTFS reparse points).
+pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
+    validate_absolute_local_dir_path(dir)?;
+    let _ = validate_real_dir_not_symlink(dir)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnixFileIdentity {

@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,11 +11,12 @@ use termoth_daemon::{
     StoreConfig, default_ipc_endpoint, init_tracing, wait_for_termination_signal,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRiskLevel, MAX_TIMELINE_EVENTS, MthopPeerStatus,
+    ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
     MthopPeerSummary, PaneId, PaneStatus, PaneSummary, PendingAskPriority, PendingAskSource,
     PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary,
+    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
+use termoth_redact::strip_terminal_escapes_and_invisibles;
 use tokio::sync::oneshot;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -233,15 +233,6 @@ fn parse_approval_id(raw: &str) -> Result<ApprovalId, String> {
     Ok(ApprovalId(id))
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Strictly parses a 64-character hexadecimal SHA-256 digest into `[u8; 32]` without panicking.
 fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
     let bytes = raw.as_bytes();
@@ -252,31 +243,13 @@ fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
         ));
     }
 
-    let mut out = [0u8; 32];
-    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let Some(&hi_byte) = pair.first() else {
-            return Err("invalid --sha256 hexadecimal encoding".to_owned());
-        };
-        let Some(&lo_byte) = pair.get(1) else {
-            return Err("invalid --sha256 hexadecimal encoding".to_owned());
-        };
-        let (Some(hi), Some(lo)) = (decode_hex_nibble(hi_byte), decode_hex_nibble(lo_byte)) else {
-            return Err(
-                "invalid --sha256: contains non-hexadecimal character (expected 0-9, a-f, A-F)"
-                    .to_owned(),
-            );
-        };
-        *dst = (hi << 4) | lo;
-    }
-    Ok(out)
+    decode_sha256_hex(raw).map_err(|_| {
+        "invalid --sha256: contains non-hexadecimal character (expected 0-9, a-f, A-F)".to_owned()
+    })
 }
 
 fn format_sha256_hex(digest: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(SHA256_HEX_LEN);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    encode_sha256_hex(digest)
 }
 
 fn main() -> ExitCode {
@@ -292,7 +265,10 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("termoth: failed to initialize async runtime: {err}");
+            eprintln!(
+                "termoth: failed to initialize async runtime: {}",
+                sanitize_terminal_text(&err.to_string())
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -300,7 +276,7 @@ fn main() -> ExitCode {
     match runtime.block_on(dispatch(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("termoth: {err}");
+            eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -388,7 +364,7 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
                     label: ack.approval_id.to_string(),
                     decision: "approve",
                     applied: ack.applied,
-                    reason: ack.reason,
+                    reason: ack.reason.as_deref().map(sanitize_json_text),
                 })?;
             } else {
                 println!("approved {}", ack.approval_id);
@@ -409,7 +385,7 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
                     label: ack.approval_id.to_string(),
                     decision: "deny",
                     applied: ack.applied,
-                    reason: ack.reason,
+                    reason: ack.reason.as_deref().map(sanitize_json_text),
                 })?;
             } else {
                 match ack.reason.as_deref() {
@@ -432,27 +408,10 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
 async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
     let endpoint = resolve_endpoint(args.socket.as_deref())?;
     let client = DaemonClient::connect(&endpoint).await?;
-
-    let capped_limit = usize::try_from(args.limit)
-        .unwrap_or(MAX_TIMELINE_EVENTS)
-        .min(MAX_TIMELINE_EVENTS);
-    let events = if capped_limit == 0 {
-        Vec::new()
-    } else {
-        let fetch_limit = u32::try_from(MAX_TIMELINE_EVENTS).unwrap_or(1_000);
-        let all = client.list_timeline(None, fetch_limit).await?;
-        let mut hooks: Vec<TimelineEventSummary> =
-            all.into_iter().filter(|ev| ev.kind == "hook").collect();
-        if hooks.len() > capped_limit {
-            let drop_count = hooks.len() - capped_limit;
-            hooks.drain(..drop_count);
-        }
-        hooks
-    };
+    let events = client.list_hook_events(Some(args.limit)).await?;
 
     if args.json {
-        let rows: Vec<TimelineEventJson> =
-            events.into_iter().map(TimelineEventJson::from).collect();
+        let rows: Vec<HookEventJson> = events.into_iter().map(HookEventJson::from).collect();
         print_json(&rows)?;
     } else if events.is_empty() {
         println!("no hook events");
@@ -461,12 +420,18 @@ async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
             let pane = ev
                 .pane_id
                 .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let outcome = ev
+                .outcome
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
             println!(
-                "{}\t{pane}\t{}\t{}\t{}",
-                ev.timestamp_ms,
-                format_actor(ev.actor),
-                sanitize_terminal_text(&ev.event_id),
-                sanitize_terminal_text(&ev.summary),
+                "{}\t{pane}\t{}\t{}\t{outcome}\t{}",
+                ev.created_at_ms,
+                sanitize_terminal_text(&ev.agent_kind),
+                sanitize_terminal_text(&ev.hook_name),
+                sanitize_terminal_text(&ev.detail),
             );
         }
     }
@@ -734,31 +699,18 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
     Ok(buf)
 }
 
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-    )
+/// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
+/// default-ignorable invisibles and collapses line breaks/tabs to spaces so untrusted text
+/// cannot inject escape sequences or forge columns in human CLI output or stderr.
+fn sanitize_terminal_text(input: &str) -> String {
+    strip_terminal_escapes_and_invisibles(input, true)
 }
 
-/// Replaces C0 (`U+0000..=U+001F`, `U+007F`), C1 (`U+0080..=U+009F`), and Unicode BiDi format
-/// characters with `?` so untrusted titles, commands, peer names, or paths cannot inject escape
-/// sequences or spoof table columns in CLI output.
-fn sanitize_terminal_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| {
-            if ch.is_control() || is_bidi_format_char(ch) {
-                '?'
-            } else {
-                ch
-            }
-        })
-        .collect()
+/// Strips ANSI CSI/OSC escape sequences, C0/C1 controls (including raw C1 `U+009B`),
+/// Unicode BiDi overrides, and default-ignorable invisibles while preserving normalized `\n`
+/// for machine-readable `--json` string fields.
+fn sanitize_json_text(input: &str) -> String {
+    strip_terminal_escapes_and_invisibles(input, false)
 }
 
 #[derive(Serialize)]
@@ -778,8 +730,8 @@ impl From<PaneSummary> for PaneJson {
             pane_id: summary.pane_id.0,
             label: summary.pane_id.to_string(),
             status: format_status(summary.status),
-            title: summary.title,
-            cwd: summary.cwd,
+            title: summary.title.as_deref().map(sanitize_json_text),
+            cwd: summary.cwd.as_deref().map(sanitize_json_text),
             cols: summary.size.cols,
             rows: summary.size.rows,
         }
@@ -803,14 +755,14 @@ struct PendingAskJson {
 impl From<PendingAskSummary> for PendingAskJson {
     fn from(ask: PendingAskSummary) -> Self {
         Self {
-            ask_id: ask.ask_id,
+            ask_id: sanitize_json_text(&ask.ask_id),
             priority: format_priority(ask.priority),
             source: format_ask_source(ask.source),
             pane_id: ask.pane_id.map(|id| id.0),
             approval_id: ask.approval_id.map(|id| id.0),
             payload_sha256: ask.payload_sha256.as_ref().map(format_sha256_hex),
-            title: ask.title,
-            detail: ask.detail,
+            title: sanitize_json_text(&ask.title),
+            detail: sanitize_json_text(&ask.detail),
             risk_level: format_risk(ask.risk_level),
             created_at_ms: ask.created_at_ms,
         }
@@ -840,8 +792,8 @@ struct MthopPeerJson {
 impl From<MthopPeerSummary> for MthopPeerJson {
     fn from(peer: MthopPeerSummary) -> Self {
         Self {
-            name: peer.name,
-            agent: peer.agent,
+            name: sanitize_json_text(&peer.name),
+            agent: peer.agent.as_deref().map(sanitize_json_text),
             status: format_mthop_status(peer.status),
             pending_messages: peer.pending_messages,
             needs_reply_count: peer.needs_reply_count,
@@ -864,13 +816,42 @@ struct TimelineEventJson {
 impl From<TimelineEventSummary> for TimelineEventJson {
     fn from(ev: TimelineEventSummary) -> Self {
         Self {
-            event_id: ev.event_id,
+            event_id: sanitize_json_text(&ev.event_id),
             pane_id: ev.pane_id.map(|id| id.0),
             actor: format_actor(ev.actor),
-            kind: ev.kind,
-            summary: ev.summary,
+            kind: sanitize_json_text(&ev.kind),
+            summary: sanitize_json_text(&ev.summary),
             diff_origin: ev.diff_origin.map(format_diff_origin),
             timestamp_ms: ev.timestamp_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HookEventJson {
+    hook_event_id: u64,
+    pane_id: Option<u64>,
+    agent_kind: String,
+    hook_name: String,
+    detail: String,
+    outcome: Option<String>,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    created_at_ms: u64,
+}
+
+impl From<HookEventSummary> for HookEventJson {
+    fn from(ev: HookEventSummary) -> Self {
+        Self {
+            hook_event_id: ev.hook_event_id,
+            pane_id: ev.pane_id.map(|id| id.0),
+            agent_kind: sanitize_json_text(&ev.agent_kind),
+            hook_name: sanitize_json_text(&ev.hook_name),
+            detail: sanitize_json_text(&ev.detail),
+            outcome: ev.outcome.as_deref().map(sanitize_json_text),
+            exit_code: ev.exit_code,
+            duration_ms: ev.duration_ms,
+            created_at_ms: ev.created_at_ms,
         }
     }
 }
@@ -1064,6 +1045,23 @@ mod tests {
                 ..
             })
         ));
+
+        // JSON projections strip C1 (`U+009B`), ANSI CSI, BiDi overrides, and ZWSP invisibles.
+        let hook_json = HookEventJson::from(HookEventSummary {
+            hook_event_id: 7,
+            pane_id: Some(PaneId(1)),
+            hook_name: "claude:\u{009B}31mPostToolUse\u{200B}".to_owned(),
+            agent_kind: "\x1b[31mclaude\x1b[0m".to_owned(),
+            detail: "ok\u{202E}done\u{009B}0m".to_owned(),
+            outcome: Some("allow\u{200B}".to_owned()),
+            exit_code: Some(0),
+            duration_ms: Some(4),
+            created_at_ms: 1_767_158_400_000,
+        });
+        assert_eq!(hook_json.hook_name, "claude:PostToolUse");
+        assert_eq!(hook_json.agent_kind, "claude");
+        assert_eq!(hook_json.detail, "okdone");
+        assert_eq!(hook_json.outcome.as_deref(), Some("allow"));
 
         Ok(())
     }

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DaemonMessage, Envelope, HookEventNotice,
-    MthopPeerSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -566,6 +566,20 @@ impl DaemonClient {
         }
     }
 
+    /// Queries recent redacted hook execution events directly from SQLite `hook_events` (newest first).
+    pub async fn list_hook_events(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<HookEventSummary>, DaemonError> {
+        match self
+            .request(ClientMessage::ListHookEvents { limit })
+            .await?
+        {
+            DaemonMessage::HookEventsList { events } => Ok(events),
+            other => Err(unexpected_reply("HookEventsList", &other)),
+        }
+    }
+
     /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected or after
     /// [`Self::take_events`] has been called.
     pub async fn recv_event(&mut self) -> Option<DaemonEvent> {
@@ -626,7 +640,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::ApprovalSubmissionOutcome { .. }
         | DaemonMessage::PendingAsksList { .. }
         | DaemonMessage::MthopPeersList { .. }
-        | DaemonMessage::TimelineList { .. } => None,
+        | DaemonMessage::TimelineList { .. }
+        | DaemonMessage::HookEventsList { .. } => None,
     }
 }
 
@@ -652,6 +667,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::PendingAsksList { .. } => "PendingAsksList",
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
         DaemonMessage::TimelineList { .. } => "TimelineList",
+        DaemonMessage::HookEventsList { .. } => "HookEventsList",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

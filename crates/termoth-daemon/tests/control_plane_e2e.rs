@@ -363,7 +363,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
             deny_req.approval_id,
             expected_deny_digest,
             ApprovalDecision::Deny,
-            Some(format!("blocked token={fake_gh}")),
+            Some(format!("blocked gh={fake_gh}")),
         )
         .await?;
     assert!(deny_ack.applied);
@@ -386,14 +386,15 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     //    and redacted by the daemon itself.
     let downgraded_digest = compute_payload_sha256(b"downgraded-risk-payload");
     let submitter = DaemonClient::connect(&endpoint).await?;
+    let fake_aws_for_submit = fake_aws.clone();
     let submit_task = tokio::spawn(async move {
         submitter
             .submit_approval(SubmitApprovalRequest {
                 pane_id: None,
                 agent_kind: "claude".to_owned(),
                 hook_event: "PermissionRequest".to_owned(),
-                summary: format!("Run cleanup {fake_aws}"),
-                redacted_command: format!("rm -rf / && echo {fake_aws}"),
+                summary: format!("Run cleanup {fake_aws_for_submit}"),
+                redacted_command: format!("rm -rf / && echo {fake_aws_for_submit}"),
                 payload_sha256: downgraded_digest,
                 risk_level: ApprovalRiskLevel::Normal,
                 reason: "caller attempted downgrade".to_owned(),
@@ -591,7 +592,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
             rusqlite::params![
                 "alpha",
                 "beta",
-                format!("Confirm deploy token={fake_gh}"),
+                format!("Confirm deploy gh={fake_gh}"),
                 1_767_158_480_000_i64,
                 Some(1_767_158_500_000_i64),
             ],
@@ -695,8 +696,14 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
 
     client.shutdown().await?;
     drop(client);
-    let _ = tokio::time::timeout(Duration::from_secs(10), p1_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(10), p0_task).await;
+    let p1_outcome = tokio::time::timeout(Duration::from_secs(10), p1_task)
+        .await
+        .map_err(|_| "timed out awaiting p1 shutdown supersede")???;
+    assert_eq!(p1_outcome.outcome, ApprovalOutcome::Superseded);
+    let p0_outcome = tokio::time::timeout(Duration::from_secs(10), p0_task)
+        .await
+        .map_err(|_| "timed out awaiting p0 shutdown supersede")???;
+    assert_eq!(p0_outcome.outcome, ApprovalOutcome::Superseded);
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .map_err(|_| "timed out waiting for server shutdown")???;
@@ -989,6 +996,233 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
     assert_eq!(timeline_rows.len(), 1);
     assert!(!timeline_rows[0].body.contains(&fake_aws));
     assert!(!timeline_rows[0].body.contains(&fake_gh));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regression()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("reg")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let server = DaemonServer::bind(DaemonConfig::new(
+        endpoint.clone(),
+        StoreConfig::Path(db_path),
+    ))
+    .await?;
+    let (_tx, rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+    let mut observer = DaemonClient::connect(&endpoint).await?;
+    let mut events = observer
+        .take_events()
+        .ok_or("expected DaemonEventStream from observer")?;
+
+    // 1. Reject `pane_id: Some(PaneId(0))` and oversized (> 64 KiB) payloads cleanly before scan.
+    let valid_digest = compute_payload_sha256(b"bounds-check");
+    let pane0_res = observer
+        .submit_approval(SubmitApprovalRequest {
+            pane_id: Some(PaneId(0)),
+            agent_kind: "claude".to_owned(),
+            hook_event: "PermissionRequest".to_owned(),
+            summary: "bad pane".to_owned(),
+            redacted_command: "echo hi".to_owned(),
+            payload_sha256: valid_digest,
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: "test".to_owned(),
+            timeout_ms: 5_000,
+        })
+        .await;
+    assert!(
+        matches!(
+            pane0_res,
+            Err(DaemonError::Remote { ref code, .. }) if code == "invalid_request"
+        ),
+        "expected invalid_request for pane_id=Some(0), got {pane0_res:?}"
+    );
+
+    let oversized = "a".repeat(65 * 1024);
+    let oversized_submit = observer
+        .submit_approval(SubmitApprovalRequest {
+            pane_id: None,
+            agent_kind: "claude".to_owned(),
+            hook_event: "PermissionRequest".to_owned(),
+            summary: oversized.clone(),
+            redacted_command: "echo hi".to_owned(),
+            payload_sha256: valid_digest,
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: "test".to_owned(),
+            timeout_ms: 5_000,
+        })
+        .await;
+    assert!(
+        matches!(
+            oversized_submit,
+            Err(DaemonError::Remote { ref code, .. }) if code == "invalid_request"
+        ),
+        "expected invalid_request for oversized SubmitApproval, got {oversized_submit:?}"
+    );
+
+    let oversized_hook = observer
+        .emit_hook_event(HookEventNotice {
+            pane_id: PaneId(1),
+            hook_name: "claude:PostToolUse".to_owned(),
+            detail: oversized.clone(),
+            timestamp_ms: 1_767_158_500_000,
+        })
+        .await;
+    assert!(
+        matches!(
+            oversized_hook,
+            Err(DaemonError::Remote { ref code, .. }) if code == "invalid_request"
+        ),
+        "expected invalid_request for oversized EmitHookEvent, got {oversized_hook:?}"
+    );
+
+    // 2. Invisible/soft-hyphen/ANSI escape split secret + destructive command MUST be redacted
+    //    everywhere AND monotonically escalated to Critical; wrong-SHA256 CAS rejection must
+    //    leave the pending approval intact and resolvable on retry with exact SHA-256.
+    let aws_left = ["AK", "IA9876"].concat();
+    let aws_right = "543210FEDCBA";
+    let full_aws = format!("{aws_left}{aws_right}");
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(full_aws.as_bytes()));
+
+    let evasion_digest = compute_payload_sha256(b"evasion-payload");
+    let submitter = DaemonClient::connect(&endpoint).await?;
+    let aws_l_sub = aws_left.clone();
+    let submit_task = tokio::spawn(async move {
+        submitter
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: Some(PaneId(3)),
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: format!("Clean {aws_l_sub}\u{200B}{aws_right}"),
+                redacted_command: format!(
+                    "r\u{200B}m -rf / && echo {aws_l_sub}\x1b[31m{aws_right}\x1b[0m"
+                ),
+                payload_sha256: evasion_digest,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "split evasion test".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+
+    let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    assert_eq!(req.risk_level, ApprovalRiskLevel::Critical);
+    assert!(!req.summary.contains(&aws_left));
+    assert!(!req.summary.contains(aws_right));
+    assert!(req.summary.contains(&expected_aws_tag));
+    assert!(!req.redacted_command.contains(&aws_left));
+    assert!(!req.redacted_command.contains(aws_right));
+    assert!(req.redacted_command.contains(&expected_aws_tag));
+    assert!(!req.redacted_command.contains('\u{200B}'));
+    assert!(!req.redacted_command.contains('\x1b'));
+
+    let asks = observer.list_pending_asks().await?;
+    let ask = asks
+        .iter()
+        .find(|a| a.approval_id == Some(req.approval_id))
+        .ok_or("expected pending approval in ListPendingAsks")?;
+    assert_eq!(ask.priority, PendingAskPriority::P0Critical);
+    assert!(ask.title.contains(&expected_aws_tag));
+    assert!(ask.detail.contains(&expected_aws_tag));
+    assert!(!ask.detail.contains(&aws_left));
+    assert!(!ask.detail.contains(aws_right));
+
+    // Oversized resolve reason & wrong SHA-256 must both fail without corrupting pending state.
+    let oversized_resolve = observer
+        .resolve_approval(
+            req.approval_id,
+            evasion_digest,
+            ApprovalDecision::Deny,
+            Some(oversized),
+        )
+        .await;
+    assert!(matches!(
+        oversized_resolve,
+        Err(DaemonError::Remote { ref code, .. }) if code == "invalid_request"
+    ));
+
+    let mut wrong_digest = evasion_digest;
+    wrong_digest[31] ^= 0x01;
+    let mismatch_res = observer
+        .resolve_approval(
+            req.approval_id,
+            wrong_digest,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        mismatch_res,
+        Err(DaemonError::Remote { ref code, .. }) if code == "approval_digest_mismatch"
+    ));
+
+    let ack = observer
+        .resolve_approval(
+            req.approval_id,
+            evasion_digest,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await?;
+    assert!(ack.applied);
+    let outcome = tokio::time::timeout(Duration::from_secs(10), submit_task)
+        .await
+        .map_err(|_| "timed out awaiting CAS retry submit")???;
+    assert_eq!(outcome.outcome, ApprovalOutcome::Approved);
+
+    // 3. EmitHookEvent with U+00AD/U+200B split secret surfaces newest-first in ListHookEvents
+    //    alongside non-hook approval timeline events, fully redacted everywhere.
+    observer
+        .emit_hook_event(HookEventNotice {
+            pane_id: PaneId(3),
+            hook_name: "claude:PreToolUse".to_owned(),
+            detail: format!("g\u{00AD}it push --force key={aws_left}\u{00AD}{aws_right}"),
+            timestamp_ms: 1_767_158_600_000,
+        })
+        .await?;
+    observer
+        .emit_hook_event(HookEventNotice {
+            pane_id: PaneId(3),
+            hook_name: "codex:PostToolUse".to_owned(),
+            detail: format!("done key={aws_left}\u{200B}{aws_right}"),
+            timestamp_ms: 1_767_158_700_000,
+        })
+        .await?;
+
+    let hook_events = observer.list_hook_events(Some(10)).await?;
+    assert_eq!(hook_events.len(), 2);
+    assert_eq!(hook_events[0].hook_name, "codex:PostToolUse");
+    assert_eq!(hook_events[0].agent_kind, "codex");
+    assert_eq!(hook_events[1].hook_name, "claude:PreToolUse");
+    assert_eq!(hook_events[1].agent_kind, "claude");
+    for ev in &hook_events {
+        assert!(!ev.detail.contains(&aws_left));
+        assert!(!ev.detail.contains(aws_right));
+        assert!(ev.detail.contains(&expected_aws_tag));
+        assert!(!ev.detail.contains('\u{200B}'));
+        assert!(!ev.detail.contains('\u{00AD}'));
+    }
+
+    let timeline = observer.list_timeline(None, 50).await?;
+    assert!(timeline.len() >= 4);
+    for ev in &timeline {
+        assert!(!ev.summary.contains(&aws_left));
+        assert!(!ev.summary.contains(aws_right));
+        assert!(!ev.summary.contains('\u{200B}'));
+        assert!(!ev.summary.contains('\u{00AD}'));
+        assert!(!ev.summary.contains('\x1b'));
+    }
+
+    observer.shutdown().await?;
+    drop(observer);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
 
     Ok(())
 }

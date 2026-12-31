@@ -11,10 +11,11 @@ use termoth_protocol::{
     SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
+use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::control_plane::{ControlPlane, MthopWatcherHandle};
+use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
 use crate::pane_actor::{
     ClientId, PaneHandle, PaneSpawnParams, validate_spawn_request, validate_terminal_size,
 };
@@ -25,6 +26,7 @@ use crate::transport::{
 use crate::{DaemonConfig, DaemonError};
 
 const MAX_KEY_EVENT_LEN: usize = 64;
+const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -48,6 +50,8 @@ struct DaemonState {
     exited_tx: mpsc::UnboundedSender<PaneId>,
     shutdown_requested: AtomicBool,
     shutdown_notify: Notify,
+    connections_draining: AtomicBool,
+    connections_drain_notify: Notify,
 }
 
 impl DaemonState {
@@ -60,6 +64,12 @@ impl DaemonState {
     fn request_shutdown(&self) {
         if !self.shutdown_requested.swap(true, Ordering::AcqRel) {
             self.shutdown_notify.notify_waiters();
+        }
+    }
+
+    fn begin_connection_drain(&self) {
+        if !self.connections_draining.swap(true, Ordering::AcqRel) {
+            self.connections_drain_notify.notify_waiters();
         }
     }
 
@@ -208,6 +218,8 @@ impl DaemonServer {
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
+            connections_draining: AtomicBool::new(false),
+            connections_drain_notify: Notify::new(),
         });
 
         Ok(Self {
@@ -332,15 +344,23 @@ impl DaemonServer {
             watcher.stop().await;
         }
 
-        // Supersede all pending interactive approvals deterministically before aborting
-        // connections so waiting hooks fail closed and SQLite records clean outcomes.
+        // Supersede all pending interactive approvals deterministically before draining
+        // connections so waiting hooks receive their `Superseded` outcome cleanly and SQLite
+        // records clean outcomes.
         self.state.control_plane.shutdown_all_pending().await;
 
-        // Abort and await all tracked client connection tasks BEFORE draining `panes`.
-        // Because `spawn_pane` registers synchronously into `live`/`closing` and `ClosePane`
-        // keeps handles in `closing` until teardown finishes, no spawned pane can be orphaned.
-        self.connections.abort_all();
-        while self.connections.join_next().await.is_some() {}
+        // Signal all tracked client connection tasks to flush in-flight replies (including
+        // `ApprovalSubmissionOutcome::Superseded`) and close cleanly before draining `panes`.
+        // Fall back to hard abort only if a connection stalls past `SUBMIT_DRAIN_TIMEOUT`.
+        self.state.begin_connection_drain();
+        let conn_drain = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
+            while self.connections.join_next().await.is_some() {}
+        })
+        .await;
+        if conn_drain.is_err() {
+            self.connections.abort_all();
+            while self.connections.join_next().await.is_some() {}
+        }
 
         let (live_handles, closing_handles): (Vec<PaneHandle>, Vec<PaneHandle>) = {
             let mut reg = self.state.lock_panes();
@@ -413,12 +433,22 @@ async fn handle_connection(
         .control_plane
         .register_client(client_id, outbound.clone());
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let conn_submit_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS_PER_CONN));
     let mut pending_submits: JoinSet<()> = JoinSet::new();
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
     loop {
+        let drain_notified = state.connections_drain_notify.notified();
+        tokio::pin!(drain_notified);
+        drain_notified.as_mut().enable();
+        if state.connections_draining.load(Ordering::Acquire) {
+            break;
+        }
+
         let frame_res = tokio::select! {
+            biased;
+            () = drain_notified => break,
             Some(_) = pending_submits.join_next(), if !pending_submits.is_empty() => continue,
             res = read_framed::<_, ClientMessage>(&mut reader) => res,
         };
@@ -435,6 +465,44 @@ async fn handle_connection(
                         break;
                     }
                     ClientMessage::SubmitApproval(request) => {
+                        // Gate both per-connection and global pending-approval concurrency
+                        // BEFORE spawning a task or waiting on `submit_lock`.
+                        let conn_permit = match Arc::clone(&conn_submit_slots).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let reply = DaemonMessage::Error {
+                                    code: "too_many_pending_submits".to_owned(),
+                                    message: format!(
+                                        "maximum in-flight approval submissions per connection reached ({MAX_INFLIGHT_SUBMITS_PER_CONN})"
+                                    ),
+                                };
+                                match outbound.send_reply(req_id, reply).await {
+                                    Ok(OutboundStatus::Sent) => continue,
+                                    Ok(OutboundStatus::Full | OutboundStatus::Closed) | Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        let pending_permit = match state.control_plane.try_acquire_pending_slot() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(conn_permit);
+                                let reply = DaemonMessage::Error {
+                                    code: "pending_approvals_full".to_owned(),
+                                    message: format!(
+                                        "maximum pending approval capacity reached ({MAX_PENDING_APPROVALS})"
+                                    ),
+                                };
+                                match outbound.send_reply(req_id, reply).await {
+                                    Ok(OutboundStatus::Sent) => continue,
+                                    Ok(OutboundStatus::Full | OutboundStatus::Closed) | Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+
                         // Spawn blocking approval waits onto the connection's `JoinSet` so
                         // this connection (and every other connection) stays responsive for
                         // `ResolveApproval`, `ListPendingAsks`, and disconnect detection.
@@ -442,7 +510,8 @@ async fn handle_connection(
                         let out = outbound.clone();
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
-                            let reply = cp.submit_approval(request, disc).await;
+                            let _conn_permit = conn_permit;
+                            let reply = cp.submit_approval(request, disc, pending_permit).await;
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
@@ -496,9 +565,12 @@ async fn handle_connection(
         }
     }
 
-    // Signal any in-flight `SubmitApproval` tasks on this connection to expire cleanly and
-    // commit their `TimedOut` resolution to SQLite before tearing down the connection.
-    let _ = disconnect_tx.send(true);
+    // On client disconnect (as opposed to graceful daemon shutdown where `shutdown_all_pending`
+    // has already superseded approvals), signal in-flight `SubmitApproval` tasks to expire
+    // cleanly and commit `TimedOut` to SQLite before tearing down the connection.
+    if !state.connections_draining.load(Ordering::Acquire) {
+        let _ = disconnect_tx.send(true);
+    }
     let drain_res = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
         while pending_submits.join_next().await.is_some() {}
     })
@@ -627,17 +699,14 @@ async fn dispatch_client_message(
             let Some(handle) = state.get_pane(pane_id) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
-            let has_bytes = !bytes.is_empty();
+            if !bytes.is_empty() {
+                state
+                    .control_plane
+                    .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                    .await;
+            }
             match handle.send_input(bytes) {
-                Ok(()) => {
-                    if has_bytes {
-                        state
-                            .control_plane
-                            .supersede_for_pane(pane_id, "superseded by direct terminal input")
-                            .await;
-                    }
-                    optional_reply(req_id, DaemonMessage::Ack)
-                }
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("input_failed", &err)),
             }
         }
@@ -658,14 +727,12 @@ async fn dispatch_client_message(
             if bytes.is_empty() {
                 return optional_reply(req_id, DaemonMessage::Ack);
             }
+            state
+                .control_plane
+                .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                .await;
             match handle.send_input(bytes) {
-                Ok(()) => {
-                    state
-                        .control_plane
-                        .supersede_for_pane(pane_id, "superseded by direct terminal input")
-                        .await;
-                    optional_reply(req_id, DaemonMessage::Ack)
-                }
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("input_failed", &err)),
             }
         }
@@ -687,6 +754,9 @@ async fn dispatch_client_message(
         ClientMessage::EmitHookEvent(notice) => {
             match state.control_plane.emit_hook_event(notice).await {
                 Ok(()) => DispatchOutcome::Reply(DaemonMessage::Ack),
+                Err(err @ DaemonError::InvalidRequest(_)) => {
+                    DispatchOutcome::Reply(error_reply("invalid_request", &err))
+                }
                 Err(err) => DispatchOutcome::Reply(error_reply("hook_failed", &err)),
             }
         }
@@ -744,6 +814,12 @@ async fn dispatch_client_message(
                 Err(err) => DispatchOutcome::Reply(error_reply("timeline_failed", &err)),
             }
         }
+        ClientMessage::ListHookEvents { limit } => {
+            match state.control_plane.list_hook_events(limit).await {
+                Ok(events) => DispatchOutcome::Reply(DaemonMessage::HookEventsList { events }),
+                Err(err) => DispatchOutcome::Reply(error_reply("hooks_failed", &err)),
+            }
+        }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
 }
@@ -766,7 +842,7 @@ fn pane_not_found_reply(pane_id: PaneId) -> DaemonMessage {
 fn error_reply(code: &str, err: &DaemonError) -> DaemonMessage {
     DaemonMessage::Error {
         code: code.to_owned(),
-        message: err.to_string(),
+        message: sanitize_ipc_error_message(err),
     }
 }
 

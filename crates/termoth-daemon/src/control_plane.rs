@@ -8,25 +8,27 @@ use std::time::Duration;
 
 use termoth_adapters::{
     AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, read_decisions_file,
+    validate_real_directory,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage,
-    HookEventNotice, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId, PendingAskSummary,
-    SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin, TimelineEventSummary,
+    HookEventNotice, HookEventSummary, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId,
+    PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary,
 };
-use termoth_redact::{Redactor, RiskClassifier};
+use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
     ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord,
+    HookEventRecord, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, StoreError,
     TimelineActor as StoreTimelineActor, TimelineDiffOrigin as StoreTimelineDiffOrigin,
     TimelineEventRecord,
 };
 use termoth_timeline::{
-    ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, RawTimelineEvent,
-    TimelineError, TimelineEventKind, TimelineRing, redact_event_text, truncate_utf8,
+    ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
+    RawTimelineEvent, TimelineError, TimelineEventKind, TimelineRing, truncate_utf8,
 };
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
@@ -43,7 +45,17 @@ pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 30_000;
 /// Maximum approval wait timeout enforced by the `termothd` control-plane broker (5 minutes).
 pub const MAX_BROKER_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 
+/// Maximum pre-redaction byte size accepted for individual control-plane text fields
+/// (`SubmitApprovalRequest`, `ResolveApprovalWithReason::reason`, and `EmitHookEvent`).
+///
+/// Sits well above [`MAX_PROTOCOL_TEXT_BYTES`] (8 KiB) so secrets crossing the 8 KiB
+/// truncation boundary are still redacted in full before truncation, while preventing
+/// unbounded CPU scanning on multi-megabyte IPC inputs.
+pub(crate) const MAX_CONTROL_PLANE_INPUT_BYTES: usize = 64 * 1024;
+
 const MAX_DECISION_ROOTS: usize = 64;
+const MAX_BLOCKING_IO_CONCURRENCY: usize = 2;
+const MAX_HOOK_LIST_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 const MTHOP_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MTHOP_WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -56,7 +68,10 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
 struct BrokerInner {
     state: ApprovalBrokerState,
     persisting: HashSet<ApprovalId>,
+    resolving: HashSet<ApprovalId>,
+    superseded_during_persist: HashMap<ApprovalId, String>,
     waiters: HashMap<ApprovalId, oneshot::Sender<ApprovalResolution>>,
+    shutting_down: bool,
 }
 
 struct MthopReader {
@@ -64,6 +79,7 @@ struct MthopReader {
     redactor: Arc<Redactor>,
     bridge: StdMutex<Option<MthopBridge>>,
     cached_snapshot: StdMutex<Option<MthopSnapshot>>,
+    refresh_slots: Arc<Semaphore>,
 }
 
 impl fmt::Debug for MthopReader {
@@ -81,6 +97,7 @@ impl MthopReader {
             redactor,
             bridge: StdMutex::new(None),
             cached_snapshot: StdMutex::new(None),
+            refresh_slots: Arc::new(Semaphore::new(MAX_BLOCKING_IO_CONCURRENCY)),
         }
     }
 
@@ -171,16 +188,27 @@ impl MthopReader {
         if self.db_path.is_none() {
             return empty_mthop_snapshot(now_unix_u64());
         }
+        let Ok(permit) = Arc::clone(&self.refresh_slots).acquire_owned().await else {
+            return self.cached_or_empty();
+        };
         let reader = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || reader.refresh_blocking()).await {
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            reader.refresh_blocking()
+        })
+        .await
+        {
             Ok(snapshot) => snapshot,
-            Err(_) => self
-                .cached_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .unwrap_or_else(|| empty_mthop_snapshot(now_unix_u64())),
+            Err(_) => self.cached_or_empty(),
         }
+    }
+
+    fn cached_or_empty(&self) -> MthopSnapshot {
+        self.cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| empty_mthop_snapshot(now_unix_u64()))
     }
 
     fn store_cached(&self, snapshot: &MthopSnapshot) {
@@ -255,8 +283,9 @@ impl Drop for ClientRegistrationGuard {
 }
 
 struct SubmitDropGuard {
-    broker: Arc<StdMutex<BrokerInner>>,
+    control_plane: Arc<ControlPlane>,
     approval_id: ApprovalId,
+    payload_sha256: [u8; 32],
     armed: bool,
 }
 
@@ -265,23 +294,147 @@ impl Drop for SubmitDropGuard {
         if !self.armed {
             return;
         }
-        let mut inner = self
-            .broker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.persisting.remove(&self.approval_id);
-        inner.waiters.remove(&self.approval_id);
-        let _ = inner.state.expire(
-            self.approval_id,
-            Some("approval request cancelled".to_owned()),
-            now_unix_u64(),
-        );
+        enum CleanupAction {
+            None,
+            BestEffortStoreExpire,
+            ExpirePending,
+        }
+
+        let action = {
+            let mut inner = self.control_plane.lock_broker();
+            if inner.persisting.remove(&self.approval_id) {
+                inner.superseded_during_persist.remove(&self.approval_id);
+                inner.waiters.remove(&self.approval_id);
+                inner.state.rollback_pending(self.approval_id);
+                CleanupAction::BestEffortStoreExpire
+            } else {
+                inner.waiters.remove(&self.approval_id);
+                let still_pending = inner
+                    .state
+                    .get(self.approval_id)
+                    .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending));
+                if still_pending && !inner.resolving.contains(&self.approval_id) {
+                    CleanupAction::ExpirePending
+                } else {
+                    CleanupAction::None
+                }
+            }
+        };
+
+        match action {
+            CleanupAction::None => {}
+            CleanupAction::BestEffortStoreExpire => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && let Ok(permit) =
+                        Arc::clone(&self.control_plane.cleanup_slots).try_acquire_owned()
+                {
+                    let store = self.control_plane.store.clone();
+                    let approval_id = self.approval_id;
+                    let digest = self.payload_sha256;
+                    let now_ms = now_unix_u64();
+                    handle.spawn(async move {
+                        let _permit = permit;
+                        let _ = store
+                            .resolve_approval_cas(
+                                approval_id.0,
+                                digest,
+                                StoreApprovalOutcome::TimedOut,
+                                Some("approval request cancelled".to_owned()),
+                                now_ms,
+                            )
+                            .await;
+                    });
+                }
+            }
+            CleanupAction::ExpirePending => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && let Ok(permit) =
+                        Arc::clone(&self.control_plane.cleanup_slots).try_acquire_owned()
+                {
+                    let cp = Arc::clone(&self.control_plane);
+                    let approval_id = self.approval_id;
+                    handle.spawn(async move {
+                        let _permit = permit;
+                        let _ = cp
+                            .expire_pending_approval(approval_id, "approval request cancelled")
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct ResolvingGuard<'a> {
+    broker: &'a StdMutex<BrokerInner>,
+    approval_id: ApprovalId,
+    armed: bool,
+}
+
+impl Drop for ResolvingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self
+                .broker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.resolving.remove(&self.approval_id);
+        }
+    }
+}
+
+struct ResolvingBatchGuard<'a> {
+    broker: &'a StdMutex<BrokerInner>,
+    remaining: HashSet<ApprovalId>,
+}
+
+impl Drop for ResolvingBatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.remaining.is_empty() {
+            let mut inner = self
+                .broker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in self.remaining.drain() {
+                inner.resolving.remove(&id);
+            }
+        }
+    }
+}
+
+/// Formats an IPC-safe error message without echoing raw local filesystem paths or terminal
+/// escape sequences.
+pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
+    match err {
+        DaemonError::Store(store_err) => match store_err {
+            StoreError::Io { source, .. } => {
+                format!("state store I/O error ({:?})", source.kind())
+            }
+            StoreError::UnsafePath { reason, .. } => {
+                format!("unsafe state store path: {reason}")
+            }
+            StoreError::InsecurePermissions { mode, expected, .. } => {
+                format!(
+                    "insecure state store permissions {mode:#05o} (expected owner-only {expected:#05o})"
+                )
+            }
+            StoreError::Sqlite(_) => "state store database error".to_owned(),
+            other => strip_terminal_escapes_and_invisibles(&other.to_string(), true),
+        },
+        DaemonError::UnsafeSocketPath { reason, .. } => {
+            format!("unsafe IPC socket path: {reason}")
+        }
+        DaemonError::InsecurePermissions { mode, expected, .. } => {
+            format!("insecure IPC permissions {mode:#05o} (expected owner-only {expected:#05o})")
+        }
+        other => strip_terminal_escapes_and_invisibles(&other.to_string(), true),
     }
 }
 
 /// Typed control-plane rejection returned by [`ControlPlane::resolve_approval`].
 #[derive(Debug)]
 pub(crate) enum ResolveFailure {
+    InvalidRequest(&'static str),
     Cas(CasRejectReason),
     CasConflict,
     Store(DaemonError),
@@ -290,6 +443,10 @@ pub(crate) enum ResolveFailure {
 impl ResolveFailure {
     pub(crate) fn into_error_message(self) -> DaemonMessage {
         match self {
+            Self::InvalidRequest(msg) => DaemonMessage::Error {
+                code: "invalid_request".to_owned(),
+                message: msg.to_owned(),
+            },
             Self::Cas(reason) => DaemonMessage::Error {
                 code: cas_reject_code(reason).to_owned(),
                 message: reason.to_string(),
@@ -301,17 +458,16 @@ impl ResolveFailure {
             },
             Self::Store(err) => DaemonMessage::Error {
                 code: "store_error".to_owned(),
-                message: err.to_string(),
+                message: sanitize_ipc_error_message(&err),
             },
         }
     }
 }
 
-struct PendingTransition {
+struct ClaimedTransition {
     approval_id: ApprovalId,
     payload_sha256: [u8; 32],
     resolution: ApprovalResolution,
-    waiter: Option<oneshot::Sender<ApprovalResolution>>,
 }
 
 struct TimelineEntryParams<'a> {
@@ -330,7 +486,11 @@ struct TimelineEntryParams<'a> {
 pub(crate) struct ControlPlane {
     store: StoreHandle,
     redactor: Arc<Redactor>,
+    risk_classifier: Arc<RiskClassifier>,
     submit_lock: Arc<AsyncMutex<()>>,
+    pending_slots: Arc<Semaphore>,
+    cleanup_slots: Arc<Semaphore>,
+    decision_scan_slots: Arc<Semaphore>,
     broker: Arc<StdMutex<BrokerInner>>,
     timeline: Arc<StdMutex<TimelineRing>>,
     next_timeline_seq: AtomicU64,
@@ -364,8 +524,10 @@ impl ControlPlane {
         workspace_roots: Vec<PathBuf>,
     ) -> Result<Self, DaemonError> {
         let broker_redactor = Redactor::new()?;
-        let risk_classifier = RiskClassifier::new()?;
-        let mut broker_state = ApprovalBrokerState::with_engines(broker_redactor, risk_classifier);
+        let broker_classifier = RiskClassifier::new()?;
+        let risk_classifier = Arc::new(RiskClassifier::new()?);
+        let mut broker_state =
+            ApprovalBrokerState::with_engines(broker_redactor, broker_classifier);
         let next_id = store.initial_max_approval_id().saturating_add(1);
         broker_state.seed_next_approval_id(next_id);
 
@@ -374,11 +536,18 @@ impl ControlPlane {
         Ok(Self {
             store,
             redactor,
+            risk_classifier,
             submit_lock: Arc::new(AsyncMutex::new(())),
+            pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
+            cleanup_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
+            decision_scan_slots: Arc::new(Semaphore::new(MAX_BLOCKING_IO_CONCURRENCY)),
             broker: Arc::new(StdMutex::new(BrokerInner {
                 state: broker_state,
                 persisting: HashSet::new(),
+                resolving: HashSet::new(),
+                superseded_during_persist: HashMap::new(),
                 waiters: HashMap::new(),
+                shutting_down: false,
             })),
             timeline: Arc::new(StdMutex::new(TimelineRing::new())),
             next_timeline_seq: AtomicU64::new(1),
@@ -386,6 +555,14 @@ impl ControlPlane {
             mthop,
             workspace_roots,
         })
+    }
+
+    /// Attempts to acquire one global pending-approval slot without waiting so callers fail fast
+    /// before spawning a wait task or contending on `submit_lock`.
+    pub(crate) fn try_acquire_pending_slot(&self) -> Result<OwnedSemaphorePermit, DaemonError> {
+        Arc::clone(&self.pending_slots)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::LimitExceeded("maximum pending approval capacity reached"))
     }
 
     fn lock_broker(&self) -> MutexGuard<'_, BrokerInner> {
@@ -502,11 +679,35 @@ impl ControlPlane {
         self: &Arc<Self>,
         mut request: SubmitApprovalRequest,
         mut disconnect_rx: watch::Receiver<bool>,
+        _pending_permit: OwnedSemaphorePermit,
     ) -> DaemonMessage {
+        if *disconnect_rx.borrow() {
+            return DaemonMessage::Error {
+                code: "client_disconnected".to_owned(),
+                message: "approval requester disconnected".to_owned(),
+            };
+        }
+        if request.pane_id == Some(PaneId(0)) {
+            return DaemonMessage::Error {
+                code: "invalid_request".to_owned(),
+                message: "approval pane_id must not be zero".to_owned(),
+            };
+        }
         if request.payload_sha256 == [0u8; 32] {
             return DaemonMessage::Error {
                 code: "invalid_request".to_owned(),
                 message: "approval payload_sha256 must not be all zeros".to_owned(),
+            };
+        }
+        if request.agent_kind.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+            || request.hook_event.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+            || request.summary.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+            || request.redacted_command.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+            || request.reason.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+        {
+            return DaemonMessage::Error {
+                code: "invalid_request".to_owned(),
+                message: "approval request text field exceeds maximum input size".to_owned(),
             };
         }
         if request.agent_kind.trim().is_empty() {
@@ -525,15 +726,51 @@ impl ControlPlane {
         let timeout_ms = normalize_approval_timeout_ms(request.timeout_ms);
         request.timeout_ms = timeout_ms;
 
+        // Run RiskClassifier + multi-pass redaction OUTSIDE both `submit_lock` and `lock_broker()`
+        // so mutexes never block on regex/classification work and invalid sanitized inputs never
+        // burn a monotonic approval ID.
+        let prepared = ApprovalBrokerState::prepare_submission(
+            &self.redactor,
+            &self.risk_classifier,
+            &request,
+        );
+        if prepared.agent_kind().trim().is_empty() || prepared.hook_event().trim().is_empty() {
+            return DaemonMessage::Error {
+                code: "invalid_request".to_owned(),
+                message: "approval metadata must not be empty after redaction".to_owned(),
+            };
+        }
+
+        if *disconnect_rx.borrow() {
+            return DaemonMessage::Error {
+                code: "client_disconnected".to_owned(),
+                message: "approval requester disconnected".to_owned(),
+            };
+        }
+
         // Serialize ONLY monotonic ID allocation + durable SQLite insert (never held during wait)
         // so concurrent submits commit strictly in increasing `approval_id` order against
         // `approval_watermark`.
         let submit_guard = self.submit_lock.lock().await;
 
+        if *disconnect_rx.borrow() {
+            drop(submit_guard);
+            return DaemonMessage::Error {
+                code: "client_disconnected".to_owned(),
+                message: "approval requester disconnected".to_owned(),
+            };
+        }
+
         let (approval_id, wire_request, new_record) = {
             let now_ms = now_unix_u64();
             let mut inner = self.lock_broker();
-            let (approval_id, wire_request) = match inner.state.submit(&request, now_ms) {
+            if inner.shutting_down {
+                return DaemonMessage::Error {
+                    code: "shutting_down".to_owned(),
+                    message: "daemon is shutting down".to_owned(),
+                };
+            }
+            let (approval_id, wire_request) = match inner.state.submit_prepared(prepared, now_ms) {
                 Ok(pair) => pair,
                 Err(TimelineError::PendingApprovalsFull { max }) => {
                     return DaemonMessage::Error {
@@ -544,7 +781,7 @@ impl ControlPlane {
                 Err(err) => {
                     return DaemonMessage::Error {
                         code: "approval_submit_failed".to_owned(),
-                        message: err.to_string(),
+                        message: strip_terminal_escapes_and_invisibles(&err.to_string(), true),
                     };
                 }
             };
@@ -556,14 +793,6 @@ impl ControlPlane {
                     message: "failed to read newly registered pending approval".to_owned(),
                 };
             };
-
-            if pending.agent_kind.trim().is_empty() || pending.hook_event.trim().is_empty() {
-                inner.state.rollback_pending(approval_id);
-                return DaemonMessage::Error {
-                    code: "invalid_request".to_owned(),
-                    message: "approval metadata must not be empty after redaction".to_owned(),
-                };
-            }
 
             inner.persisting.insert(approval_id);
 
@@ -583,29 +812,69 @@ impl ControlPlane {
             (approval_id, wire_request, new_record)
         };
 
+        let payload_sha256 = wire_request.payload_sha256;
+        // Arm `SubmitDropGuard` IMMEDIATELY after registering into `state` / `persisting` (BEFORE
+        // `store.record_approval().await`) so task cancellation at any `.await` rolls back memory
+        // and cleans up SQLite + UI cards without leaving zombies or orphaned `outcome = NULL` rows.
+        let mut drop_guard = SubmitDropGuard {
+            control_plane: Arc::clone(self),
+            approval_id,
+            payload_sha256,
+            armed: true,
+        };
+
         let persist_pane_id = request.pane_id;
         let persist_agent = new_record.agent_kind.clone();
         let persist_created_ms = new_record.created_at_ms;
         if let Err(err) = self.store.record_approval(new_record).await {
+            drop_guard.armed = false;
             {
                 let mut inner = self.lock_broker();
                 inner.persisting.remove(&approval_id);
+                inner.superseded_during_persist.remove(&approval_id);
                 inner.state.rollback_pending(approval_id);
             }
             drop(submit_guard);
             return DaemonMessage::Error {
                 code: "store_error".to_owned(),
-                message: err.to_string(),
+                message: sanitize_ipc_error_message(&err),
             };
         }
 
-        let (waiter_tx, waiter_rx) = oneshot::channel::<ApprovalResolution>();
-        {
+        let (waiter_tx, mut waiter_rx) = oneshot::channel::<ApprovalResolution>();
+        let early_outcome = {
             let mut inner = self.lock_broker();
             inner.persisting.remove(&approval_id);
-            inner.waiters.insert(approval_id, waiter_tx);
-        }
+            if let Some(sup_reason) = inner.superseded_during_persist.remove(&approval_id) {
+                Some((ApprovalOutcome::Superseded, sup_reason))
+            } else if inner.shutting_down {
+                Some((
+                    ApprovalOutcome::Superseded,
+                    "daemon shutting down".to_owned(),
+                ))
+            } else if *disconnect_rx.borrow() {
+                Some((
+                    ApprovalOutcome::TimedOut,
+                    "approval requester disconnected".to_owned(),
+                ))
+            } else {
+                inner.waiters.insert(approval_id, waiter_tx);
+                None
+            }
+        };
         drop(submit_guard);
+
+        if let Some((outcome, reason)) = early_outcome {
+            let resolution = self
+                .finalize_early_outcome(approval_id, payload_sha256, outcome, reason)
+                .await;
+            drop_guard.armed = false;
+            return DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id,
+                outcome: resolution.outcome,
+                reason: resolution.reason,
+            };
+        }
 
         self.record_timeline_best_effort(TimelineEntryParams {
             prefix: "approval-req",
@@ -618,13 +887,18 @@ impl ControlPlane {
         })
         .await;
 
-        self.broadcast(DaemonMessage::ApprovalRequest(wire_request));
-
-        let mut drop_guard = SubmitDropGuard {
-            broker: Arc::clone(&self.broker),
-            approval_id,
-            armed: true,
+        let should_broadcast = !*disconnect_rx.borrow() && {
+            let inner = self.lock_broker();
+            !inner.shutting_down
+                && !inner.resolving.contains(&approval_id)
+                && inner
+                    .state
+                    .get(approval_id)
+                    .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending))
         };
+        if should_broadcast {
+            self.broadcast(DaemonMessage::ApprovalRequest(wire_request));
+        }
 
         enum WaitOutcome {
             Resolved(ApprovalResolution),
@@ -633,34 +907,42 @@ impl ControlPlane {
             ClientDisconnected,
         }
 
-        let wait_outcome = if *disconnect_rx.borrow() {
-            WaitOutcome::ClientDisconnected
-        } else {
-            let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
-            tokio::pin!(sleep);
-            tokio::select! {
-                biased;
-                res = waiter_rx => match res {
-                    Ok(resolution) => WaitOutcome::Resolved(resolution),
-                    Err(_) => WaitOutcome::ChannelClosed,
-                },
-                _ = disconnect_rx.changed() => WaitOutcome::ClientDisconnected,
-                () = &mut sleep => WaitOutcome::TimedOut,
+        let wait_outcome = match waiter_rx.try_recv() {
+            Ok(resolution) => WaitOutcome::Resolved(resolution),
+            Err(oneshot::error::TryRecvError::Closed) => WaitOutcome::ChannelClosed,
+            Err(oneshot::error::TryRecvError::Empty) => {
+                if *disconnect_rx.borrow() {
+                    WaitOutcome::ClientDisconnected
+                } else {
+                    let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        res = waiter_rx => match res {
+                            Ok(resolution) => WaitOutcome::Resolved(resolution),
+                            Err(_) => WaitOutcome::ChannelClosed,
+                        },
+                        _ = disconnect_rx.changed() => WaitOutcome::ClientDisconnected,
+                        () = &mut sleep => WaitOutcome::TimedOut,
+                    }
+                }
             }
         };
 
-        drop_guard.armed = false;
-
         match wait_outcome {
-            WaitOutcome::Resolved(resolution) => DaemonMessage::ApprovalSubmissionOutcome {
-                approval_id,
-                outcome: resolution.outcome,
-                reason: resolution.reason,
-            },
+            WaitOutcome::Resolved(resolution) => {
+                drop_guard.armed = false;
+                DaemonMessage::ApprovalSubmissionOutcome {
+                    approval_id,
+                    outcome: resolution.outcome,
+                    reason: resolution.reason,
+                }
+            }
             WaitOutcome::TimedOut => {
                 let resolution = self
                     .expire_pending_approval(approval_id, "approval request timed out")
                     .await;
+                drop_guard.armed = false;
                 DaemonMessage::ApprovalSubmissionOutcome {
                     approval_id,
                     outcome: resolution.outcome,
@@ -671,17 +953,107 @@ impl ControlPlane {
                 let resolution = self
                     .expire_pending_approval(approval_id, "approval requester disconnected")
                     .await;
+                drop_guard.armed = false;
                 DaemonMessage::ApprovalSubmissionOutcome {
                     approval_id,
                     outcome: resolution.outcome,
                     reason: resolution.reason,
                 }
             }
-            WaitOutcome::ChannelClosed => DaemonMessage::Error {
-                code: "approval_resolution_failed".to_owned(),
-                message: "approval resolution did not complete cleanly".to_owned(),
-            },
+            WaitOutcome::ChannelClosed => {
+                drop_guard.armed = false;
+                DaemonMessage::Error {
+                    code: "approval_resolution_failed".to_owned(),
+                    message: "approval resolution did not complete cleanly".to_owned(),
+                }
+            }
         }
+    }
+
+    async fn finalize_early_outcome(
+        &self,
+        approval_id: ApprovalId,
+        payload_sha256: [u8; 32],
+        outcome: ApprovalOutcome,
+        reason: String,
+    ) -> ApprovalResolution {
+        let now_ms = now_unix_u64();
+        let resolution = ApprovalResolution {
+            outcome,
+            reason: Some(reason),
+            resolved_at_ms: now_ms,
+        };
+
+        let claimed = {
+            let mut inner = self.lock_broker();
+            if inner.resolving.contains(&approval_id)
+                || !inner
+                    .state
+                    .get(approval_id)
+                    .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending))
+            {
+                false
+            } else {
+                inner.resolving.insert(approval_id);
+                true
+            }
+        };
+        if !claimed {
+            return resolution;
+        }
+
+        let mut resolving_guard = ResolvingGuard {
+            broker: &self.broker,
+            approval_id,
+            armed: true,
+        };
+
+        match self
+            .store
+            .resolve_approval_cas(
+                approval_id.0,
+                payload_sha256,
+                map_store_outcome(outcome),
+                resolution.reason.clone(),
+                now_ms,
+            )
+            .await
+        {
+            Ok(true) => {
+                let waiter = {
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&approval_id);
+                    resolving_guard.armed = false;
+                    inner.state.commit_resolved(approval_id, resolution.clone());
+                    inner.waiters.remove(&approval_id)
+                };
+                if let Some(tx) = waiter {
+                    let _ = tx.send(resolution.clone());
+                }
+                self.broadcast(DaemonMessage::ApprovalResolved {
+                    approval_id,
+                    applied: false,
+                    reason: resolution.reason.clone(),
+                });
+            }
+            Ok(false) => {
+                let mut inner = self.lock_broker();
+                inner.resolving.remove(&approval_id);
+                resolving_guard.armed = false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    approval_id = %approval_id,
+                    error = %err,
+                    "failed to persist early terminal approval state"
+                );
+                let mut inner = self.lock_broker();
+                inner.resolving.remove(&approval_id);
+                resolving_guard.armed = false;
+            }
+        }
+
+        resolution
     }
 
     async fn expire_pending_approval(
@@ -690,71 +1062,113 @@ impl ControlPlane {
         reason: &str,
     ) -> ApprovalResolution {
         let now_ms = now_unix_u64();
-        let transition = {
+        let fallback_timeout = ApprovalResolution {
+            outcome: ApprovalOutcome::TimedOut,
+            reason: Some(reason.to_owned()),
+            resolved_at_ms: now_ms,
+        };
+
+        enum ExpireClaim {
+            Claimed { payload_sha256: [u8; 32] },
+            AlreadyCommitted(ApprovalResolution),
+            FailClosed,
+        }
+
+        let claim = {
             let mut inner = self.lock_broker();
-            if let Some(resolution) =
-                inner
-                    .state
-                    .expire(approval_id, Some(reason.to_owned()), now_ms)
-            {
-                let payload_sha256 = inner
-                    .state
-                    .get(approval_id)
-                    .map(|entry| entry.payload_sha256);
-                let waiter = inner.waiters.remove(&approval_id);
-                Ok((payload_sha256, resolution, waiter))
-            } else if let Some(ApprovalState::Resolved(existing)) =
-                inner.state.get(approval_id).map(|entry| &entry.state)
-            {
-                Err(existing.clone())
+            if inner.persisting.contains(&approval_id) {
+                ExpireClaim::FailClosed
+            } else if inner.resolving.contains(&approval_id) {
+                // Another task is mid-SQLite-CAS resolution: fail closed immediately so
+                // `termoth-hook` can NEVER observe an uncommitted `Approved` outcome.
+                inner.waiters.remove(&approval_id);
+                ExpireClaim::FailClosed
             } else {
-                Err(ApprovalResolution {
-                    outcome: ApprovalOutcome::TimedOut,
-                    reason: Some(reason.to_owned()),
-                    resolved_at_ms: now_ms,
-                })
+                match inner.state.get(approval_id) {
+                    Some(entry) => match &entry.state {
+                        ApprovalState::Pending => {
+                            let digest = entry.payload_sha256;
+                            inner.resolving.insert(approval_id);
+                            ExpireClaim::Claimed {
+                                payload_sha256: digest,
+                            }
+                        }
+                        ApprovalState::Resolved(existing) => {
+                            // `inner.state` only transitions to `Resolved` AFTER SQLite commits.
+                            ExpireClaim::AlreadyCommitted(existing.clone())
+                        }
+                    },
+                    None => ExpireClaim::FailClosed,
+                }
             }
         };
 
-        let (payload_sha256, resolution, waiter) = match transition {
-            Ok(data) => data,
-            Err(existing) => return existing,
+        let payload_sha256 = match claim {
+            ExpireClaim::Claimed { payload_sha256 } => payload_sha256,
+            ExpireClaim::AlreadyCommitted(existing) => return existing,
+            ExpireClaim::FailClosed => return fallback_timeout,
         };
 
-        if let Some(digest) = payload_sha256
-            && let Err(err) = self
-                .store
-                .resolve_approval_cas(
-                    approval_id.0,
-                    digest,
-                    StoreApprovalOutcome::TimedOut,
-                    resolution.reason.clone(),
-                    resolution.resolved_at_ms,
-                )
-                .await
-        {
-            tracing::warn!(
-                approval_id = %approval_id,
-                error = %err,
-                "failed to persist approval timeout resolution"
-            );
-        }
-
-        if let Some(tx) = waiter {
-            let _ = tx.send(resolution.clone());
-        }
-
-        self.broadcast(DaemonMessage::ApprovalResolved {
+        let mut resolving_guard = ResolvingGuard {
+            broker: &self.broker,
             approval_id,
-            applied: false,
-            reason: resolution.reason.clone(),
-        });
+            armed: true,
+        };
 
-        resolution
+        match self
+            .store
+            .resolve_approval_cas(
+                approval_id.0,
+                payload_sha256,
+                StoreApprovalOutcome::TimedOut,
+                fallback_timeout.reason.clone(),
+                now_ms,
+            )
+            .await
+        {
+            Ok(true) => {
+                let waiter = {
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&approval_id);
+                    resolving_guard.armed = false;
+                    inner
+                        .state
+                        .commit_resolved(approval_id, fallback_timeout.clone());
+                    inner.waiters.remove(&approval_id)
+                };
+                if let Some(tx) = waiter {
+                    let _ = tx.send(fallback_timeout.clone());
+                }
+                self.broadcast(DaemonMessage::ApprovalResolved {
+                    approval_id,
+                    applied: false,
+                    reason: fallback_timeout.reason.clone(),
+                });
+                fallback_timeout
+            }
+            Ok(false) => {
+                let mut inner = self.lock_broker();
+                inner.resolving.remove(&approval_id);
+                resolving_guard.armed = false;
+                fallback_timeout
+            }
+            Err(err) => {
+                tracing::warn!(
+                    approval_id = %approval_id,
+                    error = %err,
+                    "failed to persist approval timeout resolution"
+                );
+                let mut inner = self.lock_broker();
+                inner.resolving.remove(&approval_id);
+                resolving_guard.armed = false;
+                fallback_timeout
+            }
+        }
     }
 
-    /// Resolves a pending approval with compare-and-swap SHA-256 verification across both
-    /// in-memory state and durable SQLite storage.
+    /// Resolves a pending approval with atomic compare-and-swap SHA-256 verification across
+    /// durable SQLite storage first, committing in-memory state and waking waiters ONLY after
+    /// SQLite confirms `Ok(true)`.
     pub(crate) async fn resolve_approval(
         &self,
         approval_id: ApprovalId,
@@ -762,110 +1176,151 @@ impl ControlPlane {
         decision: ApprovalDecision,
         reason: Option<String>,
     ) -> Result<ApprovalResolution, ResolveFailure> {
+        if reason
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_CONTROL_PLANE_INPUT_BYTES)
+        {
+            return Err(ResolveFailure::InvalidRequest(
+                "approval resolution reason exceeds maximum input size",
+            ));
+        }
+
+        // Redact/sanitize user reason OUTSIDE `lock_broker()`.
+        let redacted_reason = reason.map(|text| {
+            self.redactor
+                .redact_and_sanitize(&text, false, MAX_PROTOCOL_TEXT_BYTES)
+        });
         let now_ms = now_unix_u64();
 
-        enum LockResult {
-            Resolved {
-                resolution: ApprovalResolution,
-                waiter: Option<oneshot::Sender<ApprovalResolution>>,
+        enum ResolveClaim {
+            ClaimedResolve {
+                outcome: ApprovalOutcome,
                 pane_id: Option<PaneId>,
                 summary: String,
             },
-            Expired {
-                payload_sha256: Option<[u8; 32]>,
-                waiter: Option<oneshot::Sender<ApprovalResolution>>,
+            ClaimedExpired {
+                payload_sha256: [u8; 32],
             },
+            CasConflict,
             Rejected(CasRejectReason),
         }
 
-        let lock_result = {
+        let claim = {
             let mut inner = self.lock_broker();
             if inner.persisting.contains(&approval_id) {
-                LockResult::Rejected(CasRejectReason::NotFound)
+                ResolveClaim::Rejected(CasRejectReason::NotFound)
+            } else if inner.resolving.contains(&approval_id) {
+                ResolveClaim::CasConflict
             } else {
-                match inner.state.resolve(
-                    approval_id,
-                    expected_payload_sha256,
-                    decision,
-                    reason,
-                    now_ms,
-                ) {
-                    Ok(resolution) => {
-                        let waiter = inner.waiters.remove(&approval_id);
-                        let (pane_id, summary) = inner
-                            .state
-                            .get(approval_id)
-                            .map(|entry| (entry.pane_id, entry.summary.clone()))
-                            .unwrap_or((None, String::new()));
-                        LockResult::Resolved {
-                            resolution,
-                            waiter,
+                match inner
+                    .state
+                    .check_pending_cas(approval_id, expected_payload_sha256, now_ms)
+                {
+                    Ok(entry) => {
+                        let pane_id = entry.pane_id;
+                        let summary = entry.summary.clone();
+                        inner.resolving.insert(approval_id);
+                        let outcome = match decision {
+                            ApprovalDecision::Approve => ApprovalOutcome::Approved,
+                            ApprovalDecision::Deny => ApprovalOutcome::Denied,
+                        };
+                        ResolveClaim::ClaimedResolve {
+                            outcome,
                             pane_id,
                             summary,
                         }
                     }
                     Err(CasRejectReason::Expired) => {
-                        let payload_sha256 = inner
-                            .state
-                            .get(approval_id)
-                            .map(|entry| entry.payload_sha256);
-                        let waiter = inner.waiters.remove(&approval_id);
-                        LockResult::Expired {
-                            payload_sha256,
-                            waiter,
+                        if let Some(digest) = inner.state.get(approval_id).map(|e| e.payload_sha256)
+                        {
+                            inner.resolving.insert(approval_id);
+                            ResolveClaim::ClaimedExpired {
+                                payload_sha256: digest,
+                            }
+                        } else {
+                            ResolveClaim::Rejected(CasRejectReason::NotFound)
                         }
                     }
-                    Err(other) => LockResult::Rejected(other),
+                    Err(other) => ResolveClaim::Rejected(other),
                 }
             }
         };
 
-        match lock_result {
-            LockResult::Rejected(reason) => Err(ResolveFailure::Cas(reason)),
-            LockResult::Expired {
-                payload_sha256,
-                waiter,
-            } => {
-                let expired_reason = Some("approval request timed out".to_owned());
-                if let Some(digest) = payload_sha256
-                    && let Err(err) = self
-                        .store
-                        .resolve_approval_cas(
-                            approval_id.0,
-                            digest,
-                            StoreApprovalOutcome::TimedOut,
-                            expired_reason.clone(),
-                            now_ms,
-                        )
-                        .await
-                {
-                    tracing::warn!(
-                        approval_id = %approval_id,
-                        error = %err,
-                        "failed to persist expired approval CAS transition"
-                    );
-                }
-                if let Some(tx) = waiter {
-                    let _ = tx.send(ApprovalResolution {
-                        outcome: ApprovalOutcome::TimedOut,
-                        reason: expired_reason.clone(),
-                        resolved_at_ms: now_ms,
-                    });
-                }
-                self.broadcast(DaemonMessage::ApprovalResolved {
+        match claim {
+            ResolveClaim::Rejected(reason) => Err(ResolveFailure::Cas(reason)),
+            ResolveClaim::CasConflict => Err(ResolveFailure::CasConflict),
+            ResolveClaim::ClaimedExpired { payload_sha256 } => {
+                let mut resolving_guard = ResolvingGuard {
+                    broker: &self.broker,
                     approval_id,
-                    applied: false,
-                    reason: expired_reason,
-                });
-                Err(ResolveFailure::Cas(CasRejectReason::Expired))
+                    armed: true,
+                };
+                let expired_reason = Some("approval request timed out".to_owned());
+                let resolution = ApprovalResolution {
+                    outcome: ApprovalOutcome::TimedOut,
+                    reason: expired_reason.clone(),
+                    resolved_at_ms: now_ms,
+                };
+                match self
+                    .store
+                    .resolve_approval_cas(
+                        approval_id.0,
+                        payload_sha256,
+                        StoreApprovalOutcome::TimedOut,
+                        expired_reason.clone(),
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        let waiter = {
+                            let mut inner = self.lock_broker();
+                            inner.resolving.remove(&approval_id);
+                            resolving_guard.armed = false;
+                            inner.state.commit_resolved(approval_id, resolution.clone());
+                            inner.waiters.remove(&approval_id)
+                        };
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(resolution);
+                        }
+                        self.broadcast(DaemonMessage::ApprovalResolved {
+                            approval_id,
+                            applied: false,
+                            reason: expired_reason,
+                        });
+                        Err(ResolveFailure::Cas(CasRejectReason::Expired))
+                    }
+                    Ok(false) => {
+                        let mut inner = self.lock_broker();
+                        inner.resolving.remove(&approval_id);
+                        resolving_guard.armed = false;
+                        Err(ResolveFailure::CasConflict)
+                    }
+                    Err(err) => {
+                        let mut inner = self.lock_broker();
+                        inner.resolving.remove(&approval_id);
+                        resolving_guard.armed = false;
+                        Err(ResolveFailure::Store(err))
+                    }
+                }
             }
-            LockResult::Resolved {
-                resolution,
-                waiter,
+            ResolveClaim::ClaimedResolve {
+                outcome,
                 pane_id,
                 summary,
             } => {
-                let applied = self
+                let mut resolving_guard = ResolvingGuard {
+                    broker: &self.broker,
+                    approval_id,
+                    armed: true,
+                };
+                let resolution = ApprovalResolution {
+                    outcome,
+                    reason: redacted_reason,
+                    resolved_at_ms: now_ms,
+                };
+
+                let store_res = self
                     .store
                     .resolve_approval_cas(
                         approval_id.0,
@@ -874,14 +1329,33 @@ impl ControlPlane {
                         resolution.reason.clone(),
                         resolution.resolved_at_ms,
                     )
-                    .await
-                    .map_err(ResolveFailure::Store)?;
+                    .await;
+
+                let applied = match store_res {
+                    Ok(applied) => applied,
+                    Err(err) => {
+                        let mut inner = self.lock_broker();
+                        inner.resolving.remove(&approval_id);
+                        resolving_guard.armed = false;
+                        return Err(ResolveFailure::Store(err));
+                    }
+                };
 
                 if !applied {
-                    // Drop `waiter` without delivering an approval so `termoth-hook` fails closed.
-                    drop(waiter);
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&approval_id);
+                    resolving_guard.armed = false;
                     return Err(ResolveFailure::CasConflict);
                 }
+
+                // SQLite CAS committed `Ok(true)`: now transition in-memory state and wake waiter.
+                let waiter = {
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&approval_id);
+                    resolving_guard.armed = false;
+                    inner.state.commit_resolved(approval_id, resolution.clone());
+                    inner.waiters.remove(&approval_id)
+                };
 
                 if let Some(tx) = waiter {
                     let _ = tx.send(resolution.clone());
@@ -923,10 +1397,12 @@ impl ControlPlane {
     /// input to the pane's PTY or closes the pane).
     ///
     /// Fast-paths with a single integer check when no approvals are pending so 120Hz typing
-    /// incurs zero async or SQLite overhead.
+    /// incurs zero async or SQLite overhead. Approvals still in `persisting` are marked in
+    /// `superseded_during_persist` so `submit_approval` immediately supersedes them right after
+    /// SQLite insertion without ever broadcasting a stale card.
     pub(crate) async fn supersede_for_pane(&self, pane_id: PaneId, reason: &str) {
         let now_ms = now_unix_u64();
-        let transitions = {
+        let claims = {
             let mut inner = self.lock_broker();
             if !inner.state.has_pending_for_pane(pane_id) {
                 return;
@@ -935,95 +1411,134 @@ impl ControlPlane {
             let mut out = Vec::with_capacity(candidates.len());
             for id in candidates {
                 if inner.persisting.contains(&id) {
+                    inner
+                        .superseded_during_persist
+                        .insert(id, reason.to_owned());
+                    continue;
+                }
+                if inner.resolving.contains(&id) {
                     continue;
                 }
                 let Some(payload_sha256) = inner.state.get(id).map(|e| e.payload_sha256) else {
                     continue;
                 };
-                if let Some(resolution) = inner.state.supersede(id, Some(reason.to_owned()), now_ms)
-                {
-                    let waiter = inner.waiters.remove(&id);
-                    out.push(PendingTransition {
-                        approval_id: id,
-                        payload_sha256,
-                        resolution,
-                        waiter,
-                    });
-                }
+                inner.resolving.insert(id);
+                out.push(ClaimedTransition {
+                    approval_id: id,
+                    payload_sha256,
+                    resolution: ApprovalResolution {
+                        outcome: ApprovalOutcome::Superseded,
+                        reason: Some(reason.to_owned()),
+                        resolved_at_ms: now_ms,
+                    },
+                });
             }
             out
         };
 
-        self.finish_superseded_transitions(transitions).await;
+        self.commit_claimed_transitions(claims).await;
     }
 
     /// Supersedes every pending approval across all panes during graceful daemon shutdown.
     pub(crate) async fn shutdown_all_pending(&self) {
         let now_ms = now_unix_u64();
-        let transitions = {
+        let claims = {
             let mut inner = self.lock_broker();
+            inner.shutting_down = true;
             let candidates = inner.state.all_pending_ids();
             let mut out = Vec::with_capacity(candidates.len());
             for id in candidates {
                 if inner.persisting.contains(&id) {
+                    inner
+                        .superseded_during_persist
+                        .insert(id, "daemon shutting down".to_owned());
+                    continue;
+                }
+                if inner.resolving.contains(&id) {
                     continue;
                 }
                 let Some(payload_sha256) = inner.state.get(id).map(|e| e.payload_sha256) else {
                     continue;
                 };
-                if let Some(resolution) =
-                    inner
-                        .state
-                        .supersede(id, Some("daemon shutting down".to_owned()), now_ms)
-                {
-                    let waiter = inner.waiters.remove(&id);
-                    out.push(PendingTransition {
-                        approval_id: id,
-                        payload_sha256,
-                        resolution,
-                        waiter,
-                    });
-                }
+                inner.resolving.insert(id);
+                out.push(ClaimedTransition {
+                    approval_id: id,
+                    payload_sha256,
+                    resolution: ApprovalResolution {
+                        outcome: ApprovalOutcome::Superseded,
+                        reason: Some("daemon shutting down".to_owned()),
+                        resolved_at_ms: now_ms,
+                    },
+                });
             }
             out
         };
 
-        self.finish_superseded_transitions(transitions).await;
+        self.commit_claimed_transitions(claims).await;
     }
 
-    async fn finish_superseded_transitions(&self, transitions: Vec<PendingTransition>) {
-        for transition in transitions {
-            if let Err(err) = self
+    async fn commit_claimed_transitions(&self, claims: Vec<ClaimedTransition>) {
+        if claims.is_empty() {
+            return;
+        }
+        let mut guard = ResolvingBatchGuard {
+            broker: &self.broker,
+            remaining: claims.iter().map(|c| c.approval_id).collect(),
+        };
+
+        for claim in claims {
+            match self
                 .store
                 .resolve_approval_cas(
-                    transition.approval_id.0,
-                    transition.payload_sha256,
-                    map_store_outcome(transition.resolution.outcome),
-                    transition.resolution.reason.clone(),
-                    transition.resolution.resolved_at_ms,
+                    claim.approval_id.0,
+                    claim.payload_sha256,
+                    map_store_outcome(claim.resolution.outcome),
+                    claim.resolution.reason.clone(),
+                    claim.resolution.resolved_at_ms,
                 )
                 .await
             {
-                tracing::warn!(
-                    approval_id = %transition.approval_id,
-                    error = %err,
-                    "failed to persist superseded approval state"
-                );
+                Ok(true) => {
+                    let waiter = {
+                        let mut inner = self.lock_broker();
+                        inner.resolving.remove(&claim.approval_id);
+                        guard.remaining.remove(&claim.approval_id);
+                        inner
+                            .state
+                            .commit_resolved(claim.approval_id, claim.resolution.clone());
+                        inner.waiters.remove(&claim.approval_id)
+                    };
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(claim.resolution.clone());
+                    }
+                    self.broadcast(DaemonMessage::ApprovalResolved {
+                        approval_id: claim.approval_id,
+                        applied: false,
+                        reason: claim.resolution.reason,
+                    });
+                }
+                Ok(false) => {
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&claim.approval_id);
+                    guard.remaining.remove(&claim.approval_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        approval_id = %claim.approval_id,
+                        error = %err,
+                        "failed to persist approval state transition"
+                    );
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&claim.approval_id);
+                    guard.remaining.remove(&claim.approval_id);
+                }
             }
-            if let Some(tx) = transition.waiter {
-                let _ = tx.send(transition.resolution.clone());
-            }
-            self.broadcast(DaemonMessage::ApprovalResolved {
-                approval_id: transition.approval_id,
-                applied: false,
-                reason: transition.resolution.reason,
-            });
         }
     }
 
     async fn sweep_expired_and_persist(&self) {
         let now_ms = now_unix_u64();
-        let transitions = {
+        let claims = {
             let mut inner = self.lock_broker();
             if inner.state.pending_count() == 0 {
                 return;
@@ -1031,7 +1546,7 @@ impl ControlPlane {
             let candidates = inner.state.all_pending_ids();
             let mut out = Vec::new();
             for id in candidates {
-                if inner.persisting.contains(&id) {
+                if inner.persisting.contains(&id) || inner.resolving.contains(&id) {
                     continue;
                 }
                 let Some((deadline_ms, payload_sha256)) = inner
@@ -1041,38 +1556,45 @@ impl ControlPlane {
                 else {
                     continue;
                 };
-                if now_ms >= deadline_ms
-                    && let Some(resolution) = inner.state.expire(
-                        id,
-                        Some("approval request timed out".to_owned()),
-                        now_ms,
-                    )
-                {
-                    let waiter = inner.waiters.remove(&id);
-                    out.push(PendingTransition {
+                if now_ms >= deadline_ms {
+                    inner.resolving.insert(id);
+                    out.push(ClaimedTransition {
                         approval_id: id,
                         payload_sha256,
-                        resolution,
-                        waiter,
+                        resolution: ApprovalResolution {
+                            outcome: ApprovalOutcome::TimedOut,
+                            reason: Some("approval request timed out".to_owned()),
+                            resolved_at_ms: now_ms,
+                        },
                     });
                 }
             }
             out
         };
 
-        self.finish_superseded_transitions(transitions).await;
+        self.commit_claimed_transitions(claims).await;
     }
 
     /// Redacts, persists (`hook_events` + `timeline_events`), updates the in-memory
     /// [`TimelineRing`], and broadcasts an external or shell hook event.
     pub(crate) async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
-        let (hook_name, _) =
-            redact_event_text(&self.redactor, &notice.hook_name, MAX_PROTOCOL_TAG_BYTES);
+        if notice.hook_name.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+            || notice.detail.len() > MAX_CONTROL_PLANE_INPUT_BYTES
+        {
+            return Err(DaemonError::InvalidRequest(
+                "hook event field exceeds maximum input size",
+            ));
+        }
+
+        let hook_name =
+            self.redactor
+                .redact_and_sanitize(&notice.hook_name, true, MAX_PROTOCOL_TAG_BYTES);
         if hook_name.trim().is_empty() {
             return Err(DaemonError::InvalidRequest("hook_name must not be empty"));
         }
-        let (detail, _) =
-            redact_event_text(&self.redactor, &notice.detail, MAX_PROTOCOL_TEXT_BYTES);
+        let detail =
+            self.redactor
+                .redact_and_sanitize(&notice.detail, false, MAX_PROTOCOL_TEXT_BYTES);
         let timestamp_ms = if notice.timestamp_ms == 0 {
             now_unix_u64()
         } else {
@@ -1136,6 +1658,42 @@ impl ControlPlane {
         }));
 
         Ok(())
+    }
+
+    /// Lists recent redacted hook execution events directly from SQLite's `hook_events` table
+    /// (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below `MAX_FRAME_BYTES`).
+    pub(crate) async fn list_hook_events(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<HookEventSummary>, DaemonError> {
+        let requested = limit.map_or(MAX_HOOK_EVENTS, |n| {
+            usize::try_from(n)
+                .unwrap_or(MAX_HOOK_EVENTS)
+                .min(MAX_HOOK_EVENTS)
+        });
+        if requested == 0 {
+            return Ok(Vec::new());
+        }
+
+        let stored = self.store.list_hook_events(requested).await?;
+        let mut out = Vec::with_capacity(stored.len());
+        let mut approx_bytes = 0usize;
+        for record in stored {
+            let summary = hook_record_to_summary(&self.redactor, record);
+            let entry_bytes = summary.hook_name.len()
+                + summary.agent_kind.len()
+                + summary.detail.len()
+                + summary.outcome.as_ref().map_or(0, String::len)
+                + 64;
+            if !out.is_empty()
+                && approx_bytes.saturating_add(entry_bytes) > MAX_HOOK_LIST_PAYLOAD_BYTES
+            {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(entry_bytes);
+            out.push(summary);
+        }
+        Ok(out)
     }
 
     /// Collects and deterministically merges all pending asks across P0..P3:
@@ -1202,14 +1760,14 @@ impl ControlPlane {
             .await?;
         let in_mem = {
             let ring = self.lock_timeline();
-            ring.summaries(pane_id, bounded)
+            ring.summaries_with_redactor(&self.redactor, pane_id, bounded)
         };
 
         let mut seen: HashSet<String> = HashSet::with_capacity(stored.len() + in_mem.len());
         let mut merged: Vec<TimelineEventSummary> = Vec::with_capacity(stored.len() + in_mem.len());
 
         for record in stored {
-            let summary = timeline_record_to_summary(record);
+            let summary = timeline_record_to_summary(&self.redactor, record);
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
@@ -1261,11 +1819,15 @@ impl ControlPlane {
             return Vec::new();
         }
 
+        let Ok(permit) = Arc::clone(&self.decision_scan_slots).acquire_owned().await else {
+            return Vec::new();
+        };
         let redactor = Arc::clone(&self.redactor);
         let now_ms = now_unix_u64();
         let root_list: Vec<PathBuf> = roots.into_iter().collect();
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             read_decision_files_from_roots(&root_list, now_ms, &redactor)
         })
         .await
@@ -1279,9 +1841,12 @@ impl ControlPlane {
 
     async fn record_timeline_best_effort(&self, entry: TimelineEntryParams<'_>) {
         let event_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
-        let (safe_title, _) =
-            redact_event_text(&self.redactor, entry.title, MAX_PROTOCOL_TEXT_BYTES);
-        let (safe_body, _) = redact_event_text(&self.redactor, entry.body, MAX_PROTOCOL_TEXT_BYTES);
+        let safe_title =
+            self.redactor
+                .redact_and_sanitize(entry.title, true, MAX_PROTOCOL_TEXT_BYTES);
+        let safe_body =
+            self.redactor
+                .redact_and_sanitize(entry.body, false, MAX_PROTOCOL_TEXT_BYTES);
         {
             let mut ring = self.lock_timeline();
             ring.push_redacted(
@@ -1330,6 +1895,10 @@ fn read_decision_files_from_roots(
     let mut seen_ids = HashSet::new();
 
     for (root_idx, root) in roots.iter().enumerate() {
+        if let Err(err) = validate_real_directory(root) {
+            tracing::debug!(error = %err, "skipped unsafe decision root directory");
+            continue;
+        }
         for filename in DECISION_FILE_CANDIDATES {
             if asks.len() >= MAX_PENDING_ASKS {
                 return asks;
@@ -1448,16 +2017,19 @@ fn parse_hook_agent_and_actor(hook_name: &str) -> (String, TimelineActor) {
     ("hook".to_owned(), TimelineActor::Hook)
 }
 
-fn timeline_record_to_summary(record: TimelineEventRecord) -> TimelineEventSummary {
+fn timeline_record_to_summary(
+    redactor: &Redactor,
+    record: TimelineEventRecord,
+) -> TimelineEventSummary {
     let summary_full = match (record.title.is_empty(), record.body.is_empty()) {
         (false, false) => format!("{}: {}", record.title, record.body),
         (false, true) => record.title,
         (true, false) => record.body,
         (true, true) => String::new(),
     };
-    let summary = truncate_utf8(&summary_full, MAX_PROTOCOL_TEXT_BYTES).to_owned();
-    let event_id = truncate_utf8(&record.event_id, MAX_PROTOCOL_TAG_BYTES).to_owned();
-    let kind = truncate_utf8(&record.kind, MAX_PROTOCOL_TAG_BYTES).to_owned();
+    let summary = redactor.redact_and_sanitize(&summary_full, false, MAX_PROTOCOL_TEXT_BYTES);
+    let event_id = redactor.redact_and_sanitize(&record.event_id, true, MAX_PROTOCOL_TAG_BYTES);
+    let kind = redactor.redact_and_sanitize(&record.kind, true, MAX_PROTOCOL_TAG_BYTES);
 
     TimelineEventSummary {
         event_id,
@@ -1467,5 +2039,21 @@ fn timeline_record_to_summary(record: TimelineEventRecord) -> TimelineEventSumma
         summary,
         diff_origin: record.diff_origin.map(map_protocol_diff_origin),
         timestamp_ms: record.timestamp_ms,
+    }
+}
+
+fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookEventSummary {
+    HookEventSummary {
+        hook_event_id: u64::try_from(record.seq).unwrap_or(0),
+        pane_id: record.pane_id.map(PaneId),
+        hook_name: redactor.redact_and_sanitize(&record.hook_name, true, MAX_PROTOCOL_TAG_BYTES),
+        agent_kind: redactor.redact_and_sanitize(&record.agent_kind, true, MAX_PROTOCOL_TAG_BYTES),
+        detail: redactor.redact_and_sanitize(&record.detail, false, MAX_PROTOCOL_TEXT_BYTES),
+        outcome: record
+            .outcome
+            .map(|text| redactor.redact_and_sanitize(&text, true, MAX_PROTOCOL_TAG_BYTES)),
+        exit_code: record.exit_code,
+        duration_ms: record.duration_ms,
+        created_at_ms: record.timestamp_ms,
     }
 }

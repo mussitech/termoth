@@ -3,7 +3,7 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, NewApprovalRecord, NewCommandBlock,
+    ApprovalOutcome as StoreApprovalOutcome, HookEventRecord, NewApprovalRecord, NewCommandBlock,
     NewHookEventRecord, NewNotification, NewTimelineEventRecord, Pane,
     PaneStatus as StorePaneStatus, Project, Store, StoreError, TimelineEventRecord, Workspace,
     default_db_path,
@@ -66,6 +66,10 @@ enum StoreOp {
     RecordHookEvent {
         record: NewHookEventRecord,
         reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ListHookEvents {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<HookEventRecord>, StoreError>>,
     },
     Flush(oneshot::Sender<()>),
 }
@@ -311,6 +315,23 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
+    /// Lists up to `limit` most recent persisted hook execution events, newest first.
+    pub(crate) async fn list_hook_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<HookEventRecord>, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::ListHookEvents {
+                limit,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
     /// Waits until all previously enqueued store writes have committed to SQLite.
     pub async fn flush(&self) -> Result<(), DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -460,6 +481,10 @@ fn execute_store_op(store: &Store, active_blocks: &mut HashMap<String, i64>, op:
         }
         StoreOp::RecordHookEvent { record, reply } => {
             let res = store.record_hook_event(&record);
+            let _ = reply.send(res);
+        }
+        StoreOp::ListHookEvents { limit, reply } => {
+            let res = store.list_hook_events(limit);
             let _ = reply.send(res);
         }
         StoreOp::Flush(reply) => {

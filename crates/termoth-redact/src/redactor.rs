@@ -834,6 +834,634 @@ impl Redactor {
             findings,
         }
     }
+
+    /// Performs non-mutating multi-pass span-union redaction across `raw`, ANSI/invisible-stripped
+    /// `pre_cleaned`, control-boundary-normalized, and control-collapsed views, emits each merged
+    /// `[REDACTED:<kind>:<hash4>]` marker once, sanitizes residual control/C1/BiDi/invisible
+    /// characters, and truncates safely at a UTF-8 character boundary to at most `max_bytes`.
+    #[must_use]
+    pub fn redact_and_sanitize(&self, raw: &str, single_line: bool, max_bytes: usize) -> String {
+        self.redact_and_sanitize_with_count(raw, single_line, max_bytes)
+            .0
+    }
+
+    /// Like [`Self::redact_and_sanitize`], returning `(sanitized_text, merged_redaction_count)`.
+    #[must_use]
+    pub fn redact_and_sanitize_with_count(
+        &self,
+        raw: &str,
+        single_line: bool,
+        max_bytes: usize,
+    ) -> (String, usize) {
+        if raw.is_empty() {
+            return (String::new(), 0);
+        }
+
+        let report_raw = self.redact_with_report(raw);
+
+        let mut has_pre_clean = false;
+        let mut has_stripped_control_or_escape = false;
+        let mut pre_cleaned_buf = String::new();
+        for_each_clean_unit(raw, |unit| match unit {
+            CleanUnit::Keep { ch, .. } => {
+                if has_pre_clean {
+                    pre_cleaned_buf.push(ch);
+                }
+            }
+            CleanUnit::LineSep { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+                pre_cleaned_buf.push('\n');
+            }
+            CleanUnit::StrippedControlOrEscape { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+                has_stripped_control_or_escape = true;
+            }
+            CleanUnit::StrippedInvisible { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+            }
+        });
+
+        let pre_cleaned: Cow<'_, str> = if has_pre_clean {
+            Cow::Owned(pre_cleaned_buf)
+        } else {
+            Cow::Borrowed(raw)
+        };
+
+        let report_pre_findings = if has_pre_clean {
+            self.redact_with_report(&pre_cleaned).findings
+        } else {
+            Vec::new()
+        };
+
+        let boundary_normalized =
+            has_stripped_control_or_escape.then(|| build_boundary_normalized(raw));
+        let report_boundary_findings = match boundary_normalized.as_deref() {
+            Some(view) => self.redact_with_report(view).findings,
+            None => Vec::new(),
+        };
+
+        let has_collapsed_controls = pre_cleaned.chars().any(is_unsafe_invisible_or_control);
+        let collapsed: Cow<'_, str> = if has_collapsed_controls {
+            Cow::Owned(
+                pre_cleaned
+                    .chars()
+                    .filter(|&ch| !is_unsafe_invisible_or_control(ch))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(pre_cleaned.as_ref())
+        };
+        let report_collapsed = self.redact_collapsed_with_report(&collapsed);
+
+        let total_findings = report_raw.findings.len()
+            + report_pre_findings.len()
+            + report_boundary_findings.len()
+            + report_collapsed.findings.len();
+        if total_findings == 0 {
+            return (
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
+                0,
+            );
+        }
+
+        let max_pre = pre_cleaned.len();
+        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
+
+        if !report_raw.findings.is_empty() {
+            if has_pre_clean {
+                let raw_to_pre = build_raw_to_pre_offsets(raw);
+                push_mapped_findings(
+                    raw,
+                    &pre_cleaned,
+                    &raw_to_pre,
+                    report_raw.findings,
+                    0,
+                    &mut intervals,
+                );
+            } else {
+                push_direct_findings(&pre_cleaned, report_raw.findings, 0, &mut intervals);
+            }
+        }
+
+        push_direct_findings(&pre_cleaned, report_pre_findings, 1, &mut intervals);
+
+        if !report_boundary_findings.is_empty()
+            && let Some(view) = boundary_normalized.as_deref()
+        {
+            let boundary_to_pre = build_boundary_to_pre_offsets(raw, view.len());
+            push_mapped_findings(
+                view,
+                &pre_cleaned,
+                &boundary_to_pre,
+                report_boundary_findings,
+                2,
+                &mut intervals,
+            );
+        }
+
+        if !report_collapsed.findings.is_empty() {
+            if collapsed.len() == pre_cleaned.len() {
+                push_direct_findings(&pre_cleaned, report_collapsed.findings, 3, &mut intervals);
+            } else {
+                let (collapsed_to_pre_start, collapsed_to_pre_end) =
+                    build_collapsed_to_pre_maps(&pre_cleaned, collapsed.len());
+                for finding in report_collapsed.findings {
+                    if finding.byte_range.is_empty() {
+                        continue;
+                    }
+                    let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
+                        continue;
+                    };
+                    let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start)
+                    else {
+                        continue;
+                    };
+                    let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
+                        continue;
+                    };
+                    let start = pre_start.min(max_pre);
+                    let end = pre_end.min(max_pre);
+                    if start < end {
+                        intervals.push((start, end, 3, finding.kind));
+                    }
+                }
+            }
+        }
+
+        if intervals.is_empty() {
+            return (
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
+                0,
+            );
+        }
+
+        intervals.sort_by_key(|entry| (entry.0, Reverse(entry.1), entry.2));
+        let mut merged: Vec<(usize, usize, u8, String)> = Vec::with_capacity(intervals.len());
+        for (start, end, priority, kind) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                last.1 = last.1.max(end);
+                if priority < last.2 {
+                    last.2 = priority;
+                    last.3 = kind;
+                }
+            } else {
+                merged.push((start, end, priority, kind));
+            }
+        }
+
+        let mut redacted = String::with_capacity(pre_cleaned.len());
+        let mut cursor = 0usize;
+        let mut emitted_count = 0usize;
+        for (start, end, _priority, kind) in merged {
+            if start < cursor || end > pre_cleaned.len() || start >= end {
+                continue;
+            }
+            if let Some(prefix) = pre_cleaned.get(cursor..start) {
+                push_clean_slice(&mut redacted, prefix, single_line);
+            }
+            if let Some(secret_slice) = pre_cleaned.get(start..end) {
+                let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
+                redacted.push_str("[REDACTED:");
+                redacted.push_str(&kind);
+                redacted.push(':');
+                redacted.push_str(&hash_prefix);
+                redacted.push(']');
+                emitted_count += 1;
+            }
+            cursor = end;
+        }
+        if let Some(tail) = pre_cleaned.get(cursor..) {
+            push_clean_slice(&mut redacted, tail, single_line);
+        }
+
+        (
+            truncate_utf8(&redacted, max_bytes).to_owned(),
+            emitted_count,
+        )
+    }
+}
+
+const fn is_unsafe_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+const fn is_unicode_line_separator(ch: char) -> bool {
+    matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// Returns `true` for C0/C1 control characters and Unicode `Default_Ignorable_Code_Point`,
+/// BiDi override/isolate, variation-selector, filler, and tag characters that can split
+/// tokens or spoof terminal/UI display.
+#[must_use]
+pub fn is_unsafe_invisible_or_control(ch: char) -> bool {
+    ch.is_control() || is_unsafe_invisible_format(ch)
+}
+
+enum CleanUnit {
+    Keep { ch: char, start: usize, end: usize },
+    LineSep { start: usize, end: usize },
+    StrippedControlOrEscape { start: usize, end: usize },
+    StrippedInvisible { start: usize, end: usize },
+}
+
+fn scan_csi_tail(bytes: &[u8], mut p: usize) -> usize {
+    while bytes.get(p).is_some_and(|&b| (0x30..=0x3F).contains(&b)) {
+        p += 1;
+    }
+    while bytes.get(p).is_some_and(|&b| (0x20..=0x2F).contains(&b)) {
+        p += 1;
+    }
+    if bytes.get(p).is_some_and(|&b| (0x40..=0x7E).contains(&b)) {
+        p += 1;
+    }
+    p
+}
+
+fn scan_delimited_escape(
+    bytes: &[u8],
+    payload_start: usize,
+    allow_bel: bool,
+    no_term_before: &mut usize,
+) -> usize {
+    if payload_start < *no_term_before {
+        return payload_start;
+    }
+    let mut p = payload_start;
+    while let Some(&b) = bytes.get(p) {
+        if allow_bel && b == 0x07 {
+            return p + 1;
+        }
+        if b == 0x1B && bytes.get(p + 1) == Some(&b'\\') {
+            return p + 2;
+        }
+        if b == 0xC2 && bytes.get(p + 1) == Some(&0x9C) {
+            return p + 2;
+        }
+        if b == b'\n' || b == b'\r' {
+            *no_term_before = p;
+            return payload_start;
+        }
+        p += 1;
+    }
+    *no_term_before = bytes.len();
+    payload_start
+}
+
+fn for_each_clean_unit(raw: &str, mut emit: impl FnMut(CleanUnit)) {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut osc_no_term_before = 0usize;
+    let mut st_no_term_before = 0usize;
+
+    while let Some(rest) = raw.get(pos..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let ch_end = pos + ch.len_utf8();
+
+        if ch == '\x1b' {
+            let esc_end = match bytes.get(ch_end).copied() {
+                Some(b'[') => scan_csi_tail(bytes, ch_end + 1),
+                Some(b']') => {
+                    scan_delimited_escape(bytes, ch_end + 1, true, &mut osc_no_term_before)
+                }
+                Some(b'P' | b'X' | b'^' | b'_') => {
+                    scan_delimited_escape(bytes, ch_end + 1, false, &mut st_no_term_before)
+                }
+                Some(b) if (0x20..=0x2F).contains(&b) => {
+                    let mut p = ch_end + 1;
+                    while bytes.get(p).is_some_and(|&c| (0x20..=0x2F).contains(&c)) {
+                        p += 1;
+                    }
+                    if bytes.get(p).is_some_and(|&c| (0x30..=0x7E).contains(&c)) {
+                        p += 1;
+                    }
+                    p
+                }
+                _ => ch_end,
+            };
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+
+        if ch == '\u{009B}' {
+            let esc_end = scan_csi_tail(bytes, ch_end);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+        if ch == '\u{009D}' {
+            let esc_end = scan_delimited_escape(bytes, ch_end, true, &mut osc_no_term_before);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+        if matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}') {
+            let esc_end = scan_delimited_escape(bytes, ch_end, false, &mut st_no_term_before);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+
+        if ch == '\r' {
+            let end = if bytes.get(ch_end) == Some(&b'\n') {
+                ch_end + 1
+            } else {
+                ch_end
+            };
+            emit(CleanUnit::LineSep { start: pos, end });
+            pos = end;
+            continue;
+        }
+
+        if is_unicode_line_separator(ch) {
+            emit(CleanUnit::LineSep {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        if is_unsafe_invisible_format(ch) {
+            emit(CleanUnit::StrippedInvisible {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        emit(CleanUnit::Keep {
+            ch,
+            start: pos,
+            end: ch_end,
+        });
+        pos = ch_end;
+    }
+}
+
+/// Strips ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences (both 7-bit `ESC` and 8-bit C1 forms)
+/// and all [`is_unsafe_invisible_or_control`] characters in strict linear time `O(n)`.
+///
+/// Line breaks (`\r\n`, bare `\r`, `\u{2028}`, `\u{2029}`) are normalized to `\n` when
+/// `single_line == false`, or replaced alongside `\n` and `\t` with ASCII space `' '` when
+/// `single_line == true`.
+#[must_use]
+pub fn strip_terminal_escapes_and_invisibles(input: &str, single_line: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for_each_clean_unit(input, |unit| match unit {
+        CleanUnit::Keep { ch, .. } => {
+            if single_line && matches!(ch, '\n' | '\t') {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        CleanUnit::LineSep { .. } => {
+            out.push(if single_line { ' ' } else { '\n' });
+        }
+        CleanUnit::StrippedControlOrEscape { .. } | CleanUnit::StrippedInvisible { .. } => {}
+    });
+    out
+}
+
+fn build_boundary_normalized(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for_each_clean_unit(raw, |unit| match unit {
+        CleanUnit::Keep { ch, .. } => out.push(ch),
+        CleanUnit::LineSep { .. } => out.push('\n'),
+        CleanUnit::StrippedControlOrEscape { .. } => out.push(' '),
+        CleanUnit::StrippedInvisible { .. } => {}
+    });
+    out
+}
+
+fn build_raw_to_pre_offsets(raw: &str) -> Vec<usize> {
+    let mut map = vec![0usize; raw.len() + 1];
+    let mut pre_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (start, end, emitted) = match unit {
+            CleanUnit::Keep { ch, start, end } => (start, end, ch.len_utf8()),
+            CleanUnit::LineSep { start, end } => (start, end, 1),
+            CleanUnit::StrippedControlOrEscape { start, end }
+            | CleanUnit::StrippedInvisible { start, end } => (start, end, 0),
+        };
+        if let Some(slice) = map.get_mut(start..end) {
+            slice.fill(pre_pos);
+        }
+        pre_pos += emitted;
+        if let Some(end_slot) = map.get_mut(end) {
+            *end_slot = pre_pos;
+        }
+    });
+    map
+}
+
+fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
+    let mut map = vec![0usize; boundary_len + 1];
+    let mut boundary_pos = 0usize;
+    let mut pre_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (boundary_emitted, pre_emitted) = match unit {
+            CleanUnit::Keep { ch, .. } => {
+                let len = ch.len_utf8();
+                (len, len)
+            }
+            CleanUnit::LineSep { .. } => (1, 1),
+            CleanUnit::StrippedControlOrEscape { .. } => (1, 0),
+            CleanUnit::StrippedInvisible { .. } => (0, 0),
+        };
+        let boundary_end = boundary_pos + boundary_emitted;
+        if let Some(slice) = map.get_mut(boundary_pos..boundary_end) {
+            slice.fill(pre_pos);
+        }
+        boundary_pos = boundary_end;
+        pre_pos += pre_emitted;
+        if let Some(end_slot) = map.get_mut(boundary_pos) {
+            *end_slot = pre_pos;
+        }
+    });
+    map
+}
+
+fn build_collapsed_to_pre_maps(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut to_pre_start = Vec::with_capacity(collapsed_len);
+    let mut to_pre_end = Vec::with_capacity(collapsed_len);
+    for (pre_start, ch) in pre_cleaned.char_indices() {
+        if is_unsafe_invisible_or_control(ch) {
+            continue;
+        }
+        let ch_len = ch.len_utf8();
+        let pre_end = pre_start + ch_len;
+        for _ in 0..ch_len {
+            to_pre_start.push(pre_start);
+            to_pre_end.push(pre_end);
+        }
+    }
+    (to_pre_start, to_pre_end)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let end = input.floor_char_boundary(max_bytes);
+    input.get(..end).unwrap_or_default()
+}
+
+fn push_clean_slice(out: &mut String, slice: &str, single_line: bool) {
+    if single_line {
+        for ch in slice.chars() {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                out.push(' ');
+            } else if !is_unsafe_invisible_or_control(ch) {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(slice);
+    }
+}
+
+fn finalize_clean_text(
+    pre_cleaned: &str,
+    max_bytes: usize,
+    single_line: bool,
+    has_collapsed_controls: bool,
+) -> String {
+    if !single_line || !has_collapsed_controls {
+        return truncate_utf8(pre_cleaned, max_bytes).to_owned();
+    }
+    let mut out = String::with_capacity(pre_cleaned.len());
+    push_clean_slice(&mut out, pre_cleaned, true);
+    truncate_utf8(&out, max_bytes).to_owned()
+}
+
+fn push_direct_findings(
+    pre_cleaned: &str,
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    let max_pre = pre_cleaned.len();
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let start = pre_cleaned.floor_char_boundary(finding.byte_range.start.min(max_pre));
+        let end = pre_cleaned.ceil_char_boundary(finding.byte_range.end.min(max_pre));
+        if start < end {
+            intervals.push((start, end, priority, finding.kind));
+        }
+    }
+}
+
+fn push_mapped_findings(
+    source: &str,
+    pre_cleaned: &str,
+    source_to_pre: &[usize],
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    let max_pre = pre_cleaned.len();
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let src_start = source.floor_char_boundary(finding.byte_range.start.min(source.len()));
+        let src_end = source.ceil_char_boundary(finding.byte_range.end.min(source.len()));
+        let start = pre_cleaned.floor_char_boundary(
+            source_to_pre
+                .get(src_start)
+                .copied()
+                .unwrap_or(0)
+                .min(max_pre),
+        );
+        let end = pre_cleaned.ceil_char_boundary(
+            source_to_pre
+                .get(src_end)
+                .copied()
+                .unwrap_or(max_pre)
+                .min(max_pre),
+        );
+        if start < end {
+            intervals.push((start, end, priority, finding.kind));
+        }
+    }
 }
 
 /// Computes the first 4 lowercase hex characters of `SHA-256(bytes)`.
@@ -1165,6 +1793,49 @@ mod tests {
                 report.text
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn redact_and_sanitize_defeats_ansi_bidi_and_invisible_evasion_linearly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let aws_left = ["AK", "IA0123"].concat();
+        let aws_right = "456789ABCDEF";
+        let full_aws = format!("{aws_left}{aws_right}");
+        let expected_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(full_aws.as_bytes()));
+
+        // Split secrets across ZWSP, soft hyphen, 7-bit CSI, 8-bit CSI, OSC, and BiDi overrides.
+        for payload in [
+            format!("key={aws_left}\u{200B}{aws_right}"),
+            format!("key={aws_left}\u{00AD}{aws_right}"),
+            format!("key={aws_left}\x1b[31m{aws_right}\x1b[0m"),
+            format!("key={aws_left}\u{009B}31m{aws_right}\u{009B}0m"),
+            format!("key={aws_left}\x1b]0;title\x07{aws_right}"),
+            format!("key={aws_left}\u{202E}{aws_right}"),
+        ] {
+            let out = redactor.redact_and_sanitize(&payload, true, 1024);
+            assert_eq!(out, format!("key={expected_tag}"), "input: {payload:?}");
+            assert!(!out.contains(&aws_left));
+            assert!(!out.contains(aws_right));
+            assert!(!out.chars().any(is_unsafe_invisible_or_control));
+        }
+
+        // Line normalization and C1/BiDi stripping on clean text (single-line vs multi-line).
+        let dirty = "a\x1b[31mb\u{009B}1mc\u{202E}d\r\ne\u{2028}f\u{2029}g\u{200B}h";
+        assert_eq!(
+            strip_terminal_escapes_and_invisibles(dirty, false),
+            "abcd\ne\nf\ngh"
+        );
+        assert_eq!(
+            strip_terminal_escapes_and_invisibles(dirty, true),
+            "abcd e f gh"
+        );
+
+        // Adversarial unterminated OSC flood completes in linear time O(n).
+        let osc_flood = "\x1b]".repeat(50_000);
+        assert!(strip_terminal_escapes_and_invisibles(&osc_flood, true).is_empty());
 
         Ok(())
     }

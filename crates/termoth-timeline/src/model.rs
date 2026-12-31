@@ -1,12 +1,18 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, TimelineActor,
     TimelineDiffOrigin, TimelineEventSummary,
 };
-use termoth_redact::Redactor;
+use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
+
+fn default_summary_redactor() -> Option<&'static Redactor> {
+    static REDACTOR: OnceLock<Option<Redactor>> = OnceLock::new();
+    REDACTOR.get_or_init(|| Redactor::new().ok()).as_ref()
+}
 
 /// Default maximum number of events retained per [`TimelineRing`] scope.
 pub const MAX_EVENTS_PER_SCOPE: usize = 2_000;
@@ -39,16 +45,15 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or_default()
 }
 
-/// Redacts all secrets in `text` BEFORE applying UTF-8 char-boundary truncation to `max_bytes`.
+/// Redacts all secrets in `text` BEFORE applying UTF-8 char-boundary truncation to `max_bytes`,
+/// using unified multi-pass span-union redaction and ANSI/C1/BiDi/invisible sanitization.
 ///
-/// Running [`Redactor`] prior to truncation ensures a secret spanning the truncation boundary
-/// can never be cut in half to evade pattern matching. Returns `(redacted_and_bounded, redacted_count)`.
+/// Running [`Redactor::redact_and_sanitize_with_count`] prior to truncation ensures neither a
+/// secret spanning the truncation boundary nor invisible/escape-split secrets can evade matching.
+/// Returns `(redacted_and_bounded, redacted_count)`.
 #[must_use]
 pub fn redact_event_text(redactor: &Redactor, text: &str, max_bytes: usize) -> (String, usize) {
-    let report = redactor.redact_with_report(text);
-    let redacted_count = report.findings.len();
-    let bounded = truncate_utf8(report.text.as_ref(), max_bytes);
-    (bounded.to_owned(), redacted_count)
+    redactor.redact_and_sanitize_with_count(text, false, max_bytes)
 }
 
 /// Semantic category of an activity event recorded on a pane or workspace timeline.
@@ -274,23 +279,54 @@ impl TimelineEvent {
             .saturating_add(diff_redactions);
     }
 
-    /// Projects this event into a wire-safe [`TimelineEventSummary`] bounded to protocol limits.
+    /// Projects this event into a wire-safe [`TimelineEventSummary`] bounded to protocol limits,
+    /// re-running redaction and sanitization on the joined `title: body` summary so separately
+    /// stored fields cannot recombine into an unredacted secret.
     #[must_use]
     pub fn to_summary(&self) -> TimelineEventSummary {
-        let summary_full = match (self.title.is_empty(), self.body.is_empty()) {
-            (false, false) => format!("{}: {}", self.title, self.body),
-            (false, true) => self.title.clone(),
-            (true, false) => self.body.clone(),
-            (true, true) => String::new(),
-        };
-        let summary = truncate_utf8(&summary_full, MAX_PROTOCOL_TEXT_BYTES).to_owned();
+        match default_summary_redactor() {
+            Some(redactor) => self.to_summary_with_redactor(redactor),
+            None => self.to_summary_fallback(),
+        }
+    }
+
+    /// Projects this event into a wire-safe [`TimelineEventSummary`] using a caller-supplied
+    /// [`Redactor`] to re-redact and sanitize the joined `title: body` summary.
+    #[must_use]
+    pub fn to_summary_with_redactor(&self, redactor: &Redactor) -> TimelineEventSummary {
+        let summary_full = self.joined_summary();
+        let summary = redactor.redact_and_sanitize(&summary_full, false, MAX_PROTOCOL_TEXT_BYTES);
+        let event_id = redactor.redact_and_sanitize(&self.event_id, true, MAX_PROTOCOL_TAG_BYTES);
 
         TimelineEventSummary {
-            event_id: truncate_utf8(&self.event_id, MAX_PROTOCOL_TAG_BYTES).to_owned(),
+            event_id,
             pane_id: self.pane_id,
             actor: self.actor,
             kind: self.kind.as_str().to_owned(),
             summary,
+            diff_origin: self.diff.as_ref().map(|d| d.origin),
+            timestamp_ms: self.timestamp_ms,
+        }
+    }
+
+    fn joined_summary(&self) -> String {
+        match (self.title.is_empty(), self.body.is_empty()) {
+            (false, false) => format!("{}: {}", self.title, self.body),
+            (false, true) => self.title.clone(),
+            (true, false) => self.body.clone(),
+            (true, true) => String::new(),
+        }
+    }
+
+    fn to_summary_fallback(&self) -> TimelineEventSummary {
+        let clean_summary = strip_terminal_escapes_and_invisibles(&self.joined_summary(), false);
+        let clean_id = strip_terminal_escapes_and_invisibles(&self.event_id, true);
+        TimelineEventSummary {
+            event_id: truncate_utf8(&clean_id, MAX_PROTOCOL_TAG_BYTES).to_owned(),
+            pane_id: self.pane_id,
+            actor: self.actor,
+            kind: self.kind.as_str().to_owned(),
+            summary: truncate_utf8(&clean_summary, MAX_PROTOCOL_TEXT_BYTES).to_owned(),
             diff_origin: self.diff.as_ref().map(|d| d.origin),
             timestamp_ms: self.timestamp_ms,
         }
@@ -450,6 +486,22 @@ impl TimelineRing {
         self.list(pane_id, clamped)
             .into_iter()
             .map(TimelineEvent::to_summary)
+            .collect()
+    }
+
+    /// Projects up to `min(limit, MAX_TIMELINE_EVENTS)` most recent matching events into
+    /// protocol [`TimelineEventSummary`] records using a caller-supplied [`Redactor`].
+    #[must_use]
+    pub fn summaries_with_redactor(
+        &self,
+        redactor: &Redactor,
+        pane_id: Option<PaneId>,
+        limit: usize,
+    ) -> Vec<TimelineEventSummary> {
+        let clamped = limit.min(MAX_TIMELINE_EVENTS);
+        self.list(pane_id, clamped)
+            .into_iter()
+            .map(|event| event.to_summary_with_redactor(redactor))
             .collect()
     }
 }
