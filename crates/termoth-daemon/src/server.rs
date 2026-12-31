@@ -618,6 +618,19 @@ async fn dispatch_client_message(
                 reason: Some("no pending approval matches that id".to_owned()),
             })
         }
+        ClientMessage::SubmitApproval(_) => DispatchOutcome::Reply(DaemonMessage::Error {
+            code: "approval_broker_unavailable".to_owned(),
+            message: "approval broker is not active yet".to_owned(),
+        }),
+        ClientMessage::ListPendingAsks => {
+            DispatchOutcome::Reply(DaemonMessage::PendingAsksList { asks: Vec::new() })
+        }
+        ClientMessage::ListMthopPeers => {
+            DispatchOutcome::Reply(DaemonMessage::MthopPeersList { peers: Vec::new() })
+        }
+        ClientMessage::ListTimeline { .. } => {
+            DispatchOutcome::Reply(DaemonMessage::TimelineList { events: Vec::new() })
+        }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
 }

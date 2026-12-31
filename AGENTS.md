@@ -14,8 +14,11 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-git`: Pure-Rust git status, worktree health, bounded redacted unified diff, and coalesced filesystem watcher. `#![forbid(unsafe_code)]`.
 - `crates/termoth-monitor`: Cross-platform real-time host CPU/RAM, Termoth core (`app` + `daemon`), and per-pane process-tree telemetry without reading process `argv` or `environ`. `#![forbid(unsafe_code)]`.
+- `crates/termoth-timeline`: Redacted per-pane and workspace activity timeline aggregation with exact tool-diff and worktree-delta attribution. `#![forbid(unsafe_code)]`.
+- `crates/termoth-adapters`: External agent, `mthop` peer discovery, and decision-file adapters producing bounded, redacted control-plane summaries. `#![forbid(unsafe_code)]`.
 - `crates/termoth-daemon`: Persistent headless terminal daemon (`termothd`) with owner-only local IPC, authoritative VT/PTY pane actors, and serialized SQLite persistence. Minimal OS security-primitive `unsafe` is strictly isolated to `crates/termoth-daemon/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-cli`: Control CLI and daemon launcher (`termoth`) over the versioned daemon IPC protocol. `#![forbid(unsafe_code)]`.
+- `crates/termoth-hook`: External agent hook bridge (`termoth-hook`) that redacts payloads, computes canonical SHA-256 digests, and submits CAS-verified approval requests to `termothd` over owner-only local IPC. `#![forbid(unsafe_code)]`.
 - `crates/termoth-ui`: GPUI theme conversion, bundled static desktop fonts (`Figtree` + `JetBrains Mono`), binary split-tree workspace layout, and thin terminal viewport mirror with bounded Kitty image cache and 0-RTT local key encoding. `#![forbid(unsafe_code)]`.
 - `crates/termoth-app`: Cross-platform native GPUI desktop terminal shell (`termoth-app`) wiring the Tokio `termoth-daemon` bridge, background `termoth-git` watcher bridge, and canonical Termoth window chrome (titlebar, sidebar, footer, interactive split view, opaque command palette, and find bar). `#![forbid(unsafe_code)]`.
 - `xtask`: Workspace build/check automation.

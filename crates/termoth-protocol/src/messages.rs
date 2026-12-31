@@ -4,6 +4,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::Lane;
 
+/// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_PROTOCOL_TAG_BYTES: usize = 128;
+
+/// Maximum byte length for redacted human-readable text fields (summaries, commands, reasons, titles, details).
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_PROTOCOL_TEXT_BYTES: usize = 8 * 1024;
+
+/// Exact byte length of a lowercase hex-encoded SHA-256 digest (64 ASCII hex characters).
+pub const SHA256_HEX_LEN: usize = 64;
+
+/// Hard upper bound on [`SubmitApprovalRequest::timeout_ms`] (30 minutes).
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_APPROVAL_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+
+/// Maximum number of [`PendingAskSummary`] entries returned in a single [`DaemonMessage::PendingAsksList`].
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_PENDING_ASKS: usize = 256;
+
+/// Maximum number of [`MthopPeerSummary`] entries returned in a single [`DaemonMessage::MthopPeersList`].
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_MTHOP_PEERS: usize = 256;
+
+/// Maximum number of [`TimelineEventSummary`] entries requested or returned in a single [`DaemonMessage::TimelineList`].
+///
+/// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
+/// [`crate::MAX_FRAME_BYTES`] before payload allocation.
+pub const MAX_TIMELINE_EVENTS: usize = 1000;
+
 /// Opaque unique identifier for a daemon-managed terminal pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
@@ -190,11 +229,200 @@ pub struct HookEventNotice {
     pub timestamp_ms: u64,
 }
 
+/// Terminal resolution state for an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalOutcome {
+    Approved,
+    Denied,
+    Superseded,
+    TimedOut,
+}
+
+/// Origin category of an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalSource {
+    Hook,
+    Mthop,
+    Manual,
+}
+
+/// Request submitted by an external hook (e.g. `termoth-hook`) to prompt the user for
+/// CAS-verified approval and await resolution.
+///
+/// Free-text and digest fields are redacted in [`fmt::Debug`] output so structured logs
+/// never leak prompt summaries, commands, or reasons.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitApprovalRequest {
+    pub pane_id: Option<PaneId>,
+    pub agent_kind: String,
+    pub hook_event: String,
+    pub summary: String,
+    pub redacted_command: String,
+    pub payload_sha256: [u8; 32],
+    pub risk_level: ApprovalRiskLevel,
+    pub reason: String,
+    pub timeout_ms: u64,
+}
+
+impl fmt::Debug for SubmitApprovalRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitApprovalRequest")
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_event_len", &self.hook_event.len())
+            .field("summary_len", &self.summary.len())
+            .field("redacted_command_len", &self.redacted_command.len())
+            .field("payload_sha256_len", &self.payload_sha256.len())
+            .field("risk_level", &self.risk_level)
+            .field("reason_len", &self.reason.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+/// Urgency tier for pending user-attention asks, ordered strictly `P0 < P1 < P2 < P3` so sorting
+/// places the highest-urgency items first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PendingAskPriority {
+    P0Critical,
+    P1Approval,
+    P2Reply,
+    P3Decision,
+}
+
+/// Source subsystem that raised a pending user-attention ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PendingAskSource {
+    HookApproval,
+    MthopMessage,
+    DecisionFile,
+    SystemAlert,
+}
+
+/// Unified summary of a pending user-attention item surfaced by the daemon control plane.
+///
+/// Identifier, digest, and free-text fields are redacted in [`fmt::Debug`] output so structured
+/// logs never leak prompt titles, details, or digest bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAskSummary {
+    pub ask_id: String,
+    pub priority: PendingAskPriority,
+    pub source: PendingAskSource,
+    pub pane_id: Option<PaneId>,
+    pub approval_id: Option<ApprovalId>,
+    pub payload_sha256: Option<[u8; 32]>,
+    pub title: String,
+    pub detail: String,
+    pub risk_level: ApprovalRiskLevel,
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for PendingAskSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAskSummary")
+            .field("ask_id_len", &self.ask_id.len())
+            .field("priority", &self.priority)
+            .field("source", &self.source)
+            .field("pane_id", &self.pane_id)
+            .field("approval_id", &self.approval_id)
+            .field("has_payload_sha256", &self.payload_sha256.is_some())
+            .field("title_len", &self.title.len())
+            .field("detail_len", &self.detail.len())
+            .field("risk_level", &self.risk_level)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
+}
+
+/// Actor identity attributed to a timeline activity event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimelineActor {
+    User,
+    Claude,
+    Codex,
+    Agy,
+    Subagent,
+    Hook,
+    System,
+}
+
+/// Provenance of a code diff attached to a timeline activity event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimelineDiffOrigin {
+    ToolExact,
+    WorktreeDelta,
+}
+
+/// Redacted summary of a single activity event in a pane or workspace timeline.
+///
+/// Identifier, kind, and summary strings are redacted in [`fmt::Debug`] output so structured
+/// logs never leak timeline text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEventSummary {
+    pub event_id: String,
+    pub pane_id: Option<PaneId>,
+    pub actor: TimelineActor,
+    pub kind: String,
+    pub summary: String,
+    pub diff_origin: Option<TimelineDiffOrigin>,
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for TimelineEventSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimelineEventSummary")
+            .field("event_id_len", &self.event_id.len())
+            .field("pane_id", &self.pane_id)
+            .field("actor", &self.actor)
+            .field("kind_len", &self.kind.len())
+            .field("summary_len", &self.summary.len())
+            .field("diff_origin", &self.diff_origin)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+/// Availability status of a discovered `mthop` peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MthopPeerStatus {
+    Online,
+    Listening,
+    Limited,
+    Offline,
+}
+
+/// Summary of a discovered `mthop` peer and its unread/reply counters.
+///
+/// Peer name and agent identifiers are redacted in [`fmt::Debug`] output so structured logs
+/// never leak workspace or peer names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopPeerSummary {
+    pub name: String,
+    pub agent: Option<String>,
+    pub status: MthopPeerStatus,
+    pub pending_messages: u32,
+    pub needs_reply_count: u32,
+    pub last_used_at_ms: u64,
+}
+
+impl fmt::Debug for MthopPeerSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopPeerSummary")
+            .field("name_len", &self.name.len())
+            .field("agent_len", &self.agent.as_ref().map(String::len))
+            .field("status", &self.status)
+            .field("pending_messages", &self.pending_messages)
+            .field("needs_reply_count", &self.needs_reply_count)
+            .field("last_used_at_ms", &self.last_used_at_ms)
+            .finish()
+    }
+}
+
 /// Messages sent from a GUI/TUI client to the local Termoth daemon.
 ///
-/// Sensitive variants (`InputBytes`, `KeyEvent`, `SpawnPane`) redact raw input bytes, keystrokes,
-/// and environment values in [`fmt::Debug`] output so tracing never leaks typed passwords or
-/// secrets.
+/// Sensitive variants (`InputBytes`, `KeyEvent`, `SpawnPane`, `SubmitApproval`) redact raw input
+/// bytes, keystrokes, environment values, and approval text in [`fmt::Debug`] output so tracing
+/// never leaks typed passwords or secrets.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
     SpawnPane(SpawnPaneRequest),
@@ -251,6 +479,17 @@ pub enum ClientMessage {
     EmitHookEvent(HookEventNotice),
     /// Query the daemon PID and spawned shell PIDs of all live daemon-managed panes.
     ListPanePids,
+    /// Submit a redacted external hook approval request and await its CAS-verified outcome.
+    SubmitApproval(SubmitApprovalRequest),
+    /// Query all pending user-attention asks ordered by priority.
+    ListPendingAsks,
+    /// Query discovered `mthop` peers and unread/reply counters.
+    ListMthopPeers,
+    /// Query recent redacted timeline events (optionally filtered to a single pane).
+    ListTimeline {
+        pane_id: Option<PaneId>,
+        limit: u32,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -322,6 +561,14 @@ impl fmt::Debug for ClientMessage {
                 .field("timestamp_ms", &notice.timestamp_ms)
                 .finish(),
             Self::ListPanePids => f.write_str("ListPanePids"),
+            Self::SubmitApproval(req) => f.debug_tuple("SubmitApproval").field(req).finish(),
+            Self::ListPendingAsks => f.write_str("ListPendingAsks"),
+            Self::ListMthopPeers => f.write_str("ListMthopPeers"),
+            Self::ListTimeline { pane_id, limit } => f
+                .debug_struct("ListTimeline")
+                .field("pane_id", pane_id)
+                .field("limit", limit)
+                .finish(),
         }
     }
 }
@@ -331,7 +578,9 @@ impl ClientMessage {
     pub const fn default_lane(&self) -> Lane {
         match self {
             Self::FrameAck { .. } => Lane::RenderDelta,
-            Self::ResolveApproval { .. } | Self::EmitHookEvent(_) => Lane::EventsHooks,
+            Self::ResolveApproval { .. } | Self::EmitHookEvent(_) | Self::SubmitApproval(_) => {
+                Lane::EventsHooks
+            }
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }
@@ -343,6 +592,9 @@ impl ClientMessage {
             | Self::Ping
             | Self::ListPanes
             | Self::ListPanePids
+            | Self::ListPendingAsks
+            | Self::ListMthopPeers
+            | Self::ListTimeline { .. }
             | Self::Shutdown
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
@@ -403,17 +655,36 @@ pub enum DaemonMessage {
         daemon_pid: u32,
         panes: Vec<PanePidInfo>,
     },
+    /// Terminal outcome returned to the caller of [`ClientMessage::SubmitApproval`].
+    ApprovalSubmissionOutcome {
+        approval_id: ApprovalId,
+        outcome: ApprovalOutcome,
+        reason: Option<String>,
+    },
+    /// Reply to [`ClientMessage::ListPendingAsks`].
+    PendingAsksList {
+        asks: Vec<PendingAskSummary>,
+    },
+    /// Reply to [`ClientMessage::ListMthopPeers`].
+    MthopPeersList {
+        peers: Vec<MthopPeerSummary>,
+    },
+    /// Reply to [`ClientMessage::ListTimeline`].
+    TimelineList {
+        events: Vec<TimelineEventSummary>,
+    },
 }
 
 impl DaemonMessage {
     /// Returns the recommended IPC [`Lane`] for this daemon message.
     pub const fn default_lane(&self) -> Lane {
         match self {
-            Self::PaneAttached { .. } => Lane::Snapshot,
+            Self::PaneAttached { .. } | Self::TimelineList { .. } => Lane::Snapshot,
             Self::RenderDelta(_) => Lane::RenderDelta,
             Self::PaneStatusUpdate(_)
             | Self::ApprovalRequest(_)
             | Self::ApprovalResolved { .. }
+            | Self::ApprovalSubmissionOutcome { .. }
             | Self::HookEventNotice(_)
             | Self::KeyModeChanged { .. } => Lane::EventsHooks,
             Self::PaneSpawned { .. }
@@ -423,6 +694,8 @@ impl DaemonMessage {
             | Self::Pong { .. }
             | Self::PaneList { .. }
             | Self::PanePids { .. }
+            | Self::PendingAsksList { .. }
+            | Self::MthopPeersList { .. }
             | Self::Ack
             | Self::ShutdownAck => Lane::ControlInput,
         }
