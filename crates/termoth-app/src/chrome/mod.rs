@@ -855,6 +855,59 @@ mod tests {
             )
         );
 
+        // Exact overlapping `aws_key` and multi-segment `jwt` scanners must catch every overlap.
+        let akia_asia_overlap = concat!(
+            "AKIA",
+            "0123456789AB",
+            "\n",
+            "AKIA",
+            "\t",
+            "SIA1234567890123"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, akia_asia_overlap, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(akia_asia_overlap.as_bytes())
+            )
+        );
+
+        let triple_akia_overlap = concat!(
+            "AKIA",
+            "01234567",
+            "AKIA",
+            "\n",
+            "AKIA",
+            "\t",
+            "9876543210FE"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, triple_akia_overlap, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(triple_akia_overlap.as_bytes())
+            )
+        );
+
+        let multi_eyj_jwt_sig = concat!(
+            "eyJaaaaaa.eyJbbbbbb.aaeyJ",
+            "\t",
+            "cccccc.SUPERSECRET_SIGNATURE"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, multi_eyj_jwt_sig, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:jwt:{}]",
+                sha256_prefix4(multi_eyj_jwt_sig.as_bytes())
+            )
+        );
+
+        let four_seg_jwt = concat!("eyJaaaaaa.eyJbbbbbb.eyJcccccc", "\n", ".dddddd");
+        assert_eq!(
+            sanitize_display_text(&redactor, four_seg_jwt, DEFAULT_MAX_DISPLAY_CHARS),
+            format!("[REDACTED:jwt:{}]", sha256_prefix4(four_seg_jwt.as_bytes()))
+        );
+
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);
 

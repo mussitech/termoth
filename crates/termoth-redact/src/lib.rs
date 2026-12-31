@@ -231,6 +231,18 @@ mod tests {
         let jwt_flood_report = redactor.redact_collapsed_with_report(&jwt_flood);
         assert!(jwt_flood_report.findings.is_empty());
 
+        // Zero-width custom rule must terminate cleanly without looping on empty matches.
+        let empty_rule_redactor = Redactor::with_custom_rules([CustomRule::new("empty", r"a*")])?;
+        let hello_report = empty_rule_redactor.redact_collapsed_with_report("hello");
+        assert!(hello_report.findings.is_empty());
+        assert_eq!(hello_report.text.as_ref(), "hello");
+        let ab_report = empty_rule_redactor.redact_collapsed_with_report("ab");
+        assert_eq!(ab_report.findings.len(), 1);
+        assert_eq!(
+            ab_report.text.as_ref(),
+            format!("[REDACTED:empty:{}]b", sha256_prefix4(b"a"))
+        );
+
         // Explicit NFA size limit rejects untrusted custom rules that blow compile memory.
         let oversized_rule = CustomRule::new("oversized", r"\w{1000}");
         assert!(matches!(
