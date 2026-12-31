@@ -626,8 +626,8 @@ fn combine_risk_reasons(
     path_level: RiskLevel,
 ) -> String {
     match (cmd_reason, path_reason) {
-        (Some(cmd_r), Some(path_r)) if cmd_level > path_level => cmd_r.to_owned(),
-        (Some(cmd_r), Some(path_r)) if path_level > cmd_level => path_r.to_owned(),
+        (Some(cmd_r), Some(_)) if cmd_level > path_level => cmd_r.to_owned(),
+        (Some(_), Some(path_r)) if path_level > cmd_level => path_r.to_owned(),
         (Some(cmd_r), Some(path_r)) if cmd_r != path_r => format!("{cmd_r}; {path_r}"),
         (Some(cmd_r), _) => cmd_r.to_owned(),
         (None, Some(path_r)) => path_r.to_owned(),
