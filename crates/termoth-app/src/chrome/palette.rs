@@ -492,15 +492,25 @@ pub fn render_palette(
             cx.stop_propagation();
         })
         .child(search_header)
-        .child(list)
-        .with_animation(
+        .child(list);
+
+    let card: AnyElement = if theme.source.reduced_motion {
+        card.into_any_element()
+    } else {
+        card.with_animation(
             SharedString::from(format!("palette-enter-{}", state.open_generation)),
             Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-            |el, t| {
-                let t = t.clamp(0.0, 1.0);
+            |el, raw_t| {
+                let t = if raw_t.is_finite() {
+                    raw_t.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 el.mt(px(4.0 * (1.0 - t))).opacity(t)
             },
-        );
+        )
+        .into_any_element()
+    };
 
     let on_dismiss_left = Rc::clone(&actions.on_dismiss);
     let on_dismiss_right = Rc::clone(&actions.on_dismiss);
@@ -511,6 +521,7 @@ pub fn render_palette(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
+        .occlude()
         .pt(px(56.0))
         .pb(px(20.0))
         .px(px(20.0))

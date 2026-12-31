@@ -126,6 +126,9 @@ fn render_collapse_chevron(collapsed: bool) -> impl IntoElement {
         move |bounds, (), window, _| {
             let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
             let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            if !cx.is_finite() || !cy.is_finite() {
+                return;
+            }
             let stroke_color = window.text_style().color;
             let mut builder =
                 PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {

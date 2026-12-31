@@ -260,7 +260,7 @@ pub fn render_find_bar(
 
     let top_inset = if has_pane_header { px(36.0) } else { px(10.0) };
 
-    div()
+    let bar = div()
         .id("termoth-find-bar")
         .absolute()
         .top(top_inset)
@@ -285,16 +285,25 @@ pub fn render_find_bar(
         .child(case_btn)
         .child(icon_btn("find-bar-prev", "↑", on_prev))
         .child(icon_btn("find-bar-next", "↓", on_next))
-        .child(icon_btn("find-bar-close", "×", on_close))
-        .with_animation(
+        .child(icon_btn("find-bar-close", "×", on_close));
+
+    if theme.source.reduced_motion {
+        bar.into_any_element()
+    } else {
+        bar.with_animation(
             SharedString::from(format!("find-bar-enter-{}", state.open_generation)),
             Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-            |el, t| {
-                let t = t.clamp(0.0, 1.0);
+            |el, raw_t| {
+                let t = if raw_t.is_finite() {
+                    raw_t.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 el.mt(px(4.0 * (1.0 - t))).opacity(t)
             },
         )
         .into_any_element()
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    AnimationExt, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
     Point, Render, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled,
     Subscription, Task, WeakEntity, Window, div, px,
@@ -370,12 +370,19 @@ impl WorkspaceView {
         // editor owns keyboard input, and restore focus automatically if a focused pane unmounts
         // or the window regains OS activation so the active terminal cursor stays solid.
         let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
-            if !this.has_modal_or_inline_focus() && this.workspace.active_pane().is_some() {
+            if !this.has_modal_or_inline_focus()
+                && this
+                    .workspace
+                    .active_pane()
+                    .is_some_and(|id| this.panes.contains_key(&id))
+            {
                 this.focus_active_canvas(window, cx);
             }
         });
         let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
-            this.sync_focus(window, cx);
+            if window.is_window_active() {
+                this.sync_focus(window, cx);
+            }
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -1454,6 +1461,9 @@ impl WorkspaceView {
     ) {
         match event {
             TerminalCanvasEvent::Input(bytes) => {
+                if self.has_modal_or_inline_focus() {
+                    return;
+                }
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
             TerminalCanvasEvent::Resize(size) => {
@@ -1494,6 +1504,9 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::ScrollLines(lines) => {
+                if self.palette.open || self.monitor_modal_open || self.context_menu.is_some() {
+                    return;
+                }
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
         }
@@ -4683,50 +4696,61 @@ impl Render for WorkspaceView {
             ));
         }
 
-        // Critically damped (~180-200ms, zero overshoot) interruptible spring sidebar drawer.
-        // Stable `ElementId` preserves position/velocity across rapid mid-flight retargets, while
-        // `.from(sidebar_target)` starts settled on first mount with zero startup slide-in.
+        // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,
+        // ~270ms full settle to epsilon = 0.002 inside the 300ms resize hold) interruptible
+        // spring sidebar drawer. Stable `ElementId` preserves position/velocity across rapid
+        // mid-flight retargets while defaulting first-mount position to `sidebar_target`.
         let sidebar_width = f32::from(theme.geometry.sidebar_width);
         let inner_sidebar_width = (sidebar_width - 1.0).max(0.0);
         let drawer_hairline = chrome_hairline(&theme);
         let drawer_bg = theme.colors.carvao;
         let sidebar_target = if self.sidebar_open { 1.0_f32 } else { 0.0_f32 };
-        let sidebar_spring = SpringAnimation::new(SpringConfig::new(520.0, 46.0, 1.0))
-            .to(sidebar_target)
-            .from(sidebar_target)
-            .with_epsilon(0.002);
+        let apply_sidebar_drawer = move |el: Div, raw_t: f32| {
+            let t = if raw_t.is_finite() {
+                raw_t.clamp(0.0, 1.0)
+            } else {
+                sidebar_target
+            };
+            let width = (sidebar_width * t).max(0.0);
+            let mut drawer = el
+                .w(px(width))
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .bg(drawer_bg);
+            if width > 0.5 {
+                drawer = drawer
+                    .border_r_1()
+                    .border_color(drawer_hairline.alpha(drawer_hairline.a * t))
+                    .child(
+                        div()
+                            .w(px(inner_sidebar_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .ml(px(-18.0 * (1.0 - t)))
+                            .opacity(t)
+                            .child(sidebar_element),
+                    );
+            } else {
+                drawer = drawer.border_r_0();
+            }
+            drawer
+        };
 
-        let sidebar_drawer = div().with_spring(
-            "workspace-sidebar-drawer",
-            sidebar_spring,
-            move |el, raw_t| {
-                let t = raw_t.clamp(0.0, 1.0);
-                let width = (sidebar_width * t).max(0.0);
-                let mut drawer = el
-                    .w(px(width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .bg(drawer_bg);
-                if width > 0.5 {
-                    drawer = drawer
-                        .border_r_1()
-                        .border_color(drawer_hairline.alpha(drawer_hairline.a * t))
-                        .child(
-                            div()
-                                .w(px(inner_sidebar_width))
-                                .h_full()
-                                .flex_shrink_0()
-                                .ml(px(-18.0 * (1.0 - t)))
-                                .opacity(t)
-                                .child(sidebar_element),
-                        );
-                } else {
-                    drawer = drawer.border_r_0();
-                }
-                drawer
-            },
-        );
+        let sidebar_drawer: AnyElement = if theme.source.reduced_motion {
+            apply_sidebar_drawer(div(), sidebar_target).into_any_element()
+        } else {
+            let sidebar_spring = SpringAnimation::new(SpringConfig::new(1225.0, 70.0, 1.0))
+                .to(sidebar_target)
+                .with_epsilon(0.002);
+            div()
+                .with_spring(
+                    "workspace-sidebar-drawer",
+                    sidebar_spring,
+                    apply_sidebar_drawer,
+                )
+                .into_any_element()
+        };
 
         let middle_row = div()
             .flex_1()
@@ -4754,6 +4778,15 @@ impl Render for WorkspaceView {
                     if !window.default_prevented() && !this.has_modal_or_inline_focus() {
                         // Prevent root `.track_focus(&self.focus_handle)` from stealing focus
                         // off the active terminal canvas when clicking passive chrome surfaces.
+                        window.prevent_default();
+                        this.focus_active_canvas(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() && !this.has_modal_or_inline_focus() {
                         window.prevent_default();
                         this.focus_active_canvas(window, cx);
                     }

@@ -33,9 +33,13 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// pauses exceeding 90 ms between resize frames) so shells receive one settled `SIGWINCH`
 /// instead of intermediate mid-animation reflows.
 const FULLSCREEN_RESIZE_SETTLE: Duration = Duration::from_millis(480);
-/// Settle window holding intermediate PTY resizes while the fluid spring sidebar drawer (~180–200ms)
-/// glides open or closed so shells receive a single clean post-settle `SIGWINCH`.
-pub const SIDEBAR_TOGGLE_RESIZE_SETTLE: Duration = Duration::from_millis(240);
+/// Settle window holding intermediate PTY resizes while the fluid critically damped spring
+/// sidebar drawer (`~200ms` perceived glide, `~270ms` full settle to `epsilon = 0.002`) glides
+/// open or closed so shells receive a single clean post-settle `SIGWINCH`.
+pub const SIDEBAR_TOGGLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
+/// Upper bound on any animated resize hold so callers can never overflow `Instant` arithmetic
+/// or indefinitely freeze PTY resize delivery.
+const MAX_RESIZE_HOLD: Duration = Duration::from_secs(2);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
@@ -355,7 +359,9 @@ impl PendingResizes {
     }
 
     fn extend_settle_at(&self, duration: Duration, now: tokio::time::Instant) {
-        let target = now + duration;
+        let Some(target) = now.checked_add(duration.min(MAX_RESIZE_HOLD)) else {
+            return;
+        };
         let shifted_existing = {
             let mut state = self
                 .inner
@@ -981,10 +987,10 @@ impl DaemonBridge {
         }
     }
 
-    /// Holds debounced (`immediate = false`) PTY resizes for `duration` across animated layout
-    /// transitions (such as the fluid spring sidebar drawer or macOS fullscreen Space animation)
-    /// so shells receive a single settled `SIGWINCH`, while leaving initial-spawn
-    /// (`immediate = true`) resizes unaffected.
+    /// Holds debounced (`immediate = false`) PTY resizes for `duration` (capped at
+    /// [`MAX_RESIZE_HOLD`]) across animated layout transitions (such as the fluid spring sidebar
+    /// drawer or macOS fullscreen Space animation) so shells receive a single settled `SIGWINCH`,
+    /// while leaving initial-spawn (`immediate = true`) resizes unaffected.
     pub fn hold_resizes_for(&self, duration: Duration) {
         let pending_resizes = self
             .state
@@ -1660,28 +1666,71 @@ mod tests {
             pixel_height: 480,
         };
 
-        // Hold resizes across the spring sidebar toggle animation window.
+        // Hold resizes across the critically damped spring sidebar toggle (~270ms full settle,
+        // 300ms resize hold) so intermediate animation frames coalesce into ONE single SIGWINCH.
         resizes.extend_settle_at(SIDEBAR_TOGGLE_RESIZE_SETTLE, t0);
 
-        // Intermediate animation frames arrive during the ~180ms glide and must NOT emit early.
+        // Intermediate animation frames arrive during the glide and must NOT emit early across 0..270ms.
         resizes.record_at(PaneId(1), frame_1, false, t0 + Duration::from_millis(32));
-        resizes.record_at(PaneId(1), frame_2, false, t0 + Duration::from_millis(96));
+        resizes.record_at(PaneId(1), frame_2, false, t0 + Duration::from_millis(110));
         resizes.record_at(
             PaneId(1),
             final_settled,
             false,
-            t0 + Duration::from_millis(140),
+            t0 + Duration::from_millis(210),
         );
         // Immediate initial-spawn resize for another pane still flushes without waiting for hold.
-        resizes.record_at(PaneId(2), fresh_pane, true, t0 + Duration::from_millis(140));
+        resizes.record_at(PaneId(2), fresh_pane, true, t0 + Duration::from_millis(210));
 
-        let (ready, next) = resizes.take_ready_at(t0 + Duration::from_millis(200));
+        let (ready, next) = resizes.take_ready_at(t0 + Duration::from_millis(240));
         assert_eq!(ready, vec![(PaneId(2), fresh_pane)]);
         assert_eq!(next, Some(t0 + SIDEBAR_TOGGLE_RESIZE_SETTLE));
 
-        // Exactly ONE settled resize flushes when the sidebar animation settle window elapses.
+        let (ready, next) = resizes.take_ready_at(t0 + Duration::from_millis(270));
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(t0 + SIDEBAR_TOGGLE_RESIZE_SETTLE));
+
+        // Exactly ONE settled resize flushes when the 300ms sidebar resize hold elapses.
         let (ready, next) = resizes.take_ready_at(t0 + SIDEBAR_TOGGLE_RESIZE_SETTLE);
         assert_eq!(ready, vec![(PaneId(1), final_settled)]);
+        assert_eq!(next, None);
+
+        // Even a late tail frame arriving near the ~270ms settle boundary stays coalesced inside
+        // the 300ms hold so no second mid-tail SIGWINCH fires.
+        let t1 = t0 + SIDEBAR_TOGGLE_RESIZE_SETTLE + Duration::from_millis(10);
+        resizes.extend_settle_at(SIDEBAR_TOGGLE_RESIZE_SETTLE, t1);
+        resizes.record_at(PaneId(1), frame_1, false, t1 + Duration::from_millis(40));
+        resizes.record_at(PaneId(1), frame_2, false, t1 + Duration::from_millis(140));
+        let (ready, next) = resizes.take_ready_at(t1 + Duration::from_millis(240));
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(t1 + SIDEBAR_TOGGLE_RESIZE_SETTLE));
+
+        let tail_at = t1 + Duration::from_millis(265);
+        resizes.record_at(PaneId(1), final_settled, false, tail_at);
+        let (ready, next) = resizes.take_ready_at(t1 + Duration::from_millis(270));
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(tail_at + RESIZE_DEBOUNCE));
+        let (ready, next) = resizes.take_ready_at(t1 + SIDEBAR_TOGGLE_RESIZE_SETTLE);
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(tail_at + RESIZE_DEBOUNCE));
+        let (ready, next) = resizes.take_ready_at(tail_at + RESIZE_DEBOUNCE);
+        assert_eq!(ready, vec![(PaneId(1), final_settled)]);
+        assert_eq!(next, None);
+
+        // Oversized hold requests clamp safely to MAX_RESIZE_HOLD without Instant overflow.
+        let t2 = tail_at + RESIZE_DEBOUNCE + Duration::from_millis(10);
+        resizes.extend_settle_at(Duration::MAX, t2);
+        resizes.record_at(
+            PaneId(3),
+            final_settled,
+            false,
+            t2 + Duration::from_millis(10),
+        );
+        let (ready, next) = resizes.take_ready_at(t2 + MAX_RESIZE_HOLD - Duration::from_millis(1));
+        assert!(ready.is_empty());
+        assert_eq!(next, Some(t2 + MAX_RESIZE_HOLD));
+        let (ready, next) = resizes.take_ready_at(t2 + MAX_RESIZE_HOLD);
+        assert_eq!(ready, vec![(PaneId(3), final_settled)]);
         assert_eq!(next, None);
     }
 }

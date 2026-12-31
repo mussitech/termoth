@@ -663,15 +663,26 @@ pub fn render_monitor_modal(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body)
-        .with_animation(
-            SharedString::from(format!("monitor-modal-enter-{}", model.open_generation)),
-            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-            |el, t| {
-                let t = t.clamp(0.0, 1.0);
-                el.mb(px(-4.0 * (1.0 - t))).opacity(t)
-            },
-        );
+        .child(body);
+
+    let modal_card: AnyElement = if theme.source.reduced_motion {
+        modal_card.into_any_element()
+    } else {
+        modal_card
+            .with_animation(
+                SharedString::from(format!("monitor-modal-enter-{}", model.open_generation)),
+                Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                |el, raw_t| {
+                    let t = if raw_t.is_finite() {
+                        raw_t.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    el.mb(px(-4.0 * (1.0 - t))).opacity(t)
+                },
+            )
+            .into_any_element()
+    };
 
     let on_dismiss_left = Rc::clone(&actions.on_dismiss);
     let on_dismiss_right = Rc::clone(&actions.on_dismiss);
@@ -684,6 +695,7 @@ pub fn render_monitor_modal(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
+        .occlude()
         .pt(px(46.0))
         .pb(px(32.0))
         .px(px(16.0))

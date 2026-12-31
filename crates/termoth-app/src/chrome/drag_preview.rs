@@ -310,7 +310,7 @@ impl Render for DragPreviewView {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .rounded(px(7.0))
+                                .rounded(px(6.0))
                                 .bg(row_bg)
                                 .border_1()
                                 .border_color(if tab.active {
@@ -435,7 +435,7 @@ impl Render for DragPreviewView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .rounded(px(7.0))
+                    .rounded(px(6.0))
                     .bg(surface_bg)
                     .border_1()
                     .border_color(theme.colors.papel.alpha(0.16))
