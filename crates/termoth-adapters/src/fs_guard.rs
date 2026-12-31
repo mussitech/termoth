@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path};
 
-use termoth_redact::Redactor;
+use termoth_redact::{RedactionFinding, Redactor};
 
 use crate::AdapterError;
 
@@ -350,12 +351,229 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-/// Redacts `raw` first (catching multiline secrets such as PEM blocks), normalizes into a
-/// control-, BiDi-, and zero-width-free single line, and re-runs collapsed redaction to catch
-/// control-char-split secrets without truncating the result.
+fn apply_findings_preserving_newlines<'a>(
+    input: &'a str,
+    findings: &[RedactionFinding],
+) -> Cow<'a, str> {
+    if findings.is_empty() {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for finding in findings {
+        let start = finding.byte_range.start;
+        let end = finding.byte_range.end;
+        if start < cursor || end > input.len() || start >= end {
+            continue;
+        }
+        let Some(span) = input.get(start..end) else {
+            continue;
+        };
+        if let Some(prefix) = input.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push_str("[REDACTED:");
+        out.push_str(&finding.kind);
+        out.push(':');
+        out.push_str(&finding.hash_prefix);
+        out.push(']');
+        let newline_count = span.bytes().filter(|&b| b == b'\n').count();
+        for _ in 0..newline_count {
+            out.push('\n');
+        }
+        cursor = end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.push_str(tail);
+    }
+    Cow::Owned(out)
+}
+
+fn advance_to_nl_offset(
+    chars: &mut std::str::Chars<'_>,
+    nl_pos: &mut usize,
+    base_pos: &mut usize,
+    target_nl: usize,
+) -> Option<usize> {
+    while *nl_pos < target_nl {
+        let ch = chars.next()?;
+        let base_step = ch.len_utf8();
+        let nl_step = if matches!(ch, '\u{2028}' | '\u{2029}') {
+            1
+        } else {
+            base_step
+        };
+        *nl_pos += nl_step;
+        *base_pos += base_step;
+    }
+    (*nl_pos == target_nl).then_some(*base_pos)
+}
+
+fn apply_line_sep_findings(
+    base: &str,
+    with_nl_len: usize,
+    findings: &[RedactionFinding],
+    preserve_newlines: bool,
+) -> String {
+    let mut out = String::with_capacity(base.len());
+    let mut chars = base.chars();
+    let mut nl_pos = 0usize;
+    let mut base_pos = 0usize;
+    let mut cursor = 0usize;
+
+    for finding in findings {
+        let start = finding.byte_range.start;
+        let end = finding.byte_range.end;
+        if start < nl_pos || end > with_nl_len || start >= end {
+            continue;
+        }
+        let Some(base_start) = advance_to_nl_offset(&mut chars, &mut nl_pos, &mut base_pos, start)
+        else {
+            break;
+        };
+        let Some(base_end) = advance_to_nl_offset(&mut chars, &mut nl_pos, &mut base_pos, end)
+        else {
+            break;
+        };
+        if base_start < cursor || base_start >= base_end {
+            continue;
+        }
+        let Some(span) = base.get(base_start..base_end) else {
+            continue;
+        };
+        if let Some(prefix) = base.get(cursor..base_start) {
+            out.push_str(prefix);
+        }
+        out.push_str("[REDACTED:");
+        out.push_str(&finding.kind);
+        out.push(':');
+        out.push_str(&finding.hash_prefix);
+        out.push(']');
+        if preserve_newlines {
+            let newline_count = span.bytes().filter(|&b| b == b'\n').count();
+            for _ in 0..newline_count {
+                out.push('\n');
+            }
+        }
+        cursor = base_end;
+    }
+    if let Some(tail) = base.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+/// Runs raw redaction, then strips disallowed invisible/control characters while preserving
+/// `\n` and `\t` (running an intermediate collapsed pass with `U+2028`/`U+2029` normalized
+/// to `\n` before deleting them so both Unicode-line-separated multiline secrets and
+/// intra-token `U+2028`/`U+2029` splits are caught).
+///
+/// When `preserve_newlines` is `true`, each redacted span emits the exact count of `\n`
+/// bytes it covered so caller 1-based line numbers remain accurate.
+pub(crate) fn redact_multiline_clean<'a>(
+    raw: &'a str,
+    redactor: &Redactor,
+    preserve_newlines: bool,
+) -> Cow<'a, str> {
+    let pass1 = {
+        let report = redactor.redact_with_report(raw);
+        if report.findings.is_empty() {
+            Cow::Borrowed(raw)
+        } else if preserve_newlines {
+            apply_findings_preserving_newlines(raw, &report.findings)
+        } else {
+            report.text
+        }
+    };
+
+    let mut has_other_invisible = false;
+    let mut has_line_sep = false;
+    for ch in pass1.chars() {
+        if matches!(ch, '\u{2028}' | '\u{2029}') {
+            has_line_sep = true;
+        } else if is_disallowed_control(ch) && ch != '\n' && ch != '\t' {
+            has_other_invisible = true;
+        }
+    }
+
+    let base_owned = if has_other_invisible {
+        let mut out = String::with_capacity(pass1.len());
+        for ch in pass1.chars() {
+            if is_disallowed_control(ch) && !matches!(ch, '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+                continue;
+            }
+            out.push(ch);
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    let stripped_owned = if has_line_sep {
+        let base = base_owned.as_deref().unwrap_or(pass1.as_ref());
+        let mut with_nl = String::with_capacity(base.len());
+        for ch in base.chars() {
+            if matches!(ch, '\u{2028}' | '\u{2029}') {
+                with_nl.push('\n');
+            } else {
+                with_nl.push(ch);
+            }
+        }
+        let after_ls_owned = {
+            let ls_report = redactor.redact_collapsed_with_report(&with_nl);
+            if ls_report.findings.is_empty() {
+                None
+            } else {
+                Some(apply_line_sep_findings(
+                    base,
+                    with_nl.len(),
+                    &ls_report.findings,
+                    preserve_newlines,
+                ))
+            }
+        };
+        let src = after_ls_owned.as_deref().unwrap_or(base);
+        let mut no_ls = String::with_capacity(src.len());
+        for ch in src.chars() {
+            if !matches!(ch, '\u{2028}' | '\u{2029}') {
+                no_ls.push(ch);
+            }
+        }
+        Some(no_ls)
+    } else {
+        base_owned
+    };
+
+    let pass2_input = stripped_owned.as_deref().unwrap_or(pass1.as_ref());
+    let pass2_owned = {
+        let report = redactor.redact_collapsed_with_report(pass2_input);
+        if report.findings.is_empty() {
+            None
+        } else if preserve_newlines {
+            Some(apply_findings_preserving_newlines(pass2_input, &report.findings).into_owned())
+        } else {
+            Some(report.text.into_owned())
+        }
+    };
+
+    if let Some(redacted) = pass2_owned {
+        Cow::Owned(redacted)
+    } else if let Some(stripped) = stripped_owned {
+        Cow::Owned(stripped)
+    } else {
+        pass1
+    }
+}
+
+/// Redacts `raw` first (catching multiline secrets such as PEM blocks), strips disallowed
+/// invisible/control characters while preserving `\n`/`\t` and runs collapsed redaction
+/// (catching invisible-char-split and `U+2028`/`U+2029`-split multiline secrets before
+/// newlines collapse into spaces), then normalizes into a single line and runs a final
+/// collapsed redaction pass.
 pub(crate) fn redact_single_line_unbounded(raw: &str, redactor: &Redactor) -> String {
-    let redacted = redactor.redact(raw);
-    let clean = sanitize_single_line(redacted.as_ref());
+    let multiline_clean = redact_multiline_clean(raw, redactor, false);
+    let clean = sanitize_single_line(multiline_clean.as_ref());
     redactor
         .redact_collapsed_with_report(&clean)
         .text
@@ -373,17 +591,8 @@ pub(crate) fn redact_single_line(raw: &str, redactor: &Redactor, max_bytes: usiz
 /// Redacts `raw` first, strips disallowed control/BiDi characters (preserving `\n` and `\t`),
 /// re-runs collapsed redaction to catch control-char-split secrets, and bounds to `max_bytes`.
 pub(crate) fn redact_text_bounded(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
-    let redacted = redactor.redact(raw);
-    let mut clean = String::with_capacity(redacted.len().min(max_bytes));
-    for ch in redacted.chars() {
-        if is_disallowed_control(ch) && ch != '\n' && ch != '\t' {
-            continue;
-        }
-        clean.push(ch);
-    }
-    let trimmed = clean.trim();
-    let final_text = redactor.redact_collapsed_with_report(trimmed).text;
-    truncate_utf8(final_text.as_ref(), max_bytes).to_owned()
+    let clean = redact_multiline_clean(raw, redactor, false);
+    truncate_utf8(clean.trim(), max_bytes).to_owned()
 }
 
 /// Parses an epoch millisecond/second value or ISO-8601 UTC/offset timestamp into epoch ms.

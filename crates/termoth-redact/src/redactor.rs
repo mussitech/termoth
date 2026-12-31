@@ -18,7 +18,7 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
 const ENV_SECRET_TRIGGER_PATTERN: &str = r"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=";
-const TRUNCATED_PEM_PATTERN: &str = r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n)[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$|\r(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*\r)*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$))*";
+const TRUNCATED_PEM_PATTERN: &str = r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n|\r)(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$))?";
 const JWT_MIN_SEG_LEN: usize = 6;
 const JWT_MIN_HEADER_LEN: usize = 3 + JWT_MIN_SEG_LEN;
 
@@ -869,8 +869,9 @@ fn is_valid_kind(kind: &str) -> bool {
 }
 
 /// Strips unescaped `\b` (and braced `\b{start}`/`\b{end}`/`\b{start-half}`/`\b{end-half}`)
-/// word-boundary assertions outside `[...]` character classes and `\Q...\E` literal quotes
-/// so custom rules still match glued/control-collapsed text in Pass 2.
+/// word-boundary assertions outside `[...]` character classes, `\Q...\E` literal quotes, and
+/// `(?x)` verbose-mode `#...\n` comments so custom rules still match glued/control-collapsed
+/// text in Pass 2.
 fn strip_word_boundaries(pattern: &str) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ClassState {
@@ -882,6 +883,7 @@ fn strip_word_boundaries(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.char_indices().peekable();
     let mut class_stack: Vec<ClassState> = Vec::new();
+    let mut verbose_stack: Vec<bool> = vec![false];
     let mut in_literal_quote = false;
 
     while let Some((_, ch)) = chars.next() {
@@ -894,6 +896,8 @@ fn strip_word_boundaries(pattern: &str) -> String {
             continue;
         }
 
+        let verbose = verbose_stack.last().copied().unwrap_or(false);
+
         if let Some(state) = class_stack.last_mut() {
             match ch {
                 '\\' => {
@@ -901,6 +905,15 @@ fn strip_word_boundaries(pattern: &str) -> String {
                     out.push(ch);
                     if let Some((_, next)) = chars.next() {
                         out.push(next);
+                    }
+                }
+                '#' if verbose => {
+                    out.push(ch);
+                    for (_, comment_ch) in chars.by_ref() {
+                        out.push(comment_ch);
+                        if comment_ch == '\n' {
+                            break;
+                        }
                     }
                 }
                 '^' if *state == ClassState::AfterOpen => {
@@ -956,6 +969,52 @@ fn strip_word_boundaries(pattern: &str) -> String {
                     }
                 }
             }
+            '#' if verbose => {
+                out.push(ch);
+                for (_, comment_ch) in chars.by_ref() {
+                    out.push(comment_ch);
+                    if comment_ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            '(' => {
+                out.push('(');
+                if chars.next_if(|&(_, next)| next == '?').is_some() {
+                    out.push('?');
+                    let mut next_verbose = verbose;
+                    let mut negating = false;
+                    while let Some((_, flag_ch)) = chars.next_if(|&(_, c)| {
+                        matches!(c, 'i' | 'm' | 's' | 'R' | 'U' | 'u' | 'x' | '-')
+                    }) {
+                        out.push(flag_ch);
+                        match flag_ch {
+                            '-' => negating = true,
+                            'x' => next_verbose = !negating,
+                            _ => {}
+                        }
+                    }
+                    if chars.next_if(|&(_, c)| c == ')').is_some() {
+                        out.push(')');
+                        if let Some(top) = verbose_stack.last_mut() {
+                            *top = next_verbose;
+                        }
+                    } else if chars.next_if(|&(_, c)| c == ':').is_some() {
+                        out.push(':');
+                        verbose_stack.push(next_verbose);
+                    } else {
+                        verbose_stack.push(verbose);
+                    }
+                } else {
+                    verbose_stack.push(verbose);
+                }
+            }
+            ')' => {
+                if verbose_stack.len() > 1 {
+                    verbose_stack.pop();
+                }
+                out.push(')');
+            }
             '[' => {
                 class_stack.push(ClassState::AfterOpen);
                 out.push(ch);
@@ -986,6 +1045,15 @@ mod tests {
             strip_word_boundaries(r"\[tag\b\]\Q\b[\E\b"),
             r"\[tag\]\Q\b[\E"
         );
+        let verbose_pat = "(?x) # prefix [\n\\bVAULT_[A-Z0-9]{12}\\b";
+        assert_eq!(
+            strip_word_boundaries(verbose_pat),
+            "(?x) # prefix [\nVAULT_[A-Z0-9]{12}"
+        );
+        assert_eq!(
+            strip_word_boundaries("(?x:(?-x:#[\\b])#[\n\\b)"),
+            "(?x:(?-x:#[\\b])#[\n)"
+        );
 
         let redactor = Redactor::with_custom_rules([CustomRule::new(
             "custom_vault",
@@ -993,16 +1061,23 @@ mod tests {
         )
         .with_prefilter_hints(["VAULT_"])])?;
         let secret = "VAULT_ABCDEF123456";
-        let report = redactor.redact_collapsed_with_report(&format!("prefix{secret}"));
+        let input = format!("prefix{secret}");
+        let expected = format!(
+            "prefix[REDACTED:custom_vault:{}]",
+            sha256_prefix4(secret.as_bytes())
+        );
+        let report = redactor.redact_collapsed_with_report(&input);
         assert_eq!(report.findings.len(), 1);
         assert!(!report.text.contains(secret));
-        assert_eq!(
-            report.text.as_ref(),
-            format!(
-                "prefix[REDACTED:custom_vault:{}]",
-                sha256_prefix4(secret.as_bytes())
-            )
-        );
+        assert_eq!(report.text.as_ref(), expected);
+
+        let verbose_rule =
+            CustomRule::new("custom_vault", verbose_pat).with_prefilter_hints(["VAULT_"]);
+        let verbose_redactor = Redactor::with_custom_rules([verbose_rule])?;
+        let verbose_report = verbose_redactor.redact_collapsed_with_report(&input);
+        assert_eq!(verbose_report.findings.len(), 1);
+        assert!(!verbose_report.text.contains(secret));
+        assert_eq!(verbose_report.text.as_ref(), expected);
         Ok(())
     }
 
@@ -1029,6 +1104,62 @@ mod tests {
         assert!(!prose_report.text.contains(line2));
         assert!(!prose_report.text.contains(line3));
         assert!(prose_report.text.ends_with("Normal prose after key"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_pem_mixed_eol_redacts_all_lines_and_preserves_prose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
+        let line1 = "MIIEmixedeolline1base6401234567==";
+        let line2 = "MIIEmixedeolline2base6498765432==";
+        let line3 = "MIIEmixedeolline3base6400112233==";
+        let line4 = "MIIEmixedeolline4base6444556677==";
+
+        for (label, input, lines) in [
+            (
+                "lf+cr",
+                format!("{hdr}\n{line1}\n{line2}\r{line3}"),
+                [line1, line2, line3].as_slice(),
+            ),
+            (
+                "crlf+cr",
+                format!("{hdr}\r\n{line1}\r\n{line2}\r{line3}"),
+                [line1, line2, line3].as_slice(),
+            ),
+            (
+                "cr+crlf",
+                format!("{hdr}\r{line1}\r{line2}\r\n{line3}\r\n{line4}"),
+                [line1, line2, line3, line4].as_slice(),
+            ),
+        ] {
+            let report = redactor.redact_with_report(&input);
+            assert_eq!(report.findings.len(), 1, "case {label}");
+            assert!(
+                report.text.starts_with("[REDACTED:pem_private_key:") && report.text.ends_with(']'),
+                "case {label}: {}",
+                report.text
+            );
+            for line in lines {
+                assert!(!report.text.contains(line), "case {label} leaked {line}");
+            }
+        }
+
+        let cr_prose = format!("{hdr}\r{line1}\r{line2}\rNormal prose");
+        let cr_report = redactor.redact_with_report(&cr_prose);
+        assert_eq!(cr_report.findings.len(), 1);
+        assert!(!cr_report.text.contains(line1));
+        assert!(!cr_report.text.contains(line2));
+        assert!(cr_report.text.ends_with("]Normal prose"));
+
+        let lf_prose = format!("{hdr}\n{line1}\n{line2}\nNormal prose");
+        let lf_report = redactor.redact_with_report(&lf_prose);
+        assert_eq!(lf_report.findings.len(), 1);
+        assert!(!lf_report.text.contains(line1));
+        assert!(!lf_report.text.contains(line2));
+        assert!(lf_report.text.ends_with("]\nNormal prose"));
 
         Ok(())
     }

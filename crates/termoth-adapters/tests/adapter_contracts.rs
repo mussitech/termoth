@@ -246,6 +246,17 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
              VALUES ('alpha', 'gamma', 'FYI update', 1767158490000, NULL, 0, NULL, NULL)",
             [],
         )?;
+        // Unanswered asks targeting uppercase-forgotten or reserved recipients must be excluded.
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', 'older-peer (FORGOTTEN)', 'Stale ask', 1767158491000, NULL, 1, NULL, NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', 'cli', 'Reserved ask', 1767158492000, NULL, 1, NULL, NULL)",
+            [],
+        )?;
     }
 
     let bytes_before = fs::read(&db_path)?;
@@ -356,6 +367,29 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
     )));
     assert!(!format!("{sqlite_err}").contains("private-db-dir"));
     assert!(!format!("{sqlite_err:?}").contains("private-db-dir"));
+
+    let secret_token = ["AK", "IA", "0123456789ABCDEF"].concat();
+    let sqlite_failure = AdapterError::from(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(format!(
+            "unable to open /secret/path/bus.db with {secret_token}"
+        )),
+    ));
+    assert!(!format!("{sqlite_failure}").contains("/secret/path"));
+    assert!(!format!("{sqlite_failure}").contains(&secret_token));
+    assert!(!format!("{sqlite_failure:?}").contains("/secret/path"));
+    assert!(!format!("{sqlite_failure:?}").contains(&secret_token));
+
+    let sqlite_input_err = AdapterError::from(rusqlite::Error::SqlInputError {
+        error: rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        msg: format!("near {secret_token}"),
+        sql: format!("SELECT '{secret_token}' FROM /secret/path"),
+        offset: 0,
+    });
+    assert!(!format!("{sqlite_input_err}").contains("/secret/path"));
+    assert!(!format!("{sqlite_input_err}").contains(&secret_token));
+    assert!(!format!("{sqlite_input_err:?}").contains("/secret/path"));
+    assert!(!format!("{sqlite_input_err:?}").contains(&secret_token));
 
     // Newer (v6) and older (v4) schema versions fail cleanly with UnsupportedSchemaVersion and zero writes.
     for (label, version) in [("v6", 6_i32), ("v4", 4_i32)] {
@@ -497,16 +531,22 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         .ok_or("missing zeta peer")?;
     assert_eq!(zeta.pending_messages, 1);
     assert_eq!(zeta.needs_reply_count, 1);
+    assert_eq!(starve_snap.pending_asks.len(), 1);
+    assert_eq!(starve_snap.pending_asks[0].title, "alpha -> zeta");
 
     #[cfg(unix)]
     {
-        // Atomic rename replacement of bus.db after open must fail closed on snapshot.
+        // Atomic rename replacement of bus.db after open must fail closed on schema_version and snapshot.
         let replacement_db = tmp.path().join("bus-replacement.db");
         {
             let conn = Connection::open(&replacement_db)?;
             conn.execute_batch(MTHOP_V5_DDL)?;
         }
         fs::rename(&replacement_db, &starve_db)?;
+        assert!(matches!(
+            starve_bridge.schema_version(),
+            Err(AdapterError::UnsafePath { .. })
+        ));
         assert!(matches!(
             starve_bridge.snapshot(now_ms, &redactor),
             Err(AdapterError::UnsafePath { .. })
@@ -521,9 +561,13 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         fs::write(&target, b"decoy")?;
         let bad_wal = tmp.path().join("bus-sidecar.db-wal");
 
-        // Open before sidecar appears, then verify snapshot re-checks sidecar non-symlink invariant.
+        // Open before sidecar appears, then verify schema_version and snapshot re-check sidecars.
         let opened_before_wal = MthopBridge::open(&sidecar_db)?;
         std::os::unix::fs::symlink(&target, &bad_wal)?;
+        assert!(matches!(
+            opened_before_wal.schema_version(),
+            Err(AdapterError::UnsafePath { .. })
+        ));
         assert!(matches!(
             opened_before_wal.snapshot(now_ms, &redactor),
             Err(AdapterError::UnsafePath { .. })
@@ -719,6 +763,51 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
     assert!(!cr_rec.summary.contains(cr_pem_l1));
     assert!(!cr_rec.summary.contains(cr_pem_l2));
     assert!(!cr_rec.summary.contains('\r'));
+
+    let zwsp_ec_hdr = ["-----BEG\u{200B}IN EC PRIVATE ", "KEY-----"].concat();
+    let zwsp_pem_l1 = "MIIEzwspjsonlline1base6401234567==";
+    let zwsp_pem_l2 = "MIIEzwspjsonlline2base6498765432==";
+    let zwsp_pem_jsonl = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{
+                "type": "text",
+                "text": format!("{zwsp_ec_hdr}\n{zwsp_pem_l1}\n{zwsp_pem_l2}")
+            }]
+        }
+    }))?;
+    let zwsp_pem_rec = claude
+        .parse_jsonl_line(&zwsp_pem_jsonl, &redactor)
+        .ok_or("expected ZWSP-PEM Claude record")?;
+    assert!(zwsp_pem_rec.summary.contains("[REDACTED:pem_private_key:"));
+    assert!(!zwsp_pem_rec.summary.contains(zwsp_pem_l1));
+    assert!(!zwsp_pem_rec.summary.contains(zwsp_pem_l2));
+    assert!(!zwsp_pem_rec.summary.contains('\u{200B}'));
+
+    let ls_aws_clean = ["AK", "IA", "3344556677889900"].concat();
+    let ls_aws_split = ["AK\u{2028}", "IA", "3344556677889900"].concat();
+    let ls_pem_l1 = "MIIElineseponebase640123456789==";
+    let ls_pem_l2 = "MIIElineseptwobase649876543210==";
+    let ls_jsonl = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{
+                "type": "text",
+                "text": format!("{ls_aws_split} {ec_hdr}\u{2028}{ls_pem_l1}\u{2028} {ls_pem_l2}")
+            }]
+        }
+    }))?;
+    let ls_rec = claude
+        .parse_jsonl_line(&ls_jsonl, &redactor)
+        .ok_or("expected U+2028 Claude record")?;
+    assert!(ls_rec.summary.contains("[REDACTED:aws_key:"));
+    assert!(ls_rec.summary.contains("[REDACTED:pem_private_key:"));
+    assert!(!ls_rec.summary.contains(&ls_aws_clean));
+    assert!(!ls_rec.summary.contains(ls_pem_l1));
+    assert!(!ls_rec.summary.contains(ls_pem_l2));
+    assert!(!ls_rec.summary.contains('\u{2028}'));
 
     let custom_redactor =
         Redactor::with_custom_rules([CustomRule::new("custom_vault", r"\bVAULT_[A-Z0-9]{12}\b")
@@ -1115,6 +1204,50 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
     assert_eq!(after_pem.options.as_deref(), Some("Yes, No"));
     assert_eq!(after_pem.recommendation.as_deref(), Some("Yes"));
     assert_eq!(after_pem.line_number, 7);
+
+    let zwsp_ec_hdr = ["-----BEG\u{200B}IN EC PRIVATE ", "KEY-----"].concat();
+    let zwsp_md_l1 = "MIIEzwspmdline1base640123456789==";
+    let zwsp_md_l2 = "MIIEzwspmdline2base649876543210==";
+    let zwsp_work_md = format!(
+        "## Open Items\n\
+         - {zwsp_ec_hdr}\n\
+         {zwsp_md_l1}\n\
+         {zwsp_md_l2}\n\
+         - After ZWSP PEM work item\n"
+    );
+    let zwsp_ws = parse_work_state_markdown(&zwsp_work_md, &redactor);
+    assert_eq!(zwsp_ws.open_items.len(), 2);
+    assert!(zwsp_ws.open_items[0].starts_with("[REDACTED:pem_private_key:"));
+    assert_eq!(zwsp_ws.open_items[1], "After ZWSP PEM work item");
+    assert!(
+        !zwsp_ws
+            .open_items
+            .iter()
+            .any(|item| item.contains(zwsp_md_l1) || item.contains(zwsp_md_l2))
+    );
+
+    let zwsp_decisions_md = format!(
+        "- [ ] {zwsp_ec_hdr}\n\
+         {zwsp_md_l1}\n\
+         {zwsp_md_l2}\n\
+         - [ ] Real decision after ZWSP PEM? | Yes, No | Yes\n"
+    );
+    let zwsp_entries = parse_decision_entries(&zwsp_decisions_md, &redactor);
+    assert!(!zwsp_entries.iter().any(|e| {
+        e.question.contains(zwsp_md_l1)
+            || e.question.contains(zwsp_md_l2)
+            || e.options
+                .as_deref()
+                .is_some_and(|o| o.contains(zwsp_md_l1) || o.contains(zwsp_md_l2))
+            || e.recommendation
+                .as_deref()
+                .is_some_and(|r| r.contains(zwsp_md_l1) || r.contains(zwsp_md_l2))
+    }));
+    let after_zwsp = zwsp_entries
+        .last()
+        .ok_or("expected decision entry after ZWSP PEM")?;
+    assert_eq!(after_zwsp.question, "Real decision after ZWSP PEM?");
+    assert_eq!(after_zwsp.line_number, 4);
 
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");

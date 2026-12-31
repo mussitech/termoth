@@ -172,8 +172,23 @@ impl MthopBridge {
         })
     }
 
+    fn verify_opened_identity(&self) -> Result<(), AdapterError> {
+        let db_meta = validate_regular_file_not_symlink(&self.db_path)?;
+        #[cfg(unix)]
+        if unix_file_identity(&db_meta) != self.opened_identity {
+            return Err(AdapterError::UnsafePath {
+                reason: "database file was replaced after opening",
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = db_meta;
+        Ok(())
+    }
+
     /// Reads the current `PRAGMA user_version` without modifying the database.
     pub fn schema_version(&self) -> Result<i32, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
         Ok(self.conn.pragma_query_one(None, "user_version")?)
     }
 
@@ -199,15 +214,7 @@ impl MthopBridge {
         F: Fn(u32) -> bool,
     {
         validate_parent_and_sidecars(&self.db_path)?;
-        let db_meta = validate_regular_file_not_symlink(&self.db_path)?;
-        #[cfg(unix)]
-        if unix_file_identity(&db_meta) != self.opened_identity {
-            return Err(AdapterError::UnsafePath {
-                reason: "database file was replaced after opening",
-            });
-        }
-        #[cfg(not(unix))]
-        let _ = db_meta;
+        self.verify_opened_identity()?;
 
         let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
         verify_schema_version(&self.conn)?;
@@ -472,9 +479,11 @@ fn query_open_reply_asks(
     let mut stmt = conn.prepare(
         "SELECT m.id, m.sender, m.recipient, m.body, m.sent_at, m.reply_by \
          FROM messages AS m \
+         INNER JOIN sessions AS s ON s.name = m.recipient \
          WHERE m.needs_reply = 1 \
-           AND m.recipient NOT LIKE '% (forgotten)' \
-           AND m.sender NOT LIKE '% (forgotten)' \
+           AND LOWER(m.recipient) NOT LIKE '% (forgotten)' \
+           AND m.recipient NOT IN ('cli', 'mthop', 'all') \
+           AND LOWER(m.sender) NOT LIKE '% (forgotten)' \
            AND NOT EXISTS ( \
                SELECT 1 FROM messages AS r \
                WHERE r.reply_to = m.id AND r.sender = m.recipient \

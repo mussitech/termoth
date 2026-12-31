@@ -11,7 +11,8 @@ use termoth_redact::Redactor;
 
 use crate::AdapterError;
 use crate::fs_guard::{
-    read_bounded_utf8_file, redact_single_line, redact_single_line_unbounded, truncate_utf8,
+    read_bounded_utf8_file, redact_multiline_clean, redact_single_line,
+    redact_single_line_unbounded, truncate_utf8,
 };
 
 /// Maximum byte size accepted when reading a work-state or pending-decisions markdown file (256 KiB).
@@ -451,43 +452,11 @@ fn extract_bullet_body(trimmed: &str, include_checked: bool) -> Option<String> {
 }
 
 /// Redacts multi-line secrets across the full markdown document before `.lines()` splitting,
-/// emitting the exact number of `\n` characters covered by each redacted span so 1-based line
-/// numbers of all subsequent entries remain accurate.
+/// running raw, `U+2028`/`U+2029`-normalized, and invisible-char-stripped multiline passes
+/// while emitting the exact number of `\n` characters covered by each redacted span so 1-based
+/// line numbers remain accurate.
 fn redact_document_preserving_lines<'a>(content: &'a str, redactor: &Redactor) -> Cow<'a, str> {
-    let report = redactor.redact_with_report(content);
-    if report.findings.is_empty() {
-        return Cow::Borrowed(content);
-    }
-
-    let mut out = String::with_capacity(content.len());
-    let mut cursor = 0usize;
-    for finding in &report.findings {
-        let start = finding.byte_range.start;
-        let end = finding.byte_range.end;
-        if start < cursor || end > content.len() || start >= end {
-            continue;
-        }
-        let Some(span) = content.get(start..end) else {
-            continue;
-        };
-        if let Some(prefix) = content.get(cursor..start) {
-            out.push_str(prefix);
-        }
-        out.push_str("[REDACTED:");
-        out.push_str(&finding.kind);
-        out.push(':');
-        out.push_str(&finding.hash_prefix);
-        out.push(']');
-        let newline_count = span.bytes().filter(|&b| b == b'\n').count();
-        for _ in 0..newline_count {
-            out.push('\n');
-        }
-        cursor = end;
-    }
-    if let Some(tail) = content.get(cursor..) {
-        out.push_str(tail);
-    }
-    Cow::Owned(out)
+    redact_multiline_clean(content, redactor, true)
 }
 
 fn sanitize_source_tag(raw: &str) -> String {

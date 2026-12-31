@@ -74,13 +74,25 @@ pub enum AdapterError {
 impl From<rusqlite::Error> for AdapterError {
     fn from(err: rusqlite::Error) -> Self {
         let message = match err {
-            rusqlite::Error::InvalidPath(_) => "invalid database path".to_owned(),
-            rusqlite::Error::SqliteFailure(ffi_err, _)
-                if ffi_err.code == rusqlite::ErrorCode::CannotOpen =>
-            {
-                ffi_err.to_string()
+            rusqlite::Error::SqliteFailure(ffi_err, _) => ffi_err.to_string(),
+            rusqlite::Error::InvalidPath(_) => "invalid sqlite database path".to_owned(),
+            rusqlite::Error::QueryReturnedNoRows => "sqlite query returned no rows".to_owned(),
+            rusqlite::Error::QueryReturnedMoreThanOneRow => {
+                "sqlite query returned more than one row".to_owned()
             }
-            other => other.to_string(),
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..)
+            | rusqlite::Error::InvalidColumnType(..) => "sqlite column type mismatch".to_owned(),
+            rusqlite::Error::ToSqlConversionFailure(_)
+            | rusqlite::Error::NulError(_)
+            | rusqlite::Error::InvalidParameterName(_)
+            | rusqlite::Error::InvalidParameterCount(..) => {
+                "sqlite parameter conversion failed".to_owned()
+            }
+            rusqlite::Error::SqlInputError { error, .. } => error.to_string(),
+            rusqlite::Error::InvalidQuery => "sqlite query is not read-only".to_owned(),
+            _ => "sqlite operation failed".to_owned(),
         };
         Self::Sqlite { message }
     }
