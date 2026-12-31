@@ -724,24 +724,6 @@ fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
     Some(ExtractedCommand::Argv(parts))
 }
 
-fn is_already_redacted_marker(value: &str) -> bool {
-    let Some(inner) = value
-        .strip_prefix("[REDACTED:")
-        .and_then(|rest| rest.strip_suffix(']'))
-    else {
-        return false;
-    };
-    let Some((kind, hash)) = inner.split_once(':') else {
-        return false;
-    };
-    !kind.is_empty()
-        && kind
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && hash.len() == 4
-        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
@@ -897,7 +879,7 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
     for idx in 1..redacted_args.len() {
         let already_redacted = redacted_args
             .get(idx)
-            .is_some_and(|arg| is_already_redacted_marker(arg));
+            .is_some_and(|arg| termoth_redact::is_redaction_marker(arg));
         if already_redacted {
             continue;
         }

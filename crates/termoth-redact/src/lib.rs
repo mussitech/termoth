@@ -8,7 +8,9 @@
 mod redactor;
 mod risk;
 
-pub use redactor::{CustomRule, RedactionFinding, RedactionReport, Redactor, sha256_prefix4};
+pub use redactor::{
+    CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker, sha256_prefix4,
+};
 pub use risk::{RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel};
 
 /// Errors returned while constructing redaction or risk-classification automata.
@@ -171,6 +173,8 @@ mod tests {
             sha256_prefix4(custom_secret.as_bytes())
         );
         assert!(redacted.contains(&expected_aws_tag));
+        assert!(is_redaction_marker(&expected_aws_tag));
+        assert!(!is_redaction_marker("[REDACTED:fake:0000]extra]"));
         assert!(redacted.contains(&expected_bearer_tag));
         assert!(redacted.contains(&expected_db_tag));
         assert!(redacted.contains(&expected_db_at_tag));
@@ -295,6 +299,9 @@ mod tests {
             "cat /dev/zero > /tmp/../dev/sda",
             "dd if=/dev/zero of=\"/dev/sda\"",
             r"dd if=/dev/zero of=\\?\PhysicalDrive0",
+            r#"dd if=/dev/zero of="\\?\PhysicalDrive0""#,
+            r#"dd if=/dev/zero of="\\.\PhysicalDrive0""#,
+            r#"echo x > "\\.\PhysicalDrive0""#,
             "echo SECRET=1234 > .env",
             "sed -i 's/foo/bar/' .env",
             "echo ssh-ed25519_key >> .ssh/authorized_keys",
@@ -456,6 +463,17 @@ mod tests {
         distinct_env_argv.extend(distinct_env_flags.iter().map(String::as_str));
         distinct_env_argv.push(medium_padding.as_str());
         assert!(classifier.classify_argv(&distinct_env_argv).is_safe());
+
+        // Empty-string trailing token floods stay bounded by per-token structural cost.
+        let empty_split_tags: Vec<String> = (0..32).map(|i| format!("{i:02}")).collect();
+        let mut empty_trailing_argv: Vec<&str> = Vec::with_capacity(1 + 64 + 5_000);
+        empty_trailing_argv.push("env");
+        for tag in &empty_split_tags {
+            empty_trailing_argv.push("-S");
+            empty_trailing_argv.push(tag.as_str());
+        }
+        empty_trailing_argv.resize(empty_trailing_argv.len() + 5_000, "");
+        assert!(classifier.classify_argv(&empty_trailing_argv).is_safe());
 
         // Distinct no-op `-S -u Fk` prefixes must not exhaust `seen_splits` before a later payload.
         let mut noop_env_argv: Vec<String> = vec!["env".to_owned()];

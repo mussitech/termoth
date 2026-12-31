@@ -833,6 +833,15 @@ pub fn sha256_prefix4(bytes: &[u8]) -> String {
     hex::encode([digest[0], digest[1]])
 }
 
+/// Returns `true` when `value` is an exact `[REDACTED:<kind>:<4-lowercase-hex>]` marker.
+///
+/// Any extra text, nested brackets, invalid kind, or non-4-hex hash returns `false`
+/// so crafted values like `[REDACTED:fake:0000]AKIA...]` are never treated as already redacted.
+#[must_use]
+pub fn is_redaction_marker(value: &str) -> bool {
+    is_already_redacted(value)
+}
+
 /// Strictly validates an exact `[REDACTED:<kind>:<4-lowercase-hex>]` marker.
 ///
 /// Any extra text, nested brackets, invalid kind, or non-4-hex hash returns `false`

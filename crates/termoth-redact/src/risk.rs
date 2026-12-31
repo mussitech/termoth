@@ -29,6 +29,12 @@ const MAX_TOTAL_EXPANSION_BYTES: usize = 512 * 1024;
 /// Maximum bytes inspected from any single expanded subcommand or token sequence.
 const MAX_SINGLE_EXPANSION_BYTES: usize = 256 * 1024;
 
+/// Per-token structural memory accounting floor for expanded `SegmentToken` sequences.
+const SEGMENT_TOKEN_COST_BYTES: usize = 32;
+
+/// Maximum number of tokens retained in a single expanded token sequence.
+const MAX_EXPANDED_TOKENS: usize = 4_096;
+
 /// Maximum lexical quote/substitution nesting depth in `split_command_segments`.
 const MAX_LEX_NESTING: usize = 32;
 
@@ -396,21 +402,25 @@ impl RiskClassifier {
         if tokens.is_empty() {
             return;
         }
-        let total_bytes: usize = tokens.iter().map(|tok| tok.text.len()).sum();
+        let capped = tokens.get(..MAX_EXPANDED_TOKENS).unwrap_or(tokens);
+        let total_bytes = capped
+            .iter()
+            .fold(0usize, |acc, tok| acc.saturating_add(tok.cost_bytes()));
         let Some(granted) = budget.reserve(total_bytes) else {
             return;
         };
         if total_bytes <= granted {
-            self.evaluate_tokens(tokens, None, depth, budget, findings, highest);
+            self.evaluate_tokens(capped, None, depth, budget, findings, highest);
             return;
         }
         let mut bounded: Vec<SegmentToken<'_>> = Vec::new();
         let mut used = 0usize;
-        for tok in tokens {
-            if used.saturating_add(tok.text.len()) > granted {
+        for tok in capped {
+            let cost = tok.cost_bytes();
+            if used.saturating_add(cost) > granted {
                 break;
             }
-            used += tok.text.len();
+            used = used.saturating_add(cost);
             bounded.push(tok.clone());
         }
         if !bounded.is_empty() {
@@ -771,13 +781,15 @@ impl ExtraEvalQueue {
         true
     }
 
-    fn push_tokens(&mut self, tokens: Vec<SegmentToken<'static>>, total_bytes: usize) {
+    fn push_tokens(&mut self, tokens: Vec<SegmentToken<'static>>, total_bytes: usize) -> bool {
         if !self.can_queue() || tokens.is_empty() {
-            return;
+            return false;
         }
-        let cost = total_bytes.max(1);
+        let min_token_cost = tokens.len().saturating_mul(SEGMENT_TOKEN_COST_BYTES);
+        let cost = total_bytes.max(min_token_cost).max(1);
         self.queued_bytes = self.queued_bytes.saturating_add(cost);
         self.evals.push(ExtraEvaluation::Tokens(tokens));
+        true
     }
 }
 
@@ -794,6 +806,10 @@ struct SegmentToken<'a> {
 }
 
 impl SegmentToken<'_> {
+    fn cost_bytes(&self) -> usize {
+        self.text.len().saturating_add(SEGMENT_TOKEN_COST_BYTES)
+    }
+
     fn into_owned(self) -> SegmentToken<'static> {
         SegmentToken {
             text: Cow::Owned(self.text.into_owned()),
@@ -1272,6 +1288,14 @@ fn match_redirect_operator(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+fn starts_windows_device_prefix(bytes: &[u8], i: usize) -> bool {
+    i.checked_sub(1).and_then(|prev| bytes.get(prev)) != Some(&b'\\')
+        && bytes.get(i) == Some(&b'\\')
+        && bytes.get(i + 1) == Some(&b'\\')
+        && matches!(bytes.get(i + 2), Some(b'?' | b'.'))
+        && matches!(bytes.get(i + 3), Some(b'\\' | b'/'))
+}
+
 fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
     let bytes = segment.as_bytes();
     let mut tokens = Vec::new();
@@ -1337,6 +1361,13 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                         && let Some(&next) = bytes.get(i + 1)
                         && matches!(next, b'"' | b'\\' | b'$' | b'`')
                     {
+                        // Preserve Windows device prefixes (`\\?\...`, `\\.\...`) so raw physical
+                        // drive targets inside double quotes remain intact.
+                        if next == b'\\' && starts_windows_device_prefix(bytes, i) {
+                            buf.push_str(r"\\");
+                            i += 2;
+                            continue;
+                        }
                         buf.push(char::from(next));
                         i += 2;
                         continue;
@@ -1361,10 +1392,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 // Preserve Windows device prefixes (`\\?\...`, `\\.\...`) so raw physical drive
                 // targets remain intact while POSIX `\\"` decodes `\\` to a single `\` and leaves
                 // the following quote as a real opener.
-                if next == b'\\'
-                    && matches!(bytes.get(i + 2), Some(b'?' | b'.'))
-                    && matches!(bytes.get(i + 3), Some(b'\\' | b'/'))
-                {
+                if next == b'\\' && starts_windows_device_prefix(bytes, i) {
                     if let Some(buf) = owned.as_mut() {
                         buf.push_str(r"\\");
                     }
@@ -1786,7 +1814,7 @@ fn push_env_split_tokens(
         return;
     }
     let max_bytes = extra_queue.max_next_bytes();
-    if max_bytes == 0 {
+    if max_bytes <= SEGMENT_TOKEN_COST_BYTES {
         return;
     }
     let bounded = truncate_utf8_prefix(trimmed, max_bytes);
@@ -1810,11 +1838,9 @@ fn push_env_split_tokens(
     if starts_with_flag && is_complete_env_flag_prefix(&split_tokens) {
         return;
     }
-    if starts_with_flag && max_bytes < 3 {
+    let env_prefix_cost = 3 + SEGMENT_TOKEN_COST_BYTES;
+    if starts_with_flag && max_bytes <= env_prefix_cost.saturating_add(SEGMENT_TOKEN_COST_BYTES) {
         return;
-    }
-    if seen_splits.len() < MAX_TOTAL_EXPANSIONS {
-        seen_splits.push(bounded.to_owned());
     }
 
     let mut combined: Vec<SegmentToken<'static>> = Vec::new();
@@ -1826,18 +1852,24 @@ fn push_env_split_tokens(
             was_quoted: false,
             is_redirect: false,
         });
-        total_bytes += 3;
+        total_bytes = total_bytes.saturating_add(env_prefix_cost);
     }
 
     let mut truncated = false;
     for tok in split_tokens {
-        let text = tok.text.as_ref();
-        if total_bytes.saturating_add(text.len()) > max_bytes {
-            let avail = max_bytes.saturating_sub(total_bytes);
+        if combined.len() >= MAX_EXPANDED_TOKENS {
+            truncated = true;
+            break;
+        }
+        let tok_cost = tok.cost_bytes();
+        if total_bytes.saturating_add(tok_cost) > max_bytes {
+            let avail =
+                max_bytes.saturating_sub(total_bytes.saturating_add(SEGMENT_TOKEN_COST_BYTES));
             if avail > 0 {
-                let prefix = truncate_utf8_prefix(text, avail);
+                let prefix = truncate_utf8_prefix(tok.text.as_ref(), avail);
                 if !prefix.is_empty() {
-                    total_bytes += prefix.len();
+                    total_bytes = total_bytes
+                        .saturating_add(prefix.len().saturating_add(SEGMENT_TOKEN_COST_BYTES));
                     combined.push(SegmentToken {
                         text: Cow::Owned(prefix.to_owned()),
                         was_quoted: tok.was_quoted,
@@ -1848,23 +1880,29 @@ fn push_env_split_tokens(
             truncated = true;
             break;
         }
-        total_bytes += text.len();
+        total_bytes = total_bytes.saturating_add(tok_cost);
         combined.push(tok.into_owned());
     }
 
     if !truncated && let Some(rest) = trailing {
         for tok in rest {
-            let text = tok.text.as_ref();
-            if total_bytes.saturating_add(text.len()) > max_bytes {
+            if combined.len() >= MAX_EXPANDED_TOKENS {
+                break;
+            }
+            let tok_cost = tok.cost_bytes();
+            if total_bytes.saturating_add(tok_cost) > max_bytes {
                 // Keep the accumulated command prefix instead of dropping it on trailing padding.
                 break;
             }
-            total_bytes += text.len();
+            total_bytes = total_bytes.saturating_add(tok_cost);
             combined.push(tok.clone().into_owned());
         }
     }
 
-    extra_queue.push_tokens(combined, total_bytes);
+    let charge_bytes = bounded.len().max(total_bytes);
+    if extra_queue.push_tokens(combined, charge_bytes) && seen_splits.len() < MAX_TOTAL_EXPANSIONS {
+        seen_splits.push(bounded.to_owned());
+    }
 }
 
 fn skip_env_flags(
