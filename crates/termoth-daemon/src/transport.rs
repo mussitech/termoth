@@ -327,12 +327,12 @@ impl BoundListener {
         {
             unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
             let name = endpoint.to_local_socket_name()?;
-            let mut opts = ListenerOptions::new().name(name).reclaim_name(false);
+            let opts = ListenerOptions::new().name(name).reclaim_name(false);
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-            {
+            let opts = {
                 use interprocess::os::unix::local_socket::ListenerOptionsExt as _;
-                opts = opts.mode(0o600);
-            }
+                opts.mode(0o600)
+            };
             let listener = opts.create_tokio().map_err(|err| {
                 if err.kind() == io::ErrorKind::AddrInUse {
                     DaemonError::AlreadyRunning(endpoint.to_string())
