@@ -1821,8 +1821,8 @@ fn coalesce_queued_resizes(
 
 fn clone_resize_error(err: &DaemonError) -> DaemonError {
     match err {
-        DaemonError::InvalidRequest(msg) => DaemonError::InvalidRequest(*msg),
-        DaemonError::LimitExceeded(msg) => DaemonError::LimitExceeded(*msg),
+        DaemonError::InvalidRequest(msg) => DaemonError::InvalidRequest(msg),
+        DaemonError::LimitExceeded(msg) => DaemonError::LimitExceeded(msg),
         DaemonError::PaneNotFound(id) => DaemonError::PaneNotFound(*id),
         DaemonError::ShuttingDown => DaemonError::ShuttingDown,
         DaemonError::Disconnected => DaemonError::Disconnected,
@@ -1851,28 +1851,18 @@ fn clone_resize_error(err: &DaemonError) -> DaemonError {
             },
         },
         DaemonError::Vt(vt_err) => match vt_err {
-            VtError::OutOfMemory { context } => {
-                DaemonError::Vt(VtError::OutOfMemory { context: *context })
-            }
-            VtError::InvalidValue { context } => {
-                DaemonError::Vt(VtError::InvalidValue { context: *context })
-            }
-            VtError::OutOfSpace { context } => {
-                DaemonError::Vt(VtError::OutOfSpace { context: *context })
-            }
-            VtError::NoValue { context } => DaemonError::Vt(VtError::NoValue { context: *context }),
-            VtError::IoError { context } => DaemonError::Vt(VtError::IoError { context: *context }),
+            VtError::OutOfMemory { context } => DaemonError::Vt(VtError::OutOfMemory { context }),
+            VtError::InvalidValue { context } => DaemonError::Vt(VtError::InvalidValue { context }),
+            VtError::OutOfSpace { context } => DaemonError::Vt(VtError::OutOfSpace { context }),
+            VtError::NoValue { context } => DaemonError::Vt(VtError::NoValue { context }),
+            VtError::IoError { context } => DaemonError::Vt(VtError::IoError { context }),
             VtError::LimitExceeded { context } => {
-                DaemonError::Vt(VtError::LimitExceeded { context: *context })
+                DaemonError::Vt(VtError::LimitExceeded { context })
             }
-            VtError::Rejected { context } => {
-                DaemonError::Vt(VtError::Rejected { context: *context })
-            }
-            VtError::Unsupported { context } => {
-                DaemonError::Vt(VtError::Unsupported { context: *context })
-            }
+            VtError::Rejected { context } => DaemonError::Vt(VtError::Rejected { context }),
+            VtError::Unsupported { context } => DaemonError::Vt(VtError::Unsupported { context }),
             VtError::UnknownCode { context, code } => DaemonError::Vt(VtError::UnknownCode {
-                context: *context,
+                context,
                 code: *code,
             }),
             VtError::ZeroDimension { cols, rows } => DaemonError::Vt(VtError::ZeroDimension {
