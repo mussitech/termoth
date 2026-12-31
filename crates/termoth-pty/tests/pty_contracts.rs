@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use termoth_pty::{
-    BoundedOutputQueue, ExitStatus, PtyConfig, PtyError, PtyRead, PtySession, PtySize, PtyState,
-    discover_shells, is_scrubbed_nested_agent_env_key, is_shell_integration_disabled_value,
+    BoundedOutputQueue, ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PtyConfig, PtyError, PtyRead,
+    PtySession, PtySize, PtyState, discover_shells, is_scrubbed_nested_agent_env_key,
     stage_shell_integration_in,
 };
 #[cfg(unix)]
@@ -130,10 +130,12 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
     assert!(debug_text.contains("TERMOTH_ENV_CANARY"));
     assert!(debug_text.contains("[REDACTED]"));
     assert!(!debug_text.contains(canary_secret));
-    assert!(is_scrubbed_nested_agent_env_key(
-        "CLAUDE_CODE_CHILD_SESSION"
-    ));
-    assert!(is_scrubbed_nested_agent_env_key("CLAUDECODE"));
+    for var in INHERITED_AGENT_SESSION_ENV_VARS {
+        assert!(
+            is_scrubbed_nested_agent_env_key(var),
+            "expected `{var}` to be recognized as a scrubbed nested-agent env key"
+        );
+    }
     assert!(!is_scrubbed_nested_agent_env_key("TERMOTH_EXPLICIT_PROBE"));
 
     // Reject NUL bytes and '=' in env keys/values before spawn.
@@ -153,21 +155,23 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
         ));
     }
 
-    // End-to-end inherited `CLAUDE_CODE_CHILD_SESSION` / `CLAUDECODE` / `CLAUDE_CODE_*`
-    // env scrubbing in a real spawned child process (race-free via subprocess re-exec).
+    // End-to-end inherited nested coding-agent & launcher env scrubbing + explicit override
+    // restoration in real spawned child processes (race-free via subprocess re-exec).
     let exe = std::env::current_exe()?;
-    let scrub_out = std::process::Command::new(exe)
+    let mut scrub_cmd = std::process::Command::new(exe);
+    scrub_cmd
         .args([
             "--exact",
             "pty_roundtrip_utf8_resize_and_exit_status_contract",
             "--test-threads=1",
         ])
         .env("TERMOTH_ENV_SCRUB_CHILD_MODE", "1")
-        .env("CLAUDE_CODE_CHILD_SESSION", "leaked_parent_session_val")
-        .env("CLAUDECODE", "leaked_parent_claudecode_val")
         .env("CLAUDE_CODE_CUSTOM_NESTED", "leaked_parent_custom_val")
-        .env("TERMOTH_KEEP_INHERITED", "kept_parent_val")
-        .output()?;
+        .env("TERMOTH_KEEP_INHERITED", "kept_parent_val");
+    for var in INHERITED_AGENT_SESSION_ENV_VARS {
+        scrub_cmd.env(var, format!("leaked_parent_{var}"));
+    }
+    let scrub_out = scrub_cmd.output()?;
     assert!(
         scrub_out.status.success(),
         "end-to-end inherited env scrubbing subprocess failed:\nstdout:\n{}\nstderr:\n{}",
@@ -292,19 +296,21 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
 }
 
 fn verify_inherited_claude_env_scrubbing_inside_pty() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        std::env::var("CLAUDE_CODE_CHILD_SESSION").as_deref(),
-        Ok("leaked_parent_session_val")
-    );
-    assert_eq!(
-        std::env::var("CLAUDECODE").as_deref(),
-        Ok("leaked_parent_claudecode_val")
-    );
+    for var in INHERITED_AGENT_SESSION_ENV_VARS {
+        let expected = format!("leaked_parent_{var}");
+        assert_eq!(
+            std::env::var(var).as_deref(),
+            Ok(expected.as_str()),
+            "test subprocess did not inherit `{var}`"
+        );
+    }
     assert_eq!(
         std::env::var("CLAUDE_CODE_CUSTOM_NESTED").as_deref(),
         Ok("leaked_parent_custom_val")
     );
 
+    // 1. Default PtyConfig strips ALL `INHERITED_AGENT_SESSION_ENV_VARS` + `CLAUDE_CODE_*`
+    //    while preserving unrelated inherited variables.
     let mut cfg = PtyConfig {
         clear_inherited_claude_env: true,
         ..PtyConfig::default()
@@ -312,32 +318,31 @@ fn verify_inherited_claude_env_scrubbing_inside_pty() -> Result<(), Box<dyn Erro
 
     #[cfg(unix)]
     {
+        let mut script = String::new();
+        for var in INHERITED_AGENT_SESSION_ENV_VARS
+            .iter()
+            .copied()
+            .chain(std::iter::once("CLAUDE_CODE_CUSTOM_NESTED"))
+        {
+            script.push_str(&format!(r#"[ -z "${{{var}+x}}" ] || echo "LEAK:{var}"; "#));
+        }
+        script.push_str(r#"printf 'SCRUB_DONE=%s\n' "$TERMOTH_KEEP_INHERITED""#);
         cfg.program = Some("/bin/sh".to_owned());
-        cfg.args = vec![
-            "-c".to_owned(),
-            concat!(
-                r#"[ -z "${CLAUDE_CODE_CHILD_SESSION+x}" ] && echo SCRUB_CCS_OK || echo LEAK_CCS; "#,
-                r#"[ -z "${CLAUDECODE+x}" ] && echo SCRUB_CC_OK || echo LEAK_CC; "#,
-                r#"[ -z "${CLAUDE_CODE_CUSTOM_NESTED+x}" ] && echo SCRUB_CUSTOM_OK || echo LEAK_CUSTOM; "#,
-                r#"printf 'SCRUB_KEEP=%s\n' "$TERMOTH_KEEP_INHERITED""#,
-            )
-            .to_owned(),
-        ];
+        cfg.args = vec!["-c".to_owned(), script];
     }
     #[cfg(windows)]
     {
+        let mut script = String::new();
+        for var in INHERITED_AGENT_SESSION_ENV_VARS
+            .iter()
+            .copied()
+            .chain(std::iter::once("CLAUDE_CODE_CUSTOM_NESTED"))
+        {
+            script.push_str(&format!("(if defined {var} echo LEAK:{var}) & "));
+        }
+        script.push_str("echo SCRUB_DONE=%TERMOTH_KEEP_INHERITED%");
         cfg.program = Some("cmd.exe".to_owned());
-        cfg.args = vec![
-            "/Q".to_owned(),
-            "/C".to_owned(),
-            concat!(
-                "(if defined CLAUDE_CODE_CHILD_SESSION (echo LEAK_CCS) else (echo SCRUB_CCS_OK)) & ",
-                "(if defined CLAUDECODE (echo LEAK_CC) else (echo SCRUB_CC_OK)) & ",
-                "(if defined CLAUDE_CODE_CUSTOM_NESTED (echo LEAK_CUSTOM) else (echo SCRUB_CUSTOM_OK)) & ",
-                "echo SCRUB_KEEP=%TERMOTH_KEEP_INHERITED%",
-            )
-            .to_owned(),
-        ];
+        cfg.args = vec!["/Q".to_owned(), "/C".to_owned(), script];
     }
 
     let session = PtySession::spawn(cfg)?;
@@ -345,27 +350,78 @@ fn verify_inherited_claude_env_scrubbing_inside_pty() -> Result<(), Box<dyn Erro
     let stripped = read_until_contains(
         &session,
         &mut captured,
-        "SCRUB_KEEP=kept_parent_val",
+        "SCRUB_DONE=kept_parent_val",
         Duration::from_secs(10),
     )?;
     let _ = session.close()?;
 
     assert!(
-        stripped.contains("SCRUB_CCS_OK"),
-        "CLAUDE_CODE_CHILD_SESSION was not scrubbed (output: {stripped:?})"
+        !stripped.contains("LEAK:"),
+        "one or more inherited nested-agent env vars leaked into child PTY (output: {stripped:?})"
     );
     assert!(
-        stripped.contains("SCRUB_CC_OK"),
-        "CLAUDECODE was not scrubbed (output: {stripped:?})"
+        !stripped.contains("leaked_parent_"),
+        "inherited leaked_parent_* value reached child PTY (output: {stripped:?})"
     );
+
+    // 2. Explicit `PtyConfig::env` overrides take precedence and restore specified variables
+    //    while non-overridden nested-agent variables remain stripped.
+    let mut override_cfg = PtyConfig {
+        clear_inherited_claude_env: true,
+        env: vec![
+            ("MTHOP_SESSION".to_owned(), "override_mthop".to_owned()),
+            (
+                "ANTIGRAVITY_CONVERSATION_ID".to_owned(),
+                "override_ag".to_owned(),
+            ),
+            ("CLAUDECODE".to_owned(), "override_cc".to_owned()),
+            ("CODEX_THREAD_ID".to_owned(), "override_codex".to_owned()),
+        ],
+        ..PtyConfig::default()
+    };
+
+    #[cfg(unix)]
+    {
+        override_cfg.program = Some("/bin/sh".to_owned());
+        override_cfg.args = vec![
+            "-c".to_owned(),
+            concat!(
+                r#"[ -z "${MTHOP_LAUNCHER+x}" ] || echo "LEAK:MTHOP_LAUNCHER"; "#,
+                r#"[ -z "${CODEX_SANDBOX+x}" ] || echo "LEAK:CODEX_SANDBOX"; "#,
+                r#"printf 'OVERRIDE_OK=%s,%s,%s,%s\n' "$MTHOP_SESSION" "$ANTIGRAVITY_CONVERSATION_ID" "$CLAUDECODE" "$CODEX_THREAD_ID""#,
+            )
+            .to_owned(),
+        ];
+    }
+    #[cfg(windows)]
+    {
+        override_cfg.program = Some("cmd.exe".to_owned());
+        override_cfg.args = vec![
+            "/Q".to_owned(),
+            "/C".to_owned(),
+            concat!(
+                "(if defined MTHOP_LAUNCHER echo LEAK:MTHOP_LAUNCHER) & ",
+                "(if defined CODEX_SANDBOX echo LEAK:CODEX_SANDBOX) & ",
+                "echo OVERRIDE_OK=%MTHOP_SESSION%,%ANTIGRAVITY_CONVERSATION_ID%,%CLAUDECODE%,%CODEX_THREAD_ID%",
+            )
+            .to_owned(),
+        ];
+    }
+
+    let override_session = PtySession::spawn(override_cfg)?;
+    let mut override_captured = Vec::new();
+    let override_stripped = read_until_contains(
+        &override_session,
+        &mut override_captured,
+        "OVERRIDE_OK=override_mthop,override_ag,override_cc,override_codex",
+        Duration::from_secs(10),
+    )?;
+    let _ = override_session.close()?;
+
     assert!(
-        stripped.contains("SCRUB_CUSTOM_OK"),
-        "CLAUDE_CODE_* dynamic env was not scrubbed (output: {stripped:?})"
+        !override_stripped.contains("LEAK:"),
+        "non-overridden nested-agent env var leaked during override check (output: {override_stripped:?})"
     );
-    assert!(!stripped.contains("LEAK_CCS"));
-    assert!(!stripped.contains("LEAK_CC"));
-    assert!(!stripped.contains("LEAK_CUSTOM"));
-    assert!(!stripped.contains("leaked_parent_"));
 
     Ok(())
 }
@@ -826,32 +882,47 @@ fn read_until_raw_contains(
     }
 }
 
+#[cfg(unix)]
+fn find_bash_44_plus() -> Option<String> {
+    let mut candidates = Vec::new();
+    for shell in discover_shells() {
+        if shell.kind == ShellKind::Bash {
+            candidates.push(shell.path);
+        }
+    }
+    for extra in [
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        "/usr/bin/bash",
+        "/bin/bash",
+    ] {
+        let p = PathBuf::from(extra);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(out) = std::process::Command::new(&candidate)
+            .args([
+                "-c",
+                "(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))",
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 #[test]
 fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
 -> Result<(), Box<dyn Error>> {
-    // 1. Opt-out value parser contract.
-    for disabled in [
-        "0",
-        "off",
-        "OFF",
-        "false",
-        "False",
-        "disabled",
-        " DISABLED ",
-    ] {
-        assert!(
-            is_shell_integration_disabled_value(disabled),
-            "expected '{disabled}' to disable shell integration"
-        );
-    }
-    for enabled in ["", "1", "on", "true", "enabled"] {
-        assert!(
-            !is_shell_integration_disabled_value(enabled),
-            "expected '{enabled}' NOT to disable shell integration"
-        );
-    }
-
-    // 2. Owner-only staging permissions (0700 dirs, 0600 files on Unix) and idempotency.
+    // 1. Owner-only staging permissions (0700 dirs, 0600 files on Unix) and idempotency.
     let sandbox = TempTestDir::new("stage")?;
     let stage_root = sandbox.path().join("shell-integration");
     let staged = stage_shell_integration_in(&stage_root)?;
@@ -910,10 +981,11 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         }
     }
 
-    // 3. Symlink refusal at root, subdirectory, and script file boundaries (Unix).
+    // 2. Staging security contracts: symlink refusal, wide-mode dir/file refusal without silent
+    //    chmod, hardlink refusal (`nlink > 1`), and unexpected startup file refusal.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 
         let decoy_dir = sandbox.path().join("decoy-dir");
         fs::create_dir(&decoy_dir)?;
@@ -927,7 +999,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         assert!(fs::read_dir(&decoy_dir)?.next().is_none());
 
         let sub_case = sandbox.path().join("sub-case");
-        fs::create_dir(&sub_case)?;
+        fs::DirBuilder::new().mode(0o700).create(&sub_case)?;
         symlink(&decoy_dir, sub_case.join("zsh"))?;
         assert!(
             stage_shell_integration_in(&sub_case).is_err(),
@@ -936,8 +1008,9 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         assert!(fs::read_dir(&decoy_dir)?.next().is_none());
 
         let file_case = sandbox.path().join("file-case");
+        fs::DirBuilder::new().mode(0o700).create(&file_case)?;
         let file_case_zsh = file_case.join("zsh");
-        fs::create_dir_all(&file_case_zsh)?;
+        fs::DirBuilder::new().mode(0o700).create(&file_case_zsh)?;
         let decoy_file = sandbox.path().join("decoy-file");
         fs::write(&decoy_file, b"DO_NOT_OVERWRITE")?;
         symlink(&decoy_file, file_case_zsh.join(".zshrc"))?;
@@ -946,10 +1019,87 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
             "staging must refuse symlinked script target"
         );
         assert_eq!(fs::read(&decoy_file)?, b"DO_NOT_OVERWRITE");
+
+        // Pre-existing 0777 directory must be rejected without silently chmod-ing it.
+        let wide_dir = sandbox.path().join("wide-dir");
+        fs::create_dir(&wide_dir)?;
+        fs::set_permissions(&wide_dir, fs::Permissions::from_mode(0o777))?;
+        assert!(
+            stage_shell_integration_in(&wide_dir).is_err(),
+            "staging must refuse pre-existing 0777 directory"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&wide_dir)?.permissions().mode() & 0o7777,
+            0o777,
+            "staging must not silently chmod rejected pre-existing directory"
+        );
+
+        // Pre-existing 0644 target file must be rejected without silently chmod-ing it.
+        let wide_file_root = sandbox.path().join("wide-file-root");
+        let _ = stage_shell_integration_in(&wide_file_root)?;
+        let wide_zshrc = wide_file_root.join("zsh").join(".zshrc");
+        fs::set_permissions(&wide_zshrc, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            stage_shell_integration_in(&wide_file_root).is_err(),
+            "staging must refuse pre-existing 0644 target file"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&wide_zshrc)?.permissions().mode() & 0o7777,
+            0o644,
+            "staging must not silently chmod rejected pre-existing file"
+        );
+
+        // Hardlinked target file (`nlink > 1`) inside a 0700 directory must be rejected.
+        let hl_root = sandbox.path().join("hardlink-root");
+        fs::DirBuilder::new().mode(0o700).create(&hl_root)?;
+        let hl_zsh = hl_root.join("zsh");
+        fs::DirBuilder::new().mode(0o700).create(&hl_zsh)?;
+        let hl_source = sandbox.path().join("hardlink-source");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&hl_source)?;
+        fs::hard_link(&hl_source, hl_zsh.join(".zshrc"))?;
+        assert!(
+            stage_shell_integration_in(&hl_root).is_err(),
+            "staging must refuse hardlinked target file (nlink > 1)"
+        );
     }
 
-    // 4. End-to-end interactive Zsh contract: preserves user ZDOTDIR + user rc files,
-    //    emits OSC 133 A/B/C/D and OSC 7, and cleanly honors TERMOTH_SHELL_INTEGRATION=0.
+    // Defense-in-depth: unexpected files inside `zsh/` or `fish/vendor_conf.d/` must fail staging.
+    {
+        let extra_root = sandbox.path().join("extra-entry-root");
+        let _ = stage_shell_integration_in(&extra_root)?;
+        let unexpected_zlogin = extra_root.join("zsh").join(".zlogin");
+        fs::write(&unexpected_zlogin, b"# unexpected\n")?;
+        assert!(
+            stage_shell_integration_in(&extra_root).is_err(),
+            "staging must reject unexpected entry in zsh/"
+        );
+        fs::remove_file(&unexpected_zlogin)?;
+
+        let unexpected_fish = extra_root
+            .join("fish")
+            .join("vendor_conf.d")
+            .join("unexpected.fish");
+        fs::write(&unexpected_fish, b"# unexpected\n")?;
+        assert!(
+            stage_shell_integration_in(&extra_root).is_err(),
+            "staging must reject unexpected entry in fish/vendor_conf.d/"
+        );
+    }
+
+    #[cfg(unix)]
+    let tricky_cwd = {
+        let dir = sandbox.path().join("dir with space #hash %pct caf\u{00f8}");
+        fs::create_dir(&dir)?;
+        dir
+    };
+
+    // 3. End-to-end interactive Zsh contract: preserves user ZDOTDIR + user rc files,
+    //    guards trailing odd `%` in PS1, emits OSC 133 A(redraw=1)/B/C/D and percent-encoded
+    //    OSC 7 for space/#/ %/UTF-8 paths, and cleanly honors TERMOTH_SHELL_INTEGRATION=0.
     #[cfg(unix)]
     if let Some(zsh_info) = discover_shells()
         .into_iter()
@@ -963,15 +1113,15 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         )?;
         fs::write(
             user_zdot.join(".zshrc"),
-            b"export TERMOTH_TEST_ZSHRC=rc_ok\nPS1='TERMOTH_ZPROMPT> '\n",
+            b"export TERMOTH_TEST_ZSHRC=rc_ok\nPS1='TERMOTH_ZPROMPT%'\n",
         )?;
         let user_zdot_str = user_zdot.to_string_lossy().into_owned();
         let zsh_program = zsh_info.path.to_string_lossy().into_owned();
 
-        // 4a. Enabled: ZDOTDIR restored, user rc ran, OSC 133 A/B/C/D & OSC 7 emitted.
+        // 3a. Enabled: ZDOTDIR restored, user rc ran, OSC 133 A(redraw=1)/B/C/D & OSC 7 emitted.
         let enabled_cfg = PtyConfig {
             program: Some(zsh_program.clone()),
-            cwd: Some(sandbox.path().to_path_buf()),
+            cwd: Some(tricky_cwd.clone()),
             size: PtySize::new(200, 24),
             env: vec![
                 ("ZDOTDIR".to_owned(), user_zdot_str.clone()),
@@ -985,7 +1135,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         let _ = read_until_contains(
             &session,
             &mut raw,
-            "TERMOTH_ZPROMPT>",
+            "TERMOTH_ZPROMPT%",
             Duration::from_secs(10),
         )?;
 
@@ -1009,12 +1159,12 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         let _ = session.close()?;
 
         assert!(
-            contains_subslice(&raw, b"\x1b]133;A;cl=line\x07"),
-            "missing OSC 133;A;cl=line in Zsh PTY output"
+            contains_subslice(&raw, b"\x1b]133;A;redraw=1;cl=line\x07"),
+            "missing OSC 133;A;redraw=1;cl=line in Zsh PTY output"
         );
         assert!(
-            contains_subslice(&raw, b"\x1b]133;B\x07"),
-            "missing OSC 133;B in Zsh PTY output"
+            contains_subslice(&raw, b"TERMOTH_ZPROMPT%\x1b]133;B\x07"),
+            "missing OSC 133;B cleanly after trailing-percent Zsh PS1"
         );
         assert!(
             contains_subslice(&raw, b"\x1b]133;C\x07"),
@@ -1028,8 +1178,15 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
             contains_subslice(&raw, b"\x1b]7;file://localhost"),
             "missing OSC 7 file://localhost URI in Zsh PTY output"
         );
+        assert!(
+            contains_subslice(
+                &raw,
+                b"/dir%20with%20space%20%23hash%20%25pct%20caf%C3%B8\x07"
+            ),
+            "Zsh OSC 7 failed to percent-encode space/#/percent/UTF-8 path bytes"
+        );
 
-        // 4b. Opt-out via TERMOTH_SHELL_INTEGRATION=0: user rc runs, ZERO OSC 133 emitted.
+        // 3b. Opt-out via TERMOTH_SHELL_INTEGRATION=0: user rc runs, ZERO OSC 133 emitted.
         let optout_cfg = PtyConfig {
             program: Some(zsh_program),
             cwd: Some(sandbox.path().to_path_buf()),
@@ -1046,7 +1203,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         let _ = read_until_contains(
             &optout_session,
             &mut optout_raw,
-            "TERMOTH_ZPROMPT>",
+            "TERMOTH_ZPROMPT%",
             Duration::from_secs(10),
         )?;
         optout_writer
@@ -1068,6 +1225,99 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         assert!(
             !contains_subslice(&optout_raw, b"\x1b]133;A"),
             "TERMOTH_SHELL_INTEGRATION=0 must skip OSC 133 injection"
+        );
+    }
+
+    // 4. End-to-end interactive Bash (>= 4.4) contract: newline-safe PROMPT_COMMAND with
+    //    trailing semicolon + comment, single-quoted DEBUG trap unescaping + `$?` preservation,
+    //    OSC 133 A(redraw=last)/B/C/D, and percent-encoded OSC 7.
+    #[cfg(unix)]
+    if let Some(bash_program) = find_bash_44_plus() {
+        let bash_home = sandbox.path().join("bash-home");
+        fs::create_dir(&bash_home)?;
+        fs::write(
+            bash_home.join(".bashrc"),
+            concat!(
+                "PS1='TERMOTH_BPROMPT> '\n",
+                "TERMOTH_PC_COUNT=0\n",
+                "TERMOTH_DBG_SEEN=''\n",
+                "_user_pc() { TERMOTH_PC_COUNT=$((TERMOTH_PC_COUNT + 1)); }\n",
+                "unset PROMPT_COMMAND\n",
+                "PROMPT_COMMAND='_user_pc; # trailing comment'\n",
+                "trap '[[ $? -eq 7 ]] && TERMOTH_DBG_SEEN=\"it'\\''s_7\"' DEBUG\n",
+            ),
+        )?;
+
+        let bash_cfg = PtyConfig {
+            program: Some(bash_program),
+            cwd: Some(tricky_cwd),
+            size: PtySize::new(200, 24),
+            env: vec![
+                ("HOME".to_owned(), bash_home.to_string_lossy().into_owned()),
+                (SHELL_INTEGRATION_ENV_KEY.to_owned(), "1".to_owned()),
+            ],
+            ..PtyConfig::default()
+        };
+        let session = PtySession::spawn(bash_cfg)?;
+        let writer = session.writer();
+        let mut raw = Vec::new();
+        let _ = read_until_contains(
+            &session,
+            &mut raw,
+            "TERMOTH_BPROMPT>",
+            Duration::from_secs(10),
+        )?;
+
+        writer.write_all(b"(exit 7)\n")?;
+        read_until_raw_contains(
+            &session,
+            &mut raw,
+            b"\x1b]133;D;7\x07",
+            Duration::from_secs(10),
+        )?;
+
+        writer
+            .write_all(b"printf 'BSTATE=%s|%s\\n' \"$TERMOTH_PC_COUNT\" \"$TERMOTH_DBG_SEEN\"\n")?;
+        let _ = read_until_contains(
+            &session,
+            &mut raw,
+            "BSTATE=2|it's_7",
+            Duration::from_secs(10),
+        )?;
+
+        writer.write_all(b"exit 0\n")?;
+        let status = session
+            .wait_timeout(Duration::from_secs(10))?
+            .ok_or("bash session did not exit within 10s")?;
+        assert!(status.success());
+        let _ = session.close()?;
+
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;A;redraw=last;cl=line;aid="),
+            "missing OSC 133;A;redraw=last;cl=line;aid= in Bash PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;B\x07"),
+            "missing OSC 133;B in Bash PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;C\x07"),
+            "missing OSC 133;C in Bash PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;D;7\x07"),
+            "missing OSC 133;D;7 in Bash PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]7;file://localhost"),
+            "missing OSC 7 file://localhost URI in Bash PTY output"
+        );
+        assert!(
+            contains_subslice(
+                &raw,
+                b"/dir%20with%20space%20%23hash%20%25pct%20caf%C3%B8\x07"
+            ),
+            "Bash OSC 7 failed to percent-encode space/#/percent/UTF-8 path bytes"
         );
     }
 

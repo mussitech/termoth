@@ -30,5 +30,6 @@ pub use shell_integration::{
 };
 pub use types::{
     BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
-    ExitStatus, PtyConfig, PtySize, PtyState, is_scrubbed_nested_agent_env_key,
+    ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PtyConfig, PtySize, PtyState,
+    is_scrubbed_nested_agent_env_key,
 };

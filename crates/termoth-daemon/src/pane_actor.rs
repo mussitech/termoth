@@ -1058,17 +1058,20 @@ impl PaneActor {
             ));
         }
 
+        let has_requested_size = requested_size.cols != 0 || requested_size.rows != 0;
+        if has_requested_size {
+            validate_terminal_size(requested_size)?;
+        }
+
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
 
         let mut resized_existing = false;
-        let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
-        if requested_size.cols != 0 || requested_size.rows != 0 {
-            validate_terminal_size(requested_size)?;
-            if requested_size.cols != self.size.cols || requested_size.rows != self.size.rows {
-                let _ = self.apply_resize(requested_size)?;
-                resized_existing = !self.subscribers.is_empty();
-            }
+        if has_requested_size
+            && (requested_size.cols != self.size.cols || requested_size.rows != self.size.rows)
+        {
+            let _ = self.apply_resize(requested_size)?;
+            resized_existing = !self.subscribers.is_empty();
         }
 
         // Preserve any un-extracted dirty rows for already-attached subscribers before
@@ -1077,38 +1080,56 @@ impl PaneActor {
             self.extract_dirty_into_subscribers();
         }
 
-        let mut full_frame = self.vt.render_full_delta()?;
-        cap_kitty_delta(&mut full_frame.kitty);
+        let attach_res = (|| -> Result<(u64, FrameMeta, KeyModeState), DaemonError> {
+            let mut full_frame = self.vt.render_full_delta()?;
+            cap_kitty_delta(&mut full_frame.kitty);
+            let mut next_meta = self.last_frame_meta.clone();
+            next_meta.update_from(&full_frame);
+
+            let key_mode = self.vt.key_mode_state()?;
+            let seq = self.frame_seq.saturating_add(1);
+            let payload = PaneSnapshotPayload {
+                frame: full_frame,
+                key_mode,
+                summary: self.summary(),
+            };
+            let encoded = encode_pane_snapshot(&payload)?;
+
+            // Enqueue `PaneAttached` directly onto the subscriber's FIFO render channel BEFORE
+            // registering the subscriber so no subsequent `RenderDelta(seq + 1)` can ever overtake
+            // the initial `PaneAttached(seq)` snapshot.
+            let attached_msg = DaemonMessage::PaneAttached {
+                pane_id: self.pane_id,
+                snapshot: encoded,
+                seq,
+            };
+            match outbound.try_send_message(req_id, attached_msg)? {
+                OutboundStatus::Sent => Ok((seq, next_meta, key_mode)),
+                OutboundStatus::Full => Err(DaemonError::ClientBackpressure),
+                OutboundStatus::Closed => Err(DaemonError::Disconnected),
+            }
+        })();
+
+        let (seq, next_meta, key_mode) = match attach_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                // If this failed attach already resized the pane for existing subscribers and no
+                // post-resize hold timer is active to flush them later, flush them now so existing
+                // clients are never stranded.
+                if resized_existing && self.post_resize_hold_deadline.is_none() {
+                    self.flush_render_deltas();
+                }
+                return Err(err);
+            }
+        };
+
         self.has_vt_dirty = false;
         self.force_full_next_render = false;
-        self.last_frame_meta.update_from(&full_frame);
-
-        let key_mode = self.vt.key_mode_state()?;
+        self.last_frame_meta = next_meta;
         self.last_key_mode = key_mode;
+        self.frame_seq = seq;
 
-        self.frame_seq = self.frame_seq.saturating_add(1);
-        let seq = self.frame_seq;
-        let payload = PaneSnapshotPayload {
-            frame: full_frame,
-            key_mode,
-            summary: self.summary(),
-        };
-        let encoded = encode_pane_snapshot(&payload)?;
-
-        // Enqueue `PaneAttached` directly onto the subscriber's FIFO render channel BEFORE
-        // registering the subscriber so no subsequent `RenderDelta(seq + 1)` can ever overtake
-        // the initial `PaneAttached(seq)` snapshot.
-        let attached_msg = DaemonMessage::PaneAttached {
-            pane_id: self.pane_id,
-            snapshot: encoded,
-            seq,
-        };
-        match outbound.try_send_message(req_id, attached_msg)? {
-            OutboundStatus::Sent => {}
-            OutboundStatus::Full => return Err(DaemonError::ClientBackpressure),
-            OutboundStatus::Closed => return Err(DaemonError::Disconnected),
-        }
-
+        let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
         self.subscribers
             .insert(client_id, SubscriberState::new(outbound, seq));
 

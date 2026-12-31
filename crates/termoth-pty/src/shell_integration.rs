@@ -11,18 +11,26 @@
 //! Fail-open guarantee: if staging fails for any reason (read-only filesystem, symlink refusal,
 //! permission mismatch), shell injection is skipped and the shell spawns normally.
 
+use crate::queue::lock_unpoisoned;
 use crate::types::PtyConfig;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Environment variable that disables automatic shell integration when set to `0`, `off`,
 /// `false`, or `disabled` (ASCII case-insensitive).
 pub const SHELL_INTEGRATION_ENV_KEY: &str = "TERMOTH_SHELL_INTEGRATION";
 
+const FISH_VENDOR_SCRIPT_NAME: &str = "termoth-integration.fish";
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static STAGE_LOCK: Mutex<()> = Mutex::new(());
 
 const ZSH_ZSHENV: &str = r#"# Termoth clean-room shell integration (Apache-2.0) — Zsh .zshenv
 if [[ -n "${ZDOTDIR:-}" ]]; then
@@ -97,8 +105,10 @@ _termoth_setup_zsh_integration() {
   (( ${+_termoth_zsh_loaded} )) && return 0
   builtin typeset -gi _termoth_zsh_loaded=1
   builtin typeset -gi _termoth_in_cmd=0
+  builtin typeset -gi _termoth_ps1_pct_pad=0
+  builtin typeset -gi _termoth_ps2_pct_pad=0
 
-  builtin typeset -g _termoth_ps1_open=$'%{\e]133;A;cl=line\a%}'
+  builtin typeset -g _termoth_ps1_open=$'%{\e]133;A;redraw=1;cl=line\a%}'
   builtin typeset -g _termoth_ps1_close=$'%{\e]133;B\a%}'
   builtin typeset -g _termoth_ps2_open=$'%{\e]133;P;k=s\a%}'
   builtin typeset -g _termoth_ps2_close=$'%{\e]133;B\a%}'
@@ -106,12 +116,12 @@ _termoth_setup_zsh_integration() {
   _termoth_emit_osc7() {
     builtin emulate -L zsh
     builtin setopt NO_MULTIBYTE EXTENDED_GLOB
+    local LC_ALL=C
     local pwd_str="$PWD"
     local encoded=""
     if [[ "$pwd_str" == [A-Za-z0-9._~/-]# ]]; then
       encoded="$pwd_str"
     else
-      local LC_ALL=C
       local i ch hex
       local len=${#pwd_str}
       for (( i = 1; i <= len; i++ )); do
@@ -130,8 +140,26 @@ _termoth_setup_zsh_integration() {
     builtin printf '\e]7;file://localhost%s\a' "$encoded"
   }
 
+  _termoth_has_odd_trailing_pct() {
+    builtin emulate -L zsh
+    builtin setopt EXTENDED_GLOB
+    local _s="$1"
+    local _trimmed="${_s%%(%#)}"
+    (( (${#_s} - ${#_trimmed}) % 2 == 1 ))
+  }
+
   _termoth_unwrap_prompts() {
     builtin emulate -L zsh
+    local _termoth_s1="%${_termoth_ps1_close}"
+    local _termoth_s2="%${_termoth_ps2_close}"
+    if (( _termoth_ps1_pct_pad )) && [[ "$PS1" == *"$_termoth_s1" ]]; then
+      PS1="${PS1%$_termoth_s1}"
+    fi
+    _termoth_ps1_pct_pad=0
+    if (( _termoth_ps2_pct_pad )) && [[ "$PS2" == *"$_termoth_s2" ]]; then
+      PS2="${PS2%$_termoth_s2}"
+    fi
+    _termoth_ps2_pct_pad=0
     PS1="${PS1//$_termoth_ps1_open/}"
     PS1="${PS1//$_termoth_ps1_close/}"
     PS2="${PS2//$_termoth_ps2_open/}"
@@ -157,10 +185,20 @@ _termoth_setup_zsh_integration() {
 
     _termoth_unwrap_prompts
     if (( _termoth_has_pp )); then
-      PS1="${_termoth_ps1_open}${PS1}${_termoth_ps1_close}"
-      PS2="${_termoth_ps2_open}${PS2}${_termoth_ps2_close}"
+      local _termoth_p1_pad=""
+      local _termoth_p2_pad=""
+      if _termoth_has_odd_trailing_pct "$PS1"; then
+        _termoth_p1_pad="%"
+        _termoth_ps1_pct_pad=1
+      fi
+      if _termoth_has_odd_trailing_pct "$PS2"; then
+        _termoth_p2_pad="%"
+        _termoth_ps2_pct_pad=1
+      fi
+      PS1="${_termoth_ps1_open}${PS1}${_termoth_p1_pad}${_termoth_ps1_close}"
+      PS2="${_termoth_ps2_open}${PS2}${_termoth_p2_pad}${_termoth_ps2_close}"
     else
-      builtin printf '\e]133;A;cl=line\a'
+      builtin printf '\e]133;A;redraw=1;cl=line\a'
     fi
   }
 
@@ -197,6 +235,8 @@ if [[ -n "${TERMOTH_BASH_LOGIN:-}" ]]; then
 else
   if [[ -r /etc/bash.bashrc ]]; then
     builtin source /etc/bash.bashrc
+  elif [[ -r /etc/bashrc ]]; then
+    builtin source /etc/bashrc
   fi
   if [[ -n "${HOME:-}" && -r "${HOME}/.bashrc" ]]; then
     builtin source "${HOME}/.bashrc"
@@ -224,12 +264,12 @@ _termoth_ps2_open=$'\[\033]133;P;k=s\007\]'
 _termoth_ps2_close=$'\[\033]133;B\007\]'
 
 _termoth_emit_osc7() {
+  local LC_ALL=C
   local pwd_str="$PWD"
   local encoded=""
   if [[ "$pwd_str" =~ ^[A-Za-z0-9._~/-]+$ ]]; then
     encoded="$pwd_str"
   else
-    local LC_ALL=C
     local i ch hex
     local len=${#pwd_str}
     for (( i = 0; i < len; i++ )); do
@@ -274,17 +314,29 @@ _termoth_post_prompt() {
   _termoth_at_prompt=1
 }
 
+_termoth_set_rc() {
+  return "$1"
+}
+
 _termoth_orig_debug_trap=""
 _termoth_prev_debug="$(trap -p DEBUG 2>/dev/null || true)"
-if [[ -n "$_termoth_prev_debug" ]]; then
-  _termoth_prev_debug="${_termoth_prev_debug#trap -- \'}"
-  _termoth_prev_debug="${_termoth_prev_debug%\' DEBUG}"
-  _termoth_orig_debug_trap="$_termoth_prev_debug"
+_termoth_trap_prefix="trap -- '"
+_termoth_trap_suffix="' DEBUG"
+if [[ "$_termoth_prev_debug" == "${_termoth_trap_prefix}"*"${_termoth_trap_suffix}" ]]; then
+  _termoth_prev_debug="${_termoth_prev_debug#"$_termoth_trap_prefix"}"
+  _termoth_prev_debug="${_termoth_prev_debug%"$_termoth_trap_suffix"}"
+  _termoth_sq_esc="'\\''"
+  _termoth_sq="'"
+  _termoth_orig_debug_trap="${_termoth_prev_debug//"$_termoth_sq_esc"/$_termoth_sq}"
+  unset _termoth_sq_esc _termoth_sq
+  if [[ "$_termoth_orig_debug_trap" == "_termoth_debug_trap" ]]; then
+    _termoth_orig_debug_trap=""
+  fi
 fi
-unset _termoth_prev_debug
+unset _termoth_prev_debug _termoth_trap_prefix _termoth_trap_suffix
 
 _termoth_debug_trap() {
-  local _termoth_dbg_exit=$?
+  local _termoth_rc=$?
   if [[ -z "${COMP_LINE:-}" && "${_termoth_at_prompt:-0}" == "1" ]]; then
     case "${BASH_COMMAND:-}" in
       _termoth_pre_prompt*|_termoth_post_prompt*)
@@ -299,9 +351,10 @@ _termoth_debug_trap() {
     esac
   fi
   if [[ -n "${_termoth_orig_debug_trap:-}" ]]; then
+    _termoth_set_rc "$_termoth_rc"
     eval "$_termoth_orig_debug_trap"
   fi
-  return "$_termoth_dbg_exit"
+  return "$_termoth_rc"
 }
 
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a "* ]]; then
@@ -311,12 +364,16 @@ if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" == "declare -a "* ]]; t
     PROMPT_COMMAND=("_termoth_pre_prompt" "_termoth_post_prompt")
   fi
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
-  _termoth_pc="${PROMPT_COMMAND%"${PROMPT_COMMAND##*[![:space:]]}"}"
-  _termoth_pc="${_termoth_pc%;}"
-  PROMPT_COMMAND="_termoth_pre_prompt; ${_termoth_pc}; _termoth_post_prompt"
+  _termoth_pc="${PROMPT_COMMAND#"${PROMPT_COMMAND%%[![:space:]]*}"}"
+  _termoth_pc="${_termoth_pc%"${_termoth_pc##*[![:space:]]}"}"
+  if [[ -z "${_termoth_pc//[[:space:];]/}" ]]; then
+    PROMPT_COMMAND=$'_termoth_pre_prompt\n_termoth_post_prompt'
+  else
+    PROMPT_COMMAND=$'_termoth_pre_prompt\n'"${_termoth_pc}"$'\n_termoth_post_prompt'
+  fi
   unset _termoth_pc
 else
-  PROMPT_COMMAND="_termoth_pre_prompt; _termoth_post_prompt"
+  PROMPT_COMMAND=$'_termoth_pre_prompt\n_termoth_post_prompt'
 fi
 
 trap '_termoth_debug_trap' DEBUG
@@ -336,15 +393,16 @@ if set -q _termoth_fish_loaded
     exit
 end
 set -g _termoth_fish_loaded 1
-
-function _termoth_restore_status --argument-names code
-    return $code
+set -g _termoth_collect_flags
+if printf x | string collect -N >/dev/null 2>&1
+    set -g _termoth_collect_flags -N
 end
 
 function _termoth_emit_osc7
     set -l encoded (string escape --style=url -- "$PWD" 2>/dev/null)
+    or return
     if test -z "$encoded"
-        set encoded "$PWD"
+        return
     end
     set encoded (string replace -a '%2F' '/' -- "$encoded")
     printf '\e]7;file://localhost%s\a' "$encoded"
@@ -354,13 +412,11 @@ function _termoth_ensure_prompt_wrapped
     if functions -q fish_prompt
         set -l body (functions fish_prompt | string collect)
         if not string match -q '*_termoth_orig_fish_prompt*' -- "$body"
+            functions --erase _termoth_orig_fish_prompt 2>/dev/null
             functions --copy fish_prompt _termoth_orig_fish_prompt
             function fish_prompt
-                set -l _termoth_status $status
-                printf '\e]133;A;cl=line\a'
-                _termoth_restore_status $_termoth_status
-                _termoth_orig_fish_prompt
-                printf '\e]133;B\a'
+                set -l _termoth_out (_termoth_orig_fish_prompt | string collect $_termoth_collect_flags)
+                printf '\e]133;A;redraw=1;cl=line\a%s\e]133;B\a' "$_termoth_out"
             end
         end
     end
@@ -387,9 +443,10 @@ end
 
 const PWSH_INTEGRATION_SCRIPT: &str = r#"# Termoth clean-room shell integration (Apache-2.0) — PowerShell
 Remove-Item Env:TERMOTH_PWSH_INTEGRATION -ErrorAction SilentlyContinue
-if ($global:__TermothPwshLoaded) { return }
+if ((Test-Path Variable:global:__TermothPwshLoaded) -and $global:__TermothPwshLoaded) { return }
 $global:__TermothPwshLoaded = $true
 $global:__TermothInCmd = $false
+$global:__TermothPrevError = $null
 
 $global:__TermothEsc = [string][char]0x1b
 $global:__TermothBel = [string][char]0x07
@@ -400,26 +457,37 @@ if (Test-Path Function:\PSConsoleHostReadLine) {
         $line = & $global:__TermothOrigReadLine
         if (-not [string]::IsNullOrWhiteSpace($line)) {
             $global:__TermothInCmd = $true
+            $global:__TermothPrevError = if ((Test-Path Variable:global:Error) -and $global:Error.Count -gt 0) { $global:Error[0] } else { $null }
             [Console]::Write("$($global:__TermothEsc)]133;C$($global:__TermothBel)")
         }
         return $line
     }
 }
 
-$global:__TermothOrigPrompt = $function:prompt
+$global:__TermothOrigPrompt = if (Test-Path Function:\prompt) { $function:prompt } else { $null }
 function global:prompt {
     $ok = $?
-    $lastExit = $global:LASTEXITCODE
+    $hasLastExit = Test-Path Variable:global:LASTEXITCODE
+    $lastExit = if ($hasLastExit) { $global:LASTEXITCODE } else { $null }
     if ($global:__TermothInCmd) {
         $global:__TermothInCmd = $false
-        $code = if ($ok) { 0 } elseif ($null -ne $lastExit -and $lastExit -ne 0) { [int]$lastExit } else { 1 }
+        $curError = if ((Test-Path Variable:global:Error) -and $global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+        $isNativeErr = ($curError -is [System.Management.Automation.ErrorRecord]) -and ($curError.FullyQualifiedErrorId -eq 'NativeCommandExitError')
+        $hadNewCmdletError = ($null -ne $curError) -and (-not [object]::ReferenceEquals($curError, $global:__TermothPrevError)) -and (-not $isNativeErr)
+        $code = if ($ok) {
+            0
+        } elseif ((-not $hadNewCmdletError) -and $hasLastExit -and ($null -ne $lastExit) -and ($lastExit -ne 0)) {
+            [int]$lastExit
+        } else {
+            1
+        }
         [Console]::Write("$($global:__TermothEsc)]133;D;$code$($global:__TermothBel)")
     }
 
     $loc = $executionContext.SessionState.Path.CurrentLocation
     if ($loc.Provider.Name -eq 'FileSystem') {
         $rawPath = $loc.ProviderPath -replace '\\', '/'
-        $segments = $rawPath -split '/'
+        $segments = @($rawPath -split '/')
         $encodedParts = for ($i = 0; $i -lt $segments.Length; $i++) {
             $seg = $segments[$i]
             if ($i -eq 0 -and $seg -match '^[A-Za-z]:$') {
@@ -435,13 +503,15 @@ function global:prompt {
         [Console]::Write("$($global:__TermothEsc)]7;file://localhost$uriPath$($global:__TermothBel)")
     }
 
-    $global:LASTEXITCODE = $lastExit
+    if ($hasLastExit) {
+        $global:LASTEXITCODE = $lastExit
+    }
     $body = if ($null -ne $global:__TermothOrigPrompt) {
         & $global:__TermothOrigPrompt
     } else {
         "PS $($executionContext.SessionState.Path.CurrentLocation)> "
     }
-    return "$($global:__TermothEsc)]133;A;cl=line$($global:__TermothBel)$body$($global:__TermothEsc)]133;B$($global:__TermothBel)"
+    return "$($global:__TermothEsc)]133;A;redraw=1;cl=line$($global:__TermothBel)$body$($global:__TermothEsc)]133;B$($global:__TermothBel)"
 }
 "#;
 
@@ -487,8 +557,10 @@ pub fn is_shell_integration_disabled_value(value: &str) -> bool {
 /// `root`'s parent directory must already exist. Every managed directory and file under `root`
 /// (including `root` itself) is verified not to be a symlink.
 pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegration> {
+    let _stage_guard = lock_unpoisoned(&STAGE_LOCK);
+
     #[cfg(unix)]
-    let uid = current_uid()?;
+    let uid = crate::sys::effective_uid();
 
     #[cfg(unix)]
     ensure_owner_only_dir(root, uid)?;
@@ -525,7 +597,7 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
     )?;
     let _ = write_file(
         &fish_vendor_dir,
-        "termoth-integration.fish",
+        FISH_VENDOR_SCRIPT_NAME,
         FISH_INTEGRATION_SCRIPT.as_bytes(),
     )?;
     let pwsh_script = write_file(
@@ -534,6 +606,10 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
         PWSH_INTEGRATION_SCRIPT.as_bytes(),
     )?;
 
+    // Defense-in-depth: ensure no unexpected startup files exist in auto-loaded shell directories.
+    verify_exact_dir_entries(&zsh_dir, &[".zshenv", ".zprofile", ".zshrc"])?;
+    verify_exact_dir_entries(&fish_vendor_dir, &[FISH_VENDOR_SCRIPT_NAME])?;
+
     Ok(StagedShellIntegration {
         root: root.to_path_buf(),
         zsh_dir,
@@ -541,6 +617,34 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
         fish_data_dir: fish_dir,
         pwsh_script,
     })
+}
+
+fn verify_exact_dir_entries(dir: &Path, expected: &[&str]) -> io::Result<()> {
+    let mut matched = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected non-UTF-8 entry in shell integration directory",
+            ));
+        };
+        if !expected.contains(&name_str) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected entry in shell integration directory",
+            ));
+        }
+        matched += 1;
+    }
+    if matched != expected.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing expected file in shell integration directory",
+        ));
+    }
+    Ok(())
 }
 
 /// Prepares shell integration argument and environment adjustments for `program` + `config`.
@@ -561,7 +665,7 @@ pub(crate) fn prepare_shell_launch(program: &str, config: &PtyConfig) -> Option<
     match shell {
         IntegrationShell::Zsh => Some(build_zsh_plan(config, &staged)),
         IntegrationShell::Bash => Some(build_bash_plan(config, &staged)),
-        IntegrationShell::Fish => Some(build_fish_plan(config, &staged)),
+        IntegrationShell::Fish => build_fish_plan(config, &staged),
         IntegrationShell::PowerShell => Some(build_pwsh_plan(config, &staged)),
     }
 }
@@ -688,7 +792,9 @@ fn is_interactive_bash_args(args: &[String]) -> bool {
                     | "help"
                     | "dump-strings"
                     | "dump-po-strings"
-            ) {
+            ) || lower.starts_with("rcfile=")
+                || lower.starts_with("init-file=")
+            {
                 return false;
             }
             continue;
@@ -852,7 +958,21 @@ fn build_bash_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> Shell
     }
 }
 
-fn build_fish_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> ShellLaunchPlan {
+fn build_fish_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> Option<ShellLaunchPlan> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if staged.fish_data_dir.as_os_str().as_bytes().contains(&b':') {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if staged.fish_data_dir.to_string_lossy().contains(':') {
+            return None;
+        }
+    }
+
     let mut env_set = Vec::new();
     let mut env_remove = Vec::new();
 
@@ -875,11 +995,11 @@ fn build_fish_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> Shell
 
     env_set.push((OsString::from("XDG_DATA_DIRS"), merged));
 
-    ShellLaunchPlan {
+    Some(ShellLaunchPlan {
         args: config.args.clone(),
         env_set,
         env_remove,
-    }
+    })
 }
 
 fn build_pwsh_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> ShellLaunchPlan {
@@ -897,7 +1017,7 @@ fn build_pwsh_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> Shell
     }
     args.push("-Command".to_owned());
     args.push(
-        "if ($env:TERMOTH_PWSH_INTEGRATION) { Invoke-Expression ([System.IO.File]::ReadAllText($env:TERMOTH_PWSH_INTEGRATION)) }"
+        "if ((Test-Path Env:TERMOTH_PWSH_INTEGRATION) -and $env:TERMOTH_PWSH_INTEGRATION) { Invoke-Expression ([System.IO.File]::ReadAllText($env:TERMOTH_PWSH_INTEGRATION)) }"
             .to_owned(),
     );
 
@@ -916,15 +1036,19 @@ fn build_pwsh_plan(config: &PtyConfig, staged: &StagedShellIntegration) -> Shell
 fn stage_default_shell_integration() -> io::Result<StagedShellIntegration> {
     #[cfg(unix)]
     {
-        let uid = current_uid()?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        // Prefer `$XDG_RUNTIME_DIR/termoth/shell-integration` when available and owned by us.
+        let uid = crate::sys::effective_uid();
+
+        // Prefer `$XDG_RUNTIME_DIR/termoth/shell-integration` when owner-only (`0700`) and owned by us.
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             let xdg_path = PathBuf::from(xdg);
             if xdg_path.is_absolute()
                 && fs::symlink_metadata(&xdg_path).is_ok_and(|meta| {
-                    use std::os::unix::fs::MetadataExt;
-                    !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && meta.uid() == uid
+                        && (meta.permissions().mode() & 0o077) == 0
                 })
             {
                 let parent = xdg_path.join("termoth");
@@ -937,18 +1061,50 @@ fn stage_default_shell_integration() -> io::Result<StagedShellIntegration> {
             }
         }
 
-        // Fallback: `$TMPDIR/termoth-<uid>/shell-integration` (owner-only `0700` container dir).
-        let parent = std::env::temp_dir().join(format!("termoth-{uid}"));
+        // Fallback: `$TMPDIR/termoth-<uid>/shell-integration` after validating the parent temp dir.
+        let tmp_base = std::env::temp_dir();
+        if !tmp_base.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "temporary directory path is not absolute",
+            ));
+        }
+        let tmp_meta = fs::metadata(&tmp_base)?;
+        let tmp_mode = tmp_meta.permissions().mode();
+        if !tmp_meta.is_dir()
+            || (tmp_meta.uid() != 0 && tmp_meta.uid() != uid)
+            || ((tmp_mode & 0o022) != 0 && (tmp_mode & 0o1000) == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "temporary directory failed ownership or sticky-bit validation",
+            ));
+        }
+
+        let parent = tmp_base.join(format!("termoth-{uid}"));
         ensure_owner_only_dir(&parent, uid)?;
         stage_shell_integration_in(&parent.join("shell-integration"))
     }
 
     #[cfg(not(unix))]
     {
-        let base = std::env::var_os("LOCALAPPDATA")
+        let Some(base) = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .filter(|p| p.is_absolute())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA is unset or relative; skipping shell integration staging",
+            ));
+        };
+        let base_meta = fs::metadata(&base)?;
+        if !base_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA path is not an existing directory",
+            ));
+        }
         let parent = base.join("termoth");
         ensure_non_symlink_dir(&parent)?;
         stage_shell_integration_in(&parent.join("shell-integration"))
@@ -956,98 +1112,11 @@ fn stage_default_shell_integration() -> io::Result<StagedShellIntegration> {
 }
 
 #[cfg(unix)]
-fn current_uid() -> io::Result<u32> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::sync::OnceLock;
-
-    static CACHED_UID: OnceLock<u32> = OnceLock::new();
-    if let Some(&uid) = CACHED_UID.get() {
-        return Ok(uid);
-    }
-
-    #[cfg(target_os = "linux")]
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        let uid = meta.uid();
-        let _ = CACHED_UID.set(uid);
-        return Ok(uid);
-    }
-
-    let mut probe_dirs = Vec::with_capacity(2);
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(xdg);
-        if p.is_absolute() && p.is_dir() {
-            probe_dirs.push(p);
-        }
-    }
-    probe_dirs.push(std::env::temp_dir());
-
-    let pid = std::process::id();
-    let mut last_err: Option<io::Error> = None;
-
-    for dir in probe_dirs {
-        for attempt in 0u32..32 {
-            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let probe_path = dir.join(format!(".termoth-uid-probe-{pid}-{seq}-{attempt}"));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&probe_path)
-            {
-                Ok(file) => {
-                    let uid_res = file.metadata().map(|m| m.uid());
-                    drop(file);
-                    let _ = fs::remove_file(&probe_path);
-                    let uid = uid_res?;
-                    let _ = CACHED_UID.set(uid);
-                    return Ok(uid);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    last_err = Some(err);
-                    break;
-                }
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unable to determine current user UID for shell integration staging",
-        )
-    }))
-}
-
-#[cfg(unix)]
 fn ensure_owner_only_dir(path: &Path, expected_uid: u32) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing symlinked shell integration directory",
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "shell integration directory path is not a directory",
-                ));
-            }
-            if meta.uid() != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "shell integration directory is not owned by current user",
-                ));
-            }
-            if (meta.permissions().mode() & 0o7777) != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
-        }
+    match crate::sys::verify_owner_only_dir(path, expected_uid) {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
@@ -1056,32 +1125,10 @@ fn ensure_owner_only_dir(path: &Path, expected_uid: u32) -> io::Result<()> {
                 Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(create_err) => return Err(create_err),
             }
-            let meta = fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "shell integration directory failed ownership or symlink verification",
-                ));
-            }
-            if (meta.permissions().mode() & 0o7777) != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
+            crate::sys::verify_owner_only_dir(path, expected_uid)
         }
-        Err(err) => return Err(err),
+        Err(err) => Err(err),
     }
-
-    let final_meta = fs::symlink_metadata(path)?;
-    if final_meta.file_type().is_symlink()
-        || !final_meta.is_dir()
-        || final_meta.uid() != expected_uid
-        || (final_meta.permissions().mode() & 0o7777) != 0o700
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "shell integration directory failed final 0700 verification",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1094,41 +1141,43 @@ fn write_owner_only_file(
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let target = dir.join(file_name);
+    let max_read = (content.len() as u64).saturating_add(1);
 
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing symlinked shell integration file",
-                ));
-            }
-            if !meta.is_file() {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&target)
+    {
+        Ok(existing) => {
+            let fd_meta = existing.metadata()?;
+            if !fd_meta.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "shell integration file path is not a regular file",
                 ));
             }
-            if meta.uid() != expected_uid {
+            if fd_meta.uid() != expected_uid {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "shell integration file is not owned by current user",
                 ));
             }
-            if let Ok(mut existing) = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&target)
-                && let Ok(fd_meta) = existing.metadata()
-                && fd_meta.is_file()
-                && fd_meta.uid() == expected_uid
-                && fd_meta.len() == content.len() as u64
-            {
+            if fd_meta.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing hardlinked shell integration file",
+                ));
+            }
+            if (fd_meta.permissions().mode() & 0o7777) != 0o600 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing shell integration file with non-0600 permissions",
+                ));
+            }
+            if fd_meta.len() == content.len() as u64 {
                 let mut current = Vec::with_capacity(content.len());
-                if existing.read_to_end(&mut current).is_ok() && current == content {
-                    if (fd_meta.permissions().mode() & 0o7777) != 0o600 {
-                        existing.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    }
+                existing.take(max_read).read_to_end(&mut current)?;
+                if current == content {
                     return Ok(target);
                 }
             }
@@ -1146,7 +1195,7 @@ fn write_owner_only_file(
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)
         {
             Ok(file) => {
@@ -1178,14 +1227,18 @@ fn write_owner_only_file(
         return Err(err);
     }
 
-    // Refuse symlink swap right before atomic rename.
+    // Refuse symlink, hardlink, ownership, or mode swap right before atomic rename.
     if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
+        && (meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != expected_uid
+            || meta.nlink() != 1
+            || (meta.permissions().mode() & 0o7777) != 0o600)
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "refusing symlinked shell integration file",
+            "refusing unsafe shell integration target before atomic rename",
         ));
     }
 
@@ -1194,15 +1247,19 @@ fn write_owner_only_file(
         return Err(err);
     }
 
-    let final_meta = fs::symlink_metadata(&target)?;
-    if final_meta.file_type().is_symlink()
-        || !final_meta.is_file()
+    let final_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&target)?;
+    let final_meta = final_file.metadata()?;
+    if !final_meta.is_file()
         || final_meta.uid() != expected_uid
+        || final_meta.nlink() != 1
         || (final_meta.permissions().mode() & 0o7777) != 0o600
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "shell integration file failed final 0600 verification",
+            "shell integration file failed final 0600/nlink verification",
         ));
     }
 
@@ -1210,13 +1267,27 @@ fn write_owner_only_file(
 }
 
 #[cfg(not(unix))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[cfg(not(unix))]
 fn ensure_non_symlink_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "refusing symlinked shell integration directory",
+                    "refusing symlinked or reparse-point shell integration directory",
                 ));
             }
             if !meta.is_dir() {
@@ -1234,10 +1305,10 @@ fn ensure_non_symlink_dir(path: &Path) -> io::Result<()> {
                 Err(create_err) => return Err(create_err),
             }
             let meta = fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "shell integration directory failed symlink verification",
+                    "shell integration directory failed symlink/reparse verification",
                 ));
             }
             Ok(())
@@ -1249,13 +1320,14 @@ fn ensure_non_symlink_dir(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Result<PathBuf> {
     let target = dir.join(file_name);
+    let max_read = (content.len() as u64).saturating_add(1);
 
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "refusing symlinked shell integration file",
+                    "refusing symlinked or reparse-point shell integration file",
                 ));
             }
             if !meta.is_file() {
@@ -1264,11 +1336,18 @@ fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Re
                     "shell integration file path is not a regular file",
                 ));
             }
-            if meta.len() == content.len() as u64
-                && let Ok(mut existing) = fs::File::open(&target)
-            {
+            let existing = fs::File::open(&target)?;
+            let fd_meta = existing.metadata()?;
+            if !fd_meta.is_file() || is_reparse_point(&fd_meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing reparse-point or non-regular shell integration file",
+                ));
+            }
+            if fd_meta.len() == content.len() as u64 {
                 let mut current = Vec::with_capacity(content.len());
-                if existing.read_to_end(&mut current).is_ok() && current == content {
+                existing.take(max_read).read_to_end(&mut current)?;
+                if current == content {
                     return Ok(target);
                 }
             }
@@ -1316,28 +1395,40 @@ fn write_non_symlink_file(dir: &Path, file_name: &str, content: &[u8]) -> io::Re
     }
 
     if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
+        && (meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file())
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "refusing symlinked shell integration file",
+            "refusing symlinked or reparse-point shell integration file",
         ));
     }
 
     if let Err(err) = fs::rename(&tmp_path, &target) {
         let _ = fs::remove_file(&tmp_path);
         // On Windows, a concurrent shell reading the already-updated target may reject rename;
-        // accept if the target is a non-symlink file already holding exact bytes.
-        if let Ok(meta) = fs::symlink_metadata(&target)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && let Ok(existing) = fs::read(&target)
-            && existing == content
+        // accept if the target handle is a non-reparse regular file already holding exact bytes.
+        if let Ok(existing) = fs::File::open(&target)
+            && let Ok(fd_meta) = existing.metadata()
+            && fd_meta.is_file()
+            && !is_reparse_point(&fd_meta)
+            && fd_meta.len() == content.len() as u64
         {
-            return Ok(target);
+            let mut current = Vec::with_capacity(content.len());
+            if existing.take(max_read).read_to_end(&mut current).is_ok() && current == content {
+                return Ok(target);
+            }
         }
         return Err(err);
+    }
+
+    let final_file = fs::File::open(&target)?;
+    let final_meta = final_file.metadata()?;
+    if !final_meta.is_file() || is_reparse_point(&final_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shell integration file failed final handle verification",
+        ));
     }
 
     Ok(target)

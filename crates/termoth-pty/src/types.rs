@@ -177,9 +177,9 @@ pub struct PtyConfig {
     pub cwd: Option<PathBuf>,
     /// Explicit environment variable overrides `(key, value)`.
     pub env: Vec<(String, String)>,
-    /// When `true` (default), removes leaked inherited nested agent session variables
-    /// (such as `CLAUDECODE` and `CLAUDE_CODE_*`, including `CLAUDE_CODE_CHILD_SESSION`)
-    /// before applying explicit overrides from [`Self::env`].
+    /// When `true` (default), removes inherited nested coding-agent and launcher session
+    /// variables (see [`INHERITED_AGENT_SESSION_ENV_VARS`] and `CLAUDE_CODE_*`) before applying
+    /// explicit overrides from [`Self::env`].
     pub clear_inherited_claude_env: bool,
     /// Initial PTY grid size.
     pub size: PtySize,
@@ -286,8 +286,28 @@ impl fmt::Debug for PtyConfig {
     }
 }
 
+/// Inherited nested coding-agent and launcher session environment variables stripped by default
+/// when spawning a fresh PTY shell (before explicit [`PtyConfig::env`] overrides are applied).
+pub const INHERITED_AGENT_SESSION_ENV_VARS: &[&str] = &[
+    "MTHOP_SESSION",
+    "MTHOP_LAUNCHER",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "CODEX_CI",
+];
+
 pub(crate) fn is_scrubbed_nested_agent_env_key_bytes(key: &[u8]) -> bool {
-    key.eq_ignore_ascii_case(b"CLAUDECODE")
+    INHERITED_AGENT_SESSION_ENV_VARS
+        .iter()
+        .any(|known| key.eq_ignore_ascii_case(known.as_bytes()))
         || key
             .get(..12)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"CLAUDE_CODE_"))

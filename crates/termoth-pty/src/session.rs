@@ -12,7 +12,9 @@ use crate::sys::win::WindowsJobObject;
 use crate::types::is_scrubbed_nested_agent_env_key;
 #[cfg(unix)]
 use crate::types::is_scrubbed_nested_agent_env_key_bytes;
-use crate::types::{BackpressureStats, ExitStatus, PtyConfig, PtySize, PtyState};
+use crate::types::{
+    BackpressureStats, ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PtyConfig, PtySize, PtyState,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use std::ffi::OsStr;
 use std::fmt;
@@ -964,21 +966,16 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
     }
 
     if config.clear_inherited_claude_env {
-        // Scrub leaked nested agent session variables from the inherited environment.
+        // Strip inherited nested coding-agent and launcher session variables so spawned terminal
+        // shells start with a clean session environment (before applying explicit `config.env`).
         for (key, _) in std::env::vars_os() {
             if is_scrubbed_nested_agent_env_os_key(&key) {
                 cmd.env_remove(&key);
             }
         }
-        // Explicitly remove well-known keys that may also originate from Windows registry
+        // Explicitly remove all known session keys that may also originate from Windows registry
         // base environments populated by `portable-pty`.
-        for known in [
-            "CLAUDECODE",
-            "CLAUDE_CODE_CHILD_SESSION",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_CODE_SSE_PORT",
-        ] {
+        for known in INHERITED_AGENT_SESSION_ENV_VARS {
             cmd.env_remove(known);
         }
     }
