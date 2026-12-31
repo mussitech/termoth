@@ -37,7 +37,7 @@ impl PaneStatus {
             other => Err(StoreError::InvalidRowData {
                 table: "panes",
                 column: "status",
-                detail: format!("unrecognized pane status `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -73,7 +73,7 @@ impl NotificationSeverity {
             other => Err(StoreError::InvalidRowData {
                 table: "notifications",
                 column: "severity",
-                detail: format!("unrecognized notification severity `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -220,4 +220,376 @@ pub struct Notification {
     pub created_at_ms: i64,
     pub read_at_ms: Option<i64>,
     pub resolved_at_ms: Option<i64>,
+}
+
+/// Risk severity persisted for an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRiskLevel {
+    Normal,
+    Elevated,
+    Critical,
+}
+
+impl ApprovalRiskLevel {
+    /// Returns the canonical lowercase snake_case value stored in SQLite.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Elevated => "elevated",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub(crate) fn from_db_str(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "normal" => Ok(Self::Normal),
+            "elevated" => Ok(Self::Elevated),
+            "critical" => Ok(Self::Critical),
+            other => Err(StoreError::InvalidRowData {
+                table: "approvals",
+                column: "risk_level",
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
+            }),
+        }
+    }
+}
+
+/// Terminal resolution outcome persisted for an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Approved,
+    Denied,
+    Superseded,
+    TimedOut,
+}
+
+impl ApprovalOutcome {
+    /// Returns the canonical lowercase snake_case value stored in SQLite.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Superseded => "superseded",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    pub(crate) fn from_db_str(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "approved" => Ok(Self::Approved),
+            "denied" => Ok(Self::Denied),
+            "superseded" => Ok(Self::Superseded),
+            "timed_out" => Ok(Self::TimedOut),
+            other => Err(StoreError::InvalidRowData {
+                table: "approvals",
+                column: "outcome",
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
+            }),
+        }
+    }
+}
+
+/// Actor identity attributed to a persisted timeline activity event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineActor {
+    User,
+    Claude,
+    Codex,
+    Agy,
+    Subagent,
+    Hook,
+    System,
+}
+
+impl TimelineActor {
+    /// Returns the canonical lowercase snake_case value stored in SQLite.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Subagent => "subagent",
+            Self::Hook => "hook",
+            Self::System => "system",
+        }
+    }
+
+    pub(crate) fn from_db_str(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "user" => Ok(Self::User),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            "subagent" => Ok(Self::Subagent),
+            "hook" => Ok(Self::Hook),
+            "system" => Ok(Self::System),
+            other => Err(StoreError::InvalidRowData {
+                table: "timeline_events",
+                column: "actor",
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
+            }),
+        }
+    }
+}
+
+/// Provenance of a code diff attributed to a persisted timeline event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineDiffOrigin {
+    ToolExact,
+    WorktreeDelta,
+}
+
+impl TimelineDiffOrigin {
+    /// Returns the canonical lowercase snake_case value stored in SQLite.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolExact => "tool_exact",
+            Self::WorktreeDelta => "worktree_delta",
+        }
+    }
+
+    pub(crate) fn from_db_str(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "tool_exact" => Ok(Self::ToolExact),
+            "worktree_delta" => Ok(Self::WorktreeDelta),
+            other => Err(StoreError::InvalidRowData {
+                table: "timeline_events",
+                column: "diff_origin",
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
+            }),
+        }
+    }
+}
+
+/// Unredacted input for persisting a pending compare-and-swap approval request.
+///
+/// [`crate::Store::record_approval`] unconditionally redacts all free-form text
+/// fields (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms)
+/// before UTF-8 truncation and SQLite binding. Free-form text and `payload_sha256`
+/// bytes are omitted from [`fmt::Debug`] output so structured logs never leak
+/// secrets or digests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewApprovalRecord {
+    pub approval_id: u64,
+    pub pane_id: Option<u64>,
+    pub agent_kind: String,
+    pub hook_event: String,
+    pub summary: String,
+    pub redacted_command: String,
+    pub payload_sha256: [u8; 32],
+    pub risk_level: ApprovalRiskLevel,
+    pub reason: String,
+    pub created_at_ms: u64,
+    pub deadline_ms: u64,
+}
+
+impl fmt::Debug for NewApprovalRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewApprovalRecord")
+            .field("approval_id", &self.approval_id)
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_event_len", &self.hook_event.len())
+            .field("summary_len", &self.summary.len())
+            .field("redacted_command_len", &self.redacted_command.len())
+            .field("payload_sha256_len", &self.payload_sha256.len())
+            .field("risk_level", &self.risk_level)
+            .field("reason_len", &self.reason.len())
+            .field("created_at_ms", &self.created_at_ms)
+            .field("deadline_ms", &self.deadline_ms)
+            .finish()
+    }
+}
+
+/// Persisted compare-and-swap approval record with redacted text fields.
+///
+/// Free-form text fields and `payload_sha256` bytes are omitted from [`fmt::Debug`]
+/// output so structured logs never leak prompt text, commands, or digests.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub approval_id: u64,
+    pub pane_id: Option<u64>,
+    pub agent_kind: String,
+    pub hook_event: String,
+    pub summary: String,
+    pub redacted_command: String,
+    pub payload_sha256: [u8; 32],
+    pub risk_level: ApprovalRiskLevel,
+    pub reason: String,
+    pub outcome: Option<ApprovalOutcome>,
+    pub resolution_reason: Option<String>,
+    pub created_at_ms: u64,
+    pub deadline_ms: u64,
+    pub resolved_at_ms: Option<u64>,
+}
+
+impl fmt::Debug for ApprovalRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRecord")
+            .field("approval_id", &self.approval_id)
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_event_len", &self.hook_event.len())
+            .field("summary_len", &self.summary.len())
+            .field("redacted_command_len", &self.redacted_command.len())
+            .field("payload_sha256_len", &self.payload_sha256.len())
+            .field("risk_level", &self.risk_level)
+            .field("reason_len", &self.reason.len())
+            .field("outcome", &self.outcome)
+            .field(
+                "resolution_reason_len",
+                &self.resolution_reason.as_ref().map(String::len),
+            )
+            .field("created_at_ms", &self.created_at_ms)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("resolved_at_ms", &self.resolved_at_ms)
+            .finish()
+    }
+}
+
+/// Unredacted input for persisting a deduplicated timeline activity event.
+///
+/// [`crate::Store::insert_timeline_event`] unconditionally redacts all free-form
+/// text fields before UTF-8 truncation and SQLite binding. Free-form strings are
+/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewTimelineEventRecord {
+    pub event_id: String,
+    pub pane_id: Option<u64>,
+    pub actor: TimelineActor,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub diff_origin: Option<TimelineDiffOrigin>,
+    pub diff_path: Option<String>,
+    pub diff_additions: u32,
+    pub diff_deletions: u32,
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for NewTimelineEventRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewTimelineEventRecord")
+            .field("event_id_len", &self.event_id.len())
+            .field("pane_id", &self.pane_id)
+            .field("actor", &self.actor)
+            .field("kind_len", &self.kind.len())
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("diff_origin", &self.diff_origin)
+            .field("diff_path_len", &self.diff_path.as_ref().map(String::len))
+            .field("diff_additions", &self.diff_additions)
+            .field("diff_deletions", &self.diff_deletions)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+/// Persisted timeline activity event with redacted text fields.
+///
+/// Free-form strings are omitted from [`fmt::Debug`] output so structured logs
+/// never expose timeline excerpts or file paths.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEventRecord {
+    pub seq: i64,
+    pub event_id: String,
+    pub pane_id: Option<u64>,
+    pub actor: TimelineActor,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub diff_origin: Option<TimelineDiffOrigin>,
+    pub diff_path: Option<String>,
+    pub diff_additions: u32,
+    pub diff_deletions: u32,
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for TimelineEventRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimelineEventRecord")
+            .field("seq", &self.seq)
+            .field("event_id_len", &self.event_id.len())
+            .field("pane_id", &self.pane_id)
+            .field("actor", &self.actor)
+            .field("kind_len", &self.kind.len())
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("diff_origin", &self.diff_origin)
+            .field("diff_path_len", &self.diff_path.as_ref().map(String::len))
+            .field("diff_additions", &self.diff_additions)
+            .field("diff_deletions", &self.diff_deletions)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+/// Unredacted input for persisting an external or shell hook execution event.
+///
+/// [`crate::Store::record_hook_event`] unconditionally redacts all free-form
+/// text fields before UTF-8 truncation and SQLite binding. Free-form strings are
+/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewHookEventRecord {
+    pub pane_id: Option<u64>,
+    pub agent_kind: String,
+    pub hook_name: String,
+    pub detail: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub outcome: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for NewHookEventRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewHookEventRecord")
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_name_len", &self.hook_name.len())
+            .field("detail_len", &self.detail.len())
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .field("outcome_len", &self.outcome.as_ref().map(String::len))
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
+}
+
+/// Persisted external or shell hook execution event with redacted text fields.
+///
+/// Free-form strings are omitted from [`fmt::Debug`] output so structured logs
+/// never expose hook names, details, or outcomes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEventRecord {
+    pub seq: i64,
+    pub pane_id: Option<u64>,
+    pub agent_kind: String,
+    pub hook_name: String,
+    pub detail: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub outcome: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+impl fmt::Debug for HookEventRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookEventRecord")
+            .field("seq", &self.seq)
+            .field("pane_id", &self.pane_id)
+            .field("agent_kind_len", &self.agent_kind.len())
+            .field("hook_name_len", &self.hook_name.len())
+            .field("detail_len", &self.detail.len())
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .field("outcome_len", &self.outcome.as_ref().map(String::len))
+            .field("timestamp_ms", &self.timestamp_ms)
+            .finish()
+    }
 }

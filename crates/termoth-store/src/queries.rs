@@ -496,14 +496,14 @@ impl Store {
     }
 }
 
-fn require_non_empty(value: &str, message: &'static str) -> Result<(), StoreError> {
+pub(crate) fn require_non_empty(value: &str, message: &'static str) -> Result<(), StoreError> {
     if value.trim().is_empty() {
         return Err(StoreError::InvalidArgument(message));
     }
     Ok(())
 }
 
-fn clamp_limit(limit: usize) -> i64 {
+pub(crate) fn clamp_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
