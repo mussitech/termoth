@@ -1,0 +1,627 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(unix)]
+use interprocess::local_socket::GenericFilePath;
+#[cfg(not(unix))]
+use interprocess::local_socket::GenericNamespaced;
+use interprocess::local_socket::tokio::prelude::*;
+use termoth_daemon::{
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, MAX_COLS,
+    StoreConfig,
+};
+use termoth_protocol::{
+    EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
+    SpawnPaneRequest, TerminalSize,
+};
+use termoth_redact::sha256_prefix4;
+use termoth_store::Store;
+use termoth_vt::{RenderDirtyKind, RenderFrameDelta};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tmd-{}-{seq}-{tag}", std::process::id()));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn apply_delta_to_screen(screen: &mut BTreeMap<i32, String>, delta: &RenderFrameDelta) {
+    if delta.dirty == RenderDirtyKind::Full {
+        screen.clear();
+    }
+    for row in &delta.dirty_rows {
+        let text: String = row.runs.iter().map(|r| r.text.as_str()).collect();
+        screen.insert(row.viewport_y, text);
+    }
+}
+
+fn screen_contains(screen: &BTreeMap<i32, String>, needle: &str) -> bool {
+    screen.values().any(|line| line.contains(needle))
+}
+
+fn frame_contains(delta: &RenderFrameDelta, needle: &str) -> bool {
+    delta.dirty_rows.iter().any(|row| {
+        let line: String = row.runs.iter().map(|r| r.text.as_str()).collect();
+        line.contains(needle)
+    })
+}
+
+async fn wait_for_screen_marker(
+    client: &mut DaemonClient,
+    pane_id: PaneId,
+    screen: &mut BTreeMap<i32, String>,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    if screen_contains(screen, needle) {
+        return Ok(());
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out waiting for marker `{needle}` in rendered deltas (rows: {screen:?})"
+            )
+            .into());
+        }
+
+        let maybe_event = tokio::time::timeout(remaining, client.recv_event())
+            .await
+            .map_err(|_| {
+                format!(
+                    "timed out waiting for marker `{needle}` in rendered deltas (rows: {screen:?})"
+                )
+            })?;
+
+        let Some(event) = maybe_event else {
+            return Err(format!(
+                "daemon disconnected before marker `{needle}` appeared (rows: {screen:?})"
+            )
+            .into());
+        };
+
+        if let DaemonEvent::RenderDelta {
+            pane_id: ev_pane,
+            seq,
+            delta,
+        } = event
+            && ev_pane == pane_id
+        {
+            // Release credit immediately so the daemon emits subsequent coalesced deltas.
+            client.frame_ack(pane_id, seq).await?;
+            apply_delta_to_screen(screen, &delta);
+            if screen_contains(screen, needle) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn interactive_shell_request(size: TerminalSize) -> SpawnPaneRequest {
+    #[cfg(unix)]
+    {
+        SpawnPaneRequest {
+            cwd: None,
+            shell: Some("/bin/sh".to_owned()),
+            args: Vec::new(),
+            env: Vec::new(),
+            size,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        SpawnPaneRequest {
+            cwd: None,
+            shell: Some("cmd.exe".to_owned()),
+            args: vec![
+                "/Q".to_owned(),
+                "/K".to_owned(),
+                "chcp 65001 >nul".to_owned(),
+            ],
+            env: Vec::new(),
+            size,
+        }
+    }
+}
+
+async fn connect_raw_local_socket(
+    endpoint: &IpcEndpoint,
+) -> Result<LocalSocketStream, Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        let path = endpoint
+            .unix_path()
+            .ok_or("expected Unix socket path on Unix target")?;
+        let name = path.to_fs_name::<GenericFilePath>()?;
+        Ok(LocalSocketStream::connect(name).await?)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let name = endpoint.pipe_name().to_ns_name::<GenericNamespaced>()?;
+        Ok(LocalSocketStream::connect(name).await?)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("s")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path));
+    config.pty_grace_period_ms = 500;
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+
+    // Client 1: connect, verify protocol version, spawn real interactive PTY/VT pane, attach.
+    let mut client1 = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client1.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+
+    let pane_id = client1
+        .spawn_pane(
+            interactive_shell_request(size),
+            Some("session-1".to_owned()),
+        )
+        .await?;
+
+    let attached1 = client1.attach_pane(pane_id, size).await?;
+    assert_eq!(attached1.pane_id, pane_id);
+    assert_eq!(attached1.frame.dirty, RenderDirtyKind::Full);
+    assert_eq!(attached1.summary.title.as_deref(), Some("session-1"));
+
+    let mut screen1 = BTreeMap::new();
+    apply_delta_to_screen(&mut screen1, &attached1.frame);
+
+    // Emit a split UTF-8 marker so command echo cannot falsely satisfy the printed output check.
+    let marker1 = "TERMOTH_M1_SURVIVE_\u{00e9}\u{2713}";
+    #[cfg(unix)]
+    let cmd1 = b"printf '%s%s\\n' 'TERMOTH_M1_' 'SURVIVE_\xc3\xa9\xe2\x9c\x93'\n".to_vec();
+    #[cfg(not(unix))]
+    let cmd1 = b"echo TERMOTH_M1_^SURVIVE_\xc3\xa9\xe2\x9c\x93\r".to_vec();
+
+    client1.send_input(pane_id, cmd1).await?;
+    wait_for_screen_marker(
+        &mut client1,
+        pane_id,
+        &mut screen1,
+        marker1,
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    // Drop client 1 completely: pane MUST survive in termothd with its authoritative VT state.
+    drop(client1);
+
+    // Client 2: reconnect, verify pane is still live, reattach, verify snapshot retained marker 1.
+    let mut client2 = DaemonClient::connect(&endpoint).await?;
+    let live_panes = client2.list_panes().await?;
+    assert!(
+        live_panes.iter().any(|p| p.pane_id == pane_id),
+        "expected pane {pane_id} to survive client 1 disconnect (list: {live_panes:?})"
+    );
+
+    let attached2 = client2.attach_pane(pane_id, size).await?;
+    assert_eq!(attached2.pane_id, pane_id);
+    assert_eq!(attached2.frame.dirty, RenderDirtyKind::Full);
+    assert!(
+        frame_contains(&attached2.frame, marker1),
+        "reattach full snapshot lost prior rendered marker `{marker1}`"
+    );
+
+    let mut screen2 = BTreeMap::new();
+    apply_delta_to_screen(&mut screen2, &attached2.frame);
+
+    // Send a second live command through client 2 and verify live rendered delta delivery.
+    let marker2 = "TERMOTH_M1_REATTACH_OK";
+    #[cfg(unix)]
+    let cmd2 = b"printf '%s%s\\n' 'TERMOTH_M1_' 'REATTACH_OK'\n".to_vec();
+    #[cfg(not(unix))]
+    let cmd2 = b"echo TERMOTH_M1_^REATTACH_OK\r".to_vec();
+
+    client2.send_input(pane_id, cmd2).await?;
+    wait_for_screen_marker(
+        &mut client2,
+        pane_id,
+        &mut screen2,
+        marker2,
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    // Cleanly close pane and verify it disappears from live pane listings.
+    let _exit_code = client2.close_pane(pane_id, false).await?;
+    let after_close = client2.list_panes().await?;
+    assert!(
+        !after_close.iter().any(|p| p.pane_id == pane_id),
+        "closed pane {pane_id} still listed: {after_close:?}"
+    );
+
+    // Graceful daemon shutdown + socket cleanup verification.
+    client2.shutdown().await?;
+    drop(client2);
+
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for DaemonServer shutdown")???;
+
+    #[cfg(unix)]
+    if let Some(sock_path) = endpoint.unix_path() {
+        assert!(
+            !sock_path.exists(),
+            "expected Unix socket file `{}` to be removed on clean shutdown",
+            sock_path.display()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("sec")?;
+    let sock_dir = tmp.path().join("r");
+    let sock_path = sock_dir.join("d.sock");
+    let endpoint = IpcEndpoint::from_path(&sock_path);
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+    config.pty_grace_period_ms = 500;
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    // (a) Unix owner-only IPC permissions (`0o700` dir, `0o600` socket), live-socket hijack
+    //     protection (`AlreadyRunning`), and symlink refusal.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        let dir_meta = fs::symlink_metadata(&sock_dir)?;
+        assert!(!dir_meta.file_type().is_symlink());
+        assert_eq!(
+            dir_meta.permissions().mode() & 0o7777,
+            0o700,
+            "IPC socket directory must enforce exact 0o700 permissions"
+        );
+
+        let sock_meta = fs::symlink_metadata(&sock_path)?;
+        assert!(!sock_meta.file_type().is_symlink());
+        assert!(sock_meta.file_type().is_socket());
+        assert_eq!(
+            sock_meta.permissions().mode() & 0o7777,
+            0o600,
+            "IPC socket file must enforce exact 0o600 permissions"
+        );
+
+        // Attempting to bind a second daemon onto a live socket must fail with AlreadyRunning
+        // without unlinking the live socket.
+        let dup_res =
+            DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await;
+        assert!(
+            matches!(dup_res, Err(DaemonError::AlreadyRunning(_))),
+            "expected AlreadyRunning on live socket re-bind, got {dup_res:?}"
+        );
+
+        // Symlink on socket path must be refused fail-closed.
+        let symlink_sock = sock_dir.join("sym.sock");
+        std::os::unix::fs::symlink(&sock_path, &symlink_sock)?;
+        let sym_res = DaemonServer::bind(DaemonConfig::new(
+            IpcEndpoint::from_path(&symlink_sock),
+            StoreConfig::InMemory,
+        ))
+        .await;
+        assert!(
+            matches!(sym_res, Err(DaemonError::UnsafeSocketPath { .. })),
+            "expected UnsafeSocketPath for symlinked socket path, got {sym_res:?}"
+        );
+
+        // Overlong Unix socket path (> 100-byte sun_path safety limit) must be refused before bind.
+        let long_sock = sock_dir.join(format!("{}.sock", "a".repeat(110)));
+        let long_res = DaemonServer::bind(DaemonConfig::new(
+            IpcEndpoint::from_path(&long_sock),
+            StoreConfig::InMemory,
+        ))
+        .await;
+        assert!(
+            matches!(long_res, Err(DaemonError::UnsafeSocketPath { .. })),
+            "expected UnsafeSocketPath for overlong Unix socket path, got {long_res:?}"
+        );
+    }
+
+    // (a-win) Windows named pipe duplicate-bind rejection (`FILE_FLAG_FIRST_PIPE_INSTANCE`),
+    //         owner/DACL client verification, and traversal/remote-UNC refusal.
+    #[cfg(windows)]
+    {
+        let dup_res =
+            DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await;
+        assert!(
+            matches!(dup_res, Err(DaemonError::AlreadyRunning(_))),
+            "expected AlreadyRunning on live Windows named pipe re-bind, got {dup_res:?}"
+        );
+        for bad_arg in ["..", ".", r"\\.\pipe\..", r"\\remote-host\pipe\termoth"] {
+            assert!(
+                matches!(
+                    IpcEndpoint::from_arg(bad_arg),
+                    Err(DaemonError::InvalidEndpoint { .. })
+                ),
+                "expected InvalidEndpoint for `{bad_arg}`"
+            );
+        }
+    }
+
+    // Connect a healthy client BEFORE launching rogue frame attacks, detaching its event stream
+    // so RPC calls and event draining run without borrow conflicts.
+    let mut healthy = DaemonClient::connect(&endpoint).await?;
+    let healthy_events = healthy
+        .take_events()
+        .ok_or("expected initial DaemonEventStream from take_events")?;
+    #[cfg(unix)]
+    let mut healthy_events = healthy_events;
+    #[cfg(not(unix))]
+    drop(healthy_events);
+    assert_eq!(healthy.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+
+    // Reject invalid terminal dimensions consistently (`0` and `> MAX_COLS`).
+    let bad_zero_spawn = healthy
+        .spawn_pane(
+            interactive_shell_request(TerminalSize {
+                cols: 0,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(bad_zero_spawn, Err(DaemonError::Remote { .. })),
+        "expected remote rejection for cols=0 spawn, got {bad_zero_spawn:?}"
+    );
+    let bad_huge_spawn = healthy
+        .spawn_pane(
+            interactive_shell_request(TerminalSize {
+                cols: MAX_COLS + 1,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(bad_huge_spawn, Err(DaemonError::Remote { .. })),
+        "expected remote rejection for oversized cols spawn, got {bad_huge_spawn:?}"
+    );
+
+    // (b1) Rogue client 1: sends oversized frame header (> MAX_FRAME_BYTES) — must be rejected
+    //      and disconnected without allocating or crashing termothd.
+    {
+        let mut rogue_oversized = connect_raw_local_socket(&endpoint).await?;
+        let oversized_len = u32::try_from(MAX_FRAME_BYTES + 1)?;
+        let mut hostile_bytes = [0u8; 21];
+        hostile_bytes[..4].copy_from_slice(&oversized_len.to_le_bytes());
+        hostile_bytes[4] = Lane::ControlInput.as_u8();
+        rogue_oversized.write_all(&hostile_bytes).await?;
+        rogue_oversized.flush().await?;
+
+        let mut sink = [0u8; 16];
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(5), rogue_oversized.read(&mut sink))
+                .await
+                .map_err(|_| "rogue oversized client was not disconnected promptly")?;
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected disconnect for oversized frame header, got {read_res:?}"
+        );
+    }
+
+    // (b2) Rogue client 2: sends valid frame length with invalid MAGIC bytes — must be rejected
+    //      before payload allocation/decoding without disrupting termothd.
+    {
+        let mut rogue_magic = connect_raw_local_socket(&endpoint).await?;
+        let hdr = FrameHeader::new(32, Lane::ControlInput)?;
+        let mut bad_env = EnvelopeHeader::new(1);
+        bad_env.magic = *b"NOPE";
+        let mut buf = Vec::with_capacity(5 + 32);
+        buf.extend_from_slice(&hdr.encode());
+        buf.extend_from_slice(&bad_env.encode());
+        buf.extend_from_slice(&[0u8; 16]);
+        rogue_magic.write_all(&buf).await?;
+        rogue_magic.flush().await?;
+
+        let mut sink = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(5), rogue_magic.read(&mut sink))
+            .await
+            .map_err(|_| "rogue bad-magic client was not disconnected promptly")?;
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected disconnect for bad magic header, got {read_res:?}"
+        );
+    }
+
+    // Healthy client must remain completely unaffected after hostile frames.
+    assert_eq!(healthy.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+
+    // (c) Synthetic secrets emitted via OSC 9 notification must be redacted in termoth-store
+    //     with zero raw secret bytes stored on disk.
+    // Assemble synthetic fixtures dynamically so hygiene scanners never mistake them for live keys.
+    let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
+    let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+    let expected_gh_tag = format!(
+        "[REDACTED:github_token:{}]",
+        sha256_prefix4(fake_gh.as_bytes())
+    );
+
+    #[cfg(unix)]
+    {
+        let size = TerminalSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 800,
+            pixel_height: 480,
+        };
+        let osc9_pane = healthy
+            .spawn_pane(interactive_shell_request(size), None)
+            .await?;
+        let _attached = healthy.attach_pane(osc9_pane, size).await?;
+
+        let cmd = format!(
+            "printf '\\033]9;Alert %s %s\\007OSC9_DONE_SENTINEL\\n' '{fake_aws}' '{fake_gh}'\n"
+        );
+        healthy.send_input(osc9_pane, cmd.into_bytes()).await?;
+
+        // Wait deterministically for the redacted OSC 9 hook event from the pane actor.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_redacted_hook = false;
+        while !saw_redacted_hook {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for OSC 9 HookEventNotice".into());
+            }
+            let maybe_ev = tokio::time::timeout(remaining, healthy_events.recv())
+                .await
+                .map_err(|_| "timed out waiting for OSC 9 HookEventNotice")?;
+            let Some(ev) = maybe_ev else {
+                return Err("daemon disconnected before OSC 9 HookEventNotice arrived".into());
+            };
+            match ev {
+                DaemonEvent::RenderDelta { pane_id, seq, .. } if pane_id == osc9_pane => {
+                    healthy.frame_ack(pane_id, seq).await?;
+                }
+                DaemonEvent::HookEventNotice(notice)
+                    if notice.pane_id == osc9_pane && notice.hook_name == "osc9" =>
+                {
+                    assert!(!notice.detail.contains(&fake_aws));
+                    assert!(!notice.detail.contains(&fake_gh));
+                    assert!(notice.detail.contains(&expected_aws_tag));
+                    assert!(notice.detail.contains(&expected_gh_tag));
+                    saw_redacted_hook = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Shutdown flushes all queued SQLite writes deterministically before `serve_until` returns.
+    healthy.shutdown().await?;
+    drop(healthy);
+
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for DaemonServer shutdown")???;
+
+    // On Windows, inbox ConPTY strips iTerm2 OSC 9 text notifications on the PTY wire; verify the
+    // exact GhosttyPane -> daemon effect processor -> SQLite store redaction boundary directly.
+    #[cfg(not(unix))]
+    {
+        use termoth_daemon::{PaneEffectState, StoreHandle, process_vt_effects_to_store};
+        use termoth_protocol::PaneStatus;
+        use termoth_redact::Redactor;
+        use termoth_vt::{GhosttyPane, GridSizePx, VtEngine};
+
+        let store_handle = StoreHandle::open(&StoreConfig::Path(db_path.clone()))?;
+        let redactor = Redactor::new()?;
+        let mut vt = GhosttyPane::new(GridSizePx::new(80, 24, 10, 20))?;
+        let seq = format!("\x1b]9;Alert {fake_aws} {fake_gh}\x07");
+        let report = vt.feed(seq.as_bytes())?;
+
+        let mut title = None;
+        let mut cwd = None;
+        let mut status = PaneStatus::Working;
+        let mut last_exit = None;
+        let mut effect_state = PaneEffectState {
+            title: &mut title,
+            cwd: &mut cwd,
+            status: &mut status,
+            last_exit_code: &mut last_exit,
+        };
+        let outcome = process_vt_effects_to_store(
+            PaneId(1),
+            &report.effects,
+            &redactor,
+            &store_handle,
+            &mut effect_state,
+        );
+        assert!(
+            outcome
+                .hook_notices
+                .iter()
+                .any(|n| n.hook_name == "osc9" && !n.detail.contains(&fake_aws)),
+            "expected redacted osc9 hook notice"
+        );
+        store_handle.flush().await?;
+    }
+
+    // Reopen SQLite directly and assert the stored OSC 9 notification is redacted with zero raw
+    // secret bytes persisted.
+    let store = Store::open(&db_path)?;
+    let notifications = store.list_notifications(20)?;
+    let osc9_row = notifications
+        .iter()
+        .find(|n| n.source == "osc9")
+        .ok_or_else(|| {
+            format!("expected persisted osc9 notification in store, got {notifications:?}")
+        })?;
+
+    assert!(
+        osc9_row.body_redacted.contains(&expected_aws_tag),
+        "expected AWS redaction tag in stored body: {:?}",
+        osc9_row.body_redacted
+    );
+    assert!(
+        osc9_row.body_redacted.contains(&expected_gh_tag),
+        "expected GitHub redaction tag in stored body: {:?}",
+        osc9_row.body_redacted
+    );
+    assert!(!osc9_row.body_redacted.contains(&fake_aws));
+    assert!(!osc9_row.body_redacted.contains(&fake_gh));
+    assert!(!osc9_row.title_redacted.contains(&fake_aws));
+    assert!(!osc9_row.title_redacted.contains(&fake_gh));
+
+    Ok(())
+}

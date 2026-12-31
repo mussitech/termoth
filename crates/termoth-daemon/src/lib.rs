@@ -1,0 +1,339 @@
+#![deny(unsafe_code)]
+
+//! Persistent headless terminal daemon (`termothd`) and strongly-typed async client for Termoth.
+//!
+//! Architecture invariants:
+//! - **Owner-only local IPC**: Unix domain sockets (`0o600` in a `0o700` directory, rejecting
+//!   symlinks, UID mismatches, and live-socket hijacking, plus peer-UID verification) and Windows
+//!   local named pipes with explicit current-user-SID protected DACLs (`D:P(A;;GA;;;<sid>)`),
+//!   `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+//! - **Pre-allocation framing defense**: Validates `FrameHeader` (`MAX_FRAME_BYTES`, `Lane`) and
+//!   `EnvelopeHeader` (`MAGIC`, `PROTOCOL_MAJOR`) before allocating variable-size payload buffers.
+//! - **Authoritative headless VT/PTY actors**: Each live pane owns its `GhosttyPane` (`termoth-vt`)
+//!   and `PtySession` (`termoth-pty`) with zero GPU dependency, surviving UI disconnects and
+//!   reattaching with full viewport snapshots (`< 20 ms`).
+//! - **Credit-based VSync delta pacing + DEC 2026**: Emits at most one in-flight `RenderDelta`
+//!   per attached client, respects synchronized output up to a 16 ms safety cap, emits zero IPC
+//!   for detached panes, and compresses scrollback when detached or idle.
+//! - **Redaction-first persistence**: Titles, working directories, shell labels, OSC 133 command
+//!   blocks, OSC 9/777 notifications, and hook notices pass through `termoth-redact` before
+//!   persistence or broadcast.
+
+mod client;
+mod pane_actor;
+mod server;
+mod store_worker;
+// Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
+// isolated to `sys.rs`.
+#[allow(unsafe_code)]
+mod sys;
+mod transport;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use termoth_protocol::{
+    ApprovalId, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate, PaneSummary,
+    ProtocolError,
+};
+use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
+use termoth_redact::RedactError;
+use termoth_store::StoreError;
+use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
+use tokio::sync::oneshot;
+use tracing_subscriber::EnvFilter;
+
+pub use client::{DaemonClient, DaemonEventStream};
+pub use pane_actor::{PaneEffectState, VtEffectOutcome, process_vt_effects_to_store};
+pub use server::DaemonServer;
+pub use store_worker::StoreHandle;
+pub use transport::{IpcEndpoint, default_ipc_endpoint, read_framed, write_framed};
+
+/// Default idle interval before compacting detached or quiescent pane scrollback.
+pub const DEFAULT_IDLE_COMPRESS_AFTER: Duration = Duration::from_secs(30);
+
+/// Default maximum time to hold a render delta while DEC 2026 synchronized output is active.
+pub const DEFAULT_DEC2026_MAX_HOLD: Duration = Duration::from_millis(16);
+
+/// Default maximum concurrent local IPC client connections accepted by `termothd`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+
+/// Default maximum concurrent live PTY/VT panes managed by `termothd`.
+pub const DEFAULT_MAX_PANES: usize = 64;
+
+/// Default maximum concurrent attached subscribers permitted per pane.
+pub const DEFAULT_MAX_SUBSCRIBERS_PER_PANE: usize = 16;
+
+/// Maximum permitted terminal column count for `SpawnPane` and `ResizePane`.
+pub const MAX_COLS: u16 = 1024;
+
+/// Maximum permitted terminal row count for `SpawnPane` and `ResizePane`.
+pub const MAX_ROWS: u16 = 512;
+
+/// Maximum permitted argument count on `SpawnPaneRequest`.
+pub const MAX_SPAWN_ARGS: usize = 256;
+
+/// Maximum permitted environment variable entries on `SpawnPaneRequest`.
+pub const MAX_SPAWN_ENV: usize = 256;
+
+/// Maximum permitted byte length for individual metadata strings (title, cwd, shell, arg, env, hook).
+pub const MAX_METADATA_STR_BYTES: usize = 8 * 1024;
+
+/// Maximum queued PTY stdin bytes buffered per pane before applying backpressure.
+pub const MAX_QUEUED_INPUT_BYTES: usize = 1024 * 1024;
+
+/// Maximum coalesced Kitty RGBA image bytes retained per subscriber (strictly below `MAX_FRAME_BYTES`).
+pub const MAX_PENDING_KITTY_BYTES: usize = 12 * 1024 * 1024;
+
+/// Maximum Kitty image placements retained per coalesced delta or snapshot.
+pub const MAX_KITTY_PLACEMENTS: usize = 2048;
+
+/// Errors produced by `termoth-daemon` transport, server, actors, or client operations.
+///
+/// Error displays never contain raw typed input bytes or matched secret values.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("protocol framing error: {0}")]
+    Protocol(#[from] ProtocolError),
+    #[error("payload codec error: {0}")]
+    Codec(#[from] postcard::Error),
+    #[error("VT engine error: {0}")]
+    Vt(#[from] VtError),
+    #[error("PTY session error: {0}")]
+    Pty(#[from] PtyError),
+    #[error("state store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("secret redactor error: {0}")]
+    Redact(#[from] RedactError),
+    #[error("could not determine user runtime directory for local IPC socket")]
+    MissingRuntimeDir,
+    #[error("unsafe IPC socket path `{}`: {reason}", .path.display())]
+    UnsafeSocketPath { path: PathBuf, reason: &'static str },
+    #[error(
+        "insecure IPC permissions {mode:#05o} on `{}` (expected owner-only {expected:#05o})",
+        .path.display()
+    )]
+    InsecurePermissions {
+        path: PathBuf,
+        mode: u32,
+        expected: u32,
+    },
+    #[error("another termothd instance is already listening at `{0}`")]
+    AlreadyRunning(String),
+    #[error("invalid IPC endpoint `{endpoint}`: {reason}")]
+    InvalidEndpoint {
+        endpoint: String,
+        reason: &'static str,
+    },
+    #[error("daemon disconnected before completing request")]
+    Disconnected,
+    #[error("daemon returned error ({code}): {message}")]
+    Remote { code: String, message: String },
+    #[error("unexpected daemon reply: expected {expected}, received {actual}")]
+    UnexpectedReply {
+        expected: &'static str,
+        actual: &'static str,
+    },
+    #[error("pane {0} not found")]
+    PaneNotFound(PaneId),
+    #[error("daemon is shutting down")]
+    ShuttingDown,
+    #[error("invalid request parameter: {0}")]
+    InvalidRequest(&'static str),
+    #[error("resource limit exceeded: {0}")]
+    LimitExceeded(&'static str),
+    #[error("input buffer full for pane {0}")]
+    InputBackpressure(PaneId),
+    #[error("client outbound queue is full")]
+    ClientBackpressure,
+    #[error("daemon actor channel closed")]
+    InternalClosed,
+}
+
+/// Configuration selecting where `termothd` opens its SQLite persistence store.
+#[derive(Debug, Clone, Default)]
+pub enum StoreConfig {
+    /// Use `termoth_store::default_db_path()`.
+    #[default]
+    Default,
+    /// Open a persistent owner-only SQLite database at an explicit absolute path.
+    Path(PathBuf),
+    /// Use an ephemeral in-memory SQLite store.
+    InMemory,
+}
+
+/// Configuration for binding and running [`DaemonServer`].
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Local IPC endpoint (Unix socket path or Windows named pipe).
+    pub endpoint: IpcEndpoint,
+    /// SQLite store location for pane metadata, command blocks, and notifications.
+    pub store: StoreConfig,
+    /// Duration of inactivity before compressing pane scrollback (`CompressionMode::Full`).
+    pub idle_compress_after: Duration,
+    /// Maximum time to defer delta emission while DEC 2026 synchronized output is held.
+    pub dec2026_max_hold: Duration,
+    /// Grace period in milliseconds for Drain-on-Close PTY teardown.
+    pub pty_grace_period_ms: u64,
+    /// Fail-closed VT configuration applied to every spawned pane.
+    pub pane_config: PaneConfig,
+    /// Maximum concurrent local IPC client connections.
+    pub max_connections: usize,
+    /// Maximum concurrent live PTY/VT panes.
+    pub max_panes: usize,
+    /// Maximum concurrent attached subscribers per pane.
+    pub max_subscribers_per_pane: usize,
+}
+
+impl DaemonConfig {
+    /// Builds a default daemon configuration using the platform's owner-only IPC endpoint and
+    /// default SQLite state store path.
+    pub fn with_defaults() -> Result<Self, DaemonError> {
+        Ok(Self {
+            endpoint: default_ipc_endpoint()?,
+            store: StoreConfig::Default,
+            idle_compress_after: DEFAULT_IDLE_COMPRESS_AFTER,
+            dec2026_max_hold: DEFAULT_DEC2026_MAX_HOLD,
+            pty_grace_period_ms: DEFAULT_GRACE_PERIOD_MS,
+            pane_config: PaneConfig::default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_panes: DEFAULT_MAX_PANES,
+            max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
+        })
+    }
+
+    /// Builds a daemon configuration targeting an explicit IPC endpoint and store configuration.
+    #[must_use]
+    pub fn new(endpoint: IpcEndpoint, store: StoreConfig) -> Self {
+        Self {
+            endpoint,
+            store,
+            idle_compress_after: DEFAULT_IDLE_COMPRESS_AFTER,
+            dec2026_max_hold: DEFAULT_DEC2026_MAX_HOLD,
+            pty_grace_period_ms: DEFAULT_GRACE_PERIOD_MS,
+            pane_config: PaneConfig::default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_panes: DEFAULT_MAX_PANES,
+            max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
+        }
+    }
+}
+
+/// Serialized snapshot payload carried inside `DaemonMessage::PaneAttached::snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSnapshotPayload {
+    pub frame: RenderFrameDelta,
+    pub key_mode: KeyModeState,
+    pub summary: PaneSummary,
+}
+
+/// Decoded response returned by [`DaemonClient::attach_pane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedPane {
+    pub pane_id: PaneId,
+    pub seq: u64,
+    pub frame: RenderFrameDelta,
+    pub key_mode: KeyModeState,
+    pub summary: PaneSummary,
+}
+
+/// Asynchronous server-pushed event delivered by [`DaemonClient::recv_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEvent {
+    RenderDelta {
+        pane_id: PaneId,
+        seq: u64,
+        delta: RenderFrameDelta,
+    },
+    KeyModeChanged {
+        pane_id: PaneId,
+        key_mode: KeyModeState,
+    },
+    PaneStatusUpdate(PaneStatusUpdate),
+    PaneClosed {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
+    },
+    ApprovalRequest(ApprovalRequest),
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        applied: bool,
+        reason: Option<String>,
+    },
+    HookEventNotice(HookEventNotice),
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Encodes a [`PaneSnapshotPayload`] into compact binary bytes for `DaemonMessage::PaneAttached`.
+pub fn encode_pane_snapshot(payload: &PaneSnapshotPayload) -> Result<Vec<u8>, DaemonError> {
+    Ok(postcard::to_allocvec(payload)?)
+}
+
+/// Decodes a [`PaneSnapshotPayload`] from `DaemonMessage::PaneAttached::snapshot`.
+pub fn decode_pane_snapshot(bytes: &[u8]) -> Result<PaneSnapshotPayload, DaemonError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Encodes a [`RenderFrameDelta`] into compact binary bytes for `RenderDeltaPayload::encoded_cells`.
+pub fn encode_render_delta(delta: &RenderFrameDelta) -> Result<Vec<u8>, DaemonError> {
+    Ok(postcard::to_allocvec(delta)?)
+}
+
+/// Decodes a [`RenderFrameDelta`] from `RenderDeltaPayload::encoded_cells`.
+pub fn decode_render_delta(bytes: &[u8]) -> Result<RenderFrameDelta, DaemonError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Encodes a [`KeyModeState`] into compact binary bytes for `DaemonMessage::KeyModeChanged`.
+pub fn encode_key_mode(mode: &KeyModeState) -> Result<Vec<u8>, DaemonError> {
+    Ok(postcard::to_allocvec(mode)?)
+}
+
+/// Decodes a [`KeyModeState`] from `DaemonMessage::KeyModeChanged::encoded_key_mode`.
+pub fn decode_key_mode(bytes: &[u8]) -> Result<KeyModeState, DaemonError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Initializes structured `tracing` subscriber output with `RUST_LOG` filtering (defaulting to
+/// `info`) for daemon and CLI entrypoints.
+pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+/// Waits for `Ctrl+C` (or `SIGTERM` on Unix) and signals graceful daemon shutdown on `shutdown_tx`.
+pub async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let sigterm = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        match sigterm {
+            Some(mut term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    let _ = shutdown_tx.send(());
+}

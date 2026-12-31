@@ -1,0 +1,536 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use termoth_protocol::{
+    ClientMessage, DaemonMessage, Envelope, PaneId, PaneSummary, SpawnPaneRequest, TerminalSize,
+    encode_frame,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::transport::{
+    IpcEndpoint, SharedStream, connect_stream, default_ipc_endpoint, read_framed,
+};
+use crate::{
+    AttachedPane, DaemonError, DaemonEvent, decode_key_mode, decode_pane_snapshot,
+    decode_render_delta,
+};
+
+const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
+const CLIENT_OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    waiters: HashMap<u64, oneshot::Sender<DaemonMessage>>,
+}
+
+type PendingMap = Arc<StdMutex<PendingState>>;
+
+/// Independent stream of asynchronous server-pushed [`DaemonEvent`]s detached from [`DaemonClient`].
+///
+/// Obtained via [`DaemonClient::take_events`] so callers can drain events concurrently with
+/// `&DaemonClient` / `Arc<DaemonClient>` RPC calls without borrow conflicts.
+pub struct DaemonEventStream {
+    rx: mpsc::Receiver<DaemonEvent>,
+    lagged_events: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for DaemonEventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonEventStream")
+            .field("lagged_events", &self.lagged_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonEventStream {
+    /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected.
+    pub async fn recv(&mut self) -> Option<DaemonEvent> {
+        self.rx.recv().await
+    }
+
+    /// Attempts to receive the next queued event without blocking.
+    pub fn try_recv(&mut self) -> Result<DaemonEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Returns the total number of server-pushed events dropped because the bounded client event
+    /// queue filled up while RPC traffic remained active.
+    #[must_use]
+    pub fn lagged_count(&self) -> u64 {
+        self.lagged_events.load(Ordering::Relaxed)
+    }
+}
+
+struct PendingGuard<'a> {
+    pending: &'a StdMutex<PendingState>,
+    req_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.waiters.remove(&self.req_id);
+        }
+    }
+}
+
+/// Strongly-typed asynchronous IPC client for communicating with `termothd`.
+///
+/// Demultiplexes correlated request/response RPCs (`ping`, `list_panes`, `spawn_pane`,
+/// `attach_pane`, etc.) alongside asynchronous server-pushed events (`RenderDelta`,
+/// `KeyModeChanged`, `PaneStatusUpdate`, `PaneClosed`) over a single local socket connection.
+///
+/// Outbound frames are pre-encoded and serialized through a dedicated writer task so cancelling
+/// or timing out any RPC future can never produce a partially written IPC frame.
+///
+/// Call [`Self::take_events`] to detach a [`DaemonEventStream`] so event consumption and RPCs can
+/// execute concurrently without borrow conflicts.
+pub struct DaemonClient {
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    pending: PendingMap,
+    next_req_id: AtomicU64,
+    events: Option<DaemonEventStream>,
+    lagged_events: Arc<AtomicU64>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("next_req_id", &self.next_req_id.load(Ordering::Relaxed))
+            .field("lagged_events", &self.lagged_event_count())
+            .field("events_detached", &self.events.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+impl DaemonClient {
+    /// Connects to `termothd` at the specified [`IpcEndpoint`].
+    pub async fn connect(endpoint: &IpcEndpoint) -> Result<Self, DaemonError> {
+        let stream = connect_stream(endpoint).await?;
+        let mut reader = SharedStream::new(stream);
+        let mut writer = reader.clone();
+
+        let pending: PendingMap = Arc::new(StdMutex::new(PendingState::default()));
+        let lagged_events = Arc::new(AtomicU64::new(0));
+        let (events_tx, events_rx) = mpsc::channel::<DaemonEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(CLIENT_OUTBOUND_QUEUE_CAPACITY);
+        let (disconnect_tx, mut disconnect_rx) = oneshot::channel::<()>();
+
+        let writer_pending = Arc::clone(&pending);
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = &mut disconnect_rx => break,
+                    maybe_frame = writer_rx.recv() => match maybe_frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+                if writer_rx.is_empty() && writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+            let mut state = writer_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
+            state.waiters.clear();
+        });
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_lagged = Arc::clone(&lagged_events);
+        let reader_task = tokio::spawn(async move {
+            while let Ok(Some((_lane, env))) = read_framed::<_, DaemonMessage>(&mut reader).await {
+                if env.req_id != 0 {
+                    let waiter = {
+                        let mut state = reader_pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.waiters.remove(&env.req_id)
+                    };
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(env.payload);
+                    } else {
+                        tracing::debug!(
+                            req_id = env.req_id,
+                            "dropping late RPC response with no active waiter"
+                        );
+                    }
+                    continue;
+                }
+                if let Some(event) = daemon_message_to_event(env.payload) {
+                    // Never block `reader_task` on `events_tx.send().await`; doing so would starve
+                    // correlated RPC replies whenever the event queue fills up.
+                    match events_tx.try_send(event) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let dropped = reader_lagged.fetch_add(1, Ordering::Relaxed) + 1;
+                            if dropped == 1 || dropped.is_power_of_two() {
+                                tracing::warn!(
+                                    dropped_events = dropped,
+                                    "client event queue full; dropping pushed daemon event to keep RPCs unblocked"
+                                );
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            // Caller dropped the event receiver; keep reading so RPCs still work.
+                        }
+                    }
+                }
+            }
+
+            // Fail all in-flight RPC callers immediately on disconnect and stop the writer task.
+            {
+                let mut state = reader_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.closed = true;
+                state.waiters.clear();
+            }
+            let _ = disconnect_tx.send(());
+        });
+
+        let event_stream = DaemonEventStream {
+            rx: events_rx,
+            lagged_events: Arc::clone(&lagged_events),
+        };
+
+        Ok(Self {
+            writer_tx,
+            pending,
+            next_req_id: AtomicU64::new(1),
+            events: Some(event_stream),
+            lagged_events,
+            reader_task,
+            writer_task,
+        })
+    }
+
+    /// Connects to `termothd` at the platform's default owner-only IPC endpoint.
+    pub async fn connect_default() -> Result<Self, DaemonError> {
+        let endpoint = default_ipc_endpoint()?;
+        Self::connect(&endpoint).await
+    }
+
+    /// Detaches the asynchronous [`DaemonEventStream`] so callers can drain server-pushed events
+    /// concurrently with `&self` / `Arc<DaemonClient>` RPC calls.
+    ///
+    /// Returns `None` if the event stream was already taken.
+    pub fn take_events(&mut self) -> Option<DaemonEventStream> {
+        self.events.take()
+    }
+
+    /// Returns the total number of server-pushed events dropped due to a full client event queue.
+    #[must_use]
+    pub fn lagged_event_count(&self) -> u64 {
+        self.lagged_events.load(Ordering::Relaxed)
+    }
+
+    fn alloc_req_id(&self) -> u64 {
+        loop {
+            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    async fn request(&self, msg: ClientMessage) -> Result<DaemonMessage, DaemonError> {
+        let req_id = self.alloc_req_id();
+        let lane = msg.default_lane();
+        let frame = encode_frame(lane, &Envelope::new(req_id, msg))?;
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Err(DaemonError::Disconnected);
+            }
+            state.waiters.insert(req_id, tx);
+        }
+        // Guarantees `req_id` is removed synchronously even if this future is cancelled/timed out.
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            req_id,
+            armed: true,
+        };
+
+        self.writer_tx
+            .send(frame)
+            .await
+            .map_err(|_| DaemonError::Disconnected)?;
+
+        let reply = rx.await.map_err(|_| DaemonError::Disconnected)?;
+        guard.armed = false;
+        if let DaemonMessage::Error { code, message } = reply {
+            return Err(DaemonError::Remote { code, message });
+        }
+        Ok(reply)
+    }
+
+    async fn send_fire_and_forget(&self, msg: ClientMessage) -> Result<(), DaemonError> {
+        let closed = {
+            let state = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed
+        };
+        if closed {
+            return Err(DaemonError::Disconnected);
+        }
+        let lane = msg.default_lane();
+        let frame = encode_frame(lane, &Envelope::new(0, msg))?;
+        self.writer_tx
+            .send(frame)
+            .await
+            .map_err(|_| DaemonError::Disconnected)
+    }
+
+    /// Probes daemon liveness and returns `(protocol_major, protocol_minor)`.
+    pub async fn ping(&self) -> Result<(u16, u16), DaemonError> {
+        match self.request(ClientMessage::Ping).await? {
+            DaemonMessage::Pong {
+                proto_major,
+                proto_minor,
+            } => Ok((proto_major, proto_minor)),
+            other => Err(unexpected_reply("Pong", &other)),
+        }
+    }
+
+    /// Returns summaries of all currently live panes managed by `termothd`.
+    pub async fn list_panes(&self) -> Result<Vec<PaneSummary>, DaemonError> {
+        match self.request(ClientMessage::ListPanes).await? {
+            DaemonMessage::PaneList { panes } => Ok(panes),
+            other => Err(unexpected_reply("PaneList", &other)),
+        }
+    }
+
+    /// Spawns a new persistent PTY/VT pane and returns its [`PaneId`].
+    pub async fn spawn_pane(
+        &self,
+        request: SpawnPaneRequest,
+        title: Option<String>,
+    ) -> Result<PaneId, DaemonError> {
+        let msg = match title {
+            Some(title) => ClientMessage::SpawnPaneWithTitle {
+                request,
+                title: Some(title),
+            },
+            None => ClientMessage::SpawnPane(request),
+        };
+        match self.request(msg).await? {
+            DaemonMessage::PaneSpawned { pane_id } => Ok(pane_id),
+            other => Err(unexpected_reply("PaneSpawned", &other)),
+        }
+    }
+
+    /// Subscribes to `pane_id` and receives an immediate full viewport snapshot, current
+    /// [`termoth_vt::KeyModeState`], and [`PaneSummary`].
+    pub async fn attach_pane(
+        &self,
+        pane_id: PaneId,
+        size: TerminalSize,
+    ) -> Result<AttachedPane, DaemonError> {
+        match self
+            .request(ClientMessage::AttachPane { pane_id, size })
+            .await?
+        {
+            DaemonMessage::PaneAttached {
+                pane_id,
+                snapshot,
+                seq,
+            } => {
+                let decoded = decode_pane_snapshot(&snapshot)?;
+                Ok(AttachedPane {
+                    pane_id,
+                    seq,
+                    frame: decoded.frame,
+                    key_mode: decoded.key_mode,
+                    summary: decoded.summary,
+                })
+            }
+            other => Err(unexpected_reply("PaneAttached", &other)),
+        }
+    }
+
+    /// Unsubscribes this client from `pane_id` without closing the underlying PTY process.
+    pub async fn detach_pane(&self, pane_id: PaneId) -> Result<(), DaemonError> {
+        match self.request(ClientMessage::DetachPane { pane_id }).await? {
+            DaemonMessage::PaneDetached { .. } => Ok(()),
+            other => Err(unexpected_reply("PaneDetached", &other)),
+        }
+    }
+
+    /// Sends raw UTF-8/VT input bytes to `pane_id` and waits for daemon acknowledgment.
+    pub async fn send_input(&self, pane_id: PaneId, bytes: Vec<u8>) -> Result<(), DaemonError> {
+        match self
+            .request(ClientMessage::InputBytes { pane_id, bytes })
+            .await?
+        {
+            DaemonMessage::Ack => Ok(()),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// Sends raw input bytes on Lane 0 without waiting for a round-trip reply (for 120Hz UI).
+    pub async fn send_input_async(
+        &self,
+        pane_id: PaneId,
+        bytes: Vec<u8>,
+    ) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(ClientMessage::InputBytes { pane_id, bytes })
+            .await
+    }
+
+    /// Resizes `pane_id` (both VT screen and PTY kernel dimensions).
+    pub async fn resize_pane(
+        &self,
+        pane_id: PaneId,
+        size: TerminalSize,
+    ) -> Result<(), DaemonError> {
+        match self
+            .request(ClientMessage::ResizePane { pane_id, size })
+            .await?
+        {
+            DaemonMessage::Ack => Ok(()),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// Acknowledges presentation of frame `seq` for `pane_id`, releasing credit for the next
+    /// coalesced `RenderDelta`.
+    pub async fn frame_ack(&self, pane_id: PaneId, seq: u64) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(ClientMessage::FrameAck { pane_id, seq })
+            .await
+    }
+
+    /// Closes `pane_id` through the Drain-on-Close FSM and returns its exit code if exited normally.
+    pub async fn close_pane(
+        &self,
+        pane_id: PaneId,
+        force: bool,
+    ) -> Result<Option<i32>, DaemonError> {
+        match self
+            .request(ClientMessage::ClosePane { pane_id, force })
+            .await?
+        {
+            DaemonMessage::PaneClosed { exit_code, .. } => Ok(exit_code),
+            other => Err(unexpected_reply("PaneClosed", &other)),
+        }
+    }
+
+    /// Requests graceful daemon shutdown (closing all live panes and cleaning up the socket).
+    pub async fn shutdown(&self) -> Result<(), DaemonError> {
+        match self.request(ClientMessage::Shutdown).await? {
+            DaemonMessage::ShutdownAck => Ok(()),
+            other => Err(unexpected_reply("ShutdownAck", &other)),
+        }
+    }
+
+    /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected or after
+    /// [`Self::take_events`] has been called.
+    pub async fn recv_event(&mut self) -> Option<DaemonEvent> {
+        match self.events.as_mut() {
+            Some(stream) => stream.recv().await,
+            None => None,
+        }
+    }
+}
+
+fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
+    match msg {
+        DaemonMessage::RenderDelta(payload) => match decode_render_delta(&payload.encoded_cells) {
+            Ok(delta) => Some(DaemonEvent::RenderDelta {
+                pane_id: payload.pane_id,
+                seq: payload.seq,
+                delta,
+            }),
+            Err(err) => Some(DaemonEvent::Error {
+                code: "decode_render_delta".to_owned(),
+                message: err.to_string(),
+            }),
+        },
+        DaemonMessage::KeyModeChanged {
+            pane_id,
+            encoded_key_mode,
+        } => match decode_key_mode(&encoded_key_mode) {
+            Ok(key_mode) => Some(DaemonEvent::KeyModeChanged { pane_id, key_mode }),
+            Err(err) => Some(DaemonEvent::Error {
+                code: "decode_key_mode".to_owned(),
+                message: err.to_string(),
+            }),
+        },
+        DaemonMessage::PaneStatusUpdate(update) => Some(DaemonEvent::PaneStatusUpdate(update)),
+        DaemonMessage::PaneClosed { pane_id, exit_code } => {
+            Some(DaemonEvent::PaneClosed { pane_id, exit_code })
+        }
+        DaemonMessage::ApprovalRequest(req) => Some(DaemonEvent::ApprovalRequest(req)),
+        DaemonMessage::ApprovalResolved {
+            approval_id,
+            applied,
+            reason,
+        } => Some(DaemonEvent::ApprovalResolved {
+            approval_id,
+            applied,
+            reason,
+        }),
+        DaemonMessage::HookEventNotice(notice) => Some(DaemonEvent::HookEventNotice(notice)),
+        DaemonMessage::Error { code, message } => Some(DaemonEvent::Error { code, message }),
+        DaemonMessage::PaneSpawned { .. }
+        | DaemonMessage::PaneAttached { .. }
+        | DaemonMessage::PaneDetached { .. }
+        | DaemonMessage::Pong { .. }
+        | DaemonMessage::PaneList { .. }
+        | DaemonMessage::Ack
+        | DaemonMessage::ShutdownAck => None,
+    }
+}
+
+fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError {
+    let actual = match msg {
+        DaemonMessage::PaneSpawned { .. } => "PaneSpawned",
+        DaemonMessage::PaneAttached { .. } => "PaneAttached",
+        DaemonMessage::PaneDetached { .. } => "PaneDetached",
+        DaemonMessage::PaneClosed { .. } => "PaneClosed",
+        DaemonMessage::RenderDelta(_) => "RenderDelta",
+        DaemonMessage::PaneStatusUpdate(_) => "PaneStatusUpdate",
+        DaemonMessage::ApprovalRequest(_) => "ApprovalRequest",
+        DaemonMessage::ApprovalResolved { .. } => "ApprovalResolved",
+        DaemonMessage::HookEventNotice(_) => "HookEventNotice",
+        DaemonMessage::Error { .. } => "Error",
+        DaemonMessage::Pong { .. } => "Pong",
+        DaemonMessage::PaneList { .. } => "PaneList",
+        DaemonMessage::Ack => "Ack",
+        DaemonMessage::KeyModeChanged { .. } => "KeyModeChanged",
+        DaemonMessage::ShutdownAck => "ShutdownAck",
+    };
+    DaemonError::UnexpectedReply { expected, actual }
+}

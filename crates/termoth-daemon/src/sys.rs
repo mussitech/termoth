@@ -1,0 +1,445 @@
+//! Minimal, tightly audited OS IPC security primitives for `termoth-daemon`.
+//!
+//! All `unsafe` interactions in `termoth-daemon` are strictly confined to this module and
+//! documented with explicit `// SAFETY:` invariants:
+//! - Unix: `geteuid(2)` for verifying owner-only socket directories, socket files, and peer UIDs.
+//! - Windows: current process token SID lookup, SDDL-to-`SecurityDescriptor` conversion for
+//!   owner-only Named Pipe DACLs (`D:P(A;;GA;;;<user-sid>)`), and client-side pipe owner/DACL
+//!   verification via `GetSecurityInfo`.
+
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: `geteuid(2)` takes no arguments, has no pointer preconditions, and never fails.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    use std::ptr;
+
+    use interprocess::os::windows::security_descriptor::{
+        AsSecurityDescriptorExt as _, BorrowedSecurityDescriptor, SecurityDescriptor,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetTokenInformation,
+        IsValidSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::core::PWSTR;
+
+    const MAX_SID_UTF16_LEN: usize = 1024;
+    const MIN_SID_BYTES: usize = 8;
+
+    fn is_valid_handle(handle: HANDLE) -> bool {
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    }
+
+    struct OwnedWinHandle(HANDLE);
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if is_valid_handle(self.0) {
+                // SAFETY: `self.0` is an owned Win32 kernel handle opened by `OpenProcessToken`
+                // and closed exactly once here on drop.
+                let _ = unsafe { CloseHandle(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    struct LocalFreeGuard(*mut c_void);
+
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated on the Win32 local heap by
+                // `ConvertSidToStringSidW`, `ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+                // or `GetSecurityInfo`, and is freed exactly once here on drop.
+                let _ = unsafe { LocalFree(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    fn open_current_process_token() -> io::Result<OwnedWinHandle> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle (which requires
+        // no closing), and `&mut token` is a valid writable output pointer for `OpenProcessToken`.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !is_valid_handle(token) {
+            return Err(io::Error::other(
+                "OpenProcessToken succeeded but returned an invalid handle",
+            ));
+        }
+        Ok(OwnedWinHandle(token))
+    }
+
+    fn query_token_info(
+        token: HANDLE,
+        class: TOKEN_INFORMATION_CLASS,
+        min_struct_size: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut required_len: u32 = 0;
+        // SAFETY: Passing a null buffer with length 0 queries the required byte size into
+        // `required_len` per the `GetTokenInformation` Win32 contract.
+        let first_ok =
+            unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &mut required_len) };
+        if first_ok == 0 {
+            let err = io::Error::last_os_error();
+            let is_insufficient = err.raw_os_error().and_then(|code| u32::try_from(code).ok())
+                == Some(ERROR_INSUFFICIENT_BUFFER);
+            if !is_insufficient {
+                return Err(err);
+            }
+        }
+
+        let buf_len = usize::try_from(required_len)
+            .map_err(|_| io::Error::other("token information buffer size overflow"))?;
+        if buf_len == 0 || buf_len < min_struct_size {
+            return Err(io::Error::other(
+                "GetTokenInformation returned insufficient buffer size",
+            ));
+        }
+
+        let mut buf = vec![0u8; buf_len];
+        let mut written_len: u32 = 0;
+        // SAFETY: `token` is a live handle with `TOKEN_QUERY` access, `buf` is a valid writable
+        // buffer of `required_len` bytes, and `&mut written_len` is a valid output pointer.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                buf.as_mut_ptr().cast(),
+                required_len,
+                &mut written_len,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let written = usize::try_from(written_len)
+            .map_err(|_| io::Error::other("token information written size overflow"))?;
+        if written < min_struct_size || written > buf.len() {
+            return Err(io::Error::other(
+                "GetTokenInformation returned invalid written length",
+            ));
+        }
+        buf.truncate(written);
+        Ok(buf)
+    }
+
+    fn extract_token_user_sid(buf: &[u8]) -> io::Result<PSID> {
+        if buf.len() < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("TokenUser buffer smaller than TOKEN_USER"));
+        }
+        // SAFETY: `buf` contains at least `size_of::<TOKEN_USER>()` bytes initialized by
+        // `GetTokenInformation(TokenUser)`. `read_unaligned` avoids alignment assumptions on `Vec<u8>`.
+        let token_user = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let sid = token_user.User.Sid;
+        // SAFETY: `sid` points into `buf` (which stays alive for the caller's scope) and
+        // `IsValidSid` validates the SID header before any further use.
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err(io::Error::other("current process TokenUser SID is invalid"));
+        }
+        Ok(sid)
+    }
+
+    fn extract_token_owner_sid(buf: &[u8]) -> io::Result<PSID> {
+        if buf.len() < size_of::<TOKEN_OWNER>() {
+            return Err(io::Error::other(
+                "TokenOwner buffer smaller than TOKEN_OWNER",
+            ));
+        }
+        // SAFETY: `buf` contains at least `size_of::<TOKEN_OWNER>()` bytes initialized by
+        // `GetTokenInformation(TokenOwner)`.
+        let token_owner = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_OWNER>()) };
+        let sid = token_owner.Owner;
+        // SAFETY: `sid` points into `buf` and `IsValidSid` validates the SID structure.
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err(io::Error::other(
+                "current process TokenOwner SID is invalid",
+            ));
+        }
+        Ok(sid)
+    }
+
+    /// Returns the canonical SDDL string form (`S-1-5-...`) of the current process token user SID.
+    ///
+    /// Derived strictly from the kernel process token (`GetTokenInformation(TokenUser)`) rather
+    /// than spoofable environment variables (`USERNAME` / `USERDOMAIN`).
+    pub(crate) fn current_user_sid_string() -> io::Result<String> {
+        let token = open_current_process_token()?;
+        let user_buf = query_token_info(token.0, TokenUser, size_of::<TOKEN_USER>())?;
+        let user_sid = extract_token_user_sid(&user_buf)?;
+
+        let mut wide_ptr: PWSTR = ptr::null_mut();
+        // SAFETY: `user_sid` is a validated SID pointing into `user_buf`, and `&mut wide_ptr` is a
+        // valid output pointer receiving a `LocalAlloc`-allocated NUL-terminated UTF-16 string.
+        let ok = unsafe { ConvertSidToStringSidW(user_sid, &mut wide_ptr) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if wide_ptr.is_null() {
+            return Err(io::Error::other(
+                "ConvertSidToStringSidW returned a null pointer",
+            ));
+        }
+        let _guard = LocalFreeGuard(wide_ptr.cast());
+
+        let mut units = Vec::new();
+        let mut found_nul = false;
+        for offset in 0..MAX_SID_UTF16_LEN {
+            // SAFETY: `wide_ptr` is a valid NUL-terminated UTF-16 string allocated by
+            // `ConvertSidToStringSidW`; iteration stops immediately at the terminating NUL or cap.
+            let unit = unsafe { *wide_ptr.add(offset) };
+            if unit == 0 {
+                found_nul = true;
+                break;
+            }
+            units.push(unit);
+        }
+        if !found_nul {
+            return Err(io::Error::other(
+                "ConvertSidToStringSidW output exceeded maximum length without NUL terminator",
+            ));
+        }
+
+        let sid_str = String::from_utf16(&units)
+            .map_err(|_| io::Error::other("ConvertSidToStringSidW produced invalid UTF-16"))?;
+        if !sid_str.starts_with("S-")
+            || !sid_str
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(io::Error::other(
+                "unexpected characters in current user SID string",
+            ));
+        }
+        Ok(sid_str)
+    }
+
+    /// Builds an owned Windows [`SecurityDescriptor`] with a protected owner-only DACL
+    /// (`D:P(A;;GA;;;<current-user-sid>)`) denying all other local and remote principals.
+    pub(crate) fn current_user_owner_only_sd() -> io::Result<SecurityDescriptor> {
+        let user_sid = current_user_sid_string()?;
+        let sddl = format!("D:P(A;;GA;;;{user_sid})");
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let mut sd_size: u32 = 0;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 SDDL string, `SDDL_REVISION_1` is the standard
+        // revision, and `raw_sd`/`sd_size` are valid writable out-pointers.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw_sd,
+                &mut sd_size,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if raw_sd.is_null() {
+            return Err(io::Error::other(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null",
+            ));
+        }
+        let _guard = LocalFreeGuard(raw_sd);
+
+        // SAFETY: `raw_sd` is non-null and owned by `_guard`; `IsValidSecurityDescriptor` validates
+        // the descriptor structure before converting it to an owned `SecurityDescriptor`.
+        if unsafe { IsValidSecurityDescriptor(raw_sd) } == 0 {
+            return Err(io::Error::other(
+                "constructed Windows security descriptor failed validation",
+            ));
+        }
+
+        // SAFETY: `raw_sd` is a valid, non-null self-relative security descriptor that remains
+        // alive until `_guard` drops after `to_owned_sd()` deep-clones it into absolute format.
+        let borrowed = unsafe { BorrowedSecurityDescriptor::from_ptr(raw_sd.cast_const()) };
+        borrowed.to_owned_sd()
+    }
+
+    /// Returns `true` when `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE` failed because
+    /// an instance of the pipe already exists.
+    pub(crate) fn is_pipe_already_running_error(err: &io::Error) -> bool {
+        err.raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    ERROR_ACCESS_DENIED | ERROR_ALREADY_EXISTS | ERROR_PIPE_BUSY
+                )
+            })
+    }
+
+    /// Verifies that a connected Windows named pipe handle is owned by the current user (or the
+    /// current process's default `TokenOwner`, e.g., elevated Administrators) and has a non-null
+    /// DACL whose ACEs are exclusively `ACCESS_ALLOWED_ACE_TYPE` entries authorizing the current
+    /// process token user SID.
+    pub(crate) fn verify_pipe_owner_and_dacl(handle: BorrowedHandle<'_>) -> io::Result<()> {
+        let token = open_current_process_token()?;
+        let user_buf = query_token_info(token.0, TokenUser, size_of::<TOKEN_USER>())?;
+        let owner_buf = query_token_info(token.0, TokenOwner, size_of::<TOKEN_OWNER>())?;
+        let my_user_sid = extract_token_user_sid(&user_buf)?;
+        let my_owner_sid = extract_token_owner_sid(&owner_buf)?;
+
+        let mut pipe_owner_sid: PSID = ptr::null_mut();
+        let mut pipe_dacl: *mut ACL = ptr::null_mut();
+        let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+
+        // SAFETY: `handle` is an open named pipe handle with `READ_CONTROL` (included in
+        // `GENERIC_READ`); out-pointers for owner, DACL, and security descriptor are valid, and
+        // `raw_sd` is immediately wrapped in `LocalFreeGuard` on `ERROR_SUCCESS`.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut pipe_owner_sid,
+                ptr::null_mut(),
+                &mut pipe_dacl,
+                ptr::null_mut(),
+                &mut raw_sd,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            let code = i32::try_from(status).unwrap_or(5);
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        let _sd_guard = LocalFreeGuard(raw_sd);
+
+        // SAFETY: `pipe_owner_sid` points into `raw_sd` (guarded by `_sd_guard`) and is validated
+        // before calling `EqualSid`.
+        if pipe_owner_sid.is_null() || unsafe { IsValidSid(pipe_owner_sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe security descriptor has no valid owner SID",
+            ));
+        }
+
+        // SAFETY: `pipe_owner_sid`, `my_user_sid`, and `my_owner_sid` are all validated SIDs
+        // whose backing allocations remain alive for this call.
+        let owner_matches = unsafe {
+            EqualSid(pipe_owner_sid, my_user_sid) != 0
+                || EqualSid(pipe_owner_sid, my_owner_sid) != 0
+        };
+        if !owner_matches {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe server is not owned by the current user",
+            ));
+        }
+
+        if pipe_dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe has a NULL DACL permitting unrestricted access",
+            ));
+        }
+
+        let mut acl_size = ACL_SIZE_INFORMATION::default();
+        let acl_size_len = u32::try_from(size_of::<ACL_SIZE_INFORMATION>())
+            .map_err(|_| io::Error::other("ACL_SIZE_INFORMATION size overflow"))?;
+        // SAFETY: `pipe_dacl` is a non-null ACL inside `raw_sd` (alive via `_sd_guard`), and
+        // `acl_size` matches `AclSizeInformation` with exact byte length `acl_size_len`.
+        let info_ok = unsafe {
+            GetAclInformation(
+                pipe_dacl.cast_const(),
+                ptr::from_mut(&mut acl_size).cast(),
+                acl_size_len,
+                AclSizeInformation,
+            )
+        };
+        if info_ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if acl_size.AceCount == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe DACL contains no access entries",
+            ));
+        }
+
+        let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let mut saw_current_user_allow = false;
+        for idx in 0..acl_size.AceCount {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            // SAFETY: `idx < acl_size.AceCount` and `pipe_dacl` is a valid ACL inside `_sd_guard`.
+            if unsafe { GetAce(pipe_dacl.cast_const(), idx, &mut ace_ptr) } == 0
+                || ace_ptr.is_null()
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: Every ACE returned by `GetAce` starts with an initialized `ACE_HEADER`.
+            let header = unsafe { ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>()) };
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains unexpected non-allow ACE type",
+                ));
+            }
+            let ace_size = usize::from(header.AceSize);
+            if ace_size < sid_offset + MIN_SID_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains malformed ACCESS_ALLOWED_ACE",
+                ));
+            }
+            // SAFETY: `ace_size >= sid_offset + MIN_SID_BYTES` (8 B), so advancing by `sid_offset`
+            // points to at least the 8-byte embedded SID header inside `_sd_guard`.
+            let ace_sid_bytes = unsafe { ace_ptr.cast::<u8>().add(sid_offset) };
+            // SAFETY: `ace_sid_bytes` points to at least `MIN_SID_BYTES` (8) initialized bytes
+            // inside `_sd_guard`; byte offset 1 is `SID.SubAuthorityCount`.
+            let sub_auth_count = unsafe { *ace_sid_bytes.add(1) };
+            let required_ace_size = sid_offset + MIN_SID_BYTES + 4 * usize::from(sub_auth_count);
+            if ace_size < required_ace_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains truncated SID in ACCESS_ALLOWED_ACE",
+                ));
+            }
+            let ace_sid: PSID = ace_sid_bytes.cast();
+            // SAFETY: `ace_size >= sid_offset + 8 + 4 * sub_auth_count`, so the entire embedded
+            // SID (8-byte header plus all sub-authorities) lies within the ACE buffer inside
+            // `_sd_guard`; `IsValidSid` validates it before comparing against `my_user_sid`.
+            if unsafe { IsValidSid(ace_sid) } == 0 || unsafe { EqualSid(ace_sid, my_user_sid) } == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL allows a principal other than the current user",
+                ));
+            }
+            saw_current_user_allow = true;
+        }
+
+        if !saw_current_user_allow {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe DACL does not grant access to the current user",
+            ));
+        }
+
+        Ok(())
+    }
+}
