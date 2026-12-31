@@ -438,19 +438,29 @@ async fn handle_connection(
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
-    loop {
-        let drain_notified = state.connections_drain_notify.notified();
-        tokio::pin!(drain_notified);
-        drain_notified.as_mut().enable();
-        if state.connections_draining.load(Ordering::Acquire) {
-            break;
-        }
+    'conn: loop {
+        // Pin `read_framed` outside the inner `select!` loop so reaping a completed
+        // `pending_submits` task NEVER cancels an in-progress frame read or discards partial
+        // header/payload bytes on a multiplexed connection.
+        let frame_res = {
+            let drain_notified = state.connections_drain_notify.notified();
+            tokio::pin!(drain_notified);
+            drain_notified.as_mut().enable();
+            if state.connections_draining.load(Ordering::Acquire) {
+                break 'conn;
+            }
 
-        let frame_res = tokio::select! {
-            biased;
-            () = drain_notified => break,
-            Some(_) = pending_submits.join_next(), if !pending_submits.is_empty() => continue,
-            res = read_framed::<_, ClientMessage>(&mut reader) => res,
+            let mut read_fut = std::pin::pin!(read_framed::<_, ClientMessage>(&mut reader));
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut drain_notified => break 'conn,
+                    Some(_) = pending_submits.join_next(), if !pending_submits.is_empty() => {
+                        continue;
+                    }
+                    res = &mut read_fut => break res,
+                }
+            }
         };
 
         match frame_res {
@@ -769,10 +779,10 @@ async fn dispatch_client_message(
             .resolve_approval(approval_id, expected_payload_sha256, decision, None)
             .await
         {
-            Ok(resolution) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
+            Ok(resolved) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
                 approval_id,
-                applied: true,
-                reason: resolution.reason,
+                applied: resolved.applied,
+                reason: resolved.reason,
             }),
             Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
         },
@@ -786,10 +796,10 @@ async fn dispatch_client_message(
             .resolve_approval(approval_id, expected_payload_sha256, decision, reason)
             .await
         {
-            Ok(resolution) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
+            Ok(resolved) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
                 approval_id,
-                applied: true,
-                reason: resolution.reason,
+                applied: resolved.applied,
+                reason: resolved.reason,
             }),
             Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
         },

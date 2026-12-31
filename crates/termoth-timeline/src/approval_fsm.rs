@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -156,6 +157,45 @@ pub struct PendingApproval {
     pub state: ApprovalState,
 }
 
+impl PendingApproval {
+    /// Projects this approval entry into a wire-safe [`PendingAskSummary`] using a caller-supplied
+    /// [`Redactor`], allowing callers to drop broker mutexes before running redaction/sanitization.
+    #[must_use]
+    pub fn to_pending_ask_summary(&self, redactor: &Redactor) -> PendingAskSummary {
+        let priority = if self.risk_level == ApprovalRiskLevel::Critical {
+            PendingAskPriority::P0Critical
+        } else {
+            PendingAskPriority::P1Approval
+        };
+        let title = if !self.summary.is_empty() {
+            self.summary.clone()
+        } else {
+            let fallback = format!("{} ({})", self.agent_kind, self.hook_event);
+            redactor.redact_and_sanitize(&fallback, true, MAX_PROTOCOL_TEXT_BYTES)
+        };
+        let detail_full = match (self.redacted_command.is_empty(), self.reason.is_empty()) {
+            (false, false) => format!("{} — {}", self.redacted_command, self.reason),
+            (false, true) => self.redacted_command.clone(),
+            (true, false) => self.reason.clone(),
+            (true, true) => String::new(),
+        };
+        let detail = redactor.redact_and_sanitize(&detail_full, false, MAX_PROTOCOL_TEXT_BYTES);
+
+        PendingAskSummary {
+            ask_id: format!("approval-{}", self.approval_id.0),
+            priority,
+            source: PendingAskSource::HookApproval,
+            pane_id: self.pane_id,
+            approval_id: Some(self.approval_id),
+            payload_sha256: Some(self.payload_sha256),
+            title,
+            detail,
+            risk_level: self.risk_level,
+            created_at_ms: self.created_at_ms,
+        }
+    }
+}
+
 impl fmt::Debug for PendingApproval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingApproval")
@@ -229,8 +269,8 @@ impl fmt::Debug for PreparedApproval {
 /// All timestamps are passed explicitly (`now_ms`) so timeout transitions and races
 /// are deterministic without wall-clock sleeps.
 pub struct ApprovalBrokerState {
-    redactor: Redactor,
-    risk_classifier: RiskClassifier,
+    redactor: Arc<Redactor>,
+    risk_classifier: Arc<RiskClassifier>,
     entries: BTreeMap<ApprovalId, PendingApproval>,
     resolved_order: VecDeque<ApprovalId>,
     pending_count: usize,
@@ -275,6 +315,37 @@ impl ApprovalBrokerState {
     pub fn with_limits(
         redactor: Redactor,
         risk_classifier: RiskClassifier,
+        max_pending: usize,
+        max_resolved_history: usize,
+    ) -> Self {
+        Self::with_shared_limits(
+            Arc::new(redactor),
+            Arc::new(risk_classifier),
+            max_pending,
+            max_resolved_history,
+        )
+    }
+
+    /// Constructs a new broker state machine sharing caller-owned [`Arc<Redactor>`] and
+    /// [`Arc<RiskClassifier>`] engines without recompiling their automata.
+    #[must_use]
+    pub fn with_shared_engines(
+        redactor: Arc<Redactor>,
+        risk_classifier: Arc<RiskClassifier>,
+    ) -> Self {
+        Self::with_shared_limits(
+            redactor,
+            risk_classifier,
+            MAX_PENDING_APPROVALS,
+            DEFAULT_MAX_RESOLVED_HISTORY,
+        )
+    }
+
+    /// Constructs a new broker state machine with shared engines and bounded pending/history limits.
+    #[must_use]
+    pub fn with_shared_limits(
+        redactor: Arc<Redactor>,
+        risk_classifier: Arc<RiskClassifier>,
         max_pending: usize,
         max_resolved_history: usize,
     ) -> Self {
@@ -710,6 +781,35 @@ impl ApprovalBrokerState {
         expired
     }
 
+    /// Snapshots [`ApprovalState::Pending`] entries matching `predicate` in priority order
+    /// (`P0Critical` ahead of `P1Approval`, then oldest first) without performing regex scanning,
+    /// allowing callers to drop mutex guards before calling [`PendingApproval::to_pending_ask_summary`].
+    #[must_use]
+    pub fn snapshot_pending_where(
+        &self,
+        mut predicate: impl FnMut(&PendingApproval) -> bool,
+    ) -> Vec<PendingApproval> {
+        if self.pending_count == 0 {
+            return Vec::new();
+        }
+        let mut pending: Vec<PendingApproval> = self
+            .entries
+            .values()
+            .filter(|entry| matches!(entry.state, ApprovalState::Pending) && predicate(entry))
+            .cloned()
+            .collect();
+        pending.sort_by_key(|entry| {
+            let priority = if entry.risk_level == ApprovalRiskLevel::Critical {
+                PendingAskPriority::P0Critical
+            } else {
+                PendingAskPriority::P1Approval
+            };
+            (priority, entry.created_at_ms, entry.approval_id)
+        });
+        pending.truncate(MAX_PENDING_ASKS);
+        pending
+    }
+
     /// Projects active [`ApprovalState::Pending`] approvals into priority-ordered
     /// [`PendingAskSummary`] cards (`P0Critical` for `Critical` risk, else `P1Approval`).
     #[must_use]
@@ -718,43 +818,7 @@ impl ApprovalBrokerState {
             .entries
             .values()
             .filter(|entry| matches!(entry.state, ApprovalState::Pending))
-            .map(|entry| {
-                let priority = if entry.risk_level == ApprovalRiskLevel::Critical {
-                    PendingAskPriority::P0Critical
-                } else {
-                    PendingAskPriority::P1Approval
-                };
-                let title = if !entry.summary.is_empty() {
-                    entry.summary.clone()
-                } else {
-                    let fallback = format!("{} ({})", entry.agent_kind, entry.hook_event);
-                    self.redactor
-                        .redact_and_sanitize(&fallback, true, MAX_PROTOCOL_TEXT_BYTES)
-                };
-                let detail_full = match (entry.redacted_command.is_empty(), entry.reason.is_empty())
-                {
-                    (false, false) => format!("{} — {}", entry.redacted_command, entry.reason),
-                    (false, true) => entry.redacted_command.clone(),
-                    (true, false) => entry.reason.clone(),
-                    (true, true) => String::new(),
-                };
-                let detail =
-                    self.redactor
-                        .redact_and_sanitize(&detail_full, false, MAX_PROTOCOL_TEXT_BYTES);
-
-                PendingAskSummary {
-                    ask_id: format!("approval-{}", entry.approval_id.0),
-                    priority,
-                    source: PendingAskSource::HookApproval,
-                    pane_id: entry.pane_id,
-                    approval_id: Some(entry.approval_id),
-                    payload_sha256: Some(entry.payload_sha256),
-                    title,
-                    detail,
-                    risk_level: entry.risk_level,
-                    created_at_ms: entry.created_at_ms,
-                }
-            })
+            .map(|entry| entry.to_pending_ask_summary(&self.redactor))
             .collect();
 
         asks.sort_by_key(|ask| (ask.priority, ask.created_at_ms, ask.approval_id));

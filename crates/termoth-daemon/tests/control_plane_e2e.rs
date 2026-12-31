@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonEventStream, DaemonServer,
-    IpcEndpoint, StoreConfig,
+    IpcEndpoint, IpcStream, StoreConfig, connect_endpoint, read_framed, write_framed,
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookRunOptions, compute_payload_sha256,
@@ -18,14 +19,16 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    HookEventNotice, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSource,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PaneId,
+    PendingAskPriority, PendingAskSource, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
     ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
     NewApprovalRecord, Store,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -550,7 +553,10 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     fs::create_dir_all(&ws_dir)?;
 
     let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
-    let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
+    let aws_left = ["AK", "IA0123"].concat();
+    let aws_right = "456789ABCDEF";
+    let fake_aws = format!("{aws_left}{aws_right}");
+    let csi_split_aws = format!("{aws_left}\x1b[31m{aws_right}\x1b[0m");
     let expected_gh_tag = format!(
         "[REDACTED:github_token:{}]",
         sha256_prefix4(fake_gh.as_bytes())
@@ -582,7 +588,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
                 "acct-b",
                 "/workspace/b",
                 live_pid,
-                Some("codex"),
+                Some(format!("codex-{csi_split_aws}")),
                 1_767_158_450_000_i64,
             ],
         )?;
@@ -592,7 +598,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
             rusqlite::params![
                 "alpha",
                 "beta",
-                format!("Confirm deploy gh={fake_gh}"),
+                format!("Confirm deploy gh={fake_gh} key={csi_split_aws}"),
                 1_767_158_480_000_i64,
                 Some(1_767_158_500_000_i64),
             ],
@@ -603,7 +609,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     fs::write(
         ws_dir.join("decisoes-pendentes.md"),
         format!(
-            "# Pending Decisions\n\n- Rotate staging key {fake_aws}? | Option A / Option B | Option A\n"
+            "# Pending Decisions\n\n- Rotate staging key {csi_split_aws}? | Option A / Option B | Option A\n"
         ),
     )?;
 
@@ -677,12 +683,29 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     assert_eq!(asks[3].source, PendingAskSource::DecisionFile);
 
     for ask in &asks {
-        assert!(!ask.title.contains(&fake_gh));
-        assert!(!ask.detail.contains(&fake_gh));
-        assert!(!ask.title.contains(&fake_aws));
-        assert!(!ask.detail.contains(&fake_aws));
+        for forbidden in [
+            fake_gh.as_str(),
+            fake_aws.as_str(),
+            aws_left.as_str(),
+            aws_right,
+            "[31m",
+            "[0m",
+            "\x1b",
+        ] {
+            assert!(
+                !ask.title.contains(forbidden),
+                "ask title leaked {forbidden:?}: {}",
+                ask.title
+            );
+            assert!(
+                !ask.detail.contains(forbidden),
+                "ask detail leaked {forbidden:?}: {}",
+                ask.detail
+            );
+        }
     }
     assert!(asks[2].detail.contains(&expected_gh_tag));
+    assert!(asks[2].detail.contains(&expected_aws_tag));
     assert!(asks[3].title.contains(&expected_aws_tag));
 
     let peers = client.list_mthop_peers().await?;
@@ -693,6 +716,24 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     assert_eq!(peers[1].status, MthopPeerStatus::Online);
     assert_eq!(peers[1].pending_messages, 1);
     assert_eq!(peers[1].needs_reply_count, 1);
+    let beta_agent = peers[1]
+        .agent
+        .as_deref()
+        .ok_or("expected redacted agent field on beta peer")?;
+    assert!(beta_agent.contains(&expected_aws_tag));
+    for forbidden in [
+        fake_aws.as_str(),
+        aws_left.as_str(),
+        aws_right,
+        "[31m",
+        "[0m",
+        "\x1b",
+    ] {
+        assert!(
+            !beta_agent.contains(forbidden),
+            "peer agent leaked {forbidden:?}: {beta_agent}"
+        );
+    }
 
     client.shutdown().await?;
     drop(client);
@@ -1220,6 +1261,159 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
 
     observer.shutdown().await?;
     drop(observer);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+
+    Ok(())
+}
+
+async fn read_reply_for_req(
+    stream: &mut IpcStream,
+    expected_req_id: u64,
+    timeout: Duration,
+) -> Result<DaemonMessage, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for IPC reply req_id={expected_req_id}").into());
+        }
+        let frame = tokio::time::timeout(remaining, read_framed::<_, DaemonMessage>(stream))
+            .await
+            .map_err(|_| format!("timed out waiting for IPC reply req_id={expected_req_id}"))??;
+        let Some((_lane, env)) = frame else {
+            return Err(
+                format!("IPC stream closed before reply req_id={expected_req_id} arrived").into(),
+            );
+        };
+        if env.req_id == expected_req_id {
+            return Ok(env.payload);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiplexed_submit_approval_and_split_frame_cancel_safety() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("mux")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+
+    let server =
+        DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await?;
+    let (_tx, rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+    // 1. Multiplex SubmitApproval + Ping + ListPendingAsks + ResolveApproval on ONE connection.
+    let mut mux_client = DaemonClient::connect(&endpoint).await?;
+    let mut mux_events = mux_client
+        .take_events()
+        .ok_or("expected DaemonEventStream from mux client")?;
+    let mux = Arc::new(mux_client);
+
+    let digest_1 = compute_payload_sha256(b"multiplexed-same-conn-approval");
+    let mux_for_submit = Arc::clone(&mux);
+    let submit_task = tokio::spawn(async move {
+        mux_for_submit
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: "Same-connection multiplexed approval".to_owned(),
+                redacted_command: "git status".to_owned(),
+                payload_sha256: digest_1,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "mux test".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+
+    let req1 = wait_for_approval_request(&mut mux_events, Duration::from_secs(10)).await?;
+    let _ = mux.ping().await?;
+    let asks = mux.list_pending_asks().await?;
+    assert!(
+        asks.iter()
+            .any(|ask| ask.approval_id == Some(req1.approval_id)),
+        "expected in-flight SubmitApproval to be visible over the same connection"
+    );
+    let ack1 = mux
+        .resolve_approval(req1.approval_id, digest_1, ApprovalDecision::Approve, None)
+        .await?;
+    assert!(ack1.applied);
+
+    let outcome1 = tokio::time::timeout(Duration::from_secs(10), submit_task)
+        .await
+        .map_err(|_| "timed out awaiting same-connection SubmitApproval")???;
+    assert_eq!(outcome1.approval_id, req1.approval_id);
+    assert_eq!(outcome1.outcome, ApprovalOutcome::Approved);
+    let _ = mux.ping().await?;
+
+    // 2. Deterministic cancel-safety proof: write a partial 2-byte frame header on a connection
+    //    that has an active `SubmitApproval`, resolve that `SubmitApproval` so
+    //    `pending_submits.join_next()` wakes while `read_framed` is mid-frame, then send the
+    //    remaining frame bytes and assert the server decodes `Ping -> Pong` intact.
+    let mut raw = connect_endpoint(&endpoint).await?;
+    let digest_2 = compute_payload_sha256(b"split-frame-cancel-safety");
+    let submit_msg = ClientMessage::SubmitApproval(SubmitApprovalRequest {
+        pane_id: None,
+        agent_kind: "claude".to_owned(),
+        hook_event: "PermissionRequest".to_owned(),
+        summary: "Cancel-safety approval".to_owned(),
+        redacted_command: "echo split-frame".to_owned(),
+        payload_sha256: digest_2,
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "split frame test".to_owned(),
+        timeout_ms: 30_000,
+    });
+    write_framed(
+        &mut raw,
+        submit_msg.default_lane(),
+        &Envelope::new(10, submit_msg),
+    )
+    .await?;
+
+    let req2 = wait_for_approval_request(&mut mux_events, Duration::from_secs(10)).await?;
+
+    let ping_frame = encode_frame(
+        ClientMessage::Ping.default_lane(),
+        &Envelope::new(11, ClientMessage::Ping),
+    )?;
+    let (head, tail) = ping_frame
+        .split_at_checked(2)
+        .ok_or("encoded Ping frame unexpectedly shorter than 2 bytes")?;
+    raw.write_all(head).await?;
+    raw.flush().await?;
+
+    let ack2 = mux
+        .resolve_approval(req2.approval_id, digest_2, ApprovalDecision::Approve, None)
+        .await?;
+    assert!(ack2.applied);
+
+    let submit_reply = read_reply_for_req(&mut raw, 10, Duration::from_secs(10)).await?;
+    assert!(
+        matches!(
+            submit_reply,
+            DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id,
+                outcome: ApprovalOutcome::Approved,
+                ..
+            } if approval_id == req2.approval_id
+        ),
+        "expected Approved outcome for req_id=10, got {submit_reply:?}"
+    );
+
+    raw.write_all(tail).await?;
+    raw.flush().await?;
+
+    let ping_reply = read_reply_for_req(&mut raw, 11, Duration::from_secs(10)).await?;
+    assert!(
+        matches!(ping_reply, DaemonMessage::Pong { .. }),
+        "expected Pong after split frame across pending_submits.join_next(), got {ping_reply:?}"
+    );
+
+    drop(raw);
+    mux.shutdown().await?;
+    drop(mux);
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .map_err(|_| "timed out waiting for server shutdown")???;

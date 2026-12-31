@@ -1408,6 +1408,95 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
         );
     }
 
+    // ANSI 7-bit CSI, 8-bit C1 CSI (`\u{009B}`), and OSC (`\x1b]...\x07`) split secrets
+    // must be redacted cleanly with zero escape payload residue while keeping 1-based line numbers
+    // exact (including stripping NEL `\u{0085}` without adding extra lines).
+    let esc_aws_left = ["AK", "IA0123"].concat();
+    let esc_aws_right = "456789ABCDEF";
+    let esc_aws_full = format!("{esc_aws_left}{esc_aws_right}");
+    let esc_csi7 = format!("{esc_aws_left}\x1b[31m{esc_aws_right}\x1b[0m");
+    let esc_csi8 = format!("{esc_aws_left}\u{009B}31m{esc_aws_right}\u{009B}0m");
+    let esc_osc = format!("{esc_aws_left}\x1b]0;x\x07{esc_aws_right}");
+    let esc_work_md = format!(
+        "## Open Items\n\
+         - Rotate csi7={esc_csi7}\n\
+         - Rotate csi8={esc_csi8}\n\
+         - Rotate osc={esc_osc}\n\
+         - After escape items\n"
+    );
+    let esc_ws = parse_work_state_markdown(&esc_work_md, &redactor);
+    assert_eq!(esc_ws.open_items.len(), 4);
+    for (idx, prefix) in [
+        (0, "Rotate csi7=[REDACTED:aws_key:"),
+        (1, "Rotate csi8=[REDACTED:aws_key:"),
+        (2, "Rotate osc=[REDACTED:aws_key:"),
+    ] {
+        assert!(
+            esc_ws.open_items[idx].starts_with(prefix) && esc_ws.open_items[idx].ends_with(']'),
+            "work_state escape item {idx}: {}",
+            esc_ws.open_items[idx]
+        );
+    }
+    assert_eq!(esc_ws.open_items[3], "After escape items");
+    for bad in [
+        esc_aws_full.as_str(),
+        esc_aws_left.as_str(),
+        esc_aws_right,
+        "[31m",
+        "31m",
+        "0;x",
+        "\x1b",
+        "\u{009B}",
+        "\x07",
+    ] {
+        assert!(
+            !esc_ws.open_items.iter().any(|item| item.contains(bad)),
+            "work_state escape leaked {bad:?}"
+        );
+    }
+
+    let esc_decisions_md = format!(
+        "- [ ] Rotate {esc_csi7} | A | B\n\
+         - [ ] Rotate {esc_csi8} | C | D\n\
+         - [ ] Rotate {esc_osc}\u{0085}note | E | F\n\
+         - [ ] Clean decision after escapes? | Yes, No | Yes\n"
+    );
+    let esc_entries = parse_decision_entries(&esc_decisions_md, &redactor);
+    assert_eq!(esc_entries.len(), 4);
+    assert_eq!(esc_entries[0].line_number, 1);
+    assert_eq!(esc_entries[1].line_number, 2);
+    assert_eq!(esc_entries[2].line_number, 3);
+    assert_eq!(esc_entries[3].line_number, 4);
+    assert_eq!(esc_entries[3].question, "Clean decision after escapes?");
+    for (idx, entry) in esc_entries.iter().take(3).enumerate() {
+        assert!(
+            entry.question.contains("[REDACTED:aws_key:"),
+            "decision escape item {idx}: {}",
+            entry.question
+        );
+    }
+    for bad in [
+        esc_aws_full.as_str(),
+        esc_aws_left.as_str(),
+        esc_aws_right,
+        "[31m",
+        "31m",
+        "0;x",
+        "\x1b",
+        "\u{009B}",
+        "\x07",
+        "\u{0085}",
+    ] {
+        assert!(
+            !esc_entries.iter().any(|e| {
+                e.question.contains(bad)
+                    || e.options.as_deref().is_some_and(|o| o.contains(bad))
+                    || e.recommendation.as_deref().is_some_and(|r| r.contains(bad))
+            }),
+            "decision_entries escape leaked {bad:?}"
+        );
+    }
+
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");
     fs::create_dir_all(&packs_dir)?;

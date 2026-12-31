@@ -26,7 +26,7 @@ use termoth_store::{
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
-    RawTimelineEvent, TimelineError, TimelineEventKind, TimelineRing, truncate_utf8,
+    RawTimelineEvent, TimelineError, TimelineEvent, TimelineEventKind, TimelineRing, truncate_utf8,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -65,10 +65,13 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
     "pending-decisions.md",
 ];
 
+const CAS_RECONCILED_REASON: &str = "approval state reconciled after store CAS conflict";
+
 struct BrokerInner {
     state: ApprovalBrokerState,
     persisting: HashSet<ApprovalId>,
     resolving: HashSet<ApprovalId>,
+    expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
     waiters: HashMap<ApprovalId, oneshot::Sender<ApprovalResolution>>,
     shutting_down: bool,
@@ -304,6 +307,7 @@ impl Drop for SubmitDropGuard {
             let mut inner = self.control_plane.lock_broker();
             if inner.persisting.remove(&self.approval_id) {
                 inner.superseded_during_persist.remove(&self.approval_id);
+                inner.expired_while_resolving.remove(&self.approval_id);
                 inner.waiters.remove(&self.approval_id);
                 inner.state.rollback_pending(self.approval_id);
                 CleanupAction::BestEffortStoreExpire
@@ -313,8 +317,13 @@ impl Drop for SubmitDropGuard {
                     .state
                     .get(self.approval_id)
                     .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending));
-                if still_pending && !inner.resolving.contains(&self.approval_id) {
-                    CleanupAction::ExpirePending
+                if still_pending {
+                    if inner.resolving.contains(&self.approval_id) {
+                        inner.expired_while_resolving.insert(self.approval_id);
+                        CleanupAction::None
+                    } else {
+                        CleanupAction::ExpirePending
+                    }
                 } else {
                     CleanupAction::None
                 }
@@ -347,26 +356,15 @@ impl Drop for SubmitDropGuard {
                 }
             }
             CleanupAction::ExpirePending => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current()
-                    && let Ok(permit) =
-                        Arc::clone(&self.control_plane.cleanup_slots).try_acquire_owned()
-                {
-                    let cp = Arc::clone(&self.control_plane);
-                    let approval_id = self.approval_id;
-                    handle.spawn(async move {
-                        let _permit = permit;
-                        let _ = cp
-                            .expire_pending_approval(approval_id, "approval request cancelled")
-                            .await;
-                    });
-                }
+                self.control_plane
+                    .spawn_expire_cleanup(self.approval_id, "approval request cancelled");
             }
         }
     }
 }
 
 struct ResolvingGuard<'a> {
-    broker: &'a StdMutex<BrokerInner>,
+    control_plane: &'a Arc<ControlPlane>,
     approval_id: ApprovalId,
     armed: bool,
 }
@@ -374,38 +372,80 @@ struct ResolvingGuard<'a> {
 impl Drop for ResolvingGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut inner = self
-                .broker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.resolving.remove(&self.approval_id);
+            let needs_expire = {
+                let mut inner = self.control_plane.lock_broker();
+                inner.resolving.remove(&self.approval_id);
+                inner.expired_while_resolving.remove(&self.approval_id)
+            };
+            if needs_expire {
+                self.control_plane.spawn_expire_cleanup(
+                    self.approval_id,
+                    "approval expired during cancelled resolution",
+                );
+            }
         }
     }
 }
 
 struct ResolvingBatchGuard<'a> {
-    broker: &'a StdMutex<BrokerInner>,
+    control_plane: &'a Arc<ControlPlane>,
     remaining: HashSet<ApprovalId>,
 }
 
 impl Drop for ResolvingBatchGuard<'_> {
     fn drop(&mut self) {
         if !self.remaining.is_empty() {
-            let mut inner = self
-                .broker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for id in self.remaining.drain() {
-                inner.resolving.remove(&id);
+            let mut expired_ids = Vec::new();
+            {
+                let mut inner = self.control_plane.lock_broker();
+                for id in self.remaining.drain() {
+                    inner.resolving.remove(&id);
+                    if inner.expired_while_resolving.remove(&id) {
+                        expired_ids.push(id);
+                    }
+                }
+            }
+            for id in expired_ids {
+                self.control_plane
+                    .spawn_expire_cleanup(id, "approval expired during cancelled transition");
             }
         }
     }
+}
+
+/// Reconciles in-memory broker state when SQLite CAS returns `Ok(false)` for an already-persisted
+/// approval (meaning SQLite already resolved or removed the row). Transitions the entry out of
+/// `Pending` to `Superseded`, drops any remaining waiter fail-closed, and decrements
+/// `pending_count`.
+fn reconcile_cas_false(
+    inner: &mut BrokerInner,
+    approval_id: ApprovalId,
+    resolved_at_ms: u64,
+) -> bool {
+    inner.resolving.remove(&approval_id);
+    inner.expired_while_resolving.remove(&approval_id);
+    let waiter = inner.waiters.remove(&approval_id);
+    drop(waiter);
+    inner.state.commit_resolved(
+        approval_id,
+        ApprovalResolution {
+            outcome: ApprovalOutcome::Superseded,
+            reason: Some(CAS_RECONCILED_REASON.to_owned()),
+            resolved_at_ms,
+        },
+    )
 }
 
 /// Formats an IPC-safe error message without echoing raw local filesystem paths or terminal
 /// escape sequences.
 pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
     match err {
+        DaemonError::Io(io_err) => format!("IPC I/O error ({:?})", io_err.kind()),
+        DaemonError::Pty(_) => "PTY session error".to_owned(),
+        DaemonError::AlreadyRunning(_) => {
+            "another termothd instance is already listening".to_owned()
+        }
+        DaemonError::InvalidEndpoint { reason, .. } => format!("invalid IPC endpoint: {reason}"),
         DaemonError::Store(store_err) => match store_err {
             StoreError::Io { source, .. } => {
                 format!("state store I/O error ({:?})", source.kind())
@@ -429,6 +469,14 @@ pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
         }
         other => strip_terminal_escapes_and_invisibles(&other.to_string(), true),
     }
+}
+
+/// Outcome returned by [`ControlPlane::resolve_approval`] indicating whether the committed
+/// decision was actually delivered to a live waiting requester.
+#[derive(Debug)]
+pub(crate) struct ResolvedApproval {
+    pub(crate) applied: bool,
+    pub(crate) reason: Option<String>,
 }
 
 /// Typed control-plane rejection returned by [`ControlPlane::resolve_approval`].
@@ -523,11 +571,11 @@ impl ControlPlane {
         mthop_db_path: Option<PathBuf>,
         workspace_roots: Vec<PathBuf>,
     ) -> Result<Self, DaemonError> {
-        let broker_redactor = Redactor::new()?;
-        let broker_classifier = RiskClassifier::new()?;
         let risk_classifier = Arc::new(RiskClassifier::new()?);
-        let mut broker_state =
-            ApprovalBrokerState::with_engines(broker_redactor, broker_classifier);
+        let mut broker_state = ApprovalBrokerState::with_shared_engines(
+            Arc::clone(&redactor),
+            Arc::clone(&risk_classifier),
+        );
         let next_id = store.initial_max_approval_id().saturating_add(1);
         broker_state.seed_next_approval_id(next_id);
 
@@ -545,6 +593,7 @@ impl ControlPlane {
                 state: broker_state,
                 persisting: HashSet::new(),
                 resolving: HashSet::new(),
+                expired_while_resolving: HashSet::new(),
                 superseded_during_persist: HashMap::new(),
                 waiters: HashMap::new(),
                 shutting_down: false,
@@ -555,6 +604,18 @@ impl ControlPlane {
             mthop,
             workspace_roots,
         })
+    }
+
+    fn spawn_expire_cleanup(self: &Arc<Self>, approval_id: ApprovalId, reason: &'static str) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Ok(permit) = Arc::clone(&self.cleanup_slots).try_acquire_owned()
+        {
+            let cp = Arc::clone(self);
+            handle.spawn(async move {
+                let _permit = permit;
+                let _ = cp.expire_pending_approval(approval_id, reason).await;
+            });
+        }
     }
 
     /// Attempts to acquire one global pending-approval slot without waiting so callers fail fast
@@ -832,6 +893,7 @@ impl ControlPlane {
                 let mut inner = self.lock_broker();
                 inner.persisting.remove(&approval_id);
                 inner.superseded_during_persist.remove(&approval_id);
+                inner.expired_while_resolving.remove(&approval_id);
                 inner.state.rollback_pending(approval_id);
             }
             drop(submit_guard);
@@ -845,30 +907,51 @@ impl ControlPlane {
         let early_outcome = {
             let mut inner = self.lock_broker();
             inner.persisting.remove(&approval_id);
-            if let Some(sup_reason) = inner.superseded_during_persist.remove(&approval_id) {
-                Some((ApprovalOutcome::Superseded, sup_reason))
-            } else if inner.shutting_down {
-                Some((
-                    ApprovalOutcome::Superseded,
-                    "daemon shutting down".to_owned(),
-                ))
-            } else if *disconnect_rx.borrow() {
-                Some((
-                    ApprovalOutcome::TimedOut,
-                    "approval requester disconnected".to_owned(),
-                ))
-            } else {
-                inner.waiters.insert(approval_id, waiter_tx);
-                None
+            let early =
+                if let Some(sup_reason) = inner.superseded_during_persist.remove(&approval_id) {
+                    Some((ApprovalOutcome::Superseded, sup_reason))
+                } else if inner.shutting_down {
+                    Some((
+                        ApprovalOutcome::Superseded,
+                        "daemon shutting down".to_owned(),
+                    ))
+                } else if *disconnect_rx.borrow() {
+                    Some((
+                        ApprovalOutcome::TimedOut,
+                        "approval requester disconnected".to_owned(),
+                    ))
+                } else {
+                    inner.waiters.insert(approval_id, waiter_tx);
+                    None
+                };
+            if early.is_some() {
+                // Claim `resolving` atomically under the same lock before dropping `lock_broker()`
+                // so there is zero window where `list_pending_asks` or `resolve_approval` can
+                // observe or approve a doomed approval.
+                inner.resolving.insert(approval_id);
             }
+            early
         };
         drop(submit_guard);
 
         if let Some((outcome, reason)) = early_outcome {
-            let resolution = self
-                .finalize_early_outcome(approval_id, payload_sha256, outcome, reason)
+            let resolving_guard = ResolvingGuard {
+                control_plane: self,
+                approval_id,
+                armed: true,
+            };
+            let (resolution, finalized) = self
+                .finalize_early_outcome(
+                    approval_id,
+                    payload_sha256,
+                    outcome,
+                    reason,
+                    resolving_guard,
+                )
                 .await;
-            drop_guard.armed = false;
+            if finalized {
+                drop_guard.armed = false;
+            }
             return DaemonMessage::ApprovalSubmissionOutcome {
                 approval_id,
                 outcome: resolution.outcome,
@@ -971,41 +1054,18 @@ impl ControlPlane {
     }
 
     async fn finalize_early_outcome(
-        &self,
+        self: &Arc<Self>,
         approval_id: ApprovalId,
         payload_sha256: [u8; 32],
         outcome: ApprovalOutcome,
         reason: String,
-    ) -> ApprovalResolution {
+        mut resolving_guard: ResolvingGuard<'_>,
+    ) -> (ApprovalResolution, bool) {
         let now_ms = now_unix_u64();
         let resolution = ApprovalResolution {
             outcome,
             reason: Some(reason),
             resolved_at_ms: now_ms,
-        };
-
-        let claimed = {
-            let mut inner = self.lock_broker();
-            if inner.resolving.contains(&approval_id)
-                || !inner
-                    .state
-                    .get(approval_id)
-                    .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending))
-            {
-                false
-            } else {
-                inner.resolving.insert(approval_id);
-                true
-            }
-        };
-        if !claimed {
-            return resolution;
-        }
-
-        let mut resolving_guard = ResolvingGuard {
-            broker: &self.broker,
-            approval_id,
-            armed: true,
         };
 
         match self
@@ -1024,6 +1084,7 @@ impl ControlPlane {
                     let mut inner = self.lock_broker();
                     inner.resolving.remove(&approval_id);
                     resolving_guard.armed = false;
+                    inner.expired_while_resolving.remove(&approval_id);
                     inner.state.commit_resolved(approval_id, resolution.clone());
                     inner.waiters.remove(&approval_id)
                 };
@@ -1035,11 +1096,22 @@ impl ControlPlane {
                     applied: false,
                     reason: resolution.reason.clone(),
                 });
+                (resolution, true)
             }
             Ok(false) => {
-                let mut inner = self.lock_broker();
-                inner.resolving.remove(&approval_id);
-                resolving_guard.armed = false;
+                let reconciled = {
+                    let mut inner = self.lock_broker();
+                    resolving_guard.armed = false;
+                    reconcile_cas_false(&mut inner, approval_id, now_ms)
+                };
+                if reconciled {
+                    self.broadcast(DaemonMessage::ApprovalResolved {
+                        approval_id,
+                        applied: false,
+                        reason: Some(CAS_RECONCILED_REASON.to_owned()),
+                    });
+                }
+                (resolution, true)
             }
             Err(err) => {
                 tracing::warn!(
@@ -1047,17 +1119,19 @@ impl ControlPlane {
                     error = %err,
                     "failed to persist early terminal approval state"
                 );
-                let mut inner = self.lock_broker();
-                inner.resolving.remove(&approval_id);
-                resolving_guard.armed = false;
+                {
+                    let mut inner = self.lock_broker();
+                    inner.resolving.remove(&approval_id);
+                    resolving_guard.armed = false;
+                    inner.expired_while_resolving.remove(&approval_id);
+                }
+                (resolution, false)
             }
         }
-
-        resolution
     }
 
     async fn expire_pending_approval(
-        &self,
+        self: &Arc<Self>,
         approval_id: ApprovalId,
         reason: &str,
     ) -> ApprovalResolution {
@@ -1079,8 +1153,12 @@ impl ControlPlane {
             if inner.persisting.contains(&approval_id) {
                 ExpireClaim::FailClosed
             } else if inner.resolving.contains(&approval_id) {
-                // Another task is mid-SQLite-CAS resolution: fail closed immediately so
-                // `termoth-hook` can NEVER observe an uncommitted `Approved` outcome.
+                // Another task is mid-SQLite-CAS resolution: mark `expired_while_resolving`
+                // and remove the waiter immediately so `termoth-hook` fails closed with
+                // `TimedOut` (never observing an uncommitted `Approved` outcome), while the
+                // resolving task either reports `applied: false` on `Ok(true)` or spawns
+                // bounded cleanup on `Err`/cancellation.
+                inner.expired_while_resolving.insert(approval_id);
                 inner.waiters.remove(&approval_id);
                 ExpireClaim::FailClosed
             } else {
@@ -1110,7 +1188,7 @@ impl ControlPlane {
         };
 
         let mut resolving_guard = ResolvingGuard {
-            broker: &self.broker,
+            control_plane: self,
             approval_id,
             armed: true,
         };
@@ -1131,6 +1209,7 @@ impl ControlPlane {
                     let mut inner = self.lock_broker();
                     inner.resolving.remove(&approval_id);
                     resolving_guard.armed = false;
+                    inner.expired_while_resolving.remove(&approval_id);
                     inner
                         .state
                         .commit_resolved(approval_id, fallback_timeout.clone());
@@ -1147,9 +1226,18 @@ impl ControlPlane {
                 fallback_timeout
             }
             Ok(false) => {
-                let mut inner = self.lock_broker();
-                inner.resolving.remove(&approval_id);
-                resolving_guard.armed = false;
+                let reconciled = {
+                    let mut inner = self.lock_broker();
+                    resolving_guard.armed = false;
+                    reconcile_cas_false(&mut inner, approval_id, now_ms)
+                };
+                if reconciled {
+                    self.broadcast(DaemonMessage::ApprovalResolved {
+                        approval_id,
+                        applied: false,
+                        reason: Some(CAS_RECONCILED_REASON.to_owned()),
+                    });
+                }
                 fallback_timeout
             }
             Err(err) => {
@@ -1161,6 +1249,7 @@ impl ControlPlane {
                 let mut inner = self.lock_broker();
                 inner.resolving.remove(&approval_id);
                 resolving_guard.armed = false;
+                inner.expired_while_resolving.remove(&approval_id);
                 fallback_timeout
             }
         }
@@ -1170,12 +1259,12 @@ impl ControlPlane {
     /// durable SQLite storage first, committing in-memory state and waking waiters ONLY after
     /// SQLite confirms `Ok(true)`.
     pub(crate) async fn resolve_approval(
-        &self,
+        self: &Arc<Self>,
         approval_id: ApprovalId,
         expected_payload_sha256: [u8; 32],
         decision: ApprovalDecision,
         reason: Option<String>,
-    ) -> Result<ApprovalResolution, ResolveFailure> {
+    ) -> Result<ResolvedApproval, ResolveFailure> {
         if reason
             .as_ref()
             .is_some_and(|text| text.len() > MAX_CONTROL_PLANE_INPUT_BYTES)
@@ -1217,17 +1306,29 @@ impl ControlPlane {
                     .check_pending_cas(approval_id, expected_payload_sha256, now_ms)
                 {
                     Ok(entry) => {
-                        let pane_id = entry.pane_id;
-                        let summary = entry.summary.clone();
-                        inner.resolving.insert(approval_id);
-                        let outcome = match decision {
-                            ApprovalDecision::Approve => ApprovalOutcome::Approved,
-                            ApprovalDecision::Deny => ApprovalOutcome::Denied,
-                        };
-                        ResolveClaim::ClaimedResolve {
-                            outcome,
-                            pane_id,
-                            summary,
+                        let has_live_waiter = inner
+                            .waiters
+                            .get(&approval_id)
+                            .is_some_and(|tx| !tx.is_closed());
+                        if has_live_waiter {
+                            let pane_id = entry.pane_id;
+                            let summary = entry.summary.clone();
+                            inner.resolving.insert(approval_id);
+                            let outcome = match decision {
+                                ApprovalDecision::Approve => ApprovalOutcome::Approved,
+                                ApprovalDecision::Deny => ApprovalOutcome::Denied,
+                            };
+                            ResolveClaim::ClaimedResolve {
+                                outcome,
+                                pane_id,
+                                summary,
+                            }
+                        } else {
+                            let digest = entry.payload_sha256;
+                            inner.resolving.insert(approval_id);
+                            ResolveClaim::ClaimedExpired {
+                                payload_sha256: digest,
+                            }
                         }
                     }
                     Err(CasRejectReason::Expired) => {
@@ -1251,7 +1352,7 @@ impl ControlPlane {
             ResolveClaim::CasConflict => Err(ResolveFailure::CasConflict),
             ResolveClaim::ClaimedExpired { payload_sha256 } => {
                 let mut resolving_guard = ResolvingGuard {
-                    broker: &self.broker,
+                    control_plane: self,
                     approval_id,
                     armed: true,
                 };
@@ -1277,6 +1378,7 @@ impl ControlPlane {
                             let mut inner = self.lock_broker();
                             inner.resolving.remove(&approval_id);
                             resolving_guard.armed = false;
+                            inner.expired_while_resolving.remove(&approval_id);
                             inner.state.commit_resolved(approval_id, resolution.clone());
                             inner.waiters.remove(&approval_id)
                         };
@@ -1291,15 +1393,33 @@ impl ControlPlane {
                         Err(ResolveFailure::Cas(CasRejectReason::Expired))
                     }
                     Ok(false) => {
-                        let mut inner = self.lock_broker();
-                        inner.resolving.remove(&approval_id);
-                        resolving_guard.armed = false;
+                        let reconciled = {
+                            let mut inner = self.lock_broker();
+                            resolving_guard.armed = false;
+                            reconcile_cas_false(&mut inner, approval_id, now_ms)
+                        };
+                        if reconciled {
+                            self.broadcast(DaemonMessage::ApprovalResolved {
+                                approval_id,
+                                applied: false,
+                                reason: Some(CAS_RECONCILED_REASON.to_owned()),
+                            });
+                        }
                         Err(ResolveFailure::CasConflict)
                     }
                     Err(err) => {
-                        let mut inner = self.lock_broker();
-                        inner.resolving.remove(&approval_id);
-                        resolving_guard.armed = false;
+                        let needs_expire = {
+                            let mut inner = self.lock_broker();
+                            inner.resolving.remove(&approval_id);
+                            resolving_guard.armed = false;
+                            inner.expired_while_resolving.remove(&approval_id)
+                        };
+                        if needs_expire {
+                            self.spawn_expire_cleanup(
+                                approval_id,
+                                "approval expired during failed resolution",
+                            );
+                        }
                         Err(ResolveFailure::Store(err))
                     }
                 }
@@ -1310,7 +1430,7 @@ impl ControlPlane {
                 summary,
             } => {
                 let mut resolving_guard = ResolvingGuard {
-                    broker: &self.broker,
+                    control_plane: self,
                     approval_id,
                     armed: true,
                 };
@@ -1334,40 +1454,66 @@ impl ControlPlane {
                 let applied = match store_res {
                     Ok(applied) => applied,
                     Err(err) => {
-                        let mut inner = self.lock_broker();
-                        inner.resolving.remove(&approval_id);
-                        resolving_guard.armed = false;
+                        let needs_expire = {
+                            let mut inner = self.lock_broker();
+                            inner.resolving.remove(&approval_id);
+                            resolving_guard.armed = false;
+                            inner.expired_while_resolving.remove(&approval_id)
+                        };
+                        if needs_expire {
+                            self.spawn_expire_cleanup(
+                                approval_id,
+                                "approval expired during failed resolution",
+                            );
+                        }
                         return Err(ResolveFailure::Store(err));
                     }
                 };
 
                 if !applied {
-                    let mut inner = self.lock_broker();
-                    inner.resolving.remove(&approval_id);
-                    resolving_guard.armed = false;
+                    let reconciled = {
+                        let mut inner = self.lock_broker();
+                        resolving_guard.armed = false;
+                        reconcile_cas_false(&mut inner, approval_id, now_ms)
+                    };
+                    if reconciled {
+                        self.broadcast(DaemonMessage::ApprovalResolved {
+                            approval_id,
+                            applied: false,
+                            reason: Some(CAS_RECONCILED_REASON.to_owned()),
+                        });
+                    }
                     return Err(ResolveFailure::CasConflict);
                 }
 
                 // SQLite CAS committed `Ok(true)`: now transition in-memory state and wake waiter.
-                let waiter = {
+                let (waiter, expired_in_flight) = {
                     let mut inner = self.lock_broker();
                     inner.resolving.remove(&approval_id);
                     resolving_guard.armed = false;
+                    let expired = inner.expired_while_resolving.remove(&approval_id);
                     inner.state.commit_resolved(approval_id, resolution.clone());
-                    inner.waiters.remove(&approval_id)
+                    (inner.waiters.remove(&approval_id), expired)
                 };
 
-                if let Some(tx) = waiter {
-                    let _ = tx.send(resolution.clone());
-                }
+                let delivered = !expired_in_flight
+                    && waiter.is_some_and(|tx| tx.send(resolution.clone()).is_ok());
+                let reply_reason = resolution.reason.clone().or_else(|| {
+                    (!delivered)
+                        .then(|| "approval requester already timed out or disconnected".to_owned())
+                });
 
-                let outcome_label = match resolution.outcome {
-                    ApprovalOutcome::Approved => "approved",
-                    ApprovalOutcome::Denied => "denied",
-                    ApprovalOutcome::Superseded => "superseded",
-                    ApprovalOutcome::TimedOut => "timed_out",
+                let outcome_label = if delivered {
+                    match resolution.outcome {
+                        ApprovalOutcome::Approved => "approved",
+                        ApprovalOutcome::Denied => "denied",
+                        ApprovalOutcome::Superseded => "superseded",
+                        ApprovalOutcome::TimedOut => "timed_out",
+                    }
+                } else {
+                    "not_delivered"
                 };
-                let body = match resolution.reason.as_deref() {
+                let body = match reply_reason.as_deref() {
                     Some(text) if !text.is_empty() => format!("{outcome_label}: {text}"),
                     _ => outcome_label.to_owned(),
                 };
@@ -1384,11 +1530,14 @@ impl ControlPlane {
 
                 self.broadcast(DaemonMessage::ApprovalResolved {
                     approval_id,
-                    applied: true,
-                    reason: resolution.reason.clone(),
+                    applied: delivered,
+                    reason: reply_reason.clone(),
                 });
 
-                Ok(resolution)
+                Ok(ResolvedApproval {
+                    applied: delivered,
+                    reason: reply_reason,
+                })
             }
         }
     }
@@ -1400,7 +1549,7 @@ impl ControlPlane {
     /// incurs zero async or SQLite overhead. Approvals still in `persisting` are marked in
     /// `superseded_during_persist` so `submit_approval` immediately supersedes them right after
     /// SQLite insertion without ever broadcasting a stale card.
-    pub(crate) async fn supersede_for_pane(&self, pane_id: PaneId, reason: &str) {
+    pub(crate) async fn supersede_for_pane(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
         let now_ms = now_unix_u64();
         let claims = {
             let mut inner = self.lock_broker();
@@ -1440,7 +1589,7 @@ impl ControlPlane {
     }
 
     /// Supersedes every pending approval across all panes during graceful daemon shutdown.
-    pub(crate) async fn shutdown_all_pending(&self) {
+    pub(crate) async fn shutdown_all_pending(self: &Arc<Self>) {
         let now_ms = now_unix_u64();
         let claims = {
             let mut inner = self.lock_broker();
@@ -1477,12 +1626,12 @@ impl ControlPlane {
         self.commit_claimed_transitions(claims).await;
     }
 
-    async fn commit_claimed_transitions(&self, claims: Vec<ClaimedTransition>) {
+    async fn commit_claimed_transitions(self: &Arc<Self>, claims: Vec<ClaimedTransition>) {
         if claims.is_empty() {
             return;
         }
         let mut guard = ResolvingBatchGuard {
-            broker: &self.broker,
+            control_plane: self,
             remaining: claims.iter().map(|c| c.approval_id).collect(),
         };
 
@@ -1503,6 +1652,7 @@ impl ControlPlane {
                         let mut inner = self.lock_broker();
                         inner.resolving.remove(&claim.approval_id);
                         guard.remaining.remove(&claim.approval_id);
+                        inner.expired_while_resolving.remove(&claim.approval_id);
                         inner
                             .state
                             .commit_resolved(claim.approval_id, claim.resolution.clone());
@@ -1518,9 +1668,22 @@ impl ControlPlane {
                     });
                 }
                 Ok(false) => {
-                    let mut inner = self.lock_broker();
-                    inner.resolving.remove(&claim.approval_id);
-                    guard.remaining.remove(&claim.approval_id);
+                    let reconciled = {
+                        let mut inner = self.lock_broker();
+                        guard.remaining.remove(&claim.approval_id);
+                        reconcile_cas_false(
+                            &mut inner,
+                            claim.approval_id,
+                            claim.resolution.resolved_at_ms,
+                        )
+                    };
+                    if reconciled {
+                        self.broadcast(DaemonMessage::ApprovalResolved {
+                            approval_id: claim.approval_id,
+                            applied: false,
+                            reason: Some(CAS_RECONCILED_REASON.to_owned()),
+                        });
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1528,15 +1691,24 @@ impl ControlPlane {
                         error = %err,
                         "failed to persist approval state transition"
                     );
-                    let mut inner = self.lock_broker();
-                    inner.resolving.remove(&claim.approval_id);
-                    guard.remaining.remove(&claim.approval_id);
+                    let needs_expire = {
+                        let mut inner = self.lock_broker();
+                        inner.resolving.remove(&claim.approval_id);
+                        guard.remaining.remove(&claim.approval_id);
+                        inner.expired_while_resolving.remove(&claim.approval_id)
+                    };
+                    if needs_expire {
+                        self.spawn_expire_cleanup(
+                            claim.approval_id,
+                            "approval expired during failed transition",
+                        );
+                    }
                 }
             }
         }
     }
 
-    async fn sweep_expired_and_persist(&self) {
+    async fn sweep_expired_and_persist(self: &Arc<Self>) {
         let now_ms = now_unix_u64();
         let claims = {
             let mut inner = self.lock_broker();
@@ -1633,21 +1805,22 @@ impl ControlPlane {
             })
             .await?;
 
+        let timeline_event = TimelineEvent::new_redacted(
+            &self.redactor,
+            RawTimelineEvent {
+                event_id: &event_id,
+                pane_id: pane_opt,
+                actor,
+                kind: TimelineEventKind::Hook,
+                title: &hook_name,
+                body: &detail,
+                diff: None,
+                timestamp_ms,
+            },
+        );
         {
             let mut ring = self.lock_timeline();
-            ring.push_redacted(
-                &self.redactor,
-                RawTimelineEvent {
-                    event_id: &event_id,
-                    pane_id: pane_opt,
-                    actor,
-                    kind: TimelineEventKind::Hook,
-                    title: &hook_name,
-                    body: &detail,
-                    diff: None,
-                    timestamp_ms,
-                },
-            );
+            ring.push(timeline_event);
         }
 
         self.broadcast(DaemonMessage::HookEventNotice(HookEventNotice {
@@ -1701,23 +1874,33 @@ impl ControlPlane {
     /// - P2: read-only `mthop` v5 unanswered `needs_reply` asks (`MthopBridge`)
     /// - P3: workspace pending-decisions markdown files (`termoth-adapters::work_state`)
     pub(crate) async fn list_pending_asks(
-        &self,
+        self: &Arc<Self>,
         active_pane_cwds: Vec<PathBuf>,
     ) -> Vec<PendingAskSummary> {
         self.sweep_expired_and_persist().await;
 
-        let mut asks = {
+        let pending_snapshot = {
             let inner = self.lock_broker();
-            inner
-                .state
-                .pending_asks()
-                .into_iter()
-                .filter(|ask| {
-                    ask.approval_id
-                        .is_none_or(|id| !inner.persisting.contains(&id))
-                })
-                .collect::<Vec<_>>()
+            let BrokerInner {
+                state,
+                persisting,
+                resolving,
+                waiters,
+                ..
+            } = &*inner;
+            state.snapshot_pending_where(|entry| {
+                !persisting.contains(&entry.approval_id)
+                    && !resolving.contains(&entry.approval_id)
+                    && waiters
+                        .get(&entry.approval_id)
+                        .is_some_and(|tx| !tx.is_closed())
+            })
         };
+
+        let mut asks: Vec<PendingAskSummary> = pending_snapshot
+            .into_iter()
+            .map(|entry| entry.to_pending_ask_summary(&self.redactor))
+            .collect();
 
         let mthop_snapshot = self.mthop.refresh_snapshot().await;
         asks.extend(mthop_snapshot.pending_asks);
@@ -1758,10 +1941,14 @@ impl ControlPlane {
             .store
             .list_timeline_events(pane_id.map(|id| id.0), bounded)
             .await?;
-        let in_mem = {
+        let in_mem_events = {
             let ring = self.lock_timeline();
-            ring.summaries_with_redactor(&self.redactor, pane_id, bounded)
+            ring.snapshot_cloned(pane_id, bounded)
         };
+        let in_mem: Vec<TimelineEventSummary> = in_mem_events
+            .into_iter()
+            .map(|event| event.to_summary_with_redactor(&self.redactor))
+            .collect();
 
         let mut seen: HashSet<String> = HashSet::with_capacity(stored.len() + in_mem.len());
         let mut merged: Vec<TimelineEventSummary> = Vec::with_capacity(stored.len() + in_mem.len());
@@ -1847,21 +2034,22 @@ impl ControlPlane {
         let safe_body =
             self.redactor
                 .redact_and_sanitize(entry.body, false, MAX_PROTOCOL_TEXT_BYTES);
+        let timeline_event = TimelineEvent::new_redacted(
+            &self.redactor,
+            RawTimelineEvent {
+                event_id: &event_id,
+                pane_id: entry.pane_id,
+                actor: entry.actor,
+                kind: entry.kind,
+                title: &safe_title,
+                body: &safe_body,
+                diff: None,
+                timestamp_ms: entry.timestamp_ms,
+            },
+        );
         {
             let mut ring = self.lock_timeline();
-            ring.push_redacted(
-                &self.redactor,
-                RawTimelineEvent {
-                    event_id: &event_id,
-                    pane_id: entry.pane_id,
-                    actor: entry.actor,
-                    kind: entry.kind,
-                    title: &safe_title,
-                    body: &safe_body,
-                    diff: None,
-                    timestamp_ms: entry.timestamp_ms,
-                },
-            );
+            ring.push(timeline_event);
         }
 
         if let Err(err) = self

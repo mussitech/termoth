@@ -478,6 +478,15 @@ impl TimelineRing {
         out
     }
 
+    /// Snapshots up to `min(limit, MAX_TIMELINE_EVENTS)` most recent matching events as owned
+    /// [`TimelineEvent`] clones in chronological order without running redaction, allowing callers
+    /// to release mutex guards before calling [`TimelineEvent::to_summary_with_redactor`].
+    #[must_use]
+    pub fn snapshot_cloned(&self, pane_id: Option<PaneId>, limit: usize) -> Vec<TimelineEvent> {
+        let clamped = limit.min(MAX_TIMELINE_EVENTS);
+        self.list(pane_id, clamped).into_iter().cloned().collect()
+    }
+
     /// Projects up to `min(limit, MAX_TIMELINE_EVENTS)` most recent matching events into
     /// protocol [`TimelineEventSummary`] records in chronological order.
     #[must_use]
