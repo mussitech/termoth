@@ -326,6 +326,7 @@ impl WorkspaceView {
         &mut self,
         pane_id: PaneId,
         event: &TerminalCanvasEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -352,6 +353,9 @@ impl WorkspaceView {
                     if prev_summary != (self.find_bar.active_index, self.find_bar.total_matches) {
                         cx.notify();
                     }
+                }
+                if self.find_bar.open || self.palette.open {
+                    self.sync_focus(window, cx);
                 }
             }
             TerminalCanvasEvent::OpenHyperlink(uri) => {
@@ -415,7 +419,7 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
                 self.reset_connection_tracking();
-                self.sync_existing_panes(existing_panes, cx);
+                self.sync_existing_panes(existing_panes, window, cx);
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
@@ -427,7 +431,7 @@ impl WorkspaceView {
                 self.reset_connection_tracking();
             }
             DaemonUiEvent::PaneList { panes } => {
-                self.sync_existing_panes(panes, cx);
+                self.sync_existing_panes(panes, window, cx);
             }
             DaemonUiEvent::PaneSpawned {
                 pane_id,
@@ -450,31 +454,43 @@ impl WorkspaceView {
                 let cols = attached.frame.cols.max(1);
                 let rows = attached.frame.rows.max(1);
                 let status = attached.summary.status;
-                let canvas_to_update =
-                    if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, cx) {
-                        if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
+                let (canvas_to_update, needs_kitty_resync, is_stale_seq) =
+                    if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx) {
+                        let canvas = entry.canvas.clone();
+                        let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
+                        let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
+                        if stale_seq && !needs_resync {
                             return;
                         }
-                        entry.status = status;
-                        entry.title = attached.summary.title.clone();
-                        entry.cwd = attached.summary.cwd.clone();
-                        entry.last_applied_seq = Some(seq);
-                        Some(entry.canvas.clone())
+                        if !stale_seq {
+                            entry.status = status;
+                            entry.title = attached.summary.title.clone();
+                            entry.cwd = attached.summary.cwd.clone();
+                            entry.last_applied_seq = Some(seq);
+                        }
+                        (Some(canvas), needs_resync, stale_seq)
                     } else {
-                        None
+                        (None, false, false)
                     };
                 if let Some(canvas) = canvas_to_update {
                     canvas.update(cx, |canvas, cx| {
-                        if let Err(err) =
-                            canvas.apply_delta_with_modes(&attached.frame, attached.key_mode, cx)
-                        {
-                            tracing::debug!(
-                                %pane_id,
-                                error = %err,
-                                "failed to apply initial viewport snapshot"
-                            );
+                        if !is_stale_seq {
+                            if let Err(err) = canvas.apply_delta_with_modes(
+                                &attached.frame,
+                                attached.key_mode,
+                                cx,
+                            ) {
+                                tracing::debug!(
+                                    %pane_id,
+                                    error = %err,
+                                    "failed to apply initial viewport snapshot"
+                                );
+                            }
+                            canvas.set_pane_status(status, cx);
                         }
-                        canvas.set_pane_status(status, cx);
+                        if needs_kitty_resync {
+                            canvas.apply_kitty_resync(&attached.frame.kitty, cx);
+                        }
                     });
                 }
                 if let Some(cwd) = attached.summary.cwd.as_deref() {
@@ -567,7 +583,12 @@ impl WorkspaceView {
         }
     }
 
-    fn sync_existing_panes(&mut self, existing: Vec<PaneSummary>, cx: &mut Context<Self>) {
+    fn sync_existing_panes(
+        &mut self,
+        existing: Vec<PaneSummary>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if existing.is_empty() {
             if self.workspace.projects().is_empty() {
                 self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial, cx);
@@ -581,15 +602,15 @@ impl WorkspaceView {
             let cols = summary.size.cols.max(1);
             let rows = summary.size.rows.max(1);
             let status = summary.status;
-            let target_canvas = if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, cx)
-            {
-                entry.status = status;
-                entry.title = summary.title.clone();
-                entry.cwd = summary.cwd.clone();
-                Some(entry.canvas.clone())
-            } else {
-                None
-            };
+            let target_canvas =
+                if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx) {
+                    entry.status = status;
+                    entry.title = summary.title.clone();
+                    entry.cwd = summary.cwd.clone();
+                    Some(entry.canvas.clone())
+                } else {
+                    None
+                };
             if let Some(canvas) = target_canvas {
                 canvas.update(cx, |canvas, cx| canvas.set_pane_status(status, cx));
             }
@@ -652,6 +673,7 @@ impl WorkspaceView {
         pane_id: PaneId,
         cols: u16,
         rows: u16,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<&mut PaneEntry> {
         let initial_font_size = self.font_size;
@@ -672,9 +694,10 @@ impl WorkspaceView {
                     canvas.set_font_size(initial_font_size, cx);
                     canvas
                 });
-                let canvas_sub = cx.subscribe(&canvas, move |view, _canvas, event, cx| {
-                    view.handle_canvas_event(pane_id, event, cx);
-                });
+                let canvas_sub =
+                    cx.subscribe_in(&canvas, window, move |view, _canvas, event, window, cx| {
+                        view.handle_canvas_event(pane_id, event, window, cx);
+                    });
                 Some(slot.insert(PaneEntry {
                     canvas,
                     _canvas_sub: canvas_sub,
@@ -699,7 +722,7 @@ impl WorkspaceView {
         let prev_pane = self.workspace.active_pane();
         let cols = initial_size.cols.max(1);
         let rows = initial_size.rows.max(1);
-        let _ = self.ensure_pane_entry(pane_id, cols, rows, cx);
+        let _ = self.ensure_pane_entry(pane_id, cols, rows, window, cx);
 
         match purpose {
             SpawnPurpose::Initial => {
@@ -1177,9 +1200,8 @@ impl WorkspaceView {
         let hidden_canvases: Vec<Entity<TerminalCanvas>> = self
             .panes
             .iter()
-            .filter_map(|(&pane_id, entry)| {
-                (!visible.contains(&pane_id)).then(|| entry.canvas.clone())
-            })
+            .filter(|&(&pane_id, _)| !visible.contains(&pane_id))
+            .map(|(_, entry)| entry.canvas.clone())
             .collect();
         for canvas in hidden_canvases {
             if let Some(win) = window.as_deref_mut() {
@@ -1564,7 +1586,6 @@ impl WorkspaceView {
                     self.close_find_bar(window, cx);
                     cx.stop_propagation();
                     cx.notify();
-                    return;
                 }
                 "enter" => {
                     if mods.shift {
@@ -1574,7 +1595,6 @@ impl WorkspaceView {
                     }
                     cx.stop_propagation();
                     cx.notify();
-                    return;
                 }
                 "backspace" => {
                     if self.find_bar.pop_char() {
@@ -1582,7 +1602,6 @@ impl WorkspaceView {
                     }
                     cx.stop_propagation();
                     cx.notify();
-                    return;
                 }
                 _ => {
                     if !mods.control
@@ -1598,7 +1617,6 @@ impl WorkspaceView {
                     if !ks.is_modifier_key() {
                         cx.stop_propagation();
                     }
-                    return;
                 }
             }
         }
@@ -2116,6 +2134,14 @@ impl Render for WorkspaceView {
         // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar.
         if self.find_bar.open {
             let find_actions = FindBarActions {
+                on_focus: {
+                    let view = view.clone();
+                    Arc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.sync_focus(window, cx);
+                        });
+                    })
+                },
                 on_toggle_case: {
                     let view = view.clone();
                     Arc::new(move |window, cx| {

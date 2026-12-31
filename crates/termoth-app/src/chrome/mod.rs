@@ -5,11 +5,12 @@ pub mod sidebar;
 pub mod split_view;
 pub mod titlebar;
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use gpui::{App, Div, FontWeight, ParentElement, SharedString, Styled, Window, div, px};
 use termoth_protocol::PaneStatus;
-use termoth_redact::Redactor;
+use termoth_redact::{Redactor, sha256_prefix4};
 use termoth_theme::CursorState;
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
@@ -243,14 +244,15 @@ pub fn is_disallowed_ui_char(ch: char) -> bool {
     ch.is_control() || is_unsafe_unicode_format_char(ch)
 }
 
-/// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`] both
-/// before and after collapsing whitespace control characters (`\n`/`\r`/`\t`), and caps output
-/// length on a UTF-8 char boundary at `max_chars`.
+/// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`] over
+/// both the pre-collapsed text and the single-line collapsed text (merging mapped finding spans
+/// so secrets split before or after their minimum match length can never leak a tail), and caps
+/// output length on a UTF-8 char boundary at `max_chars`.
 #[must_use]
 pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -> String {
     // 1. Strip Bidi/zero-width/line-separator and non-whitespace C0/C1 controls BEFORE redaction
     // so attackers cannot split secret tokens with invisible characters, while retaining
-    // `\n`/`\r`/`\t` during the first redaction pass so multiline/PEM secrets still match.
+    // `\n`/`\r`/`\t` for the pre-collapsed pass so `\b`-delimited and multiline PEM secrets match.
     let pre_cleaned: String = raw
         .chars()
         .filter(|&ch| {
@@ -259,26 +261,98 @@ pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -
         })
         .collect();
 
-    // 2. First redaction pass (catches multiline/PEM and ordinary secrets).
-    let first_pass = redactor.redact(&pre_cleaned);
+    // 2. Build `collapsed` directly from `pre_cleaned` (never from a redacted intermediate string)
+    // by stripping all disallowed single-line chars while recording an exact byte-offset map from
+    // `pre_cleaned` into `collapsed`.
+    let mut collapsed = String::with_capacity(pre_cleaned.len());
+    let mut pre_to_collapsed = vec![0usize; pre_cleaned.len() + 1];
+    for (byte_idx, ch) in pre_cleaned.char_indices() {
+        let mapped_start = collapsed.len();
+        let ch_len = ch.len_utf8();
+        if !is_disallowed_ui_char(ch) {
+            collapsed.push(ch);
+        }
+        if let Some(slots) = pre_to_collapsed.get_mut(byte_idx..byte_idx + ch_len) {
+            slots.fill(mapped_start);
+        }
+    }
+    if let Some(last) = pre_to_collapsed.last_mut() {
+        *last = collapsed.len();
+    }
 
-    // 3. Strip remaining control/disallowed characters (`\n`, `\r`, `\t`, etc.).
-    let single_line: String = first_pass
-        .chars()
-        .filter(|&ch| !is_disallowed_ui_char(ch))
-        .collect();
+    // 3. Detect secret spans on BOTH `pre_cleaned` (catches `\b`-delimited `foo\nghp_...` and
+    // multiline PEM) and `collapsed` (catches variable-length secrets split anywhere by
+    // `\t`/`\r`/`\n`, before OR after their minimum match length).
+    let report_pre = redactor.redact_with_report(&pre_cleaned);
+    let report_collapsed = redactor.redact_with_report(&collapsed);
 
-    // 4. Second redaction pass AFTER collapsing `\n`/`\r`/`\t` so secrets split across
-    // whitespace control characters (e.g. `ghp_\t...`, `AKIA\r...`, `API_KEY=su\nper...`)
-    // can never be reassembled into unredacted credentials.
-    let second_pass = redactor.redact(&single_line);
+    let max_collapsed = collapsed.len();
+    let mut intervals: Vec<(usize, usize, String)> =
+        Vec::with_capacity(report_pre.findings.len() + report_collapsed.findings.len());
+    for finding in report_pre.findings {
+        let Some(&mapped_start) = pre_to_collapsed.get(finding.byte_range.start) else {
+            continue;
+        };
+        let Some(&mapped_end) = pre_to_collapsed.get(finding.byte_range.end) else {
+            continue;
+        };
+        let start = mapped_start.min(max_collapsed);
+        let end = mapped_end.min(max_collapsed);
+        if start < end {
+            intervals.push((start, end, finding.kind));
+        }
+    }
+    for finding in report_collapsed.findings {
+        let start = finding.byte_range.start.min(max_collapsed);
+        let end = finding.byte_range.end.min(max_collapsed);
+        if start < end {
+            intervals.push((start, end, finding.kind));
+        }
+    }
+
+    if intervals.is_empty() {
+        return collapsed.chars().take(max_chars).collect();
+    }
+
+    // 4. Sort and merge overlapping or adjacent intervals on `collapsed`, then replace each
+    // merged secret span with `[REDACTED:<kind>:<4hex>]` without retaining raw secret bytes.
+    intervals.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
+    let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(intervals.len());
+    for (start, end, kind) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end, kind));
+        }
+    }
+
+    let mut redacted = String::with_capacity(collapsed.len());
+    let mut cursor = 0usize;
+    for (start, end, kind) in merged {
+        if start < cursor || end > collapsed.len() || start >= end {
+            continue;
+        }
+        if let Some(prefix) = collapsed.get(cursor..start) {
+            redacted.push_str(prefix);
+        }
+        if let Some(secret_slice) = collapsed.get(start..end) {
+            let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
+            redacted.push_str("[REDACTED:");
+            redacted.push_str(&kind);
+            redacted.push(':');
+            redacted.push_str(&hash_prefix);
+            redacted.push(']');
+        }
+        cursor = end;
+    }
+    if let Some(tail) = collapsed.get(cursor..) {
+        redacted.push_str(tail);
+    }
 
     // 5. Cap output length cleanly on a UTF-8 char boundary.
-    second_pass
-        .chars()
-        .filter(|&ch| !is_disallowed_ui_char(ch))
-        .take(max_chars)
-        .collect()
+    redacted.chars().take(max_chars).collect()
 }
 
 /// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
@@ -353,6 +427,48 @@ mod tests {
         assert!(!nl_sanitized.contains("superSecretValue42"));
         assert!(nl_sanitized.contains("[REDACTED:"));
         assert!(!nl_sanitized.chars().any(is_disallowed_ui_char));
+
+        // Variable-length secrets split AFTER minimum match length must leave zero unredacted tail.
+        let gh_tail_split = concat!("ghp", "_", "0123456789abcdefghij", "\t", "0123456789abcdef");
+        let gh_tail_sanitized =
+            sanitize_display_text(&redactor, gh_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!gh_tail_sanitized.contains("0123456789abcdef"));
+        assert!(gh_tail_sanitized.contains("[REDACTED:"));
+
+        let bearer_tail_split =
+            concat!("Authorization: Bearer ", "01234567", "\n", "SUPERSECRET999");
+        let bearer_sanitized =
+            sanitize_display_text(&redactor, bearer_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_sanitized.contains("SUPERSECRET999"));
+        assert!(!bearer_sanitized.contains("01234567"));
+        assert!(bearer_sanitized.contains("[REDACTED:"));
+
+        let anthropic_tail_split = concat!(
+            "sk-",
+            "ant-",
+            "api03-",
+            "01234567890123",
+            "\r",
+            "LEAKEDTAIL"
+        );
+        let anthropic_sanitized =
+            sanitize_display_text(&redactor, anthropic_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!anthropic_sanitized.contains("LEAKEDTAIL"));
+        assert!(!anthropic_sanitized.contains("01234567890123"));
+        assert!(anthropic_sanitized.contains("[REDACTED:"));
+
+        // `\b`-delimited secret after a newline still redacts cleanly while keeping preceding text.
+        let newline_delimited = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "0123456789abcdef"
+        );
+        let newline_sanitized =
+            sanitize_display_text(&redactor, newline_delimited, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(newline_sanitized.starts_with("foo[REDACTED:"));
+        assert!(!newline_sanitized.contains(token));
 
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);

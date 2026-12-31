@@ -19,7 +19,7 @@ use termoth_protocol::{PaneId, PaneStatus, TerminalSize};
 use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
-    KeyEventInput, KeyModeState, KeyMods, KittyPlacement, RenderFrameDelta,
+    KeyEventInput, KeyModeState, KeyMods, KittyDelta, KittyPlacement, RenderFrameDelta,
     UnderlineStyle as VtUnderlineStyle,
 };
 
@@ -413,6 +413,14 @@ impl TerminalCanvas {
                 let _ = window.drop_image(entry.image);
             }
         }
+        cx.notify();
+    }
+
+    /// Applies a full Kitty graphics resync snapshot (e.g. after [`Self::evict_images`] /
+    /// [`Self::evict_images_with_window`] when returning to a previously hidden tab), restoring
+    /// cached images and clearing `viewport().needs_kitty_resync()`.
+    pub fn apply_kitty_resync(&mut self, kitty: &KittyDelta, cx: &mut Context<Self>) {
+        self.viewport.apply_kitty_resync(kitty);
         cx.notify();
     }
 

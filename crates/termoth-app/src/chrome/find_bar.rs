@@ -101,6 +101,7 @@ impl FindState {
 
 /// Callbacks wired from the floating find bar into `WorkspaceView`.
 pub struct FindBarActions {
+    pub on_focus: UiAction,
     pub on_toggle_case: UiAction,
     pub on_prev: UiAction,
     pub on_next: UiAction,
@@ -124,6 +125,7 @@ pub fn render_find_bar(
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
+    let on_focus = Arc::clone(&actions.on_focus);
     let on_case = Arc::clone(&actions.on_toggle_case);
     let on_prev = Arc::clone(&actions.on_prev);
     let on_next = Arc::clone(&actions.on_next);
@@ -264,8 +266,9 @@ pub fn render_find_bar(
         .border_color(theme.colors.linha)
         .rounded(theme.geometry.radius_control)
         .shadow(theme.chrome_shadows())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
+            on_focus(window, cx);
         })
         .child(query_box)
         .child(counter)
