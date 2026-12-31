@@ -125,3 +125,22 @@ The `26px` status footer hosts a right-aligned `tabular-nums` CPU/RAM telemetry 
 - **Tabs (intra- and cross-workspace):** Tabs drag within a workspace or across workspace cards (`reorder_tab`). Moving the final tab out of a source workspace keeps the customized workspace card alive; moving the active tab shifts workspace focus to the destination card and tab.
 - **Pinned-first invariant:** Pinned tabs remain strictly contiguous at indices `0..pinned_count` within their workspace (`toggle_pin_tab`). Pinning moves a tab to the end of the pinned range; unpinning moves it to the start of the unpinned range; drag drops clamp pinned tabs to `0..=pinned_count` and unpinned tabs to `pinned_count..=len`.
 - **Split panes:** Dragging one split pane header onto another atomically swaps leaf positions (`swap_panes`), clearing zoom if an affected pane was zoomed. Creating or closing splits clears stale zoom state automatically.
+
+## 13. Brand Icon & Cross-Platform OS Identity
+
+Termoth ships a unified vector brand mark (`assets/icons/termoth-icon.svg`) and cross-platform desktop metadata:
+
+- **Icon geometry (`1024×1024` master):** An `824×824` centered continuous-curvature squircle (`~10%` outer margin matching macOS Dock proportions) filled with a deep obsidian-to-charcoal vertical tonal surface (`#202225` -> `#121315` `noite`), a `linha` (`#3a3d3e`) inner hairline border, and a restrained `papel` (`#f2f5ef`) top-rim specular highlight. Centered inside the plate sits a sculpted folded-wing terminal chevron (`>`) in `papel` (`#f2f5ef`) and shaded `texto` (`#c9cec5`), paired with Termoth's signature `luz` (`#8fcf7d` -> `asa` `#73af62`) living cursor vertical block pill.
+- **Verified icon deliverables:** `assets/icons/termoth-icon.svg`, `assets/icons/termoth-{1024,512,256,128,64,32,16}.png`, `assets/icons/Termoth.icns` (macOS iconset), and `assets/icons/termoth.ico` (PNG-encoded `16..256` Windows ICO), all checksummed in `assets/icons/SHA256SUMS` (`cargo xtask verify-icons`).
+- **macOS `.app` bundle layout (`cargo xtask bundle-macos`):**
+  - `Contents/MacOS/Termoth` — GUI desktop binary (`termoth-app`, `CFBundleExecutable = Termoth`, `0o755`).
+  - `Contents/MacOS/termothd` — sibling persistent daemon binary (`0o755`, co-located next to `Termoth` for sibling discovery).
+  - `Contents/Resources/bin/termoth` — control CLI binary (`0o755`, separated from `Contents/MacOS/` so case-insensitive filesystems never collide with `Termoth`).
+  - `Contents/Resources/Termoth.icns`, `Contents/Info.plist`, and `Contents/PkgInfo` (`0o644`).
+- **OS identifiers & display names:**
+
+| Platform | Metadata File | Bundle / App ID | Display Name | Executable / Icon |
+| --- | --- | --- | --- | --- |
+| macOS | `assets/macos/Info.plist` | `tech.mussi.termoth` | `Termoth` | `Contents/MacOS/Termoth` (`Termoth.icns`, bundled via `cargo xtask bundle-macos`; native `Termoth` menu bar) |
+| Linux | `assets/linux/tech.mussi.termoth.desktop` | `tech.mussi.termoth` (`StartupWMClass` / `WindowOptions.app_id`) | `Termoth` | `termoth-app` (`Icon=tech.mussi.termoth`) |
+| Windows | `assets/windows/termoth.rc` | `Termoth` (`ProductName`) | `Termoth` | `termoth-app.exe` (`IDI_ICON1` -> `termoth.ico`) |

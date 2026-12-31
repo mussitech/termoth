@@ -4,21 +4,101 @@ use std::process::ExitCode;
 
 #[cfg(not(target_os = "macos"))]
 use gpui::WindowDecorations;
-#[cfg(target_os = "macos")]
-use gpui::point;
 use gpui::{
-    App, AppContext as _, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    px, size,
+    App, AppContext as _, Menu, MenuItem, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, px, size,
 };
+#[cfg(target_os = "macos")]
+use gpui::{KeyBinding, SystemMenuType, point};
 use termoth_app::runtime::TokioRuntimeGlobal;
 use termoth_app::workspace_view::WorkspaceView;
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
 
+const APP_ID: &str = "tech.mussi.termoth";
+const APP_NAME: &str = "Termoth";
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1220.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 780.0;
 const MIN_WINDOW_WIDTH_PX: f32 = 640.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 420.0;
+
+macro_rules! define_app_action {
+    ($name:ident, $action_name:literal) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct $name;
+
+        impl gpui::Action for $name {
+            fn boxed_clone(&self) -> Box<dyn gpui::Action> {
+                Box::new(*self)
+            }
+
+            fn partial_eq(&self, action: &dyn gpui::Action) -> bool {
+                action
+                    .as_any()
+                    .downcast_ref::<Self>()
+                    .is_some_and(|other| self == other)
+            }
+
+            fn name(&self) -> &'static str {
+                $action_name
+            }
+
+            fn name_for_type() -> &'static str
+            where
+                Self: Sized,
+            {
+                $action_name
+            }
+
+            fn build(
+                _value: gpui::private::serde_json::Value,
+            ) -> gpui::Result<Box<dyn gpui::Action>>
+            where
+                Self: Sized,
+            {
+                Ok(Box::new(Self))
+            }
+        }
+    };
+}
+
+define_app_action!(Quit, "termoth::Quit");
+#[cfg(target_os = "macos")]
+define_app_action!(Hide, "termoth::Hide");
+#[cfg(target_os = "macos")]
+define_app_action!(HideOthers, "termoth::HideOthers");
+#[cfg(target_os = "macos")]
+define_app_action!(ShowAll, "termoth::ShowAll");
+
+fn configure_app_menus(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+
+    #[cfg(target_os = "macos")]
+    {
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+        ]);
+        cx.set_menus([Menu::new(APP_NAME).items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Termoth", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Termoth", Quit),
+        ])]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.set_menus([Menu::new(APP_NAME).items([MenuItem::action("Quit Termoth", Quit)])]);
+    }
+}
 
 fn build_window_options(cx: &App) -> WindowOptions {
     let bounds = WindowBounds::centered(
@@ -30,7 +110,7 @@ fn build_window_options(cx: &App) -> WindowOptions {
     #[cfg(target_os = "macos")]
     let (titlebar, window_decorations) = (
         Some(TitlebarOptions {
-            title: Some("Termoth".into()),
+            title: Some(APP_NAME.into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.0), px(14.0))),
         }),
@@ -40,7 +120,7 @@ fn build_window_options(cx: &App) -> WindowOptions {
     #[cfg(not(target_os = "macos"))]
     let (titlebar, window_decorations) = (
         Some(TitlebarOptions {
-            title: Some("Termoth".into()),
+            title: Some(APP_NAME.into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),
@@ -54,7 +134,7 @@ fn build_window_options(cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Opaque,
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
         window_decorations,
-        app_id: Some("termoth".to_owned()),
+        app_id: Some(APP_ID.to_owned()),
         ..WindowOptions::default()
     }
 }
@@ -77,6 +157,7 @@ fn main() -> ExitCode {
 
         cx.set_global(TermothTheme::dark());
         cx.set_global(tokio_global);
+        configure_app_menus(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
