@@ -10,6 +10,7 @@ members = [
     "crates/termoth-pty",
     "crates/termoth-git",
     "crates/termoth-monitor",
+    "crates/termoth-adapters",
     "crates/termoth-daemon",
     "crates/termoth-cli",
     "crates/termoth-ui",

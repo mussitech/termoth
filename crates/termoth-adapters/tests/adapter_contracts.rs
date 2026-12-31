@@ -1,0 +1,771 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::Connection;
+use serde_json::json;
+use termoth_adapters::{
+    AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
+    ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
+    MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
+    load_packs_from_dir, load_workflow_pack_file, parse_workflow_pack, read_decisions_file,
+    read_work_state_file,
+};
+use termoth_protocol::{
+    ApprovalRiskLevel, MthopPeerStatus, PendingAskPriority, PendingAskSource, TimelineActor,
+    TimelineDiffOrigin,
+};
+use termoth_redact::Redactor;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "termoth-adapters-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Exact `mthop@0.1.7` (`user_version = 5`) DDL migrations.
+const MTHOP_V5_DDL: &str = r#"
+CREATE TABLE sessions (
+    name TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    listener_pid INTEGER
+) STRICT;
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    delivered_at INTEGER
+) STRICT;
+CREATE INDEX messages_pending ON messages (recipient) WHERE delivered_at IS NULL;
+CREATE INDEX messages_sent ON messages (sent_at);
+
+ALTER TABLE messages ADD COLUMN needs_reply INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN reply_to INTEGER;
+
+ALTER TABLE sessions ADD COLUMN agent TEXT;
+ALTER TABLE sessions ADD COLUMN conversation TEXT;
+ALTER TABLE sessions ADD COLUMN transcript TEXT;
+ALTER TABLE messages ADD COLUMN reply_by INTEGER;
+CREATE INDEX messages_questions ON messages (sender) WHERE reply_by IS NOT NULL;
+CREATE INDEX messages_replies ON messages (reply_to) WHERE reply_to IS NOT NULL;
+
+ALTER TABLE sessions ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN last_text TEXT;
+
+ALTER TABLE sessions ADD COLUMN limit_text TEXT;
+PRAGMA user_version = 5;
+"#;
+
+#[test]
+fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("mthop")?;
+    let db_path = tmp.path().join("bus.db");
+    let redactor = Redactor::new()?;
+
+    // Build synthetic token dynamically so no scanner confuses fixture data with live credentials.
+    let synthetic_gh = ["gh", "p_", "0123456789abcdefghij0123456789abcdef"].concat();
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(MTHOP_V5_DDL)?;
+
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "alpha",
+                "acct-a",
+                "/workspace/a",
+                1001_i64,
+                Some(1002_i64),
+                Some("claude"),
+                1_767_158_400_000_i64,
+                Option::<String>::None
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "beta",
+                "acct-b",
+                "/workspace/b",
+                1003_i64,
+                Option::<i64>::None,
+                Some("codex"),
+                1_767_158_450_000_i64,
+                Option::<String>::None
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "gamma",
+                "acct-c",
+                "/workspace/c",
+                1004_i64,
+                Option::<i64>::None,
+                Some("claude"),
+                1_767_158_460_000_i64,
+                Some("Usage limit reached")
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "delta",
+                "acct-d",
+                "/workspace/d",
+                0_i64,
+                Option::<i64>::None,
+                Some("agy"),
+                1_767_158_410_000_i64,
+                Option::<String>::None
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "epsilon",
+                "acct-e",
+                "/workspace/e",
+                1005_i64,
+                Option::<i64>::None,
+                Some("codex"),
+                0_i64,
+                Option::<String>::None
+            ],
+        )?;
+        // Forgotten and reserved rows must be skipped cleanly.
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "old-peer (forgotten)",
+                "acct-z",
+                "/workspace/z",
+                0_i64,
+                Option::<i64>::None,
+                Option::<String>::None,
+                0_i64,
+                Option::<String>::None
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "cli",
+                "acct-cli",
+                "/workspace",
+                1006_i64,
+                Option::<i64>::None,
+                Option::<String>::None,
+                1_767_158_400_000_i64,
+                Option::<String>::None
+            ],
+        )?;
+
+        // Open unanswered needs_reply=1 message carrying a synthetic secret (overdue at now_ms).
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL, ?6)",
+            rusqlite::params![
+                "alpha",
+                "beta",
+                format!("Please review token={synthetic_gh} before merge"),
+                1_767_158_480_000_i64,
+                Option::<i64>::None,
+                Some(1_767_158_500_000_i64)
+            ],
+        )?;
+        // Answered question: must NOT show up as an open P2Reply ask.
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('beta', 'alpha', 'Ready to release?', 1767158470000, 1767158471000, 1, NULL, 1767158900000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', 'beta', 'Yes, approved.', 1767158475000, 1767158476000, 0, 2, NULL)",
+            [],
+        )?;
+        // Undelivered regular message without needs_reply.
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', 'gamma', 'FYI update', 1767158490000, NULL, 0, NULL, NULL)",
+            [],
+        )?;
+    }
+
+    let bytes_before = fs::read(&db_path)?;
+    let mtime_before = fs::metadata(&db_path)?.modified()?;
+
+    let bridge = MthopBridge::open(&db_path)?;
+    assert_eq!(bridge.schema_version()?, MTHOP_SCHEMA_VERSION);
+    let bridge_dbg = format!("{bridge:?}");
+    assert!(!bridge_dbg.contains("bus.db"));
+
+    let snapshot = bridge.snapshot(1_767_158_600_000, &redactor)?;
+    assert_eq!(snapshot.peers.len(), 5);
+
+    let find_peer = |name: &str| {
+        snapshot
+            .peers
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("missing peer {name}"))
+    };
+
+    let alpha = find_peer("alpha")?;
+    assert_eq!(alpha.status, MthopPeerStatus::Listening);
+    assert_eq!(alpha.pending_messages, 0);
+    assert_eq!(alpha.needs_reply_count, 0);
+
+    let beta = find_peer("beta")?;
+    assert_eq!(beta.status, MthopPeerStatus::Online);
+    assert_eq!(beta.pending_messages, 1);
+    assert_eq!(beta.needs_reply_count, 1);
+
+    let gamma = find_peer("gamma")?;
+    assert_eq!(gamma.status, MthopPeerStatus::Limited);
+    assert_eq!(gamma.pending_messages, 1);
+    assert_eq!(gamma.needs_reply_count, 0);
+
+    let delta = find_peer("delta")?;
+    assert_eq!(delta.status, MthopPeerStatus::Offline);
+
+    let epsilon = find_peer("epsilon")?;
+    assert_eq!(epsilon.status, MthopPeerStatus::Offline);
+
+    // Caller-supplied liveness predicate marks dead PIDs offline.
+    let liveness_snap =
+        bridge.snapshot_with_liveness(1_767_158_600_000, &redactor, |pid| pid != 1003)?;
+    let beta_dead = liveness_snap
+        .peers
+        .iter()
+        .find(|p| p.name == "beta")
+        .ok_or("missing beta peer")?;
+    assert_eq!(beta_dead.status, MthopPeerStatus::Offline);
+
+    // Unanswered needs_reply=1 projected as P2Reply / MthopMessage with redaction.
+    assert_eq!(snapshot.pending_asks.len(), 1);
+    let ask = snapshot
+        .pending_asks
+        .first()
+        .ok_or("expected one pending ask")?;
+    assert_eq!(ask.ask_id, "mthop-msg-1");
+    assert_eq!(ask.priority, PendingAskPriority::P2Reply);
+    assert_eq!(ask.source, PendingAskSource::MthopMessage);
+    assert_eq!(ask.risk_level, ApprovalRiskLevel::Elevated);
+    assert!(ask.detail.contains("[REDACTED:"));
+    assert!(!ask.detail.contains(&synthetic_gh));
+
+    let snap_dbg = format!("{snapshot:?}");
+    let ask_dbg = format!("{ask:?}");
+    assert!(!snap_dbg.contains(&synthetic_gh));
+    assert!(!ask_dbg.contains(&synthetic_gh));
+    assert!(!ask_dbg.contains("Please review"));
+
+    drop(bridge);
+
+    // Zero-breakage proof: exact file bytes, mtime, and PRAGMA user_version are untouched.
+    assert_eq!(fs::read(&db_path)?, bytes_before);
+    assert_eq!(fs::metadata(&db_path)?.modified()?, mtime_before);
+    let verify_conn = Connection::open(&db_path)?;
+    let version_after: i32 = verify_conn.pragma_query_one(None, "user_version")?;
+    assert_eq!(version_after, 5);
+    drop(verify_conn);
+
+    // WAL watcher starts and drops cleanly without leaking threads or handles.
+    let (watcher, _rx) = MthopWalWatcher::watch(&db_path)?;
+    let watcher_dbg = format!("{watcher:?}");
+    assert!(!watcher_dbg.contains("bus.db"));
+    drop(watcher);
+
+    // Relative paths rejected fail-closed.
+    assert!(matches!(
+        MthopBridge::open(Path::new("relative/bus.db")),
+        Err(AdapterError::UnsafePath { .. })
+    ));
+
+    // Newer (v6) and older (v4) schema versions fail cleanly with UnsupportedSchemaVersion and zero writes.
+    for (label, version) in [("v6", 6_i32), ("v4", 4_i32)] {
+        let other_path = tmp.path().join(format!("bus-{label}.db"));
+        {
+            let conn = Connection::open(&other_path)?;
+            conn.pragma_update(None, "user_version", version)?;
+        }
+        let other_bytes_before = fs::read(&other_path)?;
+        let other_mtime_before = fs::metadata(&other_path)?.modified()?;
+
+        let err = MthopBridge::open(&other_path);
+        assert!(matches!(
+            err,
+            Err(AdapterError::UnsupportedSchemaVersion { found, expected: 5 }) if found == version
+        ));
+        assert_eq!(fs::read(&other_path)?, other_bytes_before);
+        assert_eq!(fs::metadata(&other_path)?.modified()?, other_mtime_before);
+    }
+
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("bus-link.db");
+        std::os::unix::fs::symlink(&db_path, &link_path)?;
+        assert!(matches!(
+            MthopBridge::open(&link_path),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(), Box<dyn Error>> {
+    let redactor = Redactor::new()?;
+    let aws_secret = ["AK", "IA", "0123456789ABCDEF"].concat();
+    let anthropic_secret = ["sk-", "ant-", "api03-abcdefghijklmnopqrstuvwx"].concat();
+    let bearer_secret = "opaqueAdapterBearerSecret99";
+
+    // 1. ClaudeAdapter (FullHooks).
+    let claude = ClaudeAdapter;
+    assert_eq!(claude.kind(), AgentKind::Claude);
+    assert_eq!(claude.capabilities(), AdapterSignalCapability::FullHooks);
+
+    let claude_tool_line = serde_json::to_string(&json!({
+        "type": "assistant",
+        "uuid": "rec-claude-1",
+        "timestamp": "2026-12-31T17:44:49.250Z",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "name": "Edit",
+                    "input": {
+                        "file_path": "/workspace/src/main.rs",
+                        "description": format!("Apply fix using {aws_secret}")
+                    }
+                }
+            ]
+        }
+    }))?;
+    let rec = claude
+        .parse_jsonl_line(&claude_tool_line, &redactor)
+        .ok_or("expected Claude tool_use record")?;
+    assert_eq!(rec.actor, TimelineActor::Claude);
+    assert_eq!(rec.kind, "tool_use");
+    assert_eq!(rec.tool_name.as_deref(), Some("Edit"));
+    assert_eq!(rec.file_path.as_deref(), Some("/workspace/src/main.rs"));
+    assert_eq!(rec.diff_origin, Some(TimelineDiffOrigin::ToolExact));
+    assert!(rec.timestamp_ms > 1_700_000_000_000);
+    assert!(rec.summary.contains("[REDACTED:aws_key:"));
+    assert!(!rec.summary.contains(&aws_secret));
+    let rec_dbg = format!("{rec:?}");
+    assert!(!rec_dbg.contains(&aws_secret));
+    assert!(!rec_dbg.contains("/workspace/src/main.rs"));
+
+    let claude_sidechain = serde_json::to_string(&json!({
+        "type": "assistant",
+        "isSidechain": true,
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{ "type": "text", "text": format!("Subagent key {anthropic_secret}") }]
+        }
+    }))?;
+    let sub_rec = claude
+        .parse_jsonl_line(&claude_sidechain, &redactor)
+        .ok_or("expected Claude sidechain record")?;
+    assert_eq!(sub_rec.actor, TimelineActor::Subagent);
+    assert!(sub_rec.summary.contains("[REDACTED:anthropic_key:"));
+    assert!(!sub_rec.summary.contains(&anthropic_secret));
+
+    let claude_hook = claude.parse_hook_json(
+        &json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": format!("curl -H 'Authorization: Bearer {bearer_secret}' https://example.com")
+            }
+        }),
+        &redactor,
+    )?;
+    assert_eq!(claude_hook.agent_kind, "claude");
+    assert_eq!(claude_hook.hook_event, "PermissionRequest");
+    assert_eq!(claude_hook.tool_name.as_deref(), Some("Bash"));
+    assert!(claude_hook.requires_approval);
+    assert!(
+        claude_hook
+            .command_or_input
+            .contains("[REDACTED:bearer_token:")
+    );
+    assert!(!claude_hook.command_or_input.contains(bearer_secret));
+    assert!(!claude_hook.summary.contains(bearer_secret));
+    let hook_dbg = format!("{claude_hook:?}");
+    assert!(!hook_dbg.contains(bearer_secret));
+    assert!(!hook_dbg.contains("curl"));
+
+    // Malformed & oversized JSONL lines never panic and return None.
+    assert!(
+        claude
+            .parse_jsonl_line("{not valid json", &redactor)
+            .is_none()
+    );
+    assert!(claude.parse_jsonl_line("", &redactor).is_none());
+    let oversized = "x".repeat(MAX_JSONL_LINE_BYTES + 16);
+    assert!(claude.parse_jsonl_line(&oversized, &redactor).is_none());
+    assert!(matches!(
+        claude.parse_hook_json(&json!("not-an-object"), &redactor),
+        Err(AdapterError::InvalidHookPayload { .. })
+    ));
+
+    // 2. CodexAdapter (FullHooks).
+    let codex = CodexAdapter;
+    assert_eq!(codex.kind(), AgentKind::Codex);
+    assert_eq!(codex.capabilities(), AdapterSignalCapability::FullHooks);
+
+    let codex_call = serde_json::to_string(&json!({
+        "type": "response_item",
+        "timestamp": "2026-12-31T18:00:00Z",
+        "payload": {
+            "type": "function_call",
+            "call_id": "call-codex-1",
+            "name": "apply_patch",
+            "arguments": serde_json::to_string(&json!({
+                "path": "src/lib.rs",
+                "patch": format!("+aws_ref {aws_secret}")
+            }))?
+        }
+    }))?;
+    let codex_rec = codex
+        .parse_jsonl_line(&codex_call, &redactor)
+        .ok_or("expected Codex response_item record")?;
+    assert_eq!(codex_rec.actor, TimelineActor::Codex);
+    assert_eq!(codex_rec.tool_name.as_deref(), Some("apply_patch"));
+    assert_eq!(codex_rec.diff_origin, Some(TimelineDiffOrigin::ToolExact));
+    assert!(codex_rec.summary.contains("[REDACTED:aws_key:"));
+    assert!(!codex_rec.summary.contains(&aws_secret));
+    assert!(!format!("{codex_rec:?}").contains("src/lib.rs"));
+
+    let codex_hook = codex.parse_hook_json(
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "shell",
+            "tool_input": { "command": format!("echo {aws_secret}") }
+        }),
+        &redactor,
+    )?;
+    assert_eq!(codex_hook.agent_kind, "codex");
+    assert!(!codex_hook.requires_approval);
+    assert!(codex_hook.command_or_input.contains("[REDACTED:aws_key:"));
+    assert!(!codex_hook.command_or_input.contains(&aws_secret));
+
+    // 3. AgyAdapter (TranscriptOnly).
+    let agy = AgyAdapter;
+    assert_eq!(agy.kind(), AgentKind::Agy);
+    assert_eq!(agy.capabilities(), AdapterSignalCapability::TranscriptOnly);
+
+    let agy_line = serde_json::to_string(&json!({
+        "id": "agy-1",
+        "role": "assistant",
+        "timestamp": 1_767_158_500_u64,
+        "tool_calls": [{
+            "id": "tc-1",
+            "name": "write_file",
+            "arguments": {
+                "file_path": "docs/spec.md",
+                "command": format!("Authorization: Bearer {bearer_secret}")
+            }
+        }]
+    }))?;
+    let agy_rec = agy
+        .parse_jsonl_line(&agy_line, &redactor)
+        .ok_or("expected Agy tool_calls record")?;
+    assert_eq!(agy_rec.actor, TimelineActor::Agy);
+    assert_eq!(agy_rec.diff_origin, Some(TimelineDiffOrigin::ToolExact));
+    assert_eq!(agy_rec.timestamp_ms, 1_767_158_500_000);
+    assert!(agy_rec.summary.contains("[REDACTED:bearer_token:"));
+    assert!(!agy_rec.summary.contains(bearer_secret));
+    assert!(!format!("{agy_rec:?}").contains("docs/spec.md"));
+
+    let agy_hook = agy.parse_hook_json(
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "run_command",
+            "tool_input": { "command": format!("export TOKEN={anthropic_secret}") }
+        }),
+        &redactor,
+    )?;
+    assert_eq!(agy_hook.agent_kind, "agy");
+    assert!(!agy_hook.requires_approval);
+    assert!(agy_hook.command_or_input.contains("[REDACTED:"));
+    assert!(!agy_hook.command_or_input.contains(&anthropic_secret));
+
+    Ok(())
+}
+
+#[test]
+fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("packs")?;
+    let redactor = Redactor::new()?;
+    let aws_secret = ["AK", "IA", "FEDCBA9876543210"].concat();
+
+    // 1. Work-state markdown reader + redaction + redacted Debug.
+    let work_state_path = tmp.path().join("work-state.md");
+    fs::write(
+        &work_state_path,
+        format!(
+            "# Workspace Coordinator\n\
+             ## Open Items\n\
+             - Ship read-only adapter bridge\n\
+             ## Running now\n\
+             - Indexing secret fixture {aws_secret}\n\
+             ## Decisions pending\n\
+             - Choose default retention window\n\
+             ## Done\n\
+             - Merged protocol v1.3\n"
+        ),
+    )?;
+    let ws = read_work_state_file(&work_state_path, &redactor)?;
+    assert_eq!(ws.open_items, vec!["Ship read-only adapter bridge"]);
+    assert_eq!(ws.running_now.len(), 1);
+    assert!(ws.running_now[0].contains("[REDACTED:aws_key:"));
+    assert!(!ws.running_now[0].contains(&aws_secret));
+    assert_eq!(
+        ws.decisions_pending,
+        vec!["Choose default retention window"]
+    );
+    assert_eq!(ws.done, vec!["Merged protocol v1.3"]);
+    let ws_dbg = format!("{ws:?}");
+    assert!(!ws_dbg.contains("Ship read-only"));
+    assert!(!ws_dbg.contains(&aws_secret));
+
+    // 2. Pending decisions markdown -> P3Decision / DecisionFile asks.
+    let decisions_path = tmp.path().join("pending-decisions.md");
+    fs::write(
+        &decisions_path,
+        format!(
+            "# Pending Decisions\n\
+             - [ ] Enable strict mode? | Yes, No | Yes (with key {aws_secret})\n\
+             - [x] Already resolved item | A, B | A\n\
+             \n\
+             | Question | Options | Recommendation |\n\
+             | --- | --- | --- |\n\
+             | Rollout channel | Canary, Stable | Canary |\n"
+        ),
+    )?;
+    let asks = read_decisions_file(&decisions_path, 1_767_158_700_000, &redactor)?;
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[0].priority, PendingAskPriority::P3Decision);
+    assert_eq!(asks[0].source, PendingAskSource::DecisionFile);
+    assert_eq!(asks[0].title, "Enable strict mode?");
+    assert!(asks[0].detail.contains("[REDACTED:aws_key:"));
+    assert!(!asks[0].detail.contains(&aws_secret));
+    assert_eq!(asks[1].title, "Rollout channel");
+    assert_eq!(
+        asks[1].detail,
+        "Options: Canary, Stable | Recommendation: Canary"
+    );
+
+    // 3. Valid external TOML workflow pack + directory loading.
+    let packs_dir = tmp.path().join("packs");
+    fs::create_dir_all(&packs_dir)?;
+    let pack_path = packs_dir.join("default-workflow.toml");
+    fs::write(
+        &pack_path,
+        r#"
+[pack]
+id = "oss-default"
+name = "Generic Workspace Workflow"
+version = "1.0.0"
+description = "User-configured work-state and decision watchers"
+
+[[hooks]]
+name = "pre-tool-audit"
+event = "PreToolUse"
+command = "termoth-hook --check"
+timeout_ms = 15000
+
+[[watch_files]]
+kind = "work_state"
+path = "docs/work-state.md"
+
+[[watch_files]]
+kind = "decisions"
+path = "docs/pending-decisions.md"
+
+[agent_caps]
+day_limit = 3
+night_limit = 6
+"#,
+    )?;
+    let pack = load_workflow_pack_file(&pack_path)?;
+    assert_eq!(pack.pack.id, "oss-default");
+    assert_eq!(pack.hooks.len(), 1);
+    assert_eq!(pack.watch_files.len(), 2);
+    assert_eq!(pack.watch_files[0].kind, WatchFileKind::WorkState);
+    assert_eq!(pack.watch_files[1].kind, WatchFileKind::Decisions);
+    assert_eq!(pack.agent_caps.and_then(|c| c.day_limit), Some(3));
+    assert_eq!(pack.agent_caps.and_then(|c| c.night_limit), Some(6));
+
+    // Redacted Debug never prints commands or file paths.
+    let pack_dbg = format!("{pack:?}");
+    let hook_dbg = format!("{:?}", pack.hooks[0]);
+    let watch_dbg = format!("{:?}", pack.watch_files[0]);
+    assert!(!pack_dbg.contains("termoth-hook"));
+    assert!(!hook_dbg.contains("termoth-hook"));
+    assert!(!watch_dbg.contains("docs/work-state.md"));
+
+    let dir_packs = load_packs_from_dir(&packs_dir)?;
+    assert_eq!(dir_packs, vec![pack]);
+
+    // 4. Reject oversized, malformed, unknown-field, path-traversal, empty-command, and control-byte packs.
+    let oversized_pack_path = tmp.path().join("oversized.toml");
+    fs::write(&oversized_pack_path, "a".repeat(MAX_PACK_BYTES + 1))?;
+    assert!(matches!(
+        load_workflow_pack_file(&oversized_pack_path),
+        Err(AdapterError::FileTooLarge { .. })
+    ));
+
+    let oversized_md_path = tmp.path().join("oversized.md");
+    fs::write(&oversized_md_path, "x".repeat(MAX_MARKDOWN_BYTES + 1))?;
+    assert!(matches!(
+        read_work_state_file(&oversized_md_path, &redactor),
+        Err(AdapterError::FileTooLarge { .. })
+    ));
+
+    let traversal_toml = r#"
+[pack]
+id = "bad-traversal"
+name = "Bad Traversal"
+version = "0.1.0"
+
+[[watch_files]]
+kind = "decisions"
+path = "../outside/decisions.md"
+"#;
+    assert!(matches!(
+        parse_workflow_pack(traversal_toml),
+        Err(AdapterError::InvalidPack { .. })
+    ));
+
+    let win_traversal_toml = r#"
+[pack]
+id = "bad-win-traversal"
+name = "Bad Win Traversal"
+version = "0.1.0"
+
+[[watch_files]]
+kind = "decisions"
+path = 'docs\..\outside.md'
+"#;
+    assert!(matches!(
+        parse_workflow_pack(win_traversal_toml),
+        Err(AdapterError::InvalidPack { .. })
+    ));
+
+    let empty_cmd_toml = r#"
+[pack]
+id = "bad-cmd"
+name = "Bad Command"
+version = "0.1.0"
+
+[[hooks]]
+name = "noop"
+event = "PreToolUse"
+command = "   "
+"#;
+    assert!(matches!(
+        parse_workflow_pack(empty_cmd_toml),
+        Err(AdapterError::InvalidPack { .. })
+    ));
+
+    let control_byte_toml = format!(
+        "[pack]\nid = \"bad-ctrl\"\nname = \"Bad Ctrl\"\nversion = \"0.1.0\"\n\n\
+         [[hooks]]\nname = \"ctrl\"\nevent = \"PreToolUse\"\ncommand = \"echo hi\\u0000there\"\n\
+         timeout_ms = {}\n",
+        1_000
+    );
+    assert!(matches!(
+        parse_workflow_pack(&control_byte_toml),
+        Err(AdapterError::InvalidPack { .. })
+    ));
+
+    let bad_timeout_toml = format!(
+        "[pack]\nid = \"bad-timeout\"\nname = \"Bad Timeout\"\nversion = \"0.1.0\"\n\n\
+         [[hooks]]\nname = \"t\"\nevent = \"PreToolUse\"\ncommand = \"termoth-hook\"\n\
+         timeout_ms = {}\n",
+        MAX_HOOK_TIMEOUT_MS + 1
+    );
+    assert!(matches!(
+        parse_workflow_pack(&bad_timeout_toml),
+        Err(AdapterError::InvalidPack { .. })
+    ));
+
+    let unknown_field_toml = r#"
+[pack]
+id = "unknown"
+name = "Unknown Field"
+version = "0.1.0"
+unexpected = true
+"#;
+    assert!(matches!(
+        parse_workflow_pack(unknown_field_toml),
+        Err(AdapterError::Toml(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let symlink_pack = tmp.path().join("link-pack.toml");
+        std::os::unix::fs::symlink(&pack_path, &symlink_pack)?;
+        assert!(matches!(
+            load_workflow_pack_file(&symlink_pack),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+
+        let symlink_md = tmp.path().join("link-decisions.md");
+        std::os::unix::fs::symlink(&decisions_path, &symlink_md)?;
+        assert!(matches!(
+            read_decisions_file(&symlink_md, 1_767_158_700_000, &redactor),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+    }
+
+    Ok(())
+}
