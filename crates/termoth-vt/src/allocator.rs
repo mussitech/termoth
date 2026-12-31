@@ -138,11 +138,15 @@ unsafe extern "C" fn tracked_free(
         if !ctx.is_null() {
             // SAFETY: `ctx` is a valid `*mut TrackedAllocatorState` for the allocator's lifetime.
             let state = unsafe { &*ctx.cast::<TrackedAllocatorState>() };
-            let _ = state
-                .live_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(memory_len))
-                });
+            let mut cur = state.live_bytes.load(Ordering::Acquire);
+            while let Err(next) = state.live_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(memory_len),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                cur = next;
+            }
         }
     }));
 }
