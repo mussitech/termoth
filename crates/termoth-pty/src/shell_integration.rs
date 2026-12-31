@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const SHELL_INTEGRATION_ENV_KEY: &str = "TERMOTH_SHELL_INTEGRATION";
 
 const FISH_VENDOR_SCRIPT_NAME: &str = "termoth-integration.fish";
+const STRAY_ZSH_HISTORY_FILES: &[&str] = &[".zsh_history", ".zsh_history.LOCK", ".zsh_history.new"];
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -36,7 +37,7 @@ static STAGE_LOCK: Mutex<()> = Mutex::new(());
 
 const ZSH_ZSHENV: &str = r#"# Termoth clean-room shell integration (Apache-2.0) — Zsh .zshenv
 if [[ -n "${ZDOTDIR:-}" ]]; then
-  _termoth_zsh_stage_dir="$ZDOTDIR"
+  _termoth_zsh_stage_dir="${ZDOTDIR%/}"
 else
   _termoth_zsh_stage_dir=""
 fi
@@ -56,6 +57,13 @@ else
   builtin unset TERMOTH_ORIG_ZDOTDIR TERMOTH_ORIG_ZDOTDIR_SET
 fi
 if [[ -o interactive && -n "$_termoth_zsh_stage_dir" ]]; then
+  if (( ${+HISTFILE} )) && [[ "${HISTFILE:-}" != "${_termoth_zsh_stage_dir}/"* ]]; then
+    _termoth_orig_histfile="$HISTFILE"
+    _termoth_orig_histfile_set=1
+  else
+    builtin unset _termoth_orig_histfile
+    _termoth_orig_histfile_set=0
+  fi
   export ZDOTDIR="$_termoth_zsh_stage_dir"
 fi
 builtin unset _termoth_user_zdotdir _termoth_zsh_stage_dir
@@ -63,7 +71,7 @@ builtin unset _termoth_user_zdotdir _termoth_zsh_stage_dir
 
 const ZSH_ZPROFILE: &str = r#"# Termoth clean-room shell integration (Apache-2.0) — Zsh .zprofile
 if [[ -n "${ZDOTDIR:-}" ]]; then
-  _termoth_zsh_stage_dir="$ZDOTDIR"
+  _termoth_zsh_stage_dir="${ZDOTDIR%/}"
 else
   _termoth_zsh_stage_dir=""
 fi
@@ -83,18 +91,42 @@ else
   builtin unset TERMOTH_ORIG_ZDOTDIR TERMOTH_ORIG_ZDOTDIR_SET
 fi
 if [[ -o interactive && -n "$_termoth_zsh_stage_dir" ]]; then
+  if (( ${+HISTFILE} )); then
+    if [[ "${HISTFILE:-}" != "${_termoth_zsh_stage_dir}/"* ]]; then
+      _termoth_orig_histfile="$HISTFILE"
+      _termoth_orig_histfile_set=1
+    fi
+  else
+    builtin unset _termoth_orig_histfile
+    _termoth_orig_histfile_set=0
+  fi
   export ZDOTDIR="$_termoth_zsh_stage_dir"
 fi
 builtin unset _termoth_user_zdotdir _termoth_zsh_stage_dir
 "#;
 
 const ZSH_ZSHRC: &str = r#"# Termoth clean-room shell integration (Apache-2.0) — Zsh .zshrc
+if [[ -n "${ZDOTDIR:-}" ]]; then
+  _termoth_zsh_stage_dir="${ZDOTDIR%/}"
+else
+  _termoth_zsh_stage_dir=""
+fi
 if [[ -n "${TERMOTH_ORIG_ZDOTDIR_SET:-}" ]]; then
   export ZDOTDIR="${TERMOTH_ORIG_ZDOTDIR:-}"
 else
   builtin unset ZDOTDIR
 fi
 builtin unset TERMOTH_ORIG_ZDOTDIR TERMOTH_ORIG_ZDOTDIR_SET
+if [[ -n "$_termoth_zsh_stage_dir" && "${HISTFILE:-}" == "${_termoth_zsh_stage_dir}/"* ]]; then
+  if [[ "${_termoth_orig_histfile_set:-0}" == "1" && "${_termoth_orig_histfile:-}" != "${_termoth_zsh_stage_dir}/"* ]]; then
+    HISTFILE="${_termoth_orig_histfile:-}"
+  elif [[ -n "${ZDOTDIR:-${HOME:-}}" ]]; then
+    HISTFILE="${ZDOTDIR:-${HOME:-}}/.zsh_history"
+  else
+    builtin unset HISTFILE
+  fi
+fi
+builtin unset _termoth_zsh_stage_dir _termoth_orig_histfile _termoth_orig_histfile_set
 _termoth_user_zdotdir="${ZDOTDIR:-${HOME:-}}"
 if [[ -n "$_termoth_user_zdotdir" && -f "${_termoth_user_zdotdir}/.zshrc" && -r "${_termoth_user_zdotdir}/.zshrc" ]]; then
   builtin source "${_termoth_user_zdotdir}/.zshrc"
@@ -629,6 +661,14 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
         PWSH_INTEGRATION_SCRIPT.as_bytes(),
     )?;
 
+    // Self-heal benign stray Zsh history files (e.g. from macOS `/etc/zshrc` runs prior to
+    // HISTFILE restoration) before enforcing strict exact-entries validation.
+    cleanup_stray_zsh_history_files(
+        &zsh_dir,
+        #[cfg(unix)]
+        uid,
+    )?;
+
     // Defense-in-depth: ensure no unexpected startup files exist in auto-loaded shell directories.
     verify_exact_dir_entries(&zsh_dir, &[".zshenv", ".zprofile", ".zshrc"])?;
     verify_exact_dir_entries(&fish_data_dir, &["fish"])?;
@@ -642,6 +682,39 @@ pub fn stage_shell_integration_in(root: &Path) -> io::Result<StagedShellIntegrat
         fish_data_dir,
         pwsh_script,
     })
+}
+
+fn cleanup_stray_zsh_history_files(
+    zsh_dir: &Path,
+    #[cfg(unix)] expected_uid: u32,
+) -> io::Result<()> {
+    for name in STRAY_ZSH_HISTORY_FILES {
+        let candidate = zsh_dir.join(name);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let is_benign = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                !meta.file_type().is_symlink() && meta.is_file() && meta.uid() == expected_uid
+            }
+            #[cfg(not(unix))]
+            {
+                !meta.file_type().is_symlink() && !is_reparse_point(&meta) && meta.is_file()
+            }
+        };
+        if is_benign {
+            match fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_exact_dir_entries(dir: &Path, expected: &[&str]) -> io::Result<()> {
@@ -686,7 +759,17 @@ pub(crate) fn prepare_shell_launch(program: &str, config: &PtyConfig) -> Option<
         return None;
     }
 
-    let staged = stage_default_shell_integration().ok()?;
+    let staged = match stage_default_shell_integration() {
+        Ok(staged) => staged,
+        Err(err) => {
+            tracing::warn!(
+                error_kind = ?err.kind(),
+                error = %err,
+                "shell integration staging failed; spawning shell without OSC 133/7"
+            );
+            return None;
+        }
+    };
     match shell {
         IntegrationShell::Zsh => Some(build_zsh_plan(config, &staged)),
         IntegrationShell::Bash => Some(build_bash_plan(config, &staged)),
