@@ -18,13 +18,16 @@
 //!   with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` are refused fail-closed
 //!   without modifying the file.
 //! - [`Store`] owns a [`termoth_redact::Redactor`] and unconditionally redacts
-//!   pane titles/cwds, command text/cwds, and notification sources/titles/bodies
-//!   before writing to SQLite.
+//!   pane titles/cwds, command text/cwds, notification sources/titles/bodies,
+//!   approval metadata/commands/reasons, timeline events, and hook events
+//!   (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms
+//!   for v2 control-plane writes) before writing to SQLite.
 
 mod fs_security;
 mod migrations;
 mod models;
 mod queries;
+mod v2_queries;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -35,8 +38,14 @@ use termoth_redact::Redactor;
 pub use fs_security::default_db_path;
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use models::{
-    CommandBlock, NewCommandBlock, NewNotification, Notification, NotificationSeverity, Pane,
-    PaneStatus, Project, Workspace,
+    ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, CommandBlock, HookEventRecord,
+    NewApprovalRecord, NewCommandBlock, NewHookEventRecord, NewNotification,
+    NewTimelineEventRecord, Notification, NotificationSeverity, Pane, PaneStatus, Project,
+    TimelineActor, TimelineDiffOrigin, TimelineEventRecord, Workspace,
+};
+pub use v2_queries::{
+    MAX_HOOK_EVENTS, MAX_PENDING_ASKS, MAX_STORED_HOOK_EVENTS, MAX_STORED_RESOLVED_APPROVALS,
+    MAX_STORED_TIMELINE_EVENTS, MAX_TIMELINE_EVENTS,
 };
 
 /// Errors returned while opening, migrating, hardening, or querying [`Store`].
@@ -86,6 +95,9 @@ pub struct Store {
     conn: Connection,
     redactor: Redactor,
     path: Option<PathBuf>,
+    max_stored_timeline_events: usize,
+    max_stored_hook_events: usize,
+    max_stored_resolved_approvals: usize,
 }
 
 impl fmt::Debug for Store {
@@ -93,6 +105,15 @@ impl fmt::Debug for Store {
         f.debug_struct("Store")
             .field("path", &self.path)
             .field("redactor", &self.redactor)
+            .field(
+                "max_stored_timeline_events",
+                &self.max_stored_timeline_events,
+            )
+            .field("max_stored_hook_events", &self.max_stored_hook_events)
+            .field(
+                "max_stored_resolved_approvals",
+                &self.max_stored_resolved_approvals,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -127,6 +148,9 @@ impl Store {
             conn,
             redactor,
             path: Some(path.to_path_buf()),
+            max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
+            max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
+            max_stored_resolved_approvals: MAX_STORED_RESOLVED_APPROVALS,
         })
     }
 
@@ -144,7 +168,33 @@ impl Store {
             conn,
             redactor,
             path: None,
+            max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
+            max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
+            max_stored_resolved_approvals: MAX_STORED_RESOLVED_APPROVALS,
         })
+    }
+
+    /// Configures automatic bounded retention caps for `timeline_events` and `hook_events`.
+    ///
+    /// Both limits must be at least `1`.
+    pub fn with_retention_limits(
+        mut self,
+        max_timeline_events: usize,
+        max_hook_events: usize,
+    ) -> Result<Self, StoreError> {
+        if max_timeline_events == 0 {
+            return Err(StoreError::InvalidArgument(
+                "max_timeline_events retention limit must be at least 1",
+            ));
+        }
+        if max_hook_events == 0 {
+            return Err(StoreError::InvalidArgument(
+                "max_hook_events retention limit must be at least 1",
+            ));
+        }
+        self.max_stored_timeline_events = max_timeline_events;
+        self.max_stored_hook_events = max_hook_events;
+        Ok(self)
     }
 
     /// Returns the filesystem path of this store, or `None` when opened in memory.
