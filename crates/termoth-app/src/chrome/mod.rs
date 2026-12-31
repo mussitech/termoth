@@ -715,6 +715,146 @@ mod tests {
         );
         assert_eq!(gh_then_dsn_out, expected_gh_then_dsn);
 
+        // Same-rule overlapping reprobes across stripped controls must leave zero leaked bytes.
+        let gh_then_ghpat = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\n",
+            "github_pat_",
+            "0123456789",
+            "\t",
+            "012345678901"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, gh_then_ghpat, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:github_token:{}]",
+                sha256_prefix4(gh_then_ghpat.as_bytes())
+            )
+        );
+
+        let gh_then_gh = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\n",
+            "ghp",
+            "_",
+            "0123456789",
+            "\t",
+            "0123456789"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, gh_then_gh, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:github_token:{}]",
+                sha256_prefix4(gh_then_gh.as_bytes())
+            )
+        );
+
+        let stripe_then_stripe = concat!(
+            "sk_live_",
+            "0123456789abcdef",
+            "\n",
+            "sk_live_",
+            "98765432",
+            "\t",
+            "10fedcba"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, stripe_then_stripe, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:stripe_key:{}]",
+                sha256_prefix4(stripe_then_stripe.as_bytes())
+            )
+        );
+
+        let jwt_then_jwt = concat!(
+            "eyJaaaaaa.bbbbbb.cccccc",
+            "\n",
+            "eyJddd",
+            "\t",
+            "ddd.eeeeee.ffffff"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, jwt_then_jwt, DEFAULT_MAX_DISPLAY_CHARS),
+            format!("[REDACTED:jwt:{}]", sha256_prefix4(jwt_then_jwt.as_bytes()))
+        );
+
+        let bearer_then_bearer = concat!(
+            "Authorization: Bearer ",
+            "01234567",
+            "\nBearer ",
+            "9876",
+            "\t",
+            "5432"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, bearer_then_bearer, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "Authorization: Bearer [REDACTED:bearer_token:{}] [REDACTED:bearer_token:{}]",
+                sha256_prefix4(b"01234567\nBearer"),
+                sha256_prefix4(b"9876\t5432")
+            )
+        );
+
+        let bearer_with_eq = concat!(
+            "Authorization: Bearer ",
+            "0123=4567",
+            "\n",
+            "SUPERSECRET999"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, bearer_with_eq, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "Authorization: Bearer [REDACTED:bearer_token:{}]",
+                sha256_prefix4(b"0123=4567\nSUPERSECRET999")
+            )
+        );
+
+        let short_akia_then_akia = concat!(
+            "AKIA",
+            "0123456789AB",
+            "\n",
+            "AKIA",
+            "\t",
+            "9876543210FEDCBA"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, short_akia_then_akia, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(short_akia_then_akia.as_bytes())
+            )
+        );
+
+        let unclosed_quote_then_pw = concat!(
+            "API_KEY=\"unclosed",
+            "\n",
+            "PASSWORD=\"SUPER",
+            "\n",
+            "SECRET99\""
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, unclosed_quote_then_pw, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "API_KEY=\"[REDACTED:env_secret:{}]\"[REDACTED:env_secret:{}]\"",
+                sha256_prefix4(b"unclosed\nPASSWORD="),
+                sha256_prefix4(b"SUPER\nSECRET99")
+            )
+        );
+
+        let env_then_spaced_pw = concat!("API_KEY=", "val1", "\nPASSWORD= ", "se", "\n", "cret99");
+        assert_eq!(
+            sanitize_display_text(&redactor, env_then_spaced_pw, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "API_KEY=[REDACTED:env_secret:{}] [REDACTED:env_secret:{}]",
+                sha256_prefix4(b"val1\nPASSWORD="),
+                sha256_prefix4(b"se\ncret99")
+            )
+        );
+
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);
 
