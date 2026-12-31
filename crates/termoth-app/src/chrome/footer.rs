@@ -1,13 +1,13 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 use termoth_monitor::{format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneStatus;
 use termoth_redact::Redactor;
-use termoth_ui::{TermothTheme, ui_font};
+use termoth_ui::TermothTheme;
 
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, footer_font, format_display_path,
@@ -103,7 +103,7 @@ pub fn render_footer(
         DaemonConnectionState::Disconnected => (theme.colors.erro, "Disconnected", true),
     };
 
-    let on_reconnect = Arc::clone(&actions.on_reconnect);
+    let on_reconnect = Rc::clone(&actions.on_reconnect);
     let mut daemon_chip = div()
         .id("footer-daemon-status")
         .flex()
@@ -207,7 +207,7 @@ pub fn render_footer(
         left = left.child(git_seg);
     }
 
-    // Discreet live CPU/RAM telemetry pill using `ui_font(Medium, true)` with `tabular-nums`.
+    // Discreet live CPU/RAM telemetry pill using canonical `mono_metric` (`12px` JetBrains Mono, `tabular-nums`).
     let (telemetry_label, fill_ratio, severity) = match model.telemetry {
         Some(t) => {
             let sev = classify_pressure(t.host_cpu_percent, t.host_memory_percent);
@@ -231,7 +231,7 @@ pub fn render_footer(
         ),
     };
 
-    let on_toggle_monitor = Arc::clone(&actions.on_toggle_monitor);
+    let on_toggle_monitor = Rc::clone(&actions.on_toggle_monitor);
     let pill_hover_bg = theme.colors.grafite;
     let mut telemetry_pill = div()
         .id("footer-telemetry-pill")
@@ -245,9 +245,9 @@ pub fn render_footer(
         .rounded(theme.geometry.radius_compact)
         .border_1()
         .cursor_pointer()
-        .font(ui_font(FontWeight::MEDIUM, true))
-        .text_size(px(11.5))
-        .line_height(px(15.0))
+        .font(metric_font.clone())
+        .text_size(metric_size)
+        .line_height(metric_lh)
         .text_color(if model.monitor_open {
             theme.colors.papel
         } else {
@@ -289,7 +289,7 @@ pub fn render_footer(
             .hover(move |s| s.bg(pill_hover_bg));
     }
 
-    let on_palette = Arc::clone(&actions.on_toggle_palette);
+    let on_palette = Rc::clone(&actions.on_toggle_palette);
     let mut right = div()
         .flex_shrink_0()
         .flex()

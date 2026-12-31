@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Empty, FontWeight, InteractiveElement, IntoElement,
@@ -16,7 +16,7 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
 use crate::chrome::{
-    InlineRenameState, RenameTarget, UiCallback, UiCallback2, UiCallback3,
+    InlineRenameState, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
     render_inline_rename_input, session_badge_with_status, ui_label_font,
 };
 
@@ -43,6 +43,7 @@ pub struct SplitPaneActions {
     pub on_swap_panes: UiCallback3<TabId, PaneId, PaneId>,
     pub on_start_rename_pane: UiCallback<PaneId>,
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
+    pub on_dismiss_rename: UiAction,
 }
 
 impl fmt::Debug for SplitPaneActions {
@@ -193,14 +194,16 @@ fn render_pane_header_bar(
         badge,
     };
 
-    let on_focus = Arc::clone(&ctx.pane_actions.on_focus_pane);
-    let on_rename = Arc::clone(&ctx.pane_actions.on_start_rename_pane);
-    let on_swap = Arc::clone(&ctx.pane_actions.on_swap_panes);
-    let on_menu = Arc::clone(&ctx.pane_actions.on_open_pane_menu);
-    let on_split_right = Arc::clone(&ctx.pane_actions.on_split_pane);
-    let on_split_down = Arc::clone(&ctx.pane_actions.on_split_pane);
-    let on_zoom = Arc::clone(&ctx.pane_actions.on_toggle_zoom);
-    let on_close = Arc::clone(&ctx.pane_actions.on_close_pane);
+    let on_focus = Rc::clone(&ctx.pane_actions.on_focus_pane);
+    let on_rename = Rc::clone(&ctx.pane_actions.on_start_rename_pane);
+    let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
+    let on_menu = Rc::clone(&ctx.pane_actions.on_open_pane_menu);
+    let on_split_right = Rc::clone(&ctx.pane_actions.on_split_pane);
+    let on_split_down = Rc::clone(&ctx.pane_actions.on_split_pane);
+    let on_zoom = Rc::clone(&ctx.pane_actions.on_toggle_zoom);
+    let on_close = Rc::clone(&ctx.pane_actions.on_close_pane);
+    let on_dismiss_header = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
+    let on_dismiss_close = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
 
     let is_renaming = ctx
         .inline_rename
@@ -231,6 +234,7 @@ fn render_pane_header_bar(
     let close_hover_bg = theme.colors.erro.alpha(0.26);
 
     let action_btn = |id: SharedString, symbol: &'static str, active: bool| {
+        let on_dismiss = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
         let mut btn = div()
             .id(id)
             .w(px(20.0))
@@ -243,8 +247,9 @@ fn render_pane_header_bar(
             .font(mono_font(FontWeight::MEDIUM))
             .text_size(px(11.0))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
+                on_dismiss(window, cx);
             });
         if active {
             btn = btn
@@ -301,8 +306,9 @@ fn render_pane_header_bar(
         .text_color(theme.colors.apagado)
         .cursor_pointer()
         .hover(move |s| s.bg(close_hover_bg).text_color(hover_fg))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
+            on_dismiss_close(window, cx);
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -330,8 +336,9 @@ fn render_pane_header_bar(
             theme.colors.linha
         })
         .cursor_grab()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
+            on_dismiss_header(window, cx);
         })
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
@@ -477,7 +484,7 @@ fn render_split_node_recursive(
                 &path_key,
             );
 
-            let resize_cb = Arc::clone(ctx.on_resize);
+            let resize_cb = Rc::clone(ctx.on_resize);
             let move_tab_id = ctx.tab_id;
             let move_path = current_path;
             let split_axis = *axis;

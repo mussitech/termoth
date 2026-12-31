@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext as _, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -37,6 +37,7 @@ pub struct SidebarTabItem {
     pub pinned: bool,
     pub shortcut_hint: Option<SharedString>,
     pub active: bool,
+    pub hovered: bool,
     pub cursor_state: CursorState,
     pub panes: Vec<SidebarPaneItem>,
 }
@@ -49,6 +50,7 @@ pub struct SidebarProjectItem {
     pub color: WorkspaceColor,
     pub collapsed: bool,
     pub active: bool,
+    pub hovered: bool,
     pub git: Option<SanitizedGitSummary>,
     pub tabs: Vec<SidebarTabItem>,
 }
@@ -61,18 +63,21 @@ pub struct SidebarActions {
     pub on_reorder_project: UiCallback2<ProjectId, usize>,
     pub on_start_rename_workspace: UiCallback<ProjectId>,
     pub on_open_workspace_menu: UiCallback2<ProjectId, Point<Pixels>>,
+    pub on_hover_project: UiCallback2<ProjectId, bool>,
     pub on_select_tab: UiCallback2<ProjectId, TabId>,
     pub on_close_tab: UiCallback<TabId>,
     pub on_toggle_pin_tab: UiCallback<TabId>,
     pub on_reorder_tab: UiCallback3<TabId, ProjectId, usize>,
     pub on_start_rename_tab: UiCallback<TabId>,
     pub on_open_tab_menu: UiCallback3<ProjectId, TabId, Point<Pixels>>,
+    pub on_hover_tab: UiCallback2<TabId, bool>,
     pub on_select_pane: UiCallback<PaneId>,
     pub on_start_rename_pane: UiCallback<PaneId>,
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_new_tab_in_project: UiCallback<ProjectId>,
     pub on_new_workspace: UiAction,
     pub on_quick_terminal: UiAction,
+    pub on_dismiss_rename: UiAction,
 }
 
 impl std::fmt::Debug for SidebarActions {
@@ -104,7 +109,8 @@ pub fn render_sidebar(
         px(54.0)
     };
 
-    let on_new_ws_header = Arc::clone(&actions.on_new_workspace);
+    let on_new_ws_header = Rc::clone(&actions.on_new_workspace);
+    let on_dismiss_header_btn = Rc::clone(&actions.on_dismiss_rename);
     let header_hover_bg = theme.colors.linha.alpha(0.45);
     let header_hover_fg = theme.colors.papel;
     let header = div()
@@ -147,8 +153,9 @@ pub fn render_sidebar(
                 .text_color(theme.colors.texto)
                 .cursor_pointer()
                 .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    on_dismiss_header_btn(window, cx);
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
@@ -157,7 +164,8 @@ pub fn render_sidebar(
                 .child("+ Workspace"),
         );
 
-    let on_quick_term_bg = Arc::clone(&actions.on_quick_terminal);
+    let on_quick_term_bg = Rc::clone(&actions.on_quick_terminal);
+    let on_dismiss_list_bg = Rc::clone(&actions.on_dismiss_rename);
     let mut project_list = div()
         .id("sidebar-project-list")
         .flex_1()
@@ -170,6 +178,7 @@ pub fn render_sidebar(
         .py(theme.geometry.spacing_xs)
         .gap(theme.geometry.spacing_sm)
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_dismiss_list_bg(window, cx);
             if ev.click_count == 2 {
                 on_quick_term_bg(window, cx);
             }
@@ -205,7 +214,6 @@ pub fn render_sidebar(
     for (project_idx, project) in projects.iter().enumerate() {
         let project_id = project.id;
         let card_colors = theme.workspace_card_colors(project.color);
-        let project_group = SharedString::from(format!("sidebar-proj-{}", project_id.0));
         let tab_count = project.tabs.len();
         let tab_count_label = if tab_count == 1 {
             SharedString::from("1 tab")
@@ -219,8 +227,10 @@ pub fn render_sidebar(
             color: project.color,
             tab_count,
         };
-        let on_reorder_project = Arc::clone(&actions.on_reorder_project);
-        let on_drop_tab_to_card = Arc::clone(&actions.on_reorder_tab);
+        let on_reorder_project = Rc::clone(&actions.on_reorder_project);
+        let on_drop_tab_to_card = Rc::clone(&actions.on_reorder_tab);
+        let on_hover_project = Rc::clone(&actions.on_hover_project);
+        let on_dismiss_card = Rc::clone(&actions.on_dismiss_rename);
 
         let border_color = if project.active {
             card_colors.swatch.alpha(0.55)
@@ -233,7 +243,6 @@ pub fn render_sidebar(
                 "sidebar-ws-card-{}",
                 project_id.0
             )))
-            .group(project_group.clone())
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -244,13 +253,19 @@ pub fn render_sidebar(
             .bg(card_colors.card_bg)
             .border_1()
             .border_color(border_color)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_hover(move |&is_hovered, window, cx| {
+                on_hover_project(project_id, is_hovered, window, cx);
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
+                on_dismiss_card(window, cx);
             })
             .on_drag(ws_drag, |drag, _, _, cx| {
                 cx.new(|_| DragPreviewView::workspace(drag))
             })
-            .drag_over::<DraggedWorkspace>(move |s, _, _, _| s.border_color(drop_highlight))
+            .drag_over::<DraggedWorkspace>(move |s, _, _, _| {
+                s.border_t_2().border_color(drop_highlight)
+            })
             .on_drop::<DraggedWorkspace>(move |drag, window, cx| {
                 if drag.project_id != project_id {
                     on_reorder_project(drag.project_id, project_idx, window, cx);
@@ -265,13 +280,14 @@ pub fn render_sidebar(
             card = card.shadow(theme.chrome_shadows());
         }
 
-        // Card header: collapse chevron, editable workspace name + tab count, hover ⋮ + ×.
-        let on_toggle_collapse = Arc::clone(&actions.on_toggle_collapse_project);
-        let on_select_project = Arc::clone(&actions.on_select_project);
-        let on_start_rename_ws = Arc::clone(&actions.on_start_rename_workspace);
-        let on_open_ws_menu_btn = Arc::clone(&actions.on_open_workspace_menu);
-        let on_open_ws_menu_ctx = Arc::clone(&actions.on_open_workspace_menu);
-        let on_close_ws = Arc::clone(&actions.on_close_project);
+        // Card header: collapse chevron, editable workspace name + tab count, fixed-width hover ⋮ + ×.
+        let on_toggle_collapse = Rc::clone(&actions.on_toggle_collapse_project);
+        let on_select_project = Rc::clone(&actions.on_select_project);
+        let on_start_rename_ws = Rc::clone(&actions.on_start_rename_workspace);
+        let on_open_ws_menu_btn = Rc::clone(&actions.on_open_workspace_menu);
+        let on_open_ws_menu_ctx = Rc::clone(&actions.on_open_workspace_menu);
+        let on_close_ws = Rc::clone(&actions.on_close_project);
+        let on_dismiss_chevron = Rc::clone(&actions.on_dismiss_rename);
         let icon_hover_bg = theme.colors.linha.alpha(0.5);
         let icon_hover_fg = theme.colors.papel;
         let close_hover_bg = theme.colors.erro.alpha(0.24);
@@ -292,8 +308,9 @@ pub fn render_sidebar(
             .text_color(theme.colors.apagado)
             .cursor_pointer()
             .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
+                on_dismiss_chevron(window, cx);
             })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -343,68 +360,77 @@ pub fn render_sidebar(
                 .into_any_element()
         };
 
-        let header_actions = div()
-            .w(px(38.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(2.0))
-            .opacity(0.0)
-            .group_hover(project_group, |s| s.opacity(1.0))
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-ws-menu-{}",
-                        project_id.0
-                    )))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.geometry.radius_compact)
-                    .text_size(px(12.0))
-                    .text_color(theme.colors.apagado)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |ev, window, cx| {
-                        cx.stop_propagation();
-                        on_open_ws_menu_btn(project_id, ev.position(), window, cx);
-                    })
-                    .child("⋮"),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-ws-close-{}",
-                        project_id.0
-                    )))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.geometry.radius_compact)
-                    .text_size(px(12.0))
-                    .text_color(theme.colors.apagado)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(close_hover_bg).text_color(icon_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_close_ws(project_id, window, cx);
-                    })
-                    .child("×"),
-            );
+        // Fixed-width zero-CLS header action slot: interactive buttons mount only while hovered so
+        // invisible controls can never intercept pointer clicks.
+        let header_actions = if project.hovered {
+            let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
+            let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
+            div()
+                .w(px(38.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-ws-menu-{}",
+                            project_id.0
+                        )))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.geometry.radius_compact)
+                        .text_size(px(12.0))
+                        .text_color(theme.colors.apagado)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_ws_menu(window, cx);
+                        })
+                        .on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_open_ws_menu_btn(project_id, ev.position(), window, cx);
+                        })
+                        .child("⋮"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-ws-close-{}",
+                            project_id.0
+                        )))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.geometry.radius_compact)
+                        .text_size(px(12.0))
+                        .text_color(theme.colors.apagado)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(close_hover_bg).text_color(icon_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_ws_close(window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_close_ws(project_id, window, cx);
+                        })
+                        .child("×"),
+                )
+        } else {
+            div().w(px(38.0)).h(px(18.0)).flex_shrink_0()
+        };
 
         let project_header = div()
             .id(SharedString::from(format!(
@@ -544,7 +570,8 @@ pub fn render_sidebar(
         let mut tabs_col = div().w_full().flex().flex_col().gap(px(3.0)).mt(px(2.0));
 
         if project.tabs.is_empty() {
-            let on_new_tab_empty = Arc::clone(&actions.on_new_tab_in_project);
+            let on_new_tab_empty = Rc::clone(&actions.on_new_tab_in_project);
+            let on_dismiss_empty = Rc::clone(&actions.on_dismiss_rename);
             let empty_hover_bg = card_colors.tab_active_bg.alpha(0.65);
             tabs_col = tabs_col.child(
                 div()
@@ -564,8 +591,9 @@ pub fn render_sidebar(
                     .text_color(theme.colors.apagado)
                     .cursor_pointer()
                     .hover(move |s| s.bg(empty_hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
+                        on_dismiss_empty(window, cx);
                     })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -578,7 +606,6 @@ pub fn render_sidebar(
         for (tab_idx, tab) in project.tabs.iter().enumerate() {
             let tab_id = tab.id;
             let is_tab_active = tab.active && project.active;
-            let row_group = SharedString::from(format!("sidebar-tab-{}", tab_id.0));
             let row_bg = if is_tab_active {
                 card_colors.tab_active_bg
             } else {
@@ -594,17 +621,18 @@ pub fn render_sidebar(
                 pinned: tab.pinned,
             };
 
-            let on_select_tab = Arc::clone(&actions.on_select_tab);
-            let on_start_rename_tab = Arc::clone(&actions.on_start_rename_tab);
-            let on_reorder_tab = Arc::clone(&actions.on_reorder_tab);
-            let on_open_tab_menu_ctx = Arc::clone(&actions.on_open_tab_menu);
-            let on_open_tab_menu_btn = Arc::clone(&actions.on_open_tab_menu);
-            let on_close_tab = Arc::clone(&actions.on_close_tab);
-            let on_toggle_pin = Arc::clone(&actions.on_toggle_pin_tab);
+            let on_select_tab = Rc::clone(&actions.on_select_tab);
+            let on_start_rename_tab = Rc::clone(&actions.on_start_rename_tab);
+            let on_reorder_tab = Rc::clone(&actions.on_reorder_tab);
+            let on_open_tab_menu_ctx = Rc::clone(&actions.on_open_tab_menu);
+            let on_open_tab_menu_btn = Rc::clone(&actions.on_open_tab_menu);
+            let on_close_tab = Rc::clone(&actions.on_close_tab);
+            let on_toggle_pin = Rc::clone(&actions.on_toggle_pin_tab);
+            let on_hover_tab = Rc::clone(&actions.on_hover_tab);
+            let on_dismiss_tab = Rc::clone(&actions.on_dismiss_rename);
 
             let mut tab_row = div()
                 .id(SharedString::from(format!("sidebar-tab-row-{}", tab_id.0)))
-                .group(row_group.clone())
                 .w_full()
                 .h(px(40.0))
                 .px(px(6.0))
@@ -620,8 +648,12 @@ pub fn render_sidebar(
                     gpui::transparent_black()
                 })
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .on_hover(move |&is_hovered, window, cx| {
+                    on_hover_tab(tab_id, is_hovered, window, cx);
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    on_dismiss_tab(window, cx);
                 })
                 .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
@@ -740,170 +772,172 @@ pub fn render_sidebar(
                 .child(title_line)
                 .child(subline_el);
 
-            // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin icon and opaque `⋮ ×` pill.
-            let mut default_meta = div()
-                .size_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(3.0))
-                .opacity(1.0)
-                .group_hover(row_group.clone(), |s| s.opacity(0.0));
-
-            if tab.pinned {
-                default_meta = default_meta.child(
+            // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin icon when unhovered
+            // and opaque `⋮ ×` / `⋮ pin` action pill ONLY when hovered (never invisible buttons).
+            let right_slot = if tab.hovered {
+                let action_hover_bg = theme.colors.linha.alpha(0.55);
+                let action_hover_fg = theme.colors.papel;
+                let tab_close_hover_bg = theme.colors.erro.alpha(0.24);
+                let on_dismiss_menu = Rc::clone(&actions.on_dismiss_rename);
+                let on_dismiss_second = Rc::clone(&actions.on_dismiss_rename);
+                let second_btn = if tab.pinned {
                     div()
+                        .id(SharedString::from(format!(
+                            "sidebar-tab-unpin-{}",
+                            tab_id.0
+                        )))
+                        .w(px(18.0))
+                        .h(px(18.0))
                         .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.geometry.radius_compact)
                         .font(mono_font(FontWeight::MEDIUM))
                         .text_size(px(10.0))
                         .text_color(theme.colors.cursor)
-                        .child("\u{f435}"),
-                );
-            }
-            if tab.panes.len() > 1 {
-                default_meta = default_meta.child(
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_second(window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle_pin(tab_id, window, cx);
+                        })
+                        .child("\u{f435}")
+                } else {
                     div()
-                        .px(px(3.0))
-                        .rounded(theme.geometry.radius_compact)
-                        .bg(theme.colors.noite.alpha(0.75))
-                        .font(metric_font.clone())
-                        .text_size(px(9.5))
-                        .line_height(px(13.0))
-                        .text_color(theme.colors.apagado)
-                        .child(SharedString::from(format!("{}p", tab.panes.len()))),
-                );
-            }
-            if let Some(hint) = tab.shortcut_hint.as_ref() {
-                default_meta = default_meta.child(
-                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-tab-close-{}",
+                            tab_id.0
+                        )))
+                        .w(px(18.0))
+                        .h(px(18.0))
                         .flex_shrink_0()
-                        .font(metric_font.clone())
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
-                        .text_color(theme.colors.apagado)
-                        .child(hint.clone()),
-                );
-            }
-
-            let action_hover_bg = theme.colors.linha.alpha(0.55);
-            let action_hover_fg = theme.colors.papel;
-            let tab_close_hover_bg = theme.colors.erro.alpha(0.24);
-            let second_btn = if tab.pinned {
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-tab-unpin-{}",
-                        tab_id.0
-                    )))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.geometry.radius_compact)
-                    .font(mono_font(FontWeight::MEDIUM))
-                    .text_size(px(10.0))
-                    .text_color(theme.colors.cursor)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_toggle_pin(tab_id, window, cx);
-                    })
-                    .child("\u{f435}")
-            } else {
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-tab-close-{}",
-                        tab_id.0
-                    )))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.geometry.radius_compact)
-                    .text_size(px(12.0))
-                    .text_color(theme.colors.apagado)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tab_close_hover_bg).text_color(action_hover_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_close_tab(tab_id, window, cx);
-                    })
-                    .child("×")
-            };
-
-            let hover_pill = div()
-                .absolute()
-                .top(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .left(px(0.0))
-                .flex()
-                .items_center()
-                .justify_end()
-                .opacity(0.0)
-                .group_hover(row_group, |s| s.opacity(1.0))
-                .child(
-                    div()
-                        .h(px(22.0))
-                        .px(px(2.0))
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(2.0))
+                        .justify_center()
                         .rounded(theme.geometry.radius_compact)
-                        .bg(theme.colors.grafite)
-                        .border_1()
-                        .border_color(theme.colors.linha)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("sidebar-tab-menu-{}", tab_id.0)))
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme.geometry.radius_compact)
-                                .text_size(px(12.0))
-                                .text_color(theme.colors.apagado)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |ev, window, cx| {
-                                    cx.stop_propagation();
-                                    on_open_tab_menu_btn(
-                                        project_id,
-                                        tab_id,
-                                        ev.position(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .child("⋮"),
-                        )
-                        .child(second_btn),
-                );
+                        .text_size(px(12.0))
+                        .text_color(theme.colors.apagado)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(tab_close_hover_bg).text_color(action_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_second(window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_close_tab(tab_id, window, cx);
+                        })
+                        .child("×")
+                };
 
-            let right_slot = div()
-                .relative()
-                .w(right_slot_width)
-                .h(px(24.0))
-                .flex_shrink_0()
-                .child(default_meta)
-                .child(hover_pill);
+                div()
+                    .w(right_slot_width)
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .rounded(theme.geometry.radius_compact)
+                            .bg(theme.colors.grafite)
+                            .border_1()
+                            .border_color(theme.colors.linha)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sidebar-tab-menu-{}",
+                                        tab_id.0
+                                    )))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(theme.geometry.radius_compact)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.colors.apagado)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(action_hover_bg).text_color(action_hover_fg)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_dismiss_menu(window, cx);
+                                    })
+                                    .on_click(move |ev, window, cx| {
+                                        cx.stop_propagation();
+                                        on_open_tab_menu_btn(
+                                            project_id,
+                                            tab_id,
+                                            ev.position(),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .child("⋮"),
+                            )
+                            .child(second_btn),
+                    )
+            } else {
+                let mut default_meta = div()
+                    .w(right_slot_width)
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(3.0));
+
+                if tab.pinned {
+                    default_meta = default_meta.child(
+                        div()
+                            .flex_shrink_0()
+                            .font(mono_font(FontWeight::MEDIUM))
+                            .text_size(px(10.0))
+                            .text_color(theme.colors.cursor)
+                            .child("\u{f435}"),
+                    );
+                }
+                if tab.panes.len() > 1 {
+                    default_meta = default_meta.child(
+                        div()
+                            .px(px(3.0))
+                            .rounded(theme.geometry.radius_compact)
+                            .bg(theme.colors.noite.alpha(0.75))
+                            .font(metric_font.clone())
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.colors.apagado)
+                            .child(SharedString::from(format!("{}p", tab.panes.len()))),
+                    );
+                }
+                if let Some(hint) = tab.shortcut_hint.as_ref() {
+                    default_meta = default_meta.child(
+                        div()
+                            .flex_shrink_0()
+                            .font(metric_font.clone())
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .text_color(theme.colors.apagado)
+                            .child(hint.clone()),
+                    );
+                }
+                default_meta
+            };
 
             tab_row = tab_row.child(badge_el).child(middle_col).child(right_slot);
             tabs_col = tabs_col.child(tab_row);
@@ -912,9 +946,10 @@ pub fn render_sidebar(
             if tab.panes.len() > 1 {
                 for pane in &tab.panes {
                     let pane_id = pane.id;
-                    let on_select_pane = Arc::clone(&actions.on_select_pane);
-                    let on_rename_pane = Arc::clone(&actions.on_start_rename_pane);
-                    let on_pane_menu = Arc::clone(&actions.on_open_pane_menu);
+                    let on_select_pane = Rc::clone(&actions.on_select_pane);
+                    let on_rename_pane = Rc::clone(&actions.on_start_rename_pane);
+                    let on_pane_menu = Rc::clone(&actions.on_open_pane_menu);
+                    let on_dismiss_pane = Rc::clone(&actions.on_dismiss_rename);
                     let pane_hover_bg = card_colors.tab_active_bg.alpha(0.5);
                     let is_renaming_pane =
                         inline_rename.is_some_and(|r| r.target == RenameTarget::Pane(pane_id));
@@ -962,8 +997,9 @@ pub fn render_sidebar(
                         .text_size(px(11.0))
                         .line_height(px(15.0))
                         .hover(move |s| s.bg(pane_hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
+                            on_dismiss_pane(window, cx);
                         })
                         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                             cx.stop_propagation();
@@ -1001,10 +1037,26 @@ pub fn render_sidebar(
         project_list = project_list.child(card);
     }
 
-    // Flexible empty-space zone so double-clicking below workspace cards always triggers Quick Terminal.
-    project_list = project_list.child(div().flex_1().min_h(px(28.0)).w_full());
+    // Flexible empty-space zone: double-click opens Quick Terminal; dropping a workspace card here
+    // moves it to the end of the sidebar list.
+    let project_count = projects.len();
+    let on_reorder_project_end = Rc::clone(&actions.on_reorder_project);
+    project_list = project_list.child(
+        div()
+            .id("sidebar-empty-drop-tail")
+            .flex_1()
+            .min_h(px(28.0))
+            .w_full()
+            .drag_over::<DraggedWorkspace>(move |s, _, _, _| {
+                s.border_t_2().border_color(drop_highlight)
+            })
+            .on_drop::<DraggedWorkspace>(move |drag, window, cx| {
+                on_reorder_project_end(drag.project_id, project_count, window, cx);
+            }),
+    );
 
-    let on_new_ws_footer = Arc::clone(&actions.on_new_workspace);
+    let on_new_ws_footer = Rc::clone(&actions.on_new_workspace);
+    let on_dismiss_footer_btn = Rc::clone(&actions.on_dismiss_rename);
     let new_ws_hover_bg = theme.colors.linha.alpha(0.4);
     let footer_btn = div()
         .w_full()
@@ -1034,8 +1086,9 @@ pub fn render_sidebar(
                 .line_height(label_lh)
                 .text_color(theme.colors.papel)
                 .hover(move |s| s.bg(new_ws_hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    on_dismiss_footer_btn(window, cx);
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();

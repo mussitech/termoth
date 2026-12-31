@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
@@ -180,7 +180,7 @@ pub fn render_context_menu(
         .bg(theme.colors.grafite)
         .border_1()
         .border_color(theme.colors.linha)
-        .rounded(px(10.0))
+        .rounded(theme.geometry.radius_overlay)
         .shadow(theme.overlay_shadows())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -196,26 +196,26 @@ pub fn render_context_menu(
             collapsed,
         } => {
             let on_rename = {
-                let cb = Arc::clone(&actions.on_rename_workspace);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_rename_workspace);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, window, cx);
                 }) as UiAction
             };
             let on_new_tab = {
-                let cb = Arc::clone(&actions.on_new_tab_in_project);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_new_tab_in_project);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, window, cx);
                 }) as UiAction
             };
             let on_toggle_collapse = {
-                let cb = Arc::clone(&actions.on_toggle_collapse_workspace);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_toggle_collapse_workspace);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, window, cx);
                 }) as UiAction
             };
             let on_close = {
-                let cb = Arc::clone(&actions.on_close_workspace);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_close_workspace);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, window, cx);
                 }) as UiAction
             };
@@ -233,7 +233,7 @@ pub fn render_context_menu(
             for color in WorkspaceColor::ALL {
                 let card_colors = theme.workspace_card_colors(color);
                 let is_selected = color == current_color;
-                let on_color = Arc::clone(&actions.on_set_workspace_color);
+                let on_color = Rc::clone(&actions.on_set_workspace_color);
                 let hover_ring = theme.colors.papel;
                 swatch_row = swatch_row.child(
                     div()
@@ -356,32 +356,32 @@ pub fn render_context_menu(
             pinned,
         } => {
             let on_rename = {
-                let cb = Arc::clone(&actions.on_rename_tab);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_rename_tab);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(tab_id, window, cx);
                 }) as UiAction
             };
             let on_pin = {
-                let cb = Arc::clone(&actions.on_toggle_pin_tab);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_toggle_pin_tab);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(tab_id, window, cx);
                 }) as UiAction
             };
             let on_split_r = {
-                let cb = Arc::clone(&actions.on_split_tab_right);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_split_tab_right);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, tab_id, window, cx);
                 }) as UiAction
             };
             let on_split_d = {
-                let cb = Arc::clone(&actions.on_split_tab_down);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_split_tab_down);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(project_id, tab_id, window, cx);
                 }) as UiAction
             };
             let on_close = {
-                let cb = Arc::clone(&actions.on_close_tab);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_close_tab);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(tab_id, window, cx);
                 }) as UiAction
             };
@@ -441,32 +441,32 @@ pub fn render_context_menu(
             can_zoom,
         } => {
             let on_rename = {
-                let cb = Arc::clone(&actions.on_rename_pane);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_rename_pane);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(pane_id, window, cx);
                 }) as UiAction
             };
             let on_split_r = {
-                let cb = Arc::clone(&actions.on_split_pane_right);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_split_pane_right);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(pane_id, window, cx);
                 }) as UiAction
             };
             let on_split_d = {
-                let cb = Arc::clone(&actions.on_split_pane_down);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_split_pane_down);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(pane_id, window, cx);
                 }) as UiAction
             };
             let on_zoom = {
-                let cb = Arc::clone(&actions.on_toggle_zoom_pane);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_toggle_zoom_pane);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(tab_id, pane_id, window, cx);
                 }) as UiAction
             };
             let on_close = {
-                let cb = Arc::clone(&actions.on_close_pane);
-                Arc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let cb = Rc::clone(&actions.on_close_pane);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     cb(pane_id, window, cx);
                 }) as UiAction
             };
@@ -517,8 +517,8 @@ pub fn render_context_menu(
         }
     }
 
-    let on_dismiss_left = Arc::clone(&actions.on_dismiss);
-    let on_dismiss_right = Arc::clone(&actions.on_dismiss);
+    let on_dismiss_left = Rc::clone(&actions.on_dismiss);
+    let on_dismiss_right = Rc::clone(&actions.on_dismiss);
 
     div()
         .id("termoth-context-menu-scrim")

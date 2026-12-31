@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
@@ -395,7 +395,7 @@ pub fn render_palette(
     } else {
         for (idx, cmd) in matches.iter().copied().enumerate() {
             let is_selected = idx == selected;
-            let on_execute = Arc::clone(&actions.on_execute);
+            let on_execute = Rc::clone(&actions.on_execute);
             let hover_bg = theme.colors.noite.alpha(0.6);
 
             let mut row = div()
@@ -482,10 +482,14 @@ pub fn render_palette(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(search_header)
         .child(list);
 
-    let on_dismiss = Arc::clone(&actions.on_dismiss);
+    let on_dismiss_left = Rc::clone(&actions.on_dismiss);
+    let on_dismiss_right = Rc::clone(&actions.on_dismiss);
     div()
         .id("termoth-command-palette-scrim")
         .absolute()
@@ -501,7 +505,12 @@ pub fn render_palette(
         .items_center()
         .bg(theme.colors.noite.alpha(0.55))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_dismiss(window, cx);
+            cx.stop_propagation();
+            on_dismiss_left(window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            on_dismiss_right(window, cx);
         })
         .child(card)
         .into_any_element()

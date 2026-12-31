@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -125,11 +125,11 @@ pub fn render_find_bar(
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
-    let on_focus = Arc::clone(&actions.on_focus);
-    let on_case = Arc::clone(&actions.on_toggle_case);
-    let on_prev = Arc::clone(&actions.on_prev);
-    let on_next = Arc::clone(&actions.on_next);
-    let on_close = Arc::clone(&actions.on_close);
+    let on_focus = Rc::clone(&actions.on_focus);
+    let on_case = Rc::clone(&actions.on_toggle_case);
+    let on_prev = Rc::clone(&actions.on_prev);
+    let on_next = Rc::clone(&actions.on_next);
+    let on_close = Rc::clone(&actions.on_close);
 
     let hover_bg = theme.colors.linha.alpha(0.45);
     let hover_fg = theme.colors.papel;

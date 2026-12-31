@@ -341,23 +341,47 @@ impl GitBridge {
     }
 
     /// Registers `dir` for coalesced live git watching and triggers an immediate background snapshot.
+    ///
+    /// Rejects non-local, relative, UNC/SMB/device, control/Bidi, or redacted paths before any
+    /// filesystem inspection occurs.
     pub fn watch_dir(&self, dir: PathBuf) {
+        let Some(validated) = dir
+            .to_str()
+            .and_then(termoth_daemon::normalize_local_cwd)
+            .map(PathBuf::from)
+        else {
+            return;
+        };
         if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.try_send(GitCommand::WatchDir(dir));
+            let _ = tx.try_send(GitCommand::WatchDir(validated));
         }
     }
 
     /// Stops watching a previously registered directory.
     pub fn unwatch_dir(&self, dir: PathBuf) {
+        let Some(validated) = dir
+            .to_str()
+            .and_then(termoth_daemon::normalize_local_cwd)
+            .map(PathBuf::from)
+        else {
+            return;
+        };
         if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.try_send(GitCommand::UnwatchDir(dir));
+            let _ = tx.try_send(GitCommand::UnwatchDir(validated));
         }
     }
 
     /// Requests an immediate background refresh for `dir`.
     pub fn refresh_dir(&self, dir: PathBuf) {
+        let Some(validated) = dir
+            .to_str()
+            .and_then(termoth_daemon::normalize_local_cwd)
+            .map(PathBuf::from)
+        else {
+            return;
+        };
         if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.try_send(GitCommand::RefreshDir(dir));
+            let _ = tx.try_send(GitCommand::RefreshDir(validated));
         }
     }
 }
@@ -408,6 +432,14 @@ fn run_command_loop(
         match cmd {
             GitCommand::Shutdown => break,
             GitCommand::WatchDir(dir) => {
+                if dir
+                    .to_str()
+                    .and_then(termoth_daemon::normalize_local_cwd)
+                    .is_none()
+                    || !std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir())
+                {
+                    continue;
+                }
                 let canonical_dir = std::fs::canonicalize(&dir).ok();
 
                 let existing_root = {

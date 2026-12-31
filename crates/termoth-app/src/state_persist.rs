@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::env;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use termoth_redact::Redactor;
@@ -15,7 +17,7 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
-use crate::chrome::sanitize_display_text_opt;
+use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -39,12 +41,31 @@ const MAX_PERSISTED_PATH_CHARS: usize = 1024;
 const DEFAULT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static UI_STATE_REDACTOR: OnceLock<Option<Redactor>> = OnceLock::new();
+
+fn shared_redactor() -> Result<&'static Redactor, StatePersistError> {
+    UI_STATE_REDACTOR
+        .get_or_init(|| match Redactor::new() {
+            Ok(redactor) => Some(redactor),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to initialize UI state persistence secret redactor"
+                );
+                None
+            }
+        })
+        .as_ref()
+        .ok_or(StatePersistError::RedactorUnavailable)
+}
 
 /// Errors returned while validating, reading, or atomically writing `workspace-ui.json`.
 #[derive(Debug, Error)]
 pub enum StatePersistError {
     #[error("could not resolve Termoth user state directory")]
     MissingStateDir,
+    #[error("secret redactor is unavailable; refusing unredacted UI state persistence")]
+    RedactorUnavailable,
     #[error("unsafe UI state path `{}`: {reason}", .path.display())]
     UnsafePath { path: PathBuf, reason: &'static str },
     #[error(
@@ -58,7 +79,7 @@ pub enum StatePersistError {
     },
     #[error("UI state file exceeds maximum allowed size of {max} bytes")]
     FileTooLarge { max: usize },
-    #[error("unsupported UI state schema version {found} (supported <= {supported})")]
+    #[error("unsupported UI state schema version {found} (supported {supported})")]
     UnsupportedVersion { found: u32, supported: u32 },
     #[error("filesystem I/O error at `{}`: {source}", .path.display())]
     Io {
@@ -198,26 +219,61 @@ impl PersistedUiState {
         }
     }
 
-    /// Sanitizes and enforces collection bounds on a freshly deserialized [`PersistedUiState`].
+    /// Redacts, sanitizes, and enforces collection bounds on a [`PersistedUiState`] using an
+    /// explicit [`Redactor`].
     #[must_use]
-    pub fn normalized(mut self) -> Self {
+    pub fn normalized_with_redactor(mut self, redactor: &Redactor) -> Self {
         self.version = UI_STATE_SCHEMA_VERSION;
         self.workspaces.truncate(MAX_PERSISTED_WORKSPACES);
         for ws in &mut self.workspaces {
-            ws.name = strip_and_cap(&ws.name, MAX_WORKSPACE_NAME_CHARS);
-            ws.root_path = strip_and_cap(&ws.root_path, MAX_PERSISTED_PATH_CHARS);
+            ws.name = redact_and_cap(redactor, &ws.name, MAX_WORKSPACE_NAME_CHARS);
+            ws.root_path = redact_and_cap(redactor, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
             ws.color = ws.resolved_color().as_str().to_owned();
             ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
             for tab in &mut ws.tabs {
                 tab.custom_title = tab
                     .custom_title
                     .as_deref()
-                    .map(|s| strip_and_cap(s, MAX_WORKSPACE_NAME_CHARS))
+                    .map(|s| redact_and_cap(redactor, s, MAX_WORKSPACE_NAME_CHARS))
                     .filter(|s| !s.is_empty());
                 tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
                 let mut clean_titles = BTreeMap::new();
                 for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
-                    let clean = strip_and_cap(title, MAX_WORKSPACE_NAME_CHARS);
+                    let clean = redact_and_cap(redactor, title, MAX_WORKSPACE_NAME_CHARS);
+                    if !clean.is_empty() {
+                        clean_titles.insert(pane_id, clean);
+                    }
+                }
+                tab.pane_titles = clean_titles;
+            }
+        }
+        self
+    }
+
+    /// Sanitizes and enforces collection bounds on a [`PersistedUiState`], failing closed through
+    /// the shared [`Redactor`].
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if let Ok(redactor) = shared_redactor() {
+            return self.normalized_with_redactor(redactor);
+        }
+        self.version = UI_STATE_SCHEMA_VERSION;
+        self.workspaces.truncate(MAX_PERSISTED_WORKSPACES);
+        for ws in &mut self.workspaces {
+            ws.name = sanitize_persisted_label(None, &ws.name);
+            ws.root_path = sanitize_display_text_opt(None, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
+            ws.color = ws.resolved_color().as_str().to_owned();
+            ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            for tab in &mut ws.tabs {
+                tab.custom_title = tab
+                    .custom_title
+                    .as_deref()
+                    .map(|s| sanitize_persisted_label(None, s))
+                    .filter(|s| !s.is_empty());
+                tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+                let mut clean_titles = BTreeMap::new();
+                for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
+                    let clean = sanitize_persisted_label(None, title);
                     if !clean.is_empty() {
                         clean_titles.insert(pane_id, clean);
                     }
@@ -242,11 +298,8 @@ fn sanitize_persisted_label(redactor: Option<&Redactor>, raw: &str) -> String {
         .to_owned()
 }
 
-fn strip_and_cap(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|&ch| !crate::chrome::is_disallowed_ui_char(ch))
-        .take(max_chars)
-        .collect::<String>()
+fn redact_and_cap(redactor: &Redactor, raw: &str, max_chars: usize) -> String {
+    sanitize_display_text(redactor, raw, max_chars)
         .trim()
         .to_owned()
 }
@@ -357,38 +410,16 @@ fn validate_state_path(path: &Path) -> Result<&Path, StatePersistError> {
     Ok(parent)
 }
 
-/// Strictly loads and validates `workspace-ui.json` from `path`.
+/// Strictly loads, validates, and redacts `workspace-ui.json` from `path`.
 ///
-/// Rejects symlinks, non-regular files, hardlinks (Unix), reparse points (Windows), files larger
-/// than [`MAX_UI_STATE_BYTES`], and newer schema versions.
+/// Rejects symlinks, non-regular files, FIFOs/devices, hardlinks/wrong-owner/loose-mode files
+/// (Unix), reparse points (Windows), files larger than [`MAX_UI_STATE_BYTES`], and unsupported
+/// schema versions (`version != 1`).
 pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError> {
+    let redactor = shared_redactor()?;
     let parent = validate_state_path(path)?;
     platform_fs::validate_existing_parent_dir(parent)?;
-    platform_fs::validate_existing_file_for_read(path)?;
-
-    let file =
-        OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|source| StatePersistError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    let meta = file.metadata().map_err(|source| StatePersistError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(StatePersistError::UnsafePath {
-            path: path.to_path_buf(),
-            reason: "state path is not a regular file",
-        });
-    }
-    if meta.len() > MAX_UI_STATE_BYTES as u64 {
-        return Err(StatePersistError::FileTooLarge {
-            max: MAX_UI_STATE_BYTES,
-        });
-    }
+    let file = platform_fs::open_verified_file_for_read(path)?;
 
     let mut raw = Vec::new();
     let max_plus_one = (MAX_UI_STATE_BYTES as u64).saturating_add(1);
@@ -405,13 +436,13 @@ pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError>
     }
 
     let parsed: PersistedUiState = serde_json::from_slice(&raw)?;
-    if parsed.version > UI_STATE_SCHEMA_VERSION {
+    if parsed.version == 0 || parsed.version > UI_STATE_SCHEMA_VERSION {
         return Err(StatePersistError::UnsupportedVersion {
             found: parsed.version,
             supported: UI_STATE_SCHEMA_VERSION,
         });
     }
-    Ok(parsed.normalized())
+    Ok(parsed.normalized_with_redactor(redactor))
 }
 
 /// Fail-open loader used at app startup: returns an empty [`PersistedUiState`] when the file is
@@ -433,14 +464,15 @@ pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
     }
 }
 
-/// Atomically writes `state` to `path` with owner-only `0o700` directory and `0o600` file
-/// permissions (on Unix), rejecting symlink or hardlink targets.
+/// Atomically redacts and writes `state` to `path` with owner-only `0o700` directory and `0o600`
+/// file permissions (on Unix), rejecting symlink, hardlink, or foreign-owned targets.
 pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StatePersistError> {
+    let redactor = shared_redactor()?;
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;
 
-    let normalized = state.clone().normalized();
+    let normalized = state.clone().normalized_with_redactor(redactor);
     let payload = serde_json::to_vec_pretty(&normalized)?;
     if payload.len() > MAX_UI_STATE_BYTES {
         return Err(StatePersistError::FileTooLarge {
@@ -450,6 +482,7 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
 
     let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
     let write_res = (|| -> Result<(), StatePersistError> {
+        platform_fs::harden_open_temp_file(&tmp_path, &tmp_file)?;
         tmp_file
             .write_all(&payload)
             .map_err(|source| StatePersistError::Io {
@@ -462,7 +495,6 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
                 path: tmp_path.clone(),
                 source,
             })?;
-        platform_fs::harden_open_temp_file(&tmp_path, &tmp_file)?;
         Ok(())
     })();
 
@@ -489,11 +521,31 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
     Ok(())
 }
 
+fn random_temp_nonce(pid: u32, seq: u64) -> (u64, u64) {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_nanos());
+    let mut hi_hasher = RandomState::new().build_hasher();
+    hi_hasher.write_u32(pid);
+    hi_hasher.write_u64(seq);
+    hi_hasher.write_u128(now_nanos);
+
+    let mut lo_hasher = RandomState::new().build_hasher();
+    lo_hasher.write_u128(now_nanos);
+    lo_hasher.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    lo_hasher.write_u32(pid);
+
+    (hi_hasher.finish(), lo_hasher.finish())
+}
+
 fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), StatePersistError> {
     let pid = std::process::id();
     for _ in 0..32 {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".workspace-ui.json.tmp.{pid}.{seq}"));
+        let (nonce_hi, nonce_lo) = random_temp_nonce(pid, seq);
+        let tmp_path = parent.join(format!(
+            ".workspace-ui.json.tmp.{pid}.{seq}.{nonce_hi:016x}{nonce_lo:016x}"
+        ));
         match platform_fs::open_new_owner_only_file(&tmp_path) {
             Ok(file) => return Ok((tmp_path, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -623,7 +675,7 @@ mod platform_fs {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
-    use crate::state_persist::StatePersistError;
+    use crate::state_persist::{MAX_UI_STATE_BYTES, StatePersistError};
 
     const DIR_MODE_OWNER_ONLY: u32 = 0o700;
     const FILE_MODE_OWNER_ONLY: u32 = 0o600;
@@ -633,15 +685,16 @@ mod platform_fs {
 
     fn is_secure_dir_mode(mode: u32) -> bool {
         let masked = mode & MODE_BITS_MASK;
-        (masked & DIR_DISALLOWED_BITS) == 0 && masked == DIR_MODE_OWNER_ONLY
+        (masked & DIR_DISALLOWED_BITS) == 0 && (masked & 0o777) == DIR_MODE_OWNER_ONLY
     }
 
     fn is_secure_file_mode(mode: u32) -> bool {
         let masked = mode & MODE_BITS_MASK;
-        (masked & FILE_DISALLOWED_BITS) == 0 && masked == FILE_MODE_OWNER_ONLY
+        (masked & FILE_DISALLOWED_BITS) == 0 && (masked & 0o777) == FILE_MODE_OWNER_ONLY
     }
 
     pub(super) fn validate_existing_parent_dir(dir: &Path) -> Result<(), StatePersistError> {
+        let euid = termoth_daemon::current_effective_uid();
         let meta = fs::symlink_metadata(dir).map_err(|source| StatePersistError::Io {
             path: dir.to_path_buf(),
             source,
@@ -658,12 +711,27 @@ mod platform_fs {
                 reason: "state parent path is not a directory",
             });
         }
+        if meta.uid() != euid {
+            return Err(StatePersistError::UnsafePath {
+                path: dir.to_path_buf(),
+                reason: "state directory is not owned by the current effective UID",
+            });
+        }
+        let mode = meta.permissions().mode() & MODE_BITS_MASK;
+        if !is_secure_dir_mode(mode) {
+            return Err(StatePersistError::InsecurePermissions {
+                path: dir.to_path_buf(),
+                mode,
+                expected: DIR_MODE_OWNER_ONLY,
+            });
+        }
         Ok(())
     }
 
     pub(super) fn ensure_owner_only_dir(dir: &Path) -> Result<(), StatePersistError> {
+        let euid = termoth_daemon::current_effective_uid();
         match fs::symlink_metadata(dir) {
-            Ok(meta) => verify_or_harden_dir(dir, &meta),
+            Ok(meta) => verify_or_harden_dir(dir, &meta, euid),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 match DirBuilder::new()
                     .recursive(true)
@@ -683,7 +751,7 @@ mod platform_fs {
                     path: dir.to_path_buf(),
                     source,
                 })?;
-                verify_or_harden_dir(dir, &meta)
+                verify_or_harden_dir(dir, &meta, euid)
             }
             Err(source) => Err(StatePersistError::Io {
                 path: dir.to_path_buf(),
@@ -692,7 +760,11 @@ mod platform_fs {
         }
     }
 
-    fn verify_or_harden_dir(dir: &Path, meta: &Metadata) -> Result<(), StatePersistError> {
+    fn verify_or_harden_dir(
+        dir: &Path,
+        meta: &Metadata,
+        euid: u32,
+    ) -> Result<(), StatePersistError> {
         if meta.file_type().is_symlink() {
             return Err(StatePersistError::UnsafePath {
                 path: dir.to_path_buf(),
@@ -703,6 +775,12 @@ mod platform_fs {
             return Err(StatePersistError::UnsafePath {
                 path: dir.to_path_buf(),
                 reason: "state parent path is not a directory",
+            });
+        }
+        if meta.uid() != euid {
+            return Err(StatePersistError::UnsafePath {
+                path: dir.to_path_buf(),
+                reason: "state directory is not owned by the current effective UID",
             });
         }
         let mode = meta.permissions().mode() & MODE_BITS_MASK;
@@ -718,7 +796,10 @@ mod platform_fs {
                 path: dir.to_path_buf(),
                 source,
             })?;
-            if recheck.file_type().is_symlink() || !recheck.file_type().is_dir() {
+            if recheck.file_type().is_symlink()
+                || !recheck.file_type().is_dir()
+                || recheck.uid() != euid
+            {
                 return Err(StatePersistError::UnsafePath {
                     path: dir.to_path_buf(),
                     reason: "state directory changed unexpectedly",
@@ -736,17 +817,56 @@ mod platform_fs {
         Ok(())
     }
 
-    pub(super) fn validate_existing_file_for_read(path: &Path) -> Result<(), StatePersistError> {
-        let meta = fs::symlink_metadata(path).map_err(|source| StatePersistError::Io {
+    pub(super) fn open_verified_file_for_read(path: &Path) -> Result<File, StatePersistError> {
+        let euid = termoth_daemon::current_effective_uid();
+        let path_meta = fs::symlink_metadata(path).map_err(|source| StatePersistError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        reject_unsafe_file_meta(path, &meta)
+        reject_unsafe_file_meta(path, &path_meta, euid, true)?;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK)
+            .open(path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(termoth_daemon::UNIX_ELOOP) {
+                    StatePersistError::UnsafePath {
+                        path: path.to_path_buf(),
+                        reason: "symlinks are not permitted for UI state files",
+                    }
+                } else {
+                    StatePersistError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?;
+
+        let fd_meta = file.metadata().map_err(|source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        reject_unsafe_file_meta(path, &fd_meta, euid, true)?;
+
+        if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(StatePersistError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "UI state file changed between metadata check and open",
+            });
+        }
+        if fd_meta.len() > MAX_UI_STATE_BYTES as u64 {
+            return Err(StatePersistError::FileTooLarge {
+                max: MAX_UI_STATE_BYTES,
+            });
+        }
+        Ok(file)
     }
 
     pub(super) fn reject_unsafe_target_before_write(path: &Path) -> Result<(), StatePersistError> {
+        let euid = termoth_daemon::current_effective_uid();
         match fs::symlink_metadata(path) {
-            Ok(meta) => reject_unsafe_file_meta(path, &meta),
+            Ok(meta) => reject_unsafe_file_meta(path, &meta, euid, false),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(source) => Err(StatePersistError::Io {
                 path: path.to_path_buf(),
@@ -755,7 +875,12 @@ mod platform_fs {
         }
     }
 
-    fn reject_unsafe_file_meta(path: &Path, meta: &Metadata) -> Result<(), StatePersistError> {
+    fn reject_unsafe_file_meta(
+        path: &Path,
+        meta: &Metadata,
+        euid: u32,
+        require_owner_only_mode: bool,
+    ) -> Result<(), StatePersistError> {
         if meta.file_type().is_symlink() {
             return Err(StatePersistError::UnsafePath {
                 path: path.to_path_buf(),
@@ -768,11 +893,27 @@ mod platform_fs {
                 reason: "UI state target is not a regular file",
             });
         }
-        if meta.nlink() > 1 {
+        if meta.nlink() != 1 {
             return Err(StatePersistError::UnsafePath {
                 path: path.to_path_buf(),
                 reason: "hardlinked files are not permitted for UI state files",
             });
+        }
+        if meta.uid() != euid {
+            return Err(StatePersistError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "UI state file is not owned by the current effective UID",
+            });
+        }
+        if require_owner_only_mode {
+            let mode = meta.permissions().mode() & MODE_BITS_MASK;
+            if !is_secure_file_mode(mode) {
+                return Err(StatePersistError::InsecurePermissions {
+                    path: path.to_path_buf(),
+                    mode,
+                    expected: FILE_MODE_OWNER_ONLY,
+                });
+            }
         }
         Ok(())
     }
@@ -782,14 +923,17 @@ mod platform_fs {
             .write(true)
             .create_new(true)
             .mode(FILE_MODE_OWNER_ONLY)
+            .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK)
             .open(path)
     }
 
     pub(super) fn harden_open_temp_file(path: &Path, file: &File) -> Result<(), StatePersistError> {
+        let euid = termoth_daemon::current_effective_uid();
         let meta = file.metadata().map_err(|source| StatePersistError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        reject_unsafe_file_meta(path, &meta, euid, false)?;
         let mode = meta.permissions().mode() & MODE_BITS_MASK;
         if !is_secure_file_mode(mode) {
             file.set_permissions(Permissions::from_mode(FILE_MODE_OWNER_ONLY))
@@ -802,14 +946,7 @@ mod platform_fs {
                 path: path.to_path_buf(),
                 source,
             })?;
-            let verified_mode = verified.permissions().mode() & MODE_BITS_MASK;
-            if !is_secure_file_mode(verified_mode) {
-                return Err(StatePersistError::InsecurePermissions {
-                    path: path.to_path_buf(),
-                    mode: verified_mode,
-                    expected: FILE_MODE_OWNER_ONLY,
-                });
-            }
+            reject_unsafe_file_meta(path, &verified, euid, true)?;
         }
         Ok(())
     }
@@ -821,7 +958,7 @@ mod platform_fs {
     use std::io::{self, ErrorKind};
     use std::path::Path;
 
-    use crate::state_persist::StatePersistError;
+    use crate::state_persist::{MAX_UI_STATE_BYTES, StatePersistError};
 
     #[cfg(windows)]
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -882,12 +1019,32 @@ mod platform_fs {
         }
     }
 
-    pub(super) fn validate_existing_file_for_read(path: &Path) -> Result<(), StatePersistError> {
-        let meta = fs::symlink_metadata(path).map_err(|source| StatePersistError::Io {
+    pub(super) fn open_verified_file_for_read(path: &Path) -> Result<File, StatePersistError> {
+        let path_meta = fs::symlink_metadata(path).map_err(|source| StatePersistError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        reject_unsafe_file_meta(path, &meta)
+        reject_unsafe_file_meta(path, &path_meta)?;
+
+        let file =
+            OpenOptions::new()
+                .read(true)
+                .open(path)
+                .map_err(|source| StatePersistError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        let fd_meta = file.metadata().map_err(|source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        reject_unsafe_file_meta(path, &fd_meta)?;
+        if fd_meta.len() > MAX_UI_STATE_BYTES as u64 {
+            return Err(StatePersistError::FileTooLarge {
+                max: MAX_UI_STATE_BYTES,
+            });
+        }
+        Ok(file)
     }
 
     pub(super) fn reject_unsafe_target_before_write(path: &Path) -> Result<(), StatePersistError> {

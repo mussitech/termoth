@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext as _, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -39,6 +39,7 @@ pub struct TitlebarActions {
     pub on_start_rename_tab: UiCallback<TabId>,
     pub on_open_tab_menu: UiCallback3<ProjectId, TabId, Point<Pixels>>,
     pub on_hover_tab: UiCallback2<TabId, bool>,
+    pub on_dismiss_rename: UiAction,
     pub on_new_tab: UiAction,
     pub on_toggle_sidebar: UiAction,
     pub on_split_right: UiAction,
@@ -82,13 +83,14 @@ pub fn render_titlebar(
     for (tab_idx, tab) in tabs.iter().enumerate() {
         let tab_id = tab.id;
         let project_id = tab.project_id;
-        let on_select = Arc::clone(&actions.on_select_tab);
-        let on_close = Arc::clone(&actions.on_close_tab);
-        let on_toggle_pin = Arc::clone(&actions.on_toggle_pin_tab);
-        let on_reorder = Arc::clone(&actions.on_reorder_tab);
-        let on_rename = Arc::clone(&actions.on_start_rename_tab);
-        let on_menu = Arc::clone(&actions.on_open_tab_menu);
-        let on_hover = Arc::clone(&actions.on_hover_tab);
+        let on_select = Rc::clone(&actions.on_select_tab);
+        let on_close = Rc::clone(&actions.on_close_tab);
+        let on_toggle_pin = Rc::clone(&actions.on_toggle_pin_tab);
+        let on_reorder = Rc::clone(&actions.on_reorder_tab);
+        let on_rename = Rc::clone(&actions.on_start_rename_tab);
+        let on_menu = Rc::clone(&actions.on_open_tab_menu);
+        let on_hover = Rc::clone(&actions.on_hover_tab);
+        let on_dismiss_rename = Rc::clone(&actions.on_dismiss_rename);
 
         let pill_bg = if tab.active {
             theme.colors.grafite
@@ -123,8 +125,9 @@ pub fn render_titlebar(
             .on_hover(move |&is_hovered, window, cx| {
                 on_hover(tab_id, is_hovered, window, cx);
             })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
+                on_dismiss_rename(window, cx);
             })
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                 cx.stop_propagation();
@@ -169,6 +172,7 @@ pub fn render_titlebar(
         let trailing_slot = if tab.pinned {
             let pin_hover_bg = theme.colors.linha.alpha(0.55);
             let pin_hover_fg = theme.colors.papel;
+            let on_dismiss_pin = Rc::clone(&actions.on_dismiss_rename);
             div()
                 .id(SharedString::from(format!("tab-unpin-{}", tab_id.0)))
                 .w(px(18.0))
@@ -183,8 +187,9 @@ pub fn render_titlebar(
                 .text_color(theme.colors.cursor)
                 .hover(move |s| s.bg(pin_hover_bg).text_color(pin_hover_fg))
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    on_dismiss_pin(window, cx);
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
@@ -195,6 +200,7 @@ pub fn render_titlebar(
         } else if tab.active || tab.hovered {
             let close_hover_bg = theme.colors.linha.alpha(0.55);
             let close_hover_fg = theme.colors.papel;
+            let on_dismiss_close = Rc::clone(&actions.on_dismiss_rename);
             div()
                 .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
                 .w(px(18.0))
@@ -208,8 +214,9 @@ pub fn render_titlebar(
                 .text_size(px(12.0))
                 .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    on_dismiss_close(window, cx);
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
@@ -259,7 +266,9 @@ pub fn render_titlebar(
         tab_strip = tab_strip.child(pill);
     }
 
-    let on_new_tab = Arc::clone(&actions.on_new_tab);
+    let on_new_tab = Rc::clone(&actions.on_new_tab);
+    let on_dismiss_new_tab = Rc::clone(&actions.on_dismiss_rename);
+    let on_dismiss_bar = Rc::clone(&actions.on_dismiss_rename);
     let new_tab_hover_bg = theme.colors.grafite;
     let new_tab_hover_fg = theme.colors.papel;
     let new_tab_btn = div()
@@ -275,8 +284,9 @@ pub fn render_titlebar(
         .text_size(px(15.0))
         .cursor_pointer()
         .hover(move |s| s.bg(new_tab_hover_bg).text_color(new_tab_hover_fg))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
+            on_dismiss_new_tab(window, cx);
         })
         .on_click(move |_, window, cx| {
             on_new_tab(window, cx);
@@ -298,7 +308,8 @@ pub fn render_titlebar(
         .border_color(theme.colors.linha)
         .shadow(theme.chrome_shadows())
         .pr(theme.geometry.spacing_sm)
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            on_dismiss_bar(window, cx);
             if event.click_count >= 2 {
                 window.zoom_window();
             } else {
@@ -326,14 +337,16 @@ fn render_right_pill_dock(
     sidebar_open: bool,
     actions: &TitlebarActions,
 ) -> AnyElement {
-    let on_sidebar = Arc::clone(&actions.on_toggle_sidebar);
-    let on_split_right = Arc::clone(&actions.on_split_right);
-    let on_split_down = Arc::clone(&actions.on_split_down);
-    let on_palette = Arc::clone(&actions.on_toggle_palette);
+    let on_sidebar = Rc::clone(&actions.on_toggle_sidebar);
+    let on_split_right = Rc::clone(&actions.on_split_right);
+    let on_split_down = Rc::clone(&actions.on_split_down);
+    let on_palette = Rc::clone(&actions.on_toggle_palette);
+    let on_dismiss_dock = Rc::clone(&actions.on_dismiss_rename);
 
     let dock_btn = |id: &'static str, label: SharedString, active: bool, handler: UiAction| {
         let hover_bg = theme.colors.linha.alpha(0.45);
         let hover_fg = theme.colors.papel;
+        let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
         let mut btn = div()
             .id(id)
             .h(px(24.0))
@@ -347,8 +360,9 @@ fn render_right_pill_dock(
             .text_size(px(11.0))
             .font(crate::chrome::mono_medium_font())
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
+                on_dismiss(window, cx);
             })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -389,8 +403,9 @@ fn render_right_pill_dock(
         .border_1()
         .border_color(theme.colors.linha)
         .shadow(theme.chrome_shadows())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
+            on_dismiss_dock(window, cx);
         })
         .child(dock_btn(
             "dock-toggle-sidebar",

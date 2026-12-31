@@ -1,9 +1,9 @@
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, SharedString,
+    Size, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use termoth_monitor::{SystemMonitorSnapshot, format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneId;
@@ -28,6 +28,7 @@ pub struct MonitorModalPaneRow {
     pub cpu_percent: f32,
     pub rss_bytes: u64,
     pub active: bool,
+    pub pinned_protected: bool,
 }
 
 /// Snapshot model passed into [`render_monitor_modal`].
@@ -57,6 +58,7 @@ impl fmt::Debug for MonitorModalActions {
 pub fn render_monitor_modal(
     theme: &TermothTheme,
     model: &MonitorModalModel,
+    viewport_size: Size<Pixels>,
     actions: &MonitorModalActions,
 ) -> AnyElement {
     let (label_font, _, _) = ui_label_font(theme);
@@ -64,7 +66,7 @@ pub fn render_monitor_modal(
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
-    let on_dismiss_btn = Arc::clone(&actions.on_dismiss);
+    let on_dismiss_btn = Rc::clone(&actions.on_dismiss);
     let close_hover_bg = theme.colors.linha.alpha(0.5);
     let close_hover_fg = theme.colors.papel;
 
@@ -151,26 +153,41 @@ pub fn render_monitor_modal(
         );
 
     let mut body = div()
+        .id("monitor-modal-body")
         .w_full()
         .flex_1()
         .min_h(px(0.0))
+        .overflow_y_scroll()
         .p(theme.geometry.spacing_md)
         .flex()
         .flex_col()
         .gap(theme.geometry.spacing_md);
 
     if let Some(snap) = model.snapshot.as_ref() {
-        // 1. Host CPU & RAM bars.
-        let host_cpu_pct = snap.host_cpu_percent.clamp(0.0, 100.0);
+        // 1. Host CPU & RAM bars (strictly finite so `NaN`/inf can never corrupt layout ratios).
+        let host_cpu_pct = if snap.host_cpu_percent.is_finite() {
+            snap.host_cpu_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         let host_cpu_sev = classify_percent_severity(host_cpu_pct);
-        let host_mem_pct = snap.host_memory_percent().clamp(0.0, 100.0);
+        let raw_mem_pct = snap.host_memory_percent();
+        let host_mem_pct = if raw_mem_pct.is_finite() {
+            raw_mem_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         let host_mem_sev = classify_percent_severity(host_mem_pct);
 
         let meter_row = |label: &'static str,
                          readout: SharedString,
                          pct: f32,
                          sev: crate::monitor_bridge::TelemetrySeverity| {
-            let ratio = (pct / 100.0).clamp(0.0, 1.0);
+            let ratio = if pct.is_finite() {
+                (pct / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             div()
                 .w_full()
                 .flex()
@@ -396,8 +413,8 @@ pub fn render_monitor_modal(
     } else {
         for pane in &model.panes {
             let pane_id = pane.pane_id;
-            let on_focus = Arc::clone(&actions.on_focus_pane);
-            let on_close = Arc::clone(&actions.on_close_pane);
+            let on_focus = Rc::clone(&actions.on_focus_pane);
+            let on_close = Rc::clone(&actions.on_close_pane);
             let row_hover_bg = theme.colors.noite.alpha(0.7);
             let btn_hover_bg = theme.colors.linha.alpha(0.5);
             let close_hover_bg = theme.colors.erro.alpha(0.22);
@@ -531,7 +548,19 @@ pub fn render_monitor_modal(
                                 })
                                 .child("Focus"),
                         )
-                        .child(
+                        .child(if pane.pinned_protected {
+                            div()
+                                .id(SharedString::from(format!("monitor-close-{}", pane_id.0)))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.geometry.radius_compact)
+                                .text_color(theme.colors.apagado.alpha(0.35))
+                                .text_size(px(12.0))
+                                .child("×")
+                        } else {
                             div()
                                 .id(SharedString::from(format!("monitor-close-{}", pane_id.0)))
                                 .w(px(22.0))
@@ -551,8 +580,8 @@ pub fn render_monitor_modal(
                                     cx.stop_propagation();
                                     on_close(pane_id, window, cx);
                                 })
-                                .child("×"),
-                        ),
+                                .child("×")
+                        }),
                 );
 
             panes_list = panes_list.child(row);
@@ -602,14 +631,18 @@ pub fn render_monitor_modal(
 
     body = body.child(panes_section);
 
+    let vh = f32::from(viewport_size.height);
+    let max_modal_h = if vh.is_finite() {
+        (vh - 48.0 - 34.0).clamp(160.0, 540.0)
+    } else {
+        540.0
+    };
     let modal_card = div()
         .id("termoth-monitor-modal-card")
-        .absolute()
-        .bottom(px(34.0))
-        .right(px(14.0))
         .w(px(512.0))
         .max_w_full()
-        .max_h(px(540.0))
+        .max_h(px(max_modal_h))
+        .min_h(px(0.0))
         .flex()
         .flex_col()
         .bg(theme.colors.grafite)
@@ -627,7 +660,8 @@ pub fn render_monitor_modal(
         .child(header)
         .child(body);
 
-    let on_dismiss = Arc::clone(&actions.on_dismiss);
+    let on_dismiss_left = Rc::clone(&actions.on_dismiss);
+    let on_dismiss_right = Rc::clone(&actions.on_dismiss);
     div()
         .id("termoth-monitor-modal-scrim")
         .absolute()
@@ -635,9 +669,20 @@ pub fn render_monitor_modal(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
+        .pt(px(48.0))
+        .pb(px(34.0))
+        .px(px(14.0))
+        .flex()
+        .flex_col()
+        .items_end()
+        .justify_end()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
-            on_dismiss(window, cx);
+            on_dismiss_left(window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            on_dismiss_right(window, cx);
         })
         .child(modal_card)
         .into_any_element()

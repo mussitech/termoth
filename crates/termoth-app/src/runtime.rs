@@ -624,7 +624,8 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match run_rpc(client.list_pane_pids()).await {
-                Ok((daemon_pid, panes)) => {
+                Ok((daemon_pid, mut panes)) => {
+                    panes.truncate(termoth_monitor::MAX_TRACKED_PANES);
                     let _ = event_tx
                         .send(DaemonUiEvent::PanePids { daemon_pid, panes })
                         .await;

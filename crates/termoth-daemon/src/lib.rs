@@ -45,10 +45,27 @@ use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
 pub use client::{DaemonClient, DaemonEventStream};
-pub use pane_actor::{PaneEffectState, VtEffectOutcome, process_vt_effects_to_store};
+pub use pane_actor::{
+    PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
+};
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
 pub use transport::{IpcEndpoint, default_ipc_endpoint, read_framed, write_framed};
+
+/// Returns the current process's effective Unix user ID (`geteuid(2)`).
+#[cfg(unix)]
+#[must_use]
+pub fn current_effective_uid() -> u32 {
+    sys::effective_uid()
+}
+
+/// Portable Unix `O_NOFOLLOW | O_NONBLOCK` flag bitmask for `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+pub const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = sys::UNIX_OPEN_NOFOLLOW_NONBLOCK;
+
+/// Portable Unix `ELOOP` errno returned by `open(2)` with `O_NOFOLLOW` on a symlink.
+#[cfg(unix)]
+pub const UNIX_ELOOP: i32 = sys::UNIX_ELOOP;
 
 /// Default idle interval before compacting detached or quiescent pane scrollback.
 pub const DEFAULT_IDLE_COMPRESS_AFTER: Duration = Duration::from_secs(30);

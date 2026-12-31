@@ -9,7 +9,7 @@ pub mod split_view;
 pub mod titlebar;
 
 use std::cmp::Reverse;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     App, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
@@ -23,17 +23,17 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
 
-/// Shared callback invoked with no payload from chrome UI elements.
-pub type UiAction = Arc<dyn Fn(&mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with no payload from chrome UI elements.
+pub type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Shared callback invoked with a single payload argument from chrome UI elements.
-pub type UiCallback<T> = Arc<dyn Fn(T, &mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with a single payload argument from chrome UI elements.
+pub type UiCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
-/// Shared callback invoked with two payload arguments from chrome UI elements.
-pub type UiCallback2<A, B> = Arc<dyn Fn(A, B, &mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with two payload arguments from chrome UI elements.
+pub type UiCallback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
 
-/// Shared callback invoked with three payload arguments from chrome UI elements.
-pub type UiCallback3<A, B, C> = Arc<dyn Fn(A, B, C, &mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with three payload arguments from chrome UI elements.
+pub type UiCallback3<A, B, C> = Rc<dyn Fn(A, B, C, &mut Window, &mut App)>;
 
 /// Maximum length in Unicode scalar values for sanitized display labels and interactive queries.
 pub const DEFAULT_MAX_DISPLAY_CHARS: usize = 256;
@@ -235,18 +235,23 @@ pub fn footer_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pix
     (ui_font(weight, style.tabular_nums), size, line_height)
 }
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width spoofing characters,
-/// and Unicode line/paragraph separators.
+/// Returns `true` for Unicode Bidi overrides/isolates/marks, invisible/format spoofing
+/// characters, tag characters, and Unicode line/paragraph separators.
 #[must_use]
 pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
