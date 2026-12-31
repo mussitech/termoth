@@ -64,26 +64,26 @@ use termoth_vt_sys::{
     GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
-    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_TITLE_REPORT, GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_REPORT, GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
-    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
-    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, GhosttyBuffer, GhosttyCell, GhosttyCellContentTag,
-    GhosttyCellSemanticContent, GhosttyCellWide, GhosttyColorPaletteIndex, GhosttyColorRgb,
-    GhosttyCursorStyle, GhosttyFormatter, GhosttyFormatterExtras, GhosttyFormatterFormat,
-    GhosttyGridRef, GhosttyKittyKeyFlags, GhosttyMode, GhosttyPoint, GhosttyPointCoordinate,
-    GhosttyPointValue, GhosttyRenderState, GhosttyRenderStateColors, GhosttyRenderStateCursor,
-    GhosttyRenderStateDirty, GhosttyRenderStateImageIterator, GhosttyRenderStateRowCells,
-    GhosttyRenderStateRowId, GhosttyRenderStateRowIterator, GhosttyRow, GhosttyRowSemanticPrompt,
-    GhosttySizedStruct, GhosttyStyle, GhosttyStyleColor, GhosttyTerminal,
-    GhosttyTerminalCompressionMode, GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage,
-    GhosttyTerminalModeConfig, GhosttyTerminalScreen, GhosttyTerminalScrollViewport,
-    GhosttyTerminalScrollViewportValue, ghostty_cell_get, ghostty_formatter_format_buf,
-    ghostty_formatter_free, ghostty_formatter_set, ghostty_formatter_terminal_new,
-    ghostty_grid_ref_cell, ghostty_grid_ref_graphemes, ghostty_grid_ref_hyperlink_uri,
-    ghostty_grid_ref_row, ghostty_grid_ref_style, ghostty_render_state_begin_update,
-    ghostty_render_state_clean, ghostty_render_state_end_update, ghostty_render_state_free,
-    ghostty_render_state_get, ghostty_render_state_image_iterator_free,
+    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
+    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_OPT_TITLE_REPORT,
+    GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES, GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_REPORT,
+    GHOSTTY_TERMINAL_SCREEN_ALTERNATE, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, GhosttyBuffer,
+    GhosttyCell, GhosttyCellContentTag, GhosttyCellSemanticContent, GhosttyCellWide,
+    GhosttyColorPaletteIndex, GhosttyColorRgb, GhosttyCursorStyle, GhosttyFormatter,
+    GhosttyFormatterExtras, GhosttyFormatterFormat, GhosttyGridRef, GhosttyKittyKeyFlags,
+    GhosttyMode, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyRenderState,
+    GhosttyRenderStateColors, GhosttyRenderStateCursor, GhosttyRenderStateDirty,
+    GhosttyRenderStateImageIterator, GhosttyRenderStateRowCells, GhosttyRenderStateRowId,
+    GhosttyRenderStateRowIterator, GhosttyRow, GhosttyRowSemanticPrompt, GhosttySizedStruct,
+    GhosttyStyle, GhosttyStyleColor, GhosttyTerminal, GhosttyTerminalCompressionMode,
+    GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage, GhosttyTerminalModeConfig,
+    GhosttyTerminalScreen, GhosttyTerminalScrollViewport, GhosttyTerminalScrollViewportValue,
+    ghostty_cell_get, ghostty_formatter_format_buf, ghostty_formatter_free, ghostty_formatter_set,
+    ghostty_formatter_terminal_new, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes,
+    ghostty_grid_ref_hyperlink_uri, ghostty_grid_ref_row, ghostty_grid_ref_style,
+    ghostty_render_state_begin_update, ghostty_render_state_clean, ghostty_render_state_end_update,
+    ghostty_render_state_free, ghostty_render_state_get, ghostty_render_state_image_iterator_free,
     ghostty_render_state_image_iterator_new, ghostty_render_state_new,
     ghostty_render_state_row_cells_free, ghostty_render_state_row_cells_get,
     ghostty_render_state_row_cells_new, ghostty_render_state_row_cells_next,
@@ -1424,6 +1424,7 @@ impl fmt::Debug for GhosttyPane {
 /// - `APC_MAX_BYTES` / `APC_MAX_BYTES_KITTY` / `SCROLLBACK_MAX_BYTES`
 ///   / `CLIPBOARD_WRITE_MAX_BYTES` / `CONTINUATION_MAX_BYTES` / `UNKNOWN_MAX_BYTES`: `*const usize`
 /// - `CLIPBOARD_READ`: `GhosttyTerminalClipboardReadFn` (`NULL` disables)
+/// - `MODE_DEFAULT`: `*const GhosttyTerminalModeConfig`
 unsafe fn apply_pane_config(terminal: GhosttyTerminal, config: &PaneConfig) -> Result<(), VtError> {
     let disabled = false;
     // SAFETY: Caller guarantees `terminal` is valid and every pointer matches `terminal.h`.
@@ -1538,6 +1539,20 @@ unsafe fn apply_pane_config(terminal: GhosttyTerminal, config: &PaneConfig) -> R
                 (&raw const disabled).cast::<c_void>(),
             ),
             "terminal_set(GLYPH_PROTOCOL=false)",
+        )?;
+        // Enable Mode 2027 (Unicode grapheme clustering) by default and across resets so
+        // emoji/VS16/ZWJ clusters in modern shell prompts stay width-aligned.
+        let grapheme_cluster_default = GhosttyTerminalModeConfig {
+            mode: GHOSTTY_MODE_GRAPHEME_CLUSTER,
+            value: true,
+        };
+        check_result(
+            ghostty_terminal_set(
+                terminal,
+                GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
+                (&raw const grapheme_cluster_default).cast::<c_void>(),
+            ),
+            "terminal_set(MODE_DEFAULT=GRAPHEME_CLUSTER)",
         )?;
         // Windows ConPTY maintains its own active screen buffer without scrollback; disable
         // scrollback pull on resize so ConPTY and libghostty-vt agree on active rows.

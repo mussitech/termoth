@@ -2,7 +2,7 @@ use std::error::Error;
 use termoth_vt::{
     CompressionMode, FormatKind, FormatOpts, GhosttyPane, GridSizePx, KeyCode, KeyEncoder,
     KeyEventInput, KeyMods, RenderDirtyKind, RgbColor, RowRange, SemanticEventKind, SemanticKind,
-    VtEffect, VtEngine, kitty_key_flags,
+    SemanticPromptKind, VtEffect, VtEngine, kitty_key_flags,
 };
 
 fn default_grid() -> GridSizePx {
@@ -440,6 +440,144 @@ fn resize_drains_mode_2048_size_report_and_render_hold_immediately() -> Result<(
     let after = pane.feed(b"")?;
     assert!(!after.synchronized_output);
     assert!(after.effects.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn osc133_multiline_prompt_resize_blanks_instead_of_duplicating_and_mode_2027_default()
+-> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(180, 34, 10, 20))?;
+
+    // 1. Mode 2027 (grapheme clustering) must be active by default without CSI ?2027h
+    //    and must persist across terminal reset (RIS).
+    assert!(
+        pane.key_mode_state()?.grapheme_cluster,
+        "Mode 2027 (grapheme_cluster) must be enabled by default"
+    );
+    let zwj = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    pane.feed(format!("X{zwj}Y\r\n").as_bytes())?;
+    let zwj_row = pane.snapshot_rows(RowRange::new(0, 1))?;
+    assert_eq!(zwj_row.len(), 1);
+    assert_eq!(zwj_row[0].text, format!("X{zwj}Y"));
+
+    pane.reset()?;
+    assert!(
+        pane.key_mode_state()?.grapheme_cluster,
+        "Mode 2027 (grapheme_cluster) default must persist across terminal reset"
+    );
+
+    let header_180 = "workspace/termoth [feat/m2-shell-integration] +0 ~2 -0  rust 1.101.0  node 22.14.0  cargo-workspace  status:clean  branch:main  region:local  09:42:15";
+    let header_140 =
+        "workspace/termoth [feat/m2-shell-integration] +0 ~2 -0  rust 1.101.0  09:42:15";
+    assert!(header_180.len() > 140 && header_180.len() < 180);
+    assert!(header_140.len() < 140);
+
+    // 2. Negative control: without `redraw=1` in OSC 133;A, `libghostty-vt` keeps
+    //    `shell_redraws_prompt = false` and wraps the >140-column header onto extra rows on shrink.
+    {
+        let mut no_redraw_pane = GhosttyPane::new(GridSizePx::new(180, 34, 10, 20))?;
+        let prompt_without_redraw =
+            format!("\x1b]133;A;cl=line\x07{header_180}\r\n\u{276F} \x1b]133;B\x07");
+        no_redraw_pane.feed(prompt_without_redraw.as_bytes())?;
+        let _ = no_redraw_pane.resize(GridSizePx::new(140, 34, 10, 20))?;
+        let wrapped_rows = no_redraw_pane.snapshot_rows(RowRange::new(0, 6))?;
+        assert!(
+            wrapped_rows[0].text.starts_with("workspace/termoth"),
+            "without redraw=1, prompt header must remain unblanked on row 0 (got {wrapped_rows:?})"
+        );
+        assert!(
+            wrapped_rows[1].text.contains("09:42:15"),
+            "without redraw=1, >140-col prompt header must wrap onto row 1 (got {wrapped_rows:?})"
+        );
+        assert_eq!(
+            wrapped_rows[2].text, "\u{276F}",
+            "without redraw=1, second prompt line must be pushed down to row 2 (got {wrapped_rows:?})"
+        );
+    }
+
+    // 3. Positive contract: with `OSC 133;A;redraw=1;cl=line` .. `OSC 133;B`, `libghostty-vt`
+    //    blanks the marked prompt rows before column reflow across 10 full 180 -> 140 -> 180
+    //    resize cycles with zero orphaned wrapped rows or duplicated headers.
+    let prompt_180 =
+        format!("\x1b]133;A;redraw=1;cl=line\x07{header_180}\r\n\u{276F} \x1b]133;B\x07");
+    let prompt_140 =
+        format!("\x1b]133;A;redraw=1;cl=line\x07{header_140}\r\n\u{276F} \x1b]133;B\x07");
+    pane.feed(prompt_180.as_bytes())?;
+
+    let initial_delta = pane.render_delta()?;
+    let row0 = initial_delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 0)
+        .ok_or("row 0 missing after initial multi-line prompt")?;
+    let row1 = initial_delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 1)
+        .ok_or("row 1 missing after initial multi-line prompt")?;
+    assert_eq!(row0.semantic_prompt, Some(SemanticPromptKind::Primary));
+    assert_eq!(row1.semantic_prompt, Some(SemanticPromptKind::Continuation));
+
+    for cycle in 0..10u32 {
+        // Shrink 180 -> 140: prompt rows must be blanked cleanly before column reflow.
+        let _ = pane.resize(GridSizePx::new(140, 34, 10, 20))?;
+        let shrunk_delta = pane.render_full_delta()?;
+        assert_eq!(shrunk_delta.cols, 140);
+        assert_eq!(shrunk_delta.rows, 34);
+        let shrunk_rows = pane.snapshot_rows(RowRange::new(0, 8))?;
+        assert!(
+            shrunk_rows.iter().all(|row| row.text.is_empty()),
+            "cycle {cycle}: OSC 133;A;redraw=1 prompt rows must be blanked on 180->140 shrink (got {shrunk_rows:?})"
+        );
+
+        // Simulated shell SIGWINCH redraw at 140 columns.
+        pane.feed(format!("\r\x1b[1A\x1b[J{prompt_140}").as_bytes())?;
+        let redrawn_140 = pane.snapshot_rows(RowRange::new(0, 8))?;
+        let occurrences_140 = redrawn_140
+            .iter()
+            .filter(|row| row.text.contains("workspace/termoth"))
+            .count();
+        assert_eq!(
+            occurrences_140, 1,
+            "cycle {cycle}: redrawn 140-col header must appear once (got {redrawn_140:?})"
+        );
+        assert_eq!(redrawn_140[0].text, header_140);
+        assert_eq!(redrawn_140[1].text, "\u{276F}");
+        assert!(
+            redrawn_140[2..].iter().all(|row| row.text.is_empty()),
+            "cycle {cycle}: unexpected orphaned rows after 140-col redraw (got {redrawn_140:?})"
+        );
+
+        // Expand 140 -> 180: prompt rows must blank cleanly again before expanding redraw.
+        let _ = pane.resize(GridSizePx::new(180, 34, 10, 20))?;
+        let expanded_delta = pane.render_full_delta()?;
+        assert_eq!(expanded_delta.cols, 180);
+        assert_eq!(expanded_delta.rows, 34);
+        let expanded_rows = pane.snapshot_rows(RowRange::new(0, 8))?;
+        assert!(
+            expanded_rows.iter().all(|row| row.text.is_empty()),
+            "cycle {cycle}: OSC 133;A;redraw=1 prompt rows must be blanked on 140->180 expand (got {expanded_rows:?})"
+        );
+
+        // Simulated shell SIGWINCH redraw at 180 columns.
+        pane.feed(format!("\r\x1b[1A\x1b[J{prompt_180}").as_bytes())?;
+        let redrawn_180 = pane.snapshot_rows(RowRange::new(0, 8))?;
+        let occurrences_180 = redrawn_180
+            .iter()
+            .filter(|row| row.text.contains("workspace/termoth"))
+            .count();
+        assert_eq!(
+            occurrences_180, 1,
+            "cycle {cycle}: redrawn 180-col header must appear once (got {redrawn_180:?})"
+        );
+        assert_eq!(redrawn_180[0].text, header_180);
+        assert_eq!(redrawn_180[1].text, "\u{276F}");
+        assert!(
+            redrawn_180[2..].iter().all(|row| row.text.is_empty()),
+            "cycle {cycle}: unexpected orphaned rows after 180-col redraw (got {redrawn_180:?})"
+        );
+    }
 
     Ok(())
 }

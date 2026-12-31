@@ -1,6 +1,7 @@
 use crate::error::PtyError;
 use crate::queue::{BoundedOutputQueue, PtyRead, lock_unpoisoned, wait_unpoisoned};
 use crate::shell::default_shell;
+use crate::shell_integration::prepare_shell_launch;
 #[cfg(unix)]
 use crate::sys;
 #[cfg(unix)]
@@ -11,7 +12,9 @@ use crate::sys::win::WindowsJobObject;
 use crate::types::is_scrubbed_nested_agent_env_key;
 #[cfg(unix)]
 use crate::types::is_scrubbed_nested_agent_env_key_bytes;
-use crate::types::{BackpressureStats, ExitStatus, PtyConfig, PtySize, PtyState};
+use crate::types::{
+    BackpressureStats, ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PtyConfig, PtySize, PtyState,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use std::ffi::OsStr;
 use std::fmt;
@@ -950,29 +953,29 @@ fn is_scrubbed_nested_agent_env_os_key(key: &OsStr) -> bool {
 }
 
 fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
+    let launch_plan = prepare_shell_launch(program, config);
     let mut cmd = CommandBuilder::new(program);
-    cmd.args(&config.args);
+    if let Some(plan) = &launch_plan {
+        cmd.args(&plan.args);
+    } else {
+        cmd.args(&config.args);
+    }
 
     if let Some(cwd) = &config.cwd {
         cmd.cwd(cwd);
     }
 
     if config.clear_inherited_claude_env {
-        // Scrub leaked nested agent session variables from the inherited environment.
+        // Strip inherited nested coding-agent and launcher session variables so spawned terminal
+        // shells start with a clean session environment (before applying explicit `config.env`).
         for (key, _) in std::env::vars_os() {
             if is_scrubbed_nested_agent_env_os_key(&key) {
                 cmd.env_remove(&key);
             }
         }
-        // Explicitly remove well-known keys that may also originate from Windows registry
+        // Explicitly remove all known session keys that may also originate from Windows registry
         // base environments populated by `portable-pty`.
-        for known in [
-            "CLAUDECODE",
-            "CLAUDE_CODE_CHILD_SESSION",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_CODE_SSE_PORT",
-        ] {
+        for known in INHERITED_AGENT_SESSION_ENV_VARS {
             cmd.env_remove(known);
         }
     }
@@ -1005,9 +1008,19 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     }
 
-    // Apply explicit overrides last so caller-provided values are always honored.
+    // Apply explicit overrides so caller-provided values are honored; shell integration wraps
+    // `ZDOTDIR`/`XDG_DATA_DIRS` on top and restores the caller's exact value on shell startup.
     for (key, value) in &config.env {
         cmd.env(key, value);
+    }
+
+    if let Some(plan) = launch_plan {
+        for key in &plan.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &plan.env_set {
+            cmd.env(key, value);
+        }
     }
 
     cmd

@@ -1,7 +1,89 @@
-//! Minimal, tightly audited OS process-tree control and interruptible PTY reader helpers.
+//! Minimal, tightly audited OS process-tree control, owner-only directory verification, and
+//! interruptible PTY reader helpers.
 //!
 //! All `unsafe` interactions in `termoth-pty` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
+
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: `geteuid(2)` takes no arguments, has no preconditions, and is always safe to call.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_owner_only_dir(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.ends_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell integration directory path must not end with trailing slash",
+        ));
+    }
+    let c_path = CString::new(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell integration directory path contains NUL byte",
+        )
+    })?;
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing symlinked shell integration directory",
+        ));
+    }
+
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `open(2)` with `O_RDONLY` requires no
+    // mode argument and returns either a newly opened fd >= 0 or `-1` with errno set.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is a newly opened, exclusively owned file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open file descriptor owned by this function and `stat` is a valid
+    // writable pointer for `fstat(2)`.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat(2)` returned `0`, fully initializing `stat`.
+    let stat = unsafe { stat.assume_init() };
+
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "shell integration directory path is not a directory",
+        ));
+    }
+    if stat.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shell integration directory is not owned by current user",
+        ));
+    }
+    if (stat.st_mode & 0o7777) != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shell integration directory does not have owner-only 0700 permissions",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 pub(crate) fn send_sigterm(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
