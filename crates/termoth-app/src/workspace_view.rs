@@ -1591,14 +1591,31 @@ impl WorkspaceView {
                 self.daemon
                     .set_control_plane_active(self.control_plane.is_control_plane_active());
             }
-            DaemonUiEvent::ConnectionFailed { message } => {
+            DaemonUiEvent::ConnectionFailed {
+                connection_generation,
+                message,
+            } => {
+                if self
+                    .control_plane
+                    .active_connection_generation()
+                    .is_some_and(|active| active != connection_generation)
+                {
+                    return;
+                }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_error = Some(self.sanitize(&message));
-                self.control_plane.on_disconnected();
+                if self.control_plane.accepts_generation(connection_generation) {
+                    self.control_plane.on_disconnected();
+                }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
             }
-            DaemonUiEvent::Disconnected => {
+            DaemonUiEvent::Disconnected {
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.control_plane.on_disconnected();
                 self.sync_all_pane_attention(cx);

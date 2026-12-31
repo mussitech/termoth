@@ -280,6 +280,12 @@ impl ControlPlaneState {
         self.active_connection_generation = Some(generation);
     }
 
+    /// Returns the active daemon connection generation, if connected.
+    #[must_use]
+    pub const fn active_connection_generation(&self) -> Option<u64> {
+        self.active_connection_generation
+    }
+
     /// Returns `true` when `generation` matches the active daemon connection.
     ///
     /// Events arriving while disconnected (`None`) or from a superseded connection generation
@@ -293,16 +299,19 @@ impl ControlPlaneState {
     }
 
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
-    /// `snapshot_seq`, preserving daemon intra-tier ordering, blocking stale-snapshot
-    /// resurrection of newer resolutions, merging newer optimistic asks without dropping
-    /// active in-flight CAS locks, clamping incoming string bounds, and reconciling
-    /// selection/inspect state.
+    /// `snapshot_seq`, ignoring strictly older out-of-order snapshots, preserving daemon
+    /// intra-tier ordering, blocking stale-snapshot resurrection of newer resolutions,
+    /// merging newer optimistic asks without dropping active in-flight CAS locks, clamping
+    /// incoming string bounds, and reconciling selection/inspect state.
     pub fn apply_pending_asks(&mut self, asks: Vec<PendingAskSummary>, snapshot_seq: u64) {
+        if self
+            .last_snapshot_seq
+            .is_some_and(|prev| snapshot_seq < prev)
+        {
+            return;
+        }
         self.latest_event_seq = self.latest_event_seq.max(snapshot_seq);
-        self.last_snapshot_seq = Some(
-            self.last_snapshot_seq
-                .map_or(snapshot_seq, |prev| prev.max(snapshot_seq)),
-        );
+        self.last_snapshot_seq = Some(snapshot_seq);
 
         let snapshot_approval_ids: BTreeSet<ApprovalId> =
             asks.iter().filter_map(|ask| ask.approval_id).collect();
@@ -318,8 +327,10 @@ impl ControlPlaneState {
             })
             .collect();
 
-        self.resolved_tombstones
-            .retain(|id, tomb| tomb.seq > snapshot_seq || snapshot_approval_ids.contains(id));
+        self.resolved_tombstones.retain(|id, tomb| {
+            tomb.seq > snapshot_seq
+                || (tomb.seq == snapshot_seq && snapshot_approval_ids.contains(id))
+        });
 
         self.optimistic_approvals.retain(|id, (opt_seq, _)| {
             *opt_seq > snapshot_seq && !self.resolved_tombstones.contains_key(id)
@@ -708,9 +719,10 @@ impl ControlPlaneState {
     }
 
     /// Clears all remote control-plane snapshots, optimistic/tombstone tracking, selection,
-    /// feedback banners, connection generation, and in-flight CAS resolution locks when the
-    /// daemon IPC connection drops or resets.
+    /// feedback banners, timeline pane filter, connection generation, and in-flight CAS
+    /// resolution locks when the daemon IPC connection drops or resets.
     pub fn on_disconnected(&mut self) {
+        self.timeline_filter_pane = None;
         self.pending_asks.clear();
         self.optimistic_approvals.clear();
         self.resolved_tombstones.clear();
@@ -1453,8 +1465,10 @@ mod tests {
                 .is_some()
         );
         assert!(state.is_resolution_in_flight(ApprovalId(44)));
+        assert!(state.set_timeline_filter_pane(Some(PaneId(4))));
         let gen_before = state.snapshot_generation;
         state.on_disconnected();
+        assert_eq!(state.timeline_filter_pane, None);
         assert!(state.pending_asks.is_empty());
         assert!(state.optimistic_approvals.is_empty());
         assert!(state.resolved_tombstones.is_empty());
@@ -1466,7 +1480,7 @@ mod tests {
         assert_eq!(state.asks_hub.expanded_ask_id, None);
         assert_eq!(state.asks_hub.last_feedback, None);
         assert_eq!(state.last_snapshot_seq, None);
-        assert_eq!(state.active_connection_generation, None);
+        assert_eq!(state.active_connection_generation(), None);
         assert!(!state.accepts_generation(7));
         assert!(state.snapshot_generation > gen_before);
 
@@ -1548,6 +1562,43 @@ mod tests {
         // Authoritative snapshot at snapshot_seq=3 without approval-60 prunes the tombstone cleanly.
         state.apply_pending_asks(Vec::new(), 3);
         assert!(state.resolved_tombstones.is_empty());
+
+        // Strictly older out-of-order snapshot (snapshot_seq < last_snapshot_seq) is ignored
+        // immediately so it can never resurrect a pruned ask.
+        let resurrected_candidate = make_ask(
+            "approval-60",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(pane_id),
+            Some(ApprovalId(60)),
+            Some(sample_digest(0x60)),
+            200,
+        );
+        state.apply_pending_asks(vec![resurrected_candidate], 2);
+        assert!(state.pending_asks.is_empty());
+
+        // A tombstone strictly older than snapshot_seq is unconditionally pruned even when the
+        // snapshot carries that approval ID, so an ID never lives in both pending_asks and
+        // resolved_tombstones simultaneously.
+        state.on_approval_resolved(ApprovalId(62), false, None, Some(3));
+        let newer_snapshot_ask = make_ask(
+            "approval-62",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(pane_id),
+            Some(ApprovalId(62)),
+            Some(sample_digest(0x62)),
+            210,
+        );
+        state.apply_pending_asks(vec![newer_snapshot_ask], 4);
+        assert!(
+            state
+                .pending_asks
+                .iter()
+                .any(|ask| ask.approval_id == Some(ApprovalId(62)))
+        );
+        assert!(!state.resolved_tombstones.contains_key(&ApprovalId(62)));
+        state.apply_pending_asks(Vec::new(), 4);
 
         // Late ApprovalRequest with event_seq <= last_snapshot_seq is ignored after tombstone pruning
         // so a delayed push can never resurrect a resolved ask.

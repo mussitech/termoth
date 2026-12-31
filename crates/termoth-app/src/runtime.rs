@@ -146,9 +146,12 @@ pub enum DaemonUiEvent {
         connection_generation: u64,
     },
     /// Initial or manual connection attempt failed.
-    ConnectionFailed { message: String },
+    ConnectionFailed {
+        connection_generation: u64,
+        message: String,
+    },
     /// Active IPC connection closed.
-    Disconnected,
+    Disconnected { connection_generation: u64 },
     /// Response to an explicit `list_panes` refresh.
     PaneList { panes: Vec<PaneSummary> },
     /// Response to a `list_pane_pids` telemetry refresh mapping live panes to shell PIDs.
@@ -253,11 +256,20 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("embedded", embedded)
                 .field("connection_generation", connection_generation)
                 .finish(),
-            Self::ConnectionFailed { message } => f
+            Self::ConnectionFailed {
+                connection_generation,
+                message,
+            } => f
                 .debug_struct("ConnectionFailed")
+                .field("connection_generation", connection_generation)
                 .field("message_len", &message.len())
                 .finish(),
-            Self::Disconnected => f.write_str("Disconnected"),
+            Self::Disconnected {
+                connection_generation,
+            } => f
+                .debug_struct("Disconnected")
+                .field("connection_generation", connection_generation)
+                .finish(),
             Self::PaneList { panes } => f
                 .debug_struct("PaneList")
                 .field("count", &panes.len())
@@ -838,6 +850,14 @@ impl ControlPlaneRefreshState {
         }
     }
 
+    fn reset_timeline_pane(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.timeline_pane = None;
+    }
+
     fn take_pending(&self) -> ControlPlaneRefreshRequest {
         let mut inner = self
             .inner
@@ -969,6 +989,7 @@ impl DaemonBridge {
             prev_pump.abort();
         }
         clear_active_connection(&mut guard);
+        cp_refresh.reset_timeline_pane();
 
         let task = self.rt.spawn(async move {
             let connected = match connect_or_start_daemon(&rt).await {
@@ -989,6 +1010,7 @@ impl DaemonBridge {
                         tracing::warn!(error = %err, "failed to connect to or start termothd");
                         let _ = event_tx
                             .send(DaemonUiEvent::ConnectionFailed {
+                                connection_generation: my_generation,
                                 message: err.to_string(),
                             })
                             .await;
@@ -1246,7 +1268,11 @@ impl DaemonBridge {
                 }
             };
             if should_emit_disconnect {
-                let _ = event_tx.send(DaemonUiEvent::Disconnected).await;
+                let _ = event_tx
+                    .send(DaemonUiEvent::Disconnected {
+                        connection_generation: my_generation,
+                    })
+                    .await;
             }
         });
 
@@ -1645,7 +1671,12 @@ impl DaemonBridge {
                         })
                         .await;
                 }
-                Err(DaemonError::Remote { code, message }) if code == "approval_not_applied" => {
+                Err(DaemonError::Remote { code, message })
+                    if matches!(
+                        code.as_str(),
+                        "approval_not_applied" | "approval_already_resolved" | "approval_expired"
+                    ) =>
+                {
                     let seq = next_control_plane_event_seq(&event_seq_counter);
                     let safe_reason = sanitize_bounded_reason(redactor.as_deref(), &message);
                     let _ = event_tx
@@ -1773,7 +1804,11 @@ fn safe_remote_error_code(code: &str) -> &'static str {
         "approval_not_applied" => "approval_not_applied",
         "approval_not_found" => "approval_not_found",
         "approval_already_resolved" => "approval_already_resolved",
+        "approval_digest_mismatch" => "approval_digest_mismatch",
+        "approval_expired" => "approval_expired",
+        "approval_cas_conflict" => "approval_cas_conflict",
         "digest_mismatch" => "digest_mismatch",
+        "store_error" => "store_error",
         "invalid_request" => "invalid_request",
         "capacity_exceeded" => "capacity_exceeded",
         "rate_limited" => "rate_limited",
@@ -2760,6 +2795,7 @@ mod tests {
         let conn_debug = format!(
             "{:?}",
             DaemonUiEvent::ConnectionFailed {
+                connection_generation: 2,
                 message: canary_conn.to_owned(),
             }
         );
@@ -2767,7 +2803,7 @@ mod tests {
             "{:?}",
             DaemonUiEvent::PaneStatusUpdate(PaneStatusUpdate {
                 pane_id: PaneId(3),
-                status: PaneStatus::Running,
+                status: PaneStatus::Working,
                 title: Some(canary_title.to_owned()),
                 cwd: Some(canary_cwd.to_owned()),
                 last_exit_code: None,
@@ -2777,6 +2813,7 @@ mod tests {
         assert!(!err_debug.contains(canary_err));
         assert!(err_debug.contains("message_len:"));
         assert!(!conn_debug.contains(canary_conn));
+        assert!(conn_debug.contains("connection_generation: 2"));
         assert!(conn_debug.contains("message_len:"));
         assert!(!status_debug.contains(canary_title));
         assert!(!status_debug.contains(canary_cwd));
@@ -2788,7 +2825,11 @@ mod tests {
             "approval_not_applied",
             "approval_not_found",
             "approval_already_resolved",
+            "approval_digest_mismatch",
+            "approval_expired",
+            "approval_cas_conflict",
             "digest_mismatch",
+            "store_error",
             "invalid_request",
             "capacity_exceeded",
             "rate_limited",
