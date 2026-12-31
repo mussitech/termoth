@@ -30,8 +30,9 @@ use termoth_ui::{
 };
 
 use crate::chrome::asks_hub::{
-    AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel, can_resolve_ask,
-    format_sha256_short_prefix, render_asks_hub,
+    AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
+    PAYLOAD_TRUNCATION_BYTE_THRESHOLD, can_resolve_ask, format_sha256_short_prefix,
+    render_asks_hub,
 };
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
@@ -107,26 +108,10 @@ const FONT_ZOOM_STEP: f32 = 1.0;
 /// accidental selection, collapse, or inline-rename flicker. Keyboard shortcuts are never blocked.
 pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
 
-/// Cooldown after a background P0/P1 ask insertion or relative reorder while the Pending Asks Hub
-/// is open, blocking Approve/Deny actions so a race can never hijack a keystroke or click.
+/// Cooldown after any blocking P0/P1 ask shift (insertion, reorder, or removal) while the
+/// Pending Asks Hub is open, blocking Approve/Deny actions so a race can never hijack a
+/// keystroke or click.
 const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
-
-/// Returns `true` when `after` introduces a new P0/P1 ask not present in `before` or changes the
-/// relative order of surviving P0/P1 asks.
-fn blocking_asks_inserted_or_reordered(before: &[String], after: &[String]) -> bool {
-    if after.iter().any(|id| !before.contains(id)) {
-        return true;
-    }
-    let before_surviving = before
-        .iter()
-        .map(String::as_str)
-        .filter(|id| after.iter().any(|a| a == id));
-    let after_surviving = after
-        .iter()
-        .map(String::as_str)
-        .filter(|id| before.iter().any(|b| b == id));
-    !before_surviving.eq(after_surviving)
-}
 
 /// Returns `true` when a synthetic pointer click occurring at `now` falls strictly inside the
 /// [`POST_DROP_CLICK_SUPPRESSION`] cooldown window following `last_drag_end`.
@@ -681,10 +666,16 @@ impl WorkspaceView {
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
+        let before_blocking = self
+            .control_plane
+            .asks_hub
+            .open
+            .then(|| self.blocking_ask_order());
         if self.control_plane.on_pane_closed(pane_id) {
             self.daemon.list_timeline(None, DEFAULT_TIMELINE_LIMIT);
         }
         self.prune_truncated_ask_ids();
+        self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
         let _ = self.sync_asks_hub_deny_reason_editing();
     }
 
@@ -1573,7 +1564,7 @@ impl WorkspaceView {
             return;
         };
         let after = self.blocking_ask_order();
-        if blocking_asks_inserted_or_reordered(before, &after) {
+        if before != after.as_slice() {
             self.asks_hub_action_guard_until = Some(Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD);
         }
     }
@@ -1696,9 +1687,10 @@ impl WorkspaceView {
     }
 
     fn select_settings_section(&mut self, section: SettingsSection) {
+        let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
         self.sync_control_plane_active();
-        if matches!(section, SettingsSection::Hooks) {
+        if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
                 .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
         }
@@ -1987,6 +1979,9 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_embedded = embedded;
                 self.daemon_error = None;
+                self.cancel_asks_hub_deny_reason_editing();
+                self.asks_hub_action_guard_until = None;
+                self.truncated_ask_ids.clear();
                 self.control_plane.on_connected(connection_generation);
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -2244,7 +2239,10 @@ impl WorkspaceView {
                     .control_plane
                     .on_approval_request(&sanitized, event_seq)
                 {
-                    if raw_detail_len >= MAX_PROTOCOL_TEXT_BYTES {
+                    if raw_detail_len >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+                        || sanitized.redacted_command.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+                        || sanitized.reason.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+                    {
                         self.truncated_ask_ids
                             .insert(format!("approval-{}", request.approval_id.0));
                     }
@@ -2280,6 +2278,11 @@ impl WorkspaceView {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                let before_blocking = self
+                    .control_plane
+                    .asks_hub
+                    .open
+                    .then(|| self.blocking_ask_order());
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
                 self.control_plane.on_approval_resolved(
@@ -2289,6 +2292,7 @@ impl WorkspaceView {
                     Some(event_seq),
                 );
                 self.prune_truncated_ask_ids();
+                self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
                 let _ = self.sync_asks_hub_deny_reason_editing();
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
@@ -2310,24 +2314,20 @@ impl WorkspaceView {
                     .open
                     .then(|| self.blocking_ask_order());
                 let mut snapshot_truncated_ids: HashSet<String> = HashSet::new();
-                let mut snapshot_untruncated_ids: HashSet<String> = HashSet::new();
                 for ask in &mut asks {
-                    let raw_truncated = ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES;
+                    let raw_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD;
                     ask.title =
                         self.sanitize_control_plane_text(&ask.title, MAX_PROTOCOL_TEXT_BYTES);
                     ask.detail = self.sanitize_control_plane_multiline(&ask.detail);
-                    if raw_truncated || ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES {
-                        snapshot_truncated_ids.insert(ask.ask_id.clone());
-                    } else {
-                        snapshot_untruncated_ids.insert(ask.ask_id.clone());
+                    if raw_truncated || ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD {
+                        snapshot_truncated_ids.insert(
+                            bounded_utf8_prefix(&ask.ask_id, MAX_PROTOCOL_TAG_BYTES).to_owned(),
+                        );
                     }
                 }
                 let prev_gen = self.control_plane.snapshot_generation;
                 self.control_plane.apply_pending_asks(asks, snapshot_seq);
                 if self.control_plane.snapshot_generation != prev_gen {
-                    for id in snapshot_untruncated_ids {
-                        self.truncated_ask_ids.remove(&id);
-                    }
                     self.truncated_ask_ids.extend(snapshot_truncated_ids);
                     self.prune_truncated_ask_ids();
                     self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
@@ -2336,11 +2336,19 @@ impl WorkspaceView {
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
-                peers,
+                mut peers,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
+                }
+                for peer in &mut peers {
+                    peer.name =
+                        self.sanitize_control_plane_text(&peer.name, MAX_PROTOCOL_TAG_BYTES);
+                    peer.agent = peer
+                        .agent
+                        .as_deref()
+                        .map(|a| self.sanitize_control_plane_text(a, MAX_PROTOCOL_TAG_BYTES));
                 }
                 self.control_plane.apply_mthop_peers(peers);
             }
@@ -2390,6 +2398,11 @@ impl WorkspaceView {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                let before_blocking = self
+                    .control_plane
+                    .asks_hub
+                    .open
+                    .then(|| self.blocking_ask_order());
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
                 self.control_plane.on_approval_resolution_outcome(
@@ -2399,6 +2412,7 @@ impl WorkspaceView {
                     event_seq,
                 );
                 self.prune_truncated_ask_ids();
+                self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
                 let _ = self.sync_asks_hub_deny_reason_editing();
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
@@ -3877,6 +3891,10 @@ impl WorkspaceView {
                     "enter" => {
                         if !event.is_held
                             && !mods.function
+                            && !mods.control
+                            && !mods.platform
+                            && !mods.alt
+                            && !mods.shift
                             && self.control_plane.asks_hub.selected_ask_id.as_deref()
                                 == Some(editing_ask_id.as_str())
                             && self.ask_is_actionable(&editing_ask_id)
@@ -4386,8 +4404,9 @@ impl WorkspaceView {
                 } else {
                     SharedString::from("")
                 };
-                let payload_may_be_truncated = ask.detail.len() >= MAX_PROTOCOL_TEXT_BYTES
-                    || expanded_detail.len() >= MAX_PROTOCOL_TEXT_BYTES
+                let payload_may_be_truncated = ask.detail.len()
+                    >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+                    || expanded_detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
                     || self.truncated_ask_ids.contains(&ask.ask_id);
                 let sha256_short_prefix =
                     format_sha256_short_prefix(ask.payload_sha256).map(SharedString::from);

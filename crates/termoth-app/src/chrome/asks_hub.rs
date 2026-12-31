@@ -25,6 +25,10 @@ const SHA256_SHORT_PREFIX_HEX_CHARS: usize = 8;
 /// Maximum lines rendered in the expanded redacted inspection block to keep layout bounded.
 pub const MAX_INSPECT_LINES: usize = 512;
 
+/// Minimum byte length at which a UTF-8 string truncated via `floor_char_boundary(MAX_PROTOCOL_TEXT_BYTES)`
+/// may have dropped up to 3 trailing bytes of a 4-byte UTF-8 scalar (`8192 - 3 = 8189`).
+pub const PAYLOAD_TRUNCATION_BYTE_THRESHOLD: usize = MAX_PROTOCOL_TEXT_BYTES.saturating_sub(3);
+
 /// Truncation classification for the expanded CAS payload preview in the Pending Asks Hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InspectPayloadTruncation {
@@ -43,7 +47,8 @@ impl InspectPayloadTruncation {
 }
 
 /// Evaluates whether an expanded inspect payload exceeds [`MAX_INSPECT_LINES`] or reached the
-/// [`MAX_PROTOCOL_TEXT_BYTES`] wire/client ceiling so the UI warns before approval.
+/// [`PAYLOAD_TRUNCATION_BYTE_THRESHOLD`] wire/client UTF-8 truncation window so the UI warns
+/// before approval.
 #[must_use]
 pub fn analyze_inspect_payload_truncation(
     payload_text: &str,
@@ -52,7 +57,7 @@ pub fn analyze_inspect_payload_truncation(
     let total_lines = payload_text.split('\n').count();
     let truncated_by_lines = total_lines > MAX_INSPECT_LINES;
     let shown_lines = total_lines.min(MAX_INSPECT_LINES);
-    let payload_may_be_truncated = detail_byte_len >= MAX_PROTOCOL_TEXT_BYTES;
+    let payload_may_be_truncated = detail_byte_len >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD;
     InspectPayloadTruncation {
         shown_lines,
         total_lines,
@@ -719,7 +724,11 @@ pub fn render_asks_hub(
                                     theme.colors.apagado
                                 })
                                 .child(if is_truncated {
-                                    "CAS PAYLOAD · TRUNCATED PREVIEW"
+                                    if item.resolvable {
+                                        "CAS PAYLOAD · TRUNCATED PREVIEW"
+                                    } else {
+                                        "PAYLOAD · TRUNCATED PREVIEW"
+                                    }
                                 } else {
                                     "CAS VERIFIED PAYLOAD"
                                 }),
@@ -757,6 +766,22 @@ pub fn render_asks_hub(
                 }
 
                 if is_truncated {
+                    let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
+                        (true, true) => SharedString::from(format!(
+                            "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
+                            truncation.shown_lines, truncation.total_lines
+                        )),
+                        (true, false) => SharedString::from(format!(
+                            "Showing {} of {} lines — payload truncated",
+                            truncation.shown_lines, truncation.total_lines
+                        )),
+                        (false, true) => SharedString::from(
+                            "Payload truncated at protocol size limit — inspect via `termoth asks list` before approving",
+                        ),
+                        (false, false) => {
+                            SharedString::from("Payload truncated at protocol size limit")
+                        }
+                    };
                     inspect_box = inspect_box.child(
                         div()
                             .w_full()
@@ -772,10 +797,7 @@ pub fn render_asks_hub(
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .text_color(warn_accent)
-                            .child(SharedString::from(format!(
-                                "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
-                                truncation.shown_lines, truncation.total_lines
-                            ))),
+                            .child(truncation_notice),
                     );
                 }
 
@@ -843,8 +865,7 @@ pub fn render_asks_hub(
                         .child(
                             div()
                                 .id(SharedString::from(format!(
-                                    "asks-hub-approve-{}",
-                                    item.ask_id
+                                    "asks-hub-approve-btn-{item_key}"
                                 )))
                                 .w(px(84.0))
                                 .h(px(24.0))
@@ -919,7 +940,7 @@ pub fn render_asks_hub(
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("asks-hub-deny-{}", item.ask_id)))
+                                .id(SharedString::from(format!("asks-hub-deny-btn-{item_key}")))
                                 .w(px(64.0))
                                 .h(px(24.0))
                                 .flex_shrink_0()
@@ -1024,8 +1045,7 @@ pub fn render_asks_hub(
                 secondary_actions = secondary_actions.child(
                     div()
                         .id(SharedString::from(format!(
-                            "asks-hub-deny-reason-{}",
-                            item.ask_id
+                            "asks-hub-deny-reason-btn-{item_key}"
                         )))
                         .h(px(24.0))
                         .px(px(7.0))
@@ -1172,8 +1192,7 @@ pub fn render_asks_hub(
                         .child(
                             div()
                                 .id(SharedString::from(format!(
-                                    "asks-hub-send-deny-{}",
-                                    item.ask_id
+                                    "asks-hub-send-deny-btn-{item_key}"
                                 )))
                                 .w(px(74.0))
                                 .h(px(26.0))
@@ -1202,8 +1221,7 @@ pub fn render_asks_hub(
                         .child(
                             div()
                                 .id(SharedString::from(format!(
-                                    "asks-hub-cancel-deny-{}",
-                                    item.ask_id
+                                    "asks-hub-cancel-deny-btn-{item_key}"
                                 )))
                                 .w(px(24.0))
                                 .h(px(26.0))
@@ -1562,5 +1580,25 @@ mod tests {
         assert!(byte_capped_res.payload_may_be_truncated);
         assert_eq!(byte_capped_res.shown_lines, 1);
         assert_eq!(byte_capped_res.total_lines, 1);
+
+        // Truncating a 4-byte UTF-8 scalar at `MAX_PROTOCOL_TEXT_BYTES` via `floor_char_boundary`
+        // lands at `MAX_PROTOCOL_TEXT_BYTES - 3` (8189 bytes) and must still flag truncation.
+        let utf8_oversized = format!("{}\u{1f600}", "a".repeat(MAX_PROTOCOL_TEXT_BYTES - 3));
+        let cut = utf8_oversized.floor_char_boundary(MAX_PROTOCOL_TEXT_BYTES);
+        assert_eq!(cut, PAYLOAD_TRUNCATION_BYTE_THRESHOLD);
+        let utf8_truncated = utf8_oversized.get(..cut).unwrap_or("");
+        let utf8_capped_res =
+            analyze_inspect_payload_truncation(utf8_truncated, utf8_truncated.len());
+        assert!(utf8_capped_res.is_truncated());
+        assert!(!utf8_capped_res.truncated_by_lines);
+        assert!(utf8_capped_res.payload_may_be_truncated);
+
+        // One byte below `PAYLOAD_TRUNCATION_BYTE_THRESHOLD` remains untruncated.
+        let below_threshold_res = analyze_inspect_payload_truncation(
+            "single long line",
+            PAYLOAD_TRUNCATION_BYTE_THRESHOLD - 1,
+        );
+        assert!(!below_threshold_res.is_truncated());
+        assert!(!below_threshold_res.payload_may_be_truncated);
     }
 }
