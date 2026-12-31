@@ -156,44 +156,33 @@ fn load_vt_manifest(root: &Path) -> Result<Manifest, Box<dyn Error>> {
     let path = root.join("crates/termoth-vt-sys/artifacts.toml");
     let raw = fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let doc: toml::Table = raw
+        .parse()
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
 
-    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut current = String::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current = trimmed[1..trimmed.len() - 1].trim().to_owned();
-            sections.entry(current.clone()).or_default();
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            return Err(format!("artifacts.toml line {}: invalid syntax", idx + 1).into());
-        };
-        sections
-            .entry(current.clone())
-            .or_default()
-            .insert(k.trim().to_owned(), v.trim().trim_matches('"').to_owned());
-    }
-
-    let version = sections
+    let version = doc
         .get("meta")
-        .and_then(|s| s.get("version"))
-        .cloned()
+        .and_then(toml::Value::as_table)
+        .and_then(|meta| meta.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
         .ok_or("artifacts.toml missing [meta].version")?;
 
     let mut targets = BTreeMap::new();
-    for (sec, map) in &sections {
-        if let Some(triple) = sec.strip_prefix("target.") {
+    if let Some(target_map) = doc.get("target").and_then(toml::Value::as_table) {
+        for (triple, val) in target_map {
+            let table = val
+                .as_table()
+                .ok_or_else(|| format!("artifacts.toml [target.{triple}] must be a table"))?;
             let get = |key: &str| -> Result<String, Box<dyn Error>> {
-                map.get(key)
-                    .cloned()
-                    .ok_or_else(|| format!("artifacts.toml missing [{sec}].{key}").into())
+                table
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("artifacts.toml missing [target.{triple}].{key}").into())
             };
             targets.insert(
-                triple.to_owned(),
+                triple.clone(),
                 TargetSpec {
                     cache_dir: get("cache_dir")?,
                     filename: get("filename")?,
