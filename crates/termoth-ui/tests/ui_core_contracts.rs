@@ -2,13 +2,14 @@ use std::error::Error;
 
 use termoth_protocol::PaneId;
 use termoth_ui::{
-    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect,
+    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, MAX_BADGE_SCAN_BYTES,
     MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_SEARCH_MATCHES,
     MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO,
     MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, MAX_VIEWPORT_TEXT_BYTES,
-    MIN_SPLIT_RATIO, ProjectId, SelectionMode, SplitAxis, SplitBranch, SplitDirection, SplitNode,
-    TabId, TerminalSelection, TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree,
-    encode_paste_bytes, hyperlink_at, sanitize_hyperlink_uri, shape_mono_run,
+    MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode, SessionBadgeKind,
+    SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection, TerminalViewport,
+    ViewportError, ViewportSearch, WorkspaceColor, WorkspaceTree, detect_session_badge,
+    encode_paste_bytes, hyperlink_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -869,4 +870,219 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
     assert_eq!(search.matches().len(), MAX_SEARCH_MATCHES);
 
     Ok(())
+}
+
+#[test]
+fn workspace_dnd_pinning_swap_zoom_and_close_contract() -> Result<(), Box<dyn Error>> {
+    let mut tree = WorkspaceTree::new();
+    tree.add_project(ProjectId(1), "alpha", "/tmp/a", TabId(1), "t1", PaneId(1))?;
+    tree.add_tab(ProjectId(1), TabId(2), "t2", PaneId(2))?;
+    tree.add_tab(ProjectId(1), TabId(3), "t3", PaneId(3))?;
+    tree.add_project(ProjectId(2), "beta", "/tmp/b", TabId(4), "t4", PaneId(4))?;
+
+    // Customization: rename (reject empty, cap length), color tint, collapse toggle, tab rename.
+    assert_eq!(
+        tree.rename_project(ProjectId(1), "   "),
+        Err(LayoutError::InvalidName)
+    );
+    tree.rename_project(ProjectId(1), format!("  {}  ", "x".repeat(200)))?;
+    tree.set_project_color(ProjectId(1), WorkspaceColor::Moss)?;
+    assert!(tree.toggle_project_collapsed(ProjectId(1))?);
+    assert!(!tree.toggle_project_collapsed(ProjectId(1))?);
+    tree.rename_tab(TabId(1), Some("  focus  ".into()))?;
+    let p1 = tree
+        .projects()
+        .iter()
+        .find(|p| p.id == ProjectId(1))
+        .ok_or("missing project 1")?;
+    assert_eq!(p1.name.chars().count(), MAX_WORKSPACE_NAME_CHARS);
+    assert_eq!(p1.color, WorkspaceColor::Moss);
+    assert_eq!(
+        p1.tabs.first().and_then(|t| t.custom_title.as_deref()),
+        Some("focus")
+    );
+    tree.rename_tab(TabId(1), Some("   ".into()))?;
+
+    // Workspace reorder clamps out-of-bounds indices cleanly.
+    tree.reorder_project(ProjectId(1), 99)?;
+    let order: Vec<ProjectId> = tree.projects().iter().map(|p| p.id).collect();
+    assert_eq!(order, vec![ProjectId(2), ProjectId(1)]);
+    tree.reorder_project(ProjectId(1), 0)?;
+
+    // Pinned-first invariant: pin appends to pinned range; intra-project drops clamp per section; unpin moves to start of unpinned.
+    assert!(tree.toggle_pin_tab(TabId(3))?);
+    assert!(tree.toggle_pin_tab(TabId(2))?);
+    tree.reorder_tab(TabId(3), ProjectId(1), 99)?; // pinned stays inside pinned range
+    tree.reorder_tab(TabId(1), ProjectId(1), 0)?; // unpinned stays after pinned range
+    assert!(!tree.toggle_pin_tab(TabId(2))?);
+    let p1_tabs = |ws: &WorkspaceTree| -> Vec<(TabId, bool)> {
+        ws.projects()
+            .iter()
+            .find(|p| p.id == ProjectId(1))
+            .map(|p| p.tabs.iter().map(|t| (t.id, t.pinned)).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        p1_tabs(&tree),
+        vec![(TabId(3), true), (TabId(2), false), (TabId(1), false)]
+    );
+    assert!(tree.invariants_hold());
+
+    // Cross-project reorder of active last tab preserves empty source card, activates destination, and clamps after pinned.
+    tree.select_tab(ProjectId(2), TabId(4))?;
+    tree.reorder_tab(TabId(4), ProjectId(1), 0)?;
+    assert_eq!(
+        p1_tabs(&tree),
+        vec![
+            (TabId(3), true),
+            (TabId(4), false),
+            (TabId(2), false),
+            (TabId(1), false),
+        ]
+    );
+    assert_eq!(tree.active_project_id(), Some(ProjectId(1)));
+    assert_eq!(tree.active_tab().map(|t| t.id), Some(TabId(4)));
+    assert_eq!(tree.projects().len(), 2);
+    assert!(tree.invariants_hold());
+
+    // Split, custom pane title, zoom, swap (clears zoom), split (clears zoom), close (clears zoom + pane title).
+    tree.split_pane(PaneId(4), SplitAxis::Horizontal, PaneId(5))?;
+    assert_eq!(tree.tab_pane_count(TabId(4)), Some(2));
+    tree.rename_pane(PaneId(5), Some("  logs  ".into()))?;
+    assert_eq!(tree.pane_custom_title(PaneId(5)), Some("logs"));
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    let zoomed_rects = tree.compute_pane_rects(LayoutRect::UNIT)?;
+    assert_eq!(zoomed_rects.len(), 1);
+    assert_eq!(zoomed_rects.first().map(|r| r.pane_id), Some(PaneId(5)));
+
+    tree.swap_panes(TabId(4), PaneId(4), PaneId(5))?;
+    let t4 = tree.active_tab().ok_or("missing active tab 4")?;
+    assert_eq!(t4.root.pane_ids(), vec![PaneId(5), PaneId(4)]);
+    assert_eq!(t4.zoomed_pane, None);
+
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    tree.split_pane(PaneId(5), SplitAxis::Vertical, PaneId(6))?;
+    assert_eq!(tree.active_tab().and_then(|t| t.zoomed_pane), None);
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    tree.close_pane(PaneId(5))?;
+    assert_eq!(tree.active_tab().and_then(|t| t.zoomed_pane), None);
+    assert_eq!(tree.pane_custom_title(PaneId(5)), None);
+    assert!(tree.invariants_hold());
+
+    // Closing a project returns every owned pane ID and advances active_project cleanly.
+    let closed_panes = tree.close_project(ProjectId(1))?;
+    assert_eq!(
+        closed_panes,
+        vec![PaneId(3), PaneId(6), PaneId(4), PaneId(2), PaneId(1)]
+    );
+    assert_eq!(tree.active_project_id(), Some(ProjectId(2)));
+    assert!(tree.active_tab().is_none());
+    assert!(tree.close_project(ProjectId(2))?.is_empty());
+    assert_eq!(tree.active_project_id(), None);
+    assert!(tree.invariants_hold());
+
+    Ok(())
+}
+
+#[test]
+fn session_badge_detection_and_smart_title_contract() {
+    // Agent tools take priority over generic runtimes and follow deterministic precedence.
+    assert_eq!(
+        detect_session_badge(
+            Some("✳ Claude — termoth"),
+            Some("node /opt/claude/cli.js"),
+            Some("node"),
+        ),
+        SessionBadgeKind::Claude
+    );
+    assert_eq!(
+        detect_session_badge(Some("Antigravity Agent"), None, Some("zsh")),
+        SessionBadgeKind::Antigravity
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("agy chat"), Some("node")),
+        SessionBadgeKind::Antigravity
+    );
+    assert_eq!(
+        detect_session_badge(Some("codex"), Some("node codex.js"), Some("node")),
+        SessionBadgeKind::Codex
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("mthop --tree"), Some("mthop")),
+        SessionBadgeKind::Mthop
+    );
+
+    // Dev tools honor word boundaries, env assignments, file extensions, and reject false positives.
+    assert_eq!(
+        detect_session_badge(None, Some("NODE_ENV=prod cargo check"), None),
+        SessionBadgeKind::Rust
+    );
+    assert_eq!(
+        detect_session_badge(Some("vim Cargo.toml"), None, None),
+        SessionBadgeKind::Editor
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("C:\\tools\\node.exe app.js"), None),
+        SessionBadgeKind::Node
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("python3.12 -m pytest"), None),
+        SessionBadgeKind::Python
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("docker compose up"), None),
+        SessionBadgeKind::Docker
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("lazygit"), None),
+        SessionBadgeKind::Git
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("ssh ops@docker-box"), None),
+        SessionBadgeKind::Ssh
+    );
+    for plain in ["my-shell", "termoth", "github", "dev@box:~/projects/docker"] {
+        assert_eq!(
+            detect_session_badge(Some(plain), None, Some("zsh")),
+            SessionBadgeKind::Shell
+        );
+    }
+
+    // Bounded multibyte scan never panics and ignores tokens beyond MAX_BADGE_SCAN_BYTES.
+    let oversized = format!("{} claude", "é".repeat(MAX_BADGE_SCAN_BYTES));
+    assert_eq!(
+        detect_session_badge(Some(&oversized), None, None),
+        SessionBadgeKind::Shell
+    );
+
+    // Smart title resolution: custom > cleaned OSC (collapsing user@host:path) > CWD basename > fallback.
+    assert_eq!(
+        smart_session_title(
+            Some("  Release  "),
+            Some("dev@box:~/path/repo"),
+            Some("/var/work"),
+            "shell"
+        ),
+        "Release"
+    );
+    assert_eq!(
+        smart_session_title(Some("   "), Some("dev@box:~/path/repo"), None, "shell"),
+        "repo"
+    );
+    assert_eq!(
+        smart_session_title(None, Some("dev@box:~"), None, "shell"),
+        "~"
+    );
+    assert_eq!(
+        smart_session_title(None, Some("claude — termoth"), None, "shell"),
+        "claude — termoth"
+    );
+    assert_eq!(
+        smart_session_title(None, None, Some("C:\\work\\my-repo\\"), "shell"),
+        "my-repo"
+    );
+    assert_eq!(
+        smart_session_title(None, None, Some("   "), "shell"),
+        "shell"
+    );
 }

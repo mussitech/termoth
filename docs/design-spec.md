@@ -85,3 +85,43 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 3. **No boxed cards around terminal output** — semantic shell blocks use only the flat `2px` left rail.
 4. **No stacked double toolbars** above the terminal canvas — controls stay inside the single `42px` titlebar and `26px` footer.
 5. **No decorative neon glows, rainbow gradients, or idle animations** competing with terminal text.
+
+## 8. Tinted Workspace Cards (`WorkspaceColor`)
+
+Sidebar workspace groups render as `1px`-bordered dark cards with one of 8 curated muted tints harmonized with `noite` (`#121315`) and `carvao` (`#1c1d1f`). Cards support collapse/expand (`collapsed`), inline rename (trimmed, max 128 chars), and a color swatch picker inside an opaque `grafite` popover:
+
+| Variant | `card_bg` | `card_border` | `tab_active_bg` | `swatch` |
+| --- | --- | --- | --- | --- |
+| `default` | `#1c1d1f` | `#2b2e30` | `#26282a` | `#8b918a` |
+| `moss` | `#232920` | `#384733` | `#2d3629` | `#73af62` |
+| `burgundy` | `#2d1d1e` | `#4d2e30` | `#3b2527` | `#c96b64` |
+| `cobalt` | `#1d232e` | `#303d52` | `#262f3e` | `#6c93c9` |
+| `ochre` | `#2a261c` | `#473f2c` | `#383224` | `#d9b36a` |
+| `teal` | `#1a2726` | `#2c4543` | `#233433` | `#5ba8a0` |
+| `plum` | `#261f2c` | `#41334d` | `#32293b` | `#a67ec9` |
+| `graphite` | `#222426` | `#373a3d` | `#2d3033` | `#c9cec5` |
+
+## 9. Circular Tool & Agent Session Badges
+
+Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the card surface for crisp contrast:
+
+- **Detection priority:** Agent tools take precedence over host runtimes (`Claude` > `Antigravity` > `Codex` > `mthop`), followed by dev tools (`Rust`, `Node`, `Python`, `Docker`, `Git`, `Editor`, `SSH`), falling back to `Shell`. Matching is linear-time, word-boundary-aware, and bounded to 512 bytes per input.
+- **Smart session titles:** Display priority is trimmed `custom_title` -> trimmed `osc_title` (collapsing raw `user@host:path` prompts to their trailing directory basename or `~`) -> `cwd` basename (Unix `/` and Windows `\`) -> fallback label.
+
+## 10. Split Pane Header Bar (`26px`)
+
+When a tab contains multiple tiled panes (`pane_count >= 2`) or an active zoomed pane (`zoomed_pane.is_some()`), each visible pane displays a compact `26px` header strip (`carvao` `#1c1d1f`, `1px` bottom `linha` hairline):
+
+- **Hidden on single unzoomed panes** to keep single-terminal sessions free of stacked chrome.
+- Displays the pane attention indicator, custom/smart pane label, drag-to-swap handle, zoom toggle (`zoomed_pane`), and close control inside fixed-width slots (zero CLS).
+
+## 11. Footer CPU/RAM Telemetry Pill & Detail Modal
+
+The `26px` status footer hosts a right-aligned `tabular-nums` CPU/RAM telemetry pill (`mono_metric`, `12px`). Activating the pill opens a strictly opaque `grafite` (`#26282a`) detail modal (`14px` overlay radius, `1px` `linha` border, top-rim specular, ambient shadow gutter — zero backdrop blur) showing per-session CPU and resident memory usage.
+
+## 12. Drag-and-Drop Reorder & Tab Pinning Rules
+
+- **Workspace cards:** Reorderable across sidebar positions with clamped index bounds (`reorder_project`); closing a workspace collects and terminates all panes across its tabs (`close_project`).
+- **Tabs (intra- and cross-workspace):** Tabs drag within a workspace or across workspace cards (`reorder_tab`). Moving the final tab out of a source workspace keeps the customized workspace card alive; moving the active tab shifts workspace focus to the destination card and tab.
+- **Pinned-first invariant:** Pinned tabs remain strictly contiguous at indices `0..pinned_count` within their workspace (`toggle_pin_tab`). Pinning moves a tab to the end of the pinned range; unpinning moves it to the start of the unpinned range; drag drops clamp pinned tabs to `0..=pinned_count` and unpinned tabs to `pinned_count..=len`.
+- **Split panes:** Dragging one split pane header onto another atomically swaps leaf positions (`swap_panes`), clearing zoom if an affected pane was zoomed. Creating or closing splits clears stale zoom state automatically.

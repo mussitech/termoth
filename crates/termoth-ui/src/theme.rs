@@ -2,7 +2,7 @@ use core::time::Duration;
 use gpui::{BoxShadow, FontWeight, Global, Hsla, Pixels, Rgba, px};
 use termoth_theme::{
     ChromeGeometry, Color, CubicBezier, CursorState, Elevation, FontWeight as ThemeFontWeight,
-    Motion, Palette, Radii, Spacing, Theme, TypeStyle,
+    Motion, Palette, Radii, Spacing, Theme, TypeStyle, WorkspaceColor,
 };
 use termoth_vt::RgbColor;
 
@@ -121,6 +121,28 @@ pub struct ThemeCursorPresentation {
     pub color: Hsla,
     pub blinks: bool,
     pub blink_period: Option<Duration>,
+}
+
+/// Resolved GPUI [`Hsla`] surface colors for a tinted sidebar workspace card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceCardColors {
+    pub card_bg: Hsla,
+    pub card_border: Hsla,
+    pub tab_active_bg: Hsla,
+    pub swatch: Hsla,
+}
+
+impl WorkspaceCardColors {
+    /// Converts a canonical [`WorkspaceColor`] into native GPUI [`Hsla`] values.
+    #[must_use]
+    pub fn from_color(color: WorkspaceColor) -> Self {
+        Self {
+            card_bg: color_to_hsla(color.card_bg()),
+            card_border: color_to_hsla(color.card_border()),
+            tab_active_bg: color_to_hsla(color.tab_active_bg()),
+            swatch: color_to_hsla(color.swatch()),
+        }
+    }
 }
 
 /// Native GPUI [`Pixels`] geometry, spacing, and corner radii tokens.
@@ -331,6 +353,12 @@ impl TermothTheme {
                 .spread_radius(px(-2.0)),
         );
         shadows
+    }
+
+    /// Resolves GPUI [`Hsla`] card colors for a [`WorkspaceColor`] tint.
+    #[must_use]
+    pub fn workspace_card_colors(&self, color: WorkspaceColor) -> WorkspaceCardColors {
+        WorkspaceCardColors::from_color(color)
     }
 
     /// Converts a canonical [`termoth_theme::FontWeight`] into a GPUI [`FontWeight`].
