@@ -9,6 +9,7 @@ pub mod split_view;
 pub mod titlebar;
 
 use std::cmp::Reverse;
+use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
@@ -19,7 +20,7 @@ use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
 use termoth_theme::CursorState;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
-use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font, ui_font};
+use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
 
@@ -458,7 +459,7 @@ pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
         let Some(rest) = strip_windows_path_prefix(path, trimmed_home) else {
             return path.to_owned();
         };
-        if rest.is_empty() {
+        if rest.trim_end_matches(['/', '\\']).is_empty() {
             "~".to_owned()
         } else if rest.starts_with('/') || rest.starts_with('\\') {
             format!("~{rest}")
@@ -473,7 +474,7 @@ pub fn collapse_home_prefix(path: &str, home: Option<&str>) -> String {
         let Some(rest) = path.strip_prefix(trimmed_home) else {
             return path.to_owned();
         };
-        if rest.is_empty() {
+        if rest.trim_end_matches('/').is_empty() {
             "~".to_owned()
         } else if rest.starts_with('/') {
             format!("~{rest}")
@@ -516,6 +517,14 @@ pub fn mono_medium_font() -> gpui::Font {
     mono_font(FontWeight::MEDIUM)
 }
 
+/// Builds a canonical `Figtree` Semibold heading font helper for workspace card headers.
+#[must_use]
+pub fn ui_semibold_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.ui_label;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    (ui_font(FontWeight::SEMIBOLD, false), size, line_height)
+}
+
 /// Entity currently targeted by inline rename in chrome headers and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -524,30 +533,135 @@ pub enum RenameTarget {
     Pane(PaneId),
 }
 
+/// Chrome surface where an active inline rename input is mounted so renaming never renders
+/// simultaneously in two places (e.g. both sidebar and titlebar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameSurface {
+    Sidebar,
+    Titlebar,
+    PaneHeader,
+}
+
+/// Computes `(initial_draft, placeholder)` when starting inline rename on a tab or pane:
+/// - Existing custom name (`Some` non-empty) pre-fills `initial_draft` so the user edits it.
+/// - Automatic path/OSC title (`None`) opens `initial_draft` **empty** with `fallback_placeholder`
+///   as muted placeholder so the user can type a new name immediately without backspacing a path.
+#[must_use]
+pub fn resolve_inline_rename_seed(
+    custom_title: Option<&str>,
+    fallback_placeholder: &str,
+) -> (String, String) {
+    let placeholder = fallback_placeholder.trim().to_owned();
+    let initial = custom_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    (initial, placeholder)
+}
+
+fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    text.get(..cut).unwrap_or("")
+}
+
 /// Active inline rename editing state captured away from terminal canvases.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InlineRenameState {
     pub target: RenameTarget,
+    pub surface: RenameSurface,
     pub draft: String,
+    pub placeholder: String,
+    pub select_all: bool,
+}
+
+impl fmt::Debug for InlineRenameState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineRenameState")
+            .field("target", &self.target)
+            .field("surface", &self.surface)
+            .field("draft_chars", &self.draft.chars().count())
+            .field("placeholder_chars", &self.placeholder.chars().count())
+            .field("select_all", &self.select_all)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InlineRenameState {
-    /// Starts an inline rename session seeded with sanitized `initial` text.
+    /// Starts an inline rename session anchored to `surface`, seeded with sanitized `initial` text
+    /// and a muted `placeholder` displayed while `draft` is empty.
     #[must_use]
-    pub fn start(target: RenameTarget, initial: &str) -> Self {
+    pub fn start(
+        target: RenameTarget,
+        surface: RenameSurface,
+        initial: &str,
+        placeholder: &str,
+    ) -> Self {
+        let bounded_placeholder = bounded_utf8_prefix(placeholder, MAX_PASTE_BYTES);
         let mut state = Self {
             target,
+            surface,
             draft: String::new(),
+            placeholder: bounded_placeholder
+                .chars()
+                .filter(|&ch| !is_disallowed_ui_char(ch))
+                .take(MAX_WORKSPACE_NAME_CHARS)
+                .collect(),
+            select_all: false,
         };
         state.push_str(initial);
         state
     }
 
-    /// Appends filtered text up to [`MAX_WORKSPACE_NAME_CHARS`].
+    /// Returns `true` only when both the target entity and initiating chrome surface match.
+    #[must_use]
+    pub fn matches(&self, target: RenameTarget, surface: RenameSurface) -> bool {
+        self.target == target && self.surface == surface
+    }
+
+    /// Selects the entire current draft so the next keystroke or backspace replaces/clears it.
+    pub fn select_all(&mut self) -> bool {
+        if self.draft.is_empty() || self.select_all {
+            return false;
+        }
+        self.select_all = true;
+        true
+    }
+
+    /// Clears the select-all highlight without altering the draft text.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.select_all {
+            self.select_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when the entire draft is currently selected (`⌘A` / `Ctrl+A`).
+    #[must_use]
+    pub const fn is_all_selected(&self) -> bool {
+        self.select_all
+    }
+
+    /// Appends filtered text up to [`MAX_WORKSPACE_NAME_CHARS`], replacing the existing draft
+    /// first when `select_all` is active.
     pub fn push_str(&mut self, text: &str) -> bool {
+        let bounded = bounded_utf8_prefix(text, MAX_PASTE_BYTES);
+        let has_valid = bounded.chars().any(|ch| !is_disallowed_ui_char(ch));
+        if !has_valid {
+            return false;
+        }
+        if self.select_all {
+            self.draft.clear();
+            self.select_all = false;
+        }
         let mut current = self.draft.chars().count();
         let mut appended = false;
-        for ch in text.chars() {
+        for ch in bounded.chars() {
             if current >= MAX_WORKSPACE_NAME_CHARS {
                 break;
             }
@@ -561,14 +675,21 @@ impl InlineRenameState {
         appended
     }
 
-    /// Deletes the trailing Unicode scalar from the draft buffer.
+    /// Deletes the trailing Unicode scalar from the draft buffer, or clears the entire buffer when
+    /// `select_all` is active.
     pub fn pop_char(&mut self) -> bool {
+        if self.select_all {
+            self.draft.clear();
+            self.select_all = false;
+            return true;
+        }
         self.draft.pop().is_some()
     }
 
-    /// Clears the entire draft buffer.
+    /// Clears the entire draft buffer and resets selection state.
     pub fn clear(&mut self) {
         self.draft.clear();
+        self.select_all = false;
     }
 
     /// Returns the trimmed non-empty draft, or `None` when blank.
@@ -583,25 +704,35 @@ impl InlineRenameState {
     }
 }
 
-/// Renders an inline single-line rename input box with `luz`/`asa` focus outline and `cursor` caret.
+/// Renders a zero-CLS, fixed-footprint single-line inline rename input box with `1px` `luz`
+/// focus outline, solid `noite` interior, subtle `1.5px` moss caret bar, muted placeholder when
+/// empty, and tail-visible clipping on long names.
 #[must_use]
 pub fn render_inline_rename_input(
     theme: &TermothTheme,
-    draft: &str,
+    rename: &InlineRenameState,
     font: gpui::Font,
     text_size: gpui::Pixels,
     line_height: gpui::Pixels,
 ) -> Div {
+    let caret = div()
+        .w(px(1.5))
+        .h(px(12.0))
+        .flex_shrink_0()
+        .rounded(px(1.0))
+        .bg(theme.colors.luz);
+
     let mut box_el = div()
-        .flex_1()
+        .w_full()
         .min_w(px(0.0))
         .h(px(20.0))
+        .flex_shrink_0()
         .px(px(5.0))
         .flex()
         .flex_row()
         .items_center()
         .overflow_hidden()
-        .rounded(theme.geometry.radius_compact)
+        .rounded(px(5.0))
         .bg(theme.colors.noite)
         .border_1()
         .border_color(theme.colors.luz)
@@ -613,25 +744,107 @@ pub fn render_inline_rename_input(
             cx.stop_propagation();
         });
 
-    if !draft.is_empty() {
-        box_el = box_el.child(
-            div()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(SharedString::from(draft.to_owned())),
-        );
+    if rename.draft.is_empty() {
+        box_el = box_el.child(caret);
+        if !rename.placeholder.is_empty() {
+            box_el = box_el.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .ml(px(2.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(theme.colors.apagado.alpha(0.6))
+                    .child(SharedString::from(rename.placeholder.clone())),
+            );
+        }
+        return box_el;
     }
 
-    box_el.child(
-        div()
-            .w(px(1.5))
-            .h(px(12.0))
-            .ml(px(1.0))
-            .flex_shrink_0()
-            .bg(theme.colors.cursor),
-    )
+    let mut text_el = div()
+        .flex_shrink_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_start()
+        .child(SharedString::from(rename.draft.clone()));
+
+    if rename.select_all {
+        text_el = text_el
+            .px(px(2.0))
+            .rounded(px(2.0))
+            .bg(theme.colors.dobra.alpha(0.65));
+    }
+
+    box_el.child(text_el).child(caret.ml(px(1.0)))
+}
+
+/// Renders a crisp inline [`SessionBadgeKind`] icon glyph paired with a cleanly aligned `6px`
+/// [`CursorState`] status dot (zero circular border clipping) for narrow horizontal chrome bars
+/// (titlebar tabs, `26px` split pane headers, and sidebar sub-pane rows).
+#[must_use]
+pub fn session_glyph_with_status(
+    theme: &TermothTheme,
+    kind: SessionBadgeKind,
+    cursor_state: CursorState,
+    glyph_box_px: f32,
+    emphasized: bool,
+) -> Div {
+    let colors = kind.colors();
+    let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
+        (glyph_box_px * 0.68).max(9.0)
+    } else {
+        (glyph_box_px * 0.88).max(11.0)
+    };
+    let glyph_color = if matches!(kind, SessionBadgeKind::Antigravity) {
+        if emphasized {
+            theme.colors.papel
+        } else {
+            theme.colors.apagado
+        }
+    } else if emphasized {
+        colors.fg
+    } else {
+        colors.fg.alpha(0.76)
+    };
+
+    let dot_color = match cursor_state {
+        CursorState::Idle => theme
+            .colors
+            .linha
+            .alpha(if emphasized { 0.9 } else { 0.65 }),
+        state => theme.cursor_color(state),
+    };
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .w(px(glyph_box_px))
+                .h(px(glyph_box_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font(mono_font(FontWeight::SEMIBOLD))
+                .text_size(px(glyph_size))
+                .line_height(px(glyph_box_px))
+                .text_color(glyph_color)
+                .child(kind.glyph()),
+        )
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .flex_shrink_0()
+                .rounded(theme.geometry.radius_pill)
+                .bg(dot_color),
+        )
 }
 
 /// Renders a circular [`SessionBadgeKind`] icon paired with a crisp bottom-right [`CursorState`]
@@ -650,8 +863,8 @@ pub fn session_badge_with_status(
     } else {
         (size_px * 0.52).max(9.0)
     };
-    let dot_outer = if size_px >= 22.0 { 9.5 } else { 7.5 };
-    let dot_offset = if size_px >= 22.0 { -1.5 } else { -1.0 };
+    let dot_outer = if size_px >= 22.0 { 9.0 } else { 7.5 };
+    let dot_offset = -1.0;
 
     div()
         .relative()

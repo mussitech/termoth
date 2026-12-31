@@ -10,7 +10,9 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{TermothTheme, mono_font};
 
-use crate::chrome::{UiAction, UiCallback, UiCallback2, caption_font, ui_body_font, ui_label_font};
+use crate::chrome::{
+    RenameSurface, UiAction, UiCallback, UiCallback2, caption_font, ui_body_font, ui_label_font,
+};
 
 const MENU_WIDTH_PX: f32 = 224.0;
 const MENU_EDGE_MARGIN_PX: f32 = 8.0;
@@ -27,12 +29,14 @@ pub enum ContextMenuKind {
         project_id: ProjectId,
         tab_id: TabId,
         pinned: bool,
+        surface: RenameSurface,
     },
     Pane {
         tab_id: TabId,
         pane_id: PaneId,
         zoomed: bool,
         can_zoom: bool,
+        surface: RenameSurface,
     },
 }
 
@@ -51,12 +55,12 @@ pub struct ContextMenuActions {
     pub on_new_tab_in_project: UiCallback<ProjectId>,
     pub on_toggle_collapse_workspace: UiCallback<ProjectId>,
     pub on_close_workspace: UiCallback<ProjectId>,
-    pub on_rename_tab: UiCallback<TabId>,
+    pub on_rename_tab: UiCallback2<TabId, RenameSurface>,
     pub on_toggle_pin_tab: UiCallback<TabId>,
     pub on_split_tab_right: UiCallback2<ProjectId, TabId>,
     pub on_split_tab_down: UiCallback2<ProjectId, TabId>,
     pub on_close_tab: UiCallback<TabId>,
-    pub on_rename_pane: UiCallback<PaneId>,
+    pub on_rename_pane: UiCallback2<PaneId, RenameSurface>,
     pub on_split_pane_right: UiCallback<PaneId>,
     pub on_split_pane_down: UiCallback<PaneId>,
     pub on_toggle_zoom_pane: UiCallback2<TabId, PaneId>,
@@ -354,11 +358,12 @@ pub fn render_context_menu(
             project_id,
             tab_id,
             pinned,
+            surface,
         } => {
             let on_rename = {
                 let cb = Rc::clone(&actions.on_rename_tab);
                 Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    cb(tab_id, window, cx);
+                    cb(tab_id, surface, window, cx);
                 }) as UiAction
             };
             let on_pin = {
@@ -439,11 +444,12 @@ pub fn render_context_menu(
             pane_id,
             zoomed,
             can_zoom,
+            surface,
         } => {
             let on_rename = {
                 let cb = Rc::clone(&actions.on_rename_pane);
                 Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    cb(pane_id, window, cx);
+                    cb(pane_id, surface, window, cx);
                 }) as UiAction
             };
             let on_split_r = {
