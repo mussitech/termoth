@@ -1218,6 +1218,7 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
     let aws_cf_raw = format!("{aws_left}\u{206A}{aws_right}");
     let aws_vs_raw = format!("{aws_left}\u{FE0F}{aws_right}");
     let aws_cr_raw = format!("status ok\r{aws_left}\r{aws_right}");
+    let aws_line_sep_raw = format!("{aws_left}\u{2028}{aws_right}");
     let default_ignorable_chars = [
         '\u{3164}', '\u{115F}', '\u{17B4}', '\u{180B}', '\u{2065}', '\u{FFA0}',
     ];
@@ -1231,6 +1232,10 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
         "{} PRIVATE KEY-----\r{pem_line1}\r{pem_line2}",
         "-----BEGIN EC"
     );
+    let line_sep_pem = format!(
+        "{} PRIVATE KEY-----\u{2028}{pem_line1}\u{2028} {pem_line2}",
+        "-----BEGIN EC"
+    );
     let vault_secret = ["VAULT_", "ABCDEF123456"].concat();
     let expected_vault_tag = format!(
         "[REDACTED:custom_vault:{}]",
@@ -1239,6 +1244,9 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
     let nul_vault_raw = format!("prefix\x00{vault_secret}\x00suffix");
     let utf8_nul_vault_raw = format!("café\x00{vault_secret}\x00日本語");
     let combined_nul_zw_vault_raw = "prefix\x00VA\u{200B}ULT_ABCDEF123456\x00suffix".to_owned();
+    let line_sep_zw_vault_raw = "prefix\u{2028}VA\u{200B}ULT_ABCDEF123456\u{2028}suffix".to_owned();
+    let para_sep_zw_vault_raw = "prefix\u{2029}VA\u{200B}ULT_ABCDEF123456\u{2029}suffix".to_owned();
+    let sep_raw_vault = format!("café\u{2028}{vault_secret}\u{2029}日本語");
 
     {
         let store = Store::open_with_redactor(&db_path, custom_redactor)?;
@@ -1249,7 +1257,7 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             kind: "evasion_check".to_owned(),
             title: format!("check {aws_cf_raw} and {nul_vault_raw}"),
             body: format!(
-                "{aws_cf_raw} | {aws_vs_raw} | {aws_cr_raw} | {} | {nul_vault_raw} | {utf8_nul_vault_raw}\n{bare_cr_pem}",
+                "{aws_cf_raw} | {aws_vs_raw} | {aws_cr_raw} | {aws_line_sep_raw} | {} | {nul_vault_raw} | {utf8_nul_vault_raw}\n{bare_cr_pem}",
                 default_ignorable_splits.join(" | "),
             ),
             diff_origin: None,
@@ -1271,11 +1279,27 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             diff_deletions: 0,
             timestamp_ms: 1_001,
         })?);
+        assert!(store.insert_timeline_event(&NewTimelineEventRecord {
+            event_id: "evt-evasion-3".to_owned(),
+            pane_id: Some(7),
+            actor: TimelineActor::Hook,
+            kind: "evasion_check".to_owned(),
+            title: format!("{line_sep_zw_vault_raw} | {para_sep_zw_vault_raw}"),
+            body: format!(
+                "{line_sep_zw_vault_raw}\n{para_sep_zw_vault_raw}\n{sep_raw_vault}\n{aws_line_sep_raw}\n{line_sep_pem}"
+            ),
+            diff_origin: None,
+            diff_path: None,
+            diff_additions: 0,
+            diff_deletions: 0,
+            timestamp_ms: 1_002,
+        })?);
 
         let events = store.list_timeline_events(Some(7), 10)?;
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         let saved = &events[0];
         let saved_combined = &events[1];
+        let saved_sep = &events[2];
 
         assert!(saved.title.contains("[REDACTED:aws_key:"));
         assert!(
@@ -1297,6 +1321,7 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
         );
         assert!(!saved.body.contains('\r'));
         assert!(!saved.body.contains('\x00'));
+        assert!(!saved.body.contains('\u{2028}'));
         assert!(!saved.body.contains('\u{206A}'));
         assert!(!saved.body.contains('\u{FE0F}'));
         for ch in default_ignorable_chars {
@@ -1306,6 +1331,35 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
         let expected_combined = format!("prefix{expected_vault_tag}suffix");
         assert_eq!(saved_combined.title, expected_combined);
         assert_eq!(saved_combined.body, expected_combined);
+
+        let expected_aws_line_sep_tag = format!(
+            "[REDACTED:aws_key:{}]",
+            sha256_prefix4(format!("{aws_left}\n{aws_right}").as_bytes())
+        );
+        let expected_line_sep_pem_tag = format!(
+            "[REDACTED:pem_private_key:{}]",
+            sha256_prefix4(
+                format!(
+                    "{} PRIVATE KEY-----\n{pem_line1}\n {pem_line2}",
+                    "-----BEGIN EC"
+                )
+                .as_bytes()
+            )
+        );
+        assert_eq!(
+            saved_sep.title,
+            format!("prefix {expected_vault_tag} suffix | prefix {expected_vault_tag} suffix")
+        );
+        assert_eq!(
+            saved_sep.body,
+            format!(
+                "prefix\n{expected_vault_tag}\nsuffix\nprefix\n{expected_vault_tag}\nsuffix\ncafé\n{expected_vault_tag}\n日本語\n{expected_aws_line_sep_tag}\n{expected_line_sep_pem_tag}"
+            )
+        );
+        for sep in ['\u{2028}', '\u{2029}', '\u{200B}'] {
+            assert!(!saved_sep.title.contains(sep));
+            assert!(!saved_sep.body.contains(sep));
+        }
 
         for forbidden in [
             aws_left.as_str(),
@@ -1319,6 +1373,8 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             assert!(!saved.body.contains(forbidden));
             assert!(!saved_combined.title.contains(forbidden));
             assert!(!saved_combined.body.contains(forbidden));
+            assert!(!saved_sep.title.contains(forbidden));
+            assert!(!saved_sep.body.contains(forbidden));
         }
     }
 
@@ -1344,8 +1400,12 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             assert!(!stored_body.contains(forbidden));
         }
         assert!(!stored_body.contains('\r'));
+        assert!(!stored_title.contains('\u{2028}'));
+        assert!(!stored_title.contains('\u{2029}'));
+        assert!(!stored_body.contains('\u{2028}'));
+        assert!(!stored_body.contains('\u{2029}'));
     }
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 
     Ok(())
 }

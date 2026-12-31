@@ -475,8 +475,7 @@ impl Store {
 /// Returns `true` for Unicode `Default_Ignorable_Code_Point` characters, Bidi
 /// overrides/isolates/marks, invisible `Cf` format characters, Hangul/Halfwidth
 /// fillers, Khmer inherent vowels, variation selectors, Mongolian FVS, tag
-/// characters, unassigned default-ignorables, and Unicode line/paragraph
-/// separators that could split or spoof tokens.
+/// characters, and unassigned default-ignorables that could split or spoof tokens.
 const fn is_unsafe_unicode_format_char(ch: char) -> bool {
     matches!(
         ch,
@@ -492,7 +491,7 @@ const fn is_unsafe_unicode_format_char(ch: char) -> bool {
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
+            | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
@@ -506,6 +505,10 @@ const fn is_unsafe_unicode_format_char(ch: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+const fn is_unicode_line_separator(ch: char) -> bool {
+    matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 fn is_stripped_control_char(ch: char) -> bool {
@@ -524,6 +527,8 @@ fn build_pre_cleaned(raw: &str) -> String {
             if chars.peek() != Some(&'\n') {
                 out.push('\n');
             }
+        } else if is_unicode_line_separator(ch) {
+            out.push('\n');
         } else if !is_unsafe_unicode_format_char(ch) && !is_stripped_control_char(ch) {
             out.push(ch);
         }
@@ -539,6 +544,8 @@ fn build_boundary_normalized(raw: &str) -> String {
             if chars.peek() != Some(&'\n') {
                 out.push('\n');
             }
+        } else if is_unicode_line_separator(ch) {
+            out.push('\n');
         } else if is_stripped_control_char(ch) {
             out.push(' ');
         } else if !is_unsafe_unicode_format_char(ch) {
@@ -557,6 +564,8 @@ fn build_raw_to_pre_offsets(raw: &str) -> Vec<usize> {
         let raw_end = raw_start + ch_len;
         let emitted = if ch == '\r' {
             usize::from(chars.peek().is_none_or(|&(_, next)| next != '\n'))
+        } else if is_unicode_line_separator(ch) {
+            1
         } else if !is_unsafe_unicode_format_char(ch) && !is_stripped_control_char(ch) {
             ch_len
         } else {
@@ -582,6 +591,8 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
         let (boundary_emitted, pre_emitted) = if ch == '\r' {
             let emitted = usize::from(chars.peek() != Some(&'\n'));
             (emitted, emitted)
+        } else if is_unicode_line_separator(ch) {
+            (1, 1)
         } else if is_stripped_control_char(ch) {
             (1, 0)
         } else if is_unsafe_unicode_format_char(ch) {
@@ -712,11 +723,11 @@ fn finalize_clean_text(
 }
 
 /// Redacts secrets across raw, pre-cleaned (control/`Default_Ignorable`/variation-selector
-/// stripped and `\r\n`/bare `\r` normalized to `\n`), boundary-normalized (stripped control
-/// chars replaced with spaces while stripping invisible format chars), and control-collapsed
-/// forms so neither word-boundary breaking via control chars nor split-character evasion can
-/// leak secrets, then truncates cleanly on a UTF-8 char boundary to at most `max_bytes`
-/// AFTER redaction.
+/// stripped and `\r\n`, bare `\r`, and Unicode line/paragraph separators normalized to `\n`),
+/// boundary-normalized (stripped control chars replaced with spaces while stripping invisible
+/// format chars), and control-collapsed forms so neither word-boundary breaking via control
+/// chars nor split-character evasion can leak secrets, then truncates cleanly on a UTF-8 char
+/// boundary to at most `max_bytes` AFTER redaction.
 fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bool) -> String {
     let report_raw = redactor.redact_with_report(raw);
 
@@ -728,7 +739,7 @@ fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bo
             has_stripped_control = true;
             break;
         }
-        if ch == '\r' || is_unsafe_unicode_format_char(ch) {
+        if ch == '\r' || is_unicode_line_separator(ch) || is_unsafe_unicode_format_char(ch) {
             has_pre_clean = true;
         }
     }
