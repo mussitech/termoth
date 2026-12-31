@@ -1,0 +1,1186 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
+use termoth_daemon::{IpcEndpoint, IpcListener, read_framed, write_framed};
+use termoth_hook::{
+    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
+    MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
+    execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
+};
+use termoth_protocol::{
+    ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope, Lane,
+    MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
+    PaneStatus, PaneStatusUpdate,
+};
+use termoth_redact::{Redactor, RiskClassifier, sha256_prefix4};
+use tokio::sync::oneshot;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tmh-{}-{seq}-{tag}", std::process::id()));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn synthetic_aws_key() -> String {
+    ["AKIA", "0123456789ABCDEF"].concat()
+}
+
+fn synthetic_anthropic_key() -> String {
+    ["sk-", "ant-", "api03-abcdefghijklmnopqrstuvwx"].concat()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("fc")?;
+    let payload = br#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls -la"}}"#;
+
+    // 1. Missing socket/pipe -> `{}` (never approves).
+    let missing_endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("missing.sock"));
+    let missing_opts = HookRunOptions {
+        agent: HookAgent::Claude,
+        event_override: None,
+        pane_id: Some(PaneId(1)),
+        timeout_ms: 5_000,
+        endpoint: Some(missing_endpoint.clone()),
+    };
+    assert_eq!(
+        execute_hook_bytes(payload, &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+
+    // 1b. Compiled `termoth-hook` CLI binary on missing socket exits 0 and prints `{}`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+        .args([
+            "--agent",
+            "claude",
+            "--event",
+            "PermissionRequest",
+            "--socket",
+            &missing_endpoint.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload)?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "termoth-hook must exit 0 on missing daemon (stderr: {})",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+
+    // 1c. Invalid CLI flags fail closed to `{}` with exit 0 (never exit 2), while `--version` works.
+    let bad_cli = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+        .args(["--unknown-flag"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    assert!(
+        bad_cli.status.success(),
+        "termoth-hook must exit 0 on CLI parse failure (stderr: {})",
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bad_cli.stdout).trim(),
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+    let version_cli = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+        .args(["--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    assert!(version_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&version_cli.stdout).contains("termoth-hook"),
+        "expected --version output to identify termoth-hook"
+    );
+
+    // 2. Daemon disconnects mid-wait after receiving SubmitApproval -> `{}`.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("d").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await?;
+            drop(stream);
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(2)),
+            timeout_ms: 5_000,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        server_task
+            .await
+            .map_err(|err| format!("disconnect mock join failed: {err}"))?
+            .map_err(|err| format!("disconnect mock failed: {err}"))?;
+    }
+
+    // 3. Daemon returns `DaemonMessage::Error { code: "approval_broker_unavailable", .. }` -> `{}`.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("e").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let reply = DaemonMessage::Error {
+                code: "approval_broker_unavailable".to_owned(),
+                message: "approval broker is not active yet".to_owned(),
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            // Wait for client close so Windows named pipes never discard unread reply bytes.
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(3)),
+            timeout_ms: 5_000,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        server_task
+            .await
+            .map_err(|err| format!("error mock join failed: {err}"))?
+            .map_err(|err| format!("error mock failed: {err}"))?;
+    }
+
+    // 4. Mismatched `req_id` claiming Approved MUST be rejected fail-closed (`{}`).
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("m").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(99),
+                outcome: ApprovalOutcome::Approved,
+                reason: None,
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id + 42, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(4)),
+            timeout_ms: 5_000,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        server_task
+            .await
+            .map_err(|err| format!("mismatch mock join failed: {err}"))?
+            .map_err(|err| format!("mismatch mock failed: {err}"))?;
+    }
+
+    // 5. Timeout expiration while daemon holds stream open -> `{}` (no sleeps in test).
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("t").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await?;
+            let _ = release_rx.await;
+            drop(stream);
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(5)),
+            timeout_ms: 50,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        let _ = release_tx.send(());
+        server_task
+            .await
+            .map_err(|err| format!("timeout mock join failed: {err}"))?
+            .map_err(|err| format!("timeout mock failed: {err}"))?;
+    }
+
+    // 6. Oversized stdin (> 1 MiB) fails closed without panic or OOM, and malformed JSON -> `{}`.
+    let oversized = vec![b'a'; MAX_HOOK_STDIN_BYTES + 1];
+    assert!(matches!(
+        read_bounded_stdin(oversized.as_slice(), MAX_HOOK_STDIN_BYTES),
+        Err(HookPayloadError::StdinTooLarge {
+            max_bytes: MAX_HOOK_STDIN_BYTES
+        })
+    ));
+    assert_eq!(
+        execute_hook_bytes(&oversized, &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+    assert_eq!(
+        execute_hook_bytes(b"not-valid-json", &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+    assert_eq!(
+        execute_hook_bytes(b"[1, 2, 3]", &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+    assert_eq!(
+        execute_hook_bytes(&[0xFF, 0xFE, 0x80, 0x81], &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+
+    // 7. Unsolicited `req_id == 0` broadcast flood past MAX_UNSOLICITED_FRAMES fails closed (`{}`)
+    // even if an Approved reply is queued afterwards.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("u").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let broadcast = DaemonMessage::PaneStatusUpdate(PaneStatusUpdate {
+                pane_id: PaneId(6),
+                status: PaneStatus::NeedsYou,
+                title: None,
+                cwd: None,
+                last_exit_code: None,
+            });
+            let broadcast_lane = broadcast.default_lane();
+            let broadcast_env = Envelope::new(0, broadcast);
+            let mut write_failed = false;
+            for _ in 0..=MAX_UNSOLICITED_FRAMES {
+                if write_framed(&mut stream, broadcast_lane, &broadcast_env)
+                    .await
+                    .is_err()
+                {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if !write_failed {
+                let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                    approval_id: ApprovalId(100),
+                    outcome: ApprovalOutcome::Approved,
+                    reason: None,
+                };
+                let _ = write_framed(
+                    &mut stream,
+                    reply.default_lane(),
+                    &Envelope::new(env.req_id, reply),
+                )
+                .await;
+                let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(6)),
+            timeout_ms: 5_000,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        server_task
+            .await
+            .map_err(|err| format!("flood mock join failed: {err}"))?
+            .map_err(|err| format!("flood mock failed: {err}"))?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn redaction_risk_classification_bounds_and_cas_sha256() -> Result<(), Box<dyn Error>> {
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+
+    let fake_aws = synthetic_aws_key();
+    let fake_anthropic = synthetic_anthropic_key();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+    let expected_anthropic_tag = format!(
+        "[REDACTED:anthropic_key:{}]",
+        sha256_prefix4(fake_anthropic.as_bytes())
+    );
+
+    let raw_json = format!(
+        r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"echo {fake_aws} {fake_anthropic} && rm -rf /"}}}}"#
+    );
+    let expected_sha256: [u8; 32] = Sha256::digest(raw_json.as_bytes()).into();
+    assert_eq!(compute_payload_sha256(raw_json.as_bytes()), expected_sha256);
+
+    let prepared = prepare_hook_action(
+        raw_json.as_bytes(),
+        HookAgent::Claude,
+        None,
+        Some(PaneId(7)),
+        0,
+        &redactor,
+        &classifier,
+    )?;
+
+    // Custom redacted fmt::Debug MUST never leak raw secrets or commands.
+    let debug_str = format!("{prepared:?}");
+    for sentinel in [fake_aws.as_str(), fake_anthropic.as_str(), "rm -rf /"] {
+        assert!(
+            !debug_str.contains(sentinel),
+            "Debug output leaked `{sentinel}`: {debug_str}"
+        );
+    }
+
+    let PreparedHook::Approval {
+        agent,
+        event,
+        request,
+    } = prepared
+    else {
+        return Err("expected PreparedHook::Approval".into());
+    };
+
+    assert_eq!(agent, HookAgent::Claude);
+    assert_eq!(event, HookEventKind::PermissionRequest);
+    assert_eq!(request.pane_id, Some(PaneId(7)));
+    assert_eq!(request.payload_sha256, expected_sha256);
+    assert_eq!(request.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(request.timeout_ms, 1);
+
+    // Raw secrets absent from all outbound fields; deterministic redaction tags preserved.
+    for field in [
+        request.summary.as_str(),
+        request.redacted_command.as_str(),
+        request.reason.as_str(),
+    ] {
+        assert!(!field.contains(&fake_aws), "leaked AWS secret in `{field}`");
+        assert!(
+            !field.contains(&fake_anthropic),
+            "leaked Anthropic secret in `{field}`"
+        );
+    }
+    assert!(request.redacted_command.contains(&expected_aws_tag));
+    assert!(request.redacted_command.contains(&expected_anthropic_tag));
+
+    // Sensitive target path write escalates risk via `classify_path_write` and clamps timeout max.
+    let env_write_json =
+        br#"{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/srv/app/.env"}}"#;
+    let env_prepared = prepare_hook_action(
+        env_write_json,
+        HookAgent::Agy,
+        None,
+        None,
+        MAX_APPROVAL_TIMEOUT_MS + 999,
+        &redactor,
+        &classifier,
+    )?;
+    let PreparedHook::Approval {
+        request: env_req, ..
+    } = env_prepared
+    else {
+        return Err("expected PreparedHook::Approval for Write .env".into());
+    };
+    assert_eq!(env_req.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(env_req.timeout_ms, MAX_APPROVAL_TIMEOUT_MS);
+
+    // Multi-byte UTF-8 text where `fake_aws` genuinely straddles byte MAX_PROTOCOL_TEXT_BYTES
+    // (8,192): redaction MUST run BEFORE truncation so even the leading 8-byte prefix does not
+    // leak across the boundary and output stays valid UTF-8 <= MAX_PROTOCOL_TEXT_BYTES.
+    let aws_prefix = fake_aws.get(..8).ok_or("synthetic AWS key too short")?;
+    let straddle_prefix = format!(
+        "a{} ",
+        "\u{00e9}".repeat((MAX_PROTOCOL_TEXT_BYTES - 10) / 2)
+    );
+    assert_eq!(straddle_prefix.len(), MAX_PROTOCOL_TEXT_BYTES - 8);
+    let padded_cmd = format!("{straddle_prefix}{fake_aws}");
+    let long_json = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": { "command": padded_cmd }
+    });
+    let long_bytes = serde_json::to_vec(&long_json)?;
+    let long_prepared = prepare_hook_action(
+        &long_bytes,
+        HookAgent::Generic,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?;
+    let PreparedHook::Approval {
+        request: long_req, ..
+    } = long_prepared
+    else {
+        return Err("expected PreparedHook::Approval for long UTF-8 input".into());
+    };
+    assert!(long_req.redacted_command.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(long_req.summary.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(!long_req.redacted_command.contains(&fake_aws));
+    assert!(
+        !long_req.redacted_command.contains(aws_prefix),
+        "leading AWS prefix leaked across truncation boundary"
+    );
+    assert!(!long_req.summary.contains(aws_prefix));
+
+    Ok(())
+}
+
+#[test]
+fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(), Box<dyn Error>> {
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+
+    // Regression: Codex-style Value::Array argv MUST preserve argument boundaries so
+    // `bash -lc 'rm -rf /'` stays Critical instead of flattening to `bash -lc rm -rf /`.
+    let codex_argv = br#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-lc","rm -rf /"]}}"#;
+    let PreparedHook::Approval {
+        request: codex_req, ..
+    } = prepare_hook_action(
+        codex_argv,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for Codex argv command".into());
+    };
+    assert_eq!(codex_req.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(codex_req.redacted_command, "bash -lc 'rm -rf /'");
+
+    // Defense-in-depth: embedded single quotes, wrappers (`sudo FOO=1`, `env -S`), mixed-type
+    // argv (`["env", "-u", 123, ...]`), fish attached `-c...`, POSIX `-oe pipefail -c`, cmd /c,
+    // and PowerShell -EncodedCommand (Base64 UTF-16LE for `rm -rf /`) MUST all classify Critical.
+    let ps_encoded_rm = "cgBtACAALQByAGYAIAAvAA==";
+    for argv_json in [
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-lc","echo 'ok' && rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["sudo","-u","root","FOO=1","bash","-lc","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["env","-S","bash -c 'rm -rf /'"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["env","-u",123,"bash","-c","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["fish","-c","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["fish","-crm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-oe","pipefail","-c","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["cmd.exe","/c","rm -rf /"]}}"#.to_owned(),
+        format!(
+            r#"{{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{{"command":["pwsh","-EncodedCommand","{ps_encoded_rm}"]}}}}"#
+        ),
+    ] {
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            argv_json.as_bytes(),
+            HookAgent::Codex,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval for defense-in-depth argv".into());
+        };
+        assert_eq!(
+            request.risk_level,
+            ApprovalRiskLevel::Critical,
+            "expected Critical for {argv_json}"
+        );
+    }
+
+    // Unicode BiDi format characters are sanitized out of summary and command preview, and
+    // target_path is preserved even when `command` exceeds MAX_PROTOCOL_TEXT_BYTES.
+    let long_bidi_cmd = format!(
+        "echo \u{202E}safe\u{2066}ok\u{200F}\u{061C} {}",
+        "x".repeat(MAX_PROTOCOL_TEXT_BYTES)
+    );
+    let bidi_and_path = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": long_bidi_cmd,
+            "file_path": "/srv/app/.env"
+        }
+    });
+    let bidi_bytes = serde_json::to_vec(&bidi_and_path)?;
+    let PreparedHook::Approval {
+        request: bidi_req, ..
+    } = prepare_hook_action(
+        &bidi_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for BiDi + target_path payload".into());
+    };
+    assert_eq!(bidi_req.risk_level, ApprovalRiskLevel::Critical);
+    assert!(bidi_req.redacted_command.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(
+        bidi_req
+            .redacted_command
+            .contains("[target: /srv/app/.env]")
+    );
+    for bidi in ['\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}'] {
+        assert!(!bidi_req.redacted_command.contains(bidi));
+        assert!(!bidi_req.summary.contains(bidi));
+    }
+
+    // Raw argv elements MUST be redacted BEFORE POSIX quoting so single-quoted secrets such as
+    // `API_KEY='mySecretPass99'` never leak via `'\''` escaping across approval and informational
+    // paths, and cross-arg secrets (`["Authorization:", "Bearer", "<tok>"]`) are also redacted.
+    let single_quote_secret = "mySecretPass99";
+    let expected_env_tag = format!(
+        "[REDACTED:env_secret:{}]",
+        sha256_prefix4(single_quote_secret.as_bytes())
+    );
+    let argv_secret_approval = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["sh", "-c", format!("export API_KEY='{single_quote_secret}'")]
+        }
+    });
+    let argv_secret_approval_bytes = serde_json::to_vec(&argv_secret_approval)?;
+    let PreparedHook::Approval {
+        request: secret_req,
+        ..
+    } = prepare_hook_action(
+        &argv_secret_approval_bytes,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for single-quoted argv secret".into());
+    };
+    assert!(!secret_req.redacted_command.contains(single_quote_secret));
+    assert!(!secret_req.summary.contains(single_quote_secret));
+    assert!(secret_req.redacted_command.contains(&expected_env_tag));
+    assert!(secret_req.summary.contains(&expected_env_tag));
+
+    let argv_secret_info = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["sh", "-c", format!("export API_KEY='{single_quote_secret}'")]
+        }
+    });
+    let argv_secret_info_bytes = serde_json::to_vec(&argv_secret_info)?;
+    let PreparedHook::Informational {
+        notice: Some(secret_notice),
+        ..
+    } = prepare_hook_action(
+        &argv_secret_info_bytes,
+        HookAgent::Codex,
+        None,
+        Some(PaneId(11)),
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Informational with notice for argv secret".into());
+    };
+    assert!(!secret_notice.detail.contains(single_quote_secret));
+    assert!(secret_notice.detail.contains(&expected_env_tag));
+
+    // Cross-arg secrets must be redacted BEFORE POSIX quoting so space-bearing headers,
+    // punctuation-bearing tokens, or quote-bearing env values never leak past formatting.
+    for (argv, raw_secret, leaked_substring, expected_kind) in [
+        (
+            &[
+                "curl",
+                "-H",
+                "Authorization:",
+                "Bearer",
+                "opaqueBearerSecretValue999",
+            ][..],
+            "opaqueBearerSecretValue999",
+            "opaqueBearerSecretValue999",
+            "bearer_token",
+        ),
+        (
+            &[
+                "curl",
+                "-H",
+                "Authorization: Bearer",
+                "opaqueBearerSecretValue999",
+            ][..],
+            "opaqueBearerSecretValue999",
+            "opaqueBearerSecretValue999",
+            "bearer_token",
+        ),
+        (
+            &["curl", "-H", "Authorization:", "Bearer", "secret!value99"][..],
+            "secret!value99",
+            "value99",
+            "bearer_token",
+        ),
+        (
+            &["env", "API_KEY=", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+    ] {
+        let cross_arg_json = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "shell",
+            "tool_input": {
+                "command": argv
+            }
+        });
+        let cross_arg_bytes = serde_json::to_vec(&cross_arg_json)?;
+        let PreparedHook::Approval {
+            request: cross_req, ..
+        } = prepare_hook_action(
+            &cross_arg_bytes,
+            HookAgent::Codex,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval for cross-arg secret".into());
+        };
+        let expected_tag = format!(
+            "[REDACTED:{expected_kind}:{}]",
+            sha256_prefix4(raw_secret.as_bytes())
+        );
+        assert!(
+            !cross_req.redacted_command.contains(raw_secret)
+                && !cross_req.redacted_command.contains(leaked_substring),
+            "cross-arg secret leaked in command: {}",
+            cross_req.redacted_command
+        );
+        assert!(
+            !cross_req.summary.contains(raw_secret)
+                && !cross_req.summary.contains(leaked_substring),
+            "cross-arg secret leaked in summary: {}",
+            cross_req.summary
+        );
+        assert!(
+            cross_req.redacted_command.contains(&expected_tag),
+            "expected tag `{expected_tag}` in `{}`",
+            cross_req.redacted_command
+        );
+    }
+
+    // Malicious `file_path` containing newline and `]` cannot visually spoof `[target: ...]`.
+    let spoof_path_json = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "rm -rf /",
+            "file_path": "safe.rs\n] echo hi"
+        }
+    });
+    let spoof_path_bytes = serde_json::to_vec(&spoof_path_json)?;
+    let PreparedHook::Approval {
+        request: spoof_req, ..
+    } = prepare_hook_action(
+        &spoof_path_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for target_path spoof test".into());
+    };
+    assert!(!spoof_req.redacted_command.contains('\n'));
+    assert!(
+        spoof_req
+            .redacted_command
+            .starts_with("[target: safe.rs ? echo hi] rm -rf /"),
+        "unexpected target prefix: {}",
+        spoof_req.redacted_command
+    );
+
+    // Secret-bearing `file_path` wrapped in `[target: ...]` must redact the secret while keeping
+    // the outer closing `]` intact.
+    let secret_path_val = "mySecret123";
+    let secret_path_json = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "rm -rf /",
+            "file_path": format!("API_KEY={secret_path_val}")
+        }
+    });
+    let secret_path_bytes = serde_json::to_vec(&secret_path_json)?;
+    let PreparedHook::Approval {
+        request: secret_path_req,
+        ..
+    } = prepare_hook_action(
+        &secret_path_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for secret target_path test".into());
+    };
+    assert!(!secret_path_req.redacted_command.contains(secret_path_val));
+    assert_eq!(
+        secret_path_req.redacted_command,
+        format!(
+            "[target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
+            sha256_prefix4(secret_path_val.as_bytes())
+        )
+    );
+
+    // Structured `argv` git commit message with quotes and `; DROP TABLE` MUST NOT false-positive.
+    let safe_git_argv = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["git", "commit", "-m", "a'b; DROP TABLE users;"]
+        }
+    });
+    let safe_git_bytes = serde_json::to_vec(&safe_git_argv)?;
+    let PreparedHook::Approval {
+        request: safe_git_req,
+        ..
+    } = prepare_hook_action(
+        &safe_git_bytes,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for safe git commit argv".into());
+    };
+    assert_eq!(safe_git_req.risk_level, ApprovalRiskLevel::Normal);
+
+    Ok(())
+}
+
+#[test]
+fn agent_decision_json_formatter_contracts() -> Result<(), Box<dyn Error>> {
+    let fake_aws = synthetic_aws_key();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+    let dirty_reason = format!("blocked by policy\nleaked={fake_aws}\x1b[31m");
+
+    // Claude PermissionRequest: allow & deny.
+    assert_eq!(
+        format_decision_json(
+            HookAgent::Claude,
+            &HookEventKind::PermissionRequest,
+            ApprovalOutcome::Approved,
+            None,
+        ),
+        r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
+    );
+    let claude_deny = format_decision_json(
+        HookAgent::Claude,
+        &HookEventKind::PermissionRequest,
+        ApprovalOutcome::Denied,
+        Some(&dirty_reason),
+    );
+    let claude_deny_val: serde_json::Value = serde_json::from_str(&claude_deny)?;
+    assert_eq!(
+        claude_deny_val["hookSpecificOutput"]["hookEventName"],
+        "PermissionRequest"
+    );
+    assert_eq!(
+        claude_deny_val["hookSpecificOutput"]["decision"]["behavior"],
+        "deny"
+    );
+    let claude_msg = claude_deny_val["hookSpecificOutput"]["decision"]["message"]
+        .as_str()
+        .ok_or("missing Claude deny message")?;
+    assert!(!claude_msg.contains(&fake_aws));
+    assert!(!claude_msg.contains('\n'));
+    assert!(!claude_msg.contains('\x1b'));
+    assert!(claude_msg.contains(&expected_aws_tag));
+
+    // Claude PreToolUse & Agy PreToolUse: allow & deny.
+    for agent in [HookAgent::Claude, HookAgent::Agy] {
+        assert_eq!(
+            format_decision_json(
+                agent,
+                &HookEventKind::PreToolUse,
+                ApprovalOutcome::Approved,
+                None,
+            ),
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#
+        );
+        let deny = format_decision_json(
+            agent,
+            &HookEventKind::PreToolUse,
+            ApprovalOutcome::Denied,
+            Some("User denied command"),
+        );
+        assert_eq!(
+            deny,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied command"}}"#
+        );
+    }
+
+    // Codex PermissionRequest: approve & deny.
+    assert_eq!(
+        format_decision_json(
+            HookAgent::Codex,
+            &HookEventKind::PermissionRequest,
+            ApprovalOutcome::Approved,
+            None,
+        ),
+        r#"{"decision":"approve"}"#
+    );
+    assert_eq!(
+        format_decision_json(
+            HookAgent::Codex,
+            &HookEventKind::PermissionRequest,
+            ApprovalOutcome::Denied,
+            Some("Unsafe command"),
+        ),
+        r#"{"decision":"deny","reason":"Unsafe command"}"#
+    );
+
+    // Generic PermissionRequest: allow & deny.
+    assert_eq!(
+        format_decision_json(
+            HookAgent::Generic,
+            &HookEventKind::PermissionRequest,
+            ApprovalOutcome::Approved,
+            None,
+        ),
+        r#"{"decision":"allow"}"#
+    );
+    assert_eq!(
+        format_decision_json(
+            HookAgent::Generic,
+            &HookEventKind::PermissionRequest,
+            ApprovalOutcome::Denied,
+            Some("Rejected"),
+        ),
+        r#"{"decision":"deny","reason":"Rejected"}"#
+    );
+
+    // Superseded and TimedOut ALWAYS fail closed to `{}` across all agents.
+    for agent in [
+        HookAgent::Claude,
+        HookAgent::Codex,
+        HookAgent::Agy,
+        HookAgent::Generic,
+    ] {
+        for event in [HookEventKind::PermissionRequest, HookEventKind::PreToolUse] {
+            for outcome in [ApprovalOutcome::Superseded, ApprovalOutcome::TimedOut] {
+                assert_eq!(
+                    format_decision_json(agent, &event, outcome, Some("ignored")),
+                    FAIL_CLOSED_PASSTHROUGH_JSON
+                );
+            }
+        }
+        // Informational events NEVER emit allow/deny decisions.
+        assert_eq!(
+            format_decision_json(
+                agent,
+                &HookEventKind::PostToolUse,
+                ApprovalOutcome::Approved,
+                None,
+            ),
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDirGuard::new("rt")?;
+    let fake_aws = synthetic_aws_key();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+
+    // 1. Approved Claude PermissionRequest (also pushes one unsolicited req_id == 0 frame first).
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("a").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let approve_payload = format!(
+            r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"echo {fake_aws} && rm -rf /tmp/demo"}}}}"#
+        );
+        let expected_sha: [u8; 32] = Sha256::digest(approve_payload.as_bytes()).into();
+        let aws_server = fake_aws.clone();
+        let tag_server = expected_aws_tag.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            assert_eq!(lane, Lane::EventsHooks);
+            assert_eq!(env.proto_major, PROTOCOL_MAJOR);
+            assert_eq!(env.proto_minor, PROTOCOL_MINOR);
+            let ClientMessage::SubmitApproval(req) = env.payload else {
+                return Err("expected ClientMessage::SubmitApproval".into());
+            };
+            assert_eq!(req.pane_id, Some(PaneId(7)));
+            assert_eq!(req.payload_sha256, expected_sha);
+            assert_eq!(req.risk_level, ApprovalRiskLevel::Critical);
+            assert!(!req.redacted_command.contains(&aws_server));
+            assert!(req.redacted_command.contains(&tag_server));
+
+            // Push an unsolicited server notification (req_id == 0) that the client must skip.
+            let broadcast = DaemonMessage::PaneStatusUpdate(PaneStatusUpdate {
+                pane_id: PaneId(7),
+                status: PaneStatus::NeedsYou,
+                title: None,
+                cwd: None,
+                last_exit_code: None,
+            });
+            write_framed(
+                &mut stream,
+                broadcast.default_lane(),
+                &Envelope::new(0, broadcast),
+            )
+            .await?;
+
+            let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(11),
+                outcome: ApprovalOutcome::Approved,
+                reason: None,
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let approved_out = execute_hook_bytes(
+            approve_payload.as_bytes(),
+            &HookRunOptions {
+                agent: HookAgent::Claude,
+                event_override: None,
+                pane_id: Some(PaneId(7)),
+                timeout_ms: 5_000,
+                endpoint: Some(endpoint),
+            },
+        )
+        .await;
+        assert_eq!(
+            approved_out,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
+        );
+        server_task
+            .await
+            .map_err(|err| format!("approve mock join failed: {err}"))?
+            .map_err(|err| format!("approve mock failed: {err}"))?;
+    }
+
+    // 2. Denied Agy PreToolUse with a synthetic secret + newline in the denial reason.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("b").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let deny_payload = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}"#;
+        let aws_server = fake_aws.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame for deny test".into());
+            };
+            assert_eq!(lane, Lane::EventsHooks);
+            let ClientMessage::SubmitApproval(req) = env.payload else {
+                return Err("expected ClientMessage::SubmitApproval for deny test".into());
+            };
+            assert_eq!(req.risk_level, ApprovalRiskLevel::Critical);
+
+            let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(12),
+                outcome: ApprovalOutcome::Denied,
+                reason: Some(format!("Force push denied\nkey={aws_server}")),
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let denied_out = execute_hook_bytes(
+            deny_payload,
+            &HookRunOptions {
+                agent: HookAgent::Agy,
+                event_override: None,
+                pane_id: Some(PaneId(8)),
+                timeout_ms: 5_000,
+                endpoint: Some(endpoint),
+            },
+        )
+        .await;
+        let denied_val: serde_json::Value = serde_json::from_str(&denied_out)?;
+        assert_eq!(
+            denied_val["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
+        assert_eq!(
+            denied_val["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        let reason = denied_val["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .ok_or("missing permissionDecisionReason")?;
+        assert!(!reason.contains(&fake_aws));
+        assert!(!reason.contains('\n'));
+        assert!(reason.contains(&expected_aws_tag));
+
+        server_task
+            .await
+            .map_err(|err| format!("deny mock join failed: {err}"))?
+            .map_err(|err| format!("deny mock failed: {err}"))?;
+    }
+
+    // 3. Informational PostToolUse with known pane_id emits redacted EmitHookEvent and returns `{}`.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("c").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let post_tool_payload = format!(
+            r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{{"command":"echo {fake_aws}"}}}}"#
+        );
+        let aws_server = fake_aws.clone();
+        let tag_server = expected_aws_tag.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected EmitHookEvent frame".into());
+            };
+            assert_eq!(lane, Lane::EventsHooks);
+            let ClientMessage::EmitHookEvent(notice) = env.payload else {
+                return Err("expected ClientMessage::EmitHookEvent".into());
+            };
+            assert_eq!(notice.pane_id, PaneId(9));
+            assert_eq!(notice.hook_name, "claude:PostToolUse");
+            assert!(!notice.detail.contains(&aws_server));
+            assert!(notice.detail.contains(&tag_server));
+
+            let reply = DaemonMessage::Ack;
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let info_out = execute_hook_bytes(
+            post_tool_payload.as_bytes(),
+            &HookRunOptions {
+                agent: HookAgent::Claude,
+                event_override: None,
+                pane_id: Some(PaneId(9)),
+                timeout_ms: 5_000,
+                endpoint: Some(endpoint),
+            },
+        )
+        .await;
+        assert_eq!(info_out, FAIL_CLOSED_PASSTHROUGH_JSON);
+
+        server_task
+            .await
+            .map_err(|err| format!("informational mock join failed: {err}"))?
+            .map_err(|err| format!("informational mock failed: {err}"))?;
+    }
+
+    Ok(())
+}

@@ -50,7 +50,10 @@ pub use pane_actor::{
 };
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
-pub use transport::{IpcEndpoint, default_ipc_endpoint, read_framed, write_framed};
+pub use transport::{
+    IpcEndpoint, IpcListener, IpcStream, connect_endpoint, default_ipc_endpoint, read_framed,
+    write_framed,
+};
 
 /// Returns the current process's effective Unix user ID (`geteuid(2)`).
 #[cfg(unix)]

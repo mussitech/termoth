@@ -8,7 +8,9 @@
 mod redactor;
 mod risk;
 
-pub use redactor::{CustomRule, RedactionFinding, RedactionReport, Redactor, sha256_prefix4};
+pub use redactor::{
+    CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker, sha256_prefix4,
+};
 pub use risk::{RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel};
 
 /// Errors returned while constructing redaction or risk-classification automata.
@@ -171,6 +173,8 @@ mod tests {
             sha256_prefix4(custom_secret.as_bytes())
         );
         assert!(redacted.contains(&expected_aws_tag));
+        assert!(is_redaction_marker(&expected_aws_tag));
+        assert!(!is_redaction_marker("[REDACTED:fake:0000]extra]"));
         assert!(redacted.contains(&expected_bearer_tag));
         assert!(redacted.contains(&expected_db_tag));
         assert!(redacted.contains(&expected_db_at_tag));
@@ -295,11 +299,37 @@ mod tests {
             "cat /dev/zero > /tmp/../dev/sda",
             "dd if=/dev/zero of=\"/dev/sda\"",
             r"dd if=/dev/zero of=\\?\PhysicalDrive0",
+            r#"dd if=/dev/zero of="\\?\PhysicalDrive0""#,
+            r#"dd if=/dev/zero of="\\.\PhysicalDrive0""#,
+            r#"echo x > "\\.\PhysicalDrive0""#,
             "echo SECRET=1234 > .env",
             "sed -i 's/foo/bar/' .env",
             "echo ssh-ed25519_key >> .ssh/authorized_keys",
             "terraform apply -auto-approve",
             "npm run deploy:prod",
+            "sudo -u root FOO=1 bash -lc 'rm -rf /'",
+            "env -S \"bash -c 'rm -rf /'\"",
+            "bash -oe pipefail -c 'rm -rf /'",
+            "fish -c'rm -rf /'",
+            "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+            // UTF-16LE `rm -rf /\0` (embedded/trailing NUL must not defeat Base64 inspection).
+            "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAAAA",
+            r#"bash -c 'echo "$(rm -rf /)"'"#,
+            r#"bash -c 'echo "`rm -rf /`"'"#,
+            "bash -c '(rm -rf /)'",
+            "pwsh -c '& { rm -rf / }'",
+            "pwsh -c '&{rm -rf /}'",
+            "env -S '&{rm -rf /}'",
+            r#"echo 'a\'"b c" && rm -rf /"#,
+            r#"echo \\"a b" > .env"#,
+            r#"rm \\"a b" -rf /"#,
+            "eval 'rm -rf /'",
+            "exec rm -rf /",
+            "exec -a fake -lc rm -rf /",
+            "git --attr-source HEAD push --force",
+            "chmod 00777 /tmp/public.txt",
+            "chmod 00777 .env",
+            "xargs -J % rm -rf %",
         ] {
             let verdict = classifier.classify_command(critical_cmd);
             assert_eq!(
@@ -334,6 +364,8 @@ mod tests {
             "echo FOO=1 > .env.template",
             "sed -i 's/foo/bar/' .env.example",
             "git commit -m \"deploy docs to production\"",
+            "git commit -m 'a'\\''b; DROP TABLE users;'",
+            r#"bash -c 'echo "\$(rm -rf /)"'"#,
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
         ] {
@@ -343,6 +375,148 @@ mod tests {
                 "expected Normal for `{safe_cmd}`, got {verdict:?}"
             );
         }
+
+        for critical_argv in [
+            &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
+            &["sudo", "-s", "rm -rf /"][..],
+            &["sudo", "--", "FOO=1", "rm", "-rf", "/"][..],
+            &["sudo", "-c", "staff", "rm", "-rf", "/"][..],
+            &["sudo", "--us", "root", "rm", "-rf", "/"][..],
+            &["env", "-S", "bash -c 'rm -rf /'"][..],
+            &["env", "--split", "bash -c 'rm -rf /'"][..],
+            &["env", "-S", "sh", "-c", "echo 'x' \"y\"; rm -rf /"][..],
+            &["fish", "-crm -rf /"][..],
+            &["fish", "--com", "rm -rf /"][..],
+            &["bash", "-oe", "pipefail", "-c", "rm -rf /"][..],
+            &["sh", "-coerrexit", "rm -rf /"][..],
+            &["zsh", "-c", "-oextendedglob", "rm -rf /"][..],
+            &["cmd", "/d/c", "rm -rf /"][..],
+            &["cmd", "/r", "rm -rf /"][..],
+            &["cmd", "/D/R", "rm -rf /"][..],
+            &["pwsh", "-EncodedCommand", "cgBtACAALQByAGYAIAAvAA=="][..],
+            &["pwsh", "-EncodedCommand", "cgBtACAALQByAGYAIAAvAAAA"][..],
+            &["pwsh", "-Exec", "Bypass", "-Command", "rm -rf /"][..],
+            &["pwsh", "-CommandWithArgs", "Remove-Item -r -fo /tmp/x"][..],
+            &["pwsh", "-cwa", "del -r -fo /tmp/x"][..],
+        ] {
+            let verdict = classifier.classify_argv(critical_argv);
+            assert_eq!(
+                verdict.level,
+                RiskLevel::Critical,
+                "expected Critical for argv {critical_argv:?}, got {verdict:?}"
+            );
+        }
+        assert!(classifier.classify_argv(&["git", "status"]).is_safe());
+        assert!(
+            classifier
+                .classify_argv(&["git", "commit", "-m", "a'b; DROP TABLE users;"])
+                .is_safe()
+        );
+
+        // Adversarial linear-time quote stripping: repeated `\"` and unclosed quotes must complete
+        // in O(n) without quadratic rescanning.
+        let escaped_quote_flood = r#"\""#.repeat(200_000);
+        assert!(classifier.classify_command(&escaped_quote_flood).is_safe());
+        let unclosed_escaped_flood = format!("\"{escaped_quote_flood}");
+        assert!(
+            classifier
+                .classify_command(&unclosed_escaped_flood)
+                .is_safe()
+        );
+        let raw_quote_flood = "\"".repeat(200_000);
+        assert!(classifier.classify_command(&raw_quote_flood).is_safe());
+
+        // `env -S` amplification and oversized trailing padding stay bounded and still catch risk.
+        let mut env_flood_argv: Vec<&str> = vec!["env"];
+        for _ in 0..32 {
+            env_flood_argv.push("-S");
+            env_flood_argv.push("-i");
+        }
+        env_flood_argv.push("-S");
+        env_flood_argv.push("bash -c 'rm -rf /'");
+        assert_eq!(
+            classifier.classify_argv(&env_flood_argv).level,
+            RiskLevel::Critical
+        );
+
+        let trailing_padding = "A".repeat(280 * 1024);
+        assert_eq!(
+            classifier
+                .classify_argv(&[
+                    "env",
+                    "-S",
+                    "bash",
+                    "-c",
+                    "rm -rf /",
+                    trailing_padding.as_str(),
+                ])
+                .level,
+            RiskLevel::Critical
+        );
+
+        // Collection-time expansion cap prevents OOM amplification on distinct `env -S` floods
+        // and chained `sudo -s` wrappers while still completing instantaneously.
+        let medium_padding = "A".repeat(200 * 1024);
+        let distinct_env_flags: Vec<String> = (0..1_024).map(|i| format!("-S{i:04}")).collect();
+        let mut distinct_env_argv: Vec<&str> = Vec::with_capacity(distinct_env_flags.len() + 2);
+        distinct_env_argv.push("env");
+        distinct_env_argv.extend(distinct_env_flags.iter().map(String::as_str));
+        distinct_env_argv.push(medium_padding.as_str());
+        assert!(classifier.classify_argv(&distinct_env_argv).is_safe());
+
+        // Empty-string trailing token floods stay bounded by per-token structural cost.
+        let empty_split_tags: Vec<String> = (0..32).map(|i| format!("{i:02}")).collect();
+        let mut empty_trailing_argv: Vec<&str> = Vec::with_capacity(1 + 64 + 5_000);
+        empty_trailing_argv.push("env");
+        for tag in &empty_split_tags {
+            empty_trailing_argv.push("-S");
+            empty_trailing_argv.push(tag.as_str());
+        }
+        empty_trailing_argv.resize(empty_trailing_argv.len() + 5_000, "");
+        assert!(classifier.classify_argv(&empty_trailing_argv).is_safe());
+
+        // Distinct no-op `-S -u Fk` prefixes must not exhaust `seen_splits` before a later payload.
+        let mut noop_env_argv: Vec<String> = vec!["env".to_owned()];
+        for i in 0..40 {
+            noop_env_argv.push("-S".to_owned());
+            noop_env_argv.push(format!("-u F{i}"));
+        }
+        noop_env_argv.push("-S".to_owned());
+        noop_env_argv.push("bash -c 'rm -rf /'".to_owned());
+        assert_eq!(
+            classifier.classify_argv(&noop_env_argv).level,
+            RiskLevel::Critical
+        );
+
+        let mut sudo_chain_argv: Vec<&str> = Vec::with_capacity(2_049);
+        for _ in 0..1_024 {
+            sudo_chain_argv.push("sudo");
+            sudo_chain_argv.push("-s");
+        }
+        sudo_chain_argv.push("rm -rf /");
+        assert_eq!(
+            classifier.classify_argv(&sudo_chain_argv).level,
+            RiskLevel::Critical
+        );
+
+        let mut sudo_pad_argv: Vec<&str> = Vec::with_capacity(2_049);
+        for _ in 0..1_024 {
+            sudo_pad_argv.push("sudo");
+            sudo_pad_argv.push("-s");
+        }
+        sudo_pad_argv.push(trailing_padding.as_str());
+        assert!(classifier.classify_argv(&sudo_pad_argv).is_safe());
+
+        // Nested `env -S` branching amplification is capped by the global expansion budget.
+        let nested_env = r#"env -S "env -S 'echo ok' -S 'echo ok' -S 'echo ok'" -S "env -S 'echo ok' -S 'echo ok'""#;
+        assert!(classifier.classify_command(nested_env).is_safe());
+
+        let oversized_b64 = "A".repeat(260 * 1024);
+        assert!(
+            classifier
+                .classify_argv(&["pwsh", "-EncodedCommand", oversized_b64.as_str()])
+                .is_safe()
+        );
 
         for critical_path in [
             ".env",
