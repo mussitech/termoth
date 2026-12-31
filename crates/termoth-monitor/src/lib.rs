@@ -17,8 +17,8 @@ use termoth_protocol::{PaneId, PanePidInfo};
 use crate::aggregate::{sanitize_non_negative_f32, sanitize_percent};
 
 pub use aggregate::{
-    MAX_PROCESS_NAME_CHARS, MAX_SUBTREE_NODES, MAX_TREE_DEPTH, ProcessRecord, ProcessTreeAggregate,
-    aggregate_process_tree, sanitize_process_name,
+    MAX_PROCESS_NAME_CHARS, MAX_SUBTREE_NODES, MAX_TRACKED_PANES, MAX_TREE_DEPTH, ProcessRecord,
+    ProcessTreeAggregate, aggregate_process_tree, sanitize_process_name,
 };
 pub use sampler::{
     DEFAULT_POLL_INTERVAL, MonitorService, ResourceSampler, SNAPSHOT_CHANNEL_CAPACITY,
@@ -73,10 +73,15 @@ pub struct SystemMonitorSnapshot {
 }
 
 impl SystemMonitorSnapshot {
-    /// Returns combined resident memory (RSS) of the desktop app and daemon processes.
+    /// Returns combined resident memory (RSS) of the desktop app and daemon processes without
+    /// double-counting when the daemon runs in-process (`daemon_pid == Some(app_pid)`).
     #[must_use]
     pub fn termoth_core_rss_bytes(&self) -> u64 {
-        self.app_rss_bytes.saturating_add(self.daemon_rss_bytes)
+        if self.daemon_pid == Some(self.app_pid) {
+            self.app_rss_bytes
+        } else {
+            self.app_rss_bytes.saturating_add(self.daemon_rss_bytes)
+        }
     }
 
     /// Returns combined resident memory (RSS) across all tracked pane process subtrees.
@@ -147,7 +152,7 @@ pub fn format_bytes_compact(bytes: u64) -> String {
 /// Formats a CPU percentage into a compact integer percentage label (e.g. `12%`).
 #[must_use]
 pub fn format_cpu_compact(cpu: f32) -> String {
-    let clamped = sanitize_non_negative_f32(cpu).min(99_999.0);
+    let clamped = sanitize_non_negative_f32(cpu);
     let rounded = clamped.round() as u64;
     format!("{rounded}%")
 }
@@ -252,6 +257,12 @@ mod tests {
 
     #[test]
     fn aggregate_process_tree_is_immune_to_pid_cycles_and_control_chars() {
+        assert_eq!(sanitize_process_name("\x1b-zsh").as_deref(), Some("zsh"));
+        assert_eq!(
+            sanitize_process_name("ag\u{202E}ent\u{200B}\u{2028}").as_deref(),
+            Some("agent")
+        );
+
         let records = vec![
             ProcessRecord {
                 pid: 20,
@@ -263,7 +274,7 @@ mod tests {
             ProcessRecord {
                 pid: 300,
                 parent_pid: Some(302),
-                name: "zsh".to_owned(),
+                name: "\x1b-zsh".to_owned(),
                 cpu_percent: 1.0,
                 rss_bytes: 1000,
             },
@@ -277,25 +288,57 @@ mod tests {
             ProcessRecord {
                 pid: 302,
                 parent_pid: Some(301),
-                name: "agent\t\x07".to_owned(),
+                name: "ag\u{202E}ent\u{200B}\u{2028}\t\x07".to_owned(),
                 cpu_percent: 3.0,
                 rss_bytes: 3000,
             },
         ];
 
-        let targets = vec![PaneTarget {
-            pane_id: PaneId(9),
-            shell_pid: Some(300),
-        }];
+        let targets = vec![
+            PaneTarget {
+                pane_id: PaneId(9),
+                shell_pid: Some(300),
+            },
+            // Recycled root_pid colliding with daemon_pid must be excluded from pane aggregation.
+            PaneTarget {
+                pane_id: PaneId(10),
+                shell_pid: Some(20),
+            },
+        ];
 
         let agg = aggregate_process_tree(&records, 10, Some(20), &targets);
         let Some(pane) = agg.panes.first() else {
             panic!("expected pane entry");
         };
         // Cycle 300 -> 301 -> 302 -> 300 terminates cleanly and never absorbs daemon_pid (20).
+        assert_eq!(pane.pane_id, PaneId(9));
         assert_eq!(pane.process_count, 3);
         assert_eq!(pane.rss_bytes, 6000);
         assert_eq!(pane.foreground_process.as_deref(), Some("agent"));
+
+        let Some(colliding) = agg.panes.get(1) else {
+            panic!("expected colliding pane entry");
+        };
+        assert_eq!(colliding.pane_id, PaneId(10));
+        assert_eq!(colliding.process_count, 0);
+        assert_eq!(colliding.rss_bytes, 0);
+        assert_eq!(colliding.foreground_process, None);
+
+        // In-process embedded daemon (daemon_pid == Some(app_pid)) never double-counts RSS/CPU.
+        let embedded = aggregate_process_tree(&records, 20, Some(20), &[]);
+        assert_eq!(embedded.app_rss_bytes, 5000);
+        assert_eq!(embedded.daemon_rss_bytes, 0);
+        assert_eq!(embedded.daemon_cpu_percent, 0.0);
+
+        // Tracked pane list is strictly bounded to MAX_TRACKED_PANES.
+        let excess_targets: Vec<PaneTarget> = (0..(MAX_TRACKED_PANES + 16) as u64)
+            .map(|id| PaneTarget {
+                pane_id: PaneId(id),
+                shell_pid: None,
+            })
+            .collect();
+        let bounded = aggregate_process_tree(&records, 10, Some(20), &excess_targets);
+        assert_eq!(bounded.panes.len(), MAX_TRACKED_PANES);
     }
 
     #[test]

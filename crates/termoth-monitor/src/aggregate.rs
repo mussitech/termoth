@@ -12,6 +12,12 @@ pub const MAX_TREE_DEPTH: usize = 64;
 /// Maximum number of Unicode scalar values retained in a sanitized process display name.
 pub const MAX_PROCESS_NAME_CHARS: usize = 64;
 
+/// Hard cap on tracked panes accepted per aggregation or target update.
+pub const MAX_TRACKED_PANES: usize = 256;
+
+/// Upper saturation bound on aggregated CPU percentage to keep display values finite and bounded.
+pub(crate) const MAX_CPU_PERCENT: f64 = 99_999.0;
+
 /// Lightweight OS process record consumed by [`aggregate_process_tree`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRecord {
@@ -32,17 +38,46 @@ pub struct ProcessTreeAggregate {
     pub panes: Vec<PaneResourceUsage>,
 }
 
-/// Strips a leading login-shell `-` prefix, removes control characters, trims surrounding
-/// whitespace, and caps length to [`MAX_PROCESS_NAME_CHARS`] Unicode scalar values.
+#[must_use]
+fn is_forbidden_process_name_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Removes control, Unicode Bidi, invisible/format, and line/paragraph separator characters,
+/// trims surrounding whitespace, strips a leading login-shell `-` prefix, and caps length to
+/// [`MAX_PROCESS_NAME_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_process_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let without_login_prefix = trimmed.strip_prefix('-').unwrap_or(trimmed);
     let mut cleaned = String::new();
     let mut char_count = 0usize;
-    for ch in without_login_prefix.chars() {
-        if ch.is_control() {
+    let mut started = false;
+
+    for ch in raw.chars() {
+        if is_forbidden_process_name_char(ch) {
             continue;
+        }
+        if !started {
+            if ch.is_whitespace() {
+                continue;
+            }
+            started = true;
+            if ch == '-' {
+                continue;
+            }
         }
         if char_count == 0 && ch.is_whitespace() {
             continue;
@@ -53,6 +88,7 @@ pub fn sanitize_process_name(raw: &str) -> Option<String> {
         cleaned.push(ch);
         char_count += 1;
     }
+
     let trimmed_len = cleaned.trim_end().len();
     cleaned.truncate(trimmed_len);
     if cleaned.is_empty() {
@@ -60,6 +96,16 @@ pub fn sanitize_process_name(raw: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+/// Sorts targets by `pane_id`, deduplicates by `pane_id` (preferring entries with a PID), and
+/// truncates to [`MAX_TRACKED_PANES`].
+#[must_use]
+pub(crate) fn normalize_targets(mut targets: Vec<PaneTarget>) -> Vec<PaneTarget> {
+    targets.sort_by_key(|target| (target.pane_id, target.shell_pid.is_none(), target.shell_pid));
+    targets.dedup_by_key(|target| target.pane_id);
+    targets.truncate(MAX_TRACKED_PANES);
+    targets
 }
 
 /// Returns `true` if `sanitized_name` identifies a generic shell or terminal wrapper rather than
@@ -88,8 +134,8 @@ pub(crate) fn is_shell_or_wrapper(sanitized_name: &str) -> bool {
 
 #[must_use]
 pub(crate) fn sanitize_non_negative_f32(value: f32) -> f32 {
-    if value.is_finite() && value >= 0.0 {
-        value
+    if value.is_finite() && value > 0.0 {
+        value.min(MAX_CPU_PERCENT as f32)
     } else {
         0.0
     }
@@ -97,8 +143,8 @@ pub(crate) fn sanitize_non_negative_f32(value: f32) -> f32 {
 
 #[must_use]
 pub(crate) fn sanitize_percent(value: f32, max: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, max)
+    if value.is_finite() && value > 0.0 {
+        value.min(max)
     } else {
         0.0
     }
@@ -150,12 +196,14 @@ pub fn aggregate_process_tree(
     };
 
     let (app_rss_bytes, app_cpu_percent) = lookup_single(app_pid);
-    let (daemon_rss_bytes, daemon_cpu_percent) = daemon_pid.map_or((0, 0.0), lookup_single);
+    // Avoid double-counting app metrics when running an in-process embedded daemon.
+    let (daemon_rss_bytes, daemon_cpu_percent) = match daemon_pid {
+        Some(pid) if pid != app_pid => lookup_single(pid),
+        _ => (0, 0.0),
+    };
 
-    // Traverse targets in deterministic `pane_id` order so duplicate-PID deduplication is
-    // independent of caller slice ordering.
-    let mut ordered_targets: Vec<PaneTarget> = targets.to_vec();
-    ordered_targets.sort_by_key(|target| target.pane_id);
+    // Normalize targets (sort + dedup + cap) so deduplication and bounds are deterministic.
+    let ordered_targets = normalize_targets(targets.to_vec());
 
     let mut claimed_pids: HashSet<u32> = HashSet::new();
     let mut panes: Vec<PaneResourceUsage> = Vec::with_capacity(ordered_targets.len());
@@ -163,11 +211,13 @@ pub fn aggregate_process_tree(
     for target in ordered_targets {
         let mut process_count = 0usize;
         let mut rss_bytes = 0u64;
-        let mut cpu_percent = 0.0f32;
+        let mut cpu_percent_sum = 0.0f64;
         let mut root_name: Option<String> = None;
         let mut best_foreground: Option<(usize, u64, u32, String)> = None;
 
         if let Some(root_pid) = target.shell_pid
+            && root_pid != app_pid
+            && Some(root_pid) != daemon_pid
             && by_pid.contains_key(&root_pid)
             && claimed_pids.insert(root_pid)
         {
@@ -185,9 +235,10 @@ pub fn aggregate_process_tree(
 
                 process_count += 1;
                 rss_bytes = rss_bytes.saturating_add(rec.rss_bytes);
-                cpu_percent = sanitize_non_negative_f32(
-                    cpu_percent + sanitize_non_negative_f32(rec.cpu_percent),
-                );
+                if rec.cpu_percent.is_finite() && rec.cpu_percent > 0.0 {
+                    cpu_percent_sum =
+                        (cpu_percent_sum + f64::from(rec.cpu_percent)).min(MAX_CPU_PERCENT);
+                }
 
                 if let Some(name) = sanitize_process_name(&rec.name) {
                     if depth == 0 && root_name.is_none() {
@@ -227,6 +278,7 @@ pub fn aggregate_process_tree(
         }
 
         let foreground_process = best_foreground.map(|(_, _, _, name)| name).or(root_name);
+        let cpu_percent = cpu_percent_sum.clamp(0.0, MAX_CPU_PERCENT) as f32;
 
         panes.push(PaneResourceUsage {
             pane_id: target.pane_id,

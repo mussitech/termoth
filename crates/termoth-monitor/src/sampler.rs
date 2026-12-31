@@ -10,14 +10,19 @@ use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
 };
 
-use crate::aggregate::{ProcessRecord, aggregate_process_tree, sanitize_percent};
+use crate::aggregate::{
+    ProcessRecord, aggregate_process_tree, normalize_targets, sanitize_percent,
+};
 use crate::{PaneTarget, SystemMonitorSnapshot};
 
 /// Default polling interval for [`MonitorService`] background telemetry collection.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Minimum permitted polling interval to prevent accidental tight-loop CPU spin.
+/// Minimum permitted polling interval and minimum cooldown between consecutive samples.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Maximum permitted polling interval (1 hour) so deadline arithmetic never overflows.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Bounded capacity for the asynchronous snapshot channel exposed by [`MonitorService`].
 pub const SNAPSHOT_CHANNEL_CAPACITY: usize = 8;
@@ -161,9 +166,9 @@ impl MonitorService {
         Self::spawn_with_interval(DEFAULT_POLL_INTERVAL)
     }
 
-    /// Spawns a background monitor thread polling at `poll_interval` (clamped to >= 100 ms).
+    /// Spawns a background monitor thread polling at `poll_interval` (clamped to `100ms..=3600s`).
     pub fn spawn_with_interval(poll_interval: Duration) -> io::Result<Self> {
-        let effective_interval = poll_interval.max(MIN_POLL_INTERVAL);
+        let effective_interval = poll_interval.clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL);
         let shared = Arc::new(MonitorSharedState::default());
 
         let (signal_tx, signal_rx) = mpsc::sync_channel(COMMAND_CHANNEL_CAPACITY);
@@ -195,17 +200,20 @@ impl MonitorService {
 
     /// Replaces the tracked daemon PID and pane targets without blocking.
     ///
-    /// If the target set changed, wakes the background worker to produce an updated snapshot.
+    /// Targets are canonically sorted, deduplicated by `pane_id`, and capped to
+    /// [`crate::MAX_TRACKED_PANES`]. If the normalized target set changed, wakes the background
+    /// worker to produce an updated snapshot (respecting the minimum sampling cooldown).
     pub fn update_targets(&self, daemon_pid: Option<u32>, targets: Vec<PaneTarget>) {
+        let normalized = normalize_targets(targets);
         let changed = {
             let mut guard = self
                 .shared
                 .targets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.daemon_pid != daemon_pid || guard.targets != targets {
+            if guard.daemon_pid != daemon_pid || guard.targets != normalized {
                 guard.daemon_pid = daemon_pid;
-                guard.targets = targets;
+                guard.targets = normalized;
                 guard.generation = guard.generation.wrapping_add(1);
                 true
             } else {
@@ -258,7 +266,8 @@ fn run_monitor_loop(
     snapshot_tx: async_channel::Sender<SystemMonitorSnapshot>,
 ) {
     let mut last_generation = 0u64;
-    let mut next_sample_at = Instant::now();
+    let mut last_sample_finished: Option<Instant> = None;
+    let mut next_sample_at: Option<Instant> = Some(Instant::now());
 
     loop {
         if shared.stopped.load(Ordering::Acquire) || snapshot_tx.is_closed() {
@@ -266,7 +275,7 @@ fn run_monitor_loop(
         }
 
         let now = Instant::now();
-        let triggered_by_flag = shared.refresh_requested.swap(false, Ordering::AcqRel);
+        let has_refresh_request = shared.refresh_requested.load(Ordering::Acquire);
         let current_generation = {
             let guard = shared
                 .targets
@@ -275,8 +284,17 @@ fn run_monitor_loop(
             guard.generation
         };
         let targets_changed = current_generation != last_generation;
+        let scheduled_due = next_sample_at.is_some_and(|deadline| now >= deadline);
+        let wants_sample = scheduled_due || has_refresh_request || targets_changed;
 
-        if triggered_by_flag || targets_changed || now >= next_sample_at {
+        let cooldown_remaining = last_sample_finished
+            .and_then(|last| last.checked_add(MIN_POLL_INTERVAL))
+            .map_or(Duration::ZERO, |earliest| {
+                earliest.saturating_duration_since(now)
+            });
+
+        if wants_sample && cooldown_remaining.is_zero() {
+            shared.refresh_requested.store(false, Ordering::Release);
             let (daemon_pid, targets) = {
                 let guard = shared
                     .targets
@@ -287,9 +305,10 @@ fn run_monitor_loop(
             };
 
             let snapshot = sampler.sample(daemon_pid, &targets);
-            match snapshot_tx.try_send(snapshot) {
-                Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
-                Err(async_channel::TrySendError::Closed(_)) => break,
+            // Atomically evict the oldest buffered snapshot when full so lagging UI consumers
+            // always observe fresh telemetry rather than stale backlog entries.
+            if snapshot_tx.force_send(snapshot).is_err() {
+                break;
             }
 
             let mut stop_seen = false;
@@ -307,11 +326,19 @@ fn run_monitor_loop(
                 break;
             }
 
-            next_sample_at = Instant::now() + poll_interval;
+            let finished_at = Instant::now();
+            last_sample_finished = Some(finished_at);
+            next_sample_at = finished_at.checked_add(poll_interval);
             continue;
         }
 
-        let wait_duration = next_sample_at.saturating_duration_since(now);
+        let wait_duration = if wants_sample {
+            cooldown_remaining
+        } else {
+            next_sample_at.map_or(poll_interval, |deadline| {
+                deadline.saturating_duration_since(now)
+            })
+        };
         match signal_rx.recv_timeout(wait_duration) {
             Ok(MonitorSignal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(MonitorSignal::TargetsUpdated | MonitorSignal::RefreshNow)
