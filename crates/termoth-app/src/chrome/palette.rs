@@ -1,0 +1,414 @@
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use termoth_ui::TermothTheme;
+
+use crate::chrome::{
+    format_primary_alt_shortcut, format_primary_shift_shortcut, format_primary_shortcut,
+    keycap_badge, ui_body_font, ui_label_font,
+};
+
+/// Executable workspace commands surfaced in the `Cmd/Ctrl+K` Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaletteCommand {
+    NewTab,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    ToggleSidebar,
+    FindInTerminal,
+    NewWorkspace,
+    RestartShell,
+}
+
+/// Complete ordered catalog of palette commands.
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 12] = [
+    PaletteCommand::NewTab,
+    PaletteCommand::SplitRight,
+    PaletteCommand::SplitDown,
+    PaletteCommand::ClosePane,
+    PaletteCommand::FocusLeft,
+    PaletteCommand::FocusRight,
+    PaletteCommand::FocusUp,
+    PaletteCommand::FocusDown,
+    PaletteCommand::ToggleSidebar,
+    PaletteCommand::FindInTerminal,
+    PaletteCommand::NewWorkspace,
+    PaletteCommand::RestartShell,
+];
+
+impl PaletteCommand {
+    /// Display title shown inside the command palette list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NewTab => "New Tab",
+            Self::SplitRight => "Split Right",
+            Self::SplitDown => "Split Down",
+            Self::ClosePane => "Close Pane",
+            Self::FocusLeft => "Focus Left",
+            Self::FocusRight => "Focus Right",
+            Self::FocusUp => "Focus Up",
+            Self::FocusDown => "Focus Down",
+            Self::ToggleSidebar => "Toggle Sidebar",
+            Self::FindInTerminal => "Find in Terminal",
+            Self::NewWorkspace => "New Workspace",
+            Self::RestartShell => "Restart Shell",
+        }
+    }
+
+    /// Subtle category tag for quick scanning and fuzzy filtering.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::NewTab | Self::ClosePane | Self::NewWorkspace => "Workspace",
+            Self::SplitRight
+            | Self::SplitDown
+            | Self::FocusLeft
+            | Self::FocusRight
+            | Self::FocusUp
+            | Self::FocusDown => "Panes",
+            Self::ToggleSidebar => "View",
+            Self::FindInTerminal | Self::RestartShell => "Terminal",
+        }
+    }
+
+    /// Platform-formatted keyboard shortcut badge (`tabular-nums`).
+    #[must_use]
+    pub fn shortcut(self) -> SharedString {
+        match self {
+            Self::NewTab => format_primary_shortcut("T"),
+            Self::SplitRight => format_primary_shortcut("D"),
+            Self::SplitDown => format_primary_shift_shortcut("D"),
+            Self::ClosePane => format_primary_shortcut("W"),
+            Self::FocusLeft => format_primary_alt_shortcut("←"),
+            Self::FocusRight => format_primary_alt_shortcut("→"),
+            Self::FocusUp => format_primary_alt_shortcut("↑"),
+            Self::FocusDown => format_primary_alt_shortcut("↓"),
+            Self::ToggleSidebar => format_primary_shortcut("B"),
+            Self::FindInTerminal => format_primary_shortcut("F"),
+            Self::NewWorkspace => format_primary_shift_shortcut("N"),
+            Self::RestartShell => format_primary_shift_shortcut("R"),
+        }
+    }
+}
+
+/// Interactive state for the `Cmd/Ctrl+K` Command Palette modal.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    pub open: bool,
+    pub query: String,
+    pub selected_index: usize,
+}
+
+impl PaletteState {
+    /// Opens the palette with a cleared query and first command highlighted.
+    pub fn open_fresh(&mut self) {
+        self.open = true;
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    /// Closes the palette and clears the transient search query.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    /// Toggles palette open/closed state.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open_fresh();
+        }
+    }
+
+    /// Appends typed text to the filter query and resets selection to the top match.
+    pub fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.query.push_str(text);
+        self.selected_index = 0;
+    }
+
+    /// Removes the trailing character from the filter query.
+    pub fn pop_char(&mut self) {
+        self.query.pop();
+        self.selected_index = 0;
+    }
+
+    /// Returns commands matching the current query (case-insensitive substring or ordered words).
+    #[must_use]
+    pub fn filtered_commands(&self) -> Vec<PaletteCommand> {
+        filter_commands(&self.query)
+    }
+
+    /// Moves selection upward with wrap-around.
+    pub fn move_up(&mut self) {
+        let count = self.filtered_commands().len();
+        if count == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        if self.selected_index == 0 {
+            self.selected_index = count - 1;
+        } else {
+            self.selected_index = self.selected_index.saturating_sub(1);
+        }
+    }
+
+    /// Moves selection downward with wrap-around.
+    pub fn move_down(&mut self) {
+        let count = self.filtered_commands().len();
+        if count == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        self.selected_index = (self.selected_index + 1) % count;
+    }
+
+    /// Returns the currently highlighted command, if any matches exist.
+    #[must_use]
+    pub fn selected_command(&self) -> Option<PaletteCommand> {
+        let matches = self.filtered_commands();
+        matches.get(self.selected_index).copied()
+    }
+}
+
+/// Filters [`ALL_PALETTE_COMMANDS`] by case-insensitive token matching against label and category.
+#[must_use]
+pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return ALL_PALETTE_COMMANDS.to_vec();
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    ALL_PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| {
+            let haystack = format!(
+                "{} {}",
+                cmd.label().to_ascii_lowercase(),
+                cmd.category().to_ascii_lowercase()
+            );
+            tokens.iter().all(|tok| haystack.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+/// Callbacks wired from the command palette overlay into `WorkspaceView`.
+pub struct PaletteActions {
+    pub on_execute: Arc<dyn Fn(PaletteCommand, &mut Window, &mut App)>,
+    pub on_dismiss: Arc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl std::fmt::Debug for PaletteActions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteActions").finish_non_exhaustive()
+    }
+}
+
+/// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `overlay_shadows()`,
+/// ZERO backdrop blur) `Cmd/Ctrl+K` Command Palette modal overlay.
+#[must_use]
+pub fn render_palette(
+    theme: &TermothTheme,
+    state: &PaletteState,
+    actions: &PaletteActions,
+) -> AnyElement {
+    let (label_font, label_size, label_lh) = ui_label_font(theme);
+    let (body_font, body_size, body_lh) = ui_body_font(theme);
+    let matches = state.filtered_commands();
+    let selected = state.selected_index.min(matches.len().saturating_sub(1));
+
+    let query_display = if state.query.is_empty() {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .font(body_font.clone())
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(theme.colors.apagado)
+            .child("Type a command…")
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .font(body_font.clone())
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(theme.colors.papel)
+            .child(SharedString::from(state.query.clone()))
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h(px(16.0))
+                    .ml(px(1.0))
+                    .bg(theme.colors.cursor),
+            )
+    };
+
+    let search_header = div()
+        .w_full()
+        .h(px(46.0))
+        .px(theme.geometry.spacing_md)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(theme.geometry.spacing_sm)
+        .border_b_1()
+        .border_color(theme.colors.linha)
+        .child(
+            div()
+                .font(crate::chrome::mono_medium_font())
+                .text_size(px(14.0))
+                .text_color(theme.colors.asa)
+                .child(">"),
+        )
+        .child(query_display)
+        .child(keycap_badge(theme, "Esc"));
+
+    let mut list = div()
+        .w_full()
+        .max_h(px(336.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .p(px(6.0))
+        .gap(px(2.0));
+
+    if matches.is_empty() {
+        list = list.child(
+            div()
+                .w_full()
+                .py(theme.geometry.spacing_lg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font(body_font)
+                .text_size(body_size)
+                .line_height(body_lh)
+                .text_color(theme.colors.apagado)
+                .child("No matching commands"),
+        );
+    } else {
+        for (idx, cmd) in matches.iter().copied().enumerate() {
+            let is_selected = idx == selected;
+            let on_execute = Arc::clone(&actions.on_execute);
+            let hover_bg = theme.colors.noite.alpha(0.6);
+
+            let mut row = div()
+                .id(SharedString::from(format!("palette-cmd-{idx}")))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(theme.geometry.spacing_sm)
+                .rounded(theme.geometry.radius_control)
+                .border_l_2()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_execute(cmd, window, cx);
+                });
+
+            if is_selected {
+                row = row
+                    .bg(theme.colors.noite)
+                    .border_color(theme.colors.asa)
+                    .text_color(theme.colors.papel);
+            } else {
+                row = row
+                    .border_color(gpui::transparent_black())
+                    .text_color(theme.colors.texto)
+                    .hover(move |s| s.bg(hover_bg));
+            }
+
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(theme.geometry.spacing_sm)
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .font(label_font.clone())
+                                .text_size(label_size)
+                                .line_height(label_lh)
+                                .child(cmd.label()),
+                        )
+                        .child(
+                            div()
+                                .font(body_font.clone())
+                                .text_size(px(11.0))
+                                .text_color(theme.colors.apagado)
+                                .child(cmd.category()),
+                        ),
+                )
+                .child(keycap_badge(theme, cmd.shortcut()));
+
+            list = list.child(row);
+        }
+    }
+
+    // 100% opaque `grafite` overlay card with `1px` `linha` hairline + ambient shadow gutter.
+    let card = div()
+        .id("termoth-command-palette-card")
+        .w(px(520.0))
+        .max_w(px(560.0))
+        .mt(px(72.0))
+        .flex()
+        .flex_col()
+        .bg(theme.colors.grafite)
+        .border_1()
+        .border_color(theme.colors.linha)
+        .rounded(theme.geometry.radius_overlay)
+        .shadow(theme.overlay_shadows())
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(search_header)
+        .child(list);
+
+    let on_dismiss = Arc::clone(&actions.on_dismiss);
+    div()
+        .id("termoth-command-palette-scrim")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .bg(theme.colors.noite.alpha(0.55))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            on_dismiss(window, cx);
+        })
+        .child(card)
+        .into_any_element()
+}

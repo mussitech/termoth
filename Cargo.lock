@@ -6345,6 +6345,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "termoth-app"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "gpui",
+ "termoth-daemon",
+ "termoth-git",
+ "termoth-protocol",
+ "termoth-redact",
+ "termoth-theme",
+ "termoth-ui",
+ "termoth-vt",
+ "thiserror 2.0.28",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "termoth-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,31 @@
+[package]
+name = "termoth-app"
+description = "Cross-platform native GPUI desktop terminal shell for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "termoth-app"
+path = "src/main.rs"
+
+[dependencies]
+async-channel.workspace = true
+gpui.workspace = true
+termoth-daemon = { path = "../termoth-daemon" }
+termoth-git = { path = "../termoth-git" }
+termoth-protocol = { path = "../termoth-protocol" }
+termoth-redact = { path = "../termoth-redact" }
+termoth-theme = { path = "../termoth-theme" }
+termoth-ui = { path = "../termoth-ui" }
+termoth-vt = { path = "../termoth-vt" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
