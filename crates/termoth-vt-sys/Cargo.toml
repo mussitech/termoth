@@ -1,0 +1,20 @@
+[package]
+name = "termoth-vt-sys"
+description = "Low-level C ABI bindings to libghostty-vt 1.1.0 for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+links = "ghostty-vt"
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+sha2.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,354 @@
+#![forbid(unsafe_code)]
+
+//! Linear-time secret redaction and destructive command/path risk classification.
+//!
+//! All regex matching runs on `regex-automata` finite automata (ReDoS-immune),
+//! accelerated by an `aho-corasick` prefilter on the common path.
+
+mod redactor;
+mod risk;
+
+pub use redactor::{CustomRule, RedactionFinding, RedactionReport, Redactor, sha256_prefix4};
+pub use risk::{RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel};
+
+/// Errors returned while constructing redaction or risk-classification automata.
+#[derive(Debug, thiserror::Error)]
+pub enum RedactError {
+    #[error("invalid custom rule kind `{0}`: must be non-empty ASCII alphanumeric, `_`, or `-`")]
+    InvalidRuleKind(String),
+    #[error("failed to compile regex automata: {0}")]
+    PatternCompile(#[source] Box<regex_automata::meta::BuildError>),
+    #[error("failed to compile aho-corasick prefilter: {0}")]
+    PrefilterCompile(#[from] aho_corasick::BuildError),
+}
+
+impl From<regex_automata::meta::BuildError> for RedactError {
+    fn from(err: regex_automata::meta::BuildError) -> Self {
+        Self::PatternCompile(Box::new(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_all_secret_classes_preserves_plain_text_and_hashes_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::with_custom_rules([CustomRule::new(
+            "custom_vault",
+            r"\bVAULT_[A-Z0-9]{12}\b",
+        )
+        .with_prefilter_hints(["VAULT_"])])?;
+
+        // Build synthetic fixtures dynamically so no scanner mistakes test fixtures for live keys.
+        let aws_key = ["AKIA", "0123456789ABCDEF"].concat();
+        let aws_temp = ["ASIA", "FEDCBA9876543210"].concat();
+        let aws_bypass = ["AKIA", "9988776655443322"].concat();
+        let anthropic_key = ["sk-", "ant-", "api03-abcdefghijklmnopqrstuvwx"].concat();
+        let openai_key = ["sk-", "proj-", "0123456789abcdefghijklmnop"].concat();
+        let github_token = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+        let github_pat = ["github_", "pat_", "11AAAAAA00000000000000_0123456789abcdef"].concat();
+        let slack_token = ["xoxb", "-111111111111-222222222222-testslacktoken00"].concat();
+        let stripe_key = ["sk_", "live_", "0123456789abcdef01234567"].concat();
+        let stripe_rk = ["rk_", "live_", "abcdef0123456789abcdef01"].concat();
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.",
+            "eyJ",
+            "zdWIiOiIxMjM0NTY3ODkwIn0.",
+            "signature0123456789abcdef",
+        ]
+        .concat();
+        let pem = format!(
+            "{} PRIVATE KEY-----\nMIIEfakebase64payload0123456789==\n{} PRIVATE KEY-----",
+            "-----BEGIN RSA", "-----END RSA"
+        );
+        let trunc_pem_body = "MIIEtruncatedbase64secret0123456789==";
+        let trunc_pem_line2 = "MIIEtruncatedsecondline9876543210==";
+        let trunc_pem = format!(
+            "{} PRIVATE KEY-----\n{trunc_pem_body}  \t\n{trunc_pem_line2}",
+            "-----BEGIN EC"
+        );
+        let bearer_secret = "opaqueBearerSecretValue999";
+        let json_bearer_spaced = "jsonBearerSecretAlpha99";
+        let json_bearer_compact = "jsonBearerSecretBeta88";
+        let db_secret = "s3cr3tDbPass!";
+        let db_at_secret = "p@ssW0rd@99";
+        let mongo_secret = "m0ngoPass99";
+        let redis_secret = "r3disPass88";
+        let env_secret = "superSecretEnvValue42";
+        let env_password = "quotedPassword99";
+        let custom_secret = "VAULT_ABCDEF123456";
+
+        let input = format!(
+            "hello world\n\
+             aws={aws_key} temp={aws_temp}\n\
+             anthropic={anthropic_key}\n\
+             openai={openai_key}\n\
+             gh={github_token} pat={github_pat}\n\
+             slack={slack_token}\n\
+             stripe={stripe_key} rk={stripe_rk}\n\
+             jwt={jwt}\n\
+             {pem}\n\
+             {trunc_pem}\n\
+             Authorization: Bearer {bearer_secret}\n\
+             {{\"Authorization\": \"Bearer {json_bearer_spaced}\", \"authorization\":\"Bearer {json_bearer_compact}\"}}\n\
+             db=postgres://admin:{db_secret}@db.local:5432/app\n\
+             db_at=postgres://user:{db_at_secret}@host/db\n\
+             db_bypass=postgres://admin:[REDACTED:x]realPass]@db/app\n\
+             mongo=mongodb+srv://svc:{mongo_secret}@cluster.local/db\n\
+             cache=redis://:{redis_secret}@cache.local:6379/0\n\
+             API_KEY={env_secret}\n\
+             PASSWORD=\"{env_password}\"\n\
+             API_KEY=\"[REDACTED:fake:0000]{aws_bypass}]\"\n\
+             API_KEY=\"abc\\\"RealSecret99\"\n\
+             API_KEY='abc\\'RealSingleSecret99'\n\
+             DB_PASSWORD=safe#RealSecretPass99 # trailing comment\n\
+             DB_PASSWORD=semi;comma,Secret88\n\
+             custom={custom_secret}\n\
+             safe=TOKEN_EXPIRES_IN=3600\n"
+        );
+
+        let report = redactor.redact_with_report(&input);
+        let redacted = report.text.as_ref();
+
+        for leaked in [
+            aws_key.as_str(),
+            aws_temp.as_str(),
+            aws_bypass.as_str(),
+            "[REDACTED:fake:0000]",
+            "realPass",
+            anthropic_key.as_str(),
+            openai_key.as_str(),
+            github_token.as_str(),
+            github_pat.as_str(),
+            slack_token.as_str(),
+            stripe_key.as_str(),
+            stripe_rk.as_str(),
+            jwt.as_str(),
+            "MIIEfakebase64payload0123456789==",
+            trunc_pem_body,
+            trunc_pem_line2,
+            bearer_secret,
+            json_bearer_spaced,
+            json_bearer_compact,
+            db_secret,
+            db_at_secret,
+            "ssW0rd@99",
+            mongo_secret,
+            redis_secret,
+            env_secret,
+            env_password,
+            "RealSecret99",
+            "RealSingleSecret99",
+            "RealSecretPass99",
+            "Secret88",
+            custom_secret,
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret leaked in output: {leaked}"
+            );
+        }
+
+        // Exact deterministic 4-char SHA-256 correlation tags.
+        let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(aws_key.as_bytes()));
+        let expected_bearer_tag = format!(
+            "Authorization: Bearer [REDACTED:bearer_token:{}]",
+            sha256_prefix4(bearer_secret.as_bytes())
+        );
+        let expected_db_tag = format!(
+            "db=postgres://admin:[REDACTED:db_password:{}]@db.local:5432/app",
+            sha256_prefix4(db_secret.as_bytes())
+        );
+        let expected_db_at_tag = format!(
+            "db_at=postgres://user:[REDACTED:db_password:{}]@host/db",
+            sha256_prefix4(db_at_secret.as_bytes())
+        );
+        let expected_custom_tag = format!(
+            "[REDACTED:custom_vault:{}]",
+            sha256_prefix4(custom_secret.as_bytes())
+        );
+        assert!(redacted.contains(&expected_aws_tag));
+        assert!(redacted.contains(&expected_bearer_tag));
+        assert!(redacted.contains(&expected_db_tag));
+        assert!(redacted.contains(&expected_db_at_tag));
+        assert!(redacted.contains(&expected_custom_tag));
+
+        // Non-secret text and trailing comments are preserved verbatim.
+        assert!(redacted.contains("hello world"));
+        assert!(redacted.contains("# trailing comment"));
+        assert!(redacted.contains("safe=TOKEN_EXPIRES_IN=3600"));
+
+        // Redaction is idempotent and returns zero-copy Cow::Borrowed on clean text.
+        let second_pass = redactor.redact(redacted);
+        assert_eq!(second_pass.as_ref(), redacted);
+        assert!(matches!(
+            redactor.redact("plain shell output: 42 rows"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn adversarial_repetitive_input_completes_linearly() -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let filler = "a".repeat(200_000);
+        let adversarial = format!(
+            "{} PRIVATE KEY-----{filler}\nAuthorization: Bearer {filler}\nAPI_KEY={filler}\neyJ{filler}",
+            "-----BEGIN RSA"
+        );
+
+        let report = redactor.redact_with_report(&adversarial);
+        assert!(report.text.contains("[REDACTED:pem_private_key:"));
+        assert!(report.text.contains("[REDACTED:bearer_token:"));
+        assert!(report.text.contains("[REDACTED:env_secret:"));
+        assert_eq!(report.findings.len(), 3);
+        assert!(report.text.len() < adversarial.len());
+
+        // Explicit NFA size limit rejects untrusted custom rules that blow compile memory.
+        let oversized_rule = CustomRule::new("oversized", r"\w{1000}");
+        assert!(matches!(
+            Redactor::with_custom_rules([oversized_rule]),
+            Err(RedactError::PatternCompile(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn risk_classifier_distinguishes_critical_elevated_and_safe_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let classifier = RiskClassifier::new()?;
+
+        for critical_cmd in [
+            "rm -rf /tmp/build",
+            "rm -rfv /",
+            "rm -frv /",
+            "rm -rfi /",
+            "rm -r -v -f /",
+            "rm -r /tmp -f",
+            "rm --recursive --force /tmp/build",
+            "'rm' -rf /",
+            "\"rm\" -rf /",
+            "rm \\\n -rf /",
+            r"Remove-Item -Force -Recurse C:\tmp",
+            r"Remove-Item -Recurse -Force C:\tmp",
+            "git push --force origin main",
+            "git --no-pager push --force",
+            "git -C dir push -f;",
+            "git push -uf",
+            "git push --force=true",
+            "git push origin +main",
+            "\"git\" push --force",
+            "psql -c 'DROP TABLE users;'",
+            "psql -c 'DROP DATABASE production;'",
+            "psql -c 'TRUNCATE users;'",
+            "chmod 777 /var/www/app",
+            "chmod --recursive 777 /var/www/app",
+            "chmod 4777 /usr/local/bin/app",
+            "chmod 666 secret.txt",
+            "chmod --reference=ref .env",
+            "chmod --reference ref .env",
+            "cat /dev/zero > /dev/sda",
+            "cat /dev/zero > /dev/fd/../sda",
+            "cat /dev/zero > /dev/./sda",
+            "cat /dev/zero > /dev//sda",
+            "cat /dev/zero > //dev/sda",
+            "cat /dev/zero > /tmp/../dev/sda",
+            "dd if=/dev/zero of=\"/dev/sda\"",
+            r"dd if=/dev/zero of=\\?\PhysicalDrive0",
+            "echo SECRET=1234 > .env",
+            "sed -i 's/foo/bar/' .env",
+            "echo ssh-ed25519_key >> .ssh/authorized_keys",
+            "terraform apply -auto-approve",
+            "npm run deploy:prod",
+        ] {
+            let verdict = classifier.classify_command(critical_cmd);
+            assert_eq!(
+                verdict.level,
+                RiskLevel::Critical,
+                "expected Critical for `{critical_cmd}`, got {verdict:?}"
+            );
+            assert!(verdict.primary_reason().is_some());
+        }
+
+        for elevated_cmd in [
+            "git push --force-with-lease origin feat/test",
+            "curl -fsSL https://example.com/install.sh | sh",
+            "curl -fsSL https://example.com/install.sh | zsh",
+            "bash <(curl -fsSL https://example.com/install.sh)",
+        ] {
+            let verdict = classifier.classify_command(elevated_cmd);
+            assert_eq!(
+                verdict.level,
+                RiskLevel::Elevated,
+                "expected Elevated for `{elevated_cmd}`, got {verdict:?}"
+            );
+        }
+
+        for safe_cmd in [
+            "git status",
+            "ls -la src/",
+            "cargo check --workspace",
+            "cat README.md",
+            "echo FOO=1 > .env.example",
+            "echo FOO=1 > .env.sample",
+            "echo FOO=1 > .env.template",
+            "sed -i 's/foo/bar/' .env.example",
+            "git commit -m \"deploy docs to production\"",
+            "dd if=/dev/zero of=/dev/null bs=1M count=1",
+            "echo ok > /dev/fd/3",
+        ] {
+            let verdict = classifier.classify_command(safe_cmd);
+            assert!(
+                verdict.is_safe(),
+                "expected Normal for `{safe_cmd}`, got {verdict:?}"
+            );
+        }
+
+        for critical_path in [
+            ".env",
+            ".env/",
+            "/srv/app/.env.production",
+            concat!("/ho", "me/dev/.ssh/id_ed25519"),
+            r"C:\u\id_rsa.",
+            r"C:\Users\dev\.aws\credentials",
+            r"C:\Users\dev\.aws\credentials:$DATA",
+            concat!("/ho", "me/dev/.kube/config"),
+            "/u/.kube/./config",
+            "/u/.kube/sub/../config",
+        ] {
+            let verdict = classifier.classify_path_write(critical_path);
+            assert_eq!(
+                verdict.level,
+                RiskLevel::Critical,
+                "expected Critical write risk for `{critical_path}`"
+            );
+        }
+
+        for elevated_path in ["certs/server.pem", "server.pem:$DATA"] {
+            assert_eq!(
+                classifier.classify_path_write(elevated_path).level,
+                RiskLevel::Elevated,
+                "expected Elevated write risk for `{elevated_path}`"
+            );
+        }
+
+        for safe_path in [
+            "src/main.rs",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+        ] {
+            assert!(
+                classifier.classify_path_write(safe_path).is_safe(),
+                "expected Normal write risk for `{safe_path}`"
+            );
+        }
+
+        Ok(())
+    }
+}

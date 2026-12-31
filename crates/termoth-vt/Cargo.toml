@@ -1,0 +1,18 @@
+[package]
+name = "termoth-vt"
+description = "Safe Rust virtual terminal engine over libghostty-vt 1.1.0 for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+termoth-vt-sys = { path = "../termoth-vt-sys" }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

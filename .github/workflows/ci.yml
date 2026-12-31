@@ -1,0 +1,449 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.101.0"
+  VT_VERSION: "1.1.0"
+  VT_SRC_URL: "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz"
+  VT_SRC_SHA256: "e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570"
+  VT_DEPS_URL: "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0-deps.tar.gz"
+  VT_DEPS_SHA256: "a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8"
+  VT_MACOS_URL: "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip"
+  VT_MACOS_SHA256: "b5f38b438b152a9814ecb17b97b8303e61a56533613034f4486af4395def236a"
+  VT_WIN_X64_URL: "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0-x86_64-windows-gnu.zip"
+  VT_WIN_X64_SHA256: "60682358c929102311e06f73581359bbf2f14deeb6aa146ceb56d013755a2d7c"
+  ZIG_VERSION: "0.17.1"
+  ZIG_LINUX_X64_URL: "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+  ZIG_LINUX_X64_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_DENY_LINUX_X64_URL: "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+  CARGO_DENY_LINUX_X64_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+
+jobs:
+  build-vt-linux:
+    name: build-vt-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Cache libghostty-vt (linux x86_64)
+        id: vt-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-x86_64-linux-gnu.2.28
+          key: vt-1.1.0-x86_64-linux-gnu.2.28-zig-0.17.1-e6bc7f12-a4165a3a
+
+      - name: Cache Zig toolchain (linux x86_64)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        id: zig-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/zig/0.17.1-x86_64-linux
+          key: zig-0.17.1-x86_64-linux-3581863e3cbc
+
+      - name: Install Zig (on VT cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true' && steps.zig-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig_dir="$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$ZIG_LINUX_X64_URL" -o "$tmp_dir/zig.tar.xz"
+          echo "${ZIG_LINUX_X64_SHA256}  $tmp_dir/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$zig_dir"
+          tar -xJf "$tmp_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+
+      - name: Build libghostty-vt offline (on VT cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-linux-gnu.2.28"
+          zig_bin="$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux/zig"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$VT_SRC_URL" -o "$tmp_dir/src.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$VT_DEPS_URL" -o "$tmp_dir/deps.tar.gz"
+          echo "${VT_SRC_SHA256}  $tmp_dir/src.tar.gz" | sha256sum -c -
+          echo "${VT_DEPS_SHA256}  $tmp_dir/deps.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/src.tar.gz" -C "$tmp_dir"
+          tar -xzf "$tmp_dir/deps.tar.gz" -C "$tmp_dir"
+          # Zig 0.17 requires a fresh empty global cache dir with --system.
+          mkdir -p "$tmp_dir/empty-zig-cache" "$tmp_dir/stage"
+          (
+            cd "$tmp_dir/libghostty-vt-${VT_VERSION}"
+            DESTDIR="$tmp_dir/stage" \
+            ZIG_GLOBAL_CACHE_DIR="$tmp_dir/empty-zig-cache" \
+            "$zig_bin" build \
+              --prefix /usr \
+              --system "$tmp_dir/libghostty-vt-${VT_VERSION}-deps" \
+              -Dtarget=x86_64-linux-gnu.2.28 \
+              -Doptimize=ReleaseFast \
+              -Dcpu=baseline
+          )
+          rm -rf "$vt_dir"
+          mkdir -p "$vt_dir"
+          cp -a "$tmp_dir/stage/usr/." "$vt_dir/"
+          test -f "$vt_dir/lib/libghostty-vt.a"
+          test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Stage libghostty-vt Linux artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-linux-gnu.2.28"
+          stage_dir="$RUNNER_TEMP/vt-linux-prebuilt"
+          test -f "$vt_dir/lib/libghostty-vt.a"
+          test -f "$vt_dir/include/ghostty/vt.h"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+          cp -a "$vt_dir/." "$stage_dir/"
+
+      - name: Upload libghostty-vt (linux x86_64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vt-linux-ci
+          path: ${{ runner.temp }}/vt-linux-prebuilt
+          if-no-files-found: error
+          retention-days: 1
+
+  lint:
+    name: lint
+    needs: [build-vt-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint-linux
+
+      - name: Download libghostty-vt (linux x86_64)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vt-linux-ci
+          path: ${{ runner.temp }}/vt-linux-prebuilt
+
+      - name: Export TERMOTH_VT_PREBUILT_DIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$RUNNER_TEMP/vt-linux-prebuilt"
+          test -f "$vt_dir/lib/libghostty-vt.a"
+          test -f "$vt_dir/include/ghostty/vt.h"
+          echo "TERMOTH_VT_PREBUILT_DIR=$vt_dir" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check OSS hygiene
+        run: cargo --locked xtask check-oss-hygiene
+
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache cargo-deny archive
+        id: cargo-deny-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/cargo-deny/${{ env.CARGO_DENY_VERSION }}
+          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}-x86_64-linux-musl-${{ env.CARGO_DENY_LINUX_X64_SHA256 }}
+
+      - name: Install cargo-deny
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cargo-deny-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          cache_dir="$HOME/.cache/termoth/cargo-deny/${CARGO_DENY_VERSION}"
+          tarball="${cache_dir}/cargo-deny.tar.gz"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          mkdir -p "$cache_dir"
+          if [[ "$CACHE_HIT" != "true" || ! -f "$tarball" ]]; then
+            curl --proto '=https' --tlsv1.2 -fsSL "$CARGO_DENY_LINUX_X64_URL" -o "$tmp_dir/cargo-deny.tar.gz"
+            echo "${CARGO_DENY_LINUX_X64_SHA256}  $tmp_dir/cargo-deny.tar.gz" | sha256sum -c -
+            mv "$tmp_dir/cargo-deny.tar.gz" "$tarball"
+          fi
+          echo "${CARGO_DENY_LINUX_X64_SHA256}  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" --strip-components=1 -C "$tmp_dir"
+          install -m 0755 "$tmp_dir/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          cargo deny --version
+
+      - name: Run cargo-deny
+        run: cargo deny --locked check
+
+  test-macos:
+    name: test-macos
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-macos
+
+      - name: Cache libghostty-vt (macOS prebuilt)
+        id: vt-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-macos-arm64
+          key: vt-1.1.0-macos-b5f38b438b15
+
+      - name: Download and verify libghostty-vt xcframework
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-macos-arm64"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$VT_MACOS_URL" -o "$tmp_dir/xcf.zip"
+          echo "${VT_MACOS_SHA256}  $tmp_dir/xcf.zip" | shasum -a 256 -c -
+          unzip -q "$tmp_dir/xcf.zip" -d "$tmp_dir/unpack"
+          rm -rf "$vt_dir"
+          mkdir -p "$vt_dir/lib" "$vt_dir/include"
+          cp "$tmp_dir/unpack/ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a" "$vt_dir/lib/libghostty-vt.a"
+          cp -R "$tmp_dir/unpack/ghostty-vt.xcframework/macos-arm64_x86_64/Headers/." "$vt_dir/include/"
+          test -f "$vt_dir/lib/libghostty-vt.a"
+          test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Export TERMOTH_VT_PREBUILT_DIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "TERMOTH_VT_PREBUILT_DIR=$HOME/.cache/termoth/vt/${VT_VERSION}-macos-arm64" >> "$GITHUB_ENV"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  test-windows:
+    name: test-windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-windows
+
+      - name: Cache libghostty-vt (Windows x86_64 prebuilt)
+        id: vt-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-x86_64-windows-gnu
+          key: vt-1.1.0-windows-x64-60682358c929
+
+      - name: Download and verify libghostty-vt Windows zip
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-windows-gnu"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$VT_WIN_X64_URL" -o "$tmp_dir/win.zip"
+          echo "${VT_WIN_X64_SHA256}  $tmp_dir/win.zip" | sha256sum -c -
+          unzip -q "$tmp_dir/win.zip" -d "$tmp_dir/unpack"
+          rm -rf "$vt_dir"
+          mkdir -p "$vt_dir"
+          cp -r "$tmp_dir/unpack/ghostty-vt-${VT_VERSION}-x86_64-windows-gnu/." "$vt_dir/"
+          test -f "$vt_dir/lib/ghostty-vt-static.lib"
+          test -f "$vt_dir/lib/ghostty-vt.lib"
+          test -f "$vt_dir/bin/ghostty-vt.dll"
+          test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Export TERMOTH_VT_PREBUILT_DIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-windows-gnu"
+          echo "TERMOTH_VT_PREBUILT_DIR=$(cygpath -w "$vt_dir")" >> "$GITHUB_ENV"
+          cygpath -w "$vt_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  test-linux:
+    name: test-linux
+    needs: [build-vt-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-linux
+
+      - name: Download libghostty-vt (linux x86_64)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vt-linux-ci
+          path: ${{ runner.temp }}/vt-linux-prebuilt
+
+      - name: Export TERMOTH_VT_PREBUILT_DIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          vt_dir="$RUNNER_TEMP/vt-linux-prebuilt"
+          test -f "$vt_dir/lib/libghostty-vt.a"
+          test -f "$vt_dir/include/ghostty/vt.h"
+          echo "TERMOTH_VT_PREBUILT_DIR=$vt_dir" >> "$GITHUB_ENV"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    needs: [build-vt-linux, lint, deny, test-macos, test-windows, test-linux]
+    if: always()
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Evaluate jobs and report wall time
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          WALL_TARGET_SECONDS: "300"
+        with:
+          script: |
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            const targetSeconds = Number(process.env.WALL_TARGET_SECONDS);
+            const failed = [];
+            const rows = [];
+            const durations = new Map();
+            let wallSeconds = null;
+            let slowest = null;
+
+            try {
+              const jobs = await github.paginate(
+                github.rest.actions.listJobsForWorkflowRun,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: context.runId,
+                  per_page: 100,
+                }
+              );
+              const relevant = jobs.filter((job) => job.name !== context.job);
+              let minStart = Infinity;
+              let maxEnd = 0;
+
+              for (const job of relevant) {
+                if (!job.started_at) continue;
+                const startMs = Date.parse(job.started_at);
+                const endMs = job.completed_at ? Date.parse(job.completed_at) : Date.now();
+                if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+                  const sec = Math.round((endMs - startMs) / 1000);
+                  durations.set(job.name, sec);
+                  if (startMs < minStart) minStart = startMs;
+                  if (endMs > maxEnd) maxEnd = endMs;
+                  if (!slowest || sec > slowest.seconds) {
+                    slowest = { name: job.name, seconds: sec };
+                  }
+                }
+              }
+
+              if (Number.isFinite(minStart) && maxEnd >= minStart) {
+                wallSeconds = Math.round((maxEnd - minStart) / 1000);
+              }
+            } catch (err) {
+              core.info(`Could not fetch workflow job timings: ${err.message}`);
+            }
+
+            for (const [name, info] of Object.entries(needs)) {
+              const result = info.result;
+              const sec = durations.has(name) ? `${durations.get(name)}s` : "n/a";
+              rows.push(`| ${name} | ${result} | ${sec} |`);
+              if (result === "failure" || result === "cancelled") {
+                failed.push(`${name} (${result})`);
+              }
+            }
+
+            const lines = [
+              "### CI summary",
+              "",
+              "| Job | Result | Duration |",
+              "| --- | --- | --- |",
+              ...rows,
+              "",
+            ];
+
+            if (wallSeconds !== null && slowest !== null) {
+              lines.push(`**Wall time:** ${wallSeconds}s (target: ${targetSeconds}s) | **Slowest job:** ${slowest.name} (${slowest.seconds}s)`);
+              if (wallSeconds > targetSeconds) {
+                const msg = `CI wall time ${wallSeconds}s exceeded ${targetSeconds}s target (slowest job: ${slowest.name}, ${slowest.seconds}s).`;
+                lines.push("", `> **Warning:** ${msg}`);
+                core.warning(msg);
+              }
+            } else {
+              lines.push("**Wall time:** unavailable");
+            }
+
+            await core.summary.addRaw(lines.join("\n") + "\n").write();
+
+            if (failed.length > 0) {
+              core.setFailed(`Required CI jobs failed or were cancelled: ${failed.join(", ")}`);
+            }

@@ -1,0 +1,43 @@
+# Third-Party Notices
+
+Termoth builds upon the following open-source projects and typefaces. All respective copyrights and license terms remain with their original authors.
+
+## `libghostty-vt`
+
+- **License:** MIT License
+- **Upstream:** <https://github.com/ghostty-org/ghostty>
+- **Role in Termoth:** Core VT terminal emulation engine integrated through `termoth-vt-sys` and `termoth-vt`.
+
+## `Figtree`
+
+- **License:** SIL Open Font License 1.1 (OFL-1.1)
+- **Upstream:** <https://github.com/erikdkennedy/figtree>
+- **Role in Termoth:** Primary UI sans-serif typeface for chrome, tabs, sidebar, dialogs, and status text.
+
+## `JetBrains Mono`
+
+- **License:** SIL Open Font License 1.1 (OFL-1.1)
+- **Upstream:** <https://github.com/JetBrains/JetBrainsMono>
+- **Role in Termoth:** Monospace typeface for the terminal grid, keyboard shortcuts, hashes, timestamps, and tabular metrics.
+
+## `gpui`
+
+- **License:** Apache License 2.0
+- **Upstream:** <https://github.com/zed-industries/zed>
+- **Role in Termoth:** Cross-platform GPU-accelerated UI rendering framework.
+
+## `portable-pty`
+
+- **License:** MIT License
+- **Upstream:** <https://github.com/wezterm/wezterm>
+- **Role in Termoth:** Cross-platform pseudoterminal (PTY) abstraction.
+
+## `Microsoft.Windows.Console.ConPTY`
+
+- **License:** MIT License
+- **Upstream:** <https://github.com/microsoft/terminal>
+- **Role in Termoth:** Windows ConPTY pseudoconsole host support.
+
+---
+
+For the complete dependency license graph of Rust crates in the workspace, refer to `Cargo.lock` and `deny.toml`.

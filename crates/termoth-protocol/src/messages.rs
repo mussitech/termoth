@@ -1,0 +1,422 @@
+use core::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::Lane;
+
+/// Opaque unique identifier for a daemon-managed terminal pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PaneId(pub u64);
+
+impl fmt::Display for PaneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pane-{}", self.0)
+    }
+}
+
+/// Opaque unique identifier for an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ApprovalId(pub u64);
+
+impl fmt::Display for ApprovalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "approval-{}", self.0)
+    }
+}
+
+/// Terminal grid dimensions in cells and optional logical pixel dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+/// Keyboard modifier bitmap accompanying a structured key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
+/// Structured key press/release event forwarded over the control lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEvent {
+    pub key: String,
+    pub modifiers: KeyModifiers,
+    pub repeat: bool,
+    pub pressed: bool,
+}
+
+/// Semantic pane attention/lifecycle state aligned with Termoth cursor states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PaneStatus {
+    Working,
+    NeedsYou,
+    Idle,
+    Stuck,
+    Exited { code: i32 },
+}
+
+/// User decision for a pending approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+/// Typed risk severity carried on an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ApprovalRiskLevel {
+    Normal,
+    Elevated,
+    Critical,
+}
+
+struct RedactedEnv<'a>(&'a [(String, String)]);
+
+impl fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for (key, _value) in self.0 {
+            list.entry(&(key.as_str(), "<redacted>"));
+        }
+        list.finish()
+    }
+}
+
+/// Parameters for spawning a new daemon-managed PTY pane.
+///
+/// Environment variable values are redacted in [`fmt::Debug`] output so structured
+/// logs never leak secrets passed into child processes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnPaneRequest {
+    pub cwd: Option<String>,
+    pub shell: Option<String>,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub size: TerminalSize,
+}
+
+impl fmt::Debug for SpawnPaneRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnPaneRequest")
+            .field("cwd", &self.cwd)
+            .field("shell", &self.shell)
+            .field("args", &self.args)
+            .field("env", &RedactedEnv(&self.env))
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// Summary of an active pane returned by control listing queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSummary {
+    pub pane_id: PaneId,
+    pub status: PaneStatus,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub size: TerminalSize,
+}
+
+/// Incremental rendered grid delta emitted by the daemon for an attached pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderDeltaPayload {
+    pub pane_id: PaneId,
+    pub seq: u64,
+    pub dirty_rows: Vec<u16>,
+    pub encoded_cells: Vec<u8>,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+}
+
+/// Pane status, title, working directory, or exit code transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneStatusUpdate {
+    pub pane_id: PaneId,
+    pub status: PaneStatus,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub last_exit_code: Option<i32>,
+}
+
+/// Pending high-risk action awaiting explicit user approval.
+///
+/// The `payload_sha256` digest binds the displayed redacted preview to the exact
+/// underlying payload so [`ClientMessage::ResolveApproval`] can enforce compare-and-swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub approval_id: ApprovalId,
+    pub pane_id: PaneId,
+    pub summary: String,
+    pub redacted_command: String,
+    pub payload_sha256: [u8; 32],
+    pub risk_level: ApprovalRiskLevel,
+    pub reason: String,
+}
+
+/// External or shell-integration hook event emitted into a pane timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEventNotice {
+    pub pane_id: PaneId,
+    pub hook_name: String,
+    pub detail: String,
+    pub timestamp_ms: u64,
+}
+
+/// Messages sent from a GUI/TUI client to the local Termoth daemon.
+///
+/// Sensitive variants (`InputBytes`, `SpawnPane`) redact raw input bytes and environment
+/// values in [`fmt::Debug`] output so tracing never leaks typed passwords or secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMessage {
+    SpawnPane(SpawnPaneRequest),
+    AttachPane {
+        pane_id: PaneId,
+        size: TerminalSize,
+    },
+    DetachPane {
+        pane_id: PaneId,
+    },
+    ResizePane {
+        pane_id: PaneId,
+        size: TerminalSize,
+    },
+    ClosePane {
+        pane_id: PaneId,
+        force: bool,
+    },
+    InputBytes {
+        pane_id: PaneId,
+        bytes: Vec<u8>,
+    },
+    KeyEvent {
+        pane_id: PaneId,
+        event: KeyEvent,
+    },
+    FrameAck {
+        pane_id: PaneId,
+        seq: u64,
+    },
+    /// Compare-and-swap approval resolution requiring the exact SHA-256 digest of the approved payload.
+    ResolveApproval {
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+    },
+}
+
+impl fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SpawnPane(req) => f.debug_tuple("SpawnPane").field(req).finish(),
+            Self::AttachPane { pane_id, size } => f
+                .debug_struct("AttachPane")
+                .field("pane_id", pane_id)
+                .field("size", size)
+                .finish(),
+            Self::DetachPane { pane_id } => f
+                .debug_struct("DetachPane")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::ResizePane { pane_id, size } => f
+                .debug_struct("ResizePane")
+                .field("pane_id", pane_id)
+                .field("size", size)
+                .finish(),
+            Self::ClosePane { pane_id, force } => f
+                .debug_struct("ClosePane")
+                .field("pane_id", pane_id)
+                .field("force", force)
+                .finish(),
+            Self::InputBytes { pane_id, bytes } => f
+                .debug_struct("InputBytes")
+                .field("pane_id", pane_id)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::KeyEvent { pane_id, event } => f
+                .debug_struct("KeyEvent")
+                .field("pane_id", pane_id)
+                .field("event", event)
+                .finish(),
+            Self::FrameAck { pane_id, seq } => f
+                .debug_struct("FrameAck")
+                .field("pane_id", pane_id)
+                .field("seq", seq)
+                .finish(),
+            Self::ResolveApproval {
+                approval_id,
+                expected_payload_sha256,
+                decision,
+            } => f
+                .debug_struct("ResolveApproval")
+                .field("approval_id", approval_id)
+                .field("expected_payload_sha256", expected_payload_sha256)
+                .field("decision", decision)
+                .finish(),
+        }
+    }
+}
+
+impl ClientMessage {
+    /// Returns the recommended IPC [`Lane`] for this client message.
+    pub const fn default_lane(&self) -> Lane {
+        match self {
+            Self::FrameAck { .. } => Lane::RenderDelta,
+            Self::ResolveApproval { .. } => Lane::EventsHooks,
+            Self::SpawnPane(_)
+            | Self::AttachPane { .. }
+            | Self::DetachPane { .. }
+            | Self::ResizePane { .. }
+            | Self::ClosePane { .. }
+            | Self::InputBytes { .. }
+            | Self::KeyEvent { .. } => Lane::ControlInput,
+        }
+    }
+}
+
+/// Messages emitted from the local Termoth daemon to a connected client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonMessage {
+    PaneSpawned {
+        pane_id: PaneId,
+    },
+    PaneAttached {
+        pane_id: PaneId,
+        snapshot: Vec<u8>,
+        seq: u64,
+    },
+    PaneDetached {
+        pane_id: PaneId,
+    },
+    PaneClosed {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
+    },
+    RenderDelta(RenderDeltaPayload),
+    PaneStatusUpdate(PaneStatusUpdate),
+    ApprovalRequest(ApprovalRequest),
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        applied: bool,
+        reason: Option<String>,
+    },
+    HookEventNotice(HookEventNotice),
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl DaemonMessage {
+    /// Returns the recommended IPC [`Lane`] for this daemon message.
+    pub const fn default_lane(&self) -> Lane {
+        match self {
+            Self::PaneAttached { .. } => Lane::Snapshot,
+            Self::RenderDelta(_) => Lane::RenderDelta,
+            Self::PaneStatusUpdate(_)
+            | Self::ApprovalRequest(_)
+            | Self::ApprovalResolved { .. }
+            | Self::HookEventNotice(_) => Lane::EventsHooks,
+            Self::PaneSpawned { .. }
+            | Self::PaneDetached { .. }
+            | Self::PaneClosed { .. }
+            | Self::Error { .. } => Lane::ControlInput,
+        }
+    }
+}
+
+/// CLI control requests sent by `termothctl` or automation tooling to the local daemon.
+///
+/// Sensitive variants (`SendInput`, `SpawnPane`) redact raw input bytes and environment
+/// values in [`fmt::Debug`] output so tracing never leaks typed passwords or secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtlRequest {
+    Ping,
+    ListPanes,
+    SpawnPane(SpawnPaneRequest),
+    SendInput {
+        pane_id: PaneId,
+        bytes: Vec<u8>,
+    },
+    ResizePane {
+        pane_id: PaneId,
+        size: TerminalSize,
+    },
+    ClosePane {
+        pane_id: PaneId,
+        force: bool,
+    },
+    ResolveApproval {
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+    },
+    EmitHookEvent(HookEventNotice),
+}
+
+impl fmt::Debug for CtlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ping => f.write_str("Ping"),
+            Self::ListPanes => f.write_str("ListPanes"),
+            Self::SpawnPane(req) => f.debug_tuple("SpawnPane").field(req).finish(),
+            Self::SendInput { pane_id, bytes } => f
+                .debug_struct("SendInput")
+                .field("pane_id", pane_id)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::ResizePane { pane_id, size } => f
+                .debug_struct("ResizePane")
+                .field("pane_id", pane_id)
+                .field("size", size)
+                .finish(),
+            Self::ClosePane { pane_id, force } => f
+                .debug_struct("ClosePane")
+                .field("pane_id", pane_id)
+                .field("force", force)
+                .finish(),
+            Self::ResolveApproval {
+                approval_id,
+                expected_payload_sha256,
+                decision,
+            } => f
+                .debug_struct("ResolveApproval")
+                .field("approval_id", approval_id)
+                .field("expected_payload_sha256", expected_payload_sha256)
+                .field("decision", decision)
+                .finish(),
+            Self::EmitHookEvent(notice) => f.debug_tuple("EmitHookEvent").field(notice).finish(),
+        }
+    }
+}
+
+/// CLI control responses returned by the local daemon to `termothctl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CtlResponse {
+    Pong {
+        proto_major: u16,
+        proto_minor: u16,
+    },
+    PaneList {
+        panes: Vec<PaneSummary>,
+    },
+    PaneSpawned {
+        pane_id: PaneId,
+    },
+    Ok,
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        applied: bool,
+        reason: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

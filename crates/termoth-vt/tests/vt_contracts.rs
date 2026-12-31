@@ -1,0 +1,410 @@
+use std::error::Error;
+use termoth_vt::{
+    CompressionMode, FormatKind, FormatOpts, GhosttyPane, GridSizePx, KeyCode, KeyEncoder,
+    KeyEventInput, KeyMods, RenderDirtyKind, RgbColor, RowRange, SemanticEventKind, SemanticKind,
+    VtEffect, VtEngine, kitty_key_flags,
+};
+
+fn default_grid() -> GridSizePx {
+    GridSizePx::new(80, 24, 10, 20)
+}
+
+#[test]
+fn vt_feed_render_delta_clean_and_formatter_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    assert_eq!(pane.capabilities().major, 1);
+    assert!(pane.capabilities().minor >= 1);
+
+    let input = b"Hello, \x1b[1;38;2;255;128;0mTermoth\x1b[0m!\r\nSecond line";
+    let report = pane.feed(input)?;
+    assert_eq!(report.bytes_consumed, input.len());
+    assert!(report.vt_ground);
+    assert!(!report.processing_error);
+
+    let delta = pane.render_delta()?;
+    assert_eq!(delta.cols, 80);
+    assert_eq!(delta.rows, 24);
+    assert_ne!(delta.dirty, RenderDirtyKind::Clean);
+    assert!(!delta.dirty_rows.is_empty());
+
+    let row0 = delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 0)
+        .ok_or("row 0 missing from dirty_rows")?;
+    let styled_run = row0
+        .runs
+        .iter()
+        .find(|r| r.text.contains("Termoth"))
+        .ok_or("styled Termoth run missing from row 0")?;
+    assert!(styled_run.style.bold);
+    assert_eq!(
+        styled_run.style.fg,
+        Some(RgbColor {
+            r: 255,
+            g: 128,
+            b: 0
+        })
+    );
+
+    // Explicit clean cycle: second render_delta with no writes must be clean.
+    let clean_delta = pane.render_delta()?;
+    assert_eq!(clean_delta.dirty, RenderDirtyKind::Clean);
+    assert!(clean_delta.dirty_rows.is_empty());
+
+    let plain = pane.format(&FormatOpts {
+        format: FormatKind::Plain,
+        ..FormatOpts::default()
+    })?;
+    assert!(plain.contains("Hello, Termoth!"));
+    assert!(plain.contains("Second line"));
+    assert!(!plain.contains('\x1b'));
+
+    let vt = pane.format(&FormatOpts {
+        format: FormatKind::Vt,
+        ..FormatOpts::default()
+    })?;
+    assert!(vt.contains("Termoth"));
+    assert!(vt.contains("\x1b["));
+
+    Ok(())
+}
+
+#[test]
+fn protocol_fidelity_dec2026_dec2027_osc133_osc8_osc7_notifications() -> Result<(), Box<dyn Error>>
+{
+    let mut pane = GhosttyPane::new(default_grid())?;
+
+    // DEC 2026 synchronized output begin + render hold effect.
+    let hold_on = pane.feed(b"\x1b[?2026h")?;
+    assert!(hold_on.synchronized_output);
+    assert!(
+        hold_on
+            .effects
+            .contains(&VtEffect::RenderHold { held: true })
+    );
+    let mid_delta = pane.render_delta()?;
+    assert!(mid_delta.synchronized_output);
+
+    // DEC 2026 synchronized output end.
+    let hold_off = pane.feed(b"\x1b[?2026l")?;
+    assert!(!hold_off.synchronized_output);
+    assert!(
+        hold_off
+            .effects
+            .contains(&VtEffect::RenderHold { held: false })
+    );
+
+    // DEC 2027 grapheme clustering + ZWJ family emoji.
+    let zwj = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let zwj_seq = format!("\x1b[?2027hA{zwj}B\r\n");
+    pane.feed(zwj_seq.as_bytes())?;
+    assert!(pane.key_mode_state()?.grapheme_cluster);
+    let zwj_delta = pane.render_delta()?;
+    let row0 = zwj_delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 0)
+        .ok_or("row 0 missing for ZWJ check")?;
+    let row0_text: String = row0.runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(row0_text.starts_with(&format!("A{zwj}B")));
+    let snapshot_row0 = pane.snapshot_rows(RowRange::new(0, 1))?;
+    assert_eq!(snapshot_row0.len(), 1);
+    assert_eq!(snapshot_row0[0].text, format!("A{zwj}B"));
+
+    // OSC 133 semantic prompt lifecycle + exit code + OSC 8 hyperlink.
+    let osc_batch = concat!(
+        "\x1b]133;A\x07$ ",
+        "\x1b]133;B\x07echo link\r\n",
+        "\x1b]133;C\x07\x1b]8;;https://termoth.dev\x07Termoth\x1b]8;;\x07\r\n",
+        "\x1b]133;D;42\x07",
+        "\x1b]7;file://localhost/tmp/termoth-work\x07",
+        "\x1b]9;Build complete\x07",
+        "\x1b]777;notify;Termoth;All green\x07",
+    );
+    let osc_report = pane.feed(osc_batch.as_bytes())?;
+
+    // OSC 7 CWD effect.
+    assert!(osc_report.effects.contains(&VtEffect::PwdChanged(
+        "file://localhost/tmp/termoth-work".to_owned()
+    )));
+
+    // OSC 9 & OSC 777 desktop notification effects.
+    assert!(osc_report.effects.contains(&VtEffect::DesktopNotification {
+        title: String::new(),
+        body: "Build complete".to_owned(),
+    }));
+    assert!(osc_report.effects.contains(&VtEffect::DesktopNotification {
+        title: "Termoth".to_owned(),
+        body: "All green".to_owned(),
+    }));
+
+    // OSC 133 semantic prompt events + exit code 42.
+    assert!(osc_report.effects.iter().any(|e| matches!(
+        e,
+        VtEffect::SemanticPrompt {
+            kind: SemanticEventKind::CommandEnd,
+            exit_code: Some(42),
+            ..
+        }
+    )));
+    assert!(
+        pane.semantic_zones()
+            .iter()
+            .any(|z| z.kind == SemanticKind::Output && z.exit_code == Some(42))
+    );
+
+    // OSC 8 hyperlink extracted in render delta.
+    let link_delta = pane.render_delta()?;
+    let has_hyperlink = link_delta.dirty_rows.iter().any(|row| {
+        row.runs.iter().any(|run| {
+            run.text == "Termoth" && run.hyperlink.as_deref() == Some("https://termoth.dev")
+        })
+    });
+    assert!(
+        has_hyperlink,
+        "expected OSC 8 hyperlink run in render delta"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn kitty_keyboard_encoder_legacy_vs_disambiguate_contract() -> Result<(), Box<dyn Error>> {
+    let mut encoder = KeyEncoder::new()?;
+    let mut ctrl_c = KeyEventInput::press(KeyCode::C, KeyMods::CTRL);
+    ctrl_c.unshifted_codepoint = Some('c');
+
+    // Legacy encoding: Ctrl+C -> ETX (0x03).
+    encoder.set_kitty_flags(kitty_key_flags::DISABLED)?;
+    let legacy_bytes = encoder.encode(&ctrl_c)?;
+    assert_eq!(legacy_bytes, vec![0x03]);
+
+    // Kitty disambiguate mode: Ctrl+C -> CSI 99 ; 5 u.
+    encoder.set_kitty_flags(kitty_key_flags::DISAMBIGUATE)?;
+    let kitty_bytes = encoder.encode(&ctrl_c)?;
+    assert_eq!(kitty_bytes, b"\x1b[99;5u");
+
+    // Verify 0-RTT sync from terminal KeyModeState after CSI > 1 u.
+    let mut pane = GhosttyPane::new(default_grid())?;
+    pane.feed(b"\x1b[>1u")?;
+    let modes = pane.key_mode_state()?;
+    assert_ne!(modes.kitty_flags & kitty_key_flags::DISAMBIGUATE, 0);
+
+    let mut remote_encoder = KeyEncoder::new()?;
+    remote_encoder.apply_mode_state(&modes)?;
+    assert_eq!(remote_encoder.encode(&ctrl_c)?, b"\x1b[99;5u");
+
+    Ok(())
+}
+
+#[test]
+fn kitty_graphics_placement_pixels_and_generation_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+
+    // 2x2 RGBA pixels: red, green, blue, yellow.
+    let expected_rgba: [u8; 16] = [
+        0xFF, 0x00, 0x00, 0xFF, // red
+        0x00, 0xFF, 0x00, 0xFF, // green
+        0x00, 0x00, 0xFF, 0xFF, // blue
+        0xFF, 0xFF, 0x00, 0xFF, // yellow
+    ];
+    let kitty_apc = b"\x1b_Ga=T,f=32,s=2,v=2,i=42,c=2,r=1;/wAA/wD/AP8AAP////8A/w==\x1b\\";
+    pane.feed(kitty_apc)?;
+
+    let delta = pane.render_delta()?;
+    assert!(delta.kitty.changed);
+    assert!(delta.kitty.storage_generation > 0);
+    assert!(delta.kitty.placements_generation > 0);
+    assert_eq!(delta.kitty.placements.len(), 1);
+    assert_eq!(delta.kitty.images.len(), 1);
+
+    let placement = &delta.kitty.placements[0];
+    assert_eq!(placement.image_id, 42);
+    assert!(placement.image_generation > 0);
+    assert_eq!(placement.grid_cols, 2);
+    assert_eq!(placement.grid_rows, 1);
+
+    let image = &delta.kitty.images[0];
+    assert_eq!(image.image_id, 42);
+    assert_eq!(image.width, 2);
+    assert_eq!(image.height, 2);
+    assert_eq!(image.generation, placement.image_generation);
+    assert_eq!(image.rgba_pixels.as_slice(), &expected_rgba);
+
+    // Next frame with no graphics changes must report unchanged with zero pixel re-uploads.
+    let steady = pane.render_delta()?;
+    assert!(!steady.kitty.changed);
+    assert!(steady.kitty.images.is_empty());
+    assert_eq!(
+        steady.kitty.storage_generation,
+        delta.kitty.storage_generation
+    );
+    assert_eq!(
+        steady.kitty.placements_generation,
+        delta.kitty.placements_generation
+    );
+
+    Ok(())
+}
+
+#[test]
+fn tracked_allocator_and_scrollback_compression_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+
+    let mut payload = String::new();
+    for i in 0..400u32 {
+        payload.push_str(&format!(
+            "scrollback-line-{i:04} alpha beta gamma delta\r\n"
+        ));
+    }
+    pane.feed(payload.as_bytes())?;
+
+    let before = pane.memory_snapshot()?;
+    assert!(before.tracked_allocator_bytes > 0);
+    assert!(before.primary_pages >= 1);
+    assert!(before.primary_resident_bytes > 0);
+
+    let _status = pane.compress(CompressionMode::Full)?;
+
+    let after = pane.memory_snapshot()?;
+    assert!(after.tracked_allocator_bytes > 0);
+    assert!(after.primary_pages >= 1);
+
+    // Accessing scrollback after compression must transparently restore logical contents.
+    let rows = pane.snapshot_rows(RowRange::new(0, 3))?;
+    assert!(!rows.is_empty());
+    assert!(rows[0].text.contains("scrollback-line-"));
+
+    Ok(())
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((triple >> 18) & 0x3F) as usize]));
+        out.push(char::from(TABLE[((triple >> 12) & 0x3F) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((triple >> 6) & 0x3F) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(triple & 0x3F) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
+-> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+
+    // (a) OSC 52 clipboard read (`?`) must be denied fail-closed by default:
+    // no PTY exfiltration reply and no clipboard effect emitted.
+    let osc52_read = pane.feed(b"\x1b]52;c;?\x07")?;
+    assert!(
+        osc52_read.effects.is_empty(),
+        "OSC 52 read must be denied by default, got {:?}",
+        osc52_read.effects
+    );
+
+    // OSC 52 clipboard write must also be denied by default without copying payload bytes.
+    let osc52_write = pane.feed(b"\x1b]52;c;c2VjcmV0\x07")?;
+    assert!(
+        !osc52_write
+            .effects
+            .iter()
+            .any(|e| matches!(e, VtEffect::ClipboardWrite { .. })),
+        "default denied clipboard write must not copy payload into EffectSink"
+    );
+
+    // (b) Kitty graphics file medium (`t=f`) must be rejected fail-closed even for
+    // an existing, valid 1x1 RGBA host file.
+    let tmp_path =
+        std::env::temp_dir().join(format!("termoth-vt-kitty-deny-{}.rgba", std::process::id()));
+    std::fs::write(&tmp_path, [0xFFu8, 0x00, 0x00, 0xFF])?;
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let encoded_path = encode_base64(tmp_path.to_string_lossy().as_bytes());
+    let kitty_file_apc = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=99;{encoded_path}\x1b\\");
+    pane.feed(kitty_file_apc.as_bytes())?;
+
+    assert!(
+        pane.kitty_image(99)?.is_none(),
+        "Kitty file-medium image must be rejected fail-closed"
+    );
+    let kitty_delta = pane.render_delta()?;
+    assert!(kitty_delta.kitty.images.is_empty());
+    assert!(kitty_delta.kitty.placements.is_empty());
+
+    // (c) EffectSink enforces per-string (8 KiB) and total queue (1 MiB) byte budgets
+    // under oversized and flooded OSC notifications without panicking or OOMing.
+    let oversized_title = "T".repeat(16 * 1024);
+    let oversized_osc = format!("\x1b]2;{oversized_title}\x07\x1b]9;{oversized_title}\x07");
+    let oversized_report = pane.feed(oversized_osc.as_bytes())?;
+    for effect in &oversized_report.effects {
+        match effect {
+            VtEffect::TitleChanged(title) => assert!(title.len() <= 8 * 1024),
+            VtEffect::DesktopNotification { title, body } => {
+                assert!(title.len() <= 8 * 1024);
+                assert!(body.len() <= 8 * 1024);
+            }
+            _ => {}
+        }
+    }
+
+    let body = "N".repeat(1500);
+    let mut flood = String::new();
+    for i in 0..1200u32 {
+        flood.push_str(&format!("\x1b]777;notify;msg-{i};{body}\x07"));
+    }
+    let flood_report = pane.feed(flood.as_bytes())?;
+    assert!(
+        !flood_report.effects.is_empty(),
+        "expected bounded desktop notifications from flood"
+    );
+    assert!(
+        flood_report.effects.len() < 1200,
+        "expected EffectSink 1 MiB byte budget to evict oldest notifications (got {})",
+        flood_report.effects.len()
+    );
+    let total_payload_bytes: usize = flood_report
+        .effects
+        .iter()
+        .map(|e| match e {
+            VtEffect::DesktopNotification { title, body } => title.len() + body.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_payload_bytes <= 1024 * 1024,
+        "total queued effect bytes exceeded 1 MiB budget: {total_payload_bytes}"
+    );
+    assert_eq!(termoth_vt::callback_panic_count(), 0);
+
+    Ok(())
+}

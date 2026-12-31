@@ -1,0 +1,40 @@
+[workspace]
+members = [
+    "xtask",
+    "crates/termoth-theme",
+    "crates/termoth-redact",
+    "crates/termoth-protocol",
+    "crates/termoth-vt-sys",
+    "crates/termoth-vt",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+repository = "https://github.com/mussitech/termoth"
+homepage = "https://github.com/mussitech/termoth"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.28"
+tracing = "0.1.45"
+postcard = { version = "1.2.0", features = ["alloc"] }
+regex-automata = "0.4.19"
+aho-corasick = "1.1.5"
+sha2 = "0.10"
+hex = "0.4"

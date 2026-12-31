@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if [[ ! -f Cargo.toml ]]; then
+  echo "pre-push: Cargo.toml not present yet; skipping incremental cargo check." >&2
+  exit 0
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "pre-push: cargo is required for incremental workspace check." >&2
+  exit 1
+fi
+
+if [[ -f Cargo.lock ]]; then
+  cargo check --workspace --locked
+else
+  cargo check --workspace
+fi

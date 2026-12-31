@@ -1,0 +1,64 @@
+# Termoth Engineering Guide (`AGENTS.md`)
+
+This document defines the architectural invariants, safety rules, testing discipline, and workflow standards for all contributors and coding agents working in this repository.
+
+## 1. Crate Boundaries
+
+Keep dependencies acyclic and responsibilities sharp:
+
+- `crates/termoth-theme`: Pure-Rust UI tokens (colors, cursor states, elevation, spacing, radii, motion, chrome geometry, typography). No I/O, no runtime side effects, `#![forbid(unsafe_code)]`.
+- `crates/termoth-redact`: Linear-time secret redaction and destructive command/path risk classification. Must remain ReDoS-immune (`regex-automata` + `aho-corasick`) and `#![forbid(unsafe_code)]`. Never store or log raw matched secrets in findings or errors.
+- `crates/termoth-protocol`: Binary IPC frame headers, lane routing, versioned `Envelope<T>`, and message schemas (`ClientMessage`, `DaemonMessage`, `CtlRequest`, `CtlResponse`). `#![forbid(unsafe_code)]`. Enforce `MAGIC`, `PROTOCOL_MAJOR`, and `MAX_FRAME_BYTES` (16 MiB) before allocating payload buffers.
+- `crates/termoth-vt-sys`: Low-level FFI bindings to `libghostty-vt` with SHA-256 verified artifacts.
+- `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
+- `xtask`: Workspace build/check automation.
+
+Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.
+
+## 2. Open-Source Hygiene
+
+- This is a public Apache-2.0 repository. Never commit private URLs, organization-internal references, personal names, local machine paths, or credentials.
+- Never add telemetry, analytics, or silent outbound network requests.
+- Follow the canonical visual system in [docs/design-spec.md](./docs/design-spec.md) for all UI work.
+
+## 3. Rust & Safety Standards
+
+- **Toolchain:** Pinned via `rust-toolchain.toml` (`1.101.0`, `rustfmt`, `clippy`), Rust Edition `2024`, MSRV `1.91`.
+- **Workspace lints (mandatory in every crate via `[lints] workspace = true`):**
+  - `rust.unsafe_op_in_unsafe_fn = "deny"`
+  - `rust.missing_debug_implementations = "warn"`
+  - `clippy.unwrap_used = "deny"`
+  - `clippy.expect_used = "deny"`
+  - `clippy.dbg_macro = "deny"`
+  - `clippy.todo = "deny"`
+  - `clippy.unimplemented = "deny"`
+- **No `unsafe` outside FFI:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys` and `termoth-vt` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
+- **No panic paths in production code:** Parse and return typed `thiserror` errors instead of calling `unwrap`, `expect`, or unchecked indexing.
+
+## 4. Essential Testing Discipline
+
+Every test must earn its maintenance cost:
+
+- **Write tests ONLY for:**
+  - Security boundaries (secret redaction, risk classification, OSC 52 defaults, IPC permissions, frame size/version/magic rejection).
+  - Data integrity, serialization contracts, and compare-and-swap invariants (`ResolveApproval` SHA-256 verification).
+  - Core business logic and real regressions that affected users.
+  - Adversarial performance guarantees (e.g., linear-time redaction under pathological inputs).
+- **Do NOT write tests for:**
+  - Constant values (e.g., asserting palette hex literals or pixel constants).
+  - Wording, cosmetic layout, or guarantees already enforced by the Rust type checker or Clippy.
+- **Determinism:** No wall-clock sleeps in tests; inputs must be self-contained and deterministic.
+- **Never weaken gates:** Never bypass hooks (`--no-verify`), disable workspace lints on production code, skip failing tests, or delete essential tests to turn CI green.
+
+## 5. Security Invariants
+
+- **Redaction first:** Any command, terminal excerpt, or diagnostic crossing an approval prompt, log, or export boundary passes through `termoth-redact`.
+- **CAS approvals:** Approval resolution must carry `expected_payload_sha256` so an approved action cannot be silently substituted before execution.
+- **OSC 52 read denied by default:** Untrusted terminal output must never read the host clipboard unless explicitly enabled by the user.
+- **Owner-only IPC:** Local sockets (`0600` in `0700` runtime dir) and Windows named pipes (current user SID DACL) are never world-readable or world-writable.
+
+## 6. Git & Worktree Conventions
+
+- Use English for code, comments, commit messages, branches, and PR descriptions.
+- Keep isolated git worktrees strictly at `<repo-root>/.worktrees/<name>` (single level) or `<repo-root>/.claude/worktrees/<name>`. Both `.worktrees` (without trailing slash) and `.claude/worktrees/` must stay in `.gitignore`.
+- Never move live worktrees and never run manual destructive cleanup across unmounted volumes.

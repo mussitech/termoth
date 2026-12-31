@@ -1,0 +1,17 @@
+# Rust build outputs and profiling
+/target
+**/*.rs.bk
+*.pdb
+*.profraw
+
+# Git worktrees (keep .worktrees without trailing slash for macOS symlink support)
+.worktrees
+.claude/worktrees/
+
+# Local scratch plans and logs
+.plans/
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

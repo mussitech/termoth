@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+staged_rs=()
+blocked=0
+finding_count=0
+max_findings=20
+
+while IFS= read -r -d '' file; do
+  base="${file##*/}"
+  shopt -s nocasematch
+  if [[ "$base" == .env || "$base" == .env.* ]]; then
+    if [[ "$base" != *.example && "$base" != *.sample && "$base" != *.template ]]; then
+      echo "pre-commit: blocked secret/env file: $file" >&2
+      blocked=1
+    fi
+  fi
+  shopt -u nocasematch
+
+  case "$file" in
+    *.rs)
+      if [[ -f "$file" ]]; then
+        staged_rs+=("$file")
+      fi
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+# Assemble patterns without embedding literal private paths or key markers.
+user_dir="/""Users/"
+home_dir="/""home/"
+priv_key_hdr="-----BEGIN ([A-Z0-9 ]+ )?PRIVATE ""KEY-----"
+gh_token_pat="gh[pousr]_[A-Za-z0-9]{20,}"
+aws_key_pat="AKIA[0-9A-Z]{16}"
+api_key_pat="sk-[A-Za-z0-9_-]{20,}"
+
+report_finding() {
+  local file="$1"
+  local line_no="$2"
+  local rule="$3"
+  blocked=1
+  finding_count=$((finding_count + 1))
+  if [[ "$finding_count" -le "$max_findings" ]]; then
+    echo "pre-commit: ${file}:${line_no} (${rule})" >&2
+  fi
+}
+
+in_header=0
+current_file=""
+line_no=0
+hunk_re='^@@ -[0-9]+(,[0-9]+)? \+([0-9]+)(,[0-9]+)? @@'
+
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  if [[ "$line" == "diff --git "* ]]; then
+    in_header=1
+    current_file=""
+    line_no=0
+    continue
+  fi
+
+  if [[ "$in_header" -eq 1 ]]; then
+    if [[ "$line" == "+++ /dev/null" ]]; then
+      current_file=""
+    elif [[ "$line" == "+++ b/"* ]]; then
+      current_file="${line#+++ b/}"
+      current_file="${current_file%$'\t'}"
+    elif [[ "$line" =~ $hunk_re ]]; then
+      in_header=0
+      line_no="${BASH_REMATCH[2]}"
+    fi
+    continue
+  fi
+
+  if [[ "$line" =~ $hunk_re ]]; then
+    line_no="${BASH_REMATCH[2]}"
+    continue
+  fi
+
+  if [[ "$line" == "+"* && -n "$current_file" ]]; then
+    content="${line#+}"
+    if [[ "$content" == *"$user_dir"* || "$content" == *"$home_dir"* ]]; then
+      report_finding "$current_file" "$line_no" "local_home_path"
+    fi
+    if [[ "$content" =~ $priv_key_hdr ]]; then
+      report_finding "$current_file" "$line_no" "private_key_header"
+    fi
+    if [[ "$content" =~ $gh_token_pat ]]; then
+      report_finding "$current_file" "$line_no" "github_token"
+    fi
+    if [[ "$content" =~ $aws_key_pat ]]; then
+      report_finding "$current_file" "$line_no" "aws_access_key"
+    fi
+    if [[ "$content" =~ $api_key_pat ]]; then
+      report_finding "$current_file" "$line_no" "api_key_prefix"
+    fi
+    line_no=$((line_no + 1))
+  fi
+done < <(git -c core.quotepath=false diff --cached --no-color --no-ext-diff --no-textconv -U0 --diff-filter=ACMR -- .)
+
+if [[ "$finding_count" -gt "$max_findings" ]]; then
+  echo "pre-commit: ... and $((finding_count - max_findings)) more finding(s) omitted." >&2
+fi
+
+if [[ "$blocked" -ne 0 ]]; then
+  exit 1
+fi
+
+if [[ "${#staged_rs[@]}" -gt 0 ]]; then
+  if ! command -v rustfmt >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt is required to format-check staged Rust files." >&2
+    exit 1
+  fi
+  rustfmt --edition 2024 --check -- "${staged_rs[@]}"
+fi

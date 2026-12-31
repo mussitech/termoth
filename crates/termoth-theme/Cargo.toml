@@ -1,0 +1,12 @@
+[package]
+name = "termoth-theme"
+description = "Official visual tokens, palette, cursor states, geometry, motion, and typography for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
