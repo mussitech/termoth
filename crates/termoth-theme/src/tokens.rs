@@ -184,6 +184,8 @@ pub struct ChromeGeometry {
     pub footer_height_px: u16,
     /// Minimum status footer height (`24px`).
     pub footer_min_height_px: u16,
+    /// Split pane header bar height shown when multiple panes or zoom are active (`26px`).
+    pub pane_header_height_px: u16,
     /// Visual split divider thickness (`1px`).
     pub split_divider_visual_px: u16,
     /// Interactive drag hitbox centered on the 1px divider (`8px`).
@@ -199,6 +201,7 @@ impl ChromeGeometry {
         sidebar_width_px: 244,
         footer_height_px: 26,
         footer_min_height_px: 24,
+        pane_header_height_px: 26,
         split_divider_visual_px: 1,
         split_divider_hitbox_px: 8,
         command_block_rail_px: 2,

@@ -2,10 +2,14 @@ use gpui::Hsla;
 use serde::{Deserialize, Serialize};
 use termoth_vt::RgbColor;
 
+use crate::layout::{MAX_WORKSPACE_NAME_CHARS, is_disallowed_label_char, sanitize_label_text};
 use crate::theme::rgb_to_hsla;
 
 /// Maximum UTF-8 byte prefix scanned per input string when detecting a session badge.
 pub const MAX_BADGE_SCAN_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte prefix inspected from an OSC title or CWD before path extraction.
+const MAX_TITLE_INPUT_BYTES: usize = 4096;
 
 /// Automatic tool and agent session identity rendered as a circular sidebar badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -168,61 +172,66 @@ impl SessionBadgeKind {
 
 /// Detects the active tool or agent [`SessionBadgeKind`] in bounded linear time.
 ///
-/// Agent identities (`Claude`, `Antigravity`, `Codex`, `Mthop`) always take priority
-/// across all inputs over generic host runtimes (such as `node`, `python`, or a shell).
-/// Each input is scanned within [`MAX_BADGE_SCAN_BYTES`] using exact word-boundary
-/// matching so unrelated names (e.g. `"my-shell"`, `"termoth"`, `"Cargo.toml"`) never
-/// trigger false positives.
+/// Each input is truncated to [`MAX_BADGE_SCAN_BYTES`] on a UTF-8 word boundary before
+/// trimming or prompt classification. Agent identities (`Claude`, `Antigravity`, `Codex`,
+/// `Mthop`) always take priority over host runtimes (`node`, `python`, shell), while
+/// environment assignments (`KEY=VALUE`), hidden dotfiles (`.git`, `.claude`), and file
+/// path arguments (`ls ~/.claude/settings.json`, `cat /tmp/docker-compose.yml`) never
+/// trigger false badges.
 #[must_use]
 pub fn detect_session_badge(
     osc_title: Option<&str>,
     command: Option<&str>,
     process_name: Option<&str>,
 ) -> SessionBadgeKind {
+    // Bound inputs before trim() and prompt detection so pathological whitespace/strings stay O(1).
     let effective_osc = osc_title
-        .map(str::trim)
-        .filter(|title| !title.is_empty() && extract_user_host_path(title).is_none())
-        .map(|title| bounded_prefix(title, MAX_BADGE_SCAN_BYTES));
+        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
+        .filter(|title| !title.is_empty() && extract_user_host_path(title).is_none());
     let bounded_cmd = command
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES));
+        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
+        .filter(|s| !s.is_empty());
     let bounded_proc = process_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES));
+        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
+        .filter(|s| !s.is_empty());
 
-    // Pass 1: Agent tools win across all sources in deterministic priority order.
+    // Pass 1: Agent tools win across process, command executable (or runtime launcher script),
+    // and clean OSC title tokens in deterministic priority order.
     let mut best_agent: Option<(u8, SessionBadgeKind)> = None;
-    for source in [effective_osc, bounded_cmd, bounded_proc]
-        .into_iter()
-        .flatten()
-    {
-        for token in iter_word_tokens(source) {
-            if let Some(candidate) = match_agent_token(normalize_exec_token(token))
-                && best_agent.is_none_or(|current| candidate.0 < current.0)
-            {
-                best_agent = Some(candidate);
-            }
+    let mut consider_agent = |candidate: Option<(u8, SessionBadgeKind)>| {
+        if let Some(c) = candidate
+            && best_agent.is_none_or(|current| c.0 < current.0)
+        {
+            best_agent = Some(c);
         }
+    };
+
+    if let Some(proc_name) = bounded_proc {
+        consider_agent(detect_agent_in_executable(proc_name));
+    }
+    if let Some(cmd) = bounded_cmd {
+        consider_agent(detect_agent_in_command(cmd));
+    }
+    if let Some(title) = effective_osc {
+        consider_agent(detect_agent_in_osc_title(title));
     }
     if let Some((_, kind)) = best_agent {
         return kind;
     }
 
-    // Pass 2: Dev tools in command-authoritative order: process -> command -> OSC title.
+    // Pass 2: Dev tools in command-authoritative order: process -> command executable -> OSC title.
     if let Some(proc_name) = bounded_proc
         && let Some(kind) = detect_dev_in_executable(proc_name)
     {
         return kind;
     }
     if let Some(cmd) = bounded_cmd
-        && let Some(kind) = detect_dev_in_command_or_title(cmd)
+        && let Some(kind) = detect_dev_in_command(cmd)
     {
         return kind;
     }
     if let Some(title) = effective_osc
-        && let Some(kind) = detect_dev_in_command_or_title(title)
+        && let Some(kind) = detect_dev_in_osc_title(title)
     {
         return kind;
     }
@@ -230,12 +239,14 @@ pub fn detect_session_badge(
     SessionBadgeKind::Shell
 }
 
-/// Computes a clean, readable session display title using deterministic fallback priority:
-/// 1. Non-empty trimmed `custom_title`
-/// 2. Non-empty trimmed `osc_title` (converting raw `user@host:path` shell prompts to
-///    their trailing directory basename or `"~"`)
+/// Computes a clean, readable, sanitized session display title capped to
+/// [`MAX_WORKSPACE_NAME_CHARS`] with all C0/C1 controls, Bidi overrides/isolates/marks,
+/// zero-width characters, and line/paragraph separators stripped:
+/// 1. Non-empty sanitized `custom_title`
+/// 2. Non-empty sanitized `osc_title` (collapsing raw `user@host:path` shell prompts to
+///    their trailing directory basename or `"~"`, while leaving URLs untouched)
 /// 3. Clean basename extracted from `cwd` (supporting Unix `/` and Windows `\`)
-/// 4. `fallback`
+/// 4. Sanitized `fallback`
 #[must_use]
 pub fn smart_session_title(
     custom_title: Option<&str>,
@@ -243,29 +254,51 @@ pub fn smart_session_title(
     cwd: Option<&str>,
     fallback: &str,
 ) -> String {
-    if let Some(custom) = custom_title.map(str::trim).filter(|s| !s.is_empty()) {
-        return custom.to_owned();
-    }
-
-    if let Some(osc) = osc_title.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(raw_path) = extract_user_host_path(osc)
-            && let Some(base) = path_basename(raw_path)
-        {
-            return base.to_owned();
-        }
-        return osc.to_owned();
-    }
-
-    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(base) = path_basename(dir)
+    if let Some(custom) =
+        custom_title.and_then(|raw| sanitize_label_text(raw, MAX_WORKSPACE_NAME_CHARS))
     {
-        return base.to_owned();
+        return custom;
     }
 
-    fallback.to_owned()
+    if let Some(osc_raw) = osc_title {
+        let cleaned_osc = strip_disallowed_bounded(osc_raw, MAX_TITLE_INPUT_BYTES);
+        let osc = cleaned_osc.trim();
+        if !osc.is_empty() {
+            if let Some(raw_path) = extract_user_host_path(osc)
+                && let Some(base) = path_basename(raw_path)
+                && let Some(clean_base) = sanitize_label_text(base, MAX_WORKSPACE_NAME_CHARS)
+            {
+                return clean_base;
+            }
+            if let Some(clean_osc) = sanitize_label_text(osc, MAX_WORKSPACE_NAME_CHARS) {
+                return clean_osc;
+            }
+        }
+    }
+
+    if let Some(cwd_raw) = cwd {
+        let cleaned_cwd = strip_disallowed_bounded(cwd_raw, MAX_TITLE_INPUT_BYTES);
+        let dir = cleaned_cwd.trim();
+        if !dir.is_empty()
+            && let Some(base) = path_basename(dir)
+            && let Some(clean_base) = sanitize_label_text(base, MAX_WORKSPACE_NAME_CHARS)
+        {
+            return clean_base;
+        }
+    }
+
+    sanitize_label_text(fallback, MAX_WORKSPACE_NAME_CHARS).unwrap_or_default()
 }
 
-fn bounded_prefix(input: &str, max_bytes: usize) -> &str {
+fn strip_disallowed_bounded(raw: &str, max_bytes: usize) -> String {
+    let slice = bounded_utf8_prefix(raw, max_bytes);
+    slice
+        .chars()
+        .filter(|&ch| !is_disallowed_label_char(ch))
+        .collect()
+}
+
+fn bounded_utf8_prefix(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }
@@ -276,14 +309,51 @@ fn bounded_prefix(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or("")
 }
 
-fn iter_word_tokens(input: &str) -> impl Iterator<Item = &str> {
-    input
-        .split(|ch: char| !(ch.is_alphanumeric() || ch == '.'))
-        .filter(|tok| !tok.is_empty())
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_')
+}
+
+/// Returns a UTF-8 safe prefix of at most `max_bytes`, backing up to the previous
+/// delimiter when truncation would otherwise split a word in half (preventing e.g.
+/// `"github"` from being truncated into `"git"`).
+fn bounded_prefix(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut_mid_word = input
+        .get(end..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(is_word_char);
+    if cut_mid_word {
+        while let Some(prefix) = input.get(..end) {
+            let Some(prev) = prefix.chars().next_back() else {
+                break;
+            };
+            if !is_word_char(prev) {
+                break;
+            }
+            end = end.saturating_sub(prev.len_utf8());
+        }
+    }
+    input.get(..end).unwrap_or("")
+}
+
+fn strip_wrapping_punct(segment: &str) -> &str {
+    segment.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ':' | ';' | ',' | '!' | '?'
+        )
+    })
 }
 
 fn normalize_exec_token(token: &str) -> &str {
-    let trimmed = token.trim_start_matches('-').trim_matches('.');
+    // Strip login-shell leading '-' and Windows executable suffixes, but never strip leading '.'.
+    let trimmed = token.trim_start_matches('-');
     for ext in [".exe", ".cmd", ".bat"] {
         if trimmed.len() > ext.len()
             && let Some(prefix_len) = trimmed.len().checked_sub(ext.len())
@@ -297,7 +367,21 @@ fn normalize_exec_token(token: &str) -> &str {
     trimmed
 }
 
-fn match_agent_token(token: &str) -> Option<(u8, SessionBadgeKind)> {
+fn strip_script_extension(token: &str) -> &str {
+    for ext in [".mjs", ".cjs", ".jsx", ".tsx", ".js", ".ts", ".py"] {
+        if token.len() > ext.len()
+            && let Some(prefix_len) = token.len().checked_sub(ext.len())
+            && let Some(tail) = token.get(prefix_len..)
+            && tail.eq_ignore_ascii_case(ext)
+            && let Some(stem) = token.get(..prefix_len)
+        {
+            return stem;
+        }
+    }
+    token
+}
+
+fn match_agent_exact(token: &str) -> Option<(u8, SessionBadgeKind)> {
     if token.eq_ignore_ascii_case("claude") || token.eq_ignore_ascii_case("anthropic") {
         Some((0, SessionBadgeKind::Claude))
     } else if token.eq_ignore_ascii_case("antigravity") || token.eq_ignore_ascii_case("agy") {
@@ -309,6 +393,32 @@ fn match_agent_token(token: &str) -> Option<(u8, SessionBadgeKind)> {
     } else {
         None
     }
+}
+
+fn match_agent_token(token: &str) -> Option<(u8, SessionBadgeKind)> {
+    if token.is_empty() || token.starts_with('.') {
+        return None;
+    }
+    let normalized = normalize_exec_token(token);
+    if normalized.is_empty() || normalized.starts_with('.') {
+        return None;
+    }
+    if let Some(found) = match_agent_exact(normalized) {
+        return Some(found);
+    }
+    // Only split hyphen/underscore compounds without file extensions (e.g. "claude-code", not "claude-config.json").
+    if !normalized.contains('.') {
+        let mut best: Option<(u8, SessionBadgeKind)> = None;
+        for part in normalized.split(['-', '_']) {
+            if let Some(candidate) = match_agent_exact(part)
+                && best.is_none_or(|current| candidate.0 < current.0)
+            {
+                best = Some(candidate);
+            }
+        }
+        return best;
+    }
+    None
 }
 
 fn is_python_token(token: &str) -> bool {
@@ -338,7 +448,7 @@ fn is_python_token(token: &str) -> bool {
     }
 }
 
-fn match_dev_token(token: &str) -> Option<SessionBadgeKind> {
+fn match_dev_exact(token: &str) -> Option<SessionBadgeKind> {
     if token.eq_ignore_ascii_case("cargo")
         || token.eq_ignore_ascii_case("rustc")
         || token.eq_ignore_ascii_case("rustup")
@@ -382,11 +492,22 @@ fn match_dev_token(token: &str) -> Option<SessionBadgeKind> {
     }
 }
 
-fn detect_dev_in_executable(raw: &str) -> Option<SessionBadgeKind> {
-    let base = path_basename(raw).unwrap_or(raw);
-    for token in iter_word_tokens(base) {
-        if let Some(kind) = match_dev_token(normalize_exec_token(token)) {
-            return Some(kind);
+fn match_dev_token(token: &str) -> Option<SessionBadgeKind> {
+    if token.is_empty() || token.starts_with('.') {
+        return None;
+    }
+    let normalized = normalize_exec_token(token);
+    if normalized.is_empty() || normalized.starts_with('.') {
+        return None;
+    }
+    if let Some(found) = match_dev_exact(normalized) {
+        return Some(found);
+    }
+    if !normalized.contains('.') {
+        for part in normalized.split(['-', '_']) {
+            if let Some(found) = match_dev_exact(part) {
+                return Some(found);
+            }
         }
     }
     None
@@ -402,39 +523,173 @@ fn is_env_assignment(arg: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn detect_dev_in_command_or_title(input: &str) -> Option<SessionBadgeKind> {
-    for segment in input.split_whitespace() {
-        let stripped = segment.trim_matches(|ch: char| {
-            matches!(ch, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}')
-        });
+fn is_command_wrapper(exec: &str) -> bool {
+    exec.eq_ignore_ascii_case("env")
+        || exec.eq_ignore_ascii_case("sudo")
+        || exec.eq_ignore_ascii_case("doas")
+        || exec.eq_ignore_ascii_case("time")
+        || exec.eq_ignore_ascii_case("exec")
+        || exec.eq_ignore_ascii_case("command")
+        || exec.eq_ignore_ascii_case("nohup")
+        || exec.eq_ignore_ascii_case("nice")
+        || exec.eq_ignore_ascii_case("npx")
+        || exec.eq_ignore_ascii_case("pnpx")
+        || exec.eq_ignore_ascii_case("bunx")
+}
+
+fn is_runtime_launcher(exec: &str) -> bool {
+    exec.eq_ignore_ascii_case("node")
+        || exec.eq_ignore_ascii_case("bun")
+        || exec.eq_ignore_ascii_case("deno")
+        || is_python_token(exec)
+}
+
+/// Resolves the primary executable token and the iterator of remaining command arguments,
+/// skipping leading `KEY=VALUE` environment assignments and transparent command wrappers.
+fn split_command_executable(cmd: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
+    let mut words = cmd.split_whitespace();
+    for raw in words.by_ref() {
+        let stripped = strip_wrapping_punct(raw);
         if stripped.is_empty() || stripped.starts_with('-') || is_env_assignment(stripped) {
             continue;
         }
-        let candidate = if stripped.contains('/') || stripped.contains('\\') {
+        let exec = if stripped.contains('/') || stripped.contains('\\') {
             path_basename(stripped).unwrap_or(stripped)
         } else {
             stripped
         };
-        for token in iter_word_tokens(candidate) {
-            if let Some(kind) = match_dev_token(normalize_exec_token(token)) {
-                return Some(kind);
+        let normalized = normalize_exec_token(exec);
+        if is_command_wrapper(normalized) {
+            continue;
+        }
+        return Some((exec, words));
+    }
+    None
+}
+
+fn detect_agent_in_executable(raw: &str) -> Option<(u8, SessionBadgeKind)> {
+    let base = path_basename(raw).unwrap_or(raw);
+    match_agent_token(base)
+}
+
+fn detect_dev_in_executable(raw: &str) -> Option<SessionBadgeKind> {
+    let base = path_basename(raw).unwrap_or(raw);
+    match_dev_token(base)
+}
+
+fn detect_agent_in_command(cmd: &str) -> Option<(u8, SessionBadgeKind)> {
+    let (exec, args) = split_command_executable(cmd)?;
+    if let Some(agent) = match_agent_token(exec) {
+        return Some(agent);
+    }
+    // Only inspect a script path argument when launched directly through a script runtime
+    // (e.g. `node /opt/claude/cli.js`), ignoring dotfiles (`.claude`) and arbitrary file args.
+    let norm_exec = normalize_exec_token(exec);
+    if !is_runtime_launcher(norm_exec) {
+        return None;
+    }
+    let arg = args
+        .map(strip_wrapping_punct)
+        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !is_env_assignment(arg))?;
+    let mut best: Option<(u8, SessionBadgeKind)> = None;
+    for segment in arg.split(['/', '\\']) {
+        if segment.is_empty() || segment.starts_with('.') {
+            continue;
+        }
+        let stem = strip_script_extension(segment);
+        if let Some(candidate) = match_agent_token(stem)
+            && best.is_none_or(|current| candidate.0 < current.0)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn detect_dev_in_command(cmd: &str) -> Option<SessionBadgeKind> {
+    let (exec, _) = split_command_executable(cmd)?;
+    match_dev_token(exec)
+}
+
+fn detect_agent_in_osc_title(title: &str) -> Option<(u8, SessionBadgeKind)> {
+    let mut best: Option<(u8, SessionBadgeKind)> = None;
+    let mut saw_word = false;
+    for raw in title.split_whitespace() {
+        let segment = strip_wrapping_punct(raw);
+        if segment.is_empty() || segment.starts_with('-') || is_env_assignment(segment) {
+            continue;
+        }
+        if !segment.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let candidate_token = if segment.contains('/') || segment.contains('\\') {
+            if saw_word {
+                continue;
             }
+            saw_word = true;
+            path_basename(segment).unwrap_or(segment)
+        } else {
+            saw_word = true;
+            segment
+        };
+        if let Some(candidate) = match_agent_token(candidate_token)
+            && best.is_none_or(|current| candidate.0 < current.0)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn detect_dev_in_osc_title(title: &str) -> Option<SessionBadgeKind> {
+    let mut saw_word = false;
+    for raw in title.split_whitespace() {
+        let segment = strip_wrapping_punct(raw);
+        if segment.is_empty() || segment.starts_with('-') || is_env_assignment(segment) {
+            continue;
+        }
+        if !segment.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let candidate_token = if segment.contains('/') || segment.contains('\\') {
+            if saw_word {
+                continue;
+            }
+            saw_word = true;
+            path_basename(segment).unwrap_or(segment)
+        } else {
+            saw_word = true;
+            segment
+        };
+        if let Some(kind) = match_dev_token(candidate_token) {
+            return Some(kind);
         }
     }
     None
 }
 
 /// Recognizes raw shell `user@host:path` OSC titles and returns the trailing path segment.
+///
+/// Rejects URLs such as `https://user@host:8080/api/v1` and `ssh://git@host:org/repo`.
 fn extract_user_host_path(title: &str) -> Option<&str> {
     let at_idx = title.find('@')?;
     let user = title.get(..at_idx)?;
-    if user.is_empty() || user.chars().any(char::is_whitespace) {
+    if user.is_empty()
+        || user.chars().any(char::is_whitespace)
+        || user.contains("://")
+        || user.contains('/')
+        || user.contains('\\')
+    {
         return None;
     }
     let after_at = title.get(at_idx + 1..)?;
     let colon_rel = after_at.find(':')?;
     let host = after_at.get(..colon_rel)?;
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
+    if host.is_empty()
+        || host.chars().any(char::is_whitespace)
+        || host.contains('/')
+        || host.contains('\\')
+    {
         return None;
     }
     let path = after_at.get(colon_rel + 1..)?.trim();

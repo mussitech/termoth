@@ -158,6 +158,8 @@ pub struct ThemeGeometry {
     pub footer_height: Pixels,
     /// Minimum status footer height (`24px`).
     pub footer_min_height: Pixels,
+    /// Split pane header bar height shown when multiple panes or zoom are active (`26px`).
+    pub pane_header_height: Pixels,
     /// Visual split divider thickness (`1px`).
     pub split_divider_visual: Pixels,
     /// Centered drag hitbox for split dividers (`8px`).
@@ -200,6 +202,7 @@ impl ThemeGeometry {
             sidebar_width: px(f32::from(chrome.sidebar_width_px)),
             footer_height: px(f32::from(chrome.footer_height_px)),
             footer_min_height: px(f32::from(chrome.footer_min_height_px)),
+            pane_header_height: px(f32::from(chrome.pane_header_height_px)),
             split_divider_visual: px(f32::from(chrome.split_divider_visual_px)),
             split_divider_hitbox: px(f32::from(chrome.split_divider_hitbox_px)),
             command_block_rail: px(f32::from(chrome.command_block_rail_px)),
