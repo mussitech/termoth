@@ -1,0 +1,20 @@
+[package]
+name = "termoth-git"
+description = "Pure-Rust git status, worktree health, capped unified diff, and coalesced watcher for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+gix.workspace = true
+notify.workspace = true
+serde.workspace = true
+termoth-redact = { path = "../termoth-redact" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
