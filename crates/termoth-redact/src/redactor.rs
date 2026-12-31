@@ -1782,38 +1782,25 @@ fn push_collapsed_findings(
     );
 }
 
-fn extend_matching_quotes(input: &str, start: usize, end: usize) -> (usize, usize) {
-    let bytes = input.as_bytes();
-    let mut open_scan = start;
-    while open_scan > 0 && bytes.get(open_scan - 1) == Some(&b'\n') {
-        open_scan -= 1;
-    }
-    if let Some(open_idx) = open_scan.checked_sub(1)
-        && let Some(&open) = bytes.get(open_idx)
-        && matches!(open, b'"' | b'\'')
-    {
-        let mut close_idx = end;
-        while bytes.get(close_idx) == Some(&b'\n') {
-            close_idx += 1;
-        }
-        if bytes.get(close_idx) == Some(&open) {
-            return (open_idx, close_idx + 1);
-        }
-    }
-    (start, end)
+fn is_standalone_marker_terminator(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b',' | b';' | b'|'
+    )
 }
 
-fn build_masked_lf_view<'a>(
-    lf_clean: &'a str,
+fn collect_handled_lf_spans(
+    lf_clean: &str,
     existing_disjoint: &[(usize, usize, u8, String)],
-) -> Cow<'a, str> {
+) -> Vec<(usize, usize)> {
     const MARKER_PREFIX: &str = "[REDACTED:";
 
-    let mut masked_ranges: Vec<(usize, usize)> = Vec::with_capacity(existing_disjoint.len());
+    let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(existing_disjoint.len());
     for &(start, end, _, _) in existing_disjoint {
-        masked_ranges.push(extend_matching_quotes(lf_clean, start, end));
+        raw_spans.push((start, end));
     }
 
+    let bytes = lf_clean.as_bytes();
     let mut cursor = 0usize;
     let mut next_close: Option<usize> = None;
     while let Some(rest) = lf_clean.get(cursor..) {
@@ -1833,56 +1820,41 @@ fn build_masked_lf_view<'a>(
         let end = close_idx + 1;
         if let Some(candidate) = lf_clean.get(start..end)
             && is_redaction_marker(candidate)
+            && bytes
+                .get(end)
+                .copied()
+                .is_none_or(is_standalone_marker_terminator)
         {
-            masked_ranges.push(extend_matching_quotes(lf_clean, start, end));
+            raw_spans.push((start, end));
             cursor = end;
         } else {
             cursor = search_from;
         }
     }
 
-    if masked_ranges.is_empty() {
-        return Cow::Borrowed(lf_clean);
+    if raw_spans.is_empty() {
+        return raw_spans;
     }
 
-    masked_ranges.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
-    let mut merged_masks: Vec<(usize, usize)> = Vec::with_capacity(masked_ranges.len());
-    for (start, end) in masked_ranges {
-        let s = lf_clean.floor_char_boundary(start.min(lf_clean.len()));
-        let e = lf_clean.ceil_char_boundary(end.min(lf_clean.len()));
+    raw_spans.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
+    let max_lf = lf_clean.len();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (start, end) in raw_spans {
+        let s = lf_clean.floor_char_boundary(start.min(max_lf));
+        let e = lf_clean.ceil_char_boundary(end.min(max_lf));
         if s >= e {
             continue;
         }
-        if let Some(last) = merged_masks.last_mut()
+        if let Some(last) = merged.last_mut()
             && s <= last.1
         {
             last.1 = last.1.max(e);
         } else {
-            merged_masks.push((s, e));
+            merged.push((s, e));
         }
     }
 
-    if merged_masks.is_empty() {
-        return Cow::Borrowed(lf_clean);
-    }
-
-    let mut out = String::with_capacity(lf_clean.len());
-    let mut pos = 0usize;
-    for (m_start, m_end) in merged_masks {
-        if let Some(prefix) = lf_clean.get(pos..m_start) {
-            out.push_str(prefix);
-        }
-        if let Some(pad) = m_end.saturating_sub(m_start).checked_sub(1) {
-            out.push('x');
-            out.extend(std::iter::repeat_n(' ', pad));
-        }
-        pos = m_end;
-    }
-    if let Some(tail) = lf_clean.get(pos..) {
-        out.push_str(tail);
-    }
-
-    Cow::Owned(out)
+    merged
 }
 
 fn is_short_unquoted_env_markdown_gluing(
@@ -1894,10 +1866,19 @@ fn is_short_unquoted_env_markdown_gluing(
     if kind != "env_secret" {
         return false;
     }
-    if start
-        .checked_sub(1)
-        .and_then(|idx| lf_clean.as_bytes().get(idx))
-        .is_some_and(|&b| matches!(b, b'"' | b'\''))
+    let bytes = lf_clean.as_bytes();
+    let mut prev_idx = start;
+    while prev_idx > 0
+        && bytes
+            .get(prev_idx - 1)
+            .is_some_and(|&b| matches!(b, b'\n' | b'\t' | b' '))
+    {
+        prev_idx -= 1;
+    }
+    if prev_idx > 0
+        && bytes
+            .get(prev_idx - 1)
+            .is_some_and(|&b| matches!(b, b'"' | b'\''))
     {
         return false;
     }
@@ -1920,33 +1901,56 @@ fn collect_cross_lf_collapsed_findings(
     existing_disjoint: &[(usize, usize, u8, String)],
     priority: u8,
 ) -> Vec<(usize, usize, u8, String)> {
-    let masked_lf = build_masked_lf_view(lf_clean, existing_disjoint);
-    let cross_lf_collapsed = build_collapsed_view(&masked_lf, false);
-    if cross_lf_collapsed.len() == masked_lf.len() {
-        return Vec::new();
-    }
-    let findings = redactor
-        .redact_collapsed_with_report(&cross_lf_collapsed)
-        .findings;
-    if findings.is_empty() {
-        return Vec::new();
-    }
-    let max_lf = lf_clean.len();
+    let handled_spans = collect_handled_lf_spans(lf_clean, existing_disjoint);
     let mut accepted = Vec::new();
-    map_collapsed_findings(
-        &masked_lf,
-        cross_lf_collapsed.len(),
-        false,
-        findings,
-        |raw_start, raw_end, kind| {
-            let start = lf_clean.floor_char_boundary(raw_start.min(max_lf));
-            let end = lf_clean.ceil_char_boundary(raw_end.min(max_lf));
-            if start >= end || is_short_unquoted_env_markdown_gluing(lf_clean, start, end, &kind) {
-                return;
-            }
-            accepted.push((start, end, priority, kind));
-        },
-    );
+    let mut chunk_start = 0usize;
+
+    let mut scan_chunk = |c_start: usize, c_end: usize| {
+        let Some(chunk) = lf_clean.get(c_start..c_end) else {
+            return;
+        };
+        if !chunk.contains('\n') {
+            return;
+        }
+        let chunk_collapsed = build_collapsed_view(chunk, false);
+        if chunk_collapsed.is_empty() {
+            return;
+        }
+        let findings = redactor
+            .redact_collapsed_with_report(&chunk_collapsed)
+            .findings;
+        if findings.is_empty() {
+            return;
+        }
+        map_collapsed_findings(
+            chunk,
+            chunk_collapsed.len(),
+            false,
+            findings,
+            |rel_start, rel_end, kind| {
+                let start = c_start + rel_start;
+                let end = c_start + rel_end;
+                if start >= end
+                    || end > c_end
+                    || is_short_unquoted_env_markdown_gluing(lf_clean, start, end, &kind)
+                {
+                    return;
+                }
+                accepted.push((start, end, priority, kind));
+            },
+        );
+    };
+
+    for (h_start, h_end) in handled_spans {
+        if chunk_start < h_start {
+            scan_chunk(chunk_start, h_start);
+        }
+        chunk_start = chunk_start.max(h_end);
+    }
+    if chunk_start < lf_clean.len() {
+        scan_chunk(chunk_start, lf_clean.len());
+    }
+
     accepted
 }
 
@@ -2545,7 +2549,11 @@ mod tests {
         );
 
         // Split prefixes, trailing-LF/punct quoted values, DB passwords with trailing dashes,
-        // and multi-line secrets followed by markdown bullets must all redact cleanly & idempotently.
+        // glued marker spoofs, and multi-line secrets adjacent to handled spans/markers must all
+        // redact cleanly & idempotently without corrupting standalone markers.
+        let aws_full = format!("{aws_left}{aws_right}");
+        let quoted_env_then_aws = format!("API_KEY=\"mySecret99\n\"\n{aws_full}\"");
+        let single_quoted_env_then_aws = format!("API_KEY='mySecret99\n'{aws_full}'");
         let anth_left = ["sk-", "ant-", "api03-abcd"].concat();
         let anth_split_bullet = format!("{anth_left}\nefghijklmnop\n- done");
         for (input, expected, forbidden) in [
@@ -2629,6 +2637,88 @@ mod tests {
                 ),
                 "efghijklmnop",
             ),
+            (
+                quoted_env_then_aws.as_str(),
+                format!(
+                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"\n[REDACTED:aws_key:{}]\"",
+                    sha256_prefix4(b"mySecret99"),
+                    sha256_prefix4(aws_full.as_bytes())
+                ),
+                "mySecret99",
+            ),
+            (
+                single_quoted_env_then_aws.as_str(),
+                format!(
+                    "API_KEY='[REDACTED:env_secret:{}]\n'[REDACTED:aws_key:{}]'",
+                    sha256_prefix4(b"mySecret99"),
+                    sha256_prefix4(aws_full.as_bytes())
+                ),
+                "mySecret99",
+            ),
+            (
+                "API_KEY=\"\nabc\n----\"",
+                format!(
+                    "API_KEY=\"\n[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"abc\n----")
+                ),
+                "\nabc",
+            ),
+            (
+                "PASSWORD='\nxy\n----'",
+                format!(
+                    "PASSWORD='\n[REDACTED:env_secret:{}]\n'",
+                    sha256_prefix4(b"xy\n----")
+                ),
+                "\nxy",
+            ),
+            (
+                "API_KEY=\"\tabc\n----\"",
+                format!(
+                    "API_KEY=\"\t[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"abc\n----")
+                ),
+                "\tabc",
+            ),
+            (
+                "TOKEN=\"\nabc\n####\"",
+                format!(
+                    "TOKEN=\"\n[REDACTED:env_secret:{}]\n\"",
+                    sha256_prefix4(b"abc\n####")
+                ),
+                "\nabc",
+            ),
+            (
+                "postgres://admin:super\n[REDACTED:a:0000]Secret99@db.local/app",
+                format!(
+                    "postgres://admin:[REDACTED:db_password:{}]\n@db.local/app",
+                    sha256_prefix4(b"super\n[REDACTED:a:0000]Secret99")
+                ),
+                "Secret99",
+            ),
+            (
+                "API_KEY=ab\n[REDACTED:a:0000]Secret99",
+                format!(
+                    "API_KEY=[REDACTED:env_secret:{}]\n",
+                    sha256_prefix4(b"ab\n[REDACTED:a:0000]Secret99")
+                ),
+                "Secret99",
+            ),
+            (
+                "API_KEY=ab\n[REDACTED:a:0000]]",
+                format!(
+                    "API_KEY=[REDACTED:env_secret:{}]\n",
+                    sha256_prefix4(b"ab\n[REDACTED:a:0000]]")
+                ),
+                "=ab",
+            ),
+            (
+                "API_KEY=ab\ncdSecret99\n[REDACTED:aws_key:abcd]",
+                format!(
+                    "API_KEY=[REDACTED:env_secret:{}]\n\n[REDACTED:aws_key:abcd]",
+                    sha256_prefix4(b"ab\ncdSecret99")
+                ),
+                "cdSecret99",
+            ),
         ] {
             let out = redactor.redact_and_sanitize_preserving_lf(input);
             assert_eq!(out.as_ref(), expected, "input: {input:?}");
@@ -2642,6 +2732,20 @@ mod tests {
                 redactor.redact_and_sanitize_preserving_lf(&out).as_ref(),
                 out.as_ref(),
                 "not idempotent for {input:?}"
+            );
+        }
+
+        for unchanged in [
+            "API_KEY=dev\n[REDACTED:env_secret:abcd]",
+            "Authorization: Bearer 1234567\n[REDACTED:aws_key:abcd]",
+            "API_KEY=\"[REDACTED:env_secret:abcd]\n\t \"",
+        ] {
+            assert_eq!(
+                redactor
+                    .redact_and_sanitize_preserving_lf(unchanged)
+                    .as_ref(),
+                unchanged,
+                "standalone marker must stay intact on pass 1: {unchanged:?}"
             );
         }
 

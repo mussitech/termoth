@@ -726,6 +726,30 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
             "mySecretPass99",
             "env_secret",
         ),
+        (
+            &["env", "API_KEY=\"", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+        (
+            &["env", "API_KEY='", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+        (
+            &["env", "API_KEY= '", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+        (
+            &["env", "API_KEY", "", "=", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
     ] {
         let cross_arg_json = serde_json::json!({
             "hook_event_name": "PermissionRequest",

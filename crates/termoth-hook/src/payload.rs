@@ -314,10 +314,7 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = input.floor_char_boundary(max_bytes);
     input.get(..end).unwrap_or_default().to_owned()
 }
 
@@ -692,10 +689,7 @@ fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }
-    let mut start = input.len() - max_bytes;
-    while start < input.len() && !input.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = input.ceil_char_boundary(input.len() - max_bytes);
     input.get(start..).unwrap_or_default()
 }
 
@@ -708,18 +702,23 @@ fn probe_cross_arg_secret_kind(
     const MAX_PREFIX_TAIL: usize = 128;
 
     let prev = prev_window.last()?;
-    let prev_trimmed = prev.trim_end();
+    let prev_tail = prev.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
 
-    if let Some(before_eq_in_arg) = prev_trimmed.strip_suffix('=')
+    if let Some(before_eq_in_arg) = prev_tail.strip_suffix('=')
         && arg_len >= 4
     {
         let lhs = before_eq_in_arg.trim_end();
         let lhs_slice = if lhs.is_empty() {
             prev_window
-                .len()
-                .checked_sub(2)
-                .and_then(|i| prev_window.get(i))
-                .map_or("", |s| s.trim_end())
+                .get(..prev_window.len().saturating_sub(1))
+                .and_then(|earlier| {
+                    earlier
+                        .iter()
+                        .rev()
+                        .map(|s| s.trim_end())
+                        .find(|s| !s.is_empty())
+                })
+                .unwrap_or("")
         } else {
             lhs
         };
@@ -741,11 +740,9 @@ fn probe_cross_arg_secret_kind(
         }
     }
 
-    let bearer_tail =
-        prev_trimmed.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
-    if bearer_tail.len() >= 6
-        && bearer_tail
-            .get(bearer_tail.len() - 6..)
+    if prev_tail.len() >= 6
+        && prev_tail
+            .get(prev_tail.len() - 6..)
             .is_some_and(|tail| tail.eq_ignore_ascii_case("bearer"))
         && arg_len >= 8
     {
@@ -755,7 +752,7 @@ fn probe_cross_arg_secret_kind(
                 probe.push(' ');
             }
             let trimmed = if i + 1 == prev_window.len() {
-                bearer_tail
+                prev_tail
             } else {
                 item.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             };
