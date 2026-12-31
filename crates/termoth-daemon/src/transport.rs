@@ -520,6 +520,73 @@ pub(crate) async fn connect_stream(
     Ok(stream)
 }
 
+/// Owner-verified local IPC stream connected to `termothd` over a Unix domain socket or Windows
+/// named pipe.
+pub struct IpcStream(LocalSocketStream);
+
+impl fmt::Debug for IpcStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcStream").finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for IpcStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IpcStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+/// Owner-only local IPC listener enforcing `0o600` in `0o700` on Unix and a protected
+/// current-user-SID DACL on Windows, verifying peer identity on every accepted stream.
+#[derive(Debug)]
+pub struct IpcListener(BoundListener);
+
+impl IpcListener {
+    /// Binds an owner-only local IPC listener at `endpoint`.
+    pub async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
+        BoundListener::bind(endpoint).await.map(Self)
+    }
+
+    /// Returns the bound local IPC endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        self.0.endpoint()
+    }
+
+    /// Accepts the next owner-verified client connection.
+    pub async fn accept(&self) -> io::Result<IpcStream> {
+        self.0.accept().await.map(IpcStream)
+    }
+}
+
+/// Connects to an owner-only local IPC endpoint after verifying endpoint permissions and peer
+/// identity (`geteuid` on Unix, current-user-SID owner/DACL on Windows).
+pub async fn connect_endpoint(endpoint: &IpcEndpoint) -> Result<IpcStream, DaemonError> {
+    connect_stream(endpoint).await.map(IpcStream)
+}
+
 #[cfg(unix)]
 fn verify_unix_peer_uid(stream: &LocalSocketStream) -> io::Result<()> {
     let expected_uid = crate::sys::effective_uid();

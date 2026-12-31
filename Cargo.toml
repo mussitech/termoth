@@ -12,6 +12,7 @@ members = [
     "crates/termoth-monitor",
     "crates/termoth-daemon",
     "crates/termoth-cli",
+    "crates/termoth-hook",
     "crates/termoth-ui",
     "crates/termoth-app",
 ]
