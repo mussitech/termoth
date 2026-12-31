@@ -40,7 +40,12 @@ allow = [
 ]
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
-exceptions = []
+exceptions = [
+    # Build-time C header generator pulled by gpui_platform_apple on macOS.
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    # Transitive option helper pulled by dirs-sys -> dirs -> zed-font-kit on macOS/Linux.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+]
 
 [licenses.private]
 ignore = false

@@ -9,6 +9,7 @@ members = [
     "crates/termoth-store",
     "crates/termoth-pty",
     "crates/termoth-git",
+    "crates/termoth-ui",
 ]
 resolver = "3"
 
@@ -50,3 +51,6 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "status", "blob-diff"] }
 notify = "9.0.1"
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+harfrust = "0.16.2"

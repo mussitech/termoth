@@ -1,0 +1,23 @@
+[package]
+name = "termoth-ui"
+description = "GPUI theme, bundled fonts, split-tree layout, and thin terminal viewport mirror for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+harfrust.workspace = true
+serde.workspace = true
+termoth-protocol = { path = "../termoth-protocol" }
+termoth-theme = { path = "../termoth-theme" }
+termoth-vt = { path = "../termoth-vt" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

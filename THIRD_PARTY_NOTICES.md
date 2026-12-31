@@ -10,13 +10,15 @@ Termoth builds upon the following open-source projects and typefaces. All respec
 
 ## `Figtree`
 
-- **License:** SIL Open Font License 1.1 (OFL-1.1)
+- **License:** SIL Open Font License 1.1 (OFL-1.1) — full text in [`assets/fonts/figtree/OFL.txt`](./assets/fonts/figtree/OFL.txt)
+- **Version:** `v2.0.3` (bundled static TTF weights: Regular, Medium, SemiBold, Bold)
 - **Upstream:** <https://github.com/erikdkennedy/figtree>
 - **Role in Termoth:** Primary UI sans-serif typeface for chrome, tabs, sidebar, dialogs, and status text.
 
 ## `JetBrains Mono`
 
-- **License:** SIL Open Font License 1.1 (OFL-1.1)
+- **License:** SIL Open Font License 1.1 (OFL-1.1) — full text in [`assets/fonts/jetbrains-mono/OFL.txt`](./assets/fonts/jetbrains-mono/OFL.txt)
+- **Version:** `v2.304` (bundled static TTF weights: Regular, Medium, SemiBold, Bold)
 - **Upstream:** <https://github.com/JetBrains/JetBrainsMono>
 - **Role in Termoth:** Monospace typeface for the terminal grid, keyboard shortcuts, hashes, timestamps, and tabular metrics.
 

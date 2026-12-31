@@ -13,6 +13,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
 - `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-git`: Pure-Rust git status, worktree health, bounded redacted unified diff, and coalesced filesystem watcher. `#![forbid(unsafe_code)]`.
+- `crates/termoth-ui`: GPUI theme conversion, bundled static desktop fonts (`Figtree` + `JetBrains Mono`), binary split-tree workspace layout, and thin terminal viewport mirror with bounded Kitty image cache and 0-RTT local key encoding. `#![forbid(unsafe_code)]`.
 - `xtask`: Workspace build/check automation.
 
 Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.
