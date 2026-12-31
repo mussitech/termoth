@@ -28,8 +28,8 @@ pub mod theme;
 pub mod viewport;
 
 pub use canvas::{
-    DEFAULT_TERMINAL_FONT_SIZE, TerminalCanvas, TerminalCanvasEvent, TerminalGridElement,
-    TerminalGridPrepaintState,
+    DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES, TerminalCanvas, TerminalCanvasEvent,
+    TerminalGridElement, TerminalGridPrepaintState,
 };
 pub use fonts::{
     BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY, ShapedGlyph,
@@ -42,9 +42,10 @@ pub use layout::{
     SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
 pub use selection::{
-    GridPoint, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES, MAX_SEARCH_MATCHES,
-    MAX_SELECTION_EXTRACT_BYTES, SearchMatch, SelectionMode, TerminalSelection, ViewportSearch,
-    encode_paste_bytes, hyperlink_at, sanitize_hyperlink_uri,
+    GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
+    MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SELECTION_EXTRACT_BYTES, SearchMatch,
+    SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, hyperlink_at,
+    sanitize_hyperlink_uri,
 };
 pub use theme::{
     TOP_RIM_CHROME_ALPHA, TOP_RIM_OVERLAY_ALPHA, TermothTheme, ThemeCursorPresentation,

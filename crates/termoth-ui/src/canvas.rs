@@ -16,7 +16,7 @@ use gpui::{
 };
 use smallvec::smallvec;
 use termoth_protocol::{PaneId, PaneStatus, TerminalSize};
-use termoth_theme::CursorState;
+use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
     KeyEventInput, KeyModeState, KeyMods, KittyPlacement, RenderFrameDelta,
@@ -25,8 +25,8 @@ use termoth_vt::{
 
 use crate::fonts::mono_font;
 use crate::selection::{
-    GridPoint, SearchMatch, SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes,
-    hyperlink_at, sanitize_hyperlink_uri,
+    GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
+    ViewportSearch, char_cell_width, encode_paste_bytes, hyperlink_at, hyperlink_matches_sanitized,
 };
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
@@ -34,12 +34,15 @@ use crate::viewport::{
     ViewportError,
 };
 
-/// Default monospace terminal font size in logical pixels (`13.0px` per design spec).
-pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.0;
+/// Default monospace terminal font size in logical pixels (`14.0px` per design spec).
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = Typography::DEFAULT.terminal_default.size_px;
 
+/// Maximum UTF-8 byte length retained for active IME preedit composition text.
+pub const MAX_IME_MARKED_BYTES: usize = 4096;
+
+const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = Typography::DEFAULT.terminal_default.line_height_px;
 const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
 const MAX_TERMINAL_FONT_SIZE: f32 = 48.0;
-const TERMINAL_LINE_HEIGHT_FACTOR: f32 = 1.45;
 
 const GRID_PAD_LEFT: f32 = 8.0;
 const GRID_PAD_RIGHT: f32 = 6.0;
@@ -48,6 +51,13 @@ const GRID_PAD_BOTTOM: f32 = 4.0;
 const RAIL_LEFT_INSET: f32 = 2.0;
 
 const MAX_SCROLL_LINES_PER_EVENT: i32 = 256;
+const MAX_SCROLL_LINES_F32: f32 = MAX_SCROLL_LINES_PER_EVENT as f32;
+
+fn terminal_line_height(font_size: f32) -> f32 {
+    (font_size * DEFAULT_TERMINAL_LINE_HEIGHT / DEFAULT_TERMINAL_FONT_SIZE)
+        .round()
+        .max(1.0)
+}
 
 /// Events emitted by [`TerminalCanvas`] for the desktop shell and daemon bridge.
 #[derive(Clone, PartialEq, Eq)]
@@ -72,11 +82,20 @@ impl fmt::Debug for TerminalCanvasEvent {
                 .field("bytes_len", &bytes.len())
                 .finish(),
             Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
-            Self::OpenHyperlink(uri) => f.debug_tuple("OpenHyperlink").field(uri).finish(),
+            Self::OpenHyperlink(uri) => f
+                .debug_struct("OpenHyperlink")
+                .field("uri_len", &uri.len())
+                .finish(),
             Self::Focused(pane_id) => f.debug_tuple("Focused").field(pane_id).finish(),
             Self::ScrollLines(lines) => f.debug_tuple("ScrollLines").field(lines).finish(),
         }
     }
+}
+
+struct CachedGpuImage {
+    generation: u64,
+    image: Arc<RenderImage>,
+    uploaded: bool,
 }
 
 /// Interactive 120Hz GPUI terminal canvas backed by a thin [`TerminalViewport`] mirror.
@@ -94,7 +113,7 @@ pub struct TerminalCanvas {
     ime_marked_text: Option<String>,
     ime_selected_utf16: Option<Range<usize>>,
     font_size: f32,
-    kitty_gpu_cache: BTreeMap<u32, (u64, Arc<RenderImage>)>,
+    kitty_gpu_cache: BTreeMap<u32, CachedGpuImage>,
     pending_drop_images: Vec<Arc<RenderImage>>,
     last_reported_size: Option<TerminalSize>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -141,7 +160,7 @@ impl TerminalCanvas {
         cx: &mut Context<Self>,
     ) -> Result<Self, ViewportError> {
         let viewport = TerminalViewport::new(cols, rows)?;
-        let default_line_h = (DEFAULT_TERMINAL_FONT_SIZE * TERMINAL_LINE_HEIGHT_FACTOR).round();
+        let default_line_h = terminal_line_height(DEFAULT_TERMINAL_FONT_SIZE);
         let default_cell_w = (DEFAULT_TERMINAL_FONT_SIZE * 0.6).max(1.0);
         Ok(Self {
             pane_id,
@@ -293,12 +312,17 @@ impl TerminalCanvas {
 
     /// Clears any active text selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        if self.selection.take().is_some() {
-            self.selection_dragging = false;
-            self.drag_anchor = None;
-            self.drag_anchor_word_span = None;
+        if self.clear_selection_state() {
             cx.notify();
         }
+    }
+
+    fn clear_selection_state(&mut self) -> bool {
+        let had_selection = self.selection.take().is_some();
+        self.selection_dragging = false;
+        self.drag_anchor = None;
+        self.drag_anchor_word_span = None;
+        had_selection
     }
 
     /// Copies the currently selected terminal text to the system clipboard.
@@ -317,12 +341,12 @@ impl TerminalCanvas {
     }
 
     /// Sends pasted text to the pane PTY, wrapping in bracketed paste
-    /// (`\x1b[200~...\x1b[201~`) and stripping embedded escape terminators when
-    /// bracketed paste mode is enabled.
+    /// (`\x1b[200~...\x1b[201~`) and stripping ESC, C1 CSI, and NUL bytes in a single
+    /// linear pass when bracketed paste mode is enabled.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
-            self.selection = None;
+            self.clear_selection_state();
             cx.emit(TerminalCanvasEvent::Input(bytes));
             cx.notify();
         }
@@ -350,12 +374,31 @@ impl TerminalCanvas {
 
     /// Evicts all cached Kitty RGBA and GPU [`RenderImage`] textures for hidden panes.
     ///
-    /// Any previously uploaded GPU images are queued for [`Window::drop_image`] on next paint.
+    /// Only previously uploaded GPU images are queued for [`Window::drop_image`] on the next
+    /// paint; un-uploaded entries are dropped immediately. Prefer
+    /// [`Self::evict_images_with_window`] when a [`Window`] handle is available so GPU textures
+    /// are released immediately without waiting for another paint pass.
     pub fn evict_images(&mut self, cx: &mut Context<Self>) {
         self.viewport.evict_all_images();
-        let drained = core::mem::take(&mut self.kitty_gpu_cache);
-        for (_, (_, image)) in drained {
-            self.pending_drop_images.push(image);
+        for entry in core::mem::take(&mut self.kitty_gpu_cache).into_values() {
+            if entry.uploaded {
+                self.pending_drop_images.push(entry.image);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Evicts all cached Kitty RGBA and GPU [`RenderImage`] textures and immediately drops
+    /// uploaded GPU textures from `window` so hidden panes retain zero VRAM.
+    pub fn evict_images_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewport.evict_all_images();
+        for pending in core::mem::take(&mut self.pending_drop_images) {
+            let _ = window.drop_image(pending);
+        }
+        for entry in core::mem::take(&mut self.kitty_gpu_cache).into_values() {
+            if entry.uploaded {
+                let _ = window.drop_image(entry.image);
+            }
         }
         cx.notify();
     }
@@ -371,32 +414,30 @@ impl TerminalCanvas {
             || self.viewport.rows() != prev_rows
             || self.viewport.alt_screen() != prev_alt
         {
-            self.selection = None;
-            self.selection_dragging = false;
-            self.drag_anchor = None;
-            self.drag_anchor_word_span = None;
+            self.clear_selection_state();
             self.hovered_hyperlink = None;
         }
         if !self.search.query().is_empty() {
             self.search.recompute(&self.viewport);
         }
-        self.sync_kitty_gpu_cache();
     }
 
     fn sync_kitty_gpu_cache(&mut self) {
         let stale_ids: Vec<u32> = self
             .kitty_gpu_cache
             .iter()
-            .filter_map(|(&image_id, &(cached_gen, _))| {
+            .filter_map(|(&image_id, entry)| {
                 let live = self.viewport.cached_kitty_image(image_id);
-                let stale = live.is_none_or(|img| img.generation != cached_gen);
+                let stale = live.is_none_or(|img| img.generation != entry.generation);
                 stale.then_some(image_id)
             })
             .collect();
 
         for id in stale_ids {
-            if let Some((_, old_img)) = self.kitty_gpu_cache.remove(&id) {
-                self.pending_drop_images.push(old_img);
+            if let Some(old) = self.kitty_gpu_cache.remove(&id)
+                && old.uploaded
+            {
+                self.pending_drop_images.push(old.image);
             }
         }
 
@@ -407,16 +448,30 @@ impl TerminalCanvas {
             let already_current = self
                 .kitty_gpu_cache
                 .get(&cached.image_id)
-                .is_some_and(|&(cached_gen, _)| cached_gen == cached.generation);
+                .is_some_and(|entry| entry.generation == cached.generation);
             if already_current {
                 continue;
             }
             if let Some(render_image) = cached_kitty_to_render_image(cached)
-                && let Some((_, old_img)) = self
-                    .kitty_gpu_cache
-                    .insert(cached.image_id, (cached.generation, render_image))
+                && let Some(old) = self.kitty_gpu_cache.insert(
+                    cached.image_id,
+                    CachedGpuImage {
+                        generation: cached.generation,
+                        image: render_image,
+                        uploaded: false,
+                    },
+                )
+                && old.uploaded
             {
-                self.pending_drop_images.push(old_img);
+                self.pending_drop_images.push(old.image);
+            }
+        }
+    }
+
+    fn mark_kitty_images_uploaded(&mut self, image_ids: &[u32]) {
+        for image_id in image_ids {
+            if let Some(entry) = self.kitty_gpu_cache.get_mut(image_id) {
+                entry.uploaded = true;
             }
         }
     }
@@ -459,12 +514,23 @@ impl TerminalCanvas {
         let bounds = self.last_bounds?;
         let cell_w = self.last_cell_size.width.as_f32();
         let cell_h = self.last_cell_size.height.as_f32();
-        if cell_w < 1.0 || cell_h < 1.0 {
+        let pos_x = position.x.as_f32();
+        let pos_y = position.y.as_f32();
+        if !cell_w.is_finite()
+            || !cell_h.is_finite()
+            || !pos_x.is_finite()
+            || !pos_y.is_finite()
+            || cell_w < 1.0
+            || cell_h < 1.0
+        {
             return None;
         }
 
-        let rel_x = (position.x.as_f32() - (bounds.origin.x.as_f32() + GRID_PAD_LEFT)).max(0.0);
-        let rel_y = (position.y.as_f32() - (bounds.origin.y.as_f32() + GRID_PAD_TOP)).max(0.0);
+        let rel_x = (pos_x - (bounds.origin.x.as_f32() + GRID_PAD_LEFT)).max(0.0);
+        let rel_y = (pos_y - (bounds.origin.y.as_f32() + GRID_PAD_TOP)).max(0.0);
+        if !rel_x.is_finite() || !rel_y.is_finite() {
+            return None;
+        }
 
         let max_col = self.viewport.cols().saturating_sub(1);
         let max_row = self.viewport.rows().saturating_sub(1);
@@ -479,6 +545,12 @@ impl TerminalCanvas {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Defer to the OS input method during active IME composition or dead-key sequences
+        // without encoding premature keystrokes or blocking propagation.
+        if self.ime_marked_text.is_some() {
+            return;
+        }
+
         // Never swallow app-level Cmd/Super shortcuts (e.g. Cmd+T/W/D/K/F/B/C/V on macOS).
         if event.keystroke.modifiers.platform {
             return;
@@ -511,8 +583,7 @@ impl TerminalCanvas {
         };
 
         if !bytes.is_empty() {
-            self.selection = None;
-            self.selection_dragging = false;
+            self.clear_selection_state();
             cx.emit(TerminalCanvasEvent::Input(bytes));
             cx.stop_propagation();
             cx.notify();
@@ -667,15 +738,30 @@ impl TerminalCanvas {
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let lines = match event.delta {
             ScrollDelta::Lines(delta) => {
+                if !delta.y.is_finite() {
+                    return;
+                }
                 self.scroll_pixel_remainder = 0.0;
-                delta.y.round() as i32
+                delta
+                    .y
+                    .round()
+                    .clamp(-MAX_SCROLL_LINES_F32, MAX_SCROLL_LINES_F32) as i32
             }
             ScrollDelta::Pixels(delta) => {
-                let line_h = self.last_cell_size.height.as_f32().max(1.0);
-                self.scroll_pixel_remainder += delta.y.as_f32();
-                let whole = (self.scroll_pixel_remainder / line_h).trunc();
-                self.scroll_pixel_remainder -= whole * line_h;
-                whole as i32
+                let delta_y = delta.y.as_f32();
+                let line_h = self.last_cell_size.height.as_f32();
+                if !delta_y.is_finite() || !line_h.is_finite() || line_h < 1.0 {
+                    return;
+                }
+                let next_remainder = self.scroll_pixel_remainder + delta_y;
+                if !next_remainder.is_finite() {
+                    self.scroll_pixel_remainder = 0.0;
+                    return;
+                }
+                let whole = (next_remainder / line_h).trunc();
+                let residual = next_remainder - whole * line_h;
+                self.scroll_pixel_remainder = if residual.is_finite() { residual } else { 0.0 };
+                whole.clamp(-MAX_SCROLL_LINES_F32, MAX_SCROLL_LINES_F32) as i32
             }
         };
 
@@ -691,10 +777,15 @@ impl TerminalCanvas {
         let clamped_start = range_utf16.start.min(total_utf16);
         let clamped_end = range_utf16.end.min(total_utf16).max(clamped_start);
 
-        let start_byte = utf16_offset_to_utf8(marked, clamped_start);
-        let end_byte = utf16_offset_to_utf8(marked, clamped_end);
-        let slice = marked.get(start_byte..end_byte).unwrap_or("");
-        (clamped_start..clamped_end, slice)
+        let (aligned_start, start_byte) = utf16_floor_boundary(marked, clamped_start);
+        if clamped_start == clamped_end {
+            return (aligned_start..aligned_start, "");
+        }
+        let (aligned_end, end_byte) = utf16_ceil_boundary(marked, clamped_end);
+        match marked.get(start_byte..end_byte) {
+            Some(slice) => (aligned_start..aligned_end, slice),
+            None => (aligned_start..aligned_start, ""),
+        }
     }
 }
 
@@ -768,8 +859,7 @@ impl EntityInputHandler for TerminalCanvas {
         self.ime_marked_text = None;
         self.ime_selected_utf16 = None;
         if !text.is_empty() {
-            self.selection = None;
-            self.selection_dragging = false;
+            self.clear_selection_state();
             cx.emit(TerminalCanvasEvent::Input(text.as_bytes().to_vec()));
         }
         window.notify_text_input_changed(&self.focus_handle);
@@ -784,12 +874,18 @@ impl EntityInputHandler for TerminalCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if new_text.is_empty() {
+        let bounded = if new_text.len() > MAX_IME_MARKED_BYTES {
+            let cut = new_text.floor_char_boundary(MAX_IME_MARKED_BYTES);
+            new_text.get(..cut).unwrap_or("")
+        } else {
+            new_text
+        };
+        if bounded.is_empty() {
             self.ime_marked_text = None;
             self.ime_selected_utf16 = None;
         } else {
-            let len_utf16 = new_text.encode_utf16().count();
-            self.ime_marked_text = Some(new_text.to_owned());
+            let len_utf16 = bounded.encode_utf16().count();
+            self.ime_marked_text = Some(bounded.to_owned());
             self.ime_selected_utf16 = Some(new_selected_range.map_or(len_utf16..len_utf16, |r| {
                 let start = r.start.min(len_utf16);
                 let end = r.end.min(len_utf16).max(start);
@@ -810,8 +906,13 @@ impl EntityInputHandler for TerminalCanvas {
         let cell_w = self.last_cell_size.width;
         let cell_h = self.last_cell_size.height;
         let cursor = self.viewport.cursor();
+        let cursor_col = if cursor.wide_tail {
+            cursor.col.saturating_sub(1)
+        } else {
+            cursor.col
+        };
         let x =
-            element_bounds.origin.x + px(GRID_PAD_LEFT + f32::from(cursor.col) * cell_w.as_f32());
+            element_bounds.origin.x + px(GRID_PAD_LEFT + f32::from(cursor_col) * cell_w.as_f32());
         let y =
             element_bounds.origin.y + px(GRID_PAD_TOP + f32::from(cursor.row) * cell_h.as_f32());
         let width_cells = self
@@ -899,6 +1000,7 @@ struct PaintPreparation {
 }
 
 struct PaintedImageCall {
+    image_id: u32,
     bounds: Bounds<Pixels>,
     image_bounds: Bounds<Pixels>,
     image: Arc<RenderImage>,
@@ -969,9 +1071,7 @@ impl Element for TerminalGridElement {
             .ok()
             .filter(|w| w.as_f32().is_finite() && w.as_f32() >= 1.0)
             .unwrap_or_else(|| px((font_size_f32 * 0.6).max(1.0)));
-        let line_height = px((font_size_f32 * TERMINAL_LINE_HEIGHT_FACTOR)
-            .round()
-            .max(1.0));
+        let line_height = px(terminal_line_height(font_size_f32));
 
         TerminalGridPrepaintState {
             hitbox,
@@ -1025,6 +1125,7 @@ impl Element for TerminalGridElement {
         };
         let theme = &prepaint.theme;
 
+        let mut painted_image_ids: Vec<u32> = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // Pass 1: Background, rails, coalesced cell BGs, highlights, BelowBackground/BelowText
             // Kitty images, and line shaping under a single zero-copy read borrow of `TerminalCanvas`.
@@ -1044,6 +1145,7 @@ impl Element for TerminalGridElement {
                     ImageLayer::BelowBackground,
                     metrics,
                     window,
+                    &mut painted_image_ids,
                 );
 
                 // 3. Subtle 2px left-rail OSC 133 command block indicators (main screen only).
@@ -1082,6 +1184,7 @@ impl Element for TerminalGridElement {
                     ImageLayer::BelowText,
                     metrics,
                     window,
+                    &mut painted_image_ids,
                 );
 
                 // 8. Shape visible monospace text runs (stripping any `\n` before GPUI shape_line).
@@ -1132,14 +1235,19 @@ impl Element for TerminalGridElement {
 
             // 9. Paint Kitty images above text.
             for call in above_text_images {
-                let _ = window.paint_image(
-                    call.bounds,
-                    call.image_bounds,
-                    Corners::default(),
-                    call.image,
-                    0,
-                    false,
-                );
+                if window
+                    .paint_image(
+                        call.bounds,
+                        call.image_bounds,
+                        Corners::default(),
+                        call.image,
+                        0,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    painted_image_ids.push(call.image_id);
+                }
             }
 
             // 10. Paint 4-state Termoth identity cursor.
@@ -1167,19 +1275,33 @@ impl Element for TerminalGridElement {
                 );
             }
         });
+
+        if !painted_image_ids.is_empty() {
+            self.canvas.update(cx, |canvas, _cx| {
+                canvas.mark_kitty_images_uploaded(&painted_image_ids);
+            });
+        }
     }
 }
 
 fn compute_terminal_size(bounds: Bounds<Pixels>, cell_size: Size<Pixels>) -> Option<TerminalSize> {
     let cell_w = cell_size.width.as_f32();
     let cell_h = cell_size.height.as_f32();
-    if !cell_w.is_finite() || !cell_h.is_finite() || cell_w < 1.0 || cell_h < 1.0 {
+    let raw_w = bounds.size.width.as_f32();
+    let raw_h = bounds.size.height.as_f32();
+    if !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || !raw_w.is_finite()
+        || !raw_h.is_finite()
+        || cell_w < 1.0
+        || cell_h < 1.0
+    {
         return None;
     }
 
-    let grid_w = (bounds.size.width.as_f32() - GRID_PAD_LEFT - GRID_PAD_RIGHT).max(0.0);
-    let grid_h = (bounds.size.height.as_f32() - GRID_PAD_TOP - GRID_PAD_BOTTOM).max(0.0);
-    if grid_w < cell_w || grid_h < cell_h {
+    let grid_w = (raw_w - GRID_PAD_LEFT - GRID_PAD_RIGHT).max(0.0);
+    let grid_h = (raw_h - GRID_PAD_TOP - GRID_PAD_BOTTOM).max(0.0);
+    if !grid_w.is_finite() || !grid_h.is_finite() || grid_w < cell_w || grid_h < cell_h {
         return None;
     }
 
@@ -1207,7 +1329,7 @@ fn cached_kitty_to_render_image(cached: &CachedKittyImage) -> Option<Arc<RenderI
 
     // GPUI RenderImage expects BGRA pixel layout rather than RGBA.
     let mut bgra = cached.rgba_pixels.clone();
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 
@@ -1218,10 +1340,11 @@ fn cached_kitty_to_render_image(cached: &CachedKittyImage) -> Option<Arc<RenderI
 
 fn compute_kitty_call(
     placement: &KittyPlacement,
-    cache: &BTreeMap<u32, (u64, Arc<RenderImage>)>,
+    cache: &BTreeMap<u32, CachedGpuImage>,
     metrics: GridPaintMetrics,
 ) -> Option<PaintedImageCall> {
-    let (_, image) = cache.get(&placement.image_id)?;
+    let entry = cache.get(&placement.image_id)?;
+    let image = &entry.image;
     let dest_x = metrics.grid_origin.x
         + px(placement.viewport_col as f32 * metrics.cell_w.as_f32()
             + placement.cell_offset_x as f32);
@@ -1247,7 +1370,17 @@ fn compute_kitty_call(
         (px(img_w as f32), px(img_h as f32))
     };
 
-    if dest_w.as_f32() <= 0.0 || dest_h.as_f32() <= 0.0 {
+    let dest_x_f = dest_x.as_f32();
+    let dest_y_f = dest_y.as_f32();
+    let dest_w_f = dest_w.as_f32();
+    let dest_h_f = dest_h.as_f32();
+    if !dest_x_f.is_finite()
+        || !dest_y_f.is_finite()
+        || !dest_w_f.is_finite()
+        || !dest_h_f.is_finite()
+        || dest_w_f <= 0.0
+        || dest_h_f <= 0.0
+    {
         return None;
     }
 
@@ -1266,8 +1399,11 @@ fn compute_kitty_call(
             || placement.source_width < img_w
             || placement.source_height < img_h)
     {
-        let scale_x = dest_w.as_f32() / placement.source_width as f32;
-        let scale_y = dest_h.as_f32() / placement.source_height as f32;
+        let scale_x = dest_w_f / placement.source_width as f32;
+        let scale_y = dest_h_f / placement.source_height as f32;
+        if !scale_x.is_finite() || !scale_y.is_finite() {
+            return None;
+        }
         Bounds::new(
             point(
                 dest_x - px(placement.source_x as f32 * scale_x),
@@ -1280,6 +1416,7 @@ fn compute_kitty_call(
     };
 
     Some(PaintedImageCall {
+        image_id: placement.image_id,
         bounds: clip_bounds,
         image_bounds,
         image: Arc::clone(image),
@@ -1288,31 +1425,36 @@ fn compute_kitty_call(
 
 fn paint_kitty_layer(
     placements: &[KittyPlacement],
-    cache: &BTreeMap<u32, (u64, Arc<RenderImage>)>,
+    cache: &BTreeMap<u32, CachedGpuImage>,
     layer: ImageLayer,
     metrics: GridPaintMetrics,
     window: &mut Window,
+    painted_image_ids: &mut Vec<u32>,
 ) {
     for placement in placements {
         if placement.layer != layer {
             continue;
         }
-        if let Some(call) = compute_kitty_call(placement, cache, metrics) {
-            let _ = window.paint_image(
-                call.bounds,
-                call.image_bounds,
-                Corners::default(),
-                call.image,
-                0,
-                false,
-            );
+        if let Some(call) = compute_kitty_call(placement, cache, metrics)
+            && window
+                .paint_image(
+                    call.bounds,
+                    call.image_bounds,
+                    Corners::default(),
+                    call.image,
+                    0,
+                    false,
+                )
+                .is_ok()
+        {
+            painted_image_ids.push(call.image_id);
         }
     }
 }
 
 fn collect_kitty_layer(
     placements: &[KittyPlacement],
-    cache: &BTreeMap<u32, (u64, Arc<RenderImage>)>,
+    cache: &BTreeMap<u32, CachedGpuImage>,
     layer: ImageLayer,
     metrics: GridPaintMetrics,
     out: &mut Vec<PaintedImageCall>,
@@ -1622,8 +1764,7 @@ fn shape_visible_rows(
             let is_hovered_link = hovered_hyperlink.is_some_and(|hovered| {
                 run.hyperlink
                     .as_deref()
-                    .and_then(sanitize_hyperlink_uri)
-                    .is_some_and(|uri| uri == hovered)
+                    .is_some_and(|raw| hyperlink_matches_sanitized(raw, hovered))
             });
 
             let underline = if run.style.underline != VtUnderlineStyle::None {
@@ -1716,9 +1857,19 @@ fn build_cursor_plan(
 
     let cursor_state = pane_status_to_cursor_state(pane_status);
     let presentation = theme.cursor_presentation(cursor_state);
-    let x = metrics.grid_origin.x + px(f32::from(cursor.col) * metrics.cell_w.as_f32());
+    let anchor_col = if cursor.wide_tail {
+        cursor.col.saturating_sub(1)
+    } else {
+        cursor.col
+    };
+    let cell_glyph = cell_char_at(viewport, cursor.row, anchor_col);
+    let is_wide_cursor = cursor.wide_tail
+        || cell_glyph
+            .as_ref()
+            .is_some_and(|(_, cell_width, _)| *cell_width >= 2);
+    let x = metrics.grid_origin.x + px(f32::from(anchor_col) * metrics.cell_w.as_f32());
     let y = metrics.grid_origin.y + px(f32::from(cursor.row) * metrics.line_h.as_f32());
-    let width = if cursor.wide_tail {
+    let width = if is_wide_cursor {
         metrics.cell_w * 2.0
     } else {
         metrics.cell_w
@@ -1727,7 +1878,7 @@ fn build_cursor_plan(
     let hollow = !is_focused || cursor.shape == VtCursorStyle::BlockHollow;
 
     let under_glyph = if !hollow && cursor.shape == VtCursorStyle::Block {
-        cell_char_at(viewport, cursor.row, cursor.col).map(|(ch, run)| {
+        cell_glyph.map(|(glyph_str, _, run)| {
             let mut font = mono_font(if run.style.bold {
                 FontWeight::BOLD
             } else {
@@ -1736,7 +1887,6 @@ fn build_cursor_plan(
             if run.style.italic {
                 font.style = FontStyle::Italic;
             }
-            let glyph_str = ch.to_string();
             let text_run = TextRun {
                 len: glyph_str.len(),
                 font,
@@ -1831,7 +1981,12 @@ fn build_ime_preedit_plan(
     if clean.is_empty() {
         return None;
     }
-    let x = metrics.grid_origin.x + px(f32::from(cursor.col) * metrics.cell_w.as_f32());
+    let cursor_col = if cursor.wide_tail {
+        cursor.col.saturating_sub(1)
+    } else {
+        cursor.col
+    };
+    let x = metrics.grid_origin.x + px(f32::from(cursor_col) * metrics.cell_w.as_f32());
     let y = metrics.grid_origin.y + px(f32::from(cursor.row) * metrics.line_h.as_f32());
 
     let run = TextRun {
@@ -1860,16 +2015,78 @@ fn build_ime_preedit_plan(
     })
 }
 
-fn cell_char_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<(char, &CellRun)> {
+fn cell_char_at(
+    viewport: &TerminalViewport,
+    row: u16,
+    col: u16,
+) -> Option<(String, u16, &CellRun)> {
     let vp_row = viewport.row(row)?;
+    let max_cols = viewport.cols();
     for run in &vp_row.runs {
-        if col < run.start_col || col >= run.start_col.saturating_add(run.cell_span) {
+        let run_end = run.start_col.saturating_add(run.cell_span);
+        if col < run.start_col || col >= run_end {
             continue;
         }
-        let target_offset = usize::from(col.saturating_sub(run.start_col));
-        let ch = run.text.chars().nth(target_offset)?;
-        if ch != ' ' && ch != '\n' && ch != '\r' {
-            return Some((ch, run));
+
+        let mut cur_col = run.start_col;
+        let mut active_start: u16 = 0;
+        let mut active_end: u16 = 0;
+        let mut active_base: Option<char> = None;
+        let mut active_cluster = String::new();
+        let mut active_extras: usize = 0;
+        let mut after_zwj = false;
+
+        for ch in run.text.chars() {
+            let w = char_cell_width(ch);
+            if active_base.is_some() && (w == 0 || after_zwj) {
+                after_zwj = ch == '\u{200D}';
+                if col >= active_start
+                    && col < active_end
+                    && active_extras < MAX_COMBINING_MARKS_PER_CELL
+                    && ch != '\n'
+                    && ch != '\r'
+                {
+                    active_cluster.push(ch);
+                    active_extras += 1;
+                }
+                continue;
+            }
+            if w == 0 {
+                continue;
+            }
+
+            if active_base.is_some() && col >= active_start && col < active_end {
+                break;
+            }
+            if cur_col >= max_cols || cur_col >= run_end {
+                break;
+            }
+
+            let cell_end = cur_col
+                .saturating_add(w)
+                .min(max_cols)
+                .max(cur_col.saturating_add(1));
+            active_start = cur_col;
+            active_end = cell_end;
+            active_base = Some(ch);
+            active_extras = 0;
+            after_zwj = false;
+            if col >= active_start && col < active_end {
+                active_cluster.clear();
+                active_cluster.push(ch);
+            }
+            cur_col = cell_end;
+        }
+
+        if let Some(base) = active_base
+            && col >= active_start
+            && col < active_end
+            && base != ' '
+            && base != '\n'
+            && base != '\r'
+        {
+            let width = active_end.saturating_sub(active_start).max(1);
+            return Some((active_cluster, width, run));
         }
     }
     None
@@ -1893,7 +2110,21 @@ fn strip_newlines_for_gpui(text: &str) -> String {
         .collect()
 }
 
-fn utf16_offset_to_utf8(text: &str, target_utf16: usize) -> usize {
+fn utf16_floor_boundary(text: &str, target_utf16: usize) -> (usize, usize) {
+    let mut utf16_count = 0usize;
+    let mut utf8_offset = 0usize;
+    for ch in text.chars() {
+        let next_utf16 = utf16_count.saturating_add(ch.len_utf16());
+        if next_utf16 > target_utf16 {
+            break;
+        }
+        utf16_count = next_utf16;
+        utf8_offset = utf8_offset.saturating_add(ch.len_utf8());
+    }
+    (utf16_count, utf8_offset)
+}
+
+fn utf16_ceil_boundary(text: &str, target_utf16: usize) -> (usize, usize) {
     let mut utf16_count = 0usize;
     let mut utf8_offset = 0usize;
     for ch in text.chars() {
@@ -1903,7 +2134,7 @@ fn utf16_offset_to_utf8(text: &str, target_utf16: usize) -> usize {
         utf16_count = utf16_count.saturating_add(ch.len_utf16());
         utf8_offset = utf8_offset.saturating_add(ch.len_utf8());
     }
-    utf8_offset
+    (utf16_count, utf8_offset)
 }
 
 fn is_bare_modifier_key(key_lower: &str) -> bool {

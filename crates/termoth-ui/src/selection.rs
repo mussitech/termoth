@@ -6,6 +6,13 @@ pub const MAX_HYPERLINK_URI_BYTES: usize = 2048;
 /// Maximum number of in-viewport search matches retained per query.
 pub const MAX_SEARCH_MATCHES: usize = 2048;
 
+/// Maximum UTF-8 byte length accepted by [`ViewportSearch::set_query`].
+pub const MAX_SEARCH_QUERY_BYTES: usize = 4096;
+
+/// Maximum number of combining, variation, skin-tone, or ZWJ-joined code points
+/// retained per display cell when extracting or searching terminal rows.
+pub const MAX_COMBINING_MARKS_PER_CELL: usize = 8;
+
 /// Maximum UTF-8 byte length returned by [`TerminalSelection::extract_text`].
 pub const MAX_SELECTION_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -254,8 +261,9 @@ impl TerminalSelection {
 /// Validates and normalizes an untrusted OSC 8 hyperlink URI.
 ///
 /// Enforces a strict scheme allowlist (`http://`, `https://`, `mailto:` only),
-/// rejects C0/C1 control characters, ASCII whitespace, and Unicode Bidi override
-/// or isolate characters, and enforces [`MAX_HYPERLINK_URI_BYTES`].
+/// rejects C0/C1 control characters, backslashes, Unicode whitespace, zero-width
+/// and Bidi override/isolate characters, validates HTTP(S) authorities (including
+/// bracketed IPv6 hosts) and `mailto:` targets, and enforces [`MAX_HYPERLINK_URI_BYTES`].
 #[must_use]
 pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_HYPERLINK_URI_BYTES {
@@ -272,10 +280,8 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
         ("https://", rest)
     } else if let Some(rest) = strip_ascii_prefix(raw, "http://") {
         ("http://", rest)
-    } else if let Some(rest) = strip_ascii_prefix(raw, "mailto:") {
-        ("mailto:", rest)
     } else {
-        return None;
+        ("mailto:", strip_ascii_prefix(raw, "mailto:")?)
     };
 
     match scheme {
@@ -298,13 +304,29 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// Returns `true` when `raw` normalizes to an already-sanitized URI `sanitized`,
+/// avoiding per-frame allocations during hover highlighting.
+pub(crate) fn hyperlink_matches_sanitized(raw: &str, sanitized: &str) -> bool {
+    if raw.len() != sanitized.len() {
+        return false;
+    }
+    if raw == sanitized {
+        return true;
+    }
+    for scheme in ["https://", "http://", "mailto:"] {
+        if let Some(sanitized_rest) = sanitized.strip_prefix(scheme) {
+            return strip_ascii_prefix(raw, scheme) == Some(sanitized_rest);
+        }
+    }
+    false
+}
+
 /// Looks up and sanitizes any OSC 8 hyperlink covering `(row, col)` in `viewport`.
 #[must_use]
 pub fn hyperlink_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<String> {
     let vp_row = viewport.row(row)?;
     for run in &vp_row.runs {
-        let span = run.cell_span.max(run_column_width(&run.text));
-        let end_col = run.start_col.saturating_add(span);
+        let end_col = run.start_col.saturating_add(run.cell_span);
         if col >= run.start_col && col < end_col {
             return run.hyperlink.as_deref().and_then(sanitize_hyperlink_uri);
         }
@@ -313,9 +335,9 @@ pub fn hyperlink_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<S
 }
 
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
-/// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled and stripping any
-/// embedded or nested bracketed-paste terminator sequences so pasted input cannot
-/// escape bracketed paste mode.
+/// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled and stripping ESC
+/// (`\x1b`), C1 CSI (`\u{009b}`), and NUL (`\0`) in a single linear pass so pasted
+/// input cannot break out of bracketed paste mode.
 #[must_use]
 pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     if text.is_empty() {
@@ -427,9 +449,15 @@ impl ViewportSearch {
         (current, total)
     }
 
-    /// Updates the query and case-sensitivity flag without recomputing until [`Self::recompute`].
+    /// Updates the query (truncated cleanly on a UTF-8 boundary to [`MAX_SEARCH_QUERY_BYTES`])
+    /// and case-sensitivity flag without recomputing until [`Self::recompute`].
     pub fn set_query(&mut self, query: impl Into<String>, case_sensitive: bool) {
-        self.query = query.into();
+        let mut bounded = query.into();
+        if bounded.len() > MAX_SEARCH_QUERY_BYTES {
+            let cut = bounded.floor_char_boundary(MAX_SEARCH_QUERY_BYTES);
+            bounded.truncate(cut);
+        }
+        self.query = bounded;
         self.case_sensitive = case_sensitive;
         if self.query.is_empty() {
             self.matches.clear();
@@ -577,6 +605,7 @@ struct PositionedCell {
     col_start: u16,
     col_end: u16,
     ch: char,
+    is_combining: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,7 +625,7 @@ fn classify_word_char(ch: char) -> WordCharClass {
     }
 }
 
-fn char_cell_width(ch: char) -> u16 {
+pub(crate) fn char_cell_width(ch: char) -> u16 {
     let cp = u32::from(ch);
     if matches!(
         cp,
@@ -607,6 +636,8 @@ fn char_cell_width(ch: char) -> u16 {
             | 0x20D0..=0x20FF
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
     ) {
         return 0;
     }
@@ -614,6 +645,7 @@ fn char_cell_width(ch: char) -> u16 {
         cp,
         0x1100..=0x115F
             | 0x2329..=0x232A
+            | 0x2600..=0x27BF
             | 0x2E80..=0x303E
             | 0x3040..=0xA4CF
             | 0xAC00..=0xD7A3
@@ -630,31 +662,36 @@ fn char_cell_width(ch: char) -> u16 {
     1
 }
 
-fn run_column_width(text: &str) -> u16 {
-    text.chars()
-        .fold(0u16, |acc, ch| acc.saturating_add(char_cell_width(ch)))
-}
-
 fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
     let mut cells = Vec::new();
     for run in &row.runs {
         let mut col = run.start_col;
         let mut last_start = col;
         let mut last_end = col.saturating_add(1).min(cols);
+        let mut has_base_cell = false;
+        let mut combining_count: usize = 0;
+        let mut after_zwj = false;
+
         for ch in run.text.chars() {
-            if col >= cols {
-                break;
-            }
             let w = char_cell_width(ch);
-            if w == 0 {
-                if !cells.is_empty() {
+            if has_base_cell && (w == 0 || after_zwj) {
+                after_zwj = ch == '\u{200D}';
+                if combining_count < MAX_COMBINING_MARKS_PER_CELL {
+                    combining_count += 1;
                     cells.push(PositionedCell {
                         col_start: last_start,
                         col_end: last_end,
                         ch,
+                        is_combining: true,
                     });
                 }
                 continue;
+            }
+            if w == 0 {
+                continue;
+            }
+            if col >= cols {
+                break;
             }
             let end_col = col.saturating_add(w).min(cols);
             let clamped_end = end_col.max(col.saturating_add(1));
@@ -662,10 +699,14 @@ fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
                 col_start: col,
                 col_end: clamped_end,
                 ch,
+                is_combining: false,
             });
             last_start = col;
             last_end = clamped_end;
             col = clamped_end;
+            has_base_cell = true;
+            combining_count = 0;
+            after_zwj = false;
         }
     }
     cells
@@ -674,7 +715,7 @@ fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
 fn row_column_chars(row: &ViewportRow, cols: u16) -> Vec<char> {
     let mut line = vec![' '; usize::from(cols)];
     for cell in row_cells(row, cols) {
-        if char_cell_width(cell.ch) == 0 {
+        if cell.is_combining {
             continue;
         }
         for col in cell.col_start..cell.col_end {
@@ -698,17 +739,20 @@ fn strip_ascii_prefix<'a>(input: &'a str, ascii_lower_prefix: &str) -> Option<&'
 
 fn is_forbidden_uri_char(ch: char) -> bool {
     let cp = u32::from(ch);
-    // Reject C0 controls, ASCII space, DEL, C1 controls, and Unicode Bidi controls.
+    // Reject C0/C1 controls, DEL, backslash, all Unicode whitespace, zero-width/BOM,
+    // line/paragraph separators, and Unicode Bidi override/isolate controls.
     cp <= 0x20
         || cp == 0x7F
         || (0x80..=0x9F).contains(&cp)
+        || ch == '\\'
+        || ch.is_whitespace()
         || matches!(
             ch,
             '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
@@ -721,13 +765,51 @@ fn has_valid_http_authority(rest: &str) -> bool {
         return false;
     }
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    !host_port.is_empty()
-        && host_port
-            .chars()
-            .any(|ch| ch.is_ascii_alphanumeric() || ch == '[')
+    if host_port.is_empty() || host_port.contains('%') {
+        return false;
+    }
+
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_host.is_empty()
+            || !ipv6_host.contains(':')
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        return validate_optional_port(suffix);
+    }
+
+    if host_port.contains('[') || host_port.contains(']') {
+        return false;
+    }
+
+    let (host, port_suffix) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    port_suffix.is_none_or(is_valid_port)
+}
+
+fn validate_optional_port(suffix: &str) -> bool {
+    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(is_valid_port)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 fn has_valid_mailto_target(rest: &str) -> bool {
+    if rest.contains(['\\', '#']) {
+        return false;
+    }
     let address = rest.split('?').next().unwrap_or("");
     let Some((local, domain)) = address.split_once('@') else {
         return false;
@@ -736,18 +818,11 @@ fn has_valid_mailto_target(rest: &str) -> bool {
 }
 
 fn strip_bracketed_paste_escapes(input: &str) -> String {
-    const FORBIDDEN: [&str; 4] = ["\x1b[201~", "\x1b[200~", "\u{009b}201~", "\u{009b}200~"];
-    let mut current = input.to_owned();
-    loop {
-        let mut next = current.clone();
-        for seq in FORBIDDEN {
-            if next.contains(seq) {
-                next = next.replace(seq, "");
-            }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if !matches!(ch, '\x1b' | '\u{009b}' | '\0') {
+            out.push(ch);
         }
-        if next.len() == current.len() {
-            return next;
-        }
-        current = next;
     }
+    out
 }
