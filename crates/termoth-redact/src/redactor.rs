@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt;
 use std::ops::Range;
 
@@ -86,7 +87,7 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         kind: "bearer_token",
         pattern: r#"(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
-        collapsed_pattern: r#"(?i)Authorization["']?\s*:\s*["']?Bearer\s*(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
+        collapsed_pattern: r"(?i)bearer\s*(?P<secret>[A-Za-z0-9._\-~+/]{8,}=*)",
         prefilter_hints: &["bearer"],
     },
     BuiltinRule {
@@ -194,11 +195,16 @@ impl RedactionReport<'_> {
     }
 }
 
+struct CompiledCollapsedRule {
+    kind: String,
+    regex: MetaRegex,
+}
+
 /// Linear-time, ReDoS-immune secret redactor backed by `regex-automata` and `aho-corasick`.
 pub struct Redactor {
     prefilter: Option<AhoCorasick>,
     regex: MetaRegex,
-    collapsed_regex: MetaRegex,
+    collapsed_rules: Vec<CompiledCollapsedRule>,
     rule_kinds: Vec<String>,
 }
 
@@ -222,13 +228,13 @@ impl Redactor {
         custom_rules: impl IntoIterator<Item = CustomRule>,
     ) -> Result<Self, RedactError> {
         let mut patterns = Vec::with_capacity(BUILTIN_RULES.len());
-        let mut collapsed_patterns = Vec::with_capacity(BUILTIN_RULES.len());
+        let mut collapsed_specs: Vec<(String, String)> = Vec::with_capacity(BUILTIN_RULES.len());
         let mut rule_kinds = Vec::with_capacity(BUILTIN_RULES.len());
         let mut hints: Vec<String> = Vec::new();
 
         for rule in BUILTIN_RULES {
             patterns.push(rule.pattern.to_owned());
-            collapsed_patterns.push(rule.collapsed_pattern.to_owned());
+            collapsed_specs.push((rule.kind.to_owned(), rule.collapsed_pattern.to_owned()));
             rule_kinds.push(rule.kind.to_owned());
             hints.extend(rule.prefilter_hints.iter().map(|s| (*s).to_owned()));
         }
@@ -245,7 +251,7 @@ impl Redactor {
             } else {
                 hints.extend(custom.prefilter_hints);
             }
-            collapsed_patterns.push(custom.pattern.clone());
+            collapsed_specs.push((custom.kind.clone(), custom.pattern.clone()));
             patterns.push(custom.pattern);
             rule_kinds.push(custom.kind);
         }
@@ -271,14 +277,21 @@ impl Redactor {
             .configure(meta_config())
             .build_many(&patterns)?;
 
-        let collapsed_regex = MetaBuilder::new()
-            .configure(meta_config())
-            .build_many(&collapsed_patterns)?;
+        let mut collapsed_rules = Vec::with_capacity(collapsed_specs.len());
+        for (kind, pattern) in collapsed_specs {
+            let compiled = MetaBuilder::new()
+                .configure(meta_config())
+                .build(&pattern)?;
+            collapsed_rules.push(CompiledCollapsedRule {
+                kind,
+                regex: compiled,
+            });
+        }
 
         Ok(Self {
             prefilter,
             regex,
-            collapsed_regex,
+            collapsed_rules,
             rule_kinds,
         })
     }
@@ -290,17 +303,6 @@ impl Redactor {
 
     /// Redacts secrets in `input` and returns safe finding metadata alongside the output.
     pub fn redact_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
-        self.redact_with_regex(&self.regex, input)
-    }
-
-    /// Redacts secrets in control-collapsed display text where `\n`/`\r`/`\t` separators have
-    /// been removed, relaxing word-boundary anchors and `Bearer` whitespace separation so
-    /// control-split or adjacent secrets still match in linear time.
-    pub fn redact_collapsed_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
-        self.redact_with_regex(&self.collapsed_regex, input)
-    }
-
-    fn redact_with_regex<'a>(&self, regex: &MetaRegex, input: &'a str) -> RedactionReport<'a> {
         if input.is_empty()
             || self
                 .prefilter
@@ -317,7 +319,7 @@ impl Redactor {
         let mut findings = Vec::new();
         let mut cursor = 0usize;
 
-        for caps in regex.captures_iter(input) {
+        for caps in self.regex.captures_iter(input) {
             let Some(pid) = caps.pattern() else {
                 continue;
             };
@@ -370,6 +372,110 @@ impl Redactor {
                 text: Cow::Borrowed(input),
                 findings,
             };
+        }
+
+        if let Some(tail) = input.get(cursor..) {
+            out.push_str(tail);
+        }
+
+        RedactionReport {
+            text: Cow::Owned(out),
+            findings,
+        }
+    }
+
+    /// Redacts secrets in control-collapsed display text where `\n`/`\r`/`\t` separators have
+    /// been removed. Each rule runs independently from byte `0` so a greedy match in one rule
+    /// cannot consume the keyword prefix of a following secret rule, then overlapping spans are
+    /// merged in linear time `O(R * n)`.
+    pub fn redact_collapsed_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
+        if input.is_empty()
+            || self
+                .prefilter
+                .as_ref()
+                .is_some_and(|ac| !ac.is_match(input))
+        {
+            return RedactionReport {
+                text: Cow::Borrowed(input),
+                findings: Vec::new(),
+            };
+        }
+
+        let mut raw_spans: Vec<(usize, usize, usize, &str)> = Vec::new();
+        for (rule_index, rule) in self.collapsed_rules.iter().enumerate() {
+            for caps in rule.regex.captures_iter(input) {
+                let Some(span) = caps
+                    .get_group_by_name("secret")
+                    .or_else(|| caps.get_group(0))
+                else {
+                    continue;
+                };
+                let range = span.range();
+                if range.is_empty() {
+                    continue;
+                }
+                let Some(secret_text) = input.get(range.start..range.end) else {
+                    continue;
+                };
+                if is_already_redacted(secret_text) {
+                    continue;
+                }
+                raw_spans.push((range.start, range.end, rule_index, rule.kind.as_str()));
+            }
+        }
+
+        if raw_spans.is_empty() {
+            return RedactionReport {
+                text: Cow::Borrowed(input),
+                findings: Vec::new(),
+            };
+        }
+
+        raw_spans.sort_by_key(|&(start, end, rule_index, _)| (start, Reverse(end), rule_index));
+
+        let mut merged: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(raw_spans.len());
+        for (start, end, rule_index, kind) in raw_spans {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                last.1 = last.1.max(end);
+                if rule_index < last.2 {
+                    last.2 = rule_index;
+                    last.3 = kind;
+                }
+            } else {
+                merged.push((start, end, rule_index, kind));
+            }
+        }
+
+        let mut out = String::with_capacity(input.len());
+        let mut findings = Vec::with_capacity(merged.len());
+        let mut cursor = 0usize;
+
+        for (start, end, _rule_index, kind) in merged {
+            if start < cursor || end > input.len() || start >= end {
+                continue;
+            }
+            let Some(secret_text) = input.get(start..end) else {
+                continue;
+            };
+            if let Some(prefix) = input.get(cursor..start) {
+                out.push_str(prefix);
+            }
+
+            let hash_prefix = sha256_prefix4(secret_text.as_bytes());
+            out.push_str("[REDACTED:");
+            out.push_str(kind);
+            out.push(':');
+            out.push_str(&hash_prefix);
+            out.push(']');
+
+            findings.push(RedactionFinding {
+                kind: kind.to_owned(),
+                hash_prefix,
+                byte_range: start..end,
+            });
+            cursor = end;
         }
 
         if let Some(tail) = input.get(cursor..) {

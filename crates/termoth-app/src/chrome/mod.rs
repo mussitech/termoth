@@ -570,10 +570,11 @@ mod tests {
 
         let dsn_tab_pw = concat!("dsn\n", "postgres://admin:p@ss", "\t", "word@db/app");
         let dsn_out = sanitize_display_text(&redactor, dsn_tab_pw, DEFAULT_MAX_DISPLAY_CHARS);
-        assert!(dsn_out.starts_with("dsn postgres://admin:[REDACTED:db_password:"));
-        assert!(dsn_out.ends_with("@db/app"));
-        assert!(!dsn_out.contains("p@ss"));
-        assert!(!dsn_out.contains("word"));
+        let expected_dsn_out = format!(
+            "dsn postgres://admin:[REDACTED:db_password:{}]@db/app",
+            sha256_prefix4(b"p@ss\tword")
+        );
+        assert_eq!(dsn_out, expected_dsn_out);
 
         let aws_second = concat!("AKIA", "9876543210FEDCBA");
         let back_to_back_aws = concat!(
@@ -618,6 +619,101 @@ mod tests {
         let pem_out = sanitize_display_text(&redactor, multiline_pem, DEFAULT_MAX_DISPLAY_CHARS);
         assert!(pem_out.starts_with("[REDACTED:pem_private_key:"));
         assert!(!pem_out.contains("MIIEpAIBAAKCAQEA0123456789abcdef"));
+
+        // Chained greedy secrets across stripped `\n` must never swallow a following secret's
+        // keyword prefix and leave the second secret unredacted.
+        let chained_bearers = concat!(
+            "Authorization: Bearer ",
+            "0123",
+            "\n",
+            "4567",
+            "\nAuthorization: Bearer ",
+            "9876",
+            "\n",
+            "5432"
+        );
+        let chained_bearers_out =
+            sanitize_display_text(&redactor, chained_bearers, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_chained_bearers = format!(
+            "Authorization: Bearer [REDACTED:bearer_token:{}]: Bearer [REDACTED:bearer_token:{}]",
+            sha256_prefix4(b"0123\n4567\nAuthorization"),
+            sha256_prefix4(b"9876\n5432")
+        );
+        assert_eq!(chained_bearers_out, expected_chained_bearers);
+
+        let gh_then_bearer = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\nAuthorization: Bearer ",
+            "0123",
+            "\n",
+            "456789"
+        );
+        let gh_then_bearer_out =
+            sanitize_display_text(&redactor, gh_then_bearer, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_gh_then_bearer = format!(
+            "[REDACTED:github_token:{}]: Bearer [REDACTED:bearer_token:{}]",
+            sha256_prefix4(concat!("ghp", "_", "0123456789abcdefghij\nAuthorization").as_bytes()),
+            sha256_prefix4(b"0123\n456789")
+        );
+        assert_eq!(gh_then_bearer_out, expected_gh_then_bearer);
+
+        let env_then_quoted_pw = concat!(
+            "API_KEY=",
+            "superSecret",
+            "\nPASSWORD=\"my",
+            "\n",
+            "Secret99\""
+        );
+        let env_then_quoted_pw_out =
+            sanitize_display_text(&redactor, env_then_quoted_pw, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_env_then_quoted_pw = format!(
+            "API_KEY=[REDACTED:env_secret:{}]\"[REDACTED:env_secret:{}]\"",
+            sha256_prefix4(b"superSecret\nPASSWORD="),
+            sha256_prefix4(b"my\nSecret99")
+        );
+        assert_eq!(env_then_quoted_pw_out, expected_env_then_quoted_pw);
+
+        let env_then_trunc_pem = concat!(
+            "API_KEY=",
+            "superSecret",
+            "\n-----BEGIN RSA \tPRIVATE ",
+            "KEY-----\n",
+            "MIIEtruncatedbase64secret",
+            "0123456789=="
+        );
+        let env_then_trunc_pem_out =
+            sanitize_display_text(&redactor, env_then_trunc_pem, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_env_then_trunc_pem = format!(
+            "API_KEY=[REDACTED:pem_private_key:{}]",
+            sha256_prefix4(
+                concat!(
+                    "superSecret\n-----BEGIN RSA \tPRIVATE ",
+                    "KEY-----\nMIIEtruncatedbase64secret0123456789=="
+                )
+                .as_bytes()
+            )
+        );
+        assert_eq!(env_then_trunc_pem_out, expected_env_then_trunc_pem);
+
+        let gh_then_dsn = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\npostgres://admin:",
+            "pass",
+            "\t",
+            "word@db/app"
+        );
+        let gh_then_dsn_out =
+            sanitize_display_text(&redactor, gh_then_dsn, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_gh_then_dsn = format!(
+            "[REDACTED:github_token:{}]://admin:[REDACTED:db_password:{}]@db/app",
+            sha256_prefix4(concat!("ghp", "_", "0123456789abcdefghij\npostgres").as_bytes()),
+            sha256_prefix4(b"pass\tword")
+        );
+        assert_eq!(gh_then_dsn_out, expected_gh_then_dsn);
 
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);
