@@ -3,6 +3,8 @@
 //! Cross-platform native GPUI desktop terminal shell for Termoth.
 //!
 //! Combines:
+//! - [`control_plane_state`]: pure-Rust, UI-agnostic mirror of the `termoth-daemon` control plane
+//!   (P0..P3 pending asks, `mthop` peers, redacted timeline, hook events, CAS resolution guards).
 //! - [`runtime`]: dedicated Tokio runtime global (`TokioRuntimeGlobal`) and non-blocking
 //!   `termoth-daemon` bridge with sibling `termothd` auto-start and embedded server fallback.
 //! - [`git_bridge`]: background `termoth-git` watcher/inspector bridge pumping live
@@ -21,6 +23,7 @@
 //!   keyboard shortcuts, drag-and-drop, and live 120Hz `termoth_ui::TerminalCanvas` panes.
 
 pub mod chrome;
+pub mod control_plane_state;
 pub mod git_bridge;
 pub mod monitor_bridge;
 pub mod runtime;
