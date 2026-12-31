@@ -300,6 +300,11 @@ mod tests {
             "echo ssh-ed25519_key >> .ssh/authorized_keys",
             "terraform apply -auto-approve",
             "npm run deploy:prod",
+            "sudo -u root FOO=1 bash -lc 'rm -rf /'",
+            "env -S \"bash -c 'rm -rf /'\"",
+            "bash -oe pipefail -c 'rm -rf /'",
+            "fish -c'rm -rf /'",
+            "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
         ] {
             let verdict = classifier.classify_command(critical_cmd);
             assert_eq!(
@@ -343,6 +348,28 @@ mod tests {
                 "expected Normal for `{safe_cmd}`, got {verdict:?}"
             );
         }
+
+        for critical_argv in [
+            &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
+            &["env", "-S", "bash -c 'rm -rf /'"][..],
+            &["fish", "-crm -rf /"][..],
+            &["bash", "-oe", "pipefail", "-c", "rm -rf /"][..],
+            &["pwsh", "-EncodedCommand", "cgBtACAALQByAGYAIAAvAA=="][..],
+        ] {
+            let verdict = classifier.classify_argv(critical_argv);
+            assert_eq!(
+                verdict.level,
+                RiskLevel::Critical,
+                "expected Critical for argv {critical_argv:?}, got {verdict:?}"
+            );
+        }
+        assert!(classifier.classify_argv(&["git", "status"]).is_safe());
+        let oversized_b64 = "A".repeat(260 * 1024);
+        assert!(
+            classifier
+                .classify_argv(&["pwsh", "-EncodedCommand", oversized_b64.as_str()])
+                .is_safe()
+        );
 
         for critical_path in [
             ".env",

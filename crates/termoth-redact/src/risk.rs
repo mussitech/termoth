@@ -12,8 +12,15 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 /// Explicit full-DFA compile memory ceiling (64 KiB) for command risk automata.
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
-/// Maximum recursive expansion depth for `sh -c "..."` / `bash -c "..."` subcommands.
-const MAX_SUBCOMMAND_DEPTH: u8 = 2;
+/// Maximum recursive expansion depth for `sh -c "..."` / `env -S "..."` subcommands.
+const MAX_SUBCOMMAND_DEPTH: u8 = 3;
+
+/// Maximum encoded byte length accepted when decoding PowerShell `-EncodedCommand` Base64
+/// payloads or combining `env -S` trailing arguments.
+const MAX_ENCODED_COMMAND_BYTES: usize = 256 * 1024;
+
+/// Maximum number of `env -S` subcommand strings collected per segment to guarantee linear time.
+const MAX_EXTRA_COMMANDS: usize = 16;
 
 /// Severity level for a command or filesystem write target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -188,6 +195,34 @@ impl RiskClassifier {
         }
     }
 
+    /// Evaluates a pre-tokenized command `argv` slice (such as an `execve` array) and returns all
+    /// matched risk findings while preserving exact argument boundaries.
+    pub fn classify_argv<S: AsRef<str>>(&self, argv: &[S]) -> RiskAssessment {
+        let tokens: Vec<SegmentToken<'_>> = argv
+            .iter()
+            .map(|arg| SegmentToken {
+                text: arg.as_ref(),
+                was_quoted: true,
+                is_redirect: false,
+            })
+            .collect();
+        if !tokens.iter().any(|tok| !tok.text.trim().is_empty()) {
+            return RiskAssessment {
+                level: RiskLevel::Normal,
+                findings: Vec::new(),
+            };
+        }
+
+        let mut findings = Vec::new();
+        let mut highest = RiskLevel::Normal;
+        self.evaluate_tokens(&tokens, None, 0, &mut findings, &mut highest);
+
+        RiskAssessment {
+            level: highest,
+            findings,
+        }
+    }
+
     /// Evaluates a target filesystem path for write sensitivity (supports Unix and Windows paths).
     ///
     /// Normalizes path separators, strips NTFS Alternate Data Streams (`:...`), collapses
@@ -325,7 +360,26 @@ impl RiskClassifier {
             idx += 1;
         }
 
-        let Some((verb_idx, verb)) = resolve_command_verb(&cmd_tokens) else {
+        self.evaluate_tokens(&cmd_tokens, Some(segment), depth, findings, highest);
+    }
+
+    fn evaluate_tokens(
+        &self,
+        cmd_tokens: &[SegmentToken<'_>],
+        raw_segment: Option<&str>,
+        depth: u8,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        let mut extra_commands = Vec::new();
+        let resolved = resolve_command_verb(cmd_tokens, &mut extra_commands);
+        if depth < MAX_SUBCOMMAND_DEPTH {
+            for extra in &extra_commands {
+                self.evaluate_command_recursive(extra, depth + 1, findings, highest);
+            }
+        }
+
+        let Some((verb_idx, verb)) = resolved else {
             return;
         };
         let args = cmd_tokens.get(verb_idx + 1..).unwrap_or_default();
@@ -340,9 +394,18 @@ impl RiskClassifier {
                 )
             });
         if !is_git_metadata_cmd {
-            for matched in self.sql_regex.find_iter(segment) {
-                if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                    push_finding(findings, highest, rule.level, rule.category, rule.reason);
+            if let Some(segment) = raw_segment {
+                for matched in self.sql_regex.find_iter(segment) {
+                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
+                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
+                    }
+                }
+            }
+            for tok in cmd_tokens {
+                for matched in self.sql_regex.find_iter(tok.text) {
+                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
+                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
+                    }
                 }
             }
         }
@@ -485,11 +548,12 @@ impl RiskClassifier {
                     self.merge_path_assessment(target, findings, highest);
                 }
             }
-            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" => {
-                if depth < MAX_SUBCOMMAND_DEPTH
-                    && let Some(inner) = extract_shell_inline_script(args)
-                {
-                    self.evaluate_command_recursive(inner, depth + 1, findings, highest);
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell"
+            | "cmd" => {
+                if depth < MAX_SUBCOMMAND_DEPTH {
+                    for inner in extract_shell_inline_scripts(&verb, args) {
+                        self.evaluate_command_recursive(&inner, depth + 1, findings, highest);
+                    }
                 }
             }
             _ => {}
@@ -889,30 +953,238 @@ fn command_basename(token: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+const SUDO_SHORT_VALUE_FLAGS: &[u8] = b"ughpCrtDRTU";
+const SUDO_LONG_VALUE_FLAGS: &[&str] = &[
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--close-from",
+    "--role",
+    "--type",
+    "--chdir",
+    "--chroot",
+    "--command-timeout",
+    "--other-user",
+];
+const DOAS_SHORT_VALUE_FLAGS: &[u8] = b"uCa";
+const XARGS_SHORT_VALUE_FLAGS: &[u8] = b"ILnPdEsa";
+const XARGS_LONG_VALUE_FLAGS: &[&str] = &[
+    "--replace",
+    "--max-lines",
+    "--max-args",
+    "--max-procs",
+    "--delimiter",
+    "--eof",
+    "--max-chars",
+    "--arg-file",
+];
+
 fn skip_wrapper_flags(
     tokens: &[SegmentToken<'_>],
     mut idx: usize,
-    value_flags: &[&str],
+    short_value_flags: &[u8],
+    long_value_flags: &[&str],
     skip_env: bool,
 ) -> usize {
     while let Some(tok) = tokens.get(idx) {
-        if tok.text == "--" {
+        let text = tok.text;
+        if text == "--" {
             return idx + 1;
         }
-        if value_flags.contains(&tok.text) {
-            idx += 2;
-        } else if tok.text.starts_with('-')
-            || (skip_env && !tok.was_quoted && is_env_assignment(tok.text))
-        {
-            idx += 1;
-        } else {
-            break;
+        if text.starts_with("--") {
+            if long_value_flags.contains(&text) {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
         }
+        if let Some(short) = text.strip_prefix('-')
+            && !short.is_empty()
+        {
+            let mut advance = 1usize;
+            for (byte_idx, b) in short.bytes().enumerate() {
+                if short_value_flags.contains(&b) {
+                    let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                    advance = if attached.is_empty() { 2 } else { 1 };
+                    break;
+                }
+            }
+            idx += advance;
+            continue;
+        }
+        if skip_env && is_env_assignment(text) {
+            idx += 1;
+            continue;
+        }
+        break;
     }
     idx
 }
 
-fn resolve_command_verb(tokens: &[SegmentToken<'_>]) -> Option<(usize, String)> {
+fn append_segment_arg(out: &mut String, arg: &str) {
+    if arg.is_empty() {
+        out.push_str("''");
+        return;
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+            )
+    }) {
+        out.push_str(arg);
+        return;
+    }
+    if !arg.contains('\'') {
+        out.push('\'');
+        out.push_str(arg);
+        out.push('\'');
+        return;
+    }
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+fn push_env_split_string(
+    split_str: &str,
+    trailing: Option<&[SegmentToken<'_>]>,
+    extra_commands: &mut Vec<String>,
+) {
+    if extra_commands.len() >= MAX_EXTRA_COMMANDS {
+        return;
+    }
+    let trimmed = split_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let prefixed = if trimmed.starts_with('-') {
+        format!("env {trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    extra_commands.push(prefixed.clone());
+
+    if extra_commands.len() < MAX_EXTRA_COMMANDS
+        && let Some(rest) = trailing
+        && !rest.is_empty()
+    {
+        let mut combined = prefixed;
+        for tok in rest {
+            if combined
+                .len()
+                .saturating_add(tok.text.len().saturating_mul(2))
+                .saturating_add(3)
+                > MAX_ENCODED_COMMAND_BYTES
+            {
+                return;
+            }
+            combined.push(' ');
+            append_segment_arg(&mut combined, tok.text);
+        }
+        extra_commands.push(combined);
+    }
+}
+
+fn skip_env_flags(
+    tokens: &[SegmentToken<'_>],
+    mut idx: usize,
+    extra_commands: &mut Vec<String>,
+) -> usize {
+    while let Some(tok) = tokens.get(idx) {
+        let text = tok.text;
+        if text == "--" {
+            return idx + 1;
+        }
+        if text == "-" {
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = text.strip_prefix("--split-string=") {
+            let unwrapped = maybe_unwrap_shell_quotes(val, tok.was_quoted);
+            push_env_split_string(unwrapped, tokens.get(idx + 1..), extra_commands);
+            idx += 1;
+            continue;
+        }
+        if text == "--split-string" {
+            if let Some(next) = tokens.get(idx + 1) {
+                push_env_split_string(next.text, tokens.get(idx + 2..), extra_commands);
+            }
+            idx += 2;
+            continue;
+        }
+        if matches!(
+            text,
+            "--unset"
+                | "--chdir"
+                | "--block-signal"
+                | "--default-signal"
+                | "--ignore-signal"
+                | "--argv0"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if text.starts_with("--") {
+            idx += 1;
+            continue;
+        }
+        if let Some(short) = text.strip_prefix('-')
+            && !short.is_empty()
+        {
+            let mut advance = 1usize;
+            for (byte_idx, b) in short.bytes().enumerate() {
+                match b {
+                    b'S' => {
+                        let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                        if !attached.is_empty() {
+                            let unwrapped = maybe_unwrap_shell_quotes(attached, tok.was_quoted);
+                            push_env_split_string(unwrapped, tokens.get(idx + 1..), extra_commands);
+                            advance = 1;
+                        } else {
+                            if let Some(next) = tokens.get(idx + 1) {
+                                push_env_split_string(
+                                    next.text,
+                                    tokens.get(idx + 2..),
+                                    extra_commands,
+                                );
+                            }
+                            advance = 2;
+                        }
+                        break;
+                    }
+                    b'u' | b'C' | b'a' | b'P' => {
+                        let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                        advance = if attached.is_empty() { 2 } else { 1 };
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += advance;
+            continue;
+        }
+        if is_env_assignment(text) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn resolve_command_verb(
+    tokens: &[SegmentToken<'_>],
+    extra_commands: &mut Vec<String>,
+) -> Option<(usize, String)> {
     let mut idx = 0usize;
     while let Some(tok) = tokens.get(idx) {
         if !tok.was_quoted && is_env_assignment(tok.text) {
@@ -921,28 +1193,33 @@ fn resolve_command_verb(tokens: &[SegmentToken<'_>]) -> Option<(usize, String)> 
         }
         let base = command_basename(tok.text);
         match base.as_str() {
-            "sudo" | "doas" => {
+            "sudo" => {
                 idx = skip_wrapper_flags(
                     tokens,
                     idx + 1,
-                    &["-u", "-g", "-h", "-p", "-C", "-r", "-t"],
-                    false,
+                    SUDO_SHORT_VALUE_FLAGS,
+                    SUDO_LONG_VALUE_FLAGS,
+                    true,
                 );
             }
+            "doas" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, DOAS_SHORT_VALUE_FLAGS, &[], false);
+            }
             "env" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, &["-u", "-C", "-S"], true);
+                idx = skip_env_flags(tokens, idx + 1, extra_commands);
             }
             "command" | "nohup" | "time" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, &[], false);
+                idx = skip_wrapper_flags(tokens, idx + 1, b"", &[], false);
             }
             "nice" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, &["-n"], false);
+                idx = skip_wrapper_flags(tokens, idx + 1, b"n", &["--adjustment"], false);
             }
             "xargs" => {
                 idx = skip_wrapper_flags(
                     tokens,
                     idx + 1,
-                    &["-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a"],
+                    XARGS_SHORT_VALUE_FLAGS,
+                    XARGS_LONG_VALUE_FLAGS,
                     false,
                 );
             }
@@ -1194,23 +1471,460 @@ fn has_in_place_flag(args: &[SegmentToken<'_>]) -> bool {
     false
 }
 
-fn extract_shell_inline_script<'a>(args: &[SegmentToken<'a>]) -> Option<&'a str> {
-    let mut i = 0usize;
-    while let Some(tok) = args.get(i) {
-        if tok.text == "--" {
-            break;
+fn maybe_unwrap_shell_quotes(value: &str, was_quoted: bool) -> &str {
+    if was_quoted {
+        return value;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 {
+        return value;
+    }
+    let Some(&quote) = bytes.first() else {
+        return value;
+    };
+    if (quote != b'\'' && quote != b'"') || bytes.last() != Some(&quote) {
+        return value;
+    }
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            return value;
+        };
+        if quote == b'"' && b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
+            if i + 2 >= bytes.len() {
+                return value;
+            }
+            i += 2;
+            continue;
         }
-        let is_c_flag = tok.text.eq_ignore_ascii_case("-command")
-            || tok
-                .text
-                .strip_prefix('-')
-                .is_some_and(|short| !short.starts_with('-') && short.bytes().any(|b| b == b'c'));
-        if is_c_flag {
-            return args.get(i + 1).map(|next| next.text);
+        if b == quote {
+            return value;
         }
         i += 1;
     }
-    None
+    value.get(1..bytes.len() - 1).unwrap_or(value)
+}
+
+fn join_tokens(tokens: &[SegmentToken<'_>]) -> String {
+    let mut out = String::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok.text);
+    }
+    out
+}
+
+fn extract_shell_inline_scripts(shell: &str, args: &[SegmentToken<'_>]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    match shell {
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
+            extract_posix_shell_inline_scripts(args, &mut scripts);
+        }
+        "fish" => extract_fish_inline_scripts(args, &mut scripts),
+        "pwsh" | "powershell" => extract_powershell_inline_scripts(args, &mut scripts),
+        "cmd" => extract_cmd_inline_scripts(args, &mut scripts),
+        _ => {}
+    }
+    scripts
+}
+
+fn extract_posix_shell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+    let mut saw_c_flag = false;
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let text = arg.text;
+        if text == "--" || text == "-" {
+            if saw_c_flag
+                && let Some(script) = args.get(i + 1)
+                && !script.text.trim().is_empty()
+            {
+                scripts.push(script.text.to_owned());
+            }
+            break;
+        }
+        if let Some(script) = text.strip_prefix("--command=") {
+            let unwrapped = maybe_unwrap_shell_quotes(script, arg.was_quoted);
+            if !unwrapped.trim().is_empty() {
+                scripts.push(unwrapped.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if text == "--command" {
+            if let Some(script) = args.get(i + 1)
+                && !script.text.trim().is_empty()
+            {
+                scripts.push(script.text.to_owned());
+            }
+            break;
+        }
+        if matches!(text, "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if text.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if (text.starts_with('-') || text.starts_with('+')) && text.len() > 1 {
+            let is_minus = text.starts_with('-');
+            let short = text.get(1..).unwrap_or_default();
+            if is_minus && short.bytes().any(|b| b == b'c') {
+                saw_c_flag = true;
+            }
+            let opt_args = short.bytes().filter(|&b| b == b'o' || b == b'O').count();
+            i += 1;
+            for _ in 0..opt_args {
+                if let Some(next) = args.get(i)
+                    && !next.text.starts_with('-')
+                    && !next.text.starts_with('+')
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if saw_c_flag && !text.trim().is_empty() {
+            scripts.push(text.to_owned());
+        }
+        break;
+    }
+}
+
+fn extract_fish_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let text = arg.text;
+        if text == "--" {
+            break;
+        }
+        if let Some(script) = text
+            .strip_prefix("--command=")
+            .or_else(|| text.strip_prefix("--init-command="))
+        {
+            let unwrapped = maybe_unwrap_shell_quotes(script, arg.was_quoted);
+            if !unwrapped.trim().is_empty() {
+                scripts.push(unwrapped.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(text, "--command" | "--init-command") {
+            if let Some(script) = args.get(i + 1)
+                && !script.text.trim().is_empty()
+            {
+                scripts.push(script.text.to_owned());
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            text,
+            "--debug" | "--debug-output" | "--features" | "--profile" | "--profile-startup"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(short) = text.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            let mut advance = 1usize;
+            for (byte_idx, b) in short.bytes().enumerate() {
+                match b {
+                    b'c' | b'C' => {
+                        let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                        if !attached.is_empty() {
+                            let unwrapped = maybe_unwrap_shell_quotes(attached, arg.was_quoted);
+                            if !unwrapped.trim().is_empty() {
+                                scripts.push(unwrapped.to_owned());
+                            }
+                            advance = 1;
+                        } else {
+                            if let Some(script) = args.get(i + 1)
+                                && !script.text.trim().is_empty()
+                            {
+                                scripts.push(script.text.to_owned());
+                            }
+                            advance = 2;
+                        }
+                        break;
+                    }
+                    b'd' | b'o' | b'f' | b'p' => {
+                        let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                        advance = if attached.is_empty() { 2 } else { 1 };
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += advance;
+            continue;
+        }
+        if text.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+}
+
+fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let text = arg.text;
+        if text == "--" {
+            break;
+        }
+        let Some(flag_body) = text
+            .strip_prefix("--")
+            .or_else(|| text.strip_prefix('-'))
+            .or_else(|| text.strip_prefix('/'))
+        else {
+            break;
+        };
+        let (flag_name, inline_val) = match flag_body.split_once([':', '=']) {
+            Some((name, val)) => (name, Some(maybe_unwrap_shell_quotes(val, arg.was_quoted))),
+            None => (flag_body, None),
+        };
+        let lower = flag_name.to_ascii_lowercase();
+
+        if matches!(
+            lower.as_str(),
+            "c" | "cmd" | "com" | "comm" | "comma" | "comman" | "command"
+        ) {
+            if let Some(val) = inline_val {
+                if !val.trim().is_empty() {
+                    scripts.push(val.to_owned());
+                }
+                if let Some(rest) = args.get(i + 1..)
+                    && !rest.is_empty()
+                {
+                    scripts.push(format!("{val} {}", join_tokens(rest)));
+                }
+            } else if let Some(rest) = args.get(i + 1..) {
+                if let Some(first) = rest.first()
+                    && !first.text.trim().is_empty()
+                {
+                    scripts.push(first.text.to_owned());
+                }
+                if rest.len() > 1 {
+                    scripts.push(join_tokens(rest));
+                }
+            }
+            break;
+        }
+
+        if matches!(
+            lower.as_str(),
+            "e" | "ec"
+                | "en"
+                | "enc"
+                | "enco"
+                | "encod"
+                | "encode"
+                | "encoded"
+                | "encodedc"
+                | "encodedco"
+                | "encodedcom"
+                | "encodedcomm"
+                | "encodedcomma"
+                | "encodedcomman"
+                | "encodedcommand"
+        ) {
+            let encoded = inline_val.or_else(|| args.get(i + 1).map(|next| next.text));
+            if let Some(raw) = encoded
+                && !raw.trim().is_empty()
+            {
+                scripts.extend(decode_powershell_encoded_command(raw));
+            }
+            break;
+        }
+
+        if matches!(lower.as_str(), "f" | "fi" | "fil" | "file") {
+            break;
+        }
+
+        if inline_val.is_none()
+            && matches!(
+                lower.as_str(),
+                "ep" | "executionpolicy"
+                    | "wd"
+                    | "workingdirectory"
+                    | "configurationname"
+                    | "if"
+                    | "inputformat"
+                    | "of"
+                    | "outputformat"
+                    | "w"
+                    | "windowstyle"
+                    | "settingsfile"
+                    | "custompipename"
+                    | "v"
+                    | "version"
+            )
+        {
+            i += 2;
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+fn push_cmd_script_candidate(raw: &str, scripts: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    scripts.push(trimmed.to_owned());
+    if let Some(unquoted) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        let inner = unquoted.trim();
+        if !inner.is_empty() {
+            scripts.push(inner.to_owned());
+        }
+    }
+}
+
+fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let text = arg.text;
+        let lower = text.to_ascii_lowercase();
+        if lower == "/c" || lower == "/k" {
+            if let Some(rest) = args.get(i + 1..) {
+                if let Some(first) = rest.first() {
+                    push_cmd_script_candidate(first.text, scripts);
+                }
+                if rest.len() > 1 {
+                    push_cmd_script_candidate(&join_tokens(rest), scripts);
+                }
+            }
+            break;
+        }
+        if (lower.starts_with("/c") || lower.starts_with("/k"))
+            && let Some(inline_head) = text.get(2..)
+            && !inline_head.trim().is_empty()
+        {
+            push_cmd_script_candidate(inline_head, scripts);
+            if let Some(rest) = args.get(i + 1..)
+                && !rest.is_empty()
+            {
+                push_cmd_script_candidate(&format!("{inline_head} {}", join_tokens(rest)), scripts);
+            }
+            break;
+        }
+        if text.starts_with('/') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+}
+
+fn decode_base64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    if input.len() > MAX_ENCODED_COMMAND_BYTES {
+        return None;
+    }
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || cleaned.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3 + 3);
+    let (chunks, rem) = cleaned.as_chunks::<4>();
+    let mut saw_pad = false;
+    for &[a_raw, b_raw, c_raw, d_raw] in chunks {
+        if saw_pad {
+            return None;
+        }
+        let a = decode_base64_char(a_raw)?;
+        let b = decode_base64_char(b_raw)?;
+        if c_raw == b'=' {
+            if d_raw != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            saw_pad = true;
+        } else if d_raw == b'=' {
+            let c = decode_base64_char(c_raw)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            saw_pad = true;
+        } else {
+            let c = decode_base64_char(c_raw)?;
+            let d = decode_base64_char(d_raw)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    match *rem {
+        [] => {}
+        [a_raw, b_raw] => {
+            if saw_pad {
+                return None;
+            }
+            let a = decode_base64_char(a_raw)?;
+            let b = decode_base64_char(b_raw)?;
+            out.push((a << 2) | (b >> 4));
+        }
+        [a_raw, b_raw, c_raw] => {
+            if saw_pad {
+                return None;
+            }
+            let a = decode_base64_char(a_raw)?;
+            let b = decode_base64_char(b_raw)?;
+            let c = decode_base64_char(c_raw)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn decode_powershell_encoded_command(encoded: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(bytes) = decode_base64(encoded) else {
+        return out;
+    };
+    let (pairs, trailing) = bytes.as_chunks::<2>();
+    if !pairs.is_empty() && trailing.is_empty() {
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        if let Ok(utf16) = String::from_utf16(&units) {
+            let trimmed = utf16.trim_start_matches('\u{feff}').trim();
+            if !trimmed.is_empty() && !trimmed.contains('\0') {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    if !bytes.contains(&0)
+        && let Ok(utf8) = std::str::from_utf8(&bytes)
+    {
+        let trimmed = utf8.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {

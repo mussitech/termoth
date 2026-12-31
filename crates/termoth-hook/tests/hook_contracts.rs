@@ -523,12 +523,18 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     assert_eq!(codex_req.risk_level, ApprovalRiskLevel::Critical);
     assert_eq!(codex_req.redacted_command, "bash -lc 'rm -rf /'");
 
-    // Defense-in-depth: embedded single quotes, fish, cmd /c, and PowerShell -EncodedCommand
-    // (Base64 UTF-16LE for `rm -rf /`) MUST all classify as Critical.
+    // Defense-in-depth: embedded single quotes, wrappers (`sudo FOO=1`, `env -S`), mixed-type
+    // argv (`["env", "-u", 123, ...]`), fish attached `-c...`, POSIX `-oe pipefail -c`, cmd /c,
+    // and PowerShell -EncodedCommand (Base64 UTF-16LE for `rm -rf /`) MUST all classify Critical.
     let ps_encoded_rm = "cgBtACAALQByAGYAIAAvAA==";
     for argv_json in [
         r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-lc","echo 'ok' && rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["sudo","-u","root","FOO=1","bash","-lc","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["env","-S","bash -c 'rm -rf /'"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["env","-u",123,"bash","-c","rm -rf /"]}}"#.to_owned(),
         r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["fish","-c","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["fish","-crm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-oe","pipefail","-c","rm -rf /"]}}"#.to_owned(),
         r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["cmd.exe","/c","rm -rf /"]}}"#.to_owned(),
         format!(
             r#"{{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{{"command":["pwsh","-EncodedCommand","{ps_encoded_rm}"]}}}}"#
@@ -554,12 +560,16 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     }
 
     // Unicode BiDi format characters are sanitized out of summary and command preview, and
-    // target_path is never hidden when both command and file_path are present.
+    // target_path is preserved even when `command` exceeds MAX_PROTOCOL_TEXT_BYTES.
+    let long_bidi_cmd = format!(
+        "echo \u{202E}safe\u{2066}ok\u{200F}\u{061C} {}",
+        "x".repeat(MAX_PROTOCOL_TEXT_BYTES)
+    );
     let bidi_and_path = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": {
-            "command": "echo \u{202E}safe\u{2066}ok\u{200F}\u{061C}",
+            "command": long_bidi_cmd,
             "file_path": "/srv/app/.env"
         }
     });
@@ -579,7 +589,12 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
         return Err("expected PreparedHook::Approval for BiDi + target_path payload".into());
     };
     assert_eq!(bidi_req.risk_level, ApprovalRiskLevel::Critical);
-    assert!(bidi_req.redacted_command.contains("/srv/app/.env"));
+    assert!(bidi_req.redacted_command.len() <= MAX_PROTOCOL_TEXT_BYTES);
+    assert!(
+        bidi_req
+            .redacted_command
+            .contains("[target: /srv/app/.env]")
+    );
     for bidi in ['\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}'] {
         assert!(!bidi_req.redacted_command.contains(bidi));
         assert!(!bidi_req.summary.contains(bidi));
