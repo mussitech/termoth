@@ -1429,9 +1429,12 @@ impl DaemonBridge {
     }
 
     /// Enqueues 0-RTT encoded terminal input bytes onto the ordered fast lane (never logs bytes).
-    pub fn send_input_async(&self, pane_id: PaneId, bytes: Vec<u8>) {
+    ///
+    /// Returns `true` when the payload was accepted into the bounded fast-lane channel, or
+    /// `false` when `bytes` is empty, disconnected, or the fast-lane queue is full/closed.
+    pub fn send_input_async(&self, pane_id: PaneId, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         let input_tx = self
             .state
@@ -1439,10 +1442,17 @@ impl DaemonBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .input_tx
             .clone();
-        if let Some(tx) = input_tx
-            && tx.try_send(InputCommand { pane_id, bytes }).is_err()
-        {
-            tracing::debug!(%pane_id, "dropping terminal input because fast-lane queue is full");
+        let Some(tx) = input_tx else {
+            return false;
+        };
+        if tx.try_send(InputCommand { pane_id, bytes }).is_ok() {
+            true
+        } else {
+            tracing::debug!(
+                %pane_id,
+                "dropping terminal input because fast-lane queue is full or closed"
+            );
+            false
         }
     }
 
