@@ -18,15 +18,15 @@ use termoth_vt::{
     KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind,
     RenderFrameDelta, SemanticEventKind, VtEffect, VtEngine,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
 use crate::transport::{ClientOutbound, OutboundStatus};
 use crate::{
-    DaemonError, MAX_COLS, MAX_METADATA_STR_BYTES, MAX_PENDING_KITTY_BYTES, MAX_QUEUED_INPUT_BYTES,
-    MAX_ROWS, MAX_SPAWN_ARGS, MAX_SPAWN_ENV, PaneSnapshotPayload, encode_key_mode,
-    encode_pane_snapshot, encode_render_delta,
+    DaemonError, MAX_COLS, MAX_KITTY_PLACEMENTS, MAX_METADATA_STR_BYTES, MAX_PENDING_KITTY_BYTES,
+    MAX_QUEUED_INPUT_BYTES, MAX_ROWS, MAX_SPAWN_ARGS, MAX_SPAWN_ENV, PaneSnapshotPayload,
+    encode_key_mode, encode_pane_snapshot, encode_render_delta,
 };
 
 /// Unique identifier for a connected IPC client session.
@@ -160,6 +160,7 @@ pub(crate) struct PaneHandle {
     cmd_tx: mpsc::Sender<PaneCmd>,
     input_tx: mpsc::Sender<InputPacket>,
     input_budget: Arc<Semaphore>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl fmt::Debug for PaneHandle {
@@ -200,17 +201,17 @@ impl PaneHandle {
             .request
             .shell
             .as_deref()
-            .map(|s| params.redactor.redact(s).into_owned())
+            .map(|s| redact_and_bound(&params.redactor, s))
             .unwrap_or_else(|| "default".to_owned());
         let initial_cwd = params
             .request
             .cwd
             .as_deref()
-            .map(|c| params.redactor.redact(c).into_owned());
+            .map(|c| redact_and_bound(&params.redactor, c));
         let initial_title = params
             .initial_title
             .as_deref()
-            .map(|t| params.redactor.redact(t).into_owned());
+            .map(|t| redact_and_bound(&params.redactor, t));
 
         let pty_cfg = PtyConfig {
             program: params.request.shell,
@@ -285,6 +286,7 @@ impl PaneHandle {
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PaneCmd>(CMD_QUEUE_CAPACITY);
+        let (done_tx, done_rx) = watch::channel(false);
         let actor = PaneActor {
             pane_id: params.pane_id,
             vt,
@@ -298,6 +300,7 @@ impl PaneHandle {
             store: params.store,
             redactor: params.redactor,
             exited_tx: params.exited_tx,
+            done_tx,
             subscribers: HashMap::new(),
             max_subscribers: params.max_subscribers.max(1),
             _pane_slot_permit: params.pane_slot_permit,
@@ -327,6 +330,7 @@ impl PaneHandle {
             cmd_tx,
             input_tx,
             input_budget,
+            done_rx,
         })
     }
 
@@ -493,6 +497,22 @@ impl PaneHandle {
             .await
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
     }
+
+    pub(crate) async fn wait_exited(&self) {
+        let mut rx = self.done_rx.clone();
+        let _ = rx.wait_for(|&done| done).await;
+    }
+
+    /// Requests pane teardown and awaits full `PaneActor` completion (including `close_and_reap`
+    /// and SQLite status enqueue) even if another caller already initiated close.
+    pub(crate) async fn close_and_wait(&self, force: bool) {
+        tokio::select! {
+            biased;
+            () = self.wait_exited() => return,
+            _ = self.close(force) => {}
+        }
+        self.wait_exited().await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -529,7 +549,8 @@ impl FrameMeta {
 
 /// Bounded coalescing state for pending Kitty graphics payloads.
 ///
-/// Prunes unreferenced images and strictly caps retained RGBA bytes at
+/// Prunes unreferenced images, enforces [`MAX_KITTY_PLACEMENTS`] on placements, filters out
+/// placements whose images were evicted or skipped, and strictly caps retained RGBA bytes at
 /// [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the daemon or exceed
 /// `MAX_FRAME_BYTES` (16 MiB).
 #[derive(Debug, Default)]
@@ -539,17 +560,21 @@ struct PendingKittyState {
     placements: Vec<KittyPlacement>,
     images: BTreeMap<u32, KittyImageData>,
     images_bytes: usize,
+    dropped_image_ids: HashSet<u32>,
 }
 
 impl PendingKittyState {
     fn merge(&mut self, incoming: &KittyDelta) {
         self.storage_generation = incoming.storage_generation;
         self.placements_generation = incoming.placements_generation;
-        self.placements = incoming.placements.clone();
+        let capped_len = incoming.placements.len().min(MAX_KITTY_PLACEMENTS);
+        self.placements = incoming.placements[..capped_len].to_vec();
 
         let referenced_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
         self.images
             .retain(|image_id, _| referenced_ids.contains(image_id));
+        self.dropped_image_ids
+            .retain(|image_id| referenced_ids.contains(image_id));
         self.images_bytes = self.images.values().map(|img| img.rgba_pixels.len()).sum();
 
         for img in &incoming.images {
@@ -558,21 +583,34 @@ impl PendingKittyState {
             }
             let img_bytes = img.rgba_pixels.len();
             if img_bytes > MAX_PENDING_KITTY_BYTES {
+                if let Some(prev) = self.images.remove(&img.image_id) {
+                    self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
+                }
+                self.dropped_image_ids.insert(img.image_id);
                 continue;
             }
             if let Some(prev) = self.images.remove(&img.image_id) {
                 self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
             }
             while self.images_bytes.saturating_add(img_bytes) > MAX_PENDING_KITTY_BYTES {
-                let Some((_evicted_id, evicted)) = self.images.pop_first() else {
+                let Some((evicted_id, evicted)) = self.images.pop_first() else {
                     break;
                 };
                 self.images_bytes = self.images_bytes.saturating_sub(evicted.rgba_pixels.len());
+                self.dropped_image_ids.insert(evicted_id);
             }
             if self.images_bytes.saturating_add(img_bytes) <= MAX_PENDING_KITTY_BYTES {
                 self.images_bytes = self.images_bytes.saturating_add(img_bytes);
                 self.images.insert(img.image_id, img.clone());
+                self.dropped_image_ids.remove(&img.image_id);
+            } else {
+                self.dropped_image_ids.insert(img.image_id);
             }
+        }
+
+        if !self.dropped_image_ids.is_empty() {
+            self.placements
+                .retain(|p| !self.dropped_image_ids.contains(&p.image_id));
         }
     }
 
@@ -588,11 +626,15 @@ impl PendingKittyState {
 }
 
 fn cap_kitty_delta(kitty: &mut KittyDelta) {
-    if !kitty.changed && kitty.images.is_empty() {
+    if !kitty.changed && kitty.images.is_empty() && kitty.placements.is_empty() {
         return;
     }
     let mut state = PendingKittyState::default();
     state.merge(kitty);
+    // Full snapshots carry all visible image payloads; drop any placement whose image is absent.
+    state
+        .placements
+        .retain(|p| state.images.contains_key(&p.image_id));
     let was_changed = kitty.changed;
     *kitty = state.to_kitty_delta();
     kitty.changed = was_changed;
@@ -659,6 +701,7 @@ struct PaneActor {
     store: StoreHandle,
     redactor: Arc<Redactor>,
     exited_tx: mpsc::UnboundedSender<PaneId>,
+    done_tx: watch::Sender<bool>,
     subscribers: HashMap<ClientId, SubscriberState>,
     max_subscribers: usize,
     _pane_slot_permit: OwnedSemaphorePermit,
@@ -742,6 +785,7 @@ impl PaneActor {
         }
 
         let _ = self.exited_tx.send(self.pane_id);
+        let _ = self.done_tx.send(true);
     }
 
     fn consume_pty_batch(&mut self, first_chunk: Vec<u8>) -> bool {
@@ -883,16 +927,15 @@ impl PaneActor {
             PaneCmd::FrameAck { client_id, seq } => {
                 let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
                     if let Some(in_flight) = sub.in_flight_seq {
-                        if seq >= in_flight {
+                        if seq == in_flight {
                             sub.last_acked_seq = sub.last_acked_seq.max(seq);
                             sub.in_flight_seq = None;
-                            sub.dirty || (self.has_vt_dirty && self.sync_hold_deadline.is_none())
+                            self.sync_hold_deadline.is_none() && (sub.dirty || self.has_vt_dirty)
                         } else {
-                            // Ignore stale/spoofed FrameAck with seq < in_flight_seq.
+                            // Ignore stale, duplicate, or out-of-order FrameAck.
                             false
                         }
                     } else {
-                        sub.last_acked_seq = sub.last_acked_seq.max(seq);
                         false
                     }
                 } else {
@@ -903,7 +946,7 @@ impl PaneActor {
                 }
             }
             PaneCmd::SetTitle { title, reply } => {
-                let redacted = self.redactor.redact(&title).into_owned();
+                let redacted = redact_and_bound(&self.redactor, &title);
                 self.title = Some(redacted);
                 self.persist_pane_metadata();
                 self.broadcast_control_or_event(DaemonMessage::PaneStatusUpdate(
@@ -912,8 +955,8 @@ impl PaneActor {
                 let _ = reply.send(Ok(()));
             }
             PaneCmd::EmitHook { mut notice, reply } => {
-                notice.hook_name = self.redactor.redact(&notice.hook_name).into_owned();
-                notice.detail = self.redactor.redact(&notice.detail).into_owned();
+                notice.hook_name = redact_and_bound(&self.redactor, &notice.hook_name);
+                notice.detail = redact_and_bound(&self.redactor, &notice.detail);
                 self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
                 let _ = reply.send(Ok(()));
             }
@@ -1351,7 +1394,7 @@ pub fn process_vt_effects_to_store(
                 outcome.write_pty_replies.push(bytes.clone());
             }
             VtEffect::TitleChanged(raw_title) => {
-                let redacted = redactor.redact(raw_title).into_owned();
+                let redacted = redact_and_bound(redactor, raw_title);
                 if state.title.as_deref() != Some(redacted.as_str()) {
                     *state.title = Some(redacted);
                     outcome.metadata_changed = true;
@@ -1359,7 +1402,7 @@ pub fn process_vt_effects_to_store(
             }
             VtEffect::PwdChanged(raw_pwd) => {
                 let normalized = normalize_osc7_pwd(raw_pwd);
-                let redacted = redactor.redact(&normalized).into_owned();
+                let redacted = redact_and_bound(redactor, &normalized);
                 if state.cwd.as_deref() != Some(redacted.as_str()) {
                     *state.cwd = Some(redacted);
                     outcome.metadata_changed = true;
@@ -1368,8 +1411,8 @@ pub fn process_vt_effects_to_store(
             VtEffect::DesktopNotification { title, body } => {
                 let source = if title.is_empty() { "osc9" } else { "osc777" }.to_owned();
                 let now = now_unix_ms();
-                let title_redacted = redactor.redact(title).into_owned();
-                let body_redacted = redactor.redact(body).into_owned();
+                let title_redacted = redact_and_bound(redactor, title);
+                let body_redacted = redact_and_bound(redactor, body);
                 store.insert_notification(NewNotification {
                     pane_id: Some(pane_id_str.clone()),
                     source: source.clone(),
@@ -1381,7 +1424,9 @@ pub fn process_vt_effects_to_store(
                 let detail = if title_redacted.is_empty() {
                     body_redacted
                 } else {
-                    format!("{title_redacted}: {body_redacted}")
+                    let mut combined = format!("{title_redacted}: {body_redacted}");
+                    truncate_utf8_bytes(&mut combined, MAX_METADATA_STR_BYTES);
+                    combined
                 };
                 outcome.hook_notices.push(HookEventNotice {
                     pane_id,
@@ -1408,7 +1453,7 @@ pub fn process_vt_effects_to_store(
                     SemanticEventKind::OutputStart => {
                         let cmd = command
                             .as_deref()
-                            .map(|c| redactor.redact(c).into_owned())
+                            .map(|c| redact_and_bound(redactor, c))
                             .unwrap_or_default();
                         store.start_command_block(pane_id_str.clone(), cmd, cwd, now);
                         if !matches!(
@@ -1465,6 +1510,18 @@ pub fn process_vt_effects_to_store(
     }
 
     outcome
+}
+
+fn truncate_utf8_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        text.truncate(text.floor_char_boundary(max_bytes));
+    }
+}
+
+fn redact_and_bound(redactor: &Redactor, raw: &str) -> String {
+    let mut redacted = redactor.redact(raw).into_owned();
+    truncate_utf8_bytes(&mut redacted, MAX_METADATA_STR_BYTES);
+    redacted
 }
 
 fn protocol_to_store_status(status: PaneStatus) -> StorePaneStatus {

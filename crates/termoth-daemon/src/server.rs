@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::prelude::*;
@@ -10,7 +10,7 @@ use termoth_protocol::{
     SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
-use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::pane_actor::{
@@ -23,12 +23,20 @@ use crate::transport::{
 use crate::{DaemonConfig, DaemonError};
 
 const MAX_KEY_EVENT_LEN: usize = 64;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+struct PaneRegistry {
+    shutting_down: bool,
+    live: BTreeMap<PaneId, PaneHandle>,
+    closing: BTreeMap<PaneId, PaneHandle>,
+}
 
 struct DaemonState {
     config: DaemonConfig,
     store: StoreHandle,
     redactor: Arc<Redactor>,
-    panes: RwLock<BTreeMap<PaneId, PaneHandle>>,
+    panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
@@ -39,6 +47,12 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    fn lock_panes(&self) -> MutexGuard<'_, PaneRegistry> {
+        self.panes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn request_shutdown(&self) {
         if !self.shutdown_requested.swap(true, Ordering::AcqRel) {
             self.shutdown_notify.notify_waiters();
@@ -77,26 +91,43 @@ impl DaemonState {
             exited_tx: self.exited_tx.clone(),
         })?;
 
-        let mut guard = self.panes.write().await;
-        if self.shutdown_requested.load(Ordering::Acquire) {
-            drop(guard);
+        // Synchronously register the spawned handle BEFORE any `.await` so `abort_all()` during
+        // shutdown can never drop a live `PaneHandle` before it is tracked for reaping.
+        let closing_handle = {
+            let mut reg = self.lock_panes();
+            if reg.shutting_down || self.shutdown_requested.load(Ordering::Acquire) {
+                reg.closing.insert(pane_id, handle.clone());
+                Some(handle)
+            } else {
+                reg.live.insert(pane_id, handle);
+                None
+            }
+        };
+        if let Some(handle) = closing_handle {
             let _ = handle.close(true).await;
+            self.finish_close_pane(pane_id);
             return Err(DaemonError::ShuttingDown);
         }
-        guard.insert(pane_id, handle);
         Ok(pane_id)
     }
 
-    async fn get_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
-        self.panes.read().await.get(&pane_id).cloned()
+    fn get_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
+        self.lock_panes().live.get(&pane_id).cloned()
     }
 
-    async fn remove_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
-        self.panes.write().await.remove(&pane_id)
+    fn begin_close_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
+        let mut reg = self.lock_panes();
+        let handle = reg.live.remove(&pane_id)?;
+        reg.closing.insert(pane_id, handle.clone());
+        Some(handle)
+    }
+
+    fn finish_close_pane(&self, pane_id: PaneId) {
+        self.lock_panes().closing.remove(&pane_id);
     }
 
     async fn list_panes(&self) -> Vec<termoth_protocol::PaneSummary> {
-        let handles: Vec<PaneHandle> = self.panes.read().await.values().cloned().collect();
+        let handles: Vec<PaneHandle> = self.lock_panes().live.values().cloned().collect();
         let mut summaries = Vec::with_capacity(handles.len());
         for handle in handles {
             if let Ok(summary) = handle.summary().await {
@@ -144,7 +175,7 @@ impl DaemonServer {
             config,
             store,
             redactor,
-            panes: RwLock::new(BTreeMap::new()),
+            panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
@@ -204,7 +235,9 @@ impl DaemonServer {
 
                 maybe_exited = self.exited_rx.recv() => {
                     if let Some(pane_id) = maybe_exited {
-                        self.state.panes.write().await.remove(&pane_id);
+                        let mut reg = self.state.lock_panes();
+                        reg.live.remove(&pane_id);
+                        reg.closing.remove(&pane_id);
                     }
                 }
 
@@ -231,6 +264,23 @@ impl DaemonServer {
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "IPC accept error");
+                            let backoff_shutdown = self.state.shutdown_notify.notified();
+                            tokio::pin!(backoff_shutdown);
+                            backoff_shutdown.as_mut().enable();
+                            if self.state.shutdown_requested.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown_rx => {
+                                    self.state.request_shutdown();
+                                    break;
+                                }
+                                () = backoff_shutdown => {
+                                    break;
+                                }
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
                         }
                     }
                 }
@@ -241,26 +291,32 @@ impl DaemonServer {
     }
 
     async fn graceful_shutdown(mut self) -> Result<(), DaemonError> {
-        // Ensure all in-flight RPCs observe shutdown before terminating connection tasks.
+        // Mark shutdown under the pane registry lock before aborting connections so any
+        // in-flight `spawn_pane` finishing its current poll registers into `closing`.
+        self.state.lock_panes().shutting_down = true;
         self.state.request_shutdown();
 
-        // Abort and await all tracked client connection tasks BEFORE draining `panes` so no
-        // concurrent `SpawnPane` can sneak an orphan pane past shutdown.
+        // Abort and await all tracked client connection tasks BEFORE draining `panes`.
+        // Because `spawn_pane` registers synchronously into `live`/`closing` and `ClosePane`
+        // keeps handles in `closing` until teardown finishes, no spawned pane can be orphaned.
         self.connections.abort_all();
         while self.connections.join_next().await.is_some() {}
 
-        let handles: Vec<PaneHandle> = {
-            let mut guard = self.state.panes.write().await;
-            std::mem::take(&mut *guard).into_values().collect()
+        let (live_handles, closing_handles): (Vec<PaneHandle>, Vec<PaneHandle>) = {
+            let mut reg = self.state.lock_panes();
+            (
+                std::mem::take(&mut reg.live).into_values().collect(),
+                std::mem::take(&mut reg.closing).into_values().collect(),
+            )
         };
 
         let close_timeout = Duration::from_millis(self.state.config.pty_grace_period_ms)
             .saturating_add(Duration::from_secs(5));
 
-        let mut close_tasks = Vec::with_capacity(handles.len());
-        for handle in handles {
+        let mut close_tasks = Vec::with_capacity(live_handles.len() + closing_handles.len());
+        for handle in live_handles.into_iter().chain(closing_handles) {
             close_tasks.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(close_timeout, handle.close(false)).await;
+                let _ = tokio::time::timeout(close_timeout, handle.close_and_wait(false)).await;
             }));
         }
         for task in close_tasks {
@@ -380,11 +436,15 @@ async fn handle_connection(
 
     // Detach all pane subscriptions owned by this client WITHOUT closing any running panes.
     if !attached_panes.is_empty() {
-        let panes = state.panes.read().await;
-        for pane_id in attached_panes {
-            if let Some(handle) = panes.get(&pane_id) {
-                handle.detach_nonblocking(client_id);
-            }
+        let handles: Vec<PaneHandle> = {
+            let reg = state.lock_panes();
+            attached_panes
+                .iter()
+                .filter_map(|pane_id| reg.live.get(pane_id).cloned())
+                .collect()
+        };
+        for handle in handles {
+            handle.detach_nonblocking(client_id);
         }
     }
 
@@ -426,7 +486,7 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::AttachPane { pane_id, size } => {
-            let Some(handle) = state.get_pane(pane_id).await else {
+            let Some(handle) = state.get_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle
@@ -447,7 +507,7 @@ async fn dispatch_client_message(
         }
         ClientMessage::DetachPane { pane_id } => {
             attached_panes.remove(&pane_id);
-            if let Some(handle) = state.get_pane(pane_id).await {
+            if let Some(handle) = state.get_pane(pane_id) {
                 let _ = handle.detach(client_id).await;
             }
             DispatchOutcome::Reply(DaemonMessage::PaneDetached { pane_id })
@@ -456,7 +516,7 @@ async fn dispatch_client_message(
             if let Err(err) = validate_terminal_size(size) {
                 return DispatchOutcome::Reply(error_reply("invalid_size", &err));
             }
-            let Some(handle) = state.get_pane(pane_id).await else {
+            let Some(handle) = state.get_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle.resize(size).await {
@@ -466,10 +526,12 @@ async fn dispatch_client_message(
         }
         ClientMessage::ClosePane { pane_id, force } => {
             attached_panes.remove(&pane_id);
-            let Some(handle) = state.remove_pane(pane_id).await else {
+            let Some(handle) = state.begin_close_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
-            match handle.close(force).await {
+            let close_res = handle.close(force).await;
+            state.finish_close_pane(pane_id);
+            match close_res {
                 Ok(exit_code) => {
                     DispatchOutcome::Reply(DaemonMessage::PaneClosed { pane_id, exit_code })
                 }
@@ -477,7 +539,7 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::InputBytes { pane_id, bytes } => {
-            let Some(handle) = state.get_pane(pane_id).await else {
+            let Some(handle) = state.get_pane(pane_id) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
             match handle.send_input(bytes) {
@@ -495,7 +557,7 @@ async fn dispatch_client_message(
                     ),
                 );
             }
-            let Some(handle) = state.get_pane(pane_id).await else {
+            let Some(handle) = state.get_pane(pane_id) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
             let bytes = encode_basic_key_event(&event);
@@ -508,13 +570,13 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::FrameAck { pane_id, seq } => {
-            if let Some(handle) = state.get_pane(pane_id).await {
+            if let Some(handle) = state.get_pane(pane_id) {
                 handle.frame_ack(client_id, seq);
             }
             optional_reply(req_id, DaemonMessage::Ack)
         }
         ClientMessage::SetPaneTitle { pane_id, title } => {
-            let Some(handle) = state.get_pane(pane_id).await else {
+            let Some(handle) = state.get_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle.set_title(title).await {
@@ -523,7 +585,7 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::EmitHookEvent(notice) => {
-            let Some(handle) = state.get_pane(notice.pane_id).await else {
+            let Some(handle) = state.get_pane(notice.pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(notice.pane_id));
             };
             match handle.emit_hook(notice).await {

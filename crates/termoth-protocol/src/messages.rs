@@ -43,12 +43,26 @@ pub struct KeyModifiers {
 }
 
 /// Structured key press/release event forwarded over the control lane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The raw `key` payload is redacted in [`fmt::Debug`] output (printing only `key_len`)
+/// so structured logs never leak typed keystrokes or passwords.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyEvent {
     pub key: String,
     pub modifiers: KeyModifiers,
     pub repeat: bool,
     pub pressed: bool,
+}
+
+impl fmt::Debug for KeyEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEvent")
+            .field("key_len", &self.key.len())
+            .field("modifiers", &self.modifiers)
+            .field("repeat", &self.repeat)
+            .field("pressed", &self.pressed)
+            .finish()
+    }
 }
 
 /// Semantic pane attention/lifecycle state aligned with Termoth cursor states.
@@ -171,8 +185,9 @@ pub struct HookEventNotice {
 
 /// Messages sent from a GUI/TUI client to the local Termoth daemon.
 ///
-/// Sensitive variants (`InputBytes`, `SpawnPane`) redact raw input bytes and environment
-/// values in [`fmt::Debug`] output so tracing never leaks typed passwords or secrets.
+/// Sensitive variants (`InputBytes`, `KeyEvent`, `SpawnPane`) redact raw input bytes, keystrokes,
+/// and environment values in [`fmt::Debug`] output so tracing never leaks typed passwords or
+/// secrets.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
     SpawnPane(SpawnPaneRequest),

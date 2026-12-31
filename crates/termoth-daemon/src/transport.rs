@@ -308,7 +308,7 @@ pub(crate) struct BoundListener {
     listener: LocalSocketListener,
     endpoint: IpcEndpoint,
     #[cfg(unix)]
-    socket_identity: Option<(u64, u64)>,
+    socket_identity: Option<unix_fs::SocketIdentity>,
 }
 
 impl fmt::Debug for BoundListener {
@@ -1040,15 +1040,16 @@ mod unix_fs {
         Ok(())
     }
 
+    pub(super) type SocketIdentity = (u64, u64);
+    pub(super) type HardenSocketError = (DaemonError, Option<SocketIdentity>);
+
     /// Hardens the newly bound socket file to `0o600` and verifies ownership (`uid == euid`),
     /// hard-link count (`nlink == 1`), and inode stability.
     ///
     /// On error, returns `Some((dev, ino))` ONLY when this process already verified ownership of
     /// that exact socket inode; never returns an identity for an unverified entry so callers can
     /// never perform a blind unlink.
-    pub(super) fn harden_socket_file(
-        path: &Path,
-    ) -> Result<(u64, u64), (DaemonError, Option<(u64, u64)>)> {
+    pub(super) fn harden_socket_file(path: &Path) -> Result<SocketIdentity, HardenSocketError> {
         let euid = crate::sys::effective_uid();
         let meta = fs::symlink_metadata(path).map_err(|e| (DaemonError::Io(e), None))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {

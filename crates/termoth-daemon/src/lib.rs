@@ -86,6 +86,9 @@ pub const MAX_QUEUED_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum coalesced Kitty RGBA image bytes retained per subscriber (strictly below `MAX_FRAME_BYTES`).
 pub const MAX_PENDING_KITTY_BYTES: usize = 12 * 1024 * 1024;
 
+/// Maximum Kitty image placements retained per coalesced delta or snapshot.
+pub const MAX_KITTY_PLACEMENTS: usize = 2048;
+
 /// Errors produced by `termoth-daemon` transport, server, actors, or client operations.
 ///
 /// Error displays never contain raw typed input bytes or matched secret values.

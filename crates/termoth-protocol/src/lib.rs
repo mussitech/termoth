@@ -90,6 +90,19 @@ mod tests {
         assert!(!input_debug.contains("typedPassword"));
         assert!(!input_debug.contains("116, 121"));
 
+        let key_msg = ClientMessage::KeyEvent {
+            pane_id: PaneId(7),
+            event: KeyEvent {
+                key: "SecretKey".to_owned(),
+                modifiers: KeyModifiers::default(),
+                repeat: false,
+                pressed: true,
+            },
+        };
+        let key_debug = format!("{key_msg:?}");
+        assert!(key_debug.contains("key_len: 9"));
+        assert!(!key_debug.contains("SecretKey"));
+
         let send_req = CtlRequest::SendInput {
             pane_id: PaneId(7),
             bytes: b"ctlSecret!".to_vec(),

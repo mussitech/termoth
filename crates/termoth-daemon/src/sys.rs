@@ -92,7 +92,11 @@ pub(crate) mod win {
         Ok(OwnedWinHandle(token))
     }
 
-    fn query_token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u8>> {
+    fn query_token_info(
+        token: HANDLE,
+        class: TOKEN_INFORMATION_CLASS,
+        min_struct_size: usize,
+    ) -> io::Result<Vec<u8>> {
         let mut required_len: u32 = 0;
         // SAFETY: Passing a null buffer with length 0 queries the required byte size into
         // `required_len` per the `GetTokenInformation` Win32 contract.
@@ -109,8 +113,10 @@ pub(crate) mod win {
 
         let buf_len = usize::try_from(required_len)
             .map_err(|_| io::Error::other("token information buffer size overflow"))?;
-        if buf_len == 0 {
-            return Err(io::Error::other("GetTokenInformation returned empty size"));
+        if buf_len == 0 || buf_len < min_struct_size {
+            return Err(io::Error::other(
+                "GetTokenInformation returned insufficient buffer size",
+            ));
         }
 
         let mut buf = vec![0u8; buf_len];
@@ -129,6 +135,14 @@ pub(crate) mod win {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        let written = usize::try_from(written_len)
+            .map_err(|_| io::Error::other("token information written size overflow"))?;
+        if written < min_struct_size || written > buf.len() {
+            return Err(io::Error::other(
+                "GetTokenInformation returned invalid written length",
+            ));
+        }
+        buf.truncate(written);
         Ok(buf)
     }
 
@@ -173,7 +187,7 @@ pub(crate) mod win {
     /// than spoofable environment variables (`USERNAME` / `USERDOMAIN`).
     pub(crate) fn current_user_sid_string() -> io::Result<String> {
         let token = open_current_process_token()?;
-        let user_buf = query_token_info(token.0, TokenUser)?;
+        let user_buf = query_token_info(token.0, TokenUser, size_of::<TOKEN_USER>())?;
         let user_sid = extract_token_user_sid(&user_buf)?;
 
         let mut wide_ptr: PWSTR = ptr::null_mut();
@@ -191,14 +205,21 @@ pub(crate) mod win {
         let _guard = LocalFreeGuard(wide_ptr.cast());
 
         let mut units = Vec::new();
+        let mut found_nul = false;
         for offset in 0..MAX_SID_UTF16_LEN {
             // SAFETY: `wide_ptr` is a valid NUL-terminated UTF-16 string allocated by
             // `ConvertSidToStringSidW`; iteration stops immediately at the terminating NUL or cap.
             let unit = unsafe { *wide_ptr.add(offset) };
             if unit == 0 {
+                found_nul = true;
                 break;
             }
             units.push(unit);
+        }
+        if !found_nul {
+            return Err(io::Error::other(
+                "ConvertSidToStringSidW output exceeded maximum length without NUL terminator",
+            ));
         }
 
         let sid_str = String::from_utf16(&units)
@@ -273,11 +294,12 @@ pub(crate) mod win {
 
     /// Verifies that a connected Windows named pipe handle is owned by the current user (or the
     /// current process's default `TokenOwner`, e.g., elevated Administrators) and has a non-null
-    /// DACL whose allow ACEs exclusively authorize the current process token user SID.
+    /// DACL whose ACEs are exclusively `ACCESS_ALLOWED_ACE_TYPE` entries authorizing the current
+    /// process token user SID.
     pub(crate) fn verify_pipe_owner_and_dacl(handle: BorrowedHandle<'_>) -> io::Result<()> {
         let token = open_current_process_token()?;
-        let user_buf = query_token_info(token.0, TokenUser)?;
-        let owner_buf = query_token_info(token.0, TokenOwner)?;
+        let user_buf = query_token_info(token.0, TokenUser, size_of::<TOKEN_USER>())?;
+        let owner_buf = query_token_info(token.0, TokenOwner, size_of::<TOKEN_OWNER>())?;
         let my_user_sid = extract_token_user_sid(&user_buf)?;
         let my_owner_sid = extract_token_owner_sid(&owner_buf)?;
 
@@ -371,28 +393,44 @@ pub(crate) mod win {
 
             // SAFETY: Every ACE returned by `GetAce` starts with an initialized `ACE_HEADER`.
             let header = unsafe { ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>()) };
-            if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
-                if usize::from(header.AceSize) < sid_offset + MIN_SID_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "named pipe DACL contains malformed ACCESS_ALLOWED_ACE",
-                    ));
-                }
-                // SAFETY: `header.AceSize >= sid_offset + MIN_SID_BYTES`, so advancing by
-                // `sid_offset` stays within the `ACCESS_ALLOWED_ACE` buffer inside `_sd_guard`.
-                let ace_sid: PSID = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast() };
-                // SAFETY: `ace_sid` points to the embedded SID inside the ACE and `IsValidSid`
-                // validates it before comparing against `my_user_sid`.
-                if unsafe { IsValidSid(ace_sid) } == 0
-                    || unsafe { EqualSid(ace_sid, my_user_sid) } == 0
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "named pipe DACL allows a principal other than the current user",
-                    ));
-                }
-                saw_current_user_allow = true;
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains unexpected non-allow ACE type",
+                ));
             }
+            let ace_size = usize::from(header.AceSize);
+            if ace_size < sid_offset + MIN_SID_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains malformed ACCESS_ALLOWED_ACE",
+                ));
+            }
+            // SAFETY: `ace_size >= sid_offset + MIN_SID_BYTES` (8 B), so advancing by `sid_offset`
+            // points to at least the 8-byte embedded SID header inside `_sd_guard`.
+            let ace_sid_bytes = unsafe { ace_ptr.cast::<u8>().add(sid_offset) };
+            // SAFETY: `ace_sid_bytes` points to at least `MIN_SID_BYTES` (8) initialized bytes
+            // inside `_sd_guard`; byte offset 1 is `SID.SubAuthorityCount`.
+            let sub_auth_count = unsafe { *ace_sid_bytes.add(1) };
+            let required_ace_size = sid_offset + MIN_SID_BYTES + 4 * usize::from(sub_auth_count);
+            if ace_size < required_ace_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL contains truncated SID in ACCESS_ALLOWED_ACE",
+                ));
+            }
+            let ace_sid: PSID = ace_sid_bytes.cast();
+            // SAFETY: `ace_size >= sid_offset + 8 + 4 * sub_auth_count`, so the entire embedded
+            // SID (8-byte header plus all sub-authorities) lies within the ACE buffer inside
+            // `_sd_guard`; `IsValidSid` validates it before comparing against `my_user_sid`.
+            if unsafe { IsValidSid(ace_sid) } == 0 || unsafe { EqualSid(ace_sid, my_user_sid) } == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "named pipe DACL allows a principal other than the current user",
+                ));
+            }
+            saw_current_user_allow = true;
         }
 
         if !saw_current_user_allow {
