@@ -427,11 +427,11 @@ impl RiskClassifier {
         findings: &mut Vec<RiskFinding>,
         highest: &mut RiskLevel,
     ) {
-        let mut extra_evals = Vec::new();
         let collect_extras = depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand();
-        let resolved = resolve_command_verb(cmd_tokens, collect_extras, &mut extra_evals);
+        let mut extra_queue = ExtraEvalQueue::new(collect_extras, budget);
+        let resolved = resolve_command_verb(cmd_tokens, &mut extra_queue);
         if collect_extras {
-            for extra in extra_evals {
+            for extra in extra_queue.evals {
                 if !budget.can_expand() {
                     break;
                 }
@@ -703,6 +703,14 @@ impl ExpansionBudget {
         self.remaining_expansions > 0 && self.remaining_bytes > 0
     }
 
+    const fn remaining_expansions(&self) -> usize {
+        self.remaining_expansions
+    }
+
+    const fn remaining_bytes(&self) -> usize {
+        self.remaining_bytes
+    }
+
     fn reserve(&mut self, requested_bytes: usize) -> Option<usize> {
         if !self.can_expand() {
             return None;
@@ -713,6 +721,63 @@ impl ExpansionBudget {
         self.remaining_expansions -= 1;
         self.remaining_bytes = self.remaining_bytes.saturating_sub(granted.max(1));
         Some(granted)
+    }
+}
+
+struct ExtraEvalQueue {
+    evals: Vec<ExtraEvaluation>,
+    remaining_expansions: usize,
+    remaining_bytes: usize,
+    queued_bytes: usize,
+    sudo_shell_queued: bool,
+}
+
+impl ExtraEvalQueue {
+    const fn new(collect: bool, budget: &ExpansionBudget) -> Self {
+        if collect {
+            Self {
+                evals: Vec::new(),
+                remaining_expansions: budget.remaining_expansions(),
+                remaining_bytes: budget.remaining_bytes(),
+                queued_bytes: 0,
+                sudo_shell_queued: false,
+            }
+        } else {
+            Self {
+                evals: Vec::new(),
+                remaining_expansions: 0,
+                remaining_bytes: 0,
+                queued_bytes: 0,
+                sudo_shell_queued: false,
+            }
+        }
+    }
+
+    fn can_queue(&self) -> bool {
+        self.evals.len() < self.remaining_expansions && self.queued_bytes < self.remaining_bytes
+    }
+
+    fn max_next_bytes(&self) -> usize {
+        MAX_SINGLE_EXPANSION_BYTES.min(self.remaining_bytes.saturating_sub(self.queued_bytes))
+    }
+
+    fn push_command(&mut self, cmd: String) -> bool {
+        if !self.can_queue() || cmd.trim().is_empty() {
+            return false;
+        }
+        let cost = cmd.len().max(1);
+        self.queued_bytes = self.queued_bytes.saturating_add(cost);
+        self.evals.push(ExtraEvaluation::Command(cmd));
+        true
+    }
+
+    fn push_tokens(&mut self, tokens: Vec<SegmentToken<'static>>, total_bytes: usize) {
+        if !self.can_queue() || tokens.is_empty() {
+            return;
+        }
+        let cost = total_bytes.max(1);
+        self.queued_bytes = self.queued_bytes.saturating_add(cost);
+        self.evals.push(ExtraEvaluation::Tokens(tokens));
     }
 }
 
@@ -827,6 +892,7 @@ fn strip_simple_token_quotes(input: &str) -> String {
                                 | b'$'
                                 | b'\''
                                 | b'"'
+                                | b'\\'
                         )
                     {
                         has_space_or_meta = true;
@@ -841,7 +907,17 @@ fn strip_simple_token_quotes(input: &str) -> String {
                 if c.is_ascii_whitespace()
                     || matches!(
                         c,
-                        b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'`' | b'$' | b'\'' | b'"'
+                        b';' | b'|'
+                            | b'&'
+                            | b'<'
+                            | b'>'
+                            | b'('
+                            | b')'
+                            | b'`'
+                            | b'$'
+                            | b'\''
+                            | b'"'
+                            | b'\\'
                     )
                 {
                     has_space_or_meta = true;
@@ -1280,8 +1356,21 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
             }
             if c == b'\\'
                 && let Some(&next) = bytes.get(i + 1)
-                && matches!(next, b'\'' | b'"' | b' ')
+                && matches!(next, b'\'' | b'"' | b' ' | b'\\')
             {
+                // Preserve Windows device prefixes (`\\?\...`, `\\.\...`) so raw physical drive
+                // targets remain intact while POSIX `\\"` decodes `\\` to a single `\` and leaves
+                // the following quote as a real opener.
+                if next == b'\\'
+                    && matches!(bytes.get(i + 2), Some(b'?' | b'.'))
+                    && matches!(bytes.get(i + 3), Some(b'\\' | b'/'))
+                {
+                    if let Some(buf) = owned.as_mut() {
+                        buf.push_str(r"\\");
+                    }
+                    i += 2;
+                    continue;
+                }
                 let buf = owned
                     .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
                 buf.push(char::from(next));
@@ -1560,8 +1649,7 @@ fn skip_wrapper_flags(
 fn skip_sudo_flags(
     tokens: &[SegmentToken<'_>],
     mut idx: usize,
-    collect_extras: bool,
-    extra_evals: &mut Vec<ExtraEvaluation>,
+    extra_queue: &mut ExtraEvalQueue,
 ) -> usize {
     let mut shell_mode = false;
 
@@ -1616,13 +1704,15 @@ fn skip_sudo_flags(
     }
 
     if shell_mode
-        && collect_extras
+        && !extra_queue.sudo_shell_queued
+        && extra_queue.can_queue()
         && let Some(rest) = tokens.get(idx..)
         && !rest.is_empty()
     {
-        let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
-        if !joined.trim().is_empty() {
-            extra_evals.push(ExtraEvaluation::Command(joined));
+        let max_bytes = extra_queue.max_next_bytes();
+        let joined = join_tokens_bounded(rest, max_bytes);
+        if extra_queue.push_command(joined) {
+            extra_queue.sudo_shell_queued = true;
         }
     }
 
@@ -1686,18 +1776,22 @@ fn push_env_split_tokens(
     split_str: &str,
     trailing: Option<&[SegmentToken<'_>]>,
     seen_splits: &mut Vec<String>,
-    extra_evals: &mut Vec<ExtraEvaluation>,
+    extra_queue: &mut ExtraEvalQueue,
 ) {
+    if !extra_queue.can_queue() {
+        return;
+    }
     let trimmed = split_str.trim();
     if trimmed.is_empty() {
         return;
     }
-    let bounded = truncate_utf8_prefix(trimmed, MAX_SINGLE_EXPANSION_BYTES);
-    if seen_splits.iter().any(|existing| existing == bounded) {
+    let max_bytes = extra_queue.max_next_bytes();
+    if max_bytes == 0 {
         return;
     }
-    if seen_splits.len() < MAX_TOTAL_EXPANSIONS {
-        seen_splits.push(bounded.to_owned());
+    let bounded = truncate_utf8_prefix(trimmed, max_bytes);
+    if bounded.is_empty() || seen_splits.iter().any(|existing| existing == bounded) {
+        return;
     }
 
     let split_tokens = tokenize_segment(bounded);
@@ -1711,9 +1805,16 @@ fn push_env_split_tokens(
 
     // When the split string only contains complete non-splitting `env` flags (e.g. `-i` or
     // `-u FOO`), the outer `skip_env_flags` loop already continues into `trailing`, so skipping
-    // duplicate re-queuing avoids wasting expansion budget on `-S -i` floods.
+    // duplicate re-queuing avoids wasting expansion budget or `seen_splits` slots on `-S -i` /
+    // `-S -u Fk` floods.
     if starts_with_flag && is_complete_env_flag_prefix(&split_tokens) {
         return;
+    }
+    if starts_with_flag && max_bytes < 3 {
+        return;
+    }
+    if seen_splits.len() < MAX_TOTAL_EXPANSIONS {
+        seen_splits.push(bounded.to_owned());
     }
 
     let mut combined: Vec<SegmentToken<'static>> = Vec::new();
@@ -1728,27 +1829,33 @@ fn push_env_split_tokens(
         total_bytes += 3;
     }
 
+    let mut truncated = false;
     for tok in split_tokens {
         let text = tok.text.as_ref();
-        if total_bytes.saturating_add(text.len()) > MAX_SINGLE_EXPANSION_BYTES {
-            let avail = MAX_SINGLE_EXPANSION_BYTES.saturating_sub(total_bytes);
+        if total_bytes.saturating_add(text.len()) > max_bytes {
+            let avail = max_bytes.saturating_sub(total_bytes);
             if avail > 0 {
-                combined.push(SegmentToken {
-                    text: Cow::Owned(truncate_utf8_prefix(text, avail).to_owned()),
-                    was_quoted: tok.was_quoted,
-                    is_redirect: tok.is_redirect,
-                });
+                let prefix = truncate_utf8_prefix(text, avail);
+                if !prefix.is_empty() {
+                    total_bytes += prefix.len();
+                    combined.push(SegmentToken {
+                        text: Cow::Owned(prefix.to_owned()),
+                        was_quoted: tok.was_quoted,
+                        is_redirect: tok.is_redirect,
+                    });
+                }
             }
+            truncated = true;
             break;
         }
         total_bytes += text.len();
         combined.push(tok.into_owned());
     }
 
-    if let Some(rest) = trailing {
+    if !truncated && let Some(rest) = trailing {
         for tok in rest {
             let text = tok.text.as_ref();
-            if total_bytes.saturating_add(text.len()) > MAX_SINGLE_EXPANSION_BYTES {
+            if total_bytes.saturating_add(text.len()) > max_bytes {
                 // Keep the accumulated command prefix instead of dropping it on trailing padding.
                 break;
             }
@@ -1757,16 +1864,13 @@ fn push_env_split_tokens(
         }
     }
 
-    if !combined.is_empty() {
-        extra_evals.push(ExtraEvaluation::Tokens(combined));
-    }
+    extra_queue.push_tokens(combined, total_bytes);
 }
 
 fn skip_env_flags(
     tokens: &[SegmentToken<'_>],
     mut idx: usize,
-    collect_extras: bool,
-    extra_evals: &mut Vec<ExtraEvaluation>,
+    extra_queue: &mut ExtraEvalQueue,
 ) -> usize {
     let mut seen_splits = Vec::new();
 
@@ -1788,23 +1892,25 @@ fn skip_env_flags(
         if let Some((opt, inline_val)) = match_gnu_long_option(text, ENV_ALL_LONG_OPTIONS) {
             if opt == "split-string" {
                 if let Some(val) = inline_val {
-                    if collect_extras {
+                    if extra_queue.can_queue() {
                         let unwrapped = maybe_unwrap_shell_quotes(val, tok.was_quoted);
                         push_env_split_tokens(
                             unwrapped,
                             tokens.get(idx + 1..),
                             &mut seen_splits,
-                            extra_evals,
+                            extra_queue,
                         );
                     }
                     idx += 1;
                 } else {
-                    if collect_extras && let Some(next) = tokens.get(idx + 1) {
+                    if extra_queue.can_queue()
+                        && let Some(next) = tokens.get(idx + 1)
+                    {
                         push_env_split_tokens(
                             next.text.as_ref(),
                             tokens.get(idx + 2..),
                             &mut seen_splits,
-                            extra_evals,
+                            extra_queue,
                         );
                     }
                     idx += 2;
@@ -1831,23 +1937,25 @@ fn skip_env_flags(
                     b'S' => {
                         let attached = short.get(byte_idx + 1..).unwrap_or_default();
                         if !attached.is_empty() {
-                            if collect_extras {
+                            if extra_queue.can_queue() {
                                 let unwrapped = maybe_unwrap_shell_quotes(attached, tok.was_quoted);
                                 push_env_split_tokens(
                                     unwrapped,
                                     tokens.get(idx + 1..),
                                     &mut seen_splits,
-                                    extra_evals,
+                                    extra_queue,
                                 );
                             }
                             advance = 1;
                         } else {
-                            if collect_extras && let Some(next) = tokens.get(idx + 1) {
+                            if extra_queue.can_queue()
+                                && let Some(next) = tokens.get(idx + 1)
+                            {
                                 push_env_split_tokens(
                                     next.text.as_ref(),
                                     tokens.get(idx + 2..),
                                     &mut seen_splits,
-                                    extra_evals,
+                                    extra_queue,
                                 );
                             }
                             advance = 2;
@@ -1876,8 +1984,7 @@ fn skip_env_flags(
 
 fn resolve_command_verb(
     tokens: &[SegmentToken<'_>],
-    collect_extras: bool,
-    extra_evals: &mut Vec<ExtraEvaluation>,
+    extra_queue: &mut ExtraEvalQueue,
 ) -> Option<(usize, String)> {
     let mut idx = 0usize;
     while let Some(tok) = tokens.get(idx) {
@@ -1897,7 +2004,7 @@ fn resolve_command_verb(
             continue;
         }
         let candidate = if !tok.was_quoted {
-            text.trim_start_matches(['(', '{', '!'])
+            text.trim_start_matches(['(', '{', '!', '&'])
         } else {
             text
         };
@@ -1908,13 +2015,13 @@ fn resolve_command_verb(
         let base = command_basename(candidate);
         match base.as_str() {
             "sudo" => {
-                idx = skip_sudo_flags(tokens, idx + 1, collect_extras, extra_evals);
+                idx = skip_sudo_flags(tokens, idx + 1, extra_queue);
             }
             "doas" => {
                 idx = skip_wrapper_flags(tokens, idx + 1, DOAS_SHORT_VALUE_FLAGS, &[], &[], false);
             }
             "env" => {
-                idx = skip_env_flags(tokens, idx + 1, collect_extras, extra_evals);
+                idx = skip_env_flags(tokens, idx + 1, extra_queue);
             }
             "exec" => {
                 idx = skip_wrapper_flags(tokens, idx + 1, b"a", &[], &[], false);
@@ -1943,7 +2050,7 @@ fn resolve_command_verb(
                 );
             }
             "eval" => {
-                if collect_extras {
+                if extra_queue.can_queue() {
                     let arg_start = if tokens
                         .get(idx + 1)
                         .is_some_and(|next| next.text.as_ref() == "--")
@@ -1955,10 +2062,9 @@ fn resolve_command_verb(
                     if let Some(rest) = tokens.get(arg_start..)
                         && !rest.is_empty()
                     {
-                        let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
-                        if !joined.trim().is_empty() {
-                            extra_evals.push(ExtraEvaluation::Command(joined));
-                        }
+                        let max_bytes = extra_queue.max_next_bytes();
+                        let joined = join_tokens_bounded(rest, max_bytes);
+                        extra_queue.push_command(joined);
                     }
                 }
                 return Some((idx, base));

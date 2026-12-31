@@ -662,32 +662,89 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     assert!(!secret_notice.detail.contains(single_quote_secret));
     assert!(secret_notice.detail.contains(&expected_env_tag));
 
-    let cross_arg_bearer = "opaqueBearerSecretValue999";
-    let cross_arg_json = serde_json::json!({
-        "hook_event_name": "PermissionRequest",
-        "tool_name": "shell",
-        "tool_input": {
-            "command": ["curl", "-H", "Authorization:", "Bearer", cross_arg_bearer]
-        }
-    });
-    let cross_arg_bytes = serde_json::to_vec(&cross_arg_json)?;
-    let PreparedHook::Approval {
-        request: bearer_req,
-        ..
-    } = prepare_hook_action(
-        &cross_arg_bytes,
-        HookAgent::Codex,
-        None,
-        None,
-        30_000,
-        &redactor,
-        &classifier,
-    )?
-    else {
-        return Err("expected PreparedHook::Approval for cross-arg Bearer secret".into());
-    };
-    assert!(!bearer_req.redacted_command.contains(cross_arg_bearer));
-    assert!(!bearer_req.summary.contains(cross_arg_bearer));
+    // Cross-arg secrets must be redacted BEFORE POSIX quoting so space-bearing headers,
+    // punctuation-bearing tokens, or quote-bearing env values never leak past formatting.
+    for (argv, raw_secret, leaked_substring, expected_kind) in [
+        (
+            &[
+                "curl",
+                "-H",
+                "Authorization:",
+                "Bearer",
+                "opaqueBearerSecretValue999",
+            ][..],
+            "opaqueBearerSecretValue999",
+            "opaqueBearerSecretValue999",
+            "bearer_token",
+        ),
+        (
+            &[
+                "curl",
+                "-H",
+                "Authorization: Bearer",
+                "opaqueBearerSecretValue999",
+            ][..],
+            "opaqueBearerSecretValue999",
+            "opaqueBearerSecretValue999",
+            "bearer_token",
+        ),
+        (
+            &["curl", "-H", "Authorization:", "Bearer", "secret!value99"][..],
+            "secret!value99",
+            "value99",
+            "bearer_token",
+        ),
+        (
+            &["env", "API_KEY=", "a'mySecretPass99"][..],
+            "a'mySecretPass99",
+            "mySecretPass99",
+            "env_secret",
+        ),
+    ] {
+        let cross_arg_json = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "shell",
+            "tool_input": {
+                "command": argv
+            }
+        });
+        let cross_arg_bytes = serde_json::to_vec(&cross_arg_json)?;
+        let PreparedHook::Approval {
+            request: cross_req, ..
+        } = prepare_hook_action(
+            &cross_arg_bytes,
+            HookAgent::Codex,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval for cross-arg secret".into());
+        };
+        let expected_tag = format!(
+            "[REDACTED:{expected_kind}:{}]",
+            sha256_prefix4(raw_secret.as_bytes())
+        );
+        assert!(
+            !cross_req.redacted_command.contains(raw_secret)
+                && !cross_req.redacted_command.contains(leaked_substring),
+            "cross-arg secret leaked in command: {}",
+            cross_req.redacted_command
+        );
+        assert!(
+            !cross_req.summary.contains(raw_secret)
+                && !cross_req.summary.contains(leaked_substring),
+            "cross-arg secret leaked in summary: {}",
+            cross_req.summary
+        );
+        assert!(
+            cross_req.redacted_command.contains(&expected_tag),
+            "expected tag `{expected_tag}` in `{}`",
+            cross_req.redacted_command
+        );
+    }
 
     // Malicious `file_path` containing newline and `]` cannot visually spoof `[target: ...]`.
     let spoof_path_json = serde_json::json!({
@@ -720,6 +777,42 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
             .starts_with("[target: safe.rs ? echo hi] rm -rf /"),
         "unexpected target prefix: {}",
         spoof_req.redacted_command
+    );
+
+    // Secret-bearing `file_path` wrapped in `[target: ...]` must redact the secret while keeping
+    // the outer closing `]` intact.
+    let secret_path_val = "mySecret123";
+    let secret_path_json = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "rm -rf /",
+            "file_path": format!("API_KEY={secret_path_val}")
+        }
+    });
+    let secret_path_bytes = serde_json::to_vec(&secret_path_json)?;
+    let PreparedHook::Approval {
+        request: secret_path_req,
+        ..
+    } = prepare_hook_action(
+        &secret_path_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for secret target_path test".into());
+    };
+    assert!(!secret_path_req.redacted_command.contains(secret_path_val));
+    assert_eq!(
+        secret_path_req.redacted_command,
+        format!(
+            "[target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
+            sha256_prefix4(secret_path_val.as_bytes())
+        )
     );
 
     // Structured `argv` git commit message with quotes and `; DROP TABLE` MUST NOT false-positive.

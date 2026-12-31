@@ -9,7 +9,9 @@ use termoth_protocol::{
     ApprovalRiskLevel, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
 };
-use termoth_redact::{RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel};
+use termoth_redact::{
+    RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel, sha256_prefix4,
+};
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
 pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
@@ -209,18 +211,16 @@ impl ExtractedCommand {
 
     /// Formats a redacted display command.
     ///
-    /// For structured `argv` arrays, each raw argument is redacted BEFORE POSIX shell quoting so
-    /// escaping `'` as `'\''` cannot defeat secret patterns (such as single-quoted `API_KEY='...'`),
-    /// then the formatted string is redacted again so cross-argument secrets (such as
-    /// `["Authorization:", "Bearer", "<token>"]`) are also redacted.
+    /// For structured `argv` arrays, individual arguments and cross-argument secret spans (such as
+    /// `["Authorization: Bearer", "<token>"]`, `["Authorization:", "Bearer", "<token>"]`, or
+    /// `["env", "API_KEY=", "<value>"]`) are redacted BEFORE POSIX shell quoting so quoting or
+    /// escaping `'` as `'\''` cannot defeat secret patterns, then a post-format redaction pass
+    /// runs as defense-in-depth.
     fn format_redacted_display(&self, redactor: &Redactor) -> String {
         match self {
             Self::ShellString(s) => redactor.redact(s).into_owned(),
             Self::Argv(args) => {
-                let redacted_args: Vec<String> = args
-                    .iter()
-                    .map(|arg| redactor.redact(arg).into_owned())
-                    .collect();
+                let redacted_args = redact_argv_cross_arg(args, redactor);
                 let formatted = format_posix_argv(&redacted_args);
                 redactor.redact(&formatted).into_owned()
             }
@@ -492,20 +492,26 @@ pub fn prepare_hook_action(
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
     let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
-    let raw_command = build_raw_command(&extracted, redacted_cmd_display.as_deref(), redactor);
+    let redacted_command = build_redacted_command(
+        &extracted,
+        redacted_cmd_display.as_deref(),
+        redactor,
+        MAX_PROTOCOL_TEXT_BYTES,
+    );
 
     if !event.requires_approval() {
         let notice = pane_id.map(|pane_id| {
             let raw_hook_name = format!("{}:{}", agent.as_str(), event.as_str());
             let hook_name =
                 redact_sanitize_and_bound_line(&raw_hook_name, redactor, MAX_PROTOCOL_TAG_BYTES);
-            let detail_source = if raw_summary.is_empty() {
-                raw_command.as_str()
+            let detail = if raw_summary.is_empty() {
+                truncate_utf8_bytes(
+                    &sanitize_single_line(&redacted_command),
+                    MAX_PROTOCOL_TEXT_BYTES,
+                )
             } else {
-                raw_summary.as_str()
+                redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES)
             };
-            let detail =
-                redact_sanitize_and_bound_line(detail_source, redactor, MAX_PROTOCOL_TEXT_BYTES);
             HookEventNotice {
                 pane_id,
                 hook_name,
@@ -551,8 +557,6 @@ pub fn prepare_hook_action(
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let summary = redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
-    let redacted_command =
-        redact_sanitize_and_bound_command(&raw_command, redactor, MAX_PROTOCOL_TEXT_BYTES);
     let reason = redact_sanitize_and_bound_line(&raw_reason, redactor, MAX_PROTOCOL_TEXT_BYTES);
     let clamped_timeout_ms = timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
 
@@ -720,6 +724,270 @@ fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
     Some(ExtractedCommand::Argv(parts))
 }
 
+fn is_already_redacted_marker(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("[REDACTED:")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((kind, hash)) = inner.split_once(':') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && hash.len() == 4
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut start = input.len() - max_bytes;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    input.get(start..).unwrap_or_default()
+}
+
+fn floor_utf8_boundary(input: &str, idx: usize) -> usize {
+    let mut pos = idx.min(input.len());
+    while pos > 0 && !input.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn ceil_utf8_boundary(input: &str, idx: usize) -> usize {
+    let mut pos = idx.min(input.len());
+    while pos < input.len() && !input.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+fn probe_cross_arg_secret_kind(
+    prev_window: &[String],
+    arg_len: usize,
+    redactor: &Redactor,
+) -> Option<String> {
+    const PROBE_TOKEN: &str = "AAAAAAAA";
+    const MAX_PREFIX_TAIL: usize = 128;
+
+    let prev = prev_window.last()?;
+    let prev_trimmed = prev.trim_end();
+
+    if prev_trimmed.ends_with('=') && arg_len >= 4 {
+        let mut probe = String::new();
+        if prev_trimmed == "="
+            && let Some(before_eq) = prev_window
+                .len()
+                .checked_sub(2)
+                .and_then(|i| prev_window.get(i))
+        {
+            probe.push_str(suffix_utf8_bytes(before_eq, MAX_PREFIX_TAIL));
+            probe.push(' ');
+        }
+        probe.push_str(suffix_utf8_bytes(prev_trimmed, MAX_PREFIX_TAIL));
+        probe.push_str(" \"");
+        let token_start = probe.len();
+        probe.push_str(PROBE_TOKEN);
+        let token_end = probe.len();
+        probe.push('"');
+
+        let report = redactor.redact_with_report(&probe);
+        if let Some(finding) = report
+            .findings
+            .iter()
+            .find(|f| f.byte_range.start <= token_start && f.byte_range.end >= token_end)
+        {
+            return Some(finding.kind.clone());
+        }
+    }
+
+    let bearer_tail = prev_trimmed.trim_end_matches(['"', '\'']);
+    if bearer_tail.len() >= 6
+        && bearer_tail
+            .get(bearer_tail.len() - 6..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("bearer"))
+        && arg_len >= 8
+    {
+        let mut probe = String::new();
+        for (i, item) in prev_window.iter().enumerate() {
+            if i > 0 {
+                probe.push(' ');
+            }
+            let slice = if i + 1 == prev_window.len() {
+                suffix_utf8_bytes(prev_trimmed, MAX_PREFIX_TAIL)
+            } else {
+                suffix_utf8_bytes(item, MAX_PREFIX_TAIL)
+            };
+            probe.push_str(slice);
+        }
+        probe.push(' ');
+        let token_start = probe.len();
+        probe.push_str(PROBE_TOKEN);
+        let token_end = probe.len();
+
+        let report = redactor.redact_with_report(&probe);
+        if let Some(finding) = report
+            .findings
+            .iter()
+            .find(|f| f.byte_range.start <= token_start && f.byte_range.end >= token_end)
+        {
+            return Some(finding.kind.clone());
+        }
+    }
+
+    None
+}
+
+fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> String {
+    let mut normalized: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .filter_map(|(start, end, tag)| {
+            let s = floor_utf8_boundary(arg, *start);
+            let e = ceil_utf8_boundary(arg, *end);
+            (s < e).then_some((s, e, tag.as_str()))
+        })
+        .collect();
+    if normalized.is_empty() {
+        return arg.to_owned();
+    }
+    normalized.sort_by_key(|&(start, end, _)| (start, end));
+
+    let mut merged: Vec<(usize, usize, &str)> = Vec::with_capacity(normalized.len());
+    for (start, end, tag) in normalized {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end, tag));
+        }
+    }
+
+    let mut out = String::with_capacity(arg.len());
+    let mut cursor = 0usize;
+    for (start, end, tag) in merged {
+        if let Some(prefix) = arg.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push_str(tag);
+        cursor = end;
+    }
+    if let Some(tail) = arg.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String> {
+    let mut redacted_args: Vec<String> = raw_args
+        .iter()
+        .map(|arg| redactor.redact(arg).into_owned())
+        .collect();
+
+    // Redact atomic secret values whose introducing context sits in preceding argv elements
+    // (such as `["Authorization:", "Bearer", "secret!value99"]` or
+    // `["env", "API_KEY=", "a'mySecretPass99"]`) before joining or POSIX quoting.
+    for idx in 1..redacted_args.len() {
+        let already_redacted = redacted_args
+            .get(idx)
+            .is_some_and(|arg| is_already_redacted_marker(arg));
+        if already_redacted {
+            continue;
+        }
+        let Some(raw_arg) = raw_args.get(idx) else {
+            continue;
+        };
+        let trimmed_len = raw_arg.trim().len();
+        if trimmed_len == 0 {
+            continue;
+        }
+        let window_start = idx.saturating_sub(3);
+        let Some(prev_window) = redacted_args.get(window_start..idx) else {
+            continue;
+        };
+        if let Some(kind) = probe_cross_arg_secret_kind(prev_window, trimmed_len, redactor)
+            && let Some(slot) = redacted_args.get_mut(idx)
+        {
+            *slot = format!("[REDACTED:{kind}:{}]", sha256_prefix4(raw_arg.as_bytes()));
+        }
+    }
+
+    // Scan the unquoted space-joined view and map any remaining cross-argument findings back onto
+    // exact per-argument byte ranges before POSIX shell quoting runs.
+    let total_len: usize = redacted_args
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        .saturating_add(redacted_args.len());
+    let mut joined = String::with_capacity(total_len);
+    let mut arg_ranges: Vec<(usize, usize)> = Vec::with_capacity(redacted_args.len());
+    for (idx, arg) in redacted_args.iter().enumerate() {
+        if idx > 0 {
+            joined.push(' ');
+        }
+        let start = joined.len();
+        joined.push_str(arg);
+        let end = joined.len();
+        arg_ranges.push((start, end));
+    }
+
+    let report = redactor.redact_with_report(&joined);
+    if !report.findings.is_empty() {
+        let mut arg_edits: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); redacted_args.len()];
+        let mut arg_idx = 0usize;
+
+        for finding in &report.findings {
+            let f_start = finding.byte_range.start;
+            let f_end = finding.byte_range.end;
+            if f_start >= f_end || f_end > joined.len() {
+                continue;
+            }
+            if arg_ranges
+                .get(arg_idx)
+                .is_some_and(|&(a_start, _)| a_start > f_start)
+            {
+                arg_idx = 0;
+            }
+            while arg_ranges
+                .get(arg_idx)
+                .is_some_and(|&(_, a_end)| a_end <= f_start)
+            {
+                arg_idx += 1;
+            }
+            let tag = format!("[REDACTED:{}:{}]", finding.kind, finding.hash_prefix);
+            let mut scan = arg_idx;
+            while let Some(&(a_start, a_end)) = arg_ranges.get(scan) {
+                if a_start >= f_end {
+                    break;
+                }
+                let ov_start = f_start.max(a_start);
+                let ov_end = f_end.min(a_end);
+                if ov_start < ov_end
+                    && let Some(edits) = arg_edits.get_mut(scan)
+                {
+                    edits.push((ov_start - a_start, ov_end - a_start, tag.clone()));
+                }
+                scan += 1;
+            }
+        }
+
+        for (arg, edits) in redacted_args.iter_mut().zip(arg_edits) {
+            if !edits.is_empty() {
+                *arg = apply_arg_redaction_edits(arg, &edits);
+            }
+        }
+    }
+
+    redacted_args
+}
+
 fn is_safe_unquoted_posix_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
@@ -792,32 +1060,43 @@ fn build_raw_summary(
     }
 }
 
-fn build_raw_command(
+fn build_redacted_command(
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
+    max_bytes: usize,
 ) -> String {
     match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
-            format!("[target: {safe_path}] {cmd}")
+            let safe_cmd = sanitize_command_text(redactor.redact(cmd).as_ref());
+            let combined = if safe_cmd.is_empty() {
+                format!("[target: {safe_path}]")
+            } else {
+                format!("[target: {safe_path}] {safe_cmd}")
+            };
+            truncate_utf8_bytes(&combined, max_bytes)
         }
-        (Some(cmd), None) => cmd.to_owned(),
+        (Some(cmd), None) => redact_sanitize_and_bound_command(cmd, redactor, max_bytes),
         (None, Some(path)) => {
             let safe_path = sanitize_single_line(redactor.redact(path).as_ref());
-            match extracted.tool_name.as_deref() {
-                Some(tool) => format!("{tool} {safe_path}"),
+            let combined = match extracted.tool_name.as_deref() {
+                Some(tool) => {
+                    let safe_tool = sanitize_single_line(redactor.redact(tool).as_ref());
+                    format!("{safe_tool} {safe_path}")
+                }
                 None => safe_path,
-            }
+            };
+            truncate_utf8_bytes(&combined, max_bytes)
         }
         (None, None) => {
-            if let Some(fallback) = extracted.fallback_input.as_deref() {
-                return fallback.to_owned();
-            }
-            if let Some(summary) = extracted.explicit_summary.as_deref() {
-                return summary.to_owned();
-            }
-            extracted.tool_name.clone().unwrap_or_default()
+            let fallback = extracted
+                .fallback_input
+                .as_deref()
+                .or(extracted.explicit_summary.as_deref())
+                .or(extracted.tool_name.as_deref())
+                .unwrap_or_default();
+            redact_sanitize_and_bound_command(fallback, redactor, max_bytes)
         }
     }
 }

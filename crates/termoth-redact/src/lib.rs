@@ -311,6 +311,11 @@ mod tests {
             r#"bash -c 'echo "`rm -rf /`"'"#,
             "bash -c '(rm -rf /)'",
             "pwsh -c '& { rm -rf / }'",
+            "pwsh -c '&{rm -rf /}'",
+            "env -S '&{rm -rf /}'",
+            r#"echo 'a\'"b c" && rm -rf /"#,
+            r#"echo \\"a b" > .env"#,
+            r#"rm \\"a b" -rf /"#,
             "eval 'rm -rf /'",
             "exec rm -rf /",
             "exec -a fake -lc rm -rf /",
@@ -441,6 +446,48 @@ mod tests {
                 .level,
             RiskLevel::Critical
         );
+
+        // Collection-time expansion cap prevents OOM amplification on distinct `env -S` floods
+        // and chained `sudo -s` wrappers while still completing instantaneously.
+        let medium_padding = "A".repeat(200 * 1024);
+        let distinct_env_flags: Vec<String> = (0..1_024).map(|i| format!("-S{i:04}")).collect();
+        let mut distinct_env_argv: Vec<&str> = Vec::with_capacity(distinct_env_flags.len() + 2);
+        distinct_env_argv.push("env");
+        distinct_env_argv.extend(distinct_env_flags.iter().map(String::as_str));
+        distinct_env_argv.push(medium_padding.as_str());
+        assert!(classifier.classify_argv(&distinct_env_argv).is_safe());
+
+        // Distinct no-op `-S -u Fk` prefixes must not exhaust `seen_splits` before a later payload.
+        let mut noop_env_argv: Vec<String> = vec!["env".to_owned()];
+        for i in 0..40 {
+            noop_env_argv.push("-S".to_owned());
+            noop_env_argv.push(format!("-u F{i}"));
+        }
+        noop_env_argv.push("-S".to_owned());
+        noop_env_argv.push("bash -c 'rm -rf /'".to_owned());
+        assert_eq!(
+            classifier.classify_argv(&noop_env_argv).level,
+            RiskLevel::Critical
+        );
+
+        let mut sudo_chain_argv: Vec<&str> = Vec::with_capacity(2_049);
+        for _ in 0..1_024 {
+            sudo_chain_argv.push("sudo");
+            sudo_chain_argv.push("-s");
+        }
+        sudo_chain_argv.push("rm -rf /");
+        assert_eq!(
+            classifier.classify_argv(&sudo_chain_argv).level,
+            RiskLevel::Critical
+        );
+
+        let mut sudo_pad_argv: Vec<&str> = Vec::with_capacity(2_049);
+        for _ in 0..1_024 {
+            sudo_pad_argv.push("sudo");
+            sudo_pad_argv.push("-s");
+        }
+        sudo_pad_argv.push(trailing_padding.as_str());
+        assert!(classifier.classify_argv(&sudo_pad_argv).is_safe());
 
         // Nested `env -S` branching amplification is capped by the global expansion budget.
         let nested_env = r#"env -S "env -S 'echo ok' -S 'echo ok' -S 'echo ok'" -S "env -S 'echo ok' -S 'echo ok'""#;
