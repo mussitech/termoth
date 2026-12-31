@@ -1,11 +1,17 @@
 use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use termoth_pty::{
     BoundedOutputQueue, ExitStatus, PtyConfig, PtyError, PtyRead, PtySession, PtySize, PtyState,
-    discover_shells, is_scrubbed_nested_agent_env_key,
+    discover_shells, is_scrubbed_nested_agent_env_key, is_shell_integration_disabled_value,
+    stage_shell_integration_in,
 };
+#[cfg(unix)]
+use termoth_pty::{SHELL_INTEGRATION_ENV_KEY, ShellKind};
 
 fn strip_vt_escapes(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -744,6 +750,326 @@ fn verify_term_env_defaults_and_override_inside_pty() -> Result<(), Box<dyn Erro
         Duration::from_secs(10),
     )?;
     let _ = explicit_session.close()?;
+
+    Ok(())
+}
+
+static SHELL_INT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = SHELL_INT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("termoth-pty-si-{}-{seq}-{tag}", std::process::id()));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(unix)]
+fn read_until_raw_contains(
+    session: &PtySession,
+    raw: &mut Vec<u8>,
+    needle: &[u8],
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if contains_subslice(raw, needle) {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out waiting for raw marker {:?} (captured {} bytes: {:?})",
+                String::from_utf8_lossy(needle),
+                raw.len(),
+                String::from_utf8_lossy(raw),
+            )
+            .into());
+        }
+        match session.read_chunk_timeout(remaining) {
+            PtyRead::Data(chunk) => raw.extend_from_slice(&chunk),
+            PtyRead::Eof => {
+                if contains_subslice(raw, needle) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "PTY reached EOF before raw marker {:?} appeared (captured: {:?})",
+                    String::from_utf8_lossy(needle),
+                    String::from_utf8_lossy(raw),
+                )
+                .into());
+            }
+            PtyRead::WouldBlock => {}
+        }
+    }
+}
+
+#[test]
+fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
+-> Result<(), Box<dyn Error>> {
+    // 1. Opt-out value parser contract.
+    for disabled in [
+        "0",
+        "off",
+        "OFF",
+        "false",
+        "False",
+        "disabled",
+        " DISABLED ",
+    ] {
+        assert!(
+            is_shell_integration_disabled_value(disabled),
+            "expected '{disabled}' to disable shell integration"
+        );
+    }
+    for enabled in ["", "1", "on", "true", "enabled"] {
+        assert!(
+            !is_shell_integration_disabled_value(enabled),
+            "expected '{enabled}' NOT to disable shell integration"
+        );
+    }
+
+    // 2. Owner-only staging permissions (0700 dirs, 0600 files on Unix) and idempotency.
+    let sandbox = TempTestDir::new("stage")?;
+    let stage_root = sandbox.path().join("shell-integration");
+    let staged = stage_shell_integration_in(&stage_root)?;
+    let staged_again = stage_shell_integration_in(&stage_root)?;
+    assert_eq!(staged, staged_again);
+
+    let expected_dirs = [
+        staged.root.clone(),
+        staged.zsh_dir.clone(),
+        staged.root.join("bash"),
+        staged.fish_data_dir.clone(),
+        staged.fish_data_dir.join("vendor_conf.d"),
+        staged.root.join("pwsh"),
+    ];
+    let expected_files = [
+        staged.zsh_dir.join(".zshenv"),
+        staged.zsh_dir.join(".zprofile"),
+        staged.zsh_dir.join(".zshrc"),
+        staged.bash_init.clone(),
+        staged
+            .fish_data_dir
+            .join("vendor_conf.d")
+            .join("termoth-integration.fish"),
+        staged.pwsh_script.clone(),
+    ];
+
+    for dir in &expected_dirs {
+        let meta = fs::symlink_metadata(dir)?;
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                meta.permissions().mode() & 0o7777,
+                0o700,
+                "staged directory `{}` must enforce exact 0o700 permissions",
+                dir.display()
+            );
+        }
+    }
+
+    for file in &expected_files {
+        let meta = fs::symlink_metadata(file)?;
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                meta.permissions().mode() & 0o7777,
+                0o600,
+                "staged script `{}` must enforce exact 0o600 permissions",
+                file.display()
+            );
+        }
+    }
+
+    // 3. Symlink refusal at root, subdirectory, and script file boundaries (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let decoy_dir = sandbox.path().join("decoy-dir");
+        fs::create_dir(&decoy_dir)?;
+
+        let sym_root = sandbox.path().join("sym-root");
+        symlink(&decoy_dir, &sym_root)?;
+        assert!(
+            stage_shell_integration_in(&sym_root).is_err(),
+            "staging must refuse symlinked root directory"
+        );
+        assert!(fs::read_dir(&decoy_dir)?.next().is_none());
+
+        let sub_case = sandbox.path().join("sub-case");
+        fs::create_dir(&sub_case)?;
+        symlink(&decoy_dir, sub_case.join("zsh"))?;
+        assert!(
+            stage_shell_integration_in(&sub_case).is_err(),
+            "staging must refuse symlinked shell subdirectory"
+        );
+        assert!(fs::read_dir(&decoy_dir)?.next().is_none());
+
+        let file_case = sandbox.path().join("file-case");
+        let file_case_zsh = file_case.join("zsh");
+        fs::create_dir_all(&file_case_zsh)?;
+        let decoy_file = sandbox.path().join("decoy-file");
+        fs::write(&decoy_file, b"DO_NOT_OVERWRITE")?;
+        symlink(&decoy_file, file_case_zsh.join(".zshrc"))?;
+        assert!(
+            stage_shell_integration_in(&file_case).is_err(),
+            "staging must refuse symlinked script target"
+        );
+        assert_eq!(fs::read(&decoy_file)?, b"DO_NOT_OVERWRITE");
+    }
+
+    // 4. End-to-end interactive Zsh contract: preserves user ZDOTDIR + user rc files,
+    //    emits OSC 133 A/B/C/D and OSC 7, and cleanly honors TERMOTH_SHELL_INTEGRATION=0.
+    #[cfg(unix)]
+    if let Some(zsh_info) = discover_shells()
+        .into_iter()
+        .find(|s| s.kind == ShellKind::Zsh)
+    {
+        let user_zdot = sandbox.path().join("user-zdot");
+        fs::create_dir(&user_zdot)?;
+        fs::write(
+            user_zdot.join(".zshenv"),
+            b"export TERMOTH_TEST_ZSHENV=env_ok\n",
+        )?;
+        fs::write(
+            user_zdot.join(".zshrc"),
+            b"export TERMOTH_TEST_ZSHRC=rc_ok\nPS1='TERMOTH_ZPROMPT> '\n",
+        )?;
+        let user_zdot_str = user_zdot.to_string_lossy().into_owned();
+        let zsh_program = zsh_info.path.to_string_lossy().into_owned();
+
+        // 4a. Enabled: ZDOTDIR restored, user rc ran, OSC 133 A/B/C/D & OSC 7 emitted.
+        let enabled_cfg = PtyConfig {
+            program: Some(zsh_program.clone()),
+            cwd: Some(sandbox.path().to_path_buf()),
+            size: PtySize::new(200, 24),
+            env: vec![
+                ("ZDOTDIR".to_owned(), user_zdot_str.clone()),
+                (SHELL_INTEGRATION_ENV_KEY.to_owned(), "1".to_owned()),
+            ],
+            ..PtyConfig::default()
+        };
+        let session = PtySession::spawn(enabled_cfg)?;
+        let writer = session.writer();
+        let mut raw = Vec::new();
+        let _ = read_until_contains(
+            &session,
+            &mut raw,
+            "TERMOTH_ZPROMPT>",
+            Duration::from_secs(10),
+        )?;
+
+        writer.write_all(
+            b"printf 'ZSTATE=%s|%s|%s\\n' \"$ZDOTDIR\" \"$TERMOTH_TEST_ZSHENV\" \"$TERMOTH_TEST_ZSHRC\"\n",
+        )?;
+        let expected_state = format!("ZSTATE={user_zdot_str}|env_ok|rc_ok");
+        let _ = read_until_contains(&session, &mut raw, &expected_state, Duration::from_secs(10))?;
+        read_until_raw_contains(
+            &session,
+            &mut raw,
+            b"\x1b]133;D;0\x07",
+            Duration::from_secs(10),
+        )?;
+
+        writer.write_all(b"exit 0\n")?;
+        let status = session
+            .wait_timeout(Duration::from_secs(10))?
+            .ok_or("zsh session did not exit within 10s")?;
+        assert!(status.success());
+        let _ = session.close()?;
+
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;A;cl=line\x07"),
+            "missing OSC 133;A;cl=line in Zsh PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;B\x07"),
+            "missing OSC 133;B in Zsh PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;C\x07"),
+            "missing OSC 133;C in Zsh PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]133;D;0\x07"),
+            "missing OSC 133;D;0 in Zsh PTY output"
+        );
+        assert!(
+            contains_subslice(&raw, b"\x1b]7;file://localhost"),
+            "missing OSC 7 file://localhost URI in Zsh PTY output"
+        );
+
+        // 4b. Opt-out via TERMOTH_SHELL_INTEGRATION=0: user rc runs, ZERO OSC 133 emitted.
+        let optout_cfg = PtyConfig {
+            program: Some(zsh_program),
+            cwd: Some(sandbox.path().to_path_buf()),
+            size: PtySize::new(200, 24),
+            env: vec![
+                ("ZDOTDIR".to_owned(), user_zdot_str.clone()),
+                (SHELL_INTEGRATION_ENV_KEY.to_owned(), "0".to_owned()),
+            ],
+            ..PtyConfig::default()
+        };
+        let optout_session = PtySession::spawn(optout_cfg)?;
+        let optout_writer = optout_session.writer();
+        let mut optout_raw = Vec::new();
+        let _ = read_until_contains(
+            &optout_session,
+            &mut optout_raw,
+            "TERMOTH_ZPROMPT>",
+            Duration::from_secs(10),
+        )?;
+        optout_writer
+            .write_all(b"printf 'OPTOUT=%s|%s\\n' \"$ZDOTDIR\" \"$TERMOTH_TEST_ZSHRC\"\n")?;
+        let expected_optout = format!("OPTOUT={user_zdot_str}|rc_ok");
+        let _ = read_until_contains(
+            &optout_session,
+            &mut optout_raw,
+            &expected_optout,
+            Duration::from_secs(10),
+        )?;
+        optout_writer.write_all(b"exit 0\n")?;
+        let optout_status = optout_session
+            .wait_timeout(Duration::from_secs(10))?
+            .ok_or("opt-out zsh session did not exit within 10s")?;
+        assert!(optout_status.success());
+        let _ = optout_session.close()?;
+
+        assert!(
+            !contains_subslice(&optout_raw, b"\x1b]133;A"),
+            "TERMOTH_SHELL_INTEGRATION=0 must skip OSC 133 injection"
+        );
+    }
 
     Ok(())
 }

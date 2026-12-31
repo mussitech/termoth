@@ -37,6 +37,9 @@ const INPUT_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
 const FORCE_CLOSE_GRACE_MS: u64 = 50;
+/// Brief anti-flash hold after a grid resize so an interactive shell's `SIGWINCH` prompt
+/// redraw lands inside the resized `Full` frame instead of flashing a blanked prompt.
+const POST_RESIZE_RENDER_HOLD: Duration = Duration::from_millis(24);
 
 /// Validates terminal grid dimensions consistently across `SpawnPane`, `ResizePane`, and `AttachPane`.
 pub(crate) fn validate_terminal_size(size: TerminalSize) -> Result<(), DaemonError> {
@@ -112,6 +115,13 @@ pub(crate) fn validate_spawn_request(
 enum PtyBridgeEvent {
     Output(Vec<u8>),
     Eof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeOutcome {
+    Unchanged,
+    PixelOnly,
+    GridChanged,
 }
 
 type InputPacket = (Vec<u8>, OwnedSemaphorePermit);
@@ -332,6 +342,7 @@ impl PaneHandle {
             last_key_mode: initial_key_mode,
             last_frame_meta: FrameMeta::empty(size.cols, size.rows),
             sync_hold_deadline: None,
+            post_resize_hold_deadline: None,
             dec2026_max_hold: params.dec2026_max_hold,
             idle_compress_after: params.idle_compress_after,
             pty_grace_period_ms: params.pty_grace_period_ms,
@@ -741,6 +752,7 @@ struct PaneActor {
     last_key_mode: KeyModeState,
     last_frame_meta: FrameMeta,
     sync_hold_deadline: Option<Instant>,
+    post_resize_hold_deadline: Option<Instant>,
     dec2026_max_hold: Duration,
     idle_compress_after: Duration,
     pty_grace_period_ms: u64,
@@ -767,6 +779,7 @@ impl PaneActor {
             }
 
             let dec2026_deadline = self.sync_hold_deadline;
+            let post_resize_deadline = self.post_resize_hold_deadline;
             let idle_deadline = if !self.compressed_since_activity {
                 Some(self.last_activity + self.idle_compress_after)
             } else {
@@ -814,6 +827,15 @@ impl PaneActor {
                     // application cannot freeze rendering indefinitely.
                     self.sync_hold_deadline = None;
                     self.flush_render_deltas();
+                }
+
+                () = sleep_until_optional(post_resize_deadline), if post_resize_deadline.is_some() => {
+                    // Post-resize anti-flash hold expired: flush the resized Full frame even if
+                    // the foreground process does not redraw on SIGWINCH.
+                    self.post_resize_hold_deadline = None;
+                    if self.sync_hold_deadline.is_none() {
+                        self.flush_render_deltas();
+                    }
                 }
 
                 () = sleep_until_optional(idle_deadline), if idle_deadline.is_some() => {
@@ -869,6 +891,10 @@ impl PaneActor {
                         });
                     }
                 }
+
+                // PTY output arrived (including any shell SIGWINCH redraw): release any
+                // post-resize hold immediately so the redraw coalesces into the pending Full frame.
+                self.post_resize_hold_deadline = None;
 
                 if !self.subscribers.is_empty() {
                     if report.synchronized_output {
@@ -953,6 +979,7 @@ impl PaneActor {
                 self.subscribers.remove(&client_id);
                 if self.subscribers.is_empty() {
                     self.sync_hold_deadline = None;
+                    self.post_resize_hold_deadline = None;
                     self.compress_scrollback();
                     self.compressed_since_activity = true;
                 }
@@ -974,6 +1001,7 @@ impl PaneActor {
                             sub.last_acked_seq = sub.last_acked_seq.max(seq);
                             sub.in_flight_seq = None;
                             self.sync_hold_deadline.is_none()
+                                && self.post_resize_hold_deadline.is_none()
                                 && (sub.dirty || self.has_vt_dirty || self.force_full_next_render)
                         } else {
                             // Ignore stale, duplicate, or out-of-order FrameAck.
@@ -1034,6 +1062,7 @@ impl PaneActor {
         self.compressed_since_activity = false;
 
         let mut resized_existing = false;
+        let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
         if requested_size.cols != 0 || requested_size.rows != 0 {
             validate_terminal_size(requested_size)?;
             if requested_size.cols != self.size.cols || requested_size.rows != self.size.rows {
@@ -1083,7 +1112,7 @@ impl PaneActor {
         self.subscribers
             .insert(client_id, SubscriberState::new(outbound, seq));
 
-        if resized_existing {
+        if resized_existing || had_post_resize_hold {
             self.flush_render_deltas();
         }
 
@@ -1091,17 +1120,30 @@ impl PaneActor {
     }
 
     fn handle_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
-        let changed = self.apply_resize(size)?;
-        if changed && !self.subscribers.is_empty() {
-            self.flush_render_deltas();
+        match self.apply_resize(size)? {
+            ResizeOutcome::Unchanged => {}
+            ResizeOutcome::GridChanged => {
+                if !self.subscribers.is_empty() {
+                    let _ = self
+                        .post_resize_hold_deadline
+                        .get_or_insert_with(|| Instant::now() + POST_RESIZE_RENDER_HOLD);
+                } else {
+                    self.post_resize_hold_deadline = None;
+                }
+            }
+            ResizeOutcome::PixelOnly => {
+                if !self.subscribers.is_empty() && self.post_resize_hold_deadline.is_none() {
+                    self.flush_render_deltas();
+                }
+            }
         }
         Ok(())
     }
 
-    fn apply_resize(&mut self, size: TerminalSize) -> Result<bool, DaemonError> {
+    fn apply_resize(&mut self, size: TerminalSize) -> Result<ResizeOutcome, DaemonError> {
         validate_terminal_size(size)?;
         if size == self.size {
-            return Ok(false);
+            return Ok(ResizeOutcome::Unchanged);
         }
         let grid_changed = size.cols != self.size.cols || size.rows != self.size.rows;
         let prev_grid = terminal_size_to_grid_px(self.size);
@@ -1130,7 +1172,11 @@ impl PaneActor {
         self.handle_vt_effects(&effects);
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
-        Ok(true)
+        if grid_changed {
+            Ok(ResizeOutcome::GridChanged)
+        } else {
+            Ok(ResizeOutcome::PixelOnly)
+        }
     }
 
     fn extract_dirty_into_subscribers(&mut self) {
@@ -1294,6 +1340,7 @@ impl PaneActor {
             }
             if self.subscribers.is_empty() {
                 self.sync_hold_deadline = None;
+                self.post_resize_hold_deadline = None;
                 self.compress_scrollback();
                 self.compressed_since_activity = true;
             }
@@ -1325,6 +1372,7 @@ impl PaneActor {
             }
             if self.subscribers.is_empty() {
                 self.sync_hold_deadline = None;
+                self.post_resize_hold_deadline = None;
                 self.compress_scrollback();
                 self.compressed_since_activity = true;
             }
@@ -1345,6 +1393,7 @@ impl PaneActor {
         // Force-flush any final rendered output rows (even if an earlier delta is still in flight)
         // so short-lived commands never lose their final lines before `PaneClosed` is sent.
         self.sync_hold_deadline = None;
+        self.post_resize_hold_deadline = None;
         self.flush_render_deltas_inner(true);
         let _ = self.close_and_reap(false).await;
     }

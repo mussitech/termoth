@@ -2,7 +2,7 @@ use std::error::Error;
 use termoth_vt::{
     CompressionMode, FormatKind, FormatOpts, GhosttyPane, GridSizePx, KeyCode, KeyEncoder,
     KeyEventInput, KeyMods, RenderDirtyKind, RgbColor, RowRange, SemanticEventKind, SemanticKind,
-    VtEffect, VtEngine, kitty_key_flags,
+    SemanticPromptKind, VtEffect, VtEngine, kitty_key_flags,
 };
 
 fn default_grid() -> GridSizePx {
@@ -440,6 +440,82 @@ fn resize_drains_mode_2048_size_report_and_render_hold_immediately() -> Result<(
     let after = pane.feed(b"")?;
     assert!(!after.synchronized_output);
     assert!(after.effects.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn osc133_multiline_prompt_resize_blanks_instead_of_duplicating_and_mode_2027_default()
+-> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(112, 34, 10, 20))?;
+
+    // 1. Mode 2027 (grapheme clustering) must be active by default without CSI ?2027h
+    //    and must persist across terminal reset (RIS).
+    assert!(
+        pane.key_mode_state()?.grapheme_cluster,
+        "Mode 2027 (grapheme_cluster) must be enabled by default"
+    );
+    let zwj = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    pane.feed(format!("X{zwj}Y\r\n").as_bytes())?;
+    let zwj_row = pane.snapshot_rows(RowRange::new(0, 1))?;
+    assert_eq!(zwj_row.len(), 1);
+    assert_eq!(zwj_row[0].text, format!("X{zwj}Y"));
+
+    pane.reset()?;
+    assert!(
+        pane.key_mode_state()?.grapheme_cluster,
+        "Mode 2027 (grapheme_cluster) default must persist across terminal reset"
+    );
+
+    // 2. Feed a 2-line 112-column prompt wrapped in OSC 133;A;cl=line ... OSC 133;B
+    //    (matching Zsh PROMPT_SUBST / Oh-My-Posh / Starship / Powerlevel10k output).
+    let long_header = "workspace/termoth [feat/m2-shell-integration] +0 ~2 -0  rust 1.101.0  node 22.14  09:42:15";
+    assert!(long_header.len() > 54 && long_header.len() < 112);
+    let prompt_112 = format!("\x1b]133;A;cl=line\x07{long_header}\r\n\u{276F} \x1b]133;B\x07");
+    pane.feed(prompt_112.as_bytes())?;
+
+    let initial_delta = pane.render_delta()?;
+    let row0 = initial_delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 0)
+        .ok_or("row 0 missing after initial multi-line prompt")?;
+    let row1 = initial_delta
+        .dirty_rows
+        .iter()
+        .find(|r| r.viewport_y == 1)
+        .ok_or("row 1 missing after initial multi-line prompt")?;
+    assert_eq!(row0.semantic_prompt, Some(SemanticPromptKind::Primary));
+    assert_eq!(row1.semantic_prompt, Some(SemanticPromptKind::Continuation));
+
+    // 3. Shrink from 112x34 to 54x34: libghostty-vt must blank the marked prompt rows
+    //    cleanly before column reflow instead of wrapping stale prompt lines into row 0.
+    let _ = pane.resize(GridSizePx::new(54, 34, 10, 20))?;
+
+    let resized_delta = pane.render_full_delta()?;
+    assert_eq!(resized_delta.cols, 54);
+    assert_eq!(resized_delta.rows, 34);
+    let post_resize_rows = pane.snapshot_rows(RowRange::new(0, 6))?;
+    assert!(
+        post_resize_rows.iter().all(|row| row.text.is_empty()),
+        "OSC 133 marked prompt rows must be blanked on shrink resize (got {post_resize_rows:?})"
+    );
+
+    // 4. Simulate shell SIGWINCH redraw (CR + CUU 1 + erase to end + redrawn 2-line prompt):
+    //    the prompt must appear exactly once with zero stranded duplicate lines.
+    let redraw_54 = "\r\x1b[1A\x1b[J\x1b]133;A;cl=line\x07workspace/termoth [m2-shell]\r\n\u{276F} \x1b]133;B\x07";
+    pane.feed(redraw_54.as_bytes())?;
+    let redrawn_rows = pane.snapshot_rows(RowRange::new(0, 6))?;
+    let header_occurrences = redrawn_rows
+        .iter()
+        .filter(|row| row.text.contains("workspace/termoth"))
+        .count();
+    assert_eq!(
+        header_occurrences, 1,
+        "redrawn prompt header must appear exactly once after shrink (got {redrawn_rows:?})"
+    );
+    assert_eq!(redrawn_rows[0].text, "workspace/termoth [m2-shell]");
+    assert_eq!(redrawn_rows[1].text, "\u{276F}");
 
     Ok(())
 }

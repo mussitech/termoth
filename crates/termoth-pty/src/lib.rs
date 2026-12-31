@@ -14,6 +14,7 @@ mod error;
 mod queue;
 mod session;
 mod shell;
+mod shell_integration;
 // Minimal OS process-control and interruptible PTY reader `unsafe` is strictly confined to `sys.rs`.
 #[allow(unsafe_code)]
 mod sys;
@@ -23,6 +24,10 @@ pub use error::PtyError;
 pub use queue::{BoundedOutputQueue, PtyRead};
 pub use session::{PtySession, PtyWriter};
 pub use shell::{ShellInfo, ShellKind, default_shell, discover_shells};
+pub use shell_integration::{
+    SHELL_INTEGRATION_ENV_KEY, StagedShellIntegration, is_shell_integration_disabled_value,
+    stage_shell_integration_in,
+};
 pub use types::{
     BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
     ExitStatus, PtyConfig, PtySize, PtyState, is_scrubbed_nested_agent_env_key,

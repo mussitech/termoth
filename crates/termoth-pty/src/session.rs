@@ -1,6 +1,7 @@
 use crate::error::PtyError;
 use crate::queue::{BoundedOutputQueue, PtyRead, lock_unpoisoned, wait_unpoisoned};
 use crate::shell::default_shell;
+use crate::shell_integration::prepare_shell_launch;
 #[cfg(unix)]
 use crate::sys;
 #[cfg(unix)]
@@ -950,8 +951,13 @@ fn is_scrubbed_nested_agent_env_os_key(key: &OsStr) -> bool {
 }
 
 fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
+    let launch_plan = prepare_shell_launch(program, config);
     let mut cmd = CommandBuilder::new(program);
-    cmd.args(&config.args);
+    if let Some(plan) = &launch_plan {
+        cmd.args(&plan.args);
+    } else {
+        cmd.args(&config.args);
+    }
 
     if let Some(cwd) = &config.cwd {
         cmd.cwd(cwd);
@@ -1005,9 +1011,19 @@ fn build_command(program: &str, config: &PtyConfig) -> CommandBuilder {
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     }
 
-    // Apply explicit overrides last so caller-provided values are always honored.
+    // Apply explicit overrides so caller-provided values are honored; shell integration wraps
+    // `ZDOTDIR`/`XDG_DATA_DIRS` on top and restores the caller's exact value on shell startup.
     for (key, value) in &config.env {
         cmd.env(key, value);
+    }
+
+    if let Some(plan) = launch_plan {
+        for key in &plan.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &plan.env_set {
+            cmd.env(key, value);
+        }
     }
 
     cmd
