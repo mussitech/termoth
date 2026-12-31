@@ -189,6 +189,15 @@ mod tests {
             std::borrow::Cow::Borrowed(_)
         ));
 
+        // Collapsed-display redaction catches glued/back-to-back tokens and spaceless Bearer.
+        let aws_second = ["AKIA", "9876543210FEDCBA"].concat();
+        let glued = format!("prefix{aws_key}{aws_second}Authorization: Bearer0123456789");
+        let collapsed_report = redactor.redact_collapsed_with_report(&glued);
+        assert!(!collapsed_report.text.contains(&aws_key));
+        assert!(!collapsed_report.text.contains(&aws_second));
+        assert!(!collapsed_report.text.contains("0123456789"));
+        assert_eq!(collapsed_report.findings.len(), 3);
+
         Ok(())
     }
 

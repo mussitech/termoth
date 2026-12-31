@@ -245,14 +245,15 @@ pub fn is_disallowed_ui_char(ch: char) -> bool {
 }
 
 /// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`] over
-/// both the pre-collapsed text and the single-line collapsed text (merging mapped finding spans
-/// so secrets split before or after their minimum match length can never leak a tail), and caps
-/// output length on a UTF-8 char boundary at `max_chars`.
+/// both `pre_cleaned` (retaining `\n`/`\r`/`\t`) and control-collapsed text (mapping collapsed
+/// spans back to `pre_cleaned` so embedded `\t`/`\r`/`\n` inside secrets are swallowed and
+/// word-glued/back-to-back secrets never evade detection), normalizes non-secret `\n`/`\r`/`\t`
+/// to `' '`, and caps output length on a UTF-8 char boundary at `max_chars`.
 #[must_use]
 pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -> String {
     // 1. Strip Bidi/zero-width/line-separator and non-whitespace C0/C1 controls BEFORE redaction
     // so attackers cannot split secret tokens with invisible characters, while retaining
-    // `\n`/`\r`/`\t` for the pre-collapsed pass so `\b`-delimited and multiline PEM secrets match.
+    // `\n`/`\r`/`\t` for multiline PEM and pre-collapsed matching.
     let pre_cleaned: String = raw
         .chars()
         .filter(|&ch| {
@@ -261,61 +262,76 @@ pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -
         })
         .collect();
 
-    // 2. Build `collapsed` directly from `pre_cleaned` (never from a redacted intermediate string)
-    // by stripping all disallowed single-line chars while recording an exact byte-offset map from
-    // `pre_cleaned` into `collapsed`.
+    // 2. Build `collapsed` directly from `pre_cleaned` stripping `\n`/`\r`/`\t` while recording
+    // exact byte start/end offsets back into `pre_cleaned` for every byte in `collapsed`.
     let mut collapsed = String::with_capacity(pre_cleaned.len());
-    let mut pre_to_collapsed = vec![0usize; pre_cleaned.len() + 1];
-    for (byte_idx, ch) in pre_cleaned.char_indices() {
-        let mapped_start = collapsed.len();
+    let mut collapsed_to_pre_start: Vec<usize> = Vec::with_capacity(pre_cleaned.len());
+    let mut collapsed_to_pre_end: Vec<usize> = Vec::with_capacity(pre_cleaned.len());
+    for (pre_start, ch) in pre_cleaned.char_indices() {
+        if is_disallowed_ui_char(ch) {
+            continue;
+        }
         let ch_len = ch.len_utf8();
-        if !is_disallowed_ui_char(ch) {
-            collapsed.push(ch);
+        let pre_end = pre_start + ch_len;
+        collapsed.push(ch);
+        for _ in 0..ch_len {
+            collapsed_to_pre_start.push(pre_start);
+            collapsed_to_pre_end.push(pre_end);
         }
-        if let Some(slots) = pre_to_collapsed.get_mut(byte_idx..byte_idx + ch_len) {
-            slots.fill(mapped_start);
-        }
-    }
-    if let Some(last) = pre_to_collapsed.last_mut() {
-        *last = collapsed.len();
     }
 
-    // 3. Detect secret spans on BOTH `pre_cleaned` (catches `\b`-delimited `foo\nghp_...` and
-    // multiline PEM) and `collapsed` (catches variable-length secrets split anywhere by
-    // `\t`/`\r`/`\n`, before OR after their minimum match length).
+    // 3. Run BOTH normal redaction on `pre_cleaned` (catches multiline PEM and standard tokens)
+    // and collapsed-display redaction on `collapsed` (catches tokens split anywhere by
+    // `\t`/`\r`/`\n` even when preceded by `<word>\n` or adjacent to another secret).
     let report_pre = redactor.redact_with_report(&pre_cleaned);
-    let report_collapsed = redactor.redact_with_report(&collapsed);
+    let report_collapsed = redactor.redact_collapsed_with_report(&collapsed);
 
-    let max_collapsed = collapsed.len();
+    let max_pre = pre_cleaned.len();
     let mut intervals: Vec<(usize, usize, String)> =
         Vec::with_capacity(report_pre.findings.len() + report_collapsed.findings.len());
     for finding in report_pre.findings {
-        let Some(&mapped_start) = pre_to_collapsed.get(finding.byte_range.start) else {
-            continue;
-        };
-        let Some(&mapped_end) = pre_to_collapsed.get(finding.byte_range.end) else {
-            continue;
-        };
-        let start = mapped_start.min(max_collapsed);
-        let end = mapped_end.min(max_collapsed);
+        let start = finding.byte_range.start.min(max_pre);
+        let end = finding.byte_range.end.min(max_pre);
         if start < end {
             intervals.push((start, end, finding.kind));
         }
     }
     for finding in report_collapsed.findings {
-        let start = finding.byte_range.start.min(max_collapsed);
-        let end = finding.byte_range.end.min(max_collapsed);
+        let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
+            continue;
+        };
+        let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start) else {
+            continue;
+        };
+        let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
+            continue;
+        };
+        let start = pre_start.min(max_pre);
+        let end = pre_end.min(max_pre);
         if start < end {
             intervals.push((start, end, finding.kind));
         }
     }
 
     if intervals.is_empty() {
-        return collapsed.chars().take(max_chars).collect();
+        return pre_cleaned
+            .chars()
+            .filter_map(|ch| {
+                if matches!(ch, '\n' | '\r' | '\t') {
+                    Some(' ')
+                } else if is_disallowed_ui_char(ch) {
+                    None
+                } else {
+                    Some(ch)
+                }
+            })
+            .take(max_chars)
+            .collect();
     }
 
-    // 4. Sort and merge overlapping or adjacent intervals on `collapsed`, then replace each
-    // merged secret span with `[REDACTED:<kind>:<4hex>]` without retaining raw secret bytes.
+    // 4. Sort and merge overlapping or adjacent intervals on `pre_cleaned`, emitting
+    // `[REDACTED:<kind>:<4hex>]` for secret spans and replacing `\n`/`\r`/`\t` with `' '`
+    // outside secret spans so adjacent words stay cleanly separated.
     intervals.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
     let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(intervals.len());
     for (start, end, kind) in intervals {
@@ -328,16 +344,16 @@ pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -
         }
     }
 
-    let mut redacted = String::with_capacity(collapsed.len());
+    let mut redacted = String::with_capacity(pre_cleaned.len());
     let mut cursor = 0usize;
     for (start, end, kind) in merged {
-        if start < cursor || end > collapsed.len() || start >= end {
+        if start < cursor || end > pre_cleaned.len() || start >= end {
             continue;
         }
-        if let Some(prefix) = collapsed.get(cursor..start) {
-            redacted.push_str(prefix);
+        if let Some(prefix) = pre_cleaned.get(cursor..start) {
+            push_single_line_text(&mut redacted, prefix);
         }
-        if let Some(secret_slice) = collapsed.get(start..end) {
+        if let Some(secret_slice) = pre_cleaned.get(start..end) {
             let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
             redacted.push_str("[REDACTED:");
             redacted.push_str(&kind);
@@ -347,12 +363,22 @@ pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -
         }
         cursor = end;
     }
-    if let Some(tail) = collapsed.get(cursor..) {
-        redacted.push_str(tail);
+    if let Some(tail) = pre_cleaned.get(cursor..) {
+        push_single_line_text(&mut redacted, tail);
     }
 
     // 5. Cap output length cleanly on a UTF-8 char boundary.
     redacted.chars().take(max_chars).collect()
+}
+
+fn push_single_line_text(out: &mut String, slice: &str) {
+    for ch in slice.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !is_disallowed_ui_char(ch) {
+            out.push(ch);
+        }
+    }
 }
 
 /// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
@@ -457,7 +483,8 @@ mod tests {
         assert!(!anthropic_sanitized.contains("01234567890123"));
         assert!(anthropic_sanitized.contains("[REDACTED:"));
 
-        // `\b`-delimited secret after a newline still redacts cleanly while keeping preceding text.
+        // `\b`-delimited secret after a newline still redacts cleanly while keeping preceding text
+        // separated by a single space.
         let newline_delimited = concat!(
             "foo\n",
             "ghp",
@@ -467,8 +494,130 @@ mod tests {
         );
         let newline_sanitized =
             sanitize_display_text(&redactor, newline_delimited, DEFAULT_MAX_DISPLAY_CHARS);
-        assert!(newline_sanitized.starts_with("foo[REDACTED:"));
+        assert!(newline_sanitized.starts_with("foo [REDACTED:"));
         assert!(!newline_sanitized.contains(token));
+
+        // Preceding `<word>\n` combined with internal control splits (post-min-len & pre-min-len),
+        // tab-separated Bearer, DB DSN passwords, back-to-back AWS keys, and multiline PEM must
+        // all redact with zero leaked fragments.
+        let word_nl_post_split = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\t",
+            "0123456789abcdef"
+        );
+        let word_nl_post_out =
+            sanitize_display_text(&redactor, word_nl_post_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(word_nl_post_out.starts_with("foo [REDACTED:"));
+        assert!(!word_nl_post_out.contains("0123456789abcdef"));
+        assert!(!word_nl_post_out.contains("0123456789abcdefghij"));
+
+        let word_nl_pre_split = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789",
+            "\t",
+            "abcdefghij0123456789abcdef"
+        );
+        let word_nl_pre_out =
+            sanitize_display_text(&redactor, word_nl_pre_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(word_nl_pre_out.starts_with("foo [REDACTED:"));
+        assert!(!word_nl_pre_out.contains("0123456789"));
+        assert!(!word_nl_pre_out.contains("abcdefghij"));
+
+        let bearer_tab_post = concat!(
+            "Authorization: Bearer\t",
+            "01234567",
+            "\n",
+            "SUPERSECRET999"
+        );
+        let bearer_tab_post_out =
+            sanitize_display_text(&redactor, bearer_tab_post, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_tab_post_out.contains("01234567"));
+        assert!(!bearer_tab_post_out.contains("SUPERSECRET999"));
+        assert!(bearer_tab_post_out.contains("[REDACTED:bearer_token:"));
+
+        let bearer_tab_pre = concat!(
+            "Authorization: Bearer\t",
+            "0123",
+            "\n",
+            "4567SUPERSECRET999"
+        );
+        let bearer_tab_pre_out =
+            sanitize_display_text(&redactor, bearer_tab_pre, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_tab_pre_out.contains("0123"));
+        assert!(!bearer_tab_pre_out.contains("4567"));
+        assert!(!bearer_tab_pre_out.contains("SUPERSECRET999"));
+        assert!(bearer_tab_pre_out.contains("[REDACTED:bearer_token:"));
+
+        let msg_nl_anthropic = concat!(
+            "msg\n",
+            "sk-",
+            "ant-",
+            "api03-",
+            "01234567890123",
+            "\r",
+            "LEAKEDTAIL"
+        );
+        let msg_nl_anthropic_out =
+            sanitize_display_text(&redactor, msg_nl_anthropic, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(msg_nl_anthropic_out.starts_with("msg [REDACTED:anthropic_key:"));
+        assert!(!msg_nl_anthropic_out.contains("01234567890123"));
+        assert!(!msg_nl_anthropic_out.contains("LEAKEDTAIL"));
+
+        let dsn_tab_pw = concat!("dsn\n", "postgres://admin:p@ss", "\t", "word@db/app");
+        let dsn_out = sanitize_display_text(&redactor, dsn_tab_pw, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(dsn_out.starts_with("dsn postgres://admin:[REDACTED:db_password:"));
+        assert!(dsn_out.ends_with("@db/app"));
+        assert!(!dsn_out.contains("p@ss"));
+        assert!(!dsn_out.contains("word"));
+
+        let aws_second = concat!("AKIA", "9876543210FEDCBA");
+        let back_to_back_aws = concat!(
+            "AKIA",
+            "0123456789ABCDEF",
+            "\n",
+            "AKIA",
+            "\r",
+            "9876543210FEDCBA"
+        );
+        let back_to_back_aws_out =
+            sanitize_display_text(&redactor, back_to_back_aws, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!back_to_back_aws_out.contains(aws_key));
+        assert!(!back_to_back_aws_out.contains(aws_second));
+        assert!(!back_to_back_aws_out.contains("9876543210FEDCBA"));
+        assert_eq!(
+            back_to_back_aws_out.matches("[REDACTED:aws_key:").count(),
+            2
+        );
+
+        let aws_then_bearer = concat!(
+            "AKIA",
+            "0123456789ABCDEF",
+            "\nAuthorization: Bearer ",
+            "0123",
+            "\n",
+            "456789"
+        );
+        let aws_then_bearer_out =
+            sanitize_display_text(&redactor, aws_then_bearer, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!aws_then_bearer_out.contains(aws_key));
+        assert!(!aws_then_bearer_out.contains("0123"));
+        assert!(!aws_then_bearer_out.contains("456789"));
+        assert!(aws_then_bearer_out.contains("[REDACTED:aws_key:"));
+        assert!(aws_then_bearer_out.contains("[REDACTED:bearer_token:"));
+
+        let multiline_pem = concat!(
+            "-----BEGIN RSA PRIVATE ",
+            "KEY-----\nMIIEpAIBAAKCAQEA0123456789abcdef\n-----END RSA PRIVATE ",
+            "KEY-----"
+        );
+        let pem_out = sanitize_display_text(&redactor, multiline_pem, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(pem_out.starts_with("[REDACTED:pem_private_key:"));
+        assert!(!pem_out.contains("MIIEpAIBAAKCAQEA0123456789abcdef"));
 
         let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
         assert_eq!(capped.chars().count(), 32);

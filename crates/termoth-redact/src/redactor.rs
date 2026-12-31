@@ -19,6 +19,7 @@ const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 struct BuiltinRule {
     kind: &'static str,
     pattern: &'static str,
+    collapsed_pattern: &'static str,
     prefilter_hints: &'static [&'static str],
 }
 
@@ -31,56 +32,67 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         kind: "pem_private_key",
         pattern: r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        collapsed_pattern: r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         prefilter_hints: &["-----BEGIN "],
     },
     BuiltinRule {
         kind: "pem_private_key",
         pattern: r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
+        collapsed_pattern: r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
         prefilter_hints: &[],
     },
     BuiltinRule {
         kind: "aws_key",
         pattern: r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        collapsed_pattern: r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         prefilter_hints: &["AKIA", "ASIA"],
     },
     BuiltinRule {
         kind: "anthropic_key",
         pattern: r"\bsk-ant-[A-Za-z0-9_-]{20,}\b",
+        collapsed_pattern: r"sk-ant-[A-Za-z0-9_-]{20,}",
         prefilter_hints: &["sk-ant-"],
     },
     BuiltinRule {
         kind: "stripe_key",
         pattern: r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b",
+        collapsed_pattern: r"(?:sk|rk)_live_[A-Za-z0-9]{16,}",
         prefilter_hints: &["sk_live_", "rk_live_"],
     },
     BuiltinRule {
         kind: "openai_key",
         pattern: r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b",
+        collapsed_pattern: r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}",
         prefilter_hints: &["sk-"],
     },
     BuiltinRule {
         kind: "github_token",
         pattern: r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
+        collapsed_pattern: r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})",
         prefilter_hints: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
     },
     BuiltinRule {
         kind: "slack_token",
         pattern: r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+        collapsed_pattern: r"xox[baprs]-[A-Za-z0-9-]{10,}",
         prefilter_hints: &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
     },
     BuiltinRule {
         kind: "jwt",
         pattern: r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+        collapsed_pattern: r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
         prefilter_hints: &["eyJ"],
     },
     BuiltinRule {
         kind: "bearer_token",
         pattern: r#"(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
+        collapsed_pattern: r#"(?i)Authorization["']?\s*:\s*["']?Bearer\s*(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
         prefilter_hints: &["bearer"],
     },
     BuiltinRule {
         kind: "db_password",
         pattern: r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:@/\s"'?]*:(?P<secret>[^/\s"'?]+)@"#,
+        collapsed_pattern: r#"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:@/\s"'?]*:(?P<secret>[^/\s"'?]+)@"#,
         prefilter_hints: &[
             "postgres://",
             "postgresql://",
@@ -95,6 +107,7 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         kind: "env_secret",
         pattern: r#"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*"(?P<secret>(?:\\[^\r\n]|[^"\\\r\n]){4,})""#,
+        collapsed_pattern: r#"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*"(?P<secret>(?:\\[^\r\n]|[^"\\\r\n]){4,})""#,
         prefilter_hints: &[
             "api_key",
             "apikey",
@@ -109,11 +122,13 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         kind: "env_secret",
         pattern: r"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*'(?P<secret>(?:\\[^\r\n]|[^'\\\r\n]){4,})'",
+        collapsed_pattern: r"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*'(?P<secret>(?:\\[^\r\n]|[^'\\\r\n]){4,})'",
         prefilter_hints: &[],
     },
     BuiltinRule {
         kind: "env_secret",
         pattern: r#"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*(?P<secret>[^\s"']{4,})"#,
+        collapsed_pattern: r#"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*(?P<secret>[^\s"']{4,})"#,
         prefilter_hints: &[],
     },
 ];
@@ -183,6 +198,7 @@ impl RedactionReport<'_> {
 pub struct Redactor {
     prefilter: Option<AhoCorasick>,
     regex: MetaRegex,
+    collapsed_regex: MetaRegex,
     rule_kinds: Vec<String>,
 }
 
@@ -206,11 +222,13 @@ impl Redactor {
         custom_rules: impl IntoIterator<Item = CustomRule>,
     ) -> Result<Self, RedactError> {
         let mut patterns = Vec::with_capacity(BUILTIN_RULES.len());
+        let mut collapsed_patterns = Vec::with_capacity(BUILTIN_RULES.len());
         let mut rule_kinds = Vec::with_capacity(BUILTIN_RULES.len());
         let mut hints: Vec<String> = Vec::new();
 
         for rule in BUILTIN_RULES {
             patterns.push(rule.pattern.to_owned());
+            collapsed_patterns.push(rule.collapsed_pattern.to_owned());
             rule_kinds.push(rule.kind.to_owned());
             hints.extend(rule.prefilter_hints.iter().map(|s| (*s).to_owned()));
         }
@@ -227,6 +245,7 @@ impl Redactor {
             } else {
                 hints.extend(custom.prefilter_hints);
             }
+            collapsed_patterns.push(custom.pattern.clone());
             patterns.push(custom.pattern);
             rule_kinds.push(custom.kind);
         }
@@ -241,18 +260,25 @@ impl Redactor {
             None
         };
 
+        let meta_config = || {
+            MetaConfig::new()
+                .match_kind(RegexMatchKind::LeftmostFirst)
+                .nfa_size_limit(Some(MAX_NFA_SIZE_BYTES))
+                .dfa_size_limit(Some(MAX_DFA_SIZE_BYTES))
+        };
+
         let regex = MetaBuilder::new()
-            .configure(
-                MetaConfig::new()
-                    .match_kind(RegexMatchKind::LeftmostFirst)
-                    .nfa_size_limit(Some(MAX_NFA_SIZE_BYTES))
-                    .dfa_size_limit(Some(MAX_DFA_SIZE_BYTES)),
-            )
+            .configure(meta_config())
             .build_many(&patterns)?;
+
+        let collapsed_regex = MetaBuilder::new()
+            .configure(meta_config())
+            .build_many(&collapsed_patterns)?;
 
         Ok(Self {
             prefilter,
             regex,
+            collapsed_regex,
             rule_kinds,
         })
     }
@@ -264,6 +290,17 @@ impl Redactor {
 
     /// Redacts secrets in `input` and returns safe finding metadata alongside the output.
     pub fn redact_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
+        self.redact_with_regex(&self.regex, input)
+    }
+
+    /// Redacts secrets in control-collapsed display text where `\n`/`\r`/`\t` separators have
+    /// been removed, relaxing word-boundary anchors and `Bearer` whitespace separation so
+    /// control-split or adjacent secrets still match in linear time.
+    pub fn redact_collapsed_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
+        self.redact_with_regex(&self.collapsed_regex, input)
+    }
+
+    fn redact_with_regex<'a>(&self, regex: &MetaRegex, input: &'a str) -> RedactionReport<'a> {
         if input.is_empty()
             || self
                 .prefilter
@@ -280,7 +317,7 @@ impl Redactor {
         let mut findings = Vec::new();
         let mut cursor = 0usize;
 
-        for caps in self.regex.captures_iter(input) {
+        for caps in regex.captures_iter(input) {
             let Some(pid) = caps.pattern() else {
                 continue;
             };
