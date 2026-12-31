@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,16 +15,18 @@ use termoth_store::{
 };
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
-    PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind, RenderFrameDelta,
-    SemanticEventKind, VtEffect, VtEngine,
+    KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind,
+    RenderFrameDelta, SemanticEventKind, VtEffect, VtEngine,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
 use crate::transport::{ClientOutbound, OutboundStatus};
 use crate::{
-    DaemonError, PaneSnapshotPayload, encode_key_mode, encode_pane_snapshot, encode_render_delta,
+    DaemonError, MAX_COLS, MAX_METADATA_STR_BYTES, MAX_PENDING_KITTY_BYTES, MAX_QUEUED_INPUT_BYTES,
+    MAX_ROWS, MAX_SPAWN_ARGS, MAX_SPAWN_ENV, PaneSnapshotPayload, encode_key_mode,
+    encode_pane_snapshot, encode_render_delta,
 };
 
 /// Unique identifier for a connected IPC client session.
@@ -36,17 +38,91 @@ const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
 const FORCE_CLOSE_GRACE_MS: u64 = 50;
 
+/// Validates terminal grid dimensions consistently across `SpawnPane`, `ResizePane`, and `AttachPane`.
+pub(crate) fn validate_terminal_size(size: TerminalSize) -> Result<(), DaemonError> {
+    if size.cols == 0 || size.cols > MAX_COLS || size.rows == 0 || size.rows > MAX_ROWS {
+        return Err(DaemonError::InvalidRequest(
+            "terminal dimensions must be within 1..=1024 cols and 1..=512 rows",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates all bounded resource fields on a `SpawnPaneRequest` and optional initial title.
+pub(crate) fn validate_spawn_request(
+    request: &SpawnPaneRequest,
+    initial_title: Option<&str>,
+) -> Result<(), DaemonError> {
+    validate_terminal_size(request.size)?;
+
+    if request.args.len() > MAX_SPAWN_ARGS {
+        return Err(DaemonError::LimitExceeded(
+            "spawn request exceeds maximum argument count",
+        ));
+    }
+    if request.env.len() > MAX_SPAWN_ENV {
+        return Err(DaemonError::LimitExceeded(
+            "spawn request exceeds maximum environment variable count",
+        ));
+    }
+    if request
+        .shell
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_METADATA_STR_BYTES)
+    {
+        return Err(DaemonError::LimitExceeded(
+            "shell path exceeds maximum metadata length",
+        ));
+    }
+    if request
+        .cwd
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_METADATA_STR_BYTES)
+    {
+        return Err(DaemonError::LimitExceeded(
+            "cwd exceeds maximum metadata length",
+        ));
+    }
+    if initial_title.is_some_and(|t| t.len() > MAX_METADATA_STR_BYTES) {
+        return Err(DaemonError::LimitExceeded(
+            "pane title exceeds maximum metadata length",
+        ));
+    }
+    if request
+        .args
+        .iter()
+        .any(|arg| arg.len() > MAX_METADATA_STR_BYTES)
+    {
+        return Err(DaemonError::LimitExceeded(
+            "spawn argument exceeds maximum metadata length",
+        ));
+    }
+    if request
+        .env
+        .iter()
+        .any(|(k, v)| k.len() > MAX_METADATA_STR_BYTES || v.len() > MAX_METADATA_STR_BYTES)
+    {
+        return Err(DaemonError::LimitExceeded(
+            "spawn environment entry exceeds maximum metadata length",
+        ));
+    }
+    Ok(())
+}
+
 enum PtyBridgeEvent {
     Output(Vec<u8>),
     Eof,
 }
 
+type InputPacket = (Vec<u8>, OwnedSemaphorePermit);
+
 pub(crate) enum PaneCmd {
     Attach {
+        req_id: u64,
         client_id: ClientId,
         size: TerminalSize,
         outbound: ClientOutbound,
-        reply: oneshot::Sender<Result<(Vec<u8>, u64), DaemonError>>,
+        reply: oneshot::Sender<Result<(), DaemonError>>,
     },
     Detach {
         client_id: ClientId,
@@ -82,7 +158,8 @@ pub(crate) enum PaneCmd {
 pub(crate) struct PaneHandle {
     pane_id: PaneId,
     cmd_tx: mpsc::Sender<PaneCmd>,
-    input_tx: mpsc::Sender<Vec<u8>>,
+    input_tx: mpsc::Sender<InputPacket>,
+    input_budget: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PaneHandle {
@@ -102,6 +179,8 @@ pub(crate) struct PaneSpawnParams {
     pub(crate) pty_grace_period_ms: u64,
     pub(crate) idle_compress_after: Duration,
     pub(crate) dec2026_max_hold: Duration,
+    pub(crate) max_subscribers: usize,
+    pub(crate) pane_slot_permit: OwnedSemaphorePermit,
     pub(crate) store: StoreHandle,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) exited_tx: mpsc::UnboundedSender<PaneId>,
@@ -109,7 +188,9 @@ pub(crate) struct PaneSpawnParams {
 
 impl PaneHandle {
     pub(crate) fn spawn(params: PaneSpawnParams) -> Result<Self, DaemonError> {
-        let size = normalize_terminal_size(params.request.size);
+        validate_spawn_request(&params.request, params.initial_title.as_deref())?;
+
+        let size = params.request.size;
         let grid_size = terminal_size_to_grid_px(size);
 
         let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
@@ -118,7 +199,8 @@ impl PaneHandle {
         let shell_label = params
             .request
             .shell
-            .clone()
+            .as_deref()
+            .map(|s| params.redactor.redact(s).into_owned())
             .unwrap_or_else(|| "default".to_owned());
         let initial_cwd = params
             .request
@@ -162,16 +244,20 @@ impl PaneHandle {
             closed_at_ms: None,
         });
 
-        // Dedicated FIFO Lane-0 input writer decoupled from PTY output backpressure.
-        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE_CAPACITY);
+        // Dedicated FIFO Lane-0 input writer with both count and byte-budget bounds so a stalled
+        // child stdin can never exhaust memory or block control commands on the IPC connection.
+        let input_budget = Arc::new(Semaphore::new(MAX_QUEUED_INPUT_BYTES));
+        let (input_tx, mut input_rx) = mpsc::channel::<InputPacket>(INPUT_QUEUE_CAPACITY);
         let input_writer = pty_writer.clone();
         let input_pane_id = params.pane_id;
         tokio::task::spawn_blocking(move || {
-            while let Some(bytes) = input_rx.blocking_recv() {
+            while let Some((bytes, _budget_permit)) = input_rx.blocking_recv() {
                 if bytes.is_empty() {
                     continue;
                 }
-                if let Err(err) = input_writer.write_all(&bytes) {
+                let res = input_writer.write_all(&bytes);
+                drop(_budget_permit);
+                if let Err(err) = res {
                     tracing::debug!(
                         pane_id = %input_pane_id,
                         error = %err,
@@ -205,13 +291,16 @@ impl PaneHandle {
             pty,
             pty_writer,
             input_tx: Some(input_tx.clone()),
+            input_budget: Arc::clone(&input_budget),
             cmd_rx,
-            pty_out_rx,
+            pty_out_rx: Some(pty_out_rx),
             bridge_handle: Some(bridge_handle),
             store: params.store,
             redactor: params.redactor,
             exited_tx: params.exited_tx,
             subscribers: HashMap::new(),
+            max_subscribers: params.max_subscribers.max(1),
+            _pane_slot_permit: params.pane_slot_permit,
             size,
             shell_label,
             title: initial_title,
@@ -237,18 +326,23 @@ impl PaneHandle {
             pane_id: params.pane_id,
             cmd_tx,
             input_tx,
+            input_budget,
         })
     }
 
+    /// Registers `client_id` as a subscriber and enqueues the initial `PaneAttached` snapshot
+    /// directly onto `outbound` before any subsequent `RenderDelta` can be emitted.
     pub(crate) async fn attach(
         &self,
+        req_id: u64,
         client_id: ClientId,
         size: TerminalSize,
         outbound: ClientOutbound,
-    ) -> Result<(Vec<u8>, u64), DaemonError> {
+    ) -> Result<(), DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PaneCmd::Attach {
+                req_id,
                 client_id,
                 size,
                 outbound,
@@ -282,17 +376,42 @@ impl PaneHandle {
         });
     }
 
-    pub(crate) async fn send_input(&self, bytes: Vec<u8>) -> Result<(), DaemonError> {
+    /// Enqueues raw input bytes onto the pane's byte-budgeted non-blocking input queue so a
+    /// stalled child process can never block `ClosePane`/`DetachPane` on the caller's connection.
+    pub(crate) fn send_input(&self, bytes: Vec<u8>) -> Result<(), DaemonError> {
         if self.cmd_tx.is_closed() {
             return Err(DaemonError::PaneNotFound(self.pane_id));
         }
-        self.input_tx
-            .send(bytes)
-            .await
-            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > MAX_QUEUED_INPUT_BYTES {
+            return Err(DaemonError::LimitExceeded(
+                "input payload exceeds per-pane queued input byte limit",
+            ));
+        }
+        let permits = u32::try_from(bytes.len()).map_err(|_| {
+            DaemonError::LimitExceeded("input payload exceeds per-pane queued input byte limit")
+        })?;
+        let budget_permit = self
+            .input_budget
+            .clone()
+            .try_acquire_many_owned(permits)
+            .map_err(|_| DaemonError::InputBackpressure(self.pane_id))?;
+
+        match self.input_tx.try_send((bytes, budget_permit)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(DaemonError::InputBackpressure(self.pane_id))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(DaemonError::PaneNotFound(self.pane_id))
+            }
+        }
     }
 
     pub(crate) async fn resize(&self, size: TerminalSize) -> Result<(), DaemonError> {
+        validate_terminal_size(size)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PaneCmd::Resize {
@@ -311,6 +430,11 @@ impl PaneHandle {
     }
 
     pub(crate) async fn set_title(&self, title: String) -> Result<(), DaemonError> {
+        if title.len() > MAX_METADATA_STR_BYTES {
+            return Err(DaemonError::LimitExceeded(
+                "pane title exceeds maximum metadata length",
+            ));
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PaneCmd::SetTitle {
@@ -325,6 +449,13 @@ impl PaneHandle {
     }
 
     pub(crate) async fn emit_hook(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
+        if notice.hook_name.len() > MAX_METADATA_STR_BYTES
+            || notice.detail.len() > MAX_METADATA_STR_BYTES
+        {
+            return Err(DaemonError::LimitExceeded(
+                "hook notice exceeds maximum metadata length",
+            ));
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PaneCmd::EmitHook {
@@ -396,13 +527,84 @@ impl FrameMeta {
     }
 }
 
+/// Bounded coalescing state for pending Kitty graphics payloads.
+///
+/// Prunes unreferenced images and strictly caps retained RGBA bytes at
+/// [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the daemon or exceed
+/// `MAX_FRAME_BYTES` (16 MiB).
+#[derive(Debug, Default)]
+struct PendingKittyState {
+    storage_generation: u64,
+    placements_generation: u64,
+    placements: Vec<KittyPlacement>,
+    images: BTreeMap<u32, KittyImageData>,
+    images_bytes: usize,
+}
+
+impl PendingKittyState {
+    fn merge(&mut self, incoming: &KittyDelta) {
+        self.storage_generation = incoming.storage_generation;
+        self.placements_generation = incoming.placements_generation;
+        self.placements = incoming.placements.clone();
+
+        let referenced_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
+        self.images
+            .retain(|image_id, _| referenced_ids.contains(image_id));
+        self.images_bytes = self.images.values().map(|img| img.rgba_pixels.len()).sum();
+
+        for img in &incoming.images {
+            if !referenced_ids.contains(&img.image_id) {
+                continue;
+            }
+            let img_bytes = img.rgba_pixels.len();
+            if img_bytes > MAX_PENDING_KITTY_BYTES {
+                continue;
+            }
+            if let Some(prev) = self.images.remove(&img.image_id) {
+                self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
+            }
+            while self.images_bytes.saturating_add(img_bytes) > MAX_PENDING_KITTY_BYTES {
+                let Some((_evicted_id, evicted)) = self.images.pop_first() else {
+                    break;
+                };
+                self.images_bytes = self.images_bytes.saturating_sub(evicted.rgba_pixels.len());
+            }
+            if self.images_bytes.saturating_add(img_bytes) <= MAX_PENDING_KITTY_BYTES {
+                self.images_bytes = self.images_bytes.saturating_add(img_bytes);
+                self.images.insert(img.image_id, img.clone());
+            }
+        }
+    }
+
+    fn to_kitty_delta(&self) -> KittyDelta {
+        KittyDelta {
+            storage_generation: self.storage_generation,
+            placements_generation: self.placements_generation,
+            changed: true,
+            images: self.images.values().cloned().collect(),
+            placements: self.placements.clone(),
+        }
+    }
+}
+
+fn cap_kitty_delta(kitty: &mut KittyDelta) {
+    if !kitty.changed && kitty.images.is_empty() {
+        return;
+    }
+    let mut state = PendingKittyState::default();
+    state.merge(kitty);
+    let was_changed = kitty.changed;
+    *kitty = state.to_kitty_delta();
+    kitty.changed = was_changed;
+}
+
 struct SubscriberState {
     outbound: ClientOutbound,
-    in_flight: bool,
+    in_flight_seq: Option<u64>,
     dirty: bool,
     pending_full: bool,
     pending_rows: BTreeMap<i32, DirtyRow>,
-    pending_kitty: Option<KittyDelta>,
+    pending_kitty: Option<PendingKittyState>,
     last_acked_seq: u64,
 }
 
@@ -410,7 +612,7 @@ impl SubscriberState {
     fn new(outbound: ClientOutbound, initial_seq: u64) -> Self {
         Self {
             outbound,
-            in_flight: false,
+            in_flight_seq: None,
             dirty: false,
             pending_full: false,
             pending_rows: BTreeMap::new(),
@@ -419,37 +621,27 @@ impl SubscriberState {
         }
     }
 
+    fn clear_pending(&mut self) {
+        self.dirty = false;
+        self.pending_full = false;
+        self.pending_rows.clear();
+        self.pending_kitty = None;
+    }
+
     fn merge_delta(&mut self, delta: &RenderFrameDelta) {
         self.dirty = true;
         if delta.dirty == RenderDirtyKind::Full {
             self.pending_full = true;
+            // Discard stale rows from previous grid dimensions before inserting the new full set.
+            self.pending_rows.clear();
         }
         for row in &delta.dirty_rows {
             self.pending_rows.insert(row.viewport_y, row.clone());
         }
         if delta.kitty.changed {
-            match &mut self.pending_kitty {
-                Some(existing) => {
-                    existing.storage_generation = delta.kitty.storage_generation;
-                    existing.placements_generation = delta.kitty.placements_generation;
-                    existing.changed = true;
-                    existing.placements = delta.kitty.placements.clone();
-                    for img in &delta.kitty.images {
-                        if let Some(slot) = existing
-                            .images
-                            .iter_mut()
-                            .find(|e| e.image_id == img.image_id)
-                        {
-                            *slot = img.clone();
-                        } else {
-                            existing.images.push(img.clone());
-                        }
-                    }
-                }
-                None => {
-                    self.pending_kitty = Some(delta.kitty.clone());
-                }
-            }
+            self.pending_kitty
+                .get_or_insert_with(PendingKittyState::default)
+                .merge(&delta.kitty);
         }
     }
 }
@@ -459,14 +651,17 @@ struct PaneActor {
     vt: GhosttyPane,
     pty: Arc<PtySession>,
     pty_writer: PtyWriter,
-    input_tx: Option<mpsc::Sender<Vec<u8>>>,
+    input_tx: Option<mpsc::Sender<InputPacket>>,
+    input_budget: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<PaneCmd>,
-    pty_out_rx: mpsc::Receiver<PtyBridgeEvent>,
+    pty_out_rx: Option<mpsc::Receiver<PtyBridgeEvent>>,
     bridge_handle: Option<tokio::task::JoinHandle<()>>,
     store: StoreHandle,
     redactor: Arc<Redactor>,
     exited_tx: mpsc::UnboundedSender<PaneId>,
     subscribers: HashMap<ClientId, SubscriberState>,
+    max_subscribers: usize,
+    _pane_slot_permit: OwnedSemaphorePermit,
     size: TerminalSize,
     shell_label: String,
     title: Option<String>,
@@ -516,7 +711,7 @@ impl PaneActor {
                     }
                 }
 
-                maybe_pty = self.pty_out_rx.recv() => {
+                maybe_pty = recv_pty_event(&mut self.pty_out_rx) => {
                     match maybe_pty {
                         Some(PtyBridgeEvent::Output(first_chunk)) => {
                             let hit_eof = self.consume_pty_batch(first_chunk);
@@ -553,17 +748,19 @@ impl PaneActor {
         let mut combined = first_chunk;
         let mut hit_eof = false;
 
-        while combined.len() < MAX_PTY_BATCH_BYTES {
-            match self.pty_out_rx.try_recv() {
-                Ok(PtyBridgeEvent::Output(next)) => combined.extend_from_slice(&next),
-                Ok(PtyBridgeEvent::Eof) => {
-                    hit_eof = true;
-                    break;
-                }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    hit_eof = true;
-                    break;
+        if let Some(rx) = &mut self.pty_out_rx {
+            while combined.len() < MAX_PTY_BATCH_BYTES {
+                match rx.try_recv() {
+                    Ok(PtyBridgeEvent::Output(next)) => combined.extend_from_slice(&next),
+                    Ok(PtyBridgeEvent::Eof) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        hit_eof = true;
+                        break;
+                    }
                 }
             }
         }
@@ -636,8 +833,13 @@ impl PaneActor {
         );
 
         for reply_bytes in outcome.write_pty_replies {
-            if let Some(tx) = &self.input_tx {
-                let _ = tx.try_send(reply_bytes);
+            if let Some(tx) = &self.input_tx
+                && !reply_bytes.is_empty()
+                && reply_bytes.len() <= MAX_QUEUED_INPUT_BYTES
+                && let Ok(permits) = u32::try_from(reply_bytes.len())
+                && let Ok(budget_permit) = self.input_budget.clone().try_acquire_many_owned(permits)
+            {
+                let _ = tx.try_send((reply_bytes, budget_permit));
             }
         }
 
@@ -654,12 +856,13 @@ impl PaneActor {
     fn handle_command(&mut self, cmd: PaneCmd) {
         match cmd {
             PaneCmd::Attach {
+                req_id,
                 client_id,
                 size,
                 outbound,
                 reply,
             } => {
-                let res = self.handle_attach(client_id, size, outbound);
+                let res = self.handle_attach(req_id, client_id, size, outbound);
                 let _ = reply.send(res);
             }
             PaneCmd::Detach { client_id, reply } => {
@@ -679,9 +882,19 @@ impl PaneActor {
             }
             PaneCmd::FrameAck { client_id, seq } => {
                 let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
-                    sub.last_acked_seq = sub.last_acked_seq.max(seq);
-                    sub.in_flight = false;
-                    sub.dirty || (self.has_vt_dirty && self.sync_hold_deadline.is_none())
+                    if let Some(in_flight) = sub.in_flight_seq {
+                        if seq >= in_flight {
+                            sub.last_acked_seq = sub.last_acked_seq.max(seq);
+                            sub.in_flight_seq = None;
+                            sub.dirty || (self.has_vt_dirty && self.sync_hold_deadline.is_none())
+                        } else {
+                            // Ignore stale/spoofed FrameAck with seq < in_flight_seq.
+                            false
+                        }
+                    } else {
+                        sub.last_acked_seq = sub.last_acked_seq.max(seq);
+                        false
+                    }
                 } else {
                     false
                 };
@@ -699,6 +912,7 @@ impl PaneActor {
                 let _ = reply.send(Ok(()));
             }
             PaneCmd::EmitHook { mut notice, reply } => {
+                notice.hook_name = self.redactor.redact(&notice.hook_name).into_owned();
                 notice.detail = self.redactor.redact(&notice.detail).into_owned();
                 self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
                 let _ = reply.send(Ok(()));
@@ -712,18 +926,29 @@ impl PaneActor {
 
     fn handle_attach(
         &mut self,
+        req_id: u64,
         client_id: ClientId,
         requested_size: TerminalSize,
         outbound: ClientOutbound,
-    ) -> Result<(Vec<u8>, u64), DaemonError> {
+    ) -> Result<(), DaemonError> {
+        if !self.subscribers.contains_key(&client_id)
+            && self.subscribers.len() >= self.max_subscribers
+        {
+            return Err(DaemonError::LimitExceeded(
+                "maximum subscribers per pane reached",
+            ));
+        }
+
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
 
-        if requested_size.cols > 0
-            && requested_size.rows > 0
-            && (requested_size.cols != self.size.cols || requested_size.rows != self.size.rows)
-        {
-            self.apply_resize(requested_size)?;
+        let mut resized_existing = false;
+        if requested_size.cols != 0 || requested_size.rows != 0 {
+            validate_terminal_size(requested_size)?;
+            if requested_size.cols != self.size.cols || requested_size.rows != self.size.rows {
+                self.apply_resize(requested_size)?;
+                resized_existing = !self.subscribers.is_empty();
+            }
         }
 
         // Preserve any un-extracted dirty rows for already-attached subscribers before
@@ -732,7 +957,8 @@ impl PaneActor {
             self.extract_dirty_into_subscribers();
         }
 
-        let full_frame = self.vt.render_full_delta()?;
+        let mut full_frame = self.vt.render_full_delta()?;
+        cap_kitty_delta(&mut full_frame.kitty);
         self.has_vt_dirty = false;
         self.last_frame_meta.update_from(&full_frame);
 
@@ -748,21 +974,40 @@ impl PaneActor {
         };
         let encoded = encode_pane_snapshot(&payload)?;
 
+        // Enqueue `PaneAttached` directly onto the subscriber's FIFO render channel BEFORE
+        // registering the subscriber so no subsequent `RenderDelta(seq + 1)` can ever overtake
+        // the initial `PaneAttached(seq)` snapshot.
+        let attached_msg = DaemonMessage::PaneAttached {
+            pane_id: self.pane_id,
+            snapshot: encoded,
+            seq,
+        };
+        match outbound.try_send_message(req_id, attached_msg)? {
+            OutboundStatus::Sent => {}
+            OutboundStatus::Full => return Err(DaemonError::ClientBackpressure),
+            OutboundStatus::Closed => return Err(DaemonError::Disconnected),
+        }
+
         self.subscribers
             .insert(client_id, SubscriberState::new(outbound, seq));
 
-        Ok((encoded, seq))
+        if resized_existing {
+            self.flush_render_deltas();
+        }
+
+        Ok(())
     }
 
     fn handle_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
         self.apply_resize(size)?;
-        if !self.subscribers.is_empty() && self.sync_hold_deadline.is_none() {
+        if !self.subscribers.is_empty() {
             self.flush_render_deltas();
         }
         Ok(())
     }
 
     fn apply_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
+        validate_terminal_size(size)?;
         let grid = terminal_size_to_grid_px(size);
         let pty_size = PtySize {
             cols: size.cols,
@@ -801,6 +1046,10 @@ impl PaneActor {
     }
 
     fn flush_render_deltas(&mut self) {
+        self.flush_render_deltas_inner(false);
+    }
+
+    fn flush_render_deltas_inner(&mut self, force_flush: bool) {
         if self.subscribers.is_empty() {
             return;
         }
@@ -809,12 +1058,16 @@ impl PaneActor {
 
         let mut closed_clients = Vec::new();
         for (&client_id, sub) in &mut self.subscribers {
-            if sub.in_flight || !sub.dirty {
+            if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
                 continue;
             }
 
             let dirty_rows_vec: Vec<DirtyRow> = sub.pending_rows.values().cloned().collect();
-            let kitty = sub.pending_kitty.clone().unwrap_or_default();
+            let kitty = sub
+                .pending_kitty
+                .as_ref()
+                .map(PendingKittyState::to_kitty_delta)
+                .unwrap_or_default();
             let dirty_kind = if sub.pending_full {
                 RenderDirtyKind::Full
             } else if !dirty_rows_vec.is_empty() {
@@ -836,7 +1089,20 @@ impl PaneActor {
             };
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
-                tracing::warn!(pane_id = %self.pane_id, "failed to encode RenderFrameDelta");
+                tracing::warn!(pane_id = %self.pane_id, client_id, "failed to encode RenderFrameDelta; clearing pending delta");
+                sub.clear_pending();
+                if matches!(
+                    sub.outbound.try_send_message(
+                        0,
+                        DaemonMessage::Error {
+                            code: "render_encode_failed".to_owned(),
+                            message: "failed to encode render delta; resync required".to_owned(),
+                        }
+                    ),
+                    Ok(OutboundStatus::Closed)
+                ) {
+                    closed_clients.push(client_id);
+                }
                 continue;
             };
 
@@ -863,11 +1129,8 @@ impl PaneActor {
                 .try_send_message(0, DaemonMessage::RenderDelta(payload))
             {
                 Ok(OutboundStatus::Sent) => {
-                    sub.in_flight = true;
-                    sub.dirty = false;
-                    sub.pending_full = false;
-                    sub.pending_rows.clear();
-                    sub.pending_kitty = None;
+                    sub.in_flight_seq = Some(seq);
+                    sub.clear_pending();
                 }
                 Ok(OutboundStatus::Full) => {
                     // Stalled client: leave pending rows intact and never block the pane actor.
@@ -881,12 +1144,29 @@ impl PaneActor {
                     closed_clients.push(client_id);
                 }
                 Err(err) => {
+                    // Frame exceeded MAX_FRAME_BYTES or failed framing: clear pending state to
+                    // prevent an infinite retry wedge and notify the client.
                     tracing::warn!(
                         pane_id = %self.pane_id,
                         client_id,
                         error = %err,
-                        "failed to frame RenderDelta for client"
+                        "failed to frame RenderDelta for client; clearing pending delta"
                     );
+                    sub.clear_pending();
+                    if matches!(
+                        sub.outbound.try_send_message(
+                            0,
+                            DaemonMessage::Error {
+                                code: "frame_too_large".to_owned(),
+                                message:
+                                    "render delta exceeded maximum IPC frame size; resync required"
+                                        .to_owned(),
+                            }
+                        ),
+                        Ok(OutboundStatus::Closed)
+                    ) {
+                        closed_clients.push(client_id);
+                    }
                 }
             }
         }
@@ -945,14 +1225,21 @@ impl PaneActor {
     }
 
     async fn handle_natural_eof(&mut self) {
-        // Flush any remaining rendered output to attached clients before reporting exit.
+        // Force-flush any final rendered output rows (even if an earlier delta is still in flight)
+        // so short-lived commands never lose their final lines before `PaneClosed` is sent.
         self.sync_hold_deadline = None;
-        self.flush_render_deltas();
+        self.flush_render_deltas_inner(true);
         let _ = self.close_and_reap(false).await;
     }
 
     async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
         self.input_tx.take();
+
+        // Close and drop `pty_out_rx` BEFORE joining `bridge_handle` so a flooding PTY output
+        // producer blocked in `blocking_send` unblocks immediately instead of stalling shutdown.
+        if let Some(mut rx) = self.pty_out_rx.take() {
+            rx.close();
+        }
 
         let pty = Arc::clone(&self.pty);
         let grace = Duration::from_millis(if force {
@@ -1190,15 +1477,6 @@ fn protocol_to_store_status(status: PaneStatus) -> StorePaneStatus {
     }
 }
 
-fn normalize_terminal_size(size: TerminalSize) -> TerminalSize {
-    TerminalSize {
-        cols: if size.cols == 0 { 80 } else { size.cols },
-        rows: if size.rows == 0 { 24 } else { size.rows },
-        pixel_width: size.pixel_width,
-        pixel_height: size.pixel_height,
-    }
-}
-
 fn terminal_size_to_grid_px(size: TerminalSize) -> GridSizePx {
     let cols = size.cols.max(1);
     let rows = size.rows.max(1);
@@ -1251,6 +1529,13 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+async fn recv_pty_event(rx: &mut Option<mpsc::Receiver<PtyBridgeEvent>>) -> Option<PtyBridgeEvent> {
+    match rx {
+        Some(channel) => channel.recv().await,
+        None => std::future::pending().await,
     }
 }
 

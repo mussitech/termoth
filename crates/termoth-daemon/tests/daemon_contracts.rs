@@ -12,10 +12,9 @@ use interprocess::local_socket::GenericFilePath;
 #[cfg(not(unix))]
 use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::tokio::prelude::*;
-#[cfg(unix)]
-use termoth_daemon::DaemonError;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, StoreConfig,
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, MAX_COLS,
+    StoreConfig,
 };
 use termoth_protocol::{
     EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
@@ -359,14 +358,84 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
             matches!(sym_res, Err(DaemonError::UnsafeSocketPath { .. })),
             "expected UnsafeSocketPath for symlinked socket path, got {sym_res:?}"
         );
+
+        // Overlong Unix socket path (> 100-byte sun_path safety limit) must be refused before bind.
+        let long_sock = sock_dir.join(format!("{}.sock", "a".repeat(110)));
+        let long_res = DaemonServer::bind(DaemonConfig::new(
+            IpcEndpoint::from_path(&long_sock),
+            StoreConfig::InMemory,
+        ))
+        .await;
+        assert!(
+            matches!(long_res, Err(DaemonError::UnsafeSocketPath { .. })),
+            "expected UnsafeSocketPath for overlong Unix socket path, got {long_res:?}"
+        );
     }
 
-    // Connect a healthy client BEFORE launching rogue frame attacks.
-    #[cfg(unix)]
+    // (a-win) Windows named pipe duplicate-bind rejection (`FILE_FLAG_FIRST_PIPE_INSTANCE`),
+    //         owner/DACL client verification, and traversal/remote-UNC refusal.
+    #[cfg(windows)]
+    {
+        let dup_res =
+            DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await;
+        assert!(
+            matches!(dup_res, Err(DaemonError::AlreadyRunning(_))),
+            "expected AlreadyRunning on live Windows named pipe re-bind, got {dup_res:?}"
+        );
+        for bad_arg in ["..", ".", r"\\.\pipe\..", r"\\remote-host\pipe\termoth"] {
+            assert!(
+                matches!(
+                    IpcEndpoint::from_arg(bad_arg),
+                    Err(DaemonError::InvalidEndpoint { .. })
+                ),
+                "expected InvalidEndpoint for `{bad_arg}`"
+            );
+        }
+    }
+
+    // Connect a healthy client BEFORE launching rogue frame attacks, detaching its event stream
+    // so RPC calls and event draining run without borrow conflicts.
     let mut healthy = DaemonClient::connect(&endpoint).await?;
+    let healthy_events = healthy
+        .take_events()
+        .ok_or("expected initial DaemonEventStream from take_events")?;
+    #[cfg(unix)]
+    let mut healthy_events = healthy_events;
     #[cfg(not(unix))]
-    let healthy = DaemonClient::connect(&endpoint).await?;
+    drop(healthy_events);
     assert_eq!(healthy.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+
+    // Reject invalid terminal dimensions consistently (`0` and `> MAX_COLS`).
+    let bad_zero_spawn = healthy
+        .spawn_pane(
+            interactive_shell_request(TerminalSize {
+                cols: 0,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(bad_zero_spawn, Err(DaemonError::Remote { .. })),
+        "expected remote rejection for cols=0 spawn, got {bad_zero_spawn:?}"
+    );
+    let bad_huge_spawn = healthy
+        .spawn_pane(
+            interactive_shell_request(TerminalSize {
+                cols: MAX_COLS + 1,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(bad_huge_spawn, Err(DaemonError::Remote { .. })),
+        "expected remote rejection for oversized cols spawn, got {bad_huge_spawn:?}"
+    );
 
     // (b1) Rogue client 1: sends oversized frame header (> MAX_FRAME_BYTES) — must be rejected
     //      and disconnected without allocating or crashing termothd.
@@ -454,7 +523,7 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
             if remaining.is_zero() {
                 return Err("timed out waiting for OSC 9 HookEventNotice".into());
             }
-            let maybe_ev = tokio::time::timeout(remaining, healthy.recv_event())
+            let maybe_ev = tokio::time::timeout(remaining, healthy_events.recv())
                 .await
                 .map_err(|_| "timed out waiting for OSC 9 HookEventNotice")?;
             let Some(ev) = maybe_ev else {

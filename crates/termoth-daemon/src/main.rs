@@ -4,9 +4,11 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use termoth_daemon::{DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, StoreConfig};
+use termoth_daemon::{
+    DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, StoreConfig, init_tracing,
+    wait_for_termination_signal,
+};
 use tokio::sync::oneshot;
-use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
     init_tracing();
@@ -29,14 +31,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
 }
 
 async fn run_from_args() -> Result<(), DaemonError> {
@@ -94,31 +88,4 @@ async fn run_from_args() -> Result<(), DaemonError> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(wait_for_termination_signal(shutdown_tx));
     server.serve_until(shutdown_rx).await
-}
-
-async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        match sigterm {
-            Some(mut term) => {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-
-    let _ = shutdown_tx.send(());
 }

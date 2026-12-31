@@ -290,7 +290,13 @@ impl fmt::Debug for ClientMessage {
                 .field("pane_id", pane_id)
                 .field("title_len", &title.len())
                 .finish(),
-            Self::EmitHookEvent(notice) => f.debug_tuple("EmitHookEvent").field(notice).finish(),
+            Self::EmitHookEvent(notice) => f
+                .debug_struct("EmitHookEvent")
+                .field("pane_id", &notice.pane_id)
+                .field("hook_name_len", &notice.hook_name.len())
+                .field("detail_len", &notice.detail.len())
+                .field("timestamp_ms", &notice.timestamp_ms)
+                .finish(),
         }
     }
 }
@@ -452,7 +458,13 @@ impl fmt::Debug for CtlRequest {
                 .field("expected_payload_sha256", expected_payload_sha256)
                 .field("decision", decision)
                 .finish(),
-            Self::EmitHookEvent(notice) => f.debug_tuple("EmitHookEvent").field(notice).finish(),
+            Self::EmitHookEvent(notice) => f
+                .debug_struct("EmitHookEvent")
+                .field("pane_id", &notice.pane_id)
+                .field("hook_name_len", &notice.hook_name.len())
+                .field("detail_len", &notice.detail.len())
+                .field("timestamp_ms", &notice.timestamp_ms)
+                .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }

@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use std::env;
 use std::fmt;
 use std::io;
+#[cfg(not(unix))]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,6 +38,12 @@ pub(crate) const RENDER_OUTBOUND_CAPACITY: usize = 64;
 /// Maximum time allowed for a client to finish sending a frame once its first header byte arrives.
 const FRAME_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum time allowed for writing or flushing a single outbound frame to a connected client.
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(not(unix))]
+const MAX_WINDOWS_PIPE_NAME_LEN: usize = 96;
+
 /// Local IPC endpoint identifying the daemon's Unix domain socket or Windows named pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IpcEndpoint {
@@ -49,7 +58,8 @@ impl IpcEndpoint {
     ///
     /// - On Unix, binds directly to `path` as a Unix domain socket.
     /// - On Windows, derives a deterministic local named pipe (`termoth-<sha256-prefix>`)
-    ///   for filesystem paths or strips a leading `\\.\pipe\` prefix if already a pipe name.
+    ///   for filesystem paths or strips a leading `\\.\pipe\` prefix if already a safe local pipe
+    ///   name.
     #[must_use]
     pub fn from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
@@ -81,7 +91,16 @@ impl IpcEndpoint {
                 reason: "endpoint must not contain NUL bytes",
             });
         }
-        Ok(Self::from_path(PathBuf::from(trimmed)))
+
+        #[cfg(unix)]
+        {
+            Ok(Self::from_path(PathBuf::from(trimmed)))
+        }
+
+        #[cfg(not(unix))]
+        {
+            parse_windows_endpoint_arg(trimmed)
+        }
     }
 
     /// Returns the Unix domain socket path when running on Unix platforms.
@@ -115,6 +134,7 @@ impl IpcEndpoint {
         }
         #[cfg(not(unix))]
         {
+            validate_windows_pipe_name(&self.pipe_name)?;
             self.pipe_name
                 .as_str()
                 .to_ns_name::<GenericNamespaced>()
@@ -140,8 +160,8 @@ impl fmt::Display for IpcEndpoint {
 ///
 /// - On Unix: `$XDG_RUNTIME_DIR/termoth/termothd.sock` when `XDG_RUNTIME_DIR` is an absolute path,
 ///   otherwise `$HOME/.termoth/run/termothd.sock` when `HOME` is an absolute path.
-/// - On Windows: `\\.\pipe\termoth-<16-hex-user-hash>` derived from the current user's local
-///   profile identity.
+/// - On Windows: `\\.\pipe\termoth-<16-hex-sid-hash>` derived strictly from the current process
+///   token user SID (`GetTokenInformation(TokenUser)`), never from spoofable environment variables.
 pub fn default_ipc_endpoint() -> Result<IpcEndpoint, DaemonError> {
     #[cfg(unix)]
     {
@@ -164,50 +184,122 @@ pub fn default_ipc_endpoint() -> Result<IpcEndpoint, DaemonError> {
         Err(DaemonError::MissingRuntimeDir)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let user_sid = crate::sys::win::current_user_sid_string()?;
         let mut hasher = Sha256::new();
-        hasher.update(b"termoth-default-ipc-v1:");
-        let mut any = false;
-        for key in ["USERDOMAIN", "USERNAME", "LOCALAPPDATA", "USERPROFILE"] {
-            if let Some(val) = env::var_os(key).filter(|v| !v.is_empty()) {
-                hasher.update(key.as_bytes());
-                hasher.update(b"=");
-                hasher.update(val.to_string_lossy().as_bytes());
-                hasher.update(b"\n");
-                any = true;
-            }
-        }
-        if !any {
-            return Err(DaemonError::MissingRuntimeDir);
-        }
+        hasher.update(b"termoth-default-ipc-v2:");
+        hasher.update(user_sid.as_bytes());
         let digest = hex::encode(hasher.finalize());
         Ok(IpcEndpoint {
             pipe_name: format!("termoth-{}", &digest[..16]),
         })
     }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(DaemonError::MissingRuntimeDir)
+    }
+}
+
+#[cfg(not(unix))]
+fn is_safe_windows_pipe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_WINDOWS_PIPE_NAME_LEN
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[cfg(not(unix))]
+fn validate_windows_pipe_name(name: &str) -> Result<(), DaemonError> {
+    if !is_safe_windows_pipe_name(name) {
+        return Err(DaemonError::InvalidEndpoint {
+            endpoint: name.to_owned(),
+            reason: "Windows named pipe name must be a safe local identifier without traversal or path separators",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn hash_windows_pipe_path(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"termoth-pipe-path-v1:");
+    hasher.update(raw.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("termoth-{}", &digest[..16])
+}
+
+#[cfg(not(unix))]
+fn strip_local_pipe_prefix(raw: &str) -> Option<&str> {
+    raw.strip_prefix(r"\\.\pipe\")
+        .or_else(|| raw.strip_prefix("//./pipe/"))
+}
+
+#[cfg(not(unix))]
+fn parse_windows_endpoint_arg(trimmed: &str) -> Result<IpcEndpoint, DaemonError> {
+    if let Some(stripped) = strip_local_pipe_prefix(trimmed) {
+        validate_windows_pipe_name(stripped)?;
+        return Ok(IpcEndpoint {
+            pipe_name: stripped.to_owned(),
+        });
+    }
+
+    // Explicitly reject remote UNC/SMB named pipe endpoints (`\\server\pipe\...`).
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(DaemonError::InvalidEndpoint {
+            endpoint: trimmed.to_owned(),
+            reason: "remote named pipe endpoints are forbidden; only local `\\\\.\\pipe\\<name>` is allowed",
+        });
+    }
+
+    // Plain pipe identifier (no path separators or drive prefix): enforce strict safe name rules.
+    if !trimmed.contains('\\') && !trimmed.contains('/') && !trimmed.contains(':') {
+        validate_windows_pipe_name(trimmed)?;
+        return Ok(IpcEndpoint {
+            pipe_name: trimmed.to_owned(),
+        });
+    }
+
+    // Local filesystem path: reject `..` traversal components, then derive a local pipe name.
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DaemonError::InvalidEndpoint {
+            endpoint: trimmed.to_owned(),
+            reason: "endpoint path must not contain parent-directory traversal (`..`)",
+        });
+    }
+
+    Ok(IpcEndpoint {
+        pipe_name: hash_windows_pipe_path(trimmed),
+    })
 }
 
 #[cfg(not(unix))]
 fn normalize_windows_pipe_name(raw: &str) -> String {
-    let stripped = raw
-        .strip_prefix(r"\\.\pipe\")
-        .or_else(|| raw.strip_prefix("//./pipe/"))
-        .unwrap_or(raw);
+    if let Some(stripped) = strip_local_pipe_prefix(raw) {
+        if is_safe_windows_pipe_name(stripped) {
+            return stripped.to_owned();
+        }
+        return hash_windows_pipe_path(raw);
+    }
 
-    let is_plain_pipe = !stripped.is_empty()
-        && stripped.len() <= 96
-        && stripped
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if is_plain_pipe {
-        stripped.to_owned()
+    if !raw.contains('\\')
+        && !raw.contains('/')
+        && !raw.contains(':')
+        && is_safe_windows_pipe_name(raw)
+    {
+        raw.to_owned()
     } else {
-        let mut hasher = Sha256::new();
-        hasher.update(b"termoth-pipe-path-v1:");
-        hasher.update(raw.as_bytes());
-        let digest = hex::encode(hasher.finalize());
-        format!("termoth-{}", &digest[..16])
+        hash_windows_pipe_path(raw)
     }
 }
 
@@ -228,21 +320,33 @@ impl fmt::Debug for BoundListener {
 }
 
 impl BoundListener {
-    /// Binds a local IPC listener with owner-only filesystem security and stale-socket detection.
+    /// Binds a local IPC listener with owner-only security and stale-socket / duplicate-bind
+    /// protection.
     pub(crate) async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
         #[cfg(unix)]
         {
             unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
             let name = endpoint.to_local_socket_name()?;
-            let listener = ListenerOptions::new()
-                .name(name)
-                .reclaim_name(false)
-                .create_tokio()?;
+            let mut opts = ListenerOptions::new().name(name).reclaim_name(false);
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+            {
+                use interprocess::os::unix::local_socket::ListenerOptionsExt as _;
+                opts = opts.mode(0o600);
+            }
+            let listener = opts.create_tokio().map_err(|err| {
+                if err.kind() == io::ErrorKind::AddrInUse {
+                    DaemonError::AlreadyRunning(endpoint.to_string())
+                } else {
+                    DaemonError::Io(err)
+                }
+            })?;
             let identity = match unix_fs::harden_socket_file(&endpoint.socket_path) {
                 Ok(id) => id,
-                Err(err) => {
+                Err((err, owned_id)) => {
                     drop(listener);
-                    let _ = unix_fs::remove_unowned_socket_on_bind_error(&endpoint.socket_path);
+                    if let Some((dev, ino)) = owned_id {
+                        unix_fs::remove_owned_socket(&endpoint.socket_path, dev, ino);
+                    }
                     return Err(err);
                 }
             };
@@ -253,7 +357,32 @@ impl BoundListener {
             })
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+
+            validate_windows_pipe_name(&endpoint.pipe_name)?;
+            let sd = crate::sys::win::current_user_owner_only_sd()?;
+            let name = endpoint.to_local_socket_name()?;
+            // `interprocess`'s `PipeListenerOptions::new()` sets `accept_remote: false`
+            // (`PIPE_REJECT_REMOTE_CLIENTS`) and `create_tokio()` passes `first: true`
+            // (`FILE_FLAG_FIRST_PIPE_INSTANCE`) on the initial pipe instance alongside our
+            // protected current-user-SID DACL (`D:P(A;;GA;;;<user-sid>)`).
+            let listener = ListenerOptions::new()
+                .name(name)
+                .security_descriptor(sd)
+                .create_tokio()
+                .map_err(|err| {
+                    if crate::sys::win::is_pipe_already_running_error(&err) {
+                        DaemonError::AlreadyRunning(endpoint.to_string())
+                    } else {
+                        DaemonError::Io(err)
+                    }
+                })?;
+            Ok(Self { listener, endpoint })
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let name = endpoint.to_local_socket_name()?;
             let listener = ListenerOptions::new().name(name).create_tokio()?;
@@ -266,11 +395,16 @@ impl BoundListener {
     }
 
     pub(crate) async fn accept(&self) -> io::Result<LocalSocketStream> {
-        self.listener.accept().await
+        let stream = self.listener.accept().await?;
+        #[cfg(unix)]
+        {
+            verify_unix_peer_uid(&stream)?;
+        }
+        Ok(stream)
     }
 
     /// Removes the Unix socket file only if it still matches the exact `(dev, ino)` bound by this
-    /// listener and is not a symlink.
+    /// listener, belongs to the current effective UID, has `nlink == 1`, and is not a symlink.
     pub(crate) fn cleanup_socket(&mut self) {
         #[cfg(unix)]
         if let Some((dev, ino)) = self.socket_identity.take() {
@@ -334,7 +468,7 @@ impl AsyncWrite for SharedStream {
     }
 }
 
-/// Connects to a live `termothd` local IPC endpoint.
+/// Connects to a live `termothd` local IPC endpoint after verifying owner-only endpoint security.
 pub(crate) async fn connect_stream(
     endpoint: &IpcEndpoint,
 ) -> Result<LocalSocketStream, DaemonError> {
@@ -342,9 +476,61 @@ pub(crate) async fn connect_stream(
     {
         unix_fs::validate_client_socket_path(&endpoint.socket_path)?;
     }
+    #[cfg(windows)]
+    {
+        validate_windows_pipe_name(&endpoint.pipe_name)?;
+    }
+
     let name = endpoint.to_local_socket_name()?;
     let stream = LocalSocketStream::connect(name).await?;
+
+    #[cfg(unix)]
+    {
+        verify_unix_peer_uid(&stream).map_err(|err| {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                DaemonError::UnsafeSocketPath {
+                    path: endpoint.socket_path.clone(),
+                    reason: "connected IPC daemon peer effective UID does not match current user",
+                }
+            } else {
+                DaemonError::Io(err)
+            }
+        })?;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+
+        let handle = match &stream {
+            LocalSocketStream::NamedPipe(pipe) => pipe.as_handle(),
+        };
+        crate::sys::win::verify_pipe_owner_and_dacl(handle).map_err(|err| {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                DaemonError::InvalidEndpoint {
+                    endpoint: endpoint.to_string(),
+                    reason: "named pipe server failed owner/DACL security verification",
+                }
+            } else {
+                DaemonError::Io(err)
+            }
+        })?;
+    }
+
     Ok(stream)
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(stream: &LocalSocketStream) -> io::Result<()> {
+    let expected_uid = crate::sys::effective_uid();
+    let creds = stream.peer_creds()?;
+    match creds.euid() {
+        Some(peer_uid) if peer_uid == expected_uid => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "rejected local IPC peer with mismatched effective UID",
+        )),
+    }
 }
 
 /// Reads and validates one framed [`Envelope`] from an async stream.
@@ -529,7 +715,7 @@ impl ClientOutbound {
             Lane::ControlInput | Lane::EventsHooks => &self.control_tx,
             Lane::RenderDelta | Lane::Snapshot => &self.render_tx,
         };
-        match tokio::time::timeout(Duration::from_secs(5), tx.send(frame)).await {
+        match tokio::time::timeout(FRAME_WRITE_TIMEOUT, tx.send(frame)).await {
             Ok(Ok(())) => Ok(OutboundStatus::Sent),
             Ok(Err(_)) => Ok(OutboundStatus::Closed),
             Err(_) => Ok(OutboundStatus::Full),
@@ -552,17 +738,24 @@ impl ClientOutboundReceiver {
                 },
             };
 
-            if writer.write_all(&frame).await.is_err() {
+            let write_ok = matches!(
+                tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.write_all(&frame)).await,
+                Ok(Ok(()))
+            );
+            if !write_ok {
                 break;
             }
-            if self.control_rx.is_empty()
-                && self.render_rx.is_empty()
-                && writer.flush().await.is_err()
-            {
-                break;
+            if self.control_rx.is_empty() && self.render_rx.is_empty() {
+                let flush_ok = matches!(
+                    tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.flush()).await,
+                    Ok(Ok(()))
+                );
+                if !flush_ok {
+                    break;
+                }
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
     }
 }
 
@@ -583,6 +776,7 @@ mod unix_fs {
     const MODE_BITS_MASK: u32 = 0o7777;
     const DIR_DISALLOWED_BITS: u32 = 0o7077;
     const SOCKET_DISALLOWED_BITS: u32 = 0o7177;
+    const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
     const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
     fn is_secure_dir_mode(mode: u32) -> bool {
@@ -595,7 +789,7 @@ mod unix_fs {
         (masked & SOCKET_DISALLOWED_BITS) == 0 && masked == SOCKET_MODE_OWNER_ONLY
     }
 
-    pub(super) fn validate_client_socket_path(path: &Path) -> Result<(), DaemonError> {
+    fn validate_basic_socket_path(path: &Path) -> Result<&Path, DaemonError> {
         if path.as_os_str().is_empty() || path.file_name().is_none() {
             return Err(DaemonError::UnsafeSocketPath {
                 path: path.to_path_buf(),
@@ -608,28 +802,10 @@ mod unix_fs {
                 reason: "socket path must be absolute",
             });
         }
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
+        if path.as_os_str().as_encoded_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
             return Err(DaemonError::UnsafeSocketPath {
                 path: path.to_path_buf(),
-                reason: "symlinks are not permitted on IPC socket path",
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) async fn prepare_socket_path(path: &Path) -> Result<(), DaemonError> {
-        if path.as_os_str().is_empty() || path.file_name().is_none() {
-            return Err(DaemonError::UnsafeSocketPath {
-                path: path.to_path_buf(),
-                reason: "socket path must include a file name",
-            });
-        }
-        if !path.is_absolute() {
-            return Err(DaemonError::UnsafeSocketPath {
-                path: path.to_path_buf(),
-                reason: "socket path must be absolute",
+                reason: "Unix socket path exceeds 100-byte sun_path safety limit",
             });
         }
         let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
@@ -638,8 +814,83 @@ mod unix_fs {
                 reason: "socket path must have a parent directory",
             });
         };
+        Ok(parent)
+    }
 
-        ensure_owner_only_dir(parent)?;
+    pub(super) fn validate_client_socket_path(path: &Path) -> Result<(), DaemonError> {
+        let parent = validate_basic_socket_path(path)?;
+        let euid = crate::sys::effective_uid();
+
+        let parent_meta = fs::symlink_metadata(parent)?;
+        if parent_meta.file_type().is_symlink() {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: parent.to_path_buf(),
+                reason: "symlinks are not permitted for IPC socket directory",
+            });
+        }
+        if !parent_meta.file_type().is_dir() {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: parent.to_path_buf(),
+                reason: "IPC socket parent path is not a directory",
+            });
+        }
+        if parent_meta.uid() != euid {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: parent.to_path_buf(),
+                reason: "IPC socket parent directory is not owned by the current effective UID",
+            });
+        }
+        let parent_mode = parent_meta.permissions().mode() & MODE_BITS_MASK;
+        if (parent_mode & DIR_DISALLOWED_BITS) != 0 {
+            return Err(DaemonError::InsecurePermissions {
+                path: parent.to_path_buf(),
+                mode: parent_mode,
+                expected: DIR_MODE_OWNER_ONLY,
+            });
+        }
+
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: path.to_path_buf(),
+                reason: "symlinks are not permitted on IPC socket path",
+            });
+        }
+        if !meta.file_type().is_socket() {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: path.to_path_buf(),
+                reason: "IPC socket path is not a Unix domain socket",
+            });
+        }
+        if meta.uid() != euid {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: path.to_path_buf(),
+                reason: "IPC socket is not owned by the current effective UID",
+            });
+        }
+        if meta.nlink() != 1 {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: path.to_path_buf(),
+                reason: "IPC socket has unexpected hard-link count",
+            });
+        }
+        let sock_mode = meta.permissions().mode() & MODE_BITS_MASK;
+        if (sock_mode & SOCKET_DISALLOWED_BITS) != 0 {
+            return Err(DaemonError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode: sock_mode,
+                expected: SOCKET_MODE_OWNER_ONLY,
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(super) async fn prepare_socket_path(path: &Path) -> Result<(), DaemonError> {
+        let parent = validate_basic_socket_path(path)?;
+        let euid = crate::sys::effective_uid();
+
+        ensure_owner_only_dir(parent, euid)?;
 
         match fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -655,6 +906,19 @@ mod unix_fs {
                         reason: "existing entry at IPC socket path is not a Unix domain socket",
                     });
                 }
+                if meta.uid() != euid {
+                    return Err(DaemonError::UnsafeSocketPath {
+                        path: path.to_path_buf(),
+                        reason: "existing IPC socket is not owned by the current effective UID",
+                    });
+                }
+                if meta.nlink() != 1 {
+                    return Err(DaemonError::UnsafeSocketPath {
+                        path: path.to_path_buf(),
+                        reason: "existing IPC socket has unexpected hard-link count",
+                    });
+                }
+                let expected_identity = (meta.dev(), meta.ino());
 
                 // Stale-socket safe bind probe: connect before unlinking so we never hijack a
                 // live termothd instance.
@@ -671,15 +935,19 @@ mod unix_fs {
                             ErrorKind::ConnectionRefused | ErrorKind::NotFound
                         ) =>
                     {
-                        // Re-check symlink_metadata immediately before removing the stale socket.
+                        // Re-check identity, ownership, link count, and type immediately before
+                        // removing the stale socket.
                         match fs::symlink_metadata(path) {
                             Ok(recheck) => {
                                 if recheck.file_type().is_symlink()
                                     || !recheck.file_type().is_socket()
+                                    || recheck.uid() != euid
+                                    || recheck.nlink() != 1
+                                    || (recheck.dev(), recheck.ino()) != expected_identity
                                 {
                                     return Err(DaemonError::UnsafeSocketPath {
                                         path: path.to_path_buf(),
-                                        reason: "IPC socket path changed unexpectedly before unlink",
+                                        reason: "IPC socket identity or ownership changed before stale unlink",
                                     });
                                 }
                                 if let Err(rm_err) = fs::remove_file(path)
@@ -702,9 +970,9 @@ mod unix_fs {
         Ok(())
     }
 
-    fn ensure_owner_only_dir(dir: &Path) -> Result<(), DaemonError> {
+    fn ensure_owner_only_dir(dir: &Path, euid: u32) -> Result<(), DaemonError> {
         match fs::symlink_metadata(dir) {
-            Ok(meta) => verify_or_harden_dir(dir, &meta),
+            Ok(meta) => verify_or_harden_dir(dir, &meta, euid),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 match DirBuilder::new()
                     .recursive(true)
@@ -716,13 +984,13 @@ mod unix_fs {
                     Err(err) => return Err(DaemonError::Io(err)),
                 }
                 let meta = fs::symlink_metadata(dir)?;
-                verify_or_harden_dir(dir, &meta)
+                verify_or_harden_dir(dir, &meta, euid)
             }
             Err(err) => Err(DaemonError::Io(err)),
         }
     }
 
-    fn verify_or_harden_dir(dir: &Path, meta: &Metadata) -> Result<(), DaemonError> {
+    fn verify_or_harden_dir(dir: &Path, meta: &Metadata, euid: u32) -> Result<(), DaemonError> {
         if meta.file_type().is_symlink() {
             return Err(DaemonError::UnsafeSocketPath {
                 path: dir.to_path_buf(),
@@ -735,6 +1003,12 @@ mod unix_fs {
                 reason: "IPC socket parent path is not a directory",
             });
         }
+        if meta.uid() != euid {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: dir.to_path_buf(),
+                reason: "IPC socket directory is not owned by the current effective UID",
+            });
+        }
         let mode = meta.permissions().mode() & MODE_BITS_MASK;
         if !is_secure_dir_mode(mode) {
             fs::set_permissions(dir, Permissions::from_mode(DIR_MODE_OWNER_ONLY)).map_err(
@@ -745,7 +1019,10 @@ mod unix_fs {
                 },
             )?;
             let recheck = fs::symlink_metadata(dir)?;
-            if recheck.file_type().is_symlink() || !recheck.file_type().is_dir() {
+            if recheck.file_type().is_symlink()
+                || !recheck.file_type().is_dir()
+                || recheck.uid() != euid
+            {
                 return Err(DaemonError::UnsafeSocketPath {
                     path: dir.to_path_buf(),
                     reason: "IPC socket parent directory changed unexpectedly",
@@ -763,58 +1040,99 @@ mod unix_fs {
         Ok(())
     }
 
-    pub(super) fn harden_socket_file(path: &Path) -> Result<(u64, u64), DaemonError> {
-        let meta = fs::symlink_metadata(path)?;
+    /// Hardens the newly bound socket file to `0o600` and verifies ownership (`uid == euid`),
+    /// hard-link count (`nlink == 1`), and inode stability.
+    ///
+    /// On error, returns `Some((dev, ino))` ONLY when this process already verified ownership of
+    /// that exact socket inode; never returns an identity for an unverified entry so callers can
+    /// never perform a blind unlink.
+    pub(super) fn harden_socket_file(
+        path: &Path,
+    ) -> Result<(u64, u64), (DaemonError, Option<(u64, u64)>)> {
+        let euid = crate::sys::effective_uid();
+        let meta = fs::symlink_metadata(path).map_err(|e| (DaemonError::Io(e), None))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-            return Err(DaemonError::UnsafeSocketPath {
-                path: path.to_path_buf(),
-                reason: "bound IPC path is not a Unix domain socket",
-            });
+            return Err((
+                DaemonError::UnsafeSocketPath {
+                    path: path.to_path_buf(),
+                    reason: "bound IPC path is not a Unix domain socket",
+                },
+                None,
+            ));
+        }
+        if meta.uid() != euid {
+            return Err((
+                DaemonError::UnsafeSocketPath {
+                    path: path.to_path_buf(),
+                    reason: "bound IPC socket is not owned by the current effective UID",
+                },
+                None,
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err((
+                DaemonError::UnsafeSocketPath {
+                    path: path.to_path_buf(),
+                    reason: "bound IPC socket has unexpected hard-link count",
+                },
+                None,
+            ));
         }
 
+        let owned_id = (meta.dev(), meta.ino());
         let mode = meta.permissions().mode() & MODE_BITS_MASK;
         if !is_secure_socket_mode(mode) {
             fs::set_permissions(path, Permissions::from_mode(SOCKET_MODE_OWNER_ONLY)).map_err(
-                |_| DaemonError::InsecurePermissions {
-                    path: path.to_path_buf(),
-                    mode,
-                    expected: SOCKET_MODE_OWNER_ONLY,
+                |_| {
+                    (
+                        DaemonError::InsecurePermissions {
+                            path: path.to_path_buf(),
+                            mode,
+                            expected: SOCKET_MODE_OWNER_ONLY,
+                        },
+                        Some(owned_id),
+                    )
                 },
             )?;
         }
 
-        let verified_meta = fs::symlink_metadata(path)?;
-        if verified_meta.file_type().is_symlink() || !verified_meta.file_type().is_socket() {
-            return Err(DaemonError::UnsafeSocketPath {
-                path: path.to_path_buf(),
-                reason: "bound IPC socket changed unexpectedly during hardening",
-            });
+        let verified_meta =
+            fs::symlink_metadata(path).map_err(|e| (DaemonError::Io(e), Some(owned_id)))?;
+        if verified_meta.file_type().is_symlink()
+            || !verified_meta.file_type().is_socket()
+            || verified_meta.uid() != euid
+            || verified_meta.nlink() != 1
+            || (verified_meta.dev(), verified_meta.ino()) != owned_id
+        {
+            return Err((
+                DaemonError::UnsafeSocketPath {
+                    path: path.to_path_buf(),
+                    reason: "bound IPC socket changed unexpectedly during hardening",
+                },
+                None,
+            ));
         }
         let verified_mode = verified_meta.permissions().mode() & MODE_BITS_MASK;
         if !is_secure_socket_mode(verified_mode) {
-            return Err(DaemonError::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode: verified_mode,
-                expected: SOCKET_MODE_OWNER_ONLY,
-            });
+            return Err((
+                DaemonError::InsecurePermissions {
+                    path: path.to_path_buf(),
+                    mode: verified_mode,
+                    expected: SOCKET_MODE_OWNER_ONLY,
+                },
+                Some(owned_id),
+            ));
         }
-        Ok((verified_meta.dev(), verified_meta.ino()))
-    }
-
-    pub(super) fn remove_unowned_socket_on_bind_error(path: &Path) -> std::io::Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_socket()
-        {
-            let _ = fs::remove_file(path);
-        }
-        Ok(())
+        Ok(owned_id)
     }
 
     pub(super) fn remove_owned_socket(path: &Path, expected_dev: u64, expected_ino: u64) {
+        let euid = crate::sys::effective_uid();
         if let Ok(meta) = fs::symlink_metadata(path)
             && !meta.file_type().is_symlink()
             && meta.file_type().is_socket()
+            && meta.uid() == euid
+            && meta.nlink() == 1
             && meta.dev() == expected_dev
             && meta.ino() == expected_ino
         {

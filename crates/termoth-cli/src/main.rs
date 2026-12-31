@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, StoreConfig,
-    default_ipc_endpoint,
+    DaemonClient, DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, MAX_QUEUED_INPUT_BYTES,
+    StoreConfig, default_ipc_endpoint, init_tracing, wait_for_termination_signal,
 };
 use termoth_protocol::{PaneId, PaneStatus, PaneSummary, SpawnPaneRequest, TerminalSize};
 use tokio::sync::oneshot;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -78,13 +78,17 @@ enum CtlAction {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Send UTF-8 text input bytes to a running pane.
+    /// Send UTF-8/raw input bytes to a running pane (supports `--stdin` or `-` to avoid argv exposure).
     Send {
         /// Target pane ID (e.g. `1` or `pane-1`).
         #[arg(value_parser = parse_pane_id)]
         pane_id: PaneId,
-        /// Text bytes to write into the pane's PTY input stream.
-        text: String,
+        /// Text bytes to write into the pane's PTY input stream, or `-` to read from stdin.
+        #[arg(required_unless_present = "stdin")]
+        text: Option<String>,
+        /// Read raw input bytes from stdin instead of command-line arguments.
+        #[arg(long, conflicts_with = "text")]
+        stdin: bool,
     },
     /// Resize a running pane's grid dimensions.
     Resize {
@@ -150,14 +154,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
-
 async fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.command {
         TopCommand::Daemon(args) => run_daemon(args).await,
@@ -210,14 +206,24 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
                 println!("no active panes");
             } else {
                 for pane in panes {
+                    let title = pane
+                        .title
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "-".to_owned());
+                    let cwd = pane
+                        .cwd
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "-".to_owned());
                     println!(
                         "{}\t{}\t{}x{}\t{}\t{}",
                         pane.pane_id,
                         format_status(pane.status),
                         pane.size.cols,
                         pane.size.rows,
-                        pane.title.as_deref().unwrap_or("-"),
-                        pane.cwd.as_deref().unwrap_or("-"),
+                        title,
+                        cwd,
                     );
                 }
             }
@@ -256,10 +262,19 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
                 println!("{pane_id}");
             }
         }
-        CtlAction::Send { pane_id, text } => {
+        CtlAction::Send {
+            pane_id,
+            text,
+            stdin,
+        } => {
             // Never log or echo raw input bytes to stdout/stderr.
-            let bytes_len = text.len();
-            client.send_input(pane_id, text.into_bytes()).await?;
+            let payload = if stdin || text.as_deref() == Some("-") {
+                read_bounded_stdin()?
+            } else {
+                text.unwrap_or_default().into_bytes()
+            };
+            let bytes_len = payload.len();
+            client.send_input(pane_id, payload).await?;
             if args.json {
                 #[derive(Serialize)]
                 struct SendJson {
@@ -344,6 +359,30 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
     Ok(())
 }
 
+fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
+    let cap = u64::try_from(MAX_QUEUED_INPUT_BYTES).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    io::stdin()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_QUEUED_INPUT_BYTES {
+        return Err(DaemonError::LimitExceeded(
+            "stdin input exceeds maximum per-pane queued input byte limit",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Replaces C0 (`U+0000..=U+001F`, `U+007F`) and C1 (`U+0080..=U+009F`) control characters with
+/// `?` so untrusted pane titles or working directories cannot inject escape sequences or spoof
+/// table columns in `termoth ctl list`.
+fn sanitize_terminal_text(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct PaneJson {
     pane_id: u64,
@@ -391,31 +430,4 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), DaemonError> {
         .map_err(|err| DaemonError::Io(std::io::Error::other(err.to_string())))?;
     println!("{text}");
     Ok(())
-}
-
-async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        match sigterm {
-            Some(mut term) => {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-
-    let _ = shutdown_tx.send(());
 }

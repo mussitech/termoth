@@ -12,6 +12,9 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-vt-sys`: Low-level FFI bindings to `libghostty-vt` with SHA-256 verified artifacts.
 - `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
 - `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
+- `crates/termoth-git`: Pure-Rust git status, worktree health, bounded redacted unified diff, and coalesced filesystem watcher. `#![forbid(unsafe_code)]`.
+- `crates/termoth-daemon`: Persistent headless terminal daemon (`termothd`) with owner-only local IPC, authoritative VT/PTY pane actors, and serialized SQLite persistence. Minimal OS security-primitive `unsafe` is strictly isolated to `crates/termoth-daemon/src/sys.rs` with explicit `// SAFETY:` comments.
+- `crates/termoth-cli`: Control CLI and daemon launcher (`termoth`) over the versioned daemon IPC protocol. `#![forbid(unsafe_code)]`.
 - `xtask`: Workspace build/check automation.
 
 Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.
@@ -24,7 +27,7 @@ Public contracts are additive: add optional fields or new variants rather than b
 
 ## 3. Rust & Safety Standards
 
-- **Toolchain:** Pinned via `rust-toolchain.toml` (`1.101.0`, `rustfmt`, `clippy`), Rust Edition `2024`, MSRV `1.91`.
+- **Toolchain:** Pinned via `rust-toolchain.toml` (`1.101.0`, `rustfmt`, `clippy`), Rust Edition `2024`, MSRV `1.95`.
 - **Workspace lints (mandatory in every crate via `[lints] workspace = true`):**
   - `rust.unsafe_op_in_unsafe_fn = "deny"`
   - `rust.missing_debug_implementations = "warn"`
@@ -33,7 +36,7 @@ Public contracts are additive: add optional fields or new variants rather than b
   - `clippy.dbg_macro = "deny"`
   - `clippy.todo = "deny"`
   - `clippy.unimplemented = "deny"`
-- **No `unsafe` outside FFI and isolated OS process control:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys`, `termoth-vt`, and `crates/termoth-pty/src/sys.rs` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
+- **No `unsafe` outside FFI and isolated OS security/process control:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs`, and `crates/termoth-daemon/src/sys.rs` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
 - **No panic paths in production code:** Parse and return typed `thiserror` errors instead of calling `unwrap`, `expect`, or unchecked indexing.
 
 ## 4. Essential Testing Discipline

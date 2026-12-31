@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
     ClientMessage, DaemonMessage, Envelope, PaneId, PaneSummary, SpawnPaneRequest, TerminalSize,
@@ -19,18 +19,76 @@ use crate::{
 
 const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<DaemonMessage>>>>;
+type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<DaemonMessage>>>>;
+
+/// Independent stream of asynchronous server-pushed [`DaemonEvent`]s detached from [`DaemonClient`].
+///
+/// Obtained via [`DaemonClient::take_events`] so callers can drain events concurrently with
+/// `&DaemonClient` / `Arc<DaemonClient>` RPC calls without borrow conflicts.
+pub struct DaemonEventStream {
+    rx: mpsc::Receiver<DaemonEvent>,
+    lagged_events: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for DaemonEventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonEventStream")
+            .field("lagged_events", &self.lagged_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonEventStream {
+    /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected.
+    pub async fn recv(&mut self) -> Option<DaemonEvent> {
+        self.rx.recv().await
+    }
+
+    /// Attempts to receive the next queued event without blocking.
+    pub fn try_recv(&mut self) -> Result<DaemonEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Returns the total number of server-pushed events dropped because the bounded client event
+    /// queue filled up while RPC traffic remained active.
+    #[must_use]
+    pub fn lagged_count(&self) -> u64 {
+        self.lagged_events.load(Ordering::Relaxed)
+    }
+}
+
+struct PendingGuard<'a> {
+    pending: &'a StdMutex<HashMap<u64, oneshot::Sender<DaemonMessage>>>,
+    req_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&self.req_id);
+        }
+    }
+}
 
 /// Strongly-typed asynchronous IPC client for communicating with `termothd`.
 ///
 /// Demultiplexes correlated request/response RPCs (`ping`, `list_panes`, `spawn_pane`,
 /// `attach_pane`, etc.) alongside asynchronous server-pushed events (`RenderDelta`,
 /// `KeyModeChanged`, `PaneStatusUpdate`, `PaneClosed`) over a single local socket connection.
+///
+/// Call [`Self::take_events`] to detach a [`DaemonEventStream`] so event consumption and RPCs can
+/// execute concurrently without borrow conflicts.
 pub struct DaemonClient {
     writer: Mutex<SharedStream>,
     pending: PendingMap,
     next_req_id: AtomicU64,
-    events_rx: mpsc::Receiver<DaemonEvent>,
+    events: Option<DaemonEventStream>,
+    lagged_events: Arc<AtomicU64>,
     reader_task: JoinHandle<()>,
 }
 
@@ -38,6 +96,8 @@ impl fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonClient")
             .field("next_req_id", &self.next_req_id.load(Ordering::Relaxed))
+            .field("lagged_events", &self.lagged_event_count())
+            .field("events_detached", &self.events.is_none())
             .finish_non_exhaustive()
     }
 }
@@ -55,41 +115,65 @@ impl DaemonClient {
         let mut reader = SharedStream::new(stream);
         let writer = reader.clone();
 
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+        let lagged_events = Arc::new(AtomicU64::new(0));
         let (events_tx, events_rx) = mpsc::channel::<DaemonEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
 
         let reader_pending = Arc::clone(&pending);
+        let reader_lagged = Arc::clone(&lagged_events);
         let reader_task = tokio::spawn(async move {
-            loop {
-                match read_framed::<_, DaemonMessage>(&mut reader).await {
-                    Ok(Some((_lane, env))) => {
-                        if env.req_id != 0 {
-                            let waiter = { reader_pending.lock().await.remove(&env.req_id) };
-                            if let Some(tx) = waiter {
-                                let _ = tx.send(env.payload);
-                                continue;
+            while let Ok(Some((_lane, env))) = read_framed::<_, DaemonMessage>(&mut reader).await {
+                if env.req_id != 0 {
+                    let waiter = {
+                        let mut map = reader_pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        map.remove(&env.req_id)
+                    };
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(env.payload);
+                        continue;
+                    }
+                }
+                if let Some(event) = daemon_message_to_event(env.payload) {
+                    // Never block `reader_task` on `events_tx.send().await`; doing so would starve
+                    // correlated RPC replies whenever the event queue fills up.
+                    match events_tx.try_send(event) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let dropped = reader_lagged.fetch_add(1, Ordering::Relaxed) + 1;
+                            if dropped == 1 || dropped.is_power_of_two() {
+                                tracing::warn!(
+                                    dropped_events = dropped,
+                                    "client event queue full; dropping pushed daemon event to keep RPCs unblocked"
+                                );
                             }
                         }
-                        if let Some(event) = daemon_message_to_event(env.payload)
-                            && events_tx.send(event).await.is_err()
-                        {
-                            break;
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            // Caller dropped the event receiver; keep reading so RPCs still work.
                         }
                     }
-                    Ok(None) | Err(_) => break,
                 }
             }
 
             // Fail all in-flight RPC callers immediately on disconnect.
-            let mut map = reader_pending.lock().await;
+            let mut map = reader_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.clear();
         });
+
+        let event_stream = DaemonEventStream {
+            rx: events_rx,
+            lagged_events: Arc::clone(&lagged_events),
+        };
 
         Ok(Self {
             writer: Mutex::new(writer),
             pending,
             next_req_id: AtomicU64::new(1),
-            events_rx,
+            events: Some(event_stream),
+            lagged_events,
             reader_task,
         })
     }
@@ -100,26 +184,56 @@ impl DaemonClient {
         Self::connect(&endpoint).await
     }
 
+    /// Detaches the asynchronous [`DaemonEventStream`] so callers can drain server-pushed events
+    /// concurrently with `&self` / `Arc<DaemonClient>` RPC calls.
+    ///
+    /// Returns `None` if the event stream was already taken.
+    pub fn take_events(&mut self) -> Option<DaemonEventStream> {
+        self.events.take()
+    }
+
+    /// Returns the total number of server-pushed events dropped due to a full client event queue.
+    #[must_use]
+    pub fn lagged_event_count(&self) -> u64 {
+        self.lagged_events.load(Ordering::Relaxed)
+    }
+
+    fn alloc_req_id(&self) -> u64 {
+        loop {
+            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
     async fn request(&self, msg: ClientMessage) -> Result<DaemonMessage, DaemonError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let req_id = self.alloc_req_id();
         let lane = msg.default_lane();
         let envelope = Envelope::new(req_id, msg);
 
         let (tx, rx) = oneshot::channel();
         {
-            self.pending.lock().await.insert(req_id, tx);
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(req_id, tx);
         }
-
-        let write_res = {
-            let mut writer = self.writer.lock().await;
-            write_framed(&mut *writer, lane, &envelope).await
+        // Guarantees `req_id` is removed synchronously even if this future is cancelled/timed out.
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            req_id,
+            armed: true,
         };
-        if let Err(err) = write_res {
-            self.pending.lock().await.remove(&req_id);
-            return Err(err);
+
+        {
+            let mut writer = self.writer.lock().await;
+            write_framed(&mut *writer, lane, &envelope).await?;
         }
 
         let reply = rx.await.map_err(|_| DaemonError::Disconnected)?;
+        guard.armed = false;
         if let DaemonMessage::Error { code, message } = reply {
             return Err(DaemonError::Remote { code, message });
         }
@@ -274,9 +388,13 @@ impl DaemonClient {
         }
     }
 
-    /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected.
+    /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected or after
+    /// [`Self::take_events`] has been called.
     pub async fn recv_event(&mut self) -> Option<DaemonEvent> {
-        self.events_rx.recv().await
+        match self.events.as_mut() {
+            Some(stream) => stream.recv().await,
+            None => None,
+        }
     }
 }
 

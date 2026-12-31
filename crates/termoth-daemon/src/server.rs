@@ -10,18 +10,27 @@ use termoth_protocol::{
     SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
-use tokio::sync::{Notify, RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
-use crate::pane_actor::{ClientId, PaneHandle, PaneSpawnParams};
+use crate::pane_actor::{
+    ClientId, PaneHandle, PaneSpawnParams, validate_spawn_request, validate_terminal_size,
+};
 use crate::store_worker::StoreHandle;
-use crate::transport::{BoundListener, ClientOutbound, IpcEndpoint, SharedStream, read_framed};
+use crate::transport::{
+    BoundListener, ClientOutbound, IpcEndpoint, OutboundStatus, SharedStream, read_framed,
+};
 use crate::{DaemonConfig, DaemonError};
+
+const MAX_KEY_EVENT_LEN: usize = 64;
 
 struct DaemonState {
     config: DaemonConfig,
     store: StoreHandle,
     redactor: Arc<Redactor>,
     panes: RwLock<BTreeMap<PaneId, PaneHandle>>,
+    pane_slots: Arc<Semaphore>,
+    connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     next_client_id: AtomicU64,
     exited_tx: mpsc::UnboundedSender<PaneId>,
@@ -41,6 +50,17 @@ impl DaemonState {
         request: SpawnPaneRequest,
         initial_title: Option<String>,
     ) -> Result<PaneId, DaemonError> {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(DaemonError::ShuttingDown);
+        }
+        validate_spawn_request(&request, initial_title.as_deref())?;
+
+        let pane_slot_permit = self
+            .pane_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::LimitExceeded("maximum live pane limit reached"))?;
+
         let pane_id = PaneId(self.next_pane_id.fetch_add(1, Ordering::Relaxed));
         let handle = PaneHandle::spawn(PaneSpawnParams {
             pane_id,
@@ -50,12 +70,20 @@ impl DaemonState {
             pty_grace_period_ms: self.config.pty_grace_period_ms,
             idle_compress_after: self.config.idle_compress_after,
             dec2026_max_hold: self.config.dec2026_max_hold,
+            max_subscribers: self.config.max_subscribers_per_pane,
+            pane_slot_permit,
             store: self.store.clone(),
             redactor: Arc::clone(&self.redactor),
             exited_tx: self.exited_tx.clone(),
         })?;
 
-        self.panes.write().await.insert(pane_id, handle);
+        let mut guard = self.panes.write().await;
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            drop(guard);
+            let _ = handle.close(true).await;
+            return Err(DaemonError::ShuttingDown);
+        }
+        guard.insert(pane_id, handle);
         Ok(pane_id)
     }
 
@@ -81,18 +109,21 @@ impl DaemonState {
 
 /// Persistent headless terminal daemon server (`termothd`).
 ///
-/// Owns the local IPC listener, pane actor registry, and serialized SQLite store worker.
-/// Disconnecting UI or CLI clients detaches subscriptions without terminating running panes.
+/// Owns the local IPC listener, pane actor registry, tracked connection tasks, and serialized
+/// SQLite store worker. Disconnecting UI or CLI clients detaches subscriptions without terminating
+/// running panes.
 pub struct DaemonServer {
     listener: BoundListener,
     state: Arc<DaemonState>,
     exited_rx: mpsc::UnboundedReceiver<PaneId>,
+    connections: JoinSet<()>,
 }
 
 impl fmt::Debug for DaemonServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonServer")
             .field("endpoint", self.listener.endpoint())
+            .field("active_connections", &self.connections.len())
             .finish_non_exhaustive()
     }
 }
@@ -106,11 +137,16 @@ impl DaemonServer {
         let listener = BoundListener::bind(config.endpoint.clone()).await?;
         let (exited_tx, exited_rx) = mpsc::unbounded_channel();
 
+        let pane_slots = Arc::new(Semaphore::new(config.max_panes.max(1)));
+        let connection_slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
+
         let state = Arc::new(DaemonState {
             config,
             store,
             redactor,
             panes: RwLock::new(BTreeMap::new()),
+            pane_slots,
+            connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
             exited_tx,
@@ -122,6 +158,7 @@ impl DaemonServer {
             listener,
             state,
             exited_rx,
+            connections: JoinSet::new(),
         })
     }
 
@@ -132,8 +169,8 @@ impl DaemonServer {
     }
 
     /// Runs the daemon accept loop until `shutdown_rx` resolves or a client issues
-    /// `ClientMessage::Shutdown`, then gracefully closes all panes via Drain-on-Close,
-    /// flushes SQLite writes, and removes the Unix socket file.
+    /// `ClientMessage::Shutdown`, then gracefully aborts active connections, closes all panes via
+    /// Drain-on-Close, flushes SQLite writes, and removes the Unix socket file.
     pub async fn serve_until(
         mut self,
         mut shutdown_rx: oneshot::Receiver<()>,
@@ -141,6 +178,12 @@ impl DaemonServer {
         tracing::info!(endpoint = %self.listener.endpoint(), "termothd listening");
 
         loop {
+            // Register the shutdown waiter BEFORE reading `shutdown_requested` so a concurrent
+            // `request_shutdown()` can never slip between the load and `tokio::select!`.
+            let shutdown_notified = self.state.shutdown_notify.notified();
+            tokio::pin!(shutdown_notified);
+            shutdown_notified.as_mut().enable();
+
             if self.state.shutdown_requested.load(Ordering::Acquire) {
                 break;
             }
@@ -153,9 +196,11 @@ impl DaemonServer {
                     break;
                 }
 
-                () = self.state.shutdown_notify.notified() => {
+                () = shutdown_notified => {
                     break;
                 }
+
+                Some(_) = self.connections.join_next(), if !self.connections.is_empty() => {}
 
                 maybe_exited = self.exited_rx.recv() => {
                     if let Some(pane_id) = maybe_exited {
@@ -166,8 +211,23 @@ impl DaemonServer {
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok(stream) => {
-                            let state = Arc::clone(&self.state);
-                            tokio::spawn(handle_connection(stream, state));
+                            match self.state.connection_slots.clone().try_acquire_owned() {
+                                Ok(conn_permit) => {
+                                    let state = Arc::clone(&self.state);
+                                    self.connections.spawn(handle_connection(
+                                        stream,
+                                        state,
+                                        conn_permit,
+                                    ));
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        max_connections = self.state.config.max_connections,
+                                        "rejecting IPC connection: maximum concurrent connection limit reached"
+                                    );
+                                    drop(stream);
+                                }
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "IPC accept error");
@@ -181,7 +241,14 @@ impl DaemonServer {
     }
 
     async fn graceful_shutdown(mut self) -> Result<(), DaemonError> {
-        // Stop accepting new clients and close every running pane through Drain-on-Close.
+        // Ensure all in-flight RPCs observe shutdown before terminating connection tasks.
+        self.state.request_shutdown();
+
+        // Abort and await all tracked client connection tasks BEFORE draining `panes` so no
+        // concurrent `SpawnPane` can sneak an orphan pane past shutdown.
+        self.connections.abort_all();
+        while self.connections.join_next().await.is_some() {}
+
         let handles: Vec<PaneHandle> = {
             let mut guard = self.state.panes.write().await;
             std::mem::take(&mut *guard).into_values().collect()
@@ -208,12 +275,44 @@ impl DaemonServer {
     }
 }
 
-async fn handle_connection(stream: LocalSocketStream, state: Arc<DaemonState>) {
+/// Aborts a spawned connection writer task if the owning connection handler is cancelled or times
+/// out waiting for the writer to drain.
+struct WriterTaskGuard(Option<JoinHandle<()>>);
+
+impl WriterTaskGuard {
+    async fn finish_or_abort(mut self, timeout: Duration) {
+        if let Some(mut handle) = self.0.take()
+            && tokio::time::timeout(timeout, &mut handle).await.is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for WriterTaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+enum DispatchOutcome {
+    Reply(DaemonMessage),
+    Handled,
+    Disconnect,
+}
+
+async fn handle_connection(
+    stream: LocalSocketStream,
+    state: Arc<DaemonState>,
+    _conn_permit: OwnedSemaphorePermit,
+) {
     let client_id: ClientId = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let mut reader = SharedStream::new(stream);
     let writer = reader.clone();
     let (outbound, outbound_rx) = ClientOutbound::channel();
-    let writer_task = tokio::spawn(outbound_rx.run_writer(writer));
+    let writer_guard = WriterTaskGuard(Some(tokio::spawn(outbound_rx.run_writer(writer))));
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
@@ -230,7 +329,7 @@ async fn handle_connection(stream: LocalSocketStream, state: Arc<DaemonState>) {
                         break;
                     }
                     msg => {
-                        if let Some(reply) = dispatch_client_message(
+                        match dispatch_client_message(
                             client_id,
                             req_id,
                             msg,
@@ -240,9 +339,25 @@ async fn handle_connection(stream: LocalSocketStream, state: Arc<DaemonState>) {
                         )
                         .await
                         {
-                            match outbound.send_reply(req_id, reply).await {
-                                Ok(crate::transport::OutboundStatus::Closed) | Err(_) => break,
-                                Ok(_) => {}
+                            DispatchOutcome::Reply(reply) => {
+                                match outbound.send_reply(req_id, reply).await {
+                                    Ok(OutboundStatus::Sent) => {}
+                                    Ok(OutboundStatus::Full | OutboundStatus::Closed) | Err(_) => {
+                                        tracing::debug!(
+                                            client_id,
+                                            "disconnecting stalled or closed IPC client"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            DispatchOutcome::Handled => {}
+                            DispatchOutcome::Disconnect => {
+                                tracing::debug!(
+                                    client_id,
+                                    "disconnecting stalled IPC client after backpressure"
+                                );
+                                break;
                             }
                         }
                     }
@@ -274,7 +389,9 @@ async fn handle_connection(stream: LocalSocketStream, state: Arc<DaemonState>) {
     }
 
     drop(outbound);
-    let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
+    writer_guard
+        .finish_or_abort(Duration::from_millis(500))
+        .await;
 
     if shutdown_requested_by_client {
         state.request_shutdown();
@@ -288,40 +405,44 @@ async fn dispatch_client_message(
     state: &Arc<DaemonState>,
     outbound: &ClientOutbound,
     attached_panes: &mut HashSet<PaneId>,
-) -> Option<DaemonMessage> {
+) -> DispatchOutcome {
     match msg {
-        ClientMessage::Ping => Some(DaemonMessage::Pong {
+        ClientMessage::Ping => DispatchOutcome::Reply(DaemonMessage::Pong {
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
         }),
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;
-            Some(DaemonMessage::PaneList { panes })
+            DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
         }
         ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None).await {
-            Ok(pane_id) => Some(DaemonMessage::PaneSpawned { pane_id }),
-            Err(err) => Some(error_reply("spawn_failed", &err)),
+            Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
+            Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
         },
         ClientMessage::SpawnPaneWithTitle { request, title } => {
             match state.spawn_pane(request, title).await {
-                Ok(pane_id) => Some(DaemonMessage::PaneSpawned { pane_id }),
-                Err(err) => Some(error_reply("spawn_failed", &err)),
+                Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
+                Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
             }
         }
         ClientMessage::AttachPane { pane_id, size } => {
             let Some(handle) = state.get_pane(pane_id).await else {
-                return Some(pane_not_found_reply(pane_id));
+                return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
-            match handle.attach(client_id, size, outbound.clone()).await {
-                Ok((snapshot, seq)) => {
+            match handle
+                .attach(req_id, client_id, size, outbound.clone())
+                .await
+            {
+                Ok(()) => {
                     attached_panes.insert(pane_id);
-                    Some(DaemonMessage::PaneAttached {
-                        pane_id,
-                        snapshot,
-                        seq,
-                    })
+                    // `PaneActor::handle_attach` already enqueued `PaneAttached` onto `outbound`
+                    // strictly ahead of any subsequent `RenderDelta`.
+                    DispatchOutcome::Handled
                 }
-                Err(err) => Some(error_reply("attach_failed", &err)),
+                Err(DaemonError::ClientBackpressure | DaemonError::Disconnected) => {
+                    DispatchOutcome::Disconnect
+                }
+                Err(err) => DispatchOutcome::Reply(error_reply("attach_failed", &err)),
             }
         }
         ClientMessage::DetachPane { pane_id } => {
@@ -329,81 +450,103 @@ async fn dispatch_client_message(
             if let Some(handle) = state.get_pane(pane_id).await {
                 let _ = handle.detach(client_id).await;
             }
-            Some(DaemonMessage::PaneDetached { pane_id })
+            DispatchOutcome::Reply(DaemonMessage::PaneDetached { pane_id })
         }
         ClientMessage::ResizePane { pane_id, size } => {
+            if let Err(err) = validate_terminal_size(size) {
+                return DispatchOutcome::Reply(error_reply("invalid_size", &err));
+            }
             let Some(handle) = state.get_pane(pane_id).await else {
-                return Some(pane_not_found_reply(pane_id));
+                return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle.resize(size).await {
-                Ok(()) => Some(DaemonMessage::Ack),
-                Err(err) => Some(error_reply("resize_failed", &err)),
+                Ok(()) => DispatchOutcome::Reply(DaemonMessage::Ack),
+                Err(err) => DispatchOutcome::Reply(error_reply("resize_failed", &err)),
             }
         }
         ClientMessage::ClosePane { pane_id, force } => {
             attached_panes.remove(&pane_id);
             let Some(handle) = state.remove_pane(pane_id).await else {
-                return Some(pane_not_found_reply(pane_id));
+                return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle.close(force).await {
-                Ok(exit_code) => Some(DaemonMessage::PaneClosed { pane_id, exit_code }),
-                Err(err) => Some(error_reply("close_failed", &err)),
+                Ok(exit_code) => {
+                    DispatchOutcome::Reply(DaemonMessage::PaneClosed { pane_id, exit_code })
+                }
+                Err(err) => DispatchOutcome::Reply(error_reply("close_failed", &err)),
             }
         }
         ClientMessage::InputBytes { pane_id, bytes } => {
             let Some(handle) = state.get_pane(pane_id).await else {
-                return (req_id != 0).then(|| pane_not_found_reply(pane_id));
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
-            match handle.send_input(bytes).await {
-                Ok(()) => (req_id != 0).then_some(DaemonMessage::Ack),
-                Err(err) => (req_id != 0).then(|| error_reply("input_failed", &err)),
+            match handle.send_input(bytes) {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("input_failed", &err)),
             }
         }
         ClientMessage::KeyEvent { pane_id, event } => {
+            if event.key.len() > MAX_KEY_EVENT_LEN {
+                return optional_reply(
+                    req_id,
+                    error_reply(
+                        "invalid_key_event",
+                        &DaemonError::InvalidRequest("key event name exceeds maximum length"),
+                    ),
+                );
+            }
             let Some(handle) = state.get_pane(pane_id).await else {
-                return (req_id != 0).then(|| pane_not_found_reply(pane_id));
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
             let bytes = encode_basic_key_event(&event);
             if bytes.is_empty() {
-                return (req_id != 0).then_some(DaemonMessage::Ack);
+                return optional_reply(req_id, DaemonMessage::Ack);
             }
-            match handle.send_input(bytes).await {
-                Ok(()) => (req_id != 0).then_some(DaemonMessage::Ack),
-                Err(err) => (req_id != 0).then(|| error_reply("input_failed", &err)),
+            match handle.send_input(bytes) {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("input_failed", &err)),
             }
         }
         ClientMessage::FrameAck { pane_id, seq } => {
             if let Some(handle) = state.get_pane(pane_id).await {
                 handle.frame_ack(client_id, seq);
             }
-            (req_id != 0).then_some(DaemonMessage::Ack)
+            optional_reply(req_id, DaemonMessage::Ack)
         }
         ClientMessage::SetPaneTitle { pane_id, title } => {
             let Some(handle) = state.get_pane(pane_id).await else {
-                return Some(pane_not_found_reply(pane_id));
+                return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
             match handle.set_title(title).await {
-                Ok(()) => Some(DaemonMessage::Ack),
-                Err(err) => Some(error_reply("set_title_failed", &err)),
+                Ok(()) => DispatchOutcome::Reply(DaemonMessage::Ack),
+                Err(err) => DispatchOutcome::Reply(error_reply("set_title_failed", &err)),
             }
         }
         ClientMessage::EmitHookEvent(notice) => {
             let Some(handle) = state.get_pane(notice.pane_id).await else {
-                return Some(pane_not_found_reply(notice.pane_id));
+                return DispatchOutcome::Reply(pane_not_found_reply(notice.pane_id));
             };
             match handle.emit_hook(notice).await {
-                Ok(()) => Some(DaemonMessage::Ack),
-                Err(err) => Some(error_reply("hook_failed", &err)),
+                Ok(()) => DispatchOutcome::Reply(DaemonMessage::Ack),
+                Err(err) => DispatchOutcome::Reply(error_reply("hook_failed", &err)),
             }
         }
         ClientMessage::ResolveApproval { approval_id, .. } => {
-            Some(DaemonMessage::ApprovalResolved {
+            DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
                 approval_id,
                 applied: false,
                 reason: Some("no pending approval matches that id".to_owned()),
             })
         }
-        ClientMessage::Shutdown => None,
+        ClientMessage::Shutdown => DispatchOutcome::Handled,
+    }
+}
+
+fn optional_reply(req_id: u64, msg: DaemonMessage) -> DispatchOutcome {
+    if req_id != 0 {
+        DispatchOutcome::Reply(msg)
+    } else {
+        DispatchOutcome::Handled
     }
 }
 
