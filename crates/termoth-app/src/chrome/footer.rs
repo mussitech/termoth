@@ -247,7 +247,7 @@ pub fn render_footer(
     let pill_hover_bg = theme.colors.grafite;
     let mut telemetry_pill = div()
         .id("footer-telemetry-pill")
-        .h(px(20.0))
+        .h(px(18.0))
         .px(px(7.0))
         .flex_shrink_0()
         .flex()
@@ -274,11 +274,11 @@ pub fn render_footer(
         })
         .child(
             div()
-                .w(px(22.0))
+                .w(px(28.0))
                 .h(px(4.0))
                 .flex_shrink_0()
                 .rounded(theme.geometry.radius_pill)
-                .bg(theme.colors.noite)
+                .bg(theme.colors.papel.alpha(0.14))
                 .overflow_hidden()
                 .child(
                     div()
@@ -301,14 +301,22 @@ pub fn render_footer(
             .hover(move |s| s.bg(pill_hover_bg));
     }
 
+    let v_sep = || {
+        div()
+            .w(px(1.0))
+            .h(px(12.0))
+            .flex_shrink_0()
+            .bg(theme.colors.papel.alpha(0.12))
+    };
+
     let mut right = div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(telemetry_pill)
-        .child(sep())
+        .child(v_sep())
         .child(
             div()
                 .font(metric_font)
@@ -320,7 +328,7 @@ pub fn render_footer(
 
     if let Some(status) = model.pane_status {
         let cursor_state = pane_status_to_cursor_state(status);
-        right = right.child(sep()).child(
+        right = right.child(v_sep()).child(
             div()
                 .flex()
                 .flex_row()

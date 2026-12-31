@@ -227,7 +227,7 @@ fn render_pane_header_bar(
     } else {
         theme.colors.papel.alpha(0.06)
     };
-    let inactive_title_color = srgb(0x7b, 0x81, 0x7c);
+    let inactive_title_color = theme.colors.apagado.alpha(0.75);
 
     let drag_payload = DraggedPane {
         tab_id,
@@ -396,7 +396,7 @@ fn render_pane_header_bar(
         .w_full()
         .h(theme.geometry.pane_header_height)
         .flex_shrink_0()
-        .px(px(7.0))
+        .px(px(8.0))
         .flex()
         .flex_row()
         .items_center()
@@ -468,7 +468,7 @@ fn render_pane_header_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .child(split_r_btn)
                 .child(split_d_btn)
                 .child(zoom_btn)
@@ -550,7 +550,7 @@ fn render_split_node_recursive(
                 .child(second_elem);
 
             let visual_px = ctx.theme.geometry.split_divider_visual;
-            let divider_color = ctx.theme.colors.papel.alpha(0.07);
+            let divider_color = ctx.theme.colors.papel.alpha(0.10);
             let hairline = match *axis {
                 SplitAxis::Horizontal => div()
                     .w(visual_px)

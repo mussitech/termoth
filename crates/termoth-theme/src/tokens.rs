@@ -174,7 +174,7 @@ impl Default for Motion {
 /// Canonical chrome dimensions in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChromeGeometry {
-    /// Single-row integrated titlebar height (`42px`).
+    /// Single-row integrated titlebar height (`40px`).
     pub titlebar_height_px: u16,
     /// Right pill dock height nested inside the titlebar (`32px`).
     pub titlebar_pill_dock_height_px: u16,
@@ -196,7 +196,7 @@ pub struct ChromeGeometry {
 
 impl ChromeGeometry {
     pub const DEFAULT: Self = Self {
-        titlebar_height_px: 42,
+        titlebar_height_px: 40,
         titlebar_pill_dock_height_px: 32,
         sidebar_width_px: 244,
         footer_height_px: 26,

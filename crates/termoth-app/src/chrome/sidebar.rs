@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, BoxShadow, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    div, px,
+    AnyElement, AppContext as _, BoxShadow, FontWeight, InteractiveElement, IntoElement, LineCap,
+    LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, canvas, div, point, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -118,11 +118,46 @@ impl std::fmt::Debug for SidebarActions {
     }
 }
 
-/// Renders the collapsible `244px` Workspaces sidebar with curated dark tinted cards (`10px`
-/// radius), single-surface zero-CLS inline rename, circular `SessionBadgeKind` tool/agent icons
-/// with cleanly inset status overlays, zero-CLS right shortcut/action slots, fluid live-reordering
-/// drag-and-drop with recessed ghost placeholder slots, and empty-canvas double-click Quick
-/// Terminal trigger.
+/// Crisp pure-GPUI geometric collapse chevron (`10×10px`, `1.5px` rounded stroke) centered
+/// mathematically on the parent slot midline with zero font-metric sag.
+fn render_collapse_chevron(collapsed: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let stroke_color = window.text_style().color;
+            let mut builder =
+                PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: 1.5,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.0,
+                }));
+            if collapsed {
+                builder.move_to(point(px(cx - 1.5), px(cy - 3.5)));
+                builder.line_to(point(px(cx + 2.0), px(cy)));
+                builder.line_to(point(px(cx - 1.5), px(cy + 3.5)));
+            } else {
+                builder.move_to(point(px(cx - 3.5), px(cy - 1.5)));
+                builder.line_to(point(px(cx), px(cy + 2.0)));
+                builder.line_to(point(px(cx + 3.5), px(cy - 1.5)));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, stroke_color);
+            }
+        },
+    )
+    .w(px(10.0))
+    .h(px(10.0))
+    .flex_shrink_0()
+}
+
+/// Renders the collapsible `244px` Workspaces sidebar with curated dark tinted cards (`12px`
+/// outer / `6px` concentric inner radius), single-surface zero-CLS inline rename, circular
+/// `SessionBadgeKind` tool/agent icons with cleanly inset status overlays, zero-CLS right
+/// shortcut/action slots, fluid live-reordering drag-and-drop with recessed ghost placeholder
+/// slots, and empty-canvas double-click Quick Terminal trigger.
 #[must_use]
 pub fn render_sidebar(
     theme: &TermothTheme,
@@ -144,10 +179,8 @@ pub fn render_sidebar(
         px(64.0)
     };
 
-    // Compact `WORKSPACES` header hosting a quick `+` terminal trigger and `+ Workspace` button.
-    let on_quick_term_header = Rc::clone(&actions.on_quick_terminal);
+    // Calm `WORKSPACES` header aligned strictly (`15px` inset) to the card inner content edges.
     let on_new_ws_header = Rc::clone(&actions.on_new_workspace);
-    let on_dismiss_quick_btn = Rc::clone(&actions.on_dismiss_rename);
     let on_dismiss_header_btn = Rc::clone(&actions.on_dismiss_rename);
     let header_btn_bg = theme.colors.papel.alpha(0.05);
     let header_hover_bg = theme.colors.papel.alpha(0.10);
@@ -156,7 +189,7 @@ pub fn render_sidebar(
     let header = div()
         .w_full()
         .flex_shrink_0()
-        .px(theme.geometry.spacing_md)
+        .px(px(15.0))
         .pt(theme.geometry.spacing_sm)
         .pb(px(6.0))
         .flex()
@@ -174,70 +207,34 @@ pub fn render_sidebar(
         )
         .child(
             div()
+                .id("sidebar-header-new-ws")
+                .h(px(22.0))
+                .px(px(8.0))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .id("sidebar-header-quick-terminal")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .bg(header_btn_bg)
-                        .border_1()
-                        .border_color(header_btn_border)
-                        .text_size(px(14.0))
-                        .line_height(px(14.0))
-                        .text_color(theme.colors.texto)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss_quick_btn(window, cx);
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_quick_term_header(window, cx);
-                        })
-                        .child("+"),
-                )
-                .child(
-                    div()
-                        .id("sidebar-header-new-ws")
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(header_btn_bg)
-                        .border_1()
-                        .border_color(header_btn_border)
-                        .font(cap_font.clone())
-                        .text_size(cap_size)
-                        .line_height(cap_lh)
-                        .text_color(theme.colors.texto)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss_header_btn(window, cx);
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_new_ws_header(window, cx);
-                        })
-                        .child("+ Workspace"),
-                ),
+                .justify_center()
+                .gap(px(3.0))
+                .rounded(px(6.0))
+                .bg(header_btn_bg)
+                .border_1()
+                .border_color(header_btn_border)
+                .font(cap_font.clone())
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.texto)
+                .cursor_pointer()
+                .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss_header_btn(window, cx);
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_new_ws_header(window, cx);
+                })
+                .child("+ Workspace"),
         );
 
     let on_quick_term_bg = Rc::clone(&actions.on_quick_terminal);
@@ -420,7 +417,8 @@ pub fn render_sidebar(
             card_content = card_content.opacity(0.22);
         }
 
-        // Card header: collapse chevron, editable workspace name + tab count, fixed-width `+ ⋮ ×`.
+        // Card header: collapse chevron (`24×20` aligned on `cx=35px` vertical spine), editable
+        // workspace name + tab count (`x=55px`), and fixed-width `[× ⋮ +]` right action cluster.
         let on_toggle_collapse = Rc::clone(&actions.on_toggle_collapse_project);
         let on_select_project = Rc::clone(&actions.on_select_project);
         let on_start_rename_ws = Rc::clone(&actions.on_start_rename_workspace);
@@ -440,14 +438,13 @@ pub fn render_sidebar(
                 "sidebar-ws-collapse-{}",
                 project_id.0
             )))
-            .w(px(20.0))
+            .w(px(24.0))
             .h(px(20.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(5.0))
-            .text_size(px(12.0))
             .text_color(theme.colors.apagado)
             .cursor_pointer()
             .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
@@ -459,7 +456,7 @@ pub fn render_sidebar(
                 cx.stop_propagation();
                 on_toggle_collapse(project_id, window, cx);
             })
-            .child(if project.collapsed { "›" } else { "⌄" });
+            .child(render_collapse_chevron(project.collapsed));
 
         // Single-surface zero-CLS workspace header: keeps exact 34px (20px name + 14px count) while editing.
         let is_renaming_ws = inline_rename.is_some_and(|r| {
@@ -512,9 +509,11 @@ pub fn render_sidebar(
                     .child(tab_count_label),
             );
 
-        // Fixed-width zero-CLS header action slot (`+ ⋮ ×`):
-        // - `+` stays subtly visible at 50% opacity (brightening to 100% on hover) for 1-click new terminal.
-        // - `⋮` and `×` appear on card hover inside reserved `20×20px` slots (0px layout shift).
+        // Fixed-width zero-CLS header action slot (`[× ⋮ +]`):
+        // - `+` is ALWAYS anchored flush-right (optically aligned with `⌘1` in the tab row below),
+        //   brightening from 58% -> 90% on card hover and 100% on direct hover.
+        // - `×` (furthest left to avoid misclick next to `+`) and `⋮` (middle) appear on card hover
+        //   inside reserved `20×20px` left slots so `+` never shifts 1px and title truncation has 0px CLS.
         let header_actions = if !is_dragged_ws {
             let on_dismiss_ws_new_tab = Rc::clone(&actions.on_dismiss_rename);
             let add_btn = div()
@@ -532,7 +531,7 @@ pub fn render_sidebar(
                 .text_size(px(14.0))
                 .line_height(px(14.0))
                 .text_color(theme.colors.papel)
-                .opacity(if project.hovered { 0.85 } else { 0.50 })
+                .opacity(if project.hovered { 0.90 } else { 0.58 })
                 .cursor_pointer()
                 .hover(move |s| s.opacity(1.0).bg(icon_hover_bg).text_color(icon_hover_fg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -545,36 +544,10 @@ pub fn render_sidebar(
                 })
                 .child("+");
 
-            let (menu_slot, close_slot) = if project.hovered {
-                let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
+            let (close_slot, menu_slot) = if project.hovered {
                 let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
+                let on_dismiss_ws_menu = Rc::clone(&actions.on_dismiss_rename);
                 (
-                    div()
-                        .id(SharedString::from(format!(
-                            "sidebar-ws-menu-{}",
-                            project_id.0
-                        )))
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.colors.apagado)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_dismiss_ws_menu(window, cx);
-                        })
-                        .on_click(move |ev, window, cx| {
-                            cx.stop_propagation();
-                            on_open_ws_menu_btn(project_id, ev.position(), window, cx);
-                        })
-                        .child("⋮")
-                        .into_any_element(),
                     div()
                         .id(SharedString::from(format!(
                             "sidebar-ws-close-{}",
@@ -601,6 +574,32 @@ pub fn render_sidebar(
                         })
                         .child("×")
                         .into_any_element(),
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-ws-menu-{}",
+                            project_id.0
+                        )))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.colors.apagado)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_dismiss_ws_menu(window, cx);
+                        })
+                        .on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_open_ws_menu_btn(project_id, ev.position(), window, cx);
+                        })
+                        .child("⋮")
+                        .into_any_element(),
                 )
             } else {
                 (
@@ -618,19 +617,19 @@ pub fn render_sidebar(
             };
 
             div()
-                .w(px(62.0))
+                .w(px(64.0))
                 .h(px(20.0))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_end()
-                .gap(px(1.0))
-                .child(add_btn)
-                .child(menu_slot)
+                .gap(px(2.0))
                 .child(close_slot)
+                .child(menu_slot)
+                .child(add_btn)
         } else {
-            div().w(px(62.0)).h(px(20.0)).flex_shrink_0()
+            div().w(px(64.0)).h(px(20.0)).flex_shrink_0()
         };
 
         let project_header = div()
@@ -642,8 +641,9 @@ pub fn render_sidebar(
             .flex()
             .flex_row()
             .items_start()
-            .gap(px(4.0))
-            .px(px(2.0))
+            .gap(px(8.0))
+            .pl(px(8.0))
+            .pr(px(3.0))
             .py(px(1.0))
             .rounded(px(6.0))
             .cursor_pointer()
@@ -814,7 +814,7 @@ pub fn render_sidebar(
                     .px(px(8.0))
                     .flex()
                     .items_center()
-                    .rounded(px(7.0))
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(card_colors.card_border)
                     .font(cap_font.clone())
@@ -904,7 +904,7 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .rounded(px(7.0))
+                .rounded(px(6.0))
                 .border_1()
                 .border_color(if is_dragged_ghost {
                     theme.colors.luz.alpha(0.55)
@@ -1315,12 +1315,12 @@ pub fn render_sidebar(
                         .w_full()
                         .h(px(26.0))
                         .flex_shrink_0()
-                        .pl(px(10.0))
+                        .pl(px(19.0))
                         .pr(px(6.0))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .rounded(px(6.0))
                         .cursor_pointer()
                         .font(metric_font.clone())
@@ -1412,14 +1412,12 @@ pub fn render_sidebar(
 
     div()
         .id("termoth-sidebar")
-        .w(theme.geometry.sidebar_width)
+        .w_full()
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(theme.colors.carvao)
-        .border_r_1()
-        .border_color(chrome_hairline(theme))
         .child(header)
         .child(project_list)
         .into_any_element()

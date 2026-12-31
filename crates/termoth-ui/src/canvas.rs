@@ -44,13 +44,14 @@ const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = Typography::DEFAULT.terminal_default.l
 const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
 const MAX_TERMINAL_FONT_SIZE: f32 = 48.0;
 
-/// Horizontal inner padding in logical pixels on each side of the terminal grid.
-pub const CANVAS_PADDING_X: f32 = 14.0;
+/// Horizontal inner padding in logical pixels on each side of the terminal grid
+/// (`8px` left gutter + `2px` OSC 133 rail + `8px` gap to column 0).
+pub const CANVAS_PADDING_X: f32 = 18.0;
 
 /// Vertical inner padding in logical pixels on the top and bottom of the terminal grid.
-pub const CANVAS_PADDING_Y: f32 = 10.0;
+pub const CANVAS_PADDING_Y: f32 = 12.0;
 
-const RAIL_LEFT_INSET: f32 = 4.0;
+const RAIL_LEFT_INSET: f32 = 8.0;
 
 fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
     point(

@@ -1,9 +1,11 @@
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, SharedString,
-    Size, StatefulInteractiveElement, Styled, div, px, relative,
+    Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, SharedString, Size, StatefulInteractiveElement, Styled, div,
+    ease_out_quint, px, relative,
 };
 use termoth_monitor::{SystemMonitorSnapshot, format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneId;
@@ -35,6 +37,7 @@ pub struct MonitorModalPaneRow {
 /// Snapshot model passed into [`render_monitor_modal`].
 #[derive(Debug, Clone)]
 pub struct MonitorModalModel {
+    pub open_generation: u64,
     pub snapshot: Option<SystemMonitorSnapshot>,
     pub panes: Vec<MonitorModalPaneRow>,
 }
@@ -527,7 +530,7 @@ pub fn render_monitor_modal(
                         .child(
                             div()
                                 .id(SharedString::from(format!("monitor-focus-{}", pane_id.0)))
-                                .px(px(7.0))
+                                .w(px(52.0))
                                 .h(px(22.0))
                                 .flex()
                                 .items_center()
@@ -616,7 +619,7 @@ pub fn render_monitor_modal(
                 )
                 .child(
                     div()
-                        .pr(px(82.0))
+                        .pr(px(93.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -660,7 +663,15 @@ pub fn render_monitor_modal(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body);
+        .child(body)
+        .with_animation(
+            SharedString::from(format!("monitor-modal-enter-{}", model.open_generation)),
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            |el, t| {
+                let t = t.clamp(0.0, 1.0);
+                el.mb(px(-4.0 * (1.0 - t))).opacity(t)
+            },
+        );
 
     let on_dismiss_left = Rc::clone(&actions.on_dismiss);
     let on_dismiss_right = Rc::clone(&actions.on_dismiss);

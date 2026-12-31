@@ -10,8 +10,8 @@ use crate::chrome::{
     UiAction, chrome_hairline, format_primary_shortcut, is_compact_chrome, srgb, ui_body_font,
 };
 
-/// Left inset reserved on macOS windowed mode for native traffic light buttons.
-pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 78.0;
+/// Left inset reserved on macOS windowed mode for native traffic light buttons (`74px` span + `16px` gap).
+pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 90.0;
 
 /// Standard horizontal left inset used on macOS fullscreen and non-macOS windows.
 pub const TITLEBAR_STANDARD_LEFT_INSET_PX: f32 = 12.0;
@@ -23,7 +23,7 @@ pub const TITLEBAR_COMPACT_LEFT_INSET_PX: f32 = 8.0;
 pub const COMMAND_HEADER_HEIGHT_PX: f32 = 40.0;
 
 /// Computes the exact horizontal left inset (in logical pixels) for the integrated header:
-/// - macOS windowed: [`MACOS_TRAFFIC_LIGHT_INSET_PX`] (`78px`) to clear native traffic lights.
+/// - macOS windowed: [`MACOS_TRAFFIC_LIGHT_INSET_PX`] (`90px`) to clear native traffic lights.
 /// - macOS fullscreen (where traffic lights hide) or non-macOS:
 ///   [`TITLEBAR_COMPACT_LEFT_INSET_PX`] (`8px`) when compact (`<= 760px`), else
 ///   [`TITLEBAR_STANDARD_LEFT_INSET_PX`] (`12px`).
@@ -106,30 +106,26 @@ pub fn render_titlebar(
         state.is_fullscreen,
         state.window_width,
     );
-    let right_pad_px = if compact_chrome { 8.0 } else { 10.0 };
+    let right_pad_px = if compact_chrome { 8.0 } else { 12.0 };
 
-    // Left zone: Sidebar toggle icon button (+ discreet session breadcrumb when sidebar is closed).
+    // Left zone: Ghost sidebar toggle icon button (+ discreet session breadcrumb when sidebar is closed).
     let on_toggle_sidebar = Rc::clone(&actions.on_toggle_sidebar);
     let on_dismiss_sidebar = Rc::clone(&actions.on_dismiss_rename);
-    let sidebar_hover_bg = if state.sidebar_open {
-        theme.colors.papel.alpha(0.14)
-    } else {
-        theme.colors.papel.alpha(0.08)
-    };
+    let sidebar_hover_bg = theme.colors.papel.alpha(0.08);
     let sidebar_stroke = if state.sidebar_open {
-        theme.colors.papel.alpha(0.92)
+        theme.colors.papel.alpha(0.88)
     } else {
-        theme.colors.papel.alpha(0.62)
+        theme.colors.papel.alpha(0.56)
     };
     let sidebar_fill = if state.sidebar_open {
-        Some(theme.colors.papel.alpha(0.26))
+        Some(theme.colors.papel.alpha(0.24))
     } else {
         None
     };
 
-    let mut sidebar_btn = div()
+    let sidebar_btn = div()
         .id("titlebar-toggle-sidebar")
-        .w(px(28.0))
+        .w(px(26.0))
         .h(px(26.0))
         .flex_shrink_0()
         .flex()
@@ -149,10 +145,6 @@ pub fn render_titlebar(
         })
         .child(render_sidebar_icon(sidebar_stroke, sidebar_fill));
 
-    if state.sidebar_open {
-        sidebar_btn = sidebar_btn.bg(theme.colors.papel.alpha(0.10));
-    }
-
     let mut left_zone = div()
         .min_w(px(0.0))
         .h_full()
@@ -164,7 +156,12 @@ pub fn render_titlebar(
         .child(sidebar_btn);
 
     if !compact_chrome {
-        left_zone = left_zone.flex_1();
+        let left_zone_max_w = if state.window_width.is_finite() {
+            (state.window_width * 0.5 - 150.0 - left_inset_px - 12.0).max(26.0)
+        } else {
+            240.0
+        };
+        left_zone = left_zone.flex_shrink_1().max_w(px(left_zone_max_w));
     } else if !state.sidebar_open {
         left_zone = left_zone.flex_shrink_1();
     } else {
@@ -173,7 +170,7 @@ pub fn render_titlebar(
 
     if !state.sidebar_open && (state.active_workspace.is_some() || state.active_tab.is_some()) {
         let mut crumb = div()
-            .flex_1()
+            .flex_shrink_1()
             .min_w(px(0.0))
             .flex()
             .flex_row()
@@ -230,14 +227,14 @@ pub fn render_titlebar(
 
     let mut command_pill = div()
         .id("titlebar-command-trigger")
-        .h(px(26.0))
+        .h(px(28.0))
         .px(px(9.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .rounded(px(7.0))
+        .rounded(px(8.0))
         .bg(search_well_bg)
         .border_1()
         .border_color(chrome_hairline(theme))
@@ -337,28 +334,24 @@ pub fn render_titlebar(
             .child(glyph)
     };
 
-    let mut right_zone = div()
+    let right_zone = div()
         .h_full()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .justify_end()
-        .gap(px(2.0))
+        .gap(px(4.0))
         .child(tool_btn("titlebar-split-right", "\u{eb56}", on_split_right))
         .child(tool_btn("titlebar-split-down", "\u{eb57}", on_split_down));
-
-    if compact_chrome {
-        right_zone = right_zone.flex_shrink_0();
-    } else {
-        right_zone = right_zone.flex_1().min_w(px(0.0));
-    }
 
     #[cfg(not(target_os = "macos"))]
     let right_zone = right_zone.child(render_csd_window_controls(theme));
 
     let on_dismiss_bar = Rc::clone(&actions.on_dismiss_rename);
-    div()
+    let mut bar = div()
         .id("termoth-titlebar")
+        .relative()
         .w_full()
         .h(px(COMMAND_HEADER_HEIGHT_PX))
         .flex_shrink_0()
@@ -380,11 +373,32 @@ pub fn render_titlebar(
             } else {
                 window.start_window_move();
             }
-        })
-        .child(left_zone)
-        .child(command_pill)
-        .child(right_zone)
-        .into_any_element()
+        });
+
+    if compact_chrome {
+        bar = bar.child(left_zone).child(command_pill).child(right_zone);
+    } else {
+        // True horizontal window centering (`cx == window_width / 2`) independent of asymmetric
+        // left traffic-light inset vs right dock padding. The overlay wrapper remains non-occluding
+        // so empty titlebar area continues to drag the window while the pill itself occludes.
+        let centered_pill_layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(command_pill);
+
+        bar = bar
+            .child(centered_pill_layer)
+            .child(left_zone)
+            .child(right_zone);
+    }
+
+    bar.into_any_element()
 }
 
 #[cfg(not(target_os = "macos"))]
