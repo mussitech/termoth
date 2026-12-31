@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use termoth_theme::CursorState;
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::TabId;
 
-use crate::chrome::{format_primary_shortcut, status_dot, ui_label_font};
+use crate::chrome::{
+    UiAction, UiCallback, UiCallback2, format_primary_shortcut, status_dot, ui_label_font,
+};
 
 /// Left inset reserved on macOS for native traffic light buttons (`14px` origin + 3 controls).
 const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 84.0;
@@ -19,18 +21,20 @@ pub struct TitlebarTabItem {
     pub id: TabId,
     pub title: SharedString,
     pub active: bool,
+    pub hovered: bool,
     pub cursor_state: CursorState,
 }
 
 /// Callbacks wired from the integrated titlebar back into `WorkspaceView`.
 pub struct TitlebarActions {
-    pub on_select_tab: Arc<dyn Fn(TabId, &mut Window, &mut App)>,
-    pub on_close_tab: Arc<dyn Fn(TabId, &mut Window, &mut App)>,
-    pub on_new_tab: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_sidebar: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_split_right: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_split_down: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_palette: Arc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_tab: UiCallback<TabId>,
+    pub on_close_tab: UiCallback<TabId>,
+    pub on_hover_tab: UiCallback2<TabId, bool>,
+    pub on_new_tab: UiAction,
+    pub on_toggle_sidebar: UiAction,
+    pub on_split_right: UiAction,
+    pub on_split_down: UiAction,
+    pub on_toggle_palette: UiAction,
 }
 
 impl std::fmt::Debug for TitlebarActions {
@@ -65,13 +69,12 @@ pub fn render_titlebar(
 
     for tab in tabs {
         let tab_id = tab.id;
-        let group_name = SharedString::from(format!("titlebar-tab-{}", tab_id.0));
         let on_select = Arc::clone(&actions.on_select_tab);
         let on_close = Arc::clone(&actions.on_close_tab);
+        let on_hover = Arc::clone(&actions.on_hover_tab);
 
         let mut pill = div()
             .id(SharedString::from(format!("tab-pill-{}", tab_id.0)))
-            .group(group_name.clone())
             .flex()
             .flex_row()
             .items_center()
@@ -80,12 +83,15 @@ pub fn render_titlebar(
             .pl(px(10.0))
             .pr(px(5.0))
             .gap(px(7.0))
-            .rounded(px(6.0))
+            .rounded(theme.geometry.radius_control)
             .border_1()
             .cursor_pointer()
             .font(label_font.clone())
             .text_size(label_size)
             .line_height(label_lh)
+            .on_hover(move |&is_hovered, window, cx| {
+                on_hover(tab_id, is_hovered, window, cx);
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -108,33 +114,41 @@ pub fn render_titlebar(
                 .hover(move |s| s.bg(hover_bg).text_color(hover_text));
         }
 
-        // Fixed-width zero-CLS close button: always reserves 18px x 18px and reveals strictly via
-        // opacity transition on tab pill hover (design-spec §1 & §7).
-        let close_hover_bg = theme.colors.linha.alpha(0.55);
-        let close_hover_fg = theme.colors.papel;
-        let close_btn = div()
-            .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
-            .w(px(18.0))
-            .h(px(18.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(theme.geometry.radius_compact)
-            .text_color(theme.colors.apagado)
-            .text_size(px(12.0))
-            .opacity(0.0)
-            .group_hover(group_name, |s| s.opacity(1.0))
-            .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_close(tab_id, window, cx);
-            })
-            .child("×");
+        // Fixed-width zero-CLS close slot: always reserves `18px x 18px`, and only mounts the
+        // clickable `×` button when the tab is active or hovered so clicking inactive non-hovered
+        // tabs can never accidentally close them.
+        let close_slot = if tab.active || tab.hovered {
+            let close_hover_bg = theme.colors.linha.alpha(0.55);
+            let close_hover_fg = theme.colors.papel;
+            div()
+                .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
+                .w(px(18.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.geometry.radius_compact)
+                .text_color(theme.colors.apagado)
+                .text_size(px(12.0))
+                .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_close(tab_id, window, cx);
+                })
+                .child("×")
+                .into_any_element()
+        } else {
+            div()
+                .w(px(18.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .into_any_element()
+        };
 
         pill = pill
             .child(status_dot(theme, tab.cursor_state))
@@ -145,7 +159,7 @@ pub fn render_titlebar(
                     .truncate()
                     .child(tab.title.clone()),
             )
-            .child(close_btn);
+            .child(close_slot);
 
         tab_strip = tab_strip.child(pill);
     }
@@ -161,7 +175,7 @@ pub fn render_titlebar(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(theme.geometry.radius_control)
         .text_color(theme.colors.apagado)
         .text_size(px(15.0))
         .cursor_pointer()
@@ -200,7 +214,7 @@ pub fn render_titlebar(
         .child(div().w(left_inset).h_full().flex_shrink_0())
         // Tab strip + new-tab action.
         .child(tab_strip)
-        .child(div().ml(px(4.0)).child(new_tab_btn))
+        .child(div().ml(px(4.0)).flex_shrink_0().child(new_tab_btn))
         // Flexible draggable empty bar.
         .child(div().flex_1().h_full().min_w(px(24.0)))
         // Right 32px pill dock.
@@ -222,16 +236,14 @@ fn render_right_pill_dock(
     let on_split_down = Arc::clone(&actions.on_split_down);
     let on_palette = Arc::clone(&actions.on_toggle_palette);
 
-    let dock_btn = |id: &'static str,
-                    label: SharedString,
-                    active: bool,
-                    handler: Arc<dyn Fn(&mut Window, &mut App)>| {
+    let dock_btn = |id: &'static str, label: SharedString, active: bool, handler: UiAction| {
         let hover_bg = theme.colors.linha.alpha(0.45);
         let hover_fg = theme.colors.papel;
         let mut btn = div()
             .id(id)
             .h(px(24.0))
             .px(px(8.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
@@ -264,6 +276,7 @@ fn render_right_pill_dock(
             .w(px(1.0))
             .h(px(14.0))
             .mx(px(1.0))
+            .flex_shrink_0()
             .bg(theme.colors.linha.alpha(0.6))
     };
 
@@ -276,7 +289,7 @@ fn render_right_pill_dock(
         .items_center()
         .px(px(4.0))
         .gap(px(2.0))
-        .rounded(px(6.0))
+        .rounded(theme.geometry.radius_control)
         .bg(theme.colors.grafite)
         .border_1()
         .border_color(theme.colors.linha)
@@ -324,6 +337,7 @@ fn render_csd_window_controls(theme: &TermothTheme) -> AnyElement {
             .id(id)
             .w(px(28.0))
             .h(px(26.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
@@ -339,6 +353,7 @@ fn render_csd_window_controls(theme: &TermothTheme) -> AnyElement {
 
     div()
         .ml(theme.geometry.spacing_sm)
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()

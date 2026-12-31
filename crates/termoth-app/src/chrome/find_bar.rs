@@ -1,12 +1,20 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use termoth_ui::{TermothTheme, ViewportRow};
 
-use crate::chrome::{mono_metric_font, ui_body_font};
+use crate::chrome::{
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, is_disallowed_ui_char, mono_metric_font, ui_body_font,
+};
+
+/// Maximum number of characters allowed in the terminal find query input.
+pub const MAX_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
+
+/// Upper bound on recorded search matches per viewport pass.
+pub const MAX_FIND_MATCHES: usize = 2048;
 
 /// Single search match located inside the active pane's visible viewport rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +24,7 @@ pub struct SearchMatch {
     pub byte_end: usize,
 }
 
-/// Interactive state for the `Cmd/Ctrl+F` floating terminal find bar.
+/// Interactive state for the floating terminal find bar.
 #[derive(Debug, Clone, Default)]
 pub struct FindState {
     pub open: bool,
@@ -49,12 +57,24 @@ impl FindState {
         }
     }
 
-    /// Appends text to the query and recomputes viewport matches.
+    /// Appends filtered text (capped at [`MAX_QUERY_CHARS`]) to the query and recomputes matches.
     pub fn push_str(&mut self, text: &str, rows: &[ViewportRow]) {
-        if text.is_empty() {
+        let mut current_chars = self.query.chars().count();
+        let mut appended = false;
+        for ch in text.chars() {
+            if current_chars >= MAX_QUERY_CHARS {
+                break;
+            }
+            if is_disallowed_ui_char(ch) {
+                continue;
+            }
+            self.query.push(ch);
+            current_chars += 1;
+            appended = true;
+        }
+        if !appended {
             return;
         }
-        self.query.push_str(text);
         self.active_match = 0;
         self.recompute_matches(rows);
     }
@@ -98,9 +118,7 @@ impl FindState {
     /// Recomputes all visible viewport matches for the current query and case setting.
     pub fn recompute_matches(&mut self, rows: &[ViewportRow]) {
         self.matches = find_matches_in_rows(rows, &self.query, self.case_sensitive);
-        if self.matches.is_empty() {
-            self.active_match = 0;
-        } else if self.active_match >= self.matches.len() {
+        if self.matches.is_empty() || self.active_match >= self.matches.len() {
             self.active_match = 0;
         }
     }
@@ -141,8 +159,8 @@ impl FindState {
     }
 }
 
-/// Searches visible terminal viewport rows safely without panicking on Unicode case-folding
-/// byte-length differences.
+/// Searches visible terminal viewport rows in linear time per row without panicking on Unicode
+/// case-folding byte-length differences, capped at [`MAX_FIND_MATCHES`].
 #[must_use]
 pub fn find_matches_in_rows(
     rows: &[ViewportRow],
@@ -156,8 +174,14 @@ pub fn find_matches_in_rows(
     let mut results = Vec::new();
     if case_sensitive {
         for (row_index, row) in rows.iter().enumerate() {
+            if results.len() >= MAX_FIND_MATCHES {
+                break;
+            }
             let text = row.trimmed_text();
             for (byte_start, matched) in text.match_indices(query) {
+                if results.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
                 results.push(SearchMatch {
                     row_index,
                     byte_start,
@@ -166,40 +190,50 @@ pub fn find_matches_in_rows(
             }
         }
     } else {
-        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        if needle.is_empty() {
+        let needle_lower = query.to_lowercase();
+        if needle_lower.is_empty() {
             return Vec::new();
         }
         for (row_index, row) in rows.iter().enumerate() {
+            if results.len() >= MAX_FIND_MATCHES {
+                break;
+            }
             let text = row.trimmed_text();
-            let mut folded: Vec<(char, usize, usize)> = Vec::new();
-            for (byte_idx, ch) in text.char_indices() {
-                let end_idx = byte_idx.saturating_add(ch.len_utf8());
-                for lower in ch.to_lowercase() {
-                    folded.push((lower, byte_idx, end_idx));
+            let mut lower = String::with_capacity(text.len());
+            // Maps each byte position in `lower` back to `(orig_start, orig_end)` in `text` so
+            // multi-char / variable-byte Unicode case folding (e.g. `'İ'` -> `"i\u{0307}"`,
+            // `'ẞ'` -> `'ß'`) never shifts or splits UTF-8 character boundaries.
+            let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+            for (orig_start, ch) in text.char_indices() {
+                let orig_end = orig_start.saturating_add(ch.len_utf8());
+                for lc in ch.to_lowercase() {
+                    let prev_len = lower.len();
+                    lower.push(lc);
+                    let added_bytes = lower.len().saturating_sub(prev_len);
+                    for _ in 0..added_bytes {
+                        orig_spans.push((orig_start, orig_end));
+                    }
                 }
             }
-            if folded.len() < needle.len() {
+            if lower.len() < needle_lower.len() {
                 continue;
             }
-            let mut i = 0usize;
-            while i + needle.len() <= folded.len() {
-                let matched = needle.iter().enumerate().all(|(offset, expected)| {
-                    folded.get(i + offset).is_some_and(|c| c.0 == *expected)
-                });
-                if matched {
-                    if let (Some(first), Some(last)) =
-                        (folded.get(i), folded.get(i + needle.len() - 1))
-                    {
-                        results.push(SearchMatch {
-                            row_index,
-                            byte_start: first.1,
-                            byte_end: last.2,
-                        });
-                    }
-                    i += needle.len();
-                } else {
-                    i += 1;
+            for (match_start, matched) in lower.match_indices(&needle_lower) {
+                if results.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                let Some(last_byte_idx) = match_start.saturating_add(matched.len()).checked_sub(1)
+                else {
+                    continue;
+                };
+                if let (Some(&(byte_start, _)), Some(&(_, byte_end))) =
+                    (orig_spans.get(match_start), orig_spans.get(last_byte_idx))
+                {
+                    results.push(SearchMatch {
+                        row_index,
+                        byte_start,
+                        byte_end,
+                    });
                 }
             }
         }
@@ -209,10 +243,10 @@ pub fn find_matches_in_rows(
 
 /// Callbacks wired from the floating find bar into `WorkspaceView`.
 pub struct FindBarActions {
-    pub on_toggle_case: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_prev: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_next: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_close: Arc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_case: UiAction,
+    pub on_prev: UiAction,
+    pub on_next: UiAction,
+    pub on_close: UiAction,
 }
 
 impl std::fmt::Debug for FindBarActions {
@@ -222,7 +256,7 @@ impl std::fmt::Debug for FindBarActions {
 }
 
 /// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `chrome_shadows()`,
-/// ZERO backdrop blur) floating top-right `Cmd/Ctrl+F` terminal search bar.
+/// ZERO backdrop blur) floating top-right terminal search bar.
 #[must_use]
 pub fn render_find_bar(
     theme: &TermothTheme,
@@ -280,13 +314,20 @@ pub fn render_find_bar(
                     .truncate()
                     .child(SharedString::from(state.query.clone())),
             )
-            .child(div().w(px(1.5)).h(px(14.0)).bg(theme.colors.cursor))
+            .child(
+                div()
+                    .w(px(1.5))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .bg(theme.colors.cursor),
+            )
     };
 
     let mut case_btn = div()
         .id("find-bar-toggle-case")
         .w(px(26.0))
         .h(px(24.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
@@ -310,30 +351,31 @@ pub fn render_find_bar(
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
     }
 
-    let icon_btn =
-        |id: &'static str, symbol: &'static str, handler: Arc<dyn Fn(&mut Window, &mut App)>| {
-            div()
-                .id(id)
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme.geometry.radius_compact)
-                .text_size(px(12.0))
-                .text_color(theme.colors.apagado)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    handler(window, cx);
-                })
-                .child(symbol)
-        };
+    let icon_btn = |id: &'static str, symbol: &'static str, handler: UiAction| {
+        div()
+            .id(id)
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.geometry.radius_compact)
+            .text_size(px(12.0))
+            .text_color(theme.colors.apagado)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                handler(window, cx);
+            })
+            .child(symbol)
+    };
 
     // Fixed minimum width on match counter prevents horizontal CLS as counts change.
     let counter = div()
         .min_w(px(52.0))
+        .flex_shrink_0()
         .px(px(4.0))
         .flex()
         .items_center()
@@ -401,10 +443,11 @@ mod tests {
     }
 
     #[test]
-    fn find_matches_handles_case_sensitivity_and_unicode_safely() {
+    fn find_matches_handles_case_sensitivity_unicode_and_caps_safely() {
+        let row1_text = "Café ÜBER İstanbul STRAẞE";
         let rows = vec![
             row_with_text("Hello world — HELLO"),
-            row_with_text("İstanbul stress ß test"),
+            row_with_text(row1_text),
         ];
 
         let insensitive = find_matches_in_rows(&rows, "hello", false);
@@ -414,8 +457,38 @@ mod tests {
         let sensitive = find_matches_in_rows(&rows, "HELLO", true);
         assert_eq!(sensitive.len(), 1);
 
-        let unicode = find_matches_in_rows(&rows, "istanbul", false);
-        assert_eq!(unicode.len(), 1);
-        assert_eq!(unicode.first().map(|m| m.row_index), Some(1));
+        // Accented Unicode, multi-char expansion (`'İ'` -> `"i\u{0307}"`), and byte-length
+        // shrinking (`'ẞ'` -> `'ß'`) all map back to exact UTF-8 char boundaries.
+        for (query, expected_slice) in [
+            ("café", "Café"),
+            ("über", "ÜBER"),
+            ("İSTANBUL", "İstanbul"),
+            ("stan", "stan"),
+            ("straße", "STRAẞE"),
+        ] {
+            let found = find_matches_in_rows(&rows, query, false);
+            assert_eq!(found.len(), 1, "expected 1 match for query `{query}`");
+            let m = found.first().copied();
+            assert_eq!(m.map(|hit| hit.row_index), Some(1));
+            if let Some(hit) = m {
+                assert_eq!(
+                    row1_text.get(hit.byte_start..hit.byte_end),
+                    Some(expected_slice)
+                );
+            }
+        }
+
+        // Result count and query length are strictly capped and Bidi/control chars stripped.
+        let dense = vec![row_with_text(&"a".repeat(MAX_FIND_MATCHES + 500))];
+        assert_eq!(
+            find_matches_in_rows(&dense, "a", false).len(),
+            MAX_FIND_MATCHES
+        );
+
+        let mut state = FindState::default();
+        let hostile_query = format!("\u{202E}\u{200B}\x07{}", "x".repeat(MAX_QUERY_CHARS + 50));
+        state.push_str(&hostile_query, &rows);
+        assert_eq!(state.query.chars().count(), MAX_QUERY_CHARS);
+        assert!(!state.query.chars().any(is_disallowed_ui_char));
     }
 }

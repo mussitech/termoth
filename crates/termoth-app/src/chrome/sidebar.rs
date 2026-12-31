@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::PaneId;
 use termoth_theme::CursorState;
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::{ProjectId, TabId};
 
-use crate::chrome::{caption_font, mono_metric_font, status_dot, ui_body_font, ui_label_font};
-use crate::git_bridge::{format_head_ref, is_broken_worktree};
+use crate::chrome::{
+    SanitizedGitSummary, UiAction, UiCallback, UiCallback2, caption_font, mono_metric_font,
+    status_dot, ui_body_font, ui_label_font,
+};
 
 /// Pane leaf summary displayed beneath a split tab in the sidebar tree.
 #[derive(Debug, Clone)]
@@ -38,18 +39,18 @@ pub struct SidebarProjectItem {
     pub id: ProjectId,
     pub name: SharedString,
     pub active: bool,
-    pub git: Option<RepoSnapshot>,
+    pub git: Option<SanitizedGitSummary>,
     pub tabs: Vec<SidebarTabItem>,
 }
 
 /// Callbacks wired from the sidebar back into `WorkspaceView`.
 pub struct SidebarActions {
-    pub on_select_project: Arc<dyn Fn(ProjectId, &mut Window, &mut App)>,
-    pub on_select_tab: Arc<dyn Fn(ProjectId, TabId, &mut Window, &mut App)>,
-    pub on_select_pane: Arc<dyn Fn(PaneId, &mut Window, &mut App)>,
-    pub on_close_tab: Arc<dyn Fn(TabId, &mut Window, &mut App)>,
-    pub on_new_tab_in_project: Arc<dyn Fn(ProjectId, &mut Window, &mut App)>,
-    pub on_new_workspace: Arc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_project: UiCallback<ProjectId>,
+    pub on_select_tab: UiCallback2<ProjectId, TabId>,
+    pub on_select_pane: UiCallback<PaneId>,
+    pub on_close_tab: UiCallback<TabId>,
+    pub on_new_tab_in_project: UiCallback<ProjectId>,
+    pub on_new_workspace: UiAction,
 }
 
 impl std::fmt::Debug for SidebarActions {
@@ -59,8 +60,8 @@ impl std::fmt::Debug for SidebarActions {
 }
 
 /// Renders the collapsible `244px` Projects & Workspaces sidebar (`#1c1d1f`, `1px` right border,
-/// top-rim specular, live `termoth-git` branch/dirty pills, broken-worktree warning badges, and
-/// zero-CLS opacity-revealed row actions).
+/// top-rim specular, sanitized live `termoth-git` branch/dirty pills, broken-worktree warning
+/// badges, vertically scrollable project list, and zero-CLS opacity-revealed row actions).
 #[must_use]
 pub fn render_sidebar(
     theme: &TermothTheme,
@@ -77,6 +78,7 @@ pub fn render_sidebar(
     let header_hover_fg = theme.colors.papel;
     let header = div()
         .w_full()
+        .flex_shrink_0()
         .px(theme.geometry.spacing_md)
         .pt(theme.geometry.spacing_sm)
         .pb(theme.geometry.spacing_xs)
@@ -97,6 +99,7 @@ pub fn render_sidebar(
                 .id("sidebar-header-new-ws")
                 .w(px(22.0))
                 .h(px(22.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -112,10 +115,11 @@ pub fn render_sidebar(
         );
 
     let mut project_list = div()
+        .id("sidebar-project-list")
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .overflow_hidden()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .px(theme.geometry.spacing_sm)
@@ -143,6 +147,7 @@ pub fn render_sidebar(
 
         let mut card = div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -229,14 +234,8 @@ pub fn render_sidebar(
 
         card = card.child(project_header);
 
-        // Live `termoth-git` status row (branch pill + dirty tabular-nums counts + worktree alert).
-        if let Some(snapshot) = project.git.as_ref() {
-            let branch_text = format_head_ref(&snapshot.head_ref);
-            let worktree_suffix = match &snapshot.worktree_kind {
-                WorktreeKind::Main => None,
-                WorktreeKind::Linked { name } => Some(format!("wt:{name}")),
-            };
-
+        // Live sanitized `termoth-git` status row (branch pill + dirty tabular-nums counts + worktree alert).
+        if let Some(git) = project.git.as_ref() {
             let mut git_row = div()
                 .w_full()
                 .px(px(4.0))
@@ -260,14 +259,14 @@ pub fn render_sidebar(
                 .text_size(metric_size)
                 .line_height(metric_lh)
                 .text_color(theme.colors.texto)
-                .child(branch_text);
+                .child(git.head_label.clone());
 
-            if let Some(wt_tag) = worktree_suffix {
+            if let Some(wt_tag) = git.worktree_tag.as_ref() {
                 branch_pill = branch_pill.child(SharedString::from(format!(" ({wt_tag})")));
             }
             git_row = git_row.child(branch_pill);
 
-            if snapshot.is_dirty {
+            if git.is_dirty {
                 let mut counts = div()
                     .flex()
                     .flex_row()
@@ -278,25 +277,25 @@ pub fn render_sidebar(
                     .text_size(metric_size)
                     .line_height(metric_lh);
 
-                if snapshot.staged > 0 {
+                if git.staged > 0 {
                     counts = counts.child(
                         div()
                             .text_color(theme.colors.luz)
-                            .child(SharedString::from(format!("+{}", snapshot.staged))),
+                            .child(SharedString::from(format!("+{}", git.staged))),
                     );
                 }
-                if snapshot.unstaged > 0 {
+                if git.unstaged > 0 {
                     counts = counts.child(
                         div()
                             .text_color(theme.colors.cursor)
-                            .child(SharedString::from(format!("~{}", snapshot.unstaged))),
+                            .child(SharedString::from(format!("~{}", git.unstaged))),
                     );
                 }
-                if snapshot.untracked > 0 {
+                if git.untracked > 0 {
                     counts = counts.child(
                         div()
                             .text_color(theme.colors.apagado)
-                            .child(SharedString::from(format!("?{}", snapshot.untracked))),
+                            .child(SharedString::from(format!("?{}", git.untracked))),
                     );
                 }
                 git_row = git_row.child(counts);
@@ -313,7 +312,7 @@ pub fn render_sidebar(
 
             card = card.child(git_row);
 
-            if is_broken_worktree(snapshot) {
+            if git.broken_worktree {
                 card = card.child(
                     div()
                         .mx(px(4.0))
@@ -489,6 +488,7 @@ pub fn render_sidebar(
     let new_ws_hover_bg = theme.colors.linha.alpha(0.4);
     let footer_btn = div()
         .w_full()
+        .flex_shrink_0()
         .p(theme.geometry.spacing_sm)
         .border_t_1()
         .border_color(theme.colors.linha)

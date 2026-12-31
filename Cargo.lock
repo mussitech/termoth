@@ -6360,7 +6360,6 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

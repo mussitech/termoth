@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollDelta, ScrollEvent,
     SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px,
 };
-use termoth_git::RepoSnapshot;
+use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, SpawnPaneRequest, TerminalSize,
 };
@@ -29,10 +30,13 @@ use crate::chrome::sidebar::{
 use crate::chrome::split_view::{SplitResizeCallback, render_split_node};
 use crate::chrome::titlebar::{TitlebarActions, TitlebarTabItem, render_titlebar};
 use crate::chrome::{
-    aggregate_cursor_state, format_primary_shortcut, pane_status_to_cursor_state,
-    sanitize_display_text, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, aggregate_cursor_state,
+    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
+    sanitize_display_text_opt, ui_body_font, ui_label_font,
 };
-use crate::git_bridge::{GitBridge, GitUiEvent};
+use crate::git_bridge::{
+    GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
+};
 use crate::runtime::{DaemonBridge, DaemonUiEvent, SpawnPurpose, TokioRuntimeGlobal};
 
 const DEFAULT_COLS: u16 = 80;
@@ -52,7 +56,7 @@ struct PaneEntry {
     title: Option<String>,
     cwd: Option<String>,
     last_exit_code: Option<i32>,
-    last_seq: u64,
+    last_applied_seq: Option<u64>,
 }
 
 impl fmt::Debug for PaneEntry {
@@ -61,7 +65,7 @@ impl fmt::Debug for PaneEntry {
             .field("cols", &self.viewport.cols())
             .field("rows", &self.viewport.rows())
             .field("status", &self.status)
-            .field("last_seq", &self.last_seq)
+            .field("last_applied_seq", &self.last_applied_seq)
             .finish_non_exhaustive()
     }
 }
@@ -76,10 +80,11 @@ pub struct WorkspaceView {
     daemon_state: DaemonConnectionState,
     daemon_error: Option<String>,
     git: Option<GitBridge>,
-    git_snapshots: HashMap<PathBuf, RepoSnapshot>,
+    git_snapshots: GitSnapshotCache,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
+    hovered_tab: Option<TabId>,
     sidebar_open: bool,
     palette: PaletteState,
     find_bar: FindState,
@@ -121,7 +126,10 @@ impl WorkspaceView {
         let redactor = match Redactor::new() {
             Ok(redactor) => Some(redactor),
             Err(err) => {
-                tracing::warn!(error = %err, "failed to initialize UI redactor");
+                tracing::error!(
+                    error = %err,
+                    "failed to initialize UI secret redactor; chrome display text will fail closed"
+                );
                 None
             }
         };
@@ -188,10 +196,11 @@ impl WorkspaceView {
             daemon_state: DaemonConnectionState::Connecting,
             daemon_error: None,
             git,
-            git_snapshots: HashMap::new(),
+            git_snapshots: GitSnapshotCache::default(),
             redactor,
             next_project_id: 1,
             next_tab_id: 1,
+            hovered_tab: None,
             sidebar_open: true,
             palette: PaletteState::default(),
             find_bar: FindState::default(),
@@ -215,9 +224,25 @@ impl WorkspaceView {
     }
 
     fn sanitize(&self, raw: &str) -> String {
-        match self.redactor.as_ref() {
-            Some(redactor) => sanitize_display_text(redactor, raw),
-            None => raw.chars().filter(|ch| !ch.is_control()).collect(),
+        sanitize_display_text_opt(self.redactor.as_ref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
+    }
+
+    fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot) -> SanitizedGitSummary {
+        let head_label = SharedString::from(self.sanitize(&format_head_ref(&snapshot.head_ref)));
+        let worktree_tag = match &snapshot.worktree_kind {
+            WorktreeKind::Main => None,
+            WorktreeKind::Linked { name } => {
+                Some(SharedString::from(format!("wt:{}", self.sanitize(name))))
+            }
+        };
+        SanitizedGitSummary {
+            head_label,
+            worktree_tag,
+            is_dirty: snapshot.is_dirty,
+            staged: snapshot.staged,
+            unstaged: snapshot.unstaged,
+            untracked: snapshot.untracked,
+            broken_worktree: is_broken_worktree(snapshot),
         }
     }
 
@@ -227,43 +252,47 @@ impl WorkspaceView {
         }
     }
 
-    fn git_snapshot_for_path(&self, path: &Path) -> Option<RepoSnapshot> {
-        if let Some(snap) = self.git_snapshots.get(path) {
-            return Some(snap.clone());
-        }
-        let canon = std::fs::canonicalize(path).ok();
-        for snap in self.git_snapshots.values() {
-            if snap.worktree_root == path
-                || snap.repo_root == path
-                || path.starts_with(&snap.worktree_root)
-            {
-                return Some(snap.clone());
-            }
-            if let Some(canon_path) = canon.as_deref()
-                && (snap.worktree_root == canon_path
-                    || snap.repo_root == canon_path
-                    || canon_path.starts_with(&snap.worktree_root))
-            {
-                return Some(snap.clone());
-            }
-        }
-        None
+    fn git_snapshot_for_path(&self, path: &Path) -> Option<SanitizedGitSummary> {
+        self.git_snapshots
+            .lookup(path)
+            .map(|snap| self.sanitize_git_snapshot(snap))
     }
 
     fn handle_git_event(&mut self, event: GitUiEvent) {
         match event {
             GitUiEvent::Snapshot {
-                watch_key,
+                watch_keys,
+                canonical_worktree_root,
                 snapshot,
             } => {
-                let worktree_root = snapshot.worktree_root.clone();
-                let snap = *snapshot;
-                self.git_snapshots.insert(worktree_root, snap.clone());
-                self.git_snapshots.insert(watch_key, snap);
+                self.git_snapshots
+                    .insert(watch_keys, canonical_worktree_root, *snapshot);
             }
             GitUiEvent::Error { path, message } => {
-                tracing::debug!(path = %path.display(), error = %message, "git bridge watch notice");
+                let safe_path = self.sanitize(&path.to_string_lossy());
+                let safe_message = self.sanitize(&message);
+                tracing::debug!(
+                    path = %safe_path,
+                    error = %safe_message,
+                    "git bridge watch notice"
+                );
             }
+        }
+    }
+
+    fn request_reconnect(&mut self) {
+        if !matches!(self.daemon_state, DaemonConnectionState::Disconnected) {
+            return;
+        }
+        self.daemon_state = DaemonConnectionState::Reconnecting;
+        self.daemon_error = None;
+        self.daemon.reconnect();
+    }
+
+    fn reset_connection_tracking(&mut self) {
+        self.last_reported_sizes.clear();
+        for entry in self.panes.values_mut() {
+            entry.last_applied_seq = None;
         }
     }
 
@@ -280,14 +309,17 @@ impl WorkspaceView {
                 );
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
+                self.reset_connection_tracking();
                 self.sync_existing_panes(existing_panes);
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_error = Some(self.sanitize(&message));
+                self.reset_connection_tracking();
             }
             DaemonUiEvent::Disconnected => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
+                self.reset_connection_tracking();
             }
             DaemonUiEvent::PaneList { panes } => {
                 self.sync_existing_panes(panes);
@@ -301,10 +333,21 @@ impl WorkspaceView {
             }
             DaemonUiEvent::PaneAttached(attached) => {
                 let pane_id = attached.pane_id;
+                if !self.workspace.contains_pane(pane_id) {
+                    tracing::debug!(
+                        %pane_id,
+                        "ignoring PaneAttached for pane no longer present in workspace"
+                    );
+                    self.daemon.detach_pane(pane_id);
+                    return;
+                }
                 let seq = attached.seq;
                 let cols = attached.frame.cols.max(1);
                 let rows = attached.frame.rows.max(1);
                 if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows) {
+                    if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
+                        return;
+                    }
                     if let Err(err) = entry
                         .viewport
                         .apply_delta_with_modes(&attached.frame, attached.key_mode)
@@ -314,7 +357,7 @@ impl WorkspaceView {
                     entry.status = attached.summary.status;
                     entry.title = attached.summary.title.clone();
                     entry.cwd = attached.summary.cwd.clone();
-                    entry.last_seq = seq;
+                    entry.last_applied_seq = Some(seq);
                 }
                 if let Some(cwd) = attached.summary.cwd.as_deref() {
                     self.watch_path(Path::new(cwd));
@@ -330,12 +373,19 @@ impl WorkspaceView {
                 seq,
                 delta,
             } => {
-                if let Some(entry) = self.panes.get_mut(&pane_id) {
-                    if let Err(err) = entry.viewport.apply_delta(&delta) {
-                        tracing::debug!(%pane_id, error = %err, "failed to apply render delta");
+                let Some(entry) = self.panes.get_mut(&pane_id) else {
+                    if !self.workspace.contains_pane(pane_id) {
+                        self.daemon.detach_pane(pane_id);
                     }
-                    entry.last_seq = seq;
+                    return;
+                };
+                if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
+                    return;
                 }
+                if let Err(err) = entry.viewport.apply_delta(&delta) {
+                    tracing::debug!(%pane_id, error = %err, "failed to apply render delta");
+                }
+                entry.last_applied_seq = Some(seq);
                 self.daemon.frame_ack(pane_id, seq);
                 if self.find_bar.open && self.workspace.active_pane() == Some(pane_id) {
                     self.recompute_active_find_matches();
@@ -355,6 +405,8 @@ impl WorkspaceView {
                 self.panes.remove(&pane_id);
                 self.last_reported_sizes.remove(&pane_id);
                 let _ = self.workspace.close_pane(pane_id);
+                self.evict_hidden_tab_images();
+                self.resync_visible_kitty_images();
                 if self.find_bar.open {
                     self.recompute_active_find_matches();
                 }
@@ -367,7 +419,8 @@ impl WorkspaceView {
             }
             DaemonUiEvent::ApprovalResolved { .. } | DaemonUiEvent::HookEventNotice(_) => {}
             DaemonUiEvent::Error { context, message } => {
-                tracing::warn!(context, error = %message, "daemon RPC reported error");
+                let safe_message = self.sanitize(&message);
+                tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
             }
         }
     }
@@ -450,29 +503,28 @@ impl WorkspaceView {
         cols: u16,
         rows: u16,
     ) -> Option<&mut PaneEntry> {
-        if !self.panes.contains_key(&pane_id) {
-            let viewport = match TerminalViewport::new(cols, rows)
-                .or_else(|_| TerminalViewport::new(DEFAULT_COLS, DEFAULT_ROWS))
-            {
-                Ok(viewport) => viewport,
-                Err(err) => {
-                    tracing::error!(%pane_id, error = %err, "failed to allocate terminal viewport");
-                    return None;
-                }
-            };
-            self.panes.insert(
-                pane_id,
-                PaneEntry {
+        match self.panes.entry(pane_id) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(slot) => {
+                let viewport = match TerminalViewport::new(cols, rows)
+                    .or_else(|_| TerminalViewport::new(DEFAULT_COLS, DEFAULT_ROWS))
+                {
+                    Ok(viewport) => viewport,
+                    Err(err) => {
+                        tracing::error!(%pane_id, error = %err, "failed to allocate terminal viewport");
+                        return None;
+                    }
+                };
+                Some(slot.insert(PaneEntry {
                     viewport,
                     status: PaneStatus::Idle,
                     title: None,
                     cwd: None,
                     last_exit_code: None,
-                    last_seq: 0,
-                },
-            );
+                    last_applied_seq: None,
+                }))
+            }
         }
-        self.panes.get_mut(&pane_id)
     }
 
     fn on_pane_spawned(
@@ -751,6 +803,9 @@ impl WorkspaceView {
     }
 
     fn action_close_tab(&mut self, tab_id: TabId) {
+        if self.hovered_tab == Some(tab_id) {
+            self.hovered_tab = None;
+        }
         let pane_ids: Vec<PaneId> = self
             .workspace
             .projects()
@@ -760,7 +815,15 @@ impl WorkspaceView {
             .map(|t| t.root.pane_ids())
             .unwrap_or_default();
         for pane_id in pane_ids {
-            self.close_pane_local_and_remote(pane_id);
+            let _ = self.workspace.close_pane(pane_id);
+            self.panes.remove(&pane_id);
+            self.last_reported_sizes.remove(&pane_id);
+            self.daemon.close_pane(pane_id, false);
+        }
+        self.evict_hidden_tab_images();
+        self.resync_visible_kitty_images();
+        if self.find_bar.open {
+            self.recompute_active_find_matches();
         }
     }
 
@@ -769,6 +832,8 @@ impl WorkspaceView {
         self.panes.remove(&pane_id);
         self.last_reported_sizes.remove(&pane_id);
         self.daemon.close_pane(pane_id, false);
+        self.evict_hidden_tab_images();
+        self.resync_visible_kitty_images();
         if self.find_bar.open {
             self.recompute_active_find_matches();
         }
@@ -872,16 +937,9 @@ impl WorkspaceView {
         }
     }
 
-    fn active_pane_rows(&self) -> &[ViewportRow] {
-        self.workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map_or(&[], |entry| entry.viewport.grid_rows())
-    }
-
     fn recompute_active_find_matches(&mut self) {
-        let rows: Vec<ViewportRow> = self.active_pane_rows().to_vec();
-        self.find_bar.recompute_matches(&rows);
+        let rows = active_pane_rows_from(&self.workspace, &self.panes);
+        self.find_bar.recompute_matches(rows);
     }
 
     fn execute_palette_command(&mut self, cmd: PaletteCommand, cx: &mut Context<Self>) {
@@ -899,8 +957,8 @@ impl WorkspaceView {
                 self.sidebar_open = !self.sidebar_open;
             }
             PaletteCommand::FindInTerminal => {
-                let rows: Vec<ViewportRow> = self.active_pane_rows().to_vec();
-                self.find_bar.open_with_rows(&rows);
+                let rows = active_pane_rows_from(&self.workspace, &self.panes);
+                self.find_bar.open_with_rows(rows);
             }
             PaletteCommand::NewWorkspace => self.action_new_workspace(),
             PaletteCommand::RestartShell => self.action_restart_shell(),
@@ -916,12 +974,11 @@ impl WorkspaceView {
     ) {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
-        let primary = is_primary_modifier(mods);
         let key = ks.key.as_str();
 
         // 1. Command Palette modal captures keyboard navigation and query editing.
         if self.palette.open {
-            if primary && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("k") {
+            if is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("k") {
                 self.palette.close();
                 cx.notify();
                 return;
@@ -961,7 +1018,7 @@ impl WorkspaceView {
                         && !mods.platform
                         && !mods.alt
                         && let Some(text) = ks.key_char.as_deref()
-                        && !text.chars().all(char::is_control)
+                        && !text.chars().all(is_disallowed_ui_char)
                     {
                         self.palette.push_str(text);
                         cx.notify();
@@ -971,124 +1028,84 @@ impl WorkspaceView {
             }
         }
 
-        // 2. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl` on Linux/Windows).
-        if primary {
-            if mods.alt && !mods.shift {
-                let dir = match key {
-                    "left" => Some(SplitDirection::Left),
-                    "right" => Some(SplitDirection::Right),
-                    "up" => Some(SplitDirection::Up),
-                    "down" => Some(SplitDirection::Down),
-                    _ => None,
-                };
-                if let Some(direction) = dir {
-                    self.action_focus_direction(direction);
+        // 2. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` on Linux/Windows so
+        // raw `Ctrl+W/D/B/F/K/T` always pass untouched to shell/tmux/vim).
+        if is_chrome_focus_modifier(mods) {
+            let dir = match key {
+                "left" => Some(SplitDirection::Left),
+                "right" => Some(SplitDirection::Right),
+                "up" => Some(SplitDirection::Up),
+                "down" => Some(SplitDirection::Down),
+                _ => None,
+            };
+            if let Some(direction) = dir {
+                self.action_focus_direction(direction);
+                cx.notify();
+                return;
+            }
+        }
+
+        if is_chrome_split_down_modifier(mods) && key.eq_ignore_ascii_case("d") {
+            self.action_split(SplitAxis::Vertical);
+            cx.notify();
+            return;
+        }
+
+        if is_chrome_shift_action_modifier(mods) {
+            match key.to_ascii_lowercase().as_str() {
+                "n" => {
+                    self.action_new_workspace();
                     cx.notify();
                     return;
                 }
-            }
-
-            if !mods.alt && mods.shift {
-                match key.to_ascii_lowercase().as_str() {
-                    "d" => {
-                        self.action_split(SplitAxis::Vertical);
-                        cx.notify();
-                        return;
-                    }
-                    "n" => {
-                        self.action_new_workspace();
-                        cx.notify();
-                        return;
-                    }
-                    "r" => {
-                        self.action_restart_shell();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+                "r" => {
+                    self.action_restart_shell();
+                    cx.notify();
+                    return;
                 }
+                _ => {}
             }
+        }
 
-            if !mods.alt && !mods.shift {
-                match key.to_ascii_lowercase().as_str() {
-                    "k" => {
-                        self.palette.toggle();
-                        cx.notify();
-                        return;
-                    }
-                    "f" => {
-                        let rows: Vec<ViewportRow> = self.active_pane_rows().to_vec();
-                        self.find_bar.toggle(&rows);
-                        cx.notify();
-                        return;
-                    }
-                    "b" => {
-                        self.sidebar_open = !self.sidebar_open;
-                        cx.notify();
-                        return;
-                    }
-                    "t" => {
-                        self.action_new_tab();
-                        cx.notify();
-                        return;
-                    }
-                    "w" => {
-                        self.action_close_active_pane();
-                        cx.notify();
-                        return;
-                    }
-                    "d" => {
-                        self.action_split(SplitAxis::Horizontal);
-                        cx.notify();
-                        return;
-                    }
-                    "1" => {
-                        self.action_select_tab_index(1);
-                        cx.notify();
-                        return;
-                    }
-                    "2" => {
-                        self.action_select_tab_index(2);
-                        cx.notify();
-                        return;
-                    }
-                    "3" => {
-                        self.action_select_tab_index(3);
-                        cx.notify();
-                        return;
-                    }
-                    "4" => {
-                        self.action_select_tab_index(4);
-                        cx.notify();
-                        return;
-                    }
-                    "5" => {
-                        self.action_select_tab_index(5);
-                        cx.notify();
-                        return;
-                    }
-                    "6" => {
-                        self.action_select_tab_index(6);
-                        cx.notify();
-                        return;
-                    }
-                    "7" => {
-                        self.action_select_tab_index(7);
-                        cx.notify();
-                        return;
-                    }
-                    "8" => {
-                        self.action_select_tab_index(8);
-                        cx.notify();
-                        return;
-                    }
-                    "9" => {
-                        self.action_select_tab_index(9);
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+        if is_chrome_primary_modifier(mods) {
+            if let Some(tab_index) = parse_tab_shortcut_index(key) {
+                self.action_select_tab_index(tab_index);
+                cx.notify();
+                return;
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "k" => {
+                    self.palette.toggle();
+                    cx.notify();
+                    return;
                 }
+                "f" => {
+                    let rows = active_pane_rows_from(&self.workspace, &self.panes);
+                    self.find_bar.toggle(rows);
+                    cx.notify();
+                    return;
+                }
+                "b" => {
+                    self.sidebar_open = !self.sidebar_open;
+                    cx.notify();
+                    return;
+                }
+                "t" => {
+                    self.action_new_tab();
+                    cx.notify();
+                    return;
+                }
+                "w" => {
+                    self.action_close_active_pane();
+                    cx.notify();
+                    return;
+                }
+                "d" => {
+                    self.action_split(SplitAxis::Horizontal);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -1110,8 +1127,8 @@ impl WorkspaceView {
                     return;
                 }
                 "backspace" => {
-                    let rows: Vec<ViewportRow> = self.active_pane_rows().to_vec();
-                    self.find_bar.pop_char(&rows);
+                    let rows = active_pane_rows_from(&self.workspace, &self.panes);
+                    self.find_bar.pop_char(rows);
                     cx.notify();
                     return;
                 }
@@ -1120,10 +1137,10 @@ impl WorkspaceView {
                         && !mods.platform
                         && !mods.alt
                         && let Some(text) = ks.key_char.as_deref()
-                        && !text.chars().all(char::is_control)
+                        && !text.chars().all(is_disallowed_ui_char)
                     {
-                        let rows: Vec<ViewportRow> = self.active_pane_rows().to_vec();
-                        self.find_bar.push_str(text, &rows);
+                        let rows = active_pane_rows_from(&self.workspace, &self.panes);
+                        self.find_bar.push_str(text, rows);
                         cx.notify();
                         return;
                     }
@@ -1225,6 +1242,7 @@ impl WorkspaceView {
                 id: tab.id,
                 title: SharedString::from(self.sanitize(&tab.title)),
                 active: tab.id == project.active_tab,
+                hovered: self.hovered_tab == Some(tab.id),
                 cursor_state: tab.cursor_state,
             })
             .collect()
@@ -1389,9 +1407,7 @@ impl WorkspaceView {
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, _, cx| {
                             let _ = reconnect_view.update(cx, |this, cx| {
-                                this.daemon_state = DaemonConnectionState::Reconnecting;
-                                this.daemon_error = None;
-                                this.daemon.reconnect();
+                                this.request_reconnect();
                                 cx.notify();
                             });
                         })
@@ -1486,6 +1502,22 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.action_close_tab(tab_id);
                         cx.notify();
+                    });
+                })
+            },
+            on_hover_tab: {
+                let view = view.clone();
+                Arc::new(move |tab_id, is_hovered, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if is_hovered {
+                            if this.hovered_tab != Some(tab_id) {
+                                this.hovered_tab = Some(tab_id);
+                                cx.notify();
+                            }
+                        } else if this.hovered_tab == Some(tab_id) {
+                            this.hovered_tab = None;
+                            cx.notify();
+                        }
                     });
                 })
             },
@@ -1625,9 +1657,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Arc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.daemon_state = DaemonConnectionState::Reconnecting;
-                        this.daemon_error = None;
-                        this.daemon.reconnect();
+                        this.request_reconnect();
                         cx.notify();
                     });
                 })
@@ -1646,6 +1676,7 @@ impl Render for WorkspaceView {
 
         // Active split-tree canvas (plug-in ready for `TerminalCanvas` on 1 line).
         let canvas_element = if let Some(active_tab) = self.workspace.active_tab() {
+            let active_tab_id = active_tab.id;
             let split_root = active_tab.root.clone();
             let active_pane = active_tab.active_pane;
             let split_pane_count = split_root.pane_count();
@@ -1653,7 +1684,12 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Arc::new(move |path, ratio, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.workspace.set_split_ratio(&path, ratio).is_ok() {
+                        if this
+                            .workspace
+                            .active_tab()
+                            .is_some_and(|tab| tab.id == active_tab_id)
+                            && this.workspace.set_split_ratio(&path, ratio).is_ok()
+                        {
                             cx.notify();
                         }
                     });
@@ -1682,6 +1718,7 @@ impl Render for WorkspaceView {
 
             render_split_node(
                 &split_root,
+                active_tab_id,
                 active_pane,
                 &theme,
                 &on_resize,
@@ -1709,8 +1746,8 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Arc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            let rows: Vec<ViewportRow> = this.active_pane_rows().to_vec();
-                            this.find_bar.toggle_case_sensitive(&rows);
+                            let rows = active_pane_rows_from(&this.workspace, &this.panes);
+                            this.find_bar.toggle_case_sensitive(rows);
                             cx.notify();
                         });
                     })
@@ -1836,6 +1873,9 @@ fn render_viewport_pane(
             let _ = click_view.update(cx, |this, cx| {
                 let _ = this.workspace.select_pane(pane_id);
                 window.focus(&this.focus_handle, cx);
+                if this.find_bar.open {
+                    this.recompute_active_find_matches();
+                }
                 cx.notify();
             });
         })
@@ -1996,11 +2036,78 @@ fn block_rail_color(
     }
 }
 
-fn is_primary_modifier(mods: &gpui::Modifiers) -> bool {
+fn active_pane_rows_from<'a>(
+    workspace: &WorkspaceTree,
+    panes: &'a HashMap<PaneId, PaneEntry>,
+) -> &'a [ViewportRow] {
+    workspace
+        .active_pane()
+        .and_then(|id| panes.get(&id))
+        .map_or(&[], |entry| entry.viewport.grid_rows())
+}
+
+fn is_chrome_primary_modifier(mods: &gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
-        mods.platform && !mods.control
+        mods.platform && !mods.control && !mods.alt && !mods.shift
     } else {
-        mods.control && !mods.platform
+        mods.control && mods.shift && !mods.platform && !mods.alt
+    }
+}
+
+fn is_chrome_split_down_modifier(mods: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform && mods.shift && !mods.control && !mods.alt
+    } else {
+        mods.control && mods.shift && mods.alt && !mods.platform
+    }
+}
+
+fn is_chrome_shift_action_modifier(mods: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform && mods.shift && !mods.control && !mods.alt
+    } else {
+        mods.control && mods.shift && !mods.platform && !mods.alt
+    }
+}
+
+fn is_chrome_focus_modifier(mods: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform && mods.alt && !mods.control && !mods.shift
+    } else {
+        mods.control && mods.alt && !mods.platform && !mods.shift
+    }
+}
+
+fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
+    match key {
+        "1" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        "4" => Some(4),
+        "5" => Some(5),
+        "6" => Some(6),
+        "7" => Some(7),
+        "8" => Some(8),
+        "9" => Some(9),
+        #[cfg(not(target_os = "macos"))]
+        "!" => Some(1),
+        #[cfg(not(target_os = "macos"))]
+        "@" => Some(2),
+        #[cfg(not(target_os = "macos"))]
+        "#" => Some(3),
+        #[cfg(not(target_os = "macos"))]
+        "$" => Some(4),
+        #[cfg(not(target_os = "macos"))]
+        "%" => Some(5),
+        #[cfg(not(target_os = "macos"))]
+        "^" => Some(6),
+        #[cfg(not(target_os = "macos"))]
+        "&" => Some(7),
+        #[cfg(not(target_os = "macos"))]
+        "*" => Some(8),
+        #[cfg(not(target_os = "macos"))]
+        "(" => Some(9),
+        _ => None,
     }
 }
 

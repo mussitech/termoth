@@ -9,8 +9,8 @@
 //!   [`termoth_git::RepoSnapshot`] updates over a bounded `async_channel`.
 //! - [`chrome`]: canonical Termoth desktop chrome (`42px` integrated titlebar + tab strip +
 //!   `32px` pill dock, `244px` collapsible Projects & Workspaces sidebar, `26px` status footer,
-//!   interactive `1px`/`8px` split-tree dividers, 100% opaque `Cmd/Ctrl+K` command palette, and
-//!   100% opaque `Cmd/Ctrl+F` terminal find bar).
+//!   interactive `1px`/`8px` split-tree dividers, 100% opaque Command Palette, and 100% opaque
+//!   terminal find bar).
 //! - [`workspace_view`]: root GPUI [`WorkspaceView`] entity orchestrating workspace state,
 //!   keyboard shortcuts, 0-RTT local VT key encoding, and live viewport rendering.
 

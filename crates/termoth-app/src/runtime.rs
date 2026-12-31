@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::fmt;
-use std::path::PathBuf;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -17,22 +21,25 @@ use termoth_ui::layout::ProjectId;
 use termoth_vt::{KeyModeState, RenderFrameDelta};
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runtime};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
-const FAST_CMD_QUEUE_CAPACITY: usize = 512;
+const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
+const MAX_PENDING_ACK_PANES: usize = 1024;
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
 const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
+const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Errors encountered while initializing the dedicated Tokio background runtime.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("failed to initialize Tokio runtime: {0}")]
-    Init(#[from] std::io::Error),
+    Init(#[from] io::Error),
 }
 
 /// GPUI global owning the dedicated multi-threaded Tokio runtime for `termoth-daemon` IPC.
@@ -78,7 +85,11 @@ impl TokioRuntimeGlobal {
 impl Drop for TokioRuntimeGlobal {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            if TokioHandle::try_current().is_err() {
+                runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            } else {
+                runtime.shutdown_background();
+            }
         }
     }
 }
@@ -233,36 +244,83 @@ impl fmt::Debug for DaemonUiEvent {
     }
 }
 
-enum FastLaneCommand {
-    Input { pane_id: PaneId, bytes: Vec<u8> },
-    FrameAck { pane_id: PaneId, seq: u64 },
+struct InputCommand {
+    pane_id: PaneId,
+    bytes: Vec<u8>,
 }
 
-struct ConnectionState {
-    client: Option<Arc<DaemonClient>>,
-    fast_tx: Option<mpsc::Sender<FastLaneCommand>>,
-    embedded_shutdown: Option<oneshot::Sender<()>>,
-    pump_task: Option<JoinHandle<()>>,
-    fast_task: Option<JoinHandle<()>>,
+/// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
+/// drop-on-full terminal input queue so paste/scroll bursts can never drop a `FrameAck` and
+/// wedge `PaneActor.in_flight_seq`.
+#[derive(Default)]
+struct PendingFrameAcks {
+    by_pane: StdMutex<BTreeMap<PaneId, u64>>,
+    notify: Notify,
 }
 
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self {
-            client: None,
-            fast_tx: None,
-            embedded_shutdown: None,
-            pump_task: None,
-            fast_task: None,
+impl PendingFrameAcks {
+    fn record(&self, pane_id: PaneId, seq: u64) {
+        {
+            let mut map = self
+                .by_pane
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let len = map.len();
+            match map.entry(pane_id) {
+                BTreeEntry::Occupied(mut occupied) => {
+                    if seq > *occupied.get() {
+                        occupied.insert(seq);
+                    }
+                }
+                BTreeEntry::Vacant(vacant) => {
+                    if len < MAX_PENDING_ACK_PANES {
+                        vacant.insert(seq);
+                    }
+                }
+            }
         }
+        self.notify.notify_one();
+    }
+
+    fn take_all(&self) -> Vec<(PaneId, u64)> {
+        let mut map = self
+            .by_pane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *map).into_iter().collect()
+    }
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    generation: u64,
+    client: Option<Arc<DaemonClient>>,
+    input_tx: Option<mpsc::Sender<InputCommand>>,
+    pending_acks: Option<Arc<PendingFrameAcks>>,
+    embedded_shutdown: Option<oneshot::Sender<()>>,
+    embedded_task: Option<JoinHandle<()>>,
+    pump_task: Option<JoinHandle<()>>,
+    input_task: Option<JoinHandle<()>>,
+    ack_task: Option<JoinHandle<()>>,
+}
+
+fn clear_active_connection(guard: &mut ConnectionState) {
+    guard.client = None;
+    guard.input_tx = None;
+    guard.pending_acks = None;
+    if let Some(input_task) = guard.input_task.take() {
+        input_task.abort();
+    }
+    if let Some(ack_task) = guard.ack_task.take() {
+        ack_task.abort();
     }
 }
 
 /// Non-blocking bridge between the GPUI UI thread and `termoth-daemon` running on Tokio.
 ///
-/// Connects to an already-running `termothd`, spawns a sibling `termothd` binary when available,
-/// or starts an in-process [`DaemonServer`] fallback on [`TokioRuntimeGlobal`] so the desktop
-/// shell always boots into a live PTY/VT session.
+/// Connects to an already-running `termothd`, spawns a verified sibling `termothd` binary when
+/// available, or starts an in-process [`DaemonServer`] fallback on [`TokioRuntimeGlobal`] so
+/// the desktop shell always boots into a live PTY/VT session.
 pub struct DaemonBridge {
     rt: TokioHandle,
     event_tx: async_channel::Sender<DaemonUiEvent>,
@@ -308,69 +366,152 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         let state = Arc::clone(&self.state);
 
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        let my_generation = guard.generation;
+        if let Some(prev_pump) = guard.pump_task.take() {
+            prev_pump.abort();
+        }
+        clear_active_connection(&mut guard);
+
         let task = self.rt.spawn(async move {
-            let (mut client, embedded_shutdown) = match connect_or_start_daemon(&rt).await {
-                Ok(pair) => pair,
+            let connected = match connect_or_start_daemon(&rt).await {
+                Ok(conn) => conn,
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to connect to or start termothd");
-                    let _ = event_tx
-                        .send(DaemonUiEvent::ConnectionFailed {
-                            message: err.to_string(),
-                        })
-                        .await;
+                    let is_current = {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.generation == my_generation {
+                            clear_active_connection(&mut guard);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if is_current {
+                        tracing::warn!(error = %err, "failed to connect to or start termothd");
+                        let _ = event_tx
+                            .send(DaemonUiEvent::ConnectionFailed {
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                     return;
                 }
             };
 
-            let embedded = embedded_shutdown.is_some();
+            let ConnectedDaemon {
+                mut client,
+                embedded,
+            } = connected;
+            let is_embedded = embedded.is_some();
             let event_stream = client.take_events();
             let client = Arc::new(client);
 
-            let (fast_tx, mut fast_rx) = mpsc::channel::<FastLaneCommand>(FAST_CMD_QUEUE_CAPACITY);
-            let fast_client = Arc::clone(&client);
-            let fast_task = rt.spawn(async move {
-                while let Some(cmd) = fast_rx.recv().await {
-                    match cmd {
-                        FastLaneCommand::Input { pane_id, bytes } => {
-                            // Never log raw input bytes (security invariant).
-                            if let Err(err) = fast_client.send_input_async(pane_id, bytes).await {
-                                tracing::debug!(
-                                    %pane_id,
-                                    error = %err,
-                                    "failed to forward fast-lane input bytes"
-                                );
-                            }
-                        }
-                        FastLaneCommand::FrameAck { pane_id, seq } => {
-                            if let Err(err) = fast_client.frame_ack(pane_id, seq).await {
-                                tracing::debug!(
-                                    %pane_id,
-                                    seq,
-                                    error = %err,
-                                    "failed to forward frame ack"
-                                );
-                            }
-                        }
-                    }
-                }
-            });
+            let (input_tx, mut input_rx) = mpsc::channel::<InputCommand>(FAST_INPUT_QUEUE_CAPACITY);
+            let pending_acks = Arc::new(PendingFrameAcks::default());
 
-            {
+            struct EmbeddedHandles {
+                shutdown_tx: Option<oneshot::Sender<()>>,
+                server_task: Option<JoinHandle<()>>,
+            }
+
+            enum InstallOutcome {
+                Superseded(Option<EmbeddedHandles>),
+                Installed(Option<EmbeddedHandles>),
+            }
+
+            let install_outcome = {
                 let mut guard = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(prev_fast) = guard.fast_task.take() {
-                    prev_fast.abort();
+                if guard.generation != my_generation {
+                    let stale = embedded.map(|(tx, task)| EmbeddedHandles {
+                        shutdown_tx: Some(tx),
+                        server_task: Some(task),
+                    });
+                    InstallOutcome::Superseded(stale)
+                } else {
+                    let input_client = Arc::clone(&client);
+                    let input_task = rt.spawn(async move {
+                        while let Some(cmd) = input_rx.recv().await {
+                            // Never log raw input bytes (security invariant).
+                            if let Err(err) =
+                                input_client.send_input_async(cmd.pane_id, cmd.bytes).await
+                            {
+                                tracing::debug!(
+                                    pane_id = %cmd.pane_id,
+                                    error = %err,
+                                    "failed to forward fast-lane input bytes"
+                                );
+                                break;
+                            }
+                        }
+                    });
+
+                    let ack_client = Arc::clone(&client);
+                    let ack_state = Arc::clone(&pending_acks);
+                    let ack_task = rt.spawn(async move {
+                        loop {
+                            let batch = ack_state.take_all();
+                            if batch.is_empty() {
+                                ack_state.notify.notified().await;
+                                continue;
+                            }
+                            for (pane_id, seq) in batch {
+                                if let Err(err) = ack_client.frame_ack(pane_id, seq).await {
+                                    tracing::debug!(
+                                        %pane_id,
+                                        seq,
+                                        error = %err,
+                                        "failed to forward frame ack"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    });
+
+                    clear_active_connection(&mut guard);
+                    guard.client = Some(Arc::clone(&client));
+                    guard.input_tx = Some(input_tx);
+                    guard.pending_acks = Some(pending_acks);
+                    guard.input_task = Some(input_task);
+                    guard.ack_task = Some(ack_task);
+
+                    let replaced = if let Some((shutdown_tx, server_task)) = embedded {
+                        let prev_tx = guard.embedded_shutdown.replace(shutdown_tx);
+                        let prev_task = guard.embedded_task.replace(server_task);
+                        Some(EmbeddedHandles {
+                            shutdown_tx: prev_tx,
+                            server_task: prev_task,
+                        })
+                    } else {
+                        None
+                    };
+                    InstallOutcome::Installed(replaced)
                 }
-                guard.client = Some(Arc::clone(&client));
-                guard.fast_tx = Some(fast_tx);
-                guard.fast_task = Some(fast_task);
-                if embedded_shutdown.is_some() {
-                    guard.embedded_shutdown = embedded_shutdown;
+            };
+
+            let replaced_embedded = match install_outcome {
+                InstallOutcome::Superseded(stale) => {
+                    if let Some(handles) = stale {
+                        await_embedded_shutdown(handles.shutdown_tx, handles.server_task).await;
+                    }
+                    return;
                 }
+                InstallOutcome::Installed(replaced) => replaced,
+            };
+
+            if let Some(handles) = replaced_embedded {
+                await_embedded_shutdown(handles.shutdown_tx, handles.server_task).await;
             }
 
-            let existing_panes = match client.list_panes().await {
+            let existing_panes = match run_rpc(client.list_panes()).await {
                 Ok(panes) => panes,
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to list panes after connecting");
@@ -378,14 +519,30 @@ impl DaemonBridge {
                 }
             };
 
+            let send_connected = {
+                let guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.generation == my_generation
+            };
+            if !send_connected {
+                return;
+            }
+
             if event_tx
                 .send(DaemonUiEvent::Connected {
                     existing_panes,
-                    embedded,
+                    embedded: is_embedded,
                 })
                 .await
                 .is_err()
             {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.generation == my_generation {
+                    clear_active_connection(&mut guard);
+                }
                 return;
             }
 
@@ -397,26 +554,23 @@ impl DaemonBridge {
                 }
             }
 
-            {
+            let should_emit_disconnect = {
                 let mut guard = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.client = None;
-                guard.fast_tx = None;
-                if let Some(fast_task) = guard.fast_task.take() {
-                    fast_task.abort();
+                if guard.generation == my_generation {
+                    clear_active_connection(&mut guard);
+                    true
+                } else {
+                    false
                 }
+            };
+            if should_emit_disconnect {
+                let _ = event_tx.send(DaemonUiEvent::Disconnected).await;
             }
-            let _ = event_tx.send(DaemonUiEvent::Disconnected).await;
         });
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = guard.pump_task.replace(task) {
-            prev.abort();
-        }
+        guard.pump_task = Some(task);
     }
 
     fn current_client(&self) -> Option<Arc<DaemonClient>> {
@@ -434,7 +588,7 @@ impl DaemonBridge {
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            match client.list_panes().await {
+            match run_rpc(client.list_panes()).await {
                 Ok(panes) => {
                     let _ = event_tx.send(DaemonUiEvent::PaneList { panes }).await;
                 }
@@ -463,7 +617,7 @@ impl DaemonBridge {
         let initial_size = request.size;
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            match client.spawn_pane(request, title).await {
+            match run_rpc(client.spawn_pane(request, title)).await {
                 Ok(pane_id) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneSpawned {
@@ -492,7 +646,7 @@ impl DaemonBridge {
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            match client.attach_pane(pane_id, size).await {
+            match run_rpc(client.attach_pane(pane_id, size)).await {
                 Ok(attached) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneAttached(Box::new(attached)))
@@ -516,7 +670,7 @@ impl DaemonBridge {
             return;
         };
         self.rt.spawn(async move {
-            if let Err(err) = client.detach_pane(pane_id).await {
+            if let Err(err) = run_rpc(client.detach_pane(pane_id)).await {
                 tracing::debug!(%pane_id, error = %err, "detach_pane failed");
             }
         });
@@ -527,16 +681,14 @@ impl DaemonBridge {
         if bytes.is_empty() {
             return;
         }
-        let fast_tx = self
+        let input_tx = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fast_tx
+            .input_tx
             .clone();
-        if let Some(tx) = fast_tx
-            && tx
-                .try_send(FastLaneCommand::Input { pane_id, bytes })
-                .is_err()
+        if let Some(tx) = input_tx
+            && tx.try_send(InputCommand { pane_id, bytes }).is_err()
         {
             tracing::debug!(%pane_id, "dropping terminal input because fast-lane queue is full");
         }
@@ -548,22 +700,23 @@ impl DaemonBridge {
             return;
         };
         self.rt.spawn(async move {
-            if let Err(err) = client.resize_pane(pane_id, size).await {
+            if let Err(err) = run_rpc(client.resize_pane(pane_id, size)).await {
                 tracing::debug!(%pane_id, cols = size.cols, rows = size.rows, error = %err, "resize_pane failed");
             }
         });
     }
 
-    /// Acknowledges presentation of frame `seq` so `termothd` can release the next VSync delta.
+    /// Losslessly coalesces and forwards presentation of frame `seq` so `termothd` can release
+    /// the next VSync delta without ever being dropped by an input burst.
     pub fn frame_ack(&self, pane_id: PaneId, seq: u64) {
-        let fast_tx = self
+        let pending_acks = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fast_tx
+            .pending_acks
             .clone();
-        if let Some(tx) = fast_tx {
-            let _ = tx.try_send(FastLaneCommand::FrameAck { pane_id, seq });
+        if let Some(acks) = pending_acks {
+            acks.record(pane_id, seq);
         }
     }
 
@@ -574,7 +727,7 @@ impl DaemonBridge {
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            match client.close_pane(pane_id, force).await {
+            match run_rpc(client.close_pane(pane_id, force)).await {
                 Ok(exit_code) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneClosed { pane_id, exit_code })
@@ -590,21 +743,81 @@ impl DaemonBridge {
 
 impl Drop for DaemonBridge {
     fn drop(&mut self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pump) = guard.pump_task.take() {
-            pump.abort();
+        let (embedded_shutdown, embedded_task) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.generation = guard.generation.wrapping_add(1);
+            if let Some(pump) = guard.pump_task.take() {
+                pump.abort();
+            }
+            clear_active_connection(&mut guard);
+            (guard.embedded_shutdown.take(), guard.embedded_task.take())
+        };
+        shutdown_embedded_server(&self.rt, embedded_shutdown, embedded_task);
+    }
+}
+
+async fn run_rpc<T, F>(fut: F) -> Result<T, DaemonError>
+where
+    F: Future<Output = Result<T, DaemonError>>,
+{
+    match tokio::time::timeout(RPC_TIMEOUT, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(DaemonError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "daemon RPC timed out",
+        ))),
+    }
+}
+
+async fn await_embedded_shutdown(
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<JoinHandle<()>>,
+) {
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(task) = server_task {
+        let abort_handle = task.abort_handle();
+        if tokio::time::timeout(EMBEDDED_SHUTDOWN_TIMEOUT, task)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
         }
-        if let Some(fast) = guard.fast_task.take() {
-            fast.abort();
+    }
+}
+
+fn shutdown_embedded_server(
+    rt: &TokioHandle,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<JoinHandle<()>>,
+) {
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    let Some(task) = server_task else {
+        return;
+    };
+    let abort_handle = task.abort_handle();
+    if TokioHandle::try_current().is_err() {
+        if rt
+            .block_on(tokio::time::timeout(EMBEDDED_SHUTDOWN_TIMEOUT, task))
+            .is_err()
+        {
+            abort_handle.abort();
         }
-        guard.fast_tx = None;
-        guard.client = None;
-        if let Some(shutdown_tx) = guard.embedded_shutdown.take() {
-            let _ = shutdown_tx.send(());
-        }
+    } else {
+        rt.spawn(async move {
+            if tokio::time::timeout(EMBEDDED_SHUTDOWN_TIMEOUT, task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        });
     }
 }
 
@@ -644,16 +857,124 @@ fn map_daemon_event(event: DaemonEvent) -> DaemonUiEvent {
     }
 }
 
-fn is_fatal_security_error(err: &DaemonError) -> bool {
-    matches!(
-        err,
-        DaemonError::UnsafeSocketPath { .. }
-            | DaemonError::InsecurePermissions { .. }
-            | DaemonError::InvalidEndpoint { .. }
-    )
+/// Returns `true` only when `err` indicates that no `termothd` listener exists yet.
+///
+/// Security, permission, missing runtime directory, and endpoint validation errors return `false`
+/// so callers fail closed without spawning a daemon or falling back to an embedded server.
+fn is_no_listener_error(err: &DaemonError) -> bool {
+    match err {
+        DaemonError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+        _ => false,
+    }
 }
 
-fn sibling_daemon_binary() -> Option<PathBuf> {
+/// Returns `true` for errors that may legitimately occur transiently while connecting to a
+/// newly bound in-process embedded server.
+fn is_embedded_retryable_error(err: &DaemonError) -> bool {
+    if is_no_listener_error(err) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let DaemonError::Io(io_err) = err
+        && (io_err.kind() == io::ErrorKind::WouldBlock || io_err.raw_os_error() == Some(231))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` for errors that may legitimately occur transiently while polling a freshly
+/// spawned sibling `termothd` before it finishes binding and hardening its IPC endpoint.
+fn is_post_spawn_retryable_error(err: &DaemonError) -> bool {
+    if is_embedded_retryable_error(err) {
+        return true;
+    }
+    // On macOS, `bind()` creates the socket file before `harden_socket_file()` applies `0o600`.
+    // Only tolerate that brief socket-mode window during post-spawn polling, never on initial
+    // pre-spawn connect and never for parent directory permissions (`0o700`).
+    #[cfg(target_os = "macos")]
+    if matches!(
+        err,
+        DaemonError::InsecurePermissions {
+            expected: 0o600,
+            ..
+        }
+    ) {
+        return true;
+    }
+    false
+}
+
+fn validate_sibling_paths(parent: &Path, candidate: &Path, reference_exe: &Path) -> bool {
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return false;
+    }
+
+    let Ok(candidate_meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if candidate_meta.file_type().is_symlink() || !candidate_meta.file_type().is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Ok(exe_meta) = std::fs::symlink_metadata(reference_exe) else {
+            return false;
+        };
+        let exe_uid = exe_meta.uid();
+        let parent_uid = parent_meta.uid();
+        let cand_uid = candidate_meta.uid();
+
+        if (parent_uid != 0 && parent_uid != exe_uid) || (parent_meta.mode() & 0o022) != 0 {
+            tracing::warn!(
+                dir = %parent.display(),
+                "refusing sibling termothd in untrusted or group/world-writable directory"
+            );
+            return false;
+        }
+        if (cand_uid != 0 && cand_uid != exe_uid)
+            || (candidate_meta.mode() & 0o022) != 0
+            || (candidate_meta.mode() & 0o111) == 0
+        {
+            tracing::warn!(
+                binary = %candidate.display(),
+                "refusing sibling termothd with unsafe ownership or permissions"
+            );
+            return false;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let _ = reference_exe;
+        if (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (candidate_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return false;
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = reference_exe;
+    }
+
+    true
+}
+
+fn sibling_daemon_binary() -> Option<(PathBuf, PathBuf)> {
     let current_exe = std::env::current_exe().ok()?;
     let parent = current_exe.parent()?;
     let binary_name = if cfg!(windows) {
@@ -662,39 +983,152 @@ fn sibling_daemon_binary() -> Option<PathBuf> {
         "termothd"
     };
     let candidate = parent.join(binary_name);
-    candidate.is_file().then_some(candidate)
+    validate_sibling_paths(parent, &candidate, &current_exe)
+        .then(|| (candidate, safe_spawn_dir(parent)))
 }
 
-async fn connect_or_start_daemon(
-    rt: &TokioHandle,
-) -> Result<(DaemonClient, Option<oneshot::Sender<()>>), DaemonError> {
-    match DaemonClient::connect_default().await {
-        Ok(client) => return Ok((client, None)),
-        Err(err) if is_fatal_security_error(&err) => return Err(err),
-        Err(err) => {
-            tracing::debug!(
-                error = %err,
-                "default termothd endpoint not reachable; attempting auto-start"
-            );
+fn safe_spawn_dir(parent: &Path) -> PathBuf {
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home_var).filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if home_path.is_absolute()
+            && std::fs::symlink_metadata(&home_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        {
+            return home_path;
+        }
+    }
+    parent.to_path_buf()
+}
+
+struct SiblingChildGuard {
+    child: Option<tokio::process::Child>,
+    rt: TokioHandle,
+    kill_on_drop: bool,
+}
+
+impl SiblingChildGuard {
+    fn new(child: tokio::process::Child, rt: TokioHandle) -> Self {
+        Self {
+            child: Some(child),
+            rt,
+            kill_on_drop: true,
         }
     }
 
-    if let Some(daemon_bin) = sibling_daemon_binary() {
+    fn exited(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.child = None;
+                true
+            }
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    fn detach_with_reaper(mut self) {
+        self.kill_on_drop = false;
+        if let Some(mut child) = self.child.take() {
+            self.rt.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+
+    async fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+impl Drop for SiblingChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let kill = self.kill_on_drop;
+            self.rt.spawn(async move {
+                if kill {
+                    let _ = child.kill().await;
+                } else {
+                    let _ = child.wait().await;
+                }
+            });
+        }
+    }
+}
+
+struct ConnectedDaemon {
+    client: DaemonClient,
+    embedded: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+async fn connect_or_start_daemon(rt: &TokioHandle) -> Result<ConnectedDaemon, DaemonError> {
+    match DaemonClient::connect_default().await {
+        Ok(client) => {
+            return Ok(ConnectedDaemon {
+                client,
+                embedded: None,
+            });
+        }
+        Err(err) if is_no_listener_error(&err) => {
+            tracing::debug!(
+                error = %err,
+                "default termothd endpoint has no listener; attempting auto-start"
+            );
+        }
+        Err(err) => return Err(err),
+    }
+
+    if let Some((daemon_bin, safe_cwd)) = sibling_daemon_binary() {
         tracing::info!(binary = %daemon_bin.display(), "spawning sibling termothd daemon");
-        match Command::new(&daemon_bin)
+        let mut std_cmd = Command::new(&daemon_bin);
+        std_cmd
+            .current_dir(&safe_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(windows)]
         {
-            Ok(_child) => {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        match tokio::process::Command::from(std_cmd).spawn() {
+            Ok(child) => {
+                let mut child_guard = SiblingChildGuard::new(child, rt.clone());
+                let mut last_err: Option<DaemonError> = None;
+
                 for _ in 0..SIBLING_CONNECT_ATTEMPTS {
                     tokio::time::sleep(SIBLING_CONNECT_RETRY_DELAY).await;
                     match DaemonClient::connect_default().await {
-                        Ok(client) => return Ok((client, None)),
-                        Err(err) if is_fatal_security_error(&err) => return Err(err),
-                        Err(_) => {}
+                        Ok(client) => {
+                            child_guard.detach_with_reaper();
+                            return Ok(ConnectedDaemon {
+                                client,
+                                embedded: None,
+                            });
+                        }
+                        Err(err) if is_post_spawn_retryable_error(&err) => {
+                            last_err = Some(err);
+                            if child_guard.exited() {
+                                tracing::debug!("sibling termothd exited before becoming ready");
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            child_guard.kill_and_reap().await;
+                            return Err(err);
+                        }
                     }
+                }
+
+                child_guard.kill_and_reap().await;
+                if let Some(err @ DaemonError::InsecurePermissions { .. }) = last_err {
+                    return Err(err);
                 }
                 tracing::warn!(
                     "sibling termothd did not become connectable in time; falling back to embedded daemon"
@@ -717,7 +1151,7 @@ async fn connect_or_start_daemon(
                 "running in-process embedded termothd server"
             );
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
-            rt.spawn(async move {
+            let server_task = rt.spawn(async move {
                 if let Err(err) = server.serve_until(shutdown_rx).await {
                     tracing::warn!(error = %err, "embedded termothd stopped with error");
                 }
@@ -729,21 +1163,88 @@ async fn connect_or_start_daemon(
                     tokio::time::sleep(EMBEDDED_CONNECT_RETRY_DELAY).await;
                 }
                 match DaemonClient::connect_default().await {
-                    Ok(client) => return Ok((client, Some(shutdown_tx))),
-                    Err(err) if is_fatal_security_error(&err) => {
-                        let _ = shutdown_tx.send(());
+                    Ok(client) => {
+                        return Ok(ConnectedDaemon {
+                            client,
+                            embedded: Some((shutdown_tx, server_task)),
+                        });
+                    }
+                    Err(err) if is_embedded_retryable_error(&err) => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
                         return Err(err);
                     }
-                    Err(err) => last_err = Some(err),
                 }
             }
-            let _ = shutdown_tx.send(());
+            await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
             Err(last_err.unwrap_or(DaemonError::Disconnected))
         }
         Err(DaemonError::AlreadyRunning(_)) => {
             let client = DaemonClient::connect_default().await?;
-            Ok((client, None))
+            Ok(ConnectedDaemon {
+                client,
+                embedded: None,
+            })
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_error_classification_fails_closed_on_security_and_permission_errors() {
+        let not_found = DaemonError::Io(io::Error::new(io::ErrorKind::NotFound, "missing"));
+        let refused = DaemonError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
+        let denied = DaemonError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        let unsafe_path = DaemonError::UnsafeSocketPath {
+            path: PathBuf::from("/tmp/termothd.sock"),
+            reason: "symlink",
+        };
+        let insecure_sock = DaemonError::InsecurePermissions {
+            path: PathBuf::from("/tmp/termothd.sock"),
+            mode: 0o644,
+            expected: 0o600,
+        };
+        let insecure_dir = DaemonError::InsecurePermissions {
+            path: PathBuf::from("/tmp/termoth"),
+            mode: 0o755,
+            expected: 0o700,
+        };
+
+        assert!(is_no_listener_error(&not_found));
+        assert!(is_no_listener_error(&refused));
+        assert!(!is_no_listener_error(&denied));
+        assert!(!is_no_listener_error(&DaemonError::MissingRuntimeDir));
+        assert!(!is_no_listener_error(&unsafe_path));
+        assert!(!is_no_listener_error(&insecure_sock));
+        assert!(!is_no_listener_error(&insecure_dir));
+
+        assert!(!is_post_spawn_retryable_error(&denied));
+        assert!(!is_post_spawn_retryable_error(
+            &DaemonError::MissingRuntimeDir
+        ));
+        assert!(!is_post_spawn_retryable_error(&unsafe_path));
+        assert!(!is_post_spawn_retryable_error(&insecure_dir));
+        #[cfg(target_os = "macos")]
+        assert!(is_post_spawn_retryable_error(&insecure_sock));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!is_post_spawn_retryable_error(&insecure_sock));
+    }
+
+    #[test]
+    fn pending_frame_acks_coalesce_monotonically_without_dropping() {
+        let acks = PendingFrameAcks::default();
+        acks.record(PaneId(1), 5);
+        acks.record(PaneId(1), 3);
+        acks.record(PaneId(1), 9);
+        acks.record(PaneId(2), 1);
+
+        assert_eq!(acks.take_all(), vec![(PaneId(1), 9), (PaneId(2), 1)]);
+        assert!(acks.take_all().is_empty());
     }
 }

@@ -1,18 +1,16 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_git::RepoSnapshot;
 use termoth_protocol::PaneStatus;
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    footer_font, format_pane_status_label, format_primary_shortcut, keycap_badge, mono_metric_font,
-    pane_status_to_cursor_state, status_dot,
+    SanitizedGitSummary, UiAction, footer_font, format_pane_status_label, format_primary_shortcut,
+    keycap_badge, mono_metric_font, pane_status_to_cursor_state, status_dot,
 };
-use crate::git_bridge::{format_head_ref, is_broken_worktree};
 
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +21,12 @@ pub enum DaemonConnectionState {
     Disconnected,
 }
 
-/// Snapshot of values rendered inside the `26px` status footer.
+/// Snapshot of sanitized values rendered inside the `26px` status footer.
 #[derive(Debug, Clone)]
 pub struct FooterModel {
     pub daemon_state: DaemonConnectionState,
     pub cwd_display: SharedString,
-    pub git: Option<RepoSnapshot>,
+    pub git: Option<SanitizedGitSummary>,
     pub cols: u16,
     pub rows: u16,
     pub pane_status: Option<PaneStatus>,
@@ -36,8 +34,8 @@ pub struct FooterModel {
 
 /// Interactive actions exposed by the status footer.
 pub struct FooterActions {
-    pub on_reconnect: Arc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_palette: Arc<dyn Fn(&mut Window, &mut App)>,
+    pub on_reconnect: UiAction,
+    pub on_toggle_palette: UiAction,
 }
 
 impl std::fmt::Debug for FooterActions {
@@ -47,8 +45,8 @@ impl std::fmt::Debug for FooterActions {
 }
 
 /// Renders the `26px` Termoth status footer (`#1c1d1f`, `1px` top border, `tabular-nums` live
-/// metrics, daemon status, redacted CWD, git branch + dirty counts, pane dimensions, attention
-/// state, and `⌘K` / `Ctrl+K` shortcut hint).
+/// metrics, daemon status, redacted CWD, sanitized git branch + dirty counts, pane dimensions,
+/// attention state, and `⌘K` / `Ctrl+Shift+K` shortcut hint).
 #[must_use]
 pub fn render_footer(
     theme: &TermothTheme,
@@ -69,7 +67,7 @@ pub fn render_footer(
     let (daemon_dot_color, daemon_label, can_reconnect) = match model.daemon_state {
         DaemonConnectionState::Connected => (theme.colors.luz, "Connected", false),
         DaemonConnectionState::Connecting => (theme.colors.cursor, "Connecting", false),
-        DaemonConnectionState::Reconnecting => (theme.colors.cursor, "Reconnecting", true),
+        DaemonConnectionState::Reconnecting => (theme.colors.cursor, "Reconnecting", false),
         DaemonConnectionState::Disconnected => (theme.colors.erro, "Disconnected", true),
     };
 
@@ -125,7 +123,7 @@ pub fn render_footer(
                 .child(model.cwd_display.clone()),
         );
 
-    if let Some(snapshot) = model.git.as_ref() {
+    if let Some(git) = model.git.as_ref() {
         left = left.child(sep());
         let mut git_seg = div()
             .flex()
@@ -138,30 +136,32 @@ pub fn render_footer(
             .line_height(metric_lh)
             .child(
                 div()
+                    .max_w(px(160.0))
+                    .truncate()
                     .text_color(theme.colors.texto)
-                    .child(format_head_ref(&snapshot.head_ref)),
+                    .child(git.head_label.clone()),
             );
 
-        if snapshot.staged > 0 || snapshot.unstaged > 0 || snapshot.untracked > 0 {
+        if git.staged > 0 || git.unstaged > 0 || git.untracked > 0 {
             git_seg = git_seg
                 .child(
                     div()
                         .text_color(theme.colors.luz)
-                        .child(SharedString::from(format!("+{}", snapshot.staged))),
+                        .child(SharedString::from(format!("+{}", git.staged))),
                 )
                 .child(
                     div()
                         .text_color(theme.colors.cursor)
-                        .child(SharedString::from(format!("~{}", snapshot.unstaged))),
+                        .child(SharedString::from(format!("~{}", git.unstaged))),
                 )
                 .child(
                     div()
                         .text_color(theme.colors.apagado)
-                        .child(SharedString::from(format!("?{}", snapshot.untracked))),
+                        .child(SharedString::from(format!("?{}", git.untracked))),
                 );
         }
 
-        if is_broken_worktree(snapshot) {
+        if git.broken_worktree {
             git_seg = git_seg.child(
                 div()
                     .px(px(5.0))

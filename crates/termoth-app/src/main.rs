@@ -12,21 +12,13 @@ use gpui::{
 };
 use termoth_app::runtime::TokioRuntimeGlobal;
 use termoth_app::workspace_view::WorkspaceView;
+use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
-use tracing_subscriber::EnvFilter;
 
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1220.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 780.0;
 const MIN_WINDOW_WIDTH_PX: f32 = 640.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 420.0;
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
 
 fn build_window_options(cx: &App) -> WindowOptions {
     let bounds = WindowBounds::centered(
@@ -86,9 +78,22 @@ fn main() -> ExitCode {
         cx.set_global(TermothTheme::dark());
         cx.set_global(tokio_global);
 
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let options = build_window_options(cx);
-        cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = open_task.await {
+                tracing::error!(error = %err, "failed to open Termoth desktop window");
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
         cx.activate(true);

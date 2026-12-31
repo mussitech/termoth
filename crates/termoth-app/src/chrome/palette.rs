@@ -1,17 +1,21 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    format_primary_alt_shortcut, format_primary_shift_shortcut, format_primary_shortcut,
-    keycap_badge, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, format_primary_alt_shortcut,
+    format_primary_shift_shortcut, format_primary_shortcut, format_split_down_shortcut,
+    is_disallowed_ui_char, keycap_badge, ui_body_font, ui_label_font,
 };
 
-/// Executable workspace commands surfaced in the `Cmd/Ctrl+K` Command Palette.
+/// Maximum number of characters accepted in the command palette search query.
+pub const MAX_PALETTE_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
+
+/// Executable workspace commands surfaced in the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteCommand {
     NewTab,
@@ -86,7 +90,7 @@ impl PaletteCommand {
         match self {
             Self::NewTab => format_primary_shortcut("T"),
             Self::SplitRight => format_primary_shortcut("D"),
-            Self::SplitDown => format_primary_shift_shortcut("D"),
+            Self::SplitDown => format_split_down_shortcut(),
             Self::ClosePane => format_primary_shortcut("W"),
             Self::FocusLeft => format_primary_alt_shortcut("←"),
             Self::FocusRight => format_primary_alt_shortcut("→"),
@@ -100,12 +104,13 @@ impl PaletteCommand {
     }
 }
 
-/// Interactive state for the `Cmd/Ctrl+K` Command Palette modal.
+/// Interactive state for the Command Palette modal.
 #[derive(Debug, Clone, Default)]
 pub struct PaletteState {
     pub open: bool,
     pub query: String,
     pub selected_index: usize,
+    pub scroll_handle: ScrollHandle,
 }
 
 impl PaletteState {
@@ -114,6 +119,7 @@ impl PaletteState {
         self.open = true;
         self.query.clear();
         self.selected_index = 0;
+        self.scroll_handle.scroll_to_item(0);
     }
 
     /// Closes the palette and clears the transient search query.
@@ -132,19 +138,34 @@ impl PaletteState {
         }
     }
 
-    /// Appends typed text to the filter query and resets selection to the top match.
+    /// Appends filtered text (capped at [`MAX_PALETTE_QUERY_CHARS`]) to the filter query and
+    /// resets selection to the top match.
     pub fn push_str(&mut self, text: &str) {
-        if text.is_empty() {
+        let mut current_chars = self.query.chars().count();
+        let mut appended = false;
+        for ch in text.chars() {
+            if current_chars >= MAX_PALETTE_QUERY_CHARS {
+                break;
+            }
+            if is_disallowed_ui_char(ch) {
+                continue;
+            }
+            self.query.push(ch);
+            current_chars += 1;
+            appended = true;
+        }
+        if !appended {
             return;
         }
-        self.query.push_str(text);
         self.selected_index = 0;
+        self.scroll_handle.scroll_to_item(0);
     }
 
     /// Removes the trailing character from the filter query.
     pub fn pop_char(&mut self) {
         self.query.pop();
         self.selected_index = 0;
+        self.scroll_handle.scroll_to_item(0);
     }
 
     /// Returns commands matching the current query (case-insensitive substring or ordered words).
@@ -153,7 +174,7 @@ impl PaletteState {
         filter_commands(&self.query)
     }
 
-    /// Moves selection upward with wrap-around.
+    /// Moves selection upward with wrap-around and keeps the selected item scrolled into view.
     pub fn move_up(&mut self) {
         let count = self.filtered_commands().len();
         if count == 0 {
@@ -165,9 +186,10 @@ impl PaletteState {
         } else {
             self.selected_index = self.selected_index.saturating_sub(1);
         }
+        self.scroll_handle.scroll_to_item(self.selected_index);
     }
 
-    /// Moves selection downward with wrap-around.
+    /// Moves selection downward with wrap-around and keeps the selected item scrolled into view.
     pub fn move_down(&mut self) {
         let count = self.filtered_commands().len();
         if count == 0 {
@@ -175,6 +197,7 @@ impl PaletteState {
             return;
         }
         self.selected_index = (self.selected_index + 1) % count;
+        self.scroll_handle.scroll_to_item(self.selected_index);
     }
 
     /// Returns the currently highlighted command, if any matches exist.
@@ -213,8 +236,8 @@ pub fn filter_commands(query: &str) -> Vec<PaletteCommand> {
 
 /// Callbacks wired from the command palette overlay into `WorkspaceView`.
 pub struct PaletteActions {
-    pub on_execute: Arc<dyn Fn(PaletteCommand, &mut Window, &mut App)>,
-    pub on_dismiss: Arc<dyn Fn(&mut Window, &mut App)>,
+    pub on_execute: UiCallback<PaletteCommand>,
+    pub on_dismiss: UiAction,
 }
 
 impl std::fmt::Debug for PaletteActions {
@@ -224,7 +247,8 @@ impl std::fmt::Debug for PaletteActions {
 }
 
 /// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `overlay_shadows()`,
-/// ZERO backdrop blur) `Cmd/Ctrl+K` Command Palette modal overlay.
+/// ZERO backdrop blur) Command Palette modal overlay with responsive scrollable list sizing so
+/// all 12 commands remain reachable via keyboard and mouse even in a `420px`-tall window.
 #[must_use]
 pub fn render_palette(
     theme: &TermothTheme,
@@ -240,6 +264,9 @@ pub fn render_palette(
         div()
             .flex_1()
             .min_w(px(0.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
             .font(body_font.clone())
             .text_size(px(14.0))
             .line_height(px(20.0))
@@ -249,6 +276,7 @@ pub fn render_palette(
         div()
             .flex_1()
             .min_w(px(0.0))
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -256,12 +284,20 @@ pub fn render_palette(
             .text_size(px(14.0))
             .line_height(px(20.0))
             .text_color(theme.colors.papel)
-            .child(SharedString::from(state.query.clone()))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(SharedString::from(state.query.clone())),
+            )
             .child(
                 div()
                     .w(px(2.0))
                     .h(px(16.0))
                     .ml(px(1.0))
+                    .flex_shrink_0()
                     .bg(theme.colors.cursor),
             )
     };
@@ -269,6 +305,7 @@ pub fn render_palette(
     let search_header = div()
         .w_full()
         .h(px(46.0))
+        .flex_shrink_0()
         .px(theme.geometry.spacing_md)
         .flex()
         .flex_row()
@@ -278,6 +315,7 @@ pub fn render_palette(
         .border_color(theme.colors.linha)
         .child(
             div()
+                .flex_shrink_0()
                 .font(crate::chrome::mono_medium_font())
                 .text_size(px(14.0))
                 .text_color(theme.colors.asa)
@@ -287,9 +325,13 @@ pub fn render_palette(
         .child(keycap_badge(theme, "Esc"));
 
     let mut list = div()
+        .id("palette-command-list")
         .w_full()
-        .max_h(px(336.0))
-        .overflow_hidden()
+        .flex_1()
+        .min_h(px(0.0))
+        .max_h(px(300.0))
+        .overflow_y_scroll()
+        .track_scroll(&state.scroll_handle)
         .flex()
         .flex_col()
         .p(px(6.0))
@@ -319,6 +361,7 @@ pub fn render_palette(
                 .id(SharedString::from(format!("palette-cmd-{idx}")))
                 .w_full()
                 .h(px(34.0))
+                .flex_shrink_0()
                 .px(px(10.0))
                 .flex()
                 .flex_row()
@@ -348,13 +391,16 @@ pub fn render_palette(
             row = row
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(theme.geometry.spacing_sm)
-                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .child(
                             div()
+                                .truncate()
                                 .font(label_font.clone())
                                 .text_size(label_size)
                                 .line_height(label_lh)
@@ -362,6 +408,7 @@ pub fn render_palette(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font(body_font.clone())
                                 .text_size(px(11.0))
                                 .text_color(theme.colors.apagado)
@@ -378,8 +425,9 @@ pub fn render_palette(
     let card = div()
         .id("termoth-command-palette-card")
         .w(px(520.0))
-        .max_w(px(560.0))
-        .mt(px(72.0))
+        .max_w_full()
+        .max_h_full()
+        .min_h(px(0.0))
         .flex()
         .flex_col()
         .bg(theme.colors.grafite)
@@ -402,6 +450,9 @@ pub fn render_palette(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
+        .pt(px(36.0))
+        .pb(px(16.0))
+        .px(px(16.0))
         .flex()
         .flex_col()
         .items_center()

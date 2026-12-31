@@ -3,19 +3,26 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Empty, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    relative,
 };
 use termoth_protocol::PaneId;
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::{
-    MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, SplitAxis, SplitBranch, SplitNode,
+    MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, SplitAxis, SplitBranch, SplitNode, TabId,
 };
 
-/// Callback invoked continuously while dragging a split divider handle.
-pub type SplitResizeCallback = Arc<dyn Fn(Vec<SplitBranch>, f32, &mut Window, &mut App)>;
+use crate::chrome::UiCallback2;
 
-/// Drag payload identifying which internal [`SplitNode::Split`] divider is actively being dragged.
+/// Callback invoked continuously while dragging a split divider handle.
+pub type SplitResizeCallback = UiCallback2<Vec<SplitBranch>, f32>;
+
+/// Pane renderer callback injected into [`render_split_node`].
+pub type PaneRenderer<'a> = &'a dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement;
+
+/// Drag payload identifying which tab and internal [`SplitNode::Split`] divider is actively dragged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SplitDragPayload {
+    tab_id: TabId,
     path: Vec<SplitBranch>,
     axis: SplitAxis,
 }
@@ -30,60 +37,63 @@ impl Render for EmptyDragGhost {
     }
 }
 
+struct SplitRenderCtx<'a> {
+    tab_id: TabId,
+    active_pane: PaneId,
+    theme: &'a TermothTheme,
+    on_resize: &'a SplitResizeCallback,
+    render_pane: PaneRenderer<'a>,
+}
+
 /// Renders a recursive binary [`SplitNode`] workspace tree with `1px` visual hairline dividers
-/// (`theme.colors.linha`) centered inside an `8px` interactive drag hitbox (zero CLS).
-///
-/// Accepts `render_pane: &dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement` so a
-/// dedicated GPU terminal canvas plugs directly in with zero coupling.
+/// (`theme.colors.linha`) centered inside an `8px` interactive drag hitbox overlaid above both
+/// child panes (zero CLS, zero hitbox stealing).
 #[must_use]
 pub fn render_split_node(
     node: &SplitNode,
+    tab_id: TabId,
     active_pane: PaneId,
     theme: &TermothTheme,
     on_resize: &SplitResizeCallback,
-    render_pane: &dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement,
+    render_pane: PaneRenderer<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let mut path = Vec::new();
-    render_split_node_recursive(
-        node,
+    let ctx = SplitRenderCtx {
+        tab_id,
         active_pane,
-        &mut path,
-        0,
         theme,
         on_resize,
         render_pane,
-        window,
-        cx,
-    )
+    };
+    let mut path = Vec::new();
+    render_split_node_recursive(node, &mut path, 0, &ctx, window, cx)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_split_node_recursive(
     node: &SplitNode,
-    active_pane: PaneId,
     path: &mut Vec<SplitBranch>,
     depth: usize,
-    theme: &TermothTheme,
-    on_resize: &SplitResizeCallback,
-    render_pane: &dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement,
+    ctx: &SplitRenderCtx<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     if depth > MAX_SPLIT_DEPTH {
-        return div().size_full().bg(theme.colors.noite).into_any_element();
+        return div()
+            .size_full()
+            .bg(ctx.theme.colors.noite)
+            .into_any_element();
     }
 
     match node {
         SplitNode::Leaf(pane_id) => {
-            let is_focused = *pane_id == active_pane;
+            let is_focused = *pane_id == ctx.active_pane;
             div()
                 .size_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .child(render_pane(*pane_id, is_focused, window, cx))
+                .child((ctx.render_pane)(*pane_id, is_focused, window, cx))
                 .into_any_element()
         }
         SplitNode::Split {
@@ -102,31 +112,11 @@ fn render_split_node_recursive(
             let path_key = format_split_path(&current_path);
 
             path.push(SplitBranch::First);
-            let first_elem = render_split_node_recursive(
-                first,
-                active_pane,
-                path,
-                depth + 1,
-                theme,
-                on_resize,
-                render_pane,
-                window,
-                cx,
-            );
+            let first_elem = render_split_node_recursive(first, path, depth + 1, ctx, window, cx);
             path.pop();
 
             path.push(SplitBranch::Second);
-            let second_elem = render_split_node_recursive(
-                second,
-                active_pane,
-                path,
-                depth + 1,
-                theme,
-                on_resize,
-                render_pane,
-                window,
-                cx,
-            );
+            let second_elem = render_split_node_recursive(second, path, depth + 1, ctx, window, cx);
             path.pop();
 
             let first_box = div()
@@ -147,9 +137,31 @@ fn render_split_node_recursive(
                 .overflow_hidden()
                 .child(second_elem);
 
-            let divider = build_divider(theme, *axis, &current_path, &path_key);
+            let visual_px = ctx.theme.geometry.split_divider_visual;
+            let hairline = match *axis {
+                SplitAxis::Horizontal => div()
+                    .w(visual_px)
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(ctx.theme.colors.linha),
+                SplitAxis::Vertical => div()
+                    .h(visual_px)
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(ctx.theme.colors.linha),
+            };
 
-            let resize_cb = Arc::clone(on_resize);
+            let divider_overlay = build_divider_overlay(
+                ctx.theme,
+                ctx.tab_id,
+                *axis,
+                clamped_ratio,
+                &current_path,
+                &path_key,
+            );
+
+            let resize_cb = Arc::clone(ctx.on_resize);
+            let move_tab_id = ctx.tab_id;
             let move_path = current_path;
             let split_axis = *axis;
 
@@ -158,14 +170,21 @@ fn render_split_node_recursive(
                 SplitAxis::Vertical => div().flex().flex_col(),
             };
 
+            // Render `divider_overlay` AFTER `second_box` inside this `.relative()` flex container
+            // so GPUI hit-testing evaluates the full `8px` drag hitbox above both `first_box` and
+            // `second_box` without either pane stealing half of the drag target.
             container
+                .relative()
                 .size_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .on_drag_move::<SplitDragPayload>(move |event, window, cx| {
                     let drag = event.drag(cx);
-                    if drag.path != move_path || drag.axis != split_axis {
+                    if drag.tab_id != move_tab_id
+                        || drag.path != move_path
+                        || drag.axis != split_axis
+                    {
                         return;
                     }
                     let new_ratio = match split_axis {
@@ -189,96 +208,85 @@ fn render_split_node_recursive(
                     }
                 })
                 .child(first_box)
-                .child(divider)
+                .child(hairline)
                 .child(second_box)
+                .child(divider_overlay)
                 .into_any_element()
         }
     }
 }
 
-fn build_divider(
+fn build_divider_overlay(
     theme: &TermothTheme,
+    tab_id: TabId,
     axis: SplitAxis,
+    clamped_ratio: f32,
     path: &[SplitBranch],
     path_key: &str,
 ) -> AnyElement {
     let visual_px = theme.geometry.split_divider_visual;
     let hitbox_px = theme.geometry.split_divider_hitbox;
+    let half_hitbox = px(f32::from(hitbox_px) * 0.5);
     let overhang = px((f32::from(hitbox_px) - f32::from(visual_px)) * 0.5);
-    let hover_group = SharedString::from(format!("split-divider-group-{path_key}"));
+    let hover_group = SharedString::from(format!("split-divider-group-{}-{path_key}", tab_id.0));
     let drag_payload = SplitDragPayload {
+        tab_id,
         path: path.to_vec(),
         axis,
     };
     let accent = theme.colors.asa;
 
     match axis {
-        SplitAxis::Horizontal => {
-            // 1px vertical hairline occupying exact 1px layout width, with an 8px centered
-            // transparent drag hitbox overlaid via absolute positioning (zero CLS).
-            let hitbox = div()
-                .id(SharedString::from(format!("split-hitbox-{path_key}")))
-                .group(hover_group.clone())
-                .absolute()
-                .top(px(0.0))
-                .bottom(px(0.0))
-                .left(-overhang)
-                .w(hitbox_px)
-                .cursor_col_resize()
-                .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .left(overhang)
-                        .w(visual_px)
-                        .bg(theme.colors.linha)
-                        .group_hover(hover_group, move |s| s.bg(accent)),
-                );
-
-            div()
-                .relative()
-                .w(visual_px)
-                .h_full()
-                .flex_shrink_0()
-                .bg(theme.colors.linha)
-                .child(hitbox)
-                .into_any_element()
-        }
-        SplitAxis::Vertical => {
-            // 1px horizontal hairline occupying exact 1px layout height, with an 8px centered
-            // transparent drag hitbox overlaid via absolute positioning (zero CLS).
-            let hitbox = div()
-                .id(SharedString::from(format!("split-hitbox-{path_key}")))
-                .group(hover_group.clone())
-                .absolute()
-                .left(px(0.0))
-                .right(px(0.0))
-                .top(-overhang)
-                .h(hitbox_px)
-                .cursor_row_resize()
-                .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .top(overhang)
-                        .h(visual_px)
-                        .bg(theme.colors.linha)
-                        .group_hover(hover_group, move |s| s.bg(accent)),
-                );
-
-            div()
-                .relative()
-                .h(visual_px)
-                .w_full()
-                .flex_shrink_0()
-                .bg(theme.colors.linha)
-                .child(hitbox)
-                .into_any_element()
-        }
+        SplitAxis::Horizontal => div()
+            .id(SharedString::from(format!(
+                "split-hitbox-{}-{path_key}",
+                tab_id.0
+            )))
+            .group(hover_group.clone())
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(relative(clamped_ratio))
+            .ml(-half_hitbox)
+            .w(hitbox_px)
+            .cursor_col_resize()
+            .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(overhang)
+                    .w(visual_px)
+                    .bg(gpui::transparent_black())
+                    .group_hover(hover_group, move |s| s.bg(accent)),
+            )
+            .into_any_element(),
+        SplitAxis::Vertical => div()
+            .id(SharedString::from(format!(
+                "split-hitbox-{}-{path_key}",
+                tab_id.0
+            )))
+            .group(hover_group.clone())
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .top(relative(clamped_ratio))
+            .mt(-half_hitbox)
+            .h(hitbox_px)
+            .cursor_row_resize()
+            .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(overhang)
+                    .h(visual_px)
+                    .bg(gpui::transparent_black())
+                    .group_hover(hover_group, move |s| s.bg(accent)),
+            )
+            .into_any_element(),
     }
 }
 
