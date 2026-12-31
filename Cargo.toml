@@ -9,6 +9,8 @@ members = [
     "crates/termoth-store",
     "crates/termoth-pty",
     "crates/termoth-git",
+    "crates/termoth-daemon",
+    "crates/termoth-cli",
 ]
 resolver = "3"
 
@@ -45,8 +47,28 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "status", "blob-diff"] }
 notify = "9.0.1"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+tokio = { version = "1.55.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "io-util",
+    "net",
+    "process",
+    "signal",
+    "sync",
+    "time",
+    "fs",
+] }
+clap = { version = "4.6.10", features = ["derive"] }
+serde_json = "1.0"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "fmt",
+    "env-filter",
+] }

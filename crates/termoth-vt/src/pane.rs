@@ -87,9 +87,10 @@ use termoth_vt_sys::{
     ghostty_render_state_row_cells_free, ghostty_render_state_row_cells_get,
     ghostty_render_state_row_cells_new, ghostty_render_state_row_cells_next,
     ghostty_render_state_row_get, ghostty_render_state_row_iterator_free,
-    ghostty_render_state_row_iterator_new, ghostty_render_state_row_iterator_next_dirty,
-    ghostty_row_get, ghostty_style_underline, ghostty_terminal_compress, ghostty_terminal_free,
-    ghostty_terminal_get, ghostty_terminal_grid_ref, ghostty_terminal_new, ghostty_terminal_reset,
+    ghostty_render_state_row_iterator_new, ghostty_render_state_row_iterator_next,
+    ghostty_render_state_row_iterator_next_dirty, ghostty_row_get, ghostty_style_underline,
+    ghostty_terminal_compress, ghostty_terminal_free, ghostty_terminal_get,
+    ghostty_terminal_grid_ref, ghostty_terminal_new, ghostty_terminal_reset,
     ghostty_terminal_resize, ghostty_terminal_scroll_viewport, ghostty_terminal_set,
     ghostty_terminal_vt_write,
 };
@@ -408,6 +409,187 @@ impl GhosttyPane {
     pub fn kitty_image(&self, image_id: u32) -> Result<Option<KittyImageData>, VtError> {
         // SAFETY: `self.terminal.0` is live and immutably borrowed.
         unsafe { self.kitty_bridge.fetch_image(self.terminal.0, image_id) }
+    }
+
+    /// Captures a full viewport [`RenderFrameDelta`] containing every visible viewport row and
+    /// all currently placed Kitty graphics images, regardless of prior dirty-state cleanup.
+    ///
+    /// Intended for instant reattach snapshots (`AttachPane`) without requiring clients to
+    /// reconstruct state from historical deltas.
+    pub fn render_full_delta(&mut self) -> Result<RenderFrameDelta, VtError> {
+        self.render_delta_inner(true)
+    }
+
+    fn render_delta_inner(&mut self, force_full: bool) -> Result<RenderFrameDelta, VtError> {
+        // Two-phase render-state update: begin reads terminal, end finishes deferred work.
+        // SAFETY: Both handles are live and exclusively owned.
+        unsafe {
+            check_result(
+                ghostty_render_state_begin_update(self.render_state.0, self.terminal.0),
+                "render_state_begin_update",
+            )?;
+            check_result(
+                ghostty_render_state_end_update(self.render_state.0),
+                "render_state_end_update",
+            )?;
+        }
+
+        let mut cols: u16 = 0;
+        let mut rows: u16 = 0;
+        let mut dirty_raw: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        let mut cursor_raw = GhosttyRenderStateCursor::init_sized();
+        let mut colors_raw = GhosttyRenderStateColors::init_sized();
+
+        // SAFETY: All output pointers match `GhosttyRenderStateData` contracts and sized structs are initialized.
+        unsafe {
+            check_result(
+                ghostty_render_state_get(
+                    self.render_state.0,
+                    GHOSTTY_RENDER_STATE_DATA_COLS,
+                    (&raw mut cols).cast::<c_void>(),
+                ),
+                "render_state_get(COLS)",
+            )?;
+            check_result(
+                ghostty_render_state_get(
+                    self.render_state.0,
+                    GHOSTTY_RENDER_STATE_DATA_ROWS,
+                    (&raw mut rows).cast::<c_void>(),
+                ),
+                "render_state_get(ROWS)",
+            )?;
+            check_result(
+                ghostty_render_state_get(
+                    self.render_state.0,
+                    GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                    (&raw mut dirty_raw).cast::<c_void>(),
+                ),
+                "render_state_get(DIRTY)",
+            )?;
+            check_result(
+                ghostty_render_state_get(
+                    self.render_state.0,
+                    GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                    (&raw mut cursor_raw).cast::<c_void>(),
+                ),
+                "render_state_get(CURSOR)",
+            )?;
+            check_result(
+                ghostty_render_state_get(
+                    self.render_state.0,
+                    GHOSTTY_RENDER_STATE_DATA_COLORS,
+                    (&raw mut colors_raw).cast::<c_void>(),
+                ),
+                "render_state_get(COLORS)",
+            )?;
+        }
+
+        let dirty = if force_full {
+            RenderDirtyKind::Full
+        } else {
+            match dirty_raw {
+                GHOSTTY_RENDER_STATE_DIRTY_FALSE => RenderDirtyKind::Clean,
+                GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => RenderDirtyKind::Partial,
+                GHOSTTY_RENDER_STATE_DIRTY_FULL => RenderDirtyKind::Full,
+                _ => RenderDirtyKind::Full,
+            }
+        };
+
+        let mut dirty_rows = Vec::new();
+        if force_full || dirty != RenderDirtyKind::Clean {
+            let mut iter_handle = self.row_iter.0;
+            // SAFETY: Populates pre-allocated `GhosttyRenderStateRowIterator`.
+            check_result(
+                unsafe {
+                    ghostty_render_state_get(
+                        self.render_state.0,
+                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                        (&raw mut iter_handle).cast::<c_void>(),
+                    )
+                },
+                "render_state_get(ROW_ITERATOR)",
+            )?;
+
+            if force_full {
+                // SAFETY: `iter_handle` was populated from `self.render_state.0` above.
+                while unsafe { ghostty_render_state_row_iterator_next(iter_handle) } {
+                    let dirty_row = self.extract_dirty_row(&colors_raw.palette)?;
+                    dirty_rows.push(dirty_row);
+                }
+            } else {
+                let mut out_y: u16 = 0;
+                // SAFETY: `iter_handle` was populated from `self.render_state.0` above.
+                while unsafe {
+                    ghostty_render_state_row_iterator_next_dirty(iter_handle, &raw mut out_y)
+                } {
+                    let dirty_row = self.extract_dirty_row(&colors_raw.palette)?;
+                    dirty_rows.push(dirty_row);
+                }
+            }
+        }
+
+        // SAFETY: `terminal`, `render_state`, and `image_iter` are live handles.
+        let kitty = unsafe {
+            self.kitty_bridge.extract_delta_with_mode(
+                self.terminal.0,
+                self.render_state.0,
+                self.image_iter.0,
+                force_full,
+            )?
+        };
+
+        let synchronized_output = self.query_mode(GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)?;
+        let mut active_screen: GhosttyTerminalScreen = 0;
+        // SAFETY: `active_screen` matches `GhosttyTerminalScreen`.
+        check_result(
+            unsafe {
+                ghostty_terminal_get(
+                    self.terminal.0,
+                    GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                    (&raw mut active_screen).cast::<c_void>(),
+                )
+            },
+            "terminal_get(ACTIVE_SCREEN)",
+        )?;
+
+        // Explicitly consume dirty flags after all dirty rows and images have been copied out.
+        // SAFETY: `self.render_state.0` is live.
+        check_result(
+            unsafe { ghostty_render_state_clean(self.render_state.0) },
+            "render_state_clean",
+        )?;
+
+        let cursor = CursorSnapshot {
+            pos: cursor_raw.viewport_has_value.then_some(GridPos {
+                col: cursor_raw.viewport_x,
+                row: cursor_raw.viewport_y,
+            }),
+            wide_tail: cursor_raw.viewport_has_value && cursor_raw.wide_tail,
+            visible: cursor_raw.visible,
+            blinking: cursor_raw.blinking,
+            password_input: cursor_raw.password_input,
+            style: map_cursor_style(cursor_raw.visual_style),
+        };
+
+        let colors = RenderColors {
+            foreground: colors_raw.foreground.into(),
+            background: colors_raw.background.into(),
+            cursor: colors_raw
+                .cursor_has_value
+                .then(|| colors_raw.cursor.into()),
+        };
+
+        Ok(RenderFrameDelta {
+            cols,
+            rows,
+            dirty,
+            synchronized_output,
+            active_screen_alt: active_screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
+            cursor,
+            colors,
+            dirty_rows,
+            kitty,
+        })
     }
 
     /// Queries the boolean state of a single ANSI or DEC terminal mode.
@@ -804,162 +986,7 @@ impl VtEngine for GhosttyPane {
     }
 
     fn render_delta(&mut self) -> Result<RenderFrameDelta, VtError> {
-        // Two-phase render-state update: begin reads terminal, end finishes deferred work.
-        // SAFETY: Both handles are live and exclusively owned.
-        unsafe {
-            check_result(
-                ghostty_render_state_begin_update(self.render_state.0, self.terminal.0),
-                "render_state_begin_update",
-            )?;
-            check_result(
-                ghostty_render_state_end_update(self.render_state.0),
-                "render_state_end_update",
-            )?;
-        }
-
-        let mut cols: u16 = 0;
-        let mut rows: u16 = 0;
-        let mut dirty_raw: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
-        let mut cursor_raw = GhosttyRenderStateCursor::init_sized();
-        let mut colors_raw = GhosttyRenderStateColors::init_sized();
-
-        // SAFETY: All output pointers match `GhosttyRenderStateData` contracts and sized structs are initialized.
-        unsafe {
-            check_result(
-                ghostty_render_state_get(
-                    self.render_state.0,
-                    GHOSTTY_RENDER_STATE_DATA_COLS,
-                    (&raw mut cols).cast::<c_void>(),
-                ),
-                "render_state_get(COLS)",
-            )?;
-            check_result(
-                ghostty_render_state_get(
-                    self.render_state.0,
-                    GHOSTTY_RENDER_STATE_DATA_ROWS,
-                    (&raw mut rows).cast::<c_void>(),
-                ),
-                "render_state_get(ROWS)",
-            )?;
-            check_result(
-                ghostty_render_state_get(
-                    self.render_state.0,
-                    GHOSTTY_RENDER_STATE_DATA_DIRTY,
-                    (&raw mut dirty_raw).cast::<c_void>(),
-                ),
-                "render_state_get(DIRTY)",
-            )?;
-            check_result(
-                ghostty_render_state_get(
-                    self.render_state.0,
-                    GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                    (&raw mut cursor_raw).cast::<c_void>(),
-                ),
-                "render_state_get(CURSOR)",
-            )?;
-            check_result(
-                ghostty_render_state_get(
-                    self.render_state.0,
-                    GHOSTTY_RENDER_STATE_DATA_COLORS,
-                    (&raw mut colors_raw).cast::<c_void>(),
-                ),
-                "render_state_get(COLORS)",
-            )?;
-        }
-
-        let dirty = match dirty_raw {
-            GHOSTTY_RENDER_STATE_DIRTY_FALSE => RenderDirtyKind::Clean,
-            GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => RenderDirtyKind::Partial,
-            GHOSTTY_RENDER_STATE_DIRTY_FULL => RenderDirtyKind::Full,
-            _ => RenderDirtyKind::Full,
-        };
-
-        let mut dirty_rows = Vec::new();
-        if dirty != RenderDirtyKind::Clean {
-            let mut iter_handle = self.row_iter.0;
-            // SAFETY: Populates pre-allocated `GhosttyRenderStateRowIterator`.
-            check_result(
-                unsafe {
-                    ghostty_render_state_get(
-                        self.render_state.0,
-                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                        (&raw mut iter_handle).cast::<c_void>(),
-                    )
-                },
-                "render_state_get(ROW_ITERATOR)",
-            )?;
-
-            let mut out_y: u16 = 0;
-            // SAFETY: `iter_handle` was populated from `self.render_state.0` above.
-            while unsafe {
-                ghostty_render_state_row_iterator_next_dirty(iter_handle, &raw mut out_y)
-            } {
-                let dirty_row = self.extract_dirty_row(&colors_raw.palette)?;
-                dirty_rows.push(dirty_row);
-            }
-        }
-
-        // SAFETY: `terminal`, `render_state`, and `image_iter` are live handles.
-        let kitty = unsafe {
-            self.kitty_bridge.extract_delta(
-                self.terminal.0,
-                self.render_state.0,
-                self.image_iter.0,
-            )?
-        };
-
-        let synchronized_output = self.query_mode(GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)?;
-        let mut active_screen: GhosttyTerminalScreen = 0;
-        // SAFETY: `active_screen` matches `GhosttyTerminalScreen`.
-        check_result(
-            unsafe {
-                ghostty_terminal_get(
-                    self.terminal.0,
-                    GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
-                    (&raw mut active_screen).cast::<c_void>(),
-                )
-            },
-            "terminal_get(ACTIVE_SCREEN)",
-        )?;
-
-        // Explicitly consume dirty flags after all dirty rows and images have been copied out.
-        // SAFETY: `self.render_state.0` is live.
-        check_result(
-            unsafe { ghostty_render_state_clean(self.render_state.0) },
-            "render_state_clean",
-        )?;
-
-        let cursor = CursorSnapshot {
-            pos: cursor_raw.viewport_has_value.then_some(GridPos {
-                col: cursor_raw.viewport_x,
-                row: cursor_raw.viewport_y,
-            }),
-            wide_tail: cursor_raw.viewport_has_value && cursor_raw.wide_tail,
-            visible: cursor_raw.visible,
-            blinking: cursor_raw.blinking,
-            password_input: cursor_raw.password_input,
-            style: map_cursor_style(cursor_raw.visual_style),
-        };
-
-        let colors = RenderColors {
-            foreground: colors_raw.foreground.into(),
-            background: colors_raw.background.into(),
-            cursor: colors_raw
-                .cursor_has_value
-                .then(|| colors_raw.cursor.into()),
-        };
-
-        Ok(RenderFrameDelta {
-            cols,
-            rows,
-            dirty,
-            synchronized_output,
-            active_screen_alt: active_screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
-            cursor,
-            colors,
-            dirty_rows,
-            kitty,
-        })
+        self.render_delta_inner(false)
     }
 
     fn snapshot_rows(&self, range: RowRange) -> Result<Vec<SnapshotRow>, VtError> {

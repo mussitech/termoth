@@ -1,0 +1,24 @@
+[package]
+name = "termoth-cli"
+description = "Control CLI and daemon launcher (termoth) for the persistent Termoth daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "termoth"
+path = "src/main.rs"
+
+[dependencies]
+termoth-daemon = { path = "../termoth-daemon" }
+termoth-protocol = { path = "../termoth-protocol" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

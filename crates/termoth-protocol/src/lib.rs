@@ -90,6 +90,19 @@ mod tests {
         assert!(!input_debug.contains("typedPassword"));
         assert!(!input_debug.contains("116, 121"));
 
+        let key_msg = ClientMessage::KeyEvent {
+            pane_id: PaneId(7),
+            event: KeyEvent {
+                key: "SecretKey".to_owned(),
+                modifiers: KeyModifiers::default(),
+                repeat: false,
+                pressed: true,
+            },
+        };
+        let key_debug = format!("{key_msg:?}");
+        assert!(key_debug.contains("key_len: 9"));
+        assert!(!key_debug.contains("SecretKey"));
+
         let send_req = CtlRequest::SendInput {
             pane_id: PaneId(7),
             bytes: b"ctlSecret!".to_vec(),
@@ -159,11 +172,27 @@ mod tests {
             4,
             CtlRequest::EmitHookEvent(HookEventNotice {
                 pane_id: PaneId(7),
-                hook_name: "post-command".to_owned(),
-                detail: "exit=0".to_owned(),
+                hook_name: "secret-hook-name".to_owned(),
+                detail: "secret-hook-detail".to_owned(),
                 timestamp_ms: 1_767_158_400_000,
             }),
         );
+        let ctl_debug = format!("{ctl_req:?}");
+        assert!(!ctl_debug.contains("secret-hook-name"));
+        assert!(!ctl_debug.contains("secret-hook-detail"));
+        assert!(ctl_debug.contains("hook_name_len: 16"));
+        assert!(ctl_debug.contains("detail_len: 18"));
+        let client_hook_debug = format!(
+            "{:?}",
+            ClientMessage::EmitHookEvent(HookEventNotice {
+                pane_id: PaneId(7),
+                hook_name: "secret-hook-name".to_owned(),
+                detail: "secret-hook-detail".to_owned(),
+                timestamp_ms: 1_767_158_400_000,
+            })
+        );
+        assert!(!client_hook_debug.contains("secret-hook-name"));
+        assert!(!client_hook_debug.contains("secret-hook-detail"));
         let encoded_ctl = encode_frame(Lane::EventsHooks, &ctl_req)?;
         let (lane, decoded_ctl): (Lane, Envelope<CtlRequest>) = decode_frame(&encoded_ctl)?;
         assert_eq!(lane, Lane::EventsHooks);
