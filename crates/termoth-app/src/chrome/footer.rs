@@ -10,8 +10,8 @@ use termoth_redact::Redactor;
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, footer_font, format_display_path,
-    format_pane_status_label, format_primary_shortcut, keycap_badge, mono_metric_font,
+    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
+    format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
     pane_status_to_cursor_state, status_dot, telemetry_bar_color, telemetry_text_color,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
@@ -46,11 +46,17 @@ pub struct FooterModel {
     pub monitor_open: bool,
 }
 
+/// Responsive viewport state passed into [`render_footer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FooterState {
+    pub is_fullscreen: bool,
+    pub window_width: f32,
+}
+
 /// Interactive actions exposed by the status footer.
 pub struct FooterActions {
     pub on_reconnect: UiAction,
     pub on_toggle_monitor: UiAction,
-    pub on_toggle_palette: UiAction,
 }
 
 impl std::fmt::Debug for FooterActions {
@@ -75,25 +81,26 @@ pub fn format_footer_cwd(
     ))
 }
 
-/// Renders the `26px` Termoth status footer (`#1c1d1f`, `1px` top border, `tabular-nums` live
-/// metrics, daemon status, home-folded redacted CWD, sanitized git branch + dirty counts, live
-/// CPU/RAM telemetry pill toggling the opaque monitor modal, pane dimensions, attention state, and
-/// `⌘K` / `Ctrl+Shift+K` shortcut hint).
+/// Renders the `26px` Termoth status footer (`#1c1d1f`, subtle `1px` top hairline, universal
+/// `tabular-nums` live metrics, consistent `·` separators, daemon status, home-folded redacted
+/// CWD hidden cleanly on compact viewports, sanitized git branch + dirty counts, live CPU/RAM
+/// telemetry pill toggling the opaque monitor modal, pane dimensions, and attention state).
 #[must_use]
 pub fn render_footer(
     theme: &TermothTheme,
     model: &FooterModel,
+    state: FooterState,
     actions: &FooterActions,
 ) -> AnyElement {
     let (ft_font, ft_size, ft_lh) = footer_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let compact_chrome = is_compact_chrome(state.window_width);
 
     let sep = || {
         div()
-            .w(px(1.0))
-            .h(px(12.0))
             .flex_shrink_0()
-            .bg(theme.colors.linha)
+            .text_color(theme.colors.papel.alpha(0.20))
+            .child("·")
     };
 
     let (daemon_dot_color, daemon_label, can_reconnect) = match model.daemon_state {
@@ -140,11 +147,12 @@ pub fn render_footer(
         .flex()
         .flex_row()
         .items_center()
-        .gap(theme.geometry.spacing_sm)
+        .gap(px(6.0))
         .overflow_hidden()
-        .child(daemon_chip)
-        .child(sep())
-        .child(
+        .child(daemon_chip);
+
+    if !compact_chrome {
+        left = left.child(sep()).child(
             div()
                 .max_w(px(260.0))
                 .min_w(px(0.0))
@@ -154,27 +162,30 @@ pub fn render_footer(
                 .text_color(theme.colors.apagado)
                 .child(model.cwd_display.clone()),
         );
+    }
 
     if let Some(git) = model.git.as_ref() {
         left = left.child(sep());
         let mut git_seg = div()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .flex_shrink_0()
+            .overflow_hidden()
             .font(metric_font.clone())
             .text_size(metric_size)
             .line_height(metric_lh)
             .child(
                 div()
-                    .max_w(px(150.0))
+                    .max_w(if compact_chrome { px(96.0) } else { px(150.0) })
+                    .min_w(px(0.0))
                     .truncate()
                     .text_color(theme.colors.texto)
                     .child(git.head_label.clone()),
             );
 
-        if git.staged > 0 || git.unstaged > 0 || git.untracked > 0 {
+        if !compact_chrome && (git.staged > 0 || git.unstaged > 0 || git.untracked > 0) {
             git_seg = git_seg
                 .child(
                     div()
@@ -196,6 +207,7 @@ pub fn render_footer(
         if git.broken_worktree {
             git_seg = git_seg.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(5.0))
                     .rounded(theme.geometry.radius_compact)
                     .bg(theme.colors.erro.alpha(0.18))
@@ -242,7 +254,7 @@ pub fn render_footer(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded(theme.geometry.radius_compact)
+        .rounded(px(5.0))
         .border_1()
         .cursor_pointer()
         .font(metric_font.clone())
@@ -281,21 +293,20 @@ pub fn render_footer(
     if model.monitor_open {
         telemetry_pill = telemetry_pill
             .bg(theme.colors.grafite)
-            .border_color(theme.colors.asa);
+            .border_color(theme.colors.papel.alpha(0.18));
     } else {
         telemetry_pill = telemetry_pill
             .bg(theme.colors.noite.alpha(0.6))
-            .border_color(theme.colors.linha.alpha(0.75))
+            .border_color(theme.colors.papel.alpha(0.09))
             .hover(move |s| s.bg(pill_hover_bg));
     }
 
-    let on_palette = Rc::clone(&actions.on_toggle_palette);
     let mut right = div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(theme.geometry.spacing_sm)
+        .gap(px(6.0))
         .child(telemetry_pill)
         .child(sep())
         .child(
@@ -324,16 +335,6 @@ pub fn render_footer(
         );
     }
 
-    right = right.child(sep()).child(
-        div()
-            .id("footer-palette-hint")
-            .cursor_pointer()
-            .on_click(move |_, window, cx| {
-                on_palette(window, cx);
-            })
-            .child(keycap_badge(theme, format_primary_shortcut("K"))),
-    );
-
     div()
         .id("termoth-footer")
         .w_full()
@@ -344,11 +345,19 @@ pub fn render_footer(
         .flex_row()
         .items_center()
         .justify_between()
-        .px(theme.geometry.spacing_md)
-        .gap(theme.geometry.spacing_md)
+        .px(if compact_chrome {
+            px(10.0)
+        } else {
+            theme.geometry.spacing_md
+        })
+        .gap(if compact_chrome {
+            theme.geometry.spacing_sm
+        } else {
+            theme.geometry.spacing_md
+        })
         .bg(theme.colors.carvao)
         .border_t_1()
-        .border_color(theme.colors.linha)
+        .border_color(chrome_hairline(theme))
         .font(ft_font)
         .text_size(ft_size)
         .line_height(ft_lh)

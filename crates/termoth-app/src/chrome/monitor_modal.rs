@@ -11,8 +11,9 @@ use termoth_theme::CursorState;
 use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use crate::chrome::{
-    UiAction, UiCallback, caption_font, keycap_badge, mono_metric_font, session_badge_with_status,
-    telemetry_bar_color, telemetry_text_color, ui_body_font, ui_label_font,
+    UiAction, UiCallback, caption_font, chrome_hairline, keycap_badge, mono_metric_font,
+    overlay_hairline, session_badge_with_status, telemetry_bar_color, telemetry_text_color,
+    ui_body_font, ui_label_font,
 };
 use crate::monitor_bridge::classify_percent_severity;
 
@@ -67,7 +68,7 @@ pub fn render_monitor_modal(
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
     let on_dismiss_btn = Rc::clone(&actions.on_dismiss);
-    let close_hover_bg = theme.colors.linha.alpha(0.5);
+    let close_hover_bg = theme.colors.papel.alpha(0.10);
     let close_hover_fg = theme.colors.papel;
 
     let core_badge = model
@@ -100,7 +101,7 @@ pub fn render_monitor_modal(
                 .rounded(theme.geometry.radius_compact)
                 .bg(theme.colors.noite)
                 .border_1()
-                .border_color(theme.colors.linha)
+                .border_color(overlay_hairline(theme))
                 .font(metric_font.clone())
                 .text_size(px(11.0))
                 .line_height(px(14.0))
@@ -119,7 +120,7 @@ pub fn render_monitor_modal(
         .items_center()
         .justify_between()
         .border_b_1()
-        .border_color(theme.colors.linha)
+        .border_color(chrome_hairline(theme))
         .child(header_left)
         .child(
             div()
@@ -136,7 +137,7 @@ pub fn render_monitor_modal(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(theme.geometry.radius_compact)
+                        .rounded(px(5.0))
                         .text_color(theme.colors.apagado)
                         .text_size(px(13.0))
                         .cursor_pointer()
@@ -240,10 +241,10 @@ pub fn render_monitor_modal(
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .rounded(theme.geometry.radius_control)
+            .rounded(px(8.0))
             .bg(theme.colors.carvao)
             .border_1()
-            .border_color(theme.colors.linha.alpha(0.75))
+            .border_color(chrome_hairline(theme))
             .child(meter_row(
                 "HOST CPU",
                 SharedString::from(format_cpu_compact(host_cpu_pct)),
@@ -325,10 +326,10 @@ pub fn render_monitor_modal(
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .rounded(theme.geometry.radius_control)
+            .rounded(px(8.0))
             .bg(theme.colors.carvao)
             .border_1()
-            .border_color(theme.colors.linha.alpha(0.75))
+            .border_color(chrome_hairline(theme))
             .child(
                 div()
                     .w_full()
@@ -374,10 +375,10 @@ pub fn render_monitor_modal(
             div()
                 .w_full()
                 .p(px(12.0))
-                .rounded(theme.geometry.radius_control)
+                .rounded(px(8.0))
                 .bg(theme.colors.carvao)
                 .border_1()
-                .border_color(theme.colors.linha)
+                .border_color(chrome_hairline(theme))
                 .font(body_font.clone())
                 .text_size(body_size)
                 .line_height(body_lh)
@@ -416,8 +417,9 @@ pub fn render_monitor_modal(
             let on_focus = Rc::clone(&actions.on_focus_pane);
             let on_close = Rc::clone(&actions.on_close_pane);
             let row_hover_bg = theme.colors.noite.alpha(0.7);
-            let btn_hover_bg = theme.colors.linha.alpha(0.5);
+            let btn_hover_bg = theme.colors.papel.alpha(0.10);
             let close_hover_bg = theme.colors.erro.alpha(0.22);
+            let close_hover_fg = theme.colors.erro;
             let hover_fg = theme.colors.papel;
             let row_bg = if pane.active {
                 theme.colors.noite
@@ -445,13 +447,13 @@ pub fn render_monitor_modal(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .rounded(theme.geometry.radius_control)
+                .rounded(px(8.0))
                 .bg(row_bg)
                 .border_1()
                 .border_color(if pane.active {
-                    theme.colors.asa.alpha(0.6)
+                    theme.colors.papel.alpha(0.16)
                 } else {
-                    theme.colors.linha.alpha(0.5)
+                    chrome_hairline(theme)
                 })
                 .hover(move |s| s.bg(row_hover_bg))
                 .child(session_badge_with_status(
@@ -530,10 +532,10 @@ pub fn render_monitor_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(theme.geometry.radius_compact)
+                                .rounded(px(5.0))
                                 .bg(theme.colors.grafite)
                                 .border_1()
-                                .border_color(theme.colors.linha)
+                                .border_color(overlay_hairline(theme))
                                 .font(cap_font.clone())
                                 .text_size(cap_size)
                                 .text_color(theme.colors.texto)
@@ -568,11 +570,11 @@ pub fn render_monitor_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(theme.geometry.radius_compact)
+                                .rounded(px(5.0))
                                 .text_color(theme.colors.apagado)
                                 .text_size(px(12.0))
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(close_hover_bg).text_color(hover_fg))
+                                .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -633,7 +635,7 @@ pub fn render_monitor_modal(
 
     let vh = f32::from(viewport_size.height);
     let max_modal_h = if vh.is_finite() {
-        (vh - 48.0 - 34.0).clamp(160.0, 540.0)
+        (vh - 46.0 - 32.0).clamp(160.0, 540.0)
     } else {
         540.0
     };
@@ -647,7 +649,7 @@ pub fn render_monitor_modal(
         .flex_col()
         .bg(theme.colors.grafite)
         .border_1()
-        .border_color(theme.colors.linha)
+        .border_color(overlay_hairline(theme))
         .rounded(theme.geometry.radius_overlay)
         .shadow(theme.overlay_shadows())
         .overflow_hidden()
@@ -662,6 +664,8 @@ pub fn render_monitor_modal(
 
     let on_dismiss_left = Rc::clone(&actions.on_dismiss);
     let on_dismiss_right = Rc::clone(&actions.on_dismiss);
+    // Anchor popover cleanly `6px` above the `26px` footer (`bottom = 32px`), right-aligned near
+    // the telemetry pill with `16px` horizontal shadow gutter so shadows never clip window edges.
     div()
         .id("termoth-monitor-modal-scrim")
         .absolute()
@@ -669,9 +673,9 @@ pub fn render_monitor_modal(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
-        .pt(px(48.0))
-        .pb(px(34.0))
-        .px(px(14.0))
+        .pt(px(46.0))
+        .pb(px(32.0))
+        .px(px(16.0))
         .flex()
         .flex_col()
         .items_end()

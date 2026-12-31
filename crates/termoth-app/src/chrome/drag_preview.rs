@@ -1,5 +1,6 @@
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px,
+    BoxShadow, Context, FontWeight, Hsla, IntoElement, ParentElement, Render, Rgba, SharedString,
+    Styled, Window, div, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -7,19 +8,12 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::{
-    caption_font, session_badge_with_status, session_glyph_with_status, ui_body_font,
-    ui_label_font, ui_semibold_font,
+    blend_hsla, caption_font, default_workspace_card_surface, session_badge_with_status,
+    session_glyph_with_status, ui_body_font, ui_label_font, ui_semibold_font,
 };
 
 /// Maximum number of inner tab rows shown inside a dragged workspace card preview.
 pub const MAX_WORKSPACE_DRAG_PREVIEW_TABS: usize = 3;
-
-/// Chrome surface where a tab drag originated so its floating preview matches the grabbed element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DragSurface {
-    Sidebar,
-    Titlebar,
-}
 
 /// Compact snapshot of a tab row embedded inside a dragged workspace card preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +37,11 @@ pub struct DraggedWorkspace {
     pub preview_tabs: Vec<DraggedWorkspaceTabPreview>,
 }
 
-/// Drag payload for intra-workspace, cross-workspace, and titlebar live tab reordering.
+/// Drag payload for intra-workspace and cross-workspace live tab reordering inside the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedTab {
     pub tab_id: TabId,
     pub source_project_id: ProjectId,
-    pub surface: DragSurface,
     pub title: SharedString,
     pub subline_branch: Option<SharedString>,
     pub subline_detail: SharedString,
@@ -127,6 +120,39 @@ pub fn compute_live_reorder_target(
     }
 }
 
+/// Returns `true` when `pointer` lies inside the central `25%..=75%` hysteresis band of
+/// `[bounds_start, bounds_start + bounds_extent]`, keeping cross-workspace tab entry onto a
+/// workspace card header or empty drop area smooth and oscillation-free.
+#[must_use]
+pub fn is_in_center_drop_band(pointer: f32, bounds_start: f32, bounds_extent: f32) -> bool {
+    if !pointer.is_finite()
+        || !bounds_start.is_finite()
+        || !bounds_extent.is_finite()
+        || bounds_extent <= 0.0
+    {
+        return false;
+    }
+    let ratio = (pointer - bounds_start) / bounds_extent;
+    (0.25..=0.75).contains(&ratio)
+}
+
+fn drag_preview_shadows(theme: &TermothTheme) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), theme.colors.papel.alpha(0.14)).inset(),
+        BoxShadow::new(
+            px(0.0),
+            px(6.0),
+            Hsla::from(Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.52,
+            }),
+        )
+        .blur_radius(px(16.0)),
+    ]
+}
+
 #[derive(Debug, Clone)]
 enum PreviewKind {
     Workspace(DraggedWorkspace),
@@ -181,6 +207,17 @@ impl Render for DragPreviewView {
         match &self.kind {
             PreviewKind::Workspace(ws) => {
                 let card_colors = theme.workspace_card_colors(ws.color);
+                let is_default_color = ws.color == WorkspaceColor::Default;
+                let card_surface = if is_default_color {
+                    default_workspace_card_surface()
+                } else {
+                    card_colors.card_bg
+                };
+                let active_row_surface = if is_default_color {
+                    blend_hsla(card_surface, theme.colors.papel, 0.07)
+                } else {
+                    card_colors.tab_active_bg
+                };
                 let count_label = if ws.tab_count == 1 {
                     SharedString::from("1 tab")
                 } else {
@@ -189,16 +226,16 @@ impl Render for DragPreviewView {
 
                 let mut card = div()
                     .w(px(228.0))
-                    .p(px(8.0))
+                    .p(px(6.0))
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .rounded(px(10.0))
-                    .bg(card_colors.card_bg)
+                    .rounded(px(12.0))
+                    .bg(card_surface)
                     .border_1()
-                    .border_color(theme.colors.luz)
-                    .shadow(theme.overlay_shadows())
-                    .opacity(0.94)
+                    .border_color(theme.colors.papel.alpha(0.16))
+                    .shadow(drag_preview_shadows(&theme))
+                    .opacity(0.96)
                     .child(
                         div()
                             .w_full()
@@ -255,9 +292,9 @@ impl Render for DragPreviewView {
                     let mut rows = div().w_full().flex().flex_col().gap(px(3.0));
                     for tab in ws.preview_tabs.iter().take(MAX_WORKSPACE_DRAG_PREVIEW_TABS) {
                         let row_bg = if tab.active {
-                            card_colors.tab_active_bg
+                            active_row_surface
                         } else {
-                            card_colors.card_bg
+                            card_surface
                         };
                         let subline = if let Some(branch) = tab.subline_branch.as_ref() {
                             SharedString::from(format!("\u{e725} {branch}"))
@@ -273,11 +310,11 @@ impl Render for DragPreviewView {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .rounded(theme.geometry.radius_control)
+                                .rounded(px(7.0))
                                 .bg(row_bg)
                                 .border_1()
                                 .border_color(if tab.active {
-                                    card_colors.card_border
+                                    theme.colors.papel.alpha(0.09)
                                 } else {
                                     gpui::transparent_black()
                                 })
@@ -343,158 +380,107 @@ impl Render for DragPreviewView {
 
                 card
             }
-            PreviewKind::Tab(tab) => match tab.surface {
-                DragSurface::Sidebar => {
-                    let card_colors = theme.workspace_card_colors(tab.card_color);
-                    let surface_bg = card_colors.tab_active_bg;
-                    let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font(mono_font(FontWeight::NORMAL))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .text_color(theme.colors.asa)
-                                    .child("\u{e725}"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .font(cap_font)
-                                    .text_size(px(10.5))
-                                    .line_height(px(13.0))
-                                    .text_color(theme.colors.apagado)
-                                    .child(branch.clone()),
-                            )
-                    } else {
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font(cap_font)
-                            .text_size(px(10.5))
-                            .line_height(px(13.0))
-                            .text_color(theme.colors.apagado)
-                            .child(tab.subline_detail.clone())
-                    };
-
-                    let mut row = div()
-                        .w(px(212.0))
-                        .h(px(46.0))
-                        .px(px(7.0))
+            PreviewKind::Tab(tab) => {
+                let card_colors = theme.workspace_card_colors(tab.card_color);
+                let surface_bg = if tab.card_color == WorkspaceColor::Default {
+                    blend_hsla(default_workspace_card_surface(), theme.colors.papel, 0.07)
+                } else {
+                    card_colors.tab_active_bg
+                };
+                let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
+                    div()
+                        .w_full()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .rounded(theme.geometry.radius_control)
-                        .bg(surface_bg)
-                        .border_1()
-                        .border_color(theme.colors.luz)
-                        .shadow(theme.overlay_shadows())
-                        .opacity(0.94)
-                        .child(session_badge_with_status(
-                            &theme,
-                            tab.badge,
-                            tab.cursor_state,
-                            surface_bg,
-                            24.0,
-                        ))
+                        .gap(px(4.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .font(label_font)
-                                        .text_size(px(12.5))
-                                        .line_height(px(16.0))
-                                        .text_color(theme.colors.papel)
-                                        .child(tab.title.clone()),
-                                )
-                                .child(subline_el),
-                        );
-
-                    if tab.pinned {
-                        row = row.child(
-                            div()
                                 .flex_shrink_0()
-                                .font(mono_font(FontWeight::MEDIUM))
+                                .font(mono_font(FontWeight::NORMAL))
                                 .text_size(px(10.0))
-                                .text_color(theme.colors.cursor)
-                                .child("\u{f435}"),
-                        );
-                    }
-                    row
-                }
-                DragSurface::Titlebar => {
-                    let pill_width = if tab.pinned { px(108.0) } else { px(156.0) };
-                    let mut pill = div()
-                        .w(pill_width)
-                        .h(px(28.0))
-                        .pl(px(9.0))
-                        .pr(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .rounded(theme.geometry.radius_control)
-                        .bg(theme.colors.grafite)
-                        .border_1()
-                        .border_color(theme.colors.luz)
-                        .shadow(theme.overlay_shadows())
-                        .opacity(0.94)
-                        .child(session_glyph_with_status(
-                            &theme,
-                            tab.badge,
-                            tab.cursor_state,
-                            15.0,
-                            true,
-                        ))
+                                .line_height(px(13.0))
+                                .text_color(theme.colors.asa)
+                                .child("\u{e725}"),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .font(label_font)
-                                .text_size(px(12.5))
-                                .line_height(px(16.0))
-                                .text_color(theme.colors.papel)
-                                .child(tab.title.clone()),
-                        );
+                                .font(cap_font)
+                                .text_size(px(10.5))
+                                .line_height(px(13.0))
+                                .text_color(theme.colors.apagado)
+                                .child(branch.clone()),
+                        )
+                } else {
+                    div()
+                        .w_full()
+                        .truncate()
+                        .font(cap_font)
+                        .text_size(px(10.5))
+                        .line_height(px(13.0))
+                        .text_color(theme.colors.apagado)
+                        .child(tab.subline_detail.clone())
+                };
 
-                    if tab.pinned {
-                        pill = pill.child(
-                            div()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font(mono_font(FontWeight::MEDIUM))
-                                .text_size(px(10.0))
-                                .text_color(theme.colors.cursor)
-                                .child("\u{f435}"),
-                        );
-                    }
-                    pill
+                let mut row = div()
+                    .w(px(214.0))
+                    .h(px(46.0))
+                    .px(px(7.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(surface_bg)
+                    .border_1()
+                    .border_color(theme.colors.papel.alpha(0.16))
+                    .shadow(drag_preview_shadows(&theme))
+                    .opacity(0.96)
+                    .child(session_badge_with_status(
+                        &theme,
+                        tab.badge,
+                        tab.cursor_state,
+                        surface_bg,
+                        24.0,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .font(label_font)
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.colors.papel)
+                                    .child(tab.title.clone()),
+                            )
+                            .child(subline_el),
+                    );
+
+                if tab.pinned {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font(mono_font(FontWeight::MEDIUM))
+                            .text_size(px(10.0))
+                            .text_color(theme.colors.cursor)
+                            .child("\u{f435}"),
+                    );
                 }
-            },
+                row
+            }
             PreviewKind::Pane(pane) => div()
                 .w(px(204.0))
                 .h(px(26.0))
@@ -506,9 +492,9 @@ impl Render for DragPreviewView {
                 .rounded(px(6.0))
                 .bg(theme.colors.grafite)
                 .border_1()
-                .border_color(theme.colors.luz)
-                .shadow(theme.overlay_shadows())
-                .opacity(0.94)
+                .border_color(theme.colors.papel.alpha(0.16))
+                .shadow(drag_preview_shadows(&theme))
+                .opacity(0.96)
                 .child(
                     div()
                         .flex_shrink_0()

@@ -17,7 +17,7 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
-    render_inline_rename_input, session_glyph_with_status, ui_label_font,
+    render_inline_rename_input, session_glyph_with_status, srgb, ui_label_font,
 };
 
 /// Callback invoked continuously while dragging a split divider handle.
@@ -143,15 +143,15 @@ fn render_pane_leaf(
 
     let theme = ctx.theme;
     let tab_id = ctx.tab_id;
-    let header_bar = render_pane_header_bar(pane_id, is_focused, is_tiled_multi, ctx);
+    let header_bar = render_pane_header_bar(pane_id, is_focused, ctx);
     let drop_highlight = theme.colors.luz;
     let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
     let on_finish_drag = Rc::clone(&ctx.pane_actions.on_finish_drag);
 
     // Unified full-pane panel: in multi-pane mode BOTH active and inactive reserve an exact `1px`
     // border box so focus switches cause 0px layout shift while inactive panes stay transparent
-    // (avoiding double borders against the shared 1px split hairline) and the active pane gets a
-    // single continuous moss perimeter wrapping header + terminal canvas as one cohesive panel.
+    // (avoiding double borders against the shared 1px split hairline) and the active pane is
+    // distinguished cleanly via surface elevation + crisp neutral hairline (zero loud neon box).
     let mut container = div()
         .id(SharedString::from(format!(
             "split-pane-container-{}",
@@ -180,7 +180,7 @@ fn render_pane_leaf(
 
     if is_tiled_multi {
         container = container.border_1().border_color(if is_focused {
-            theme.colors.luz.alpha(0.55)
+            theme.colors.papel.alpha(0.14)
         } else {
             gpui::transparent_black()
         });
@@ -203,7 +203,6 @@ fn render_pane_leaf(
 fn render_pane_header_bar(
     pane_id: PaneId,
     is_focused: bool,
-    is_tiled_multi: bool,
     ctx: &SplitViewContext<'_>,
 ) -> AnyElement {
     let theme = ctx.theme;
@@ -219,15 +218,16 @@ fn render_pane_header_bar(
     };
 
     let header_bg = if is_focused {
-        theme.colors.grafite
+        srgb(0x1f, 0x21, 0x24)
     } else {
-        theme.colors.carvao
+        srgb(0x15, 0x16, 0x18)
     };
-    let header_bottom_border = if is_focused && is_tiled_multi {
-        theme.colors.linha.alpha(0.8)
+    let header_bottom_border = if is_focused {
+        theme.colors.papel.alpha(0.09)
     } else {
-        theme.colors.linha.alpha(0.5)
+        theme.colors.papel.alpha(0.06)
     };
+    let inactive_title_color = srgb(0x7b, 0x81, 0x7c);
 
     let drag_payload = DraggedPane {
         tab_id,
@@ -286,40 +286,33 @@ fn render_pane_header_bar(
                     .text_color(if is_focused {
                         theme.colors.papel
                     } else {
-                        theme.colors.apagado.alpha(0.82)
+                        inactive_title_color
                     })
                     .child(title),
             )
             .into_any_element()
     };
 
-    let hover_bg = if is_focused {
-        theme.colors.linha.alpha(0.45)
-    } else {
-        theme.colors.grafite
-    };
+    let hover_bg = theme.colors.papel.alpha(0.12);
     let hover_fg = theme.colors.papel;
-    let close_hover_bg = theme.colors.erro.alpha(0.24);
+    let close_hover_bg = theme.colors.erro.alpha(0.22);
     let close_hover_fg = theme.colors.erro;
-    let inactive_icon_fg = theme
-        .colors
-        .apagado
-        .alpha(if is_focused { 0.9 } else { 0.72 });
+    let resting_icon_opacity = if is_focused { 0.65 } else { 0.35 };
 
     let action_btn = |id: SharedString, symbol: &'static str, active: bool| {
         let on_dismiss = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
         let mut btn = div()
             .id(id)
-            .w(px(20.0))
-            .h(px(20.0))
+            .w(px(22.0))
+            .h(px(22.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme.geometry.radius_compact)
+            .rounded(px(5.0))
             .font(mono_font(FontWeight::MEDIUM))
-            .text_size(px(11.0))
-            .line_height(px(12.0))
+            .text_size(px(13.0))
+            .line_height(px(14.0))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -327,12 +320,13 @@ fn render_pane_header_bar(
             });
         if active {
             btn = btn
-                .bg(theme.colors.dobra.alpha(0.5))
-                .text_color(theme.colors.luz);
+                .bg(theme.colors.papel.alpha(0.14))
+                .text_color(theme.colors.papel);
         } else {
             btn = btn
-                .text_color(inactive_icon_fg)
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+                .text_color(theme.colors.papel)
+                .opacity(resting_icon_opacity)
+                .hover(move |s| s.opacity(1.0).bg(hover_bg).text_color(hover_fg));
         }
         btn.child(symbol)
     };
@@ -369,18 +363,19 @@ fn render_pane_header_bar(
 
     let close_btn = div()
         .id(SharedString::from(format!("pane-hdr-close-{}", pane_id.0)))
-        .w(px(20.0))
-        .h(px(20.0))
+        .w(px(22.0))
+        .h(px(22.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme.geometry.radius_compact)
-        .text_size(px(12.0))
-        .line_height(px(12.0))
-        .text_color(inactive_icon_fg)
+        .rounded(px(5.0))
+        .text_size(px(13.5))
+        .line_height(px(14.0))
+        .text_color(theme.colors.papel)
+        .opacity(resting_icon_opacity)
         .cursor_pointer()
-        .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+        .hover(move |s| s.opacity(1.0).bg(close_hover_bg).text_color(close_hover_fg))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss_close(window, cx);
@@ -450,7 +445,11 @@ fn render_pane_header_bar(
                         .flex_shrink_0()
                         .text_size(px(10.0))
                         .line_height(px(12.0))
-                        .text_color(theme.colors.apagado.alpha(0.55))
+                        .text_color(theme.colors.apagado.alpha(if is_focused {
+                            0.55
+                        } else {
+                            0.35
+                        }))
                         .group_hover(header_group, move |s| s.text_color(grip_hover_color))
                         .child("⋮⋮"),
                 )
@@ -476,10 +475,10 @@ fn render_pane_header_bar(
                 .child(close_btn),
         );
 
-    if is_focused && is_tiled_multi {
-        // Subtle 1px inset top accent reinforcing the unified moss pane perimeter without adding layout height.
+    if is_focused {
+        // Subtle `inset 0 1px 0` neutral top-rim specular reinforcing active surface elevation.
         bar = bar.shadow(vec![
-            BoxShadow::new(px(0.0), px(1.0), theme.colors.luz.alpha(0.85)).inset(),
+            BoxShadow::new(px(0.0), px(1.0), theme.colors.papel.alpha(0.10)).inset(),
         ]);
     }
     if is_dragged_source {
@@ -551,7 +550,7 @@ fn render_split_node_recursive(
                 .child(second_elem);
 
             let visual_px = ctx.theme.geometry.split_divider_visual;
-            let divider_color = ctx.theme.colors.linha.alpha(0.6);
+            let divider_color = ctx.theme.colors.papel.alpha(0.07);
             let hairline = match *axis {
                 SplitAxis::Horizontal => div()
                     .w(visual_px)

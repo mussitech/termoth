@@ -13,8 +13,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    App, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
-    Styled, Window, div, px,
+    App, BoxShadow, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, Rgba,
+    SharedString, Styled, Window, div, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -41,6 +41,65 @@ pub const DEFAULT_MAX_DISPLAY_CHARS: usize = 256;
 
 /// Fail-closed replacement emitted if the secret redactor is unavailable.
 pub const REDACTOR_UNAVAILABLE_PLACEHOLDER: &str = "[redactor unavailable]";
+
+/// Viewport width threshold (in logical pixels) below which chrome switches to compact density
+/// so the `640×420` minimum window remains completely unclipped and collision-free.
+pub const COMPACT_CHROME_WIDTH_PX: f32 = 760.0;
+
+/// Returns `true` when `window_width` is finite and at or below [`COMPACT_CHROME_WIDTH_PX`].
+#[must_use]
+pub fn is_compact_chrome(window_width: f32) -> bool {
+    window_width.is_finite() && window_width <= COMPACT_CHROME_WIDTH_PX
+}
+
+/// Constructs an opaque GPUI [`Hsla`] color from 8-bit sRGB channels.
+#[must_use]
+pub fn srgb(r: u8, g: u8, b: u8) -> Hsla {
+    Hsla::from(Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    })
+}
+
+/// Calm elevated tonal fill (`#202124`) used for `WorkspaceColor::Default` sidebar cards.
+#[must_use]
+pub fn default_workspace_card_surface() -> Hsla {
+    srgb(0x20, 0x21, 0x24)
+}
+
+/// Subtle single-side structural hairline (`#f2f5ef` @ 8%) used on chrome region seams.
+#[must_use]
+pub fn chrome_hairline(theme: &TermothTheme) -> Hsla {
+    theme.colors.papel.alpha(0.08)
+}
+
+/// Crisp translucent hairline (`#f2f5ef` @ 10%) framing opaque elevated overlay surfaces.
+#[must_use]
+pub fn overlay_hairline(theme: &TermothTheme) -> Hsla {
+    theme.colors.papel.alpha(0.10)
+}
+
+/// Composites `overlay` at `alpha` over an opaque `base` color in linear-ish sRGB channel space
+/// so circular status-dot cutout rings match hovered tinted surfaces with zero halo.
+#[must_use]
+pub fn blend_hsla(base: Hsla, overlay: Hsla, alpha: f32) -> Hsla {
+    let t = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let b = Rgba::from(base);
+    let o = Rgba::from(overlay);
+    let inv = 1.0 - t;
+    Hsla::from(Rgba {
+        r: b.r * inv + o.r * t,
+        g: b.g * inv + o.g * t,
+        b: b.b * inv + o.b * t,
+        a: 1.0,
+    })
+}
 
 /// Sanitized git summary safe for direct rendering inside sidebar and footer chrome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +242,7 @@ pub fn keycap_badge(theme: &TermothTheme, label: impl Into<SharedString>) -> Div
         .rounded(theme.geometry.radius_compact)
         .bg(theme.colors.noite)
         .border_1()
-        .border_color(theme.colors.linha)
+        .border_color(overlay_hairline(theme))
         .font(mono_font(weight))
         .text_size(size)
         .line_height(line_height)
@@ -534,11 +593,10 @@ pub enum RenameTarget {
 }
 
 /// Chrome surface where an active inline rename input is mounted so renaming never renders
-/// simultaneously in two places (e.g. both sidebar and titlebar).
+/// simultaneously in two places (e.g. both sidebar and split pane header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameSurface {
     Sidebar,
-    Titlebar,
     PaneHeader,
 }
 
@@ -736,6 +794,11 @@ pub fn render_inline_rename_input(
         .bg(theme.colors.noite)
         .border_1()
         .border_color(theme.colors.luz)
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(0.0), theme.colors.luz.alpha(0.22))
+                .blur_radius(px(4.0))
+                .spread_radius(px(1.0)),
+        ])
         .font(font)
         .text_size(text_size)
         .line_height(line_height)
@@ -848,7 +911,8 @@ pub fn session_glyph_with_status(
 }
 
 /// Renders a circular [`SessionBadgeKind`] icon paired with a crisp bottom-right [`CursorState`]
-/// attention dot ringed by `ring_bg` for clean separation over tinted cards and chrome bars.
+/// attention dot framed by an exact `2px` cutout ring matching `ring_bg` so the status dot
+/// separates razor-sharply from the circular badge at 2× Retina zoom without colliding with the glyph.
 #[must_use]
 pub fn session_badge_with_status(
     theme: &TermothTheme,
@@ -863,8 +927,13 @@ pub fn session_badge_with_status(
     } else {
         (size_px * 0.52).max(9.0)
     };
-    let dot_outer = if size_px >= 22.0 { 9.0 } else { 7.5 };
-    let dot_offset = -1.0;
+    let (dot_outer, dot_inner, dot_offset) = if size_px >= 22.0 {
+        // 10px outer cutout ring (`2px` on each side) around a crisp `6px` status dot, rendered
+        // via nested circles to prevent SDF anti-alias color bleed at 2× Retina scale.
+        (10.0, 6.0, -2.0)
+    } else {
+        (8.0, 4.5, -1.5)
+    };
 
     div()
         .relative()
@@ -894,10 +963,18 @@ pub fn session_badge_with_status(
                 .right(px(dot_offset))
                 .w(px(dot_outer))
                 .h(px(dot_outer))
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded(theme.geometry.radius_pill)
-                .bg(theme.cursor_color(cursor_state))
-                .border_1()
-                .border_color(ring_bg),
+                .bg(ring_bg)
+                .child(
+                    div()
+                        .w(px(dot_inner))
+                        .h(px(dot_inner))
+                        .rounded(theme.geometry.radius_pill)
+                        .bg(theme.cursor_color(cursor_state)),
+                ),
         )
 }
 
