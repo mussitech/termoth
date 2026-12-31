@@ -1070,11 +1070,66 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         );
     }
 
-    // Defense-in-depth: unexpected files inside `zsh/` or `fish-xdg/fish/vendor_conf.d/` must fail staging.
+    // Defense-in-depth: benign stray Zsh history files self-heal, while symlinks, directories,
+    // and unexpected startup files inside `zsh/` or `fish-xdg/fish/vendor_conf.d/` fail staging.
     {
         let extra_root = sandbox.path().join("extra-entry-root");
         let _ = stage_shell_integration_in(&extra_root)?;
-        let unexpected_zlogin = extra_root.join("zsh").join(".zlogin");
+        let extra_zsh = extra_root.join("zsh");
+
+        let stray_hist = extra_zsh.join(".zsh_history");
+        let stray_lock = extra_zsh.join(".zsh_history.LOCK");
+        let stray_new = extra_zsh.join(".zsh_history.new");
+        fs::write(&stray_hist, b": 1700000000:0;echo stray\n")?;
+        fs::write(&stray_lock, b"")?;
+        fs::write(&stray_new, b"")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stray_hist, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&stray_lock, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&stray_new, fs::Permissions::from_mode(0o600))?;
+        }
+        let _ = stage_shell_integration_in(&extra_root)?;
+        assert!(
+            fs::symlink_metadata(&stray_hist).is_err(),
+            "staging must self-heal benign regular .zsh_history in zsh/"
+        );
+        assert!(
+            fs::symlink_metadata(&stray_lock).is_err(),
+            "staging must self-heal benign regular .zsh_history.LOCK in zsh/"
+        );
+        assert!(
+            fs::symlink_metadata(&stray_new).is_err(),
+            "staging must self-heal benign regular .zsh_history.new in zsh/"
+        );
+
+        // Directory masquerading as `.zsh_history` must NOT be removed and must fail staging.
+        fs::create_dir(&stray_hist)?;
+        assert!(
+            stage_shell_integration_in(&extra_root).is_err(),
+            "staging must reject directory named .zsh_history in zsh/"
+        );
+        assert!(fs::symlink_metadata(&stray_hist)?.is_dir());
+        fs::remove_dir(&stray_hist)?;
+
+        // Symlinked `.zsh_history` must NOT be removed and must fail staging.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let hist_decoy = sandbox.path().join("hist-decoy");
+            fs::write(&hist_decoy, b"KEEP_ME")?;
+            symlink(&hist_decoy, &stray_hist)?;
+            assert!(
+                stage_shell_integration_in(&extra_root).is_err(),
+                "staging must reject symlinked .zsh_history in zsh/"
+            );
+            assert!(fs::symlink_metadata(&stray_hist)?.file_type().is_symlink());
+            assert_eq!(fs::read(&hist_decoy)?, b"KEEP_ME");
+            fs::remove_file(&stray_hist)?;
+        }
+
+        let unexpected_zlogin = extra_zsh.join(".zlogin");
         fs::write(&unexpected_zlogin, b"# unexpected\n")?;
         assert!(
             stage_shell_integration_in(&extra_root).is_err(),
@@ -1101,7 +1156,7 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         dir
     };
 
-    // 3. End-to-end interactive Zsh contract: preserves user ZDOTDIR + user rc files,
+    // 3. End-to-end interactive Zsh contract: preserves user ZDOTDIR + user rc files + HISTFILE,
     //    guards trailing odd `%` in PS1, emits OSC 133 A(redraw=1)/B/C/D and percent-encoded
     //    OSC 7 for space/#/ %/UTF-8 paths, and cleanly honors TERMOTH_SHELL_INTEGRATION=0.
     #[cfg(unix)]
@@ -1113,22 +1168,40 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         fs::create_dir(&user_zdot)?;
         fs::write(
             user_zdot.join(".zshenv"),
-            b"export TERMOTH_TEST_ZSHENV=env_ok\n",
+            concat!(
+                "export TERMOTH_TEST_ZSHENV=env_ok\n",
+                "if [[ -n \"${TERMOTH_TEST_SET_HISTFILE:-}\" ]]; then\n",
+                "  HISTFILE=\"$TERMOTH_TEST_SET_HISTFILE\"\n",
+                "fi\n",
+            ),
         )?;
         fs::write(
             user_zdot.join(".zshrc"),
-            b"export TERMOTH_TEST_ZSHRC=rc_ok\nPS1='TERMOTH_ZPROMPT%'\n",
+            concat!(
+                "export TERMOTH_TEST_ZSHRC=rc_ok\n",
+                "HISTSIZE=100\n",
+                "SAVEHIST=100\n",
+                "PS1='TERMOTH_ZPROMPT%'\n",
+            ),
         )?;
         let user_zdot_str = user_zdot.to_string_lossy().into_owned();
+        let custom_hist_str = user_zdot
+            .join("custom.zsh_history")
+            .to_string_lossy()
+            .into_owned();
         let zsh_program = zsh_info.path.to_string_lossy().into_owned();
 
-        // 3a. Enabled: ZDOTDIR restored, user rc ran, OSC 133 A(redraw=1)/B/C/D & OSC 7 emitted.
+        // 3a. Enabled: ZDOTDIR & custom HISTFILE restored, user rc ran, OSC 133 & OSC 7 emitted.
         let enabled_cfg = PtyConfig {
             program: Some(zsh_program.clone()),
             cwd: Some(tricky_cwd.clone()),
             size: PtySize::new(200, 24),
             env: vec![
                 ("ZDOTDIR".to_owned(), user_zdot_str.clone()),
+                (
+                    "TERMOTH_TEST_SET_HISTFILE".to_owned(),
+                    custom_hist_str.clone(),
+                ),
                 (SHELL_INTEGRATION_ENV_KEY.to_owned(), "1".to_owned()),
             ],
             ..PtyConfig::default()
@@ -1144,10 +1217,17 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
         )?;
 
         writer.write_all(
-            b"printf 'ZSTATE=%s|%s|%s\\n' \"$ZDOTDIR\" \"$TERMOTH_TEST_ZSHENV\" \"$TERMOTH_TEST_ZSHRC\"\n",
+            b"printf 'ZSTATE=%s|%s|%s\\nZCUSTOMHIST=%s\\n' \"$ZDOTDIR\" \"$TERMOTH_TEST_ZSHENV\" \"$TERMOTH_TEST_ZSHRC\" \"$HISTFILE\"\n",
         )?;
         let expected_state = format!("ZSTATE={user_zdot_str}|env_ok|rc_ok");
         let _ = read_until_contains(&session, &mut raw, &expected_state, Duration::from_secs(10))?;
+        let expected_custom_hist = format!("ZCUSTOMHIST={custom_hist_str}");
+        let _ = read_until_contains(
+            &session,
+            &mut raw,
+            &expected_custom_hist,
+            Duration::from_secs(10),
+        )?;
         read_until_raw_contains(
             &session,
             &mut raw,
@@ -1190,7 +1270,69 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
             "Zsh OSC 7 failed to percent-encode space/#/percent/UTF-8 path bytes"
         );
 
-        // 3b. Opt-out via TERMOTH_SHELL_INTEGRATION=0: user rc runs, ZERO OSC 133 emitted.
+        // 3b. Simulate macOS `/etc/zshrc` setting `HISTFILE=$ZDOTDIR/.zsh_history` while ZDOTDIR
+        //     points at `staged.zsh_dir`: ZSH_ZSHRC must restore HISTFILE to `$user_zdot/.zsh_history`,
+        //     leak zero helper vars, and never create `.zsh_history` inside `staged.zsh_dir`.
+        let staged_hist_str = staged
+            .zsh_dir
+            .join(".zsh_history")
+            .to_string_lossy()
+            .into_owned();
+        let hist_cfg = PtyConfig {
+            program: Some(zsh_program.clone()),
+            cwd: Some(sandbox.path().to_path_buf()),
+            size: PtySize::new(200, 24),
+            env: vec![
+                (
+                    "ZDOTDIR".to_owned(),
+                    staged.zsh_dir.to_string_lossy().into_owned(),
+                ),
+                ("TERMOTH_ORIG_ZDOTDIR".to_owned(), user_zdot_str.clone()),
+                ("TERMOTH_ORIG_ZDOTDIR_SET".to_owned(), "1".to_owned()),
+                ("HISTFILE".to_owned(), staged_hist_str),
+                (SHELL_INTEGRATION_ENV_KEY.to_owned(), "0".to_owned()),
+            ],
+            ..PtyConfig::default()
+        };
+        let hist_session = PtySession::spawn(hist_cfg)?;
+        let hist_writer = hist_session.writer();
+        let mut hist_raw = Vec::new();
+        let _ = read_until_contains(
+            &hist_session,
+            &mut hist_raw,
+            "TERMOTH_ZPROMPT%",
+            Duration::from_secs(10),
+        )?;
+        hist_writer.write_all(
+            b"printf 'ZHIST=%s|%s|%s|%s\\n' \"$HISTFILE\" \"${_termoth_orig_histfile:-}\" \"${_termoth_orig_histfile_set:-}\" \"${_termoth_zsh_stage_dir:-}\"\n",
+        )?;
+        let expected_hist_state = format!("ZHIST={user_zdot_str}/.zsh_history|||");
+        let _ = read_until_contains(
+            &hist_session,
+            &mut hist_raw,
+            &expected_hist_state,
+            Duration::from_secs(10),
+        )?;
+        hist_writer.write_all(b"exit 0\n")?;
+        let hist_status = hist_session
+            .wait_timeout(Duration::from_secs(10))?
+            .ok_or("zsh histfile session did not exit within 10s")?;
+        assert!(hist_status.success());
+        let _ = hist_session.close()?;
+
+        for stray in [".zsh_history", ".zsh_history.LOCK", ".zsh_history.new"] {
+            assert!(
+                fs::symlink_metadata(staged.zsh_dir.join(stray)).is_err(),
+                "interactive Zsh must never write `{stray}` inside staged zsh_dir"
+            );
+        }
+        assert!(
+            user_zdot.join(".zsh_history").is_file(),
+            "interactive Zsh must save history to restored user ZDOTDIR/.zsh_history"
+        );
+        let _ = stage_shell_integration_in(&stage_root)?;
+
+        // 3c. Opt-out via TERMOTH_SHELL_INTEGRATION=0: user rc runs, ZERO OSC 133 emitted.
         let optout_cfg = PtyConfig {
             program: Some(zsh_program),
             cwd: Some(sandbox.path().to_path_buf()),
