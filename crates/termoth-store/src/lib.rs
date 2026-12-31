@@ -20,8 +20,8 @@
 //! - [`Store`] owns a [`termoth_redact::Redactor`] and unconditionally redacts
 //!   pane titles/cwds, command text/cwds, notification sources/titles/bodies,
 //!   approval metadata/commands/reasons, timeline events, and hook events
-//!   (over both raw and control-collapsed forms for v2 control-plane writes)
-//!   before writing to SQLite.
+//!   (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms
+//!   for v2 control-plane writes) before writing to SQLite.
 
 mod fs_security;
 mod migrations;

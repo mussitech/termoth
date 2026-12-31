@@ -48,9 +48,10 @@ const MAX_TEXT_BYTES: usize = 8 * 1024;
 impl Store {
     /// Persists a new pending compare-and-swap approval record after redacting all text fields.
     ///
-    /// Every text field is redacted over both raw and control-collapsed forms before UTF-8
-    /// truncation and SQLite binding. Duplicate `approval_id` inserts fail without overwriting
-    /// existing approval rows.
+    /// Every text field is redacted over raw, pre-cleaned, boundary-normalized, and
+    /// control-collapsed forms before UTF-8 truncation and SQLite binding. `approval_id` must
+    /// strictly increase beyond the persisted `approval_watermark` so duplicate or previously
+    /// evicted approval IDs cannot be replayed, and `deadline_ms` must be `>= created_at_ms`.
     pub fn record_approval(&self, record: &NewApprovalRecord) -> Result<(), StoreError> {
         let approval_id = u64_to_i64(
             record.approval_id,
@@ -68,6 +69,11 @@ impl Store {
             record.deadline_ms,
             "approval deadline_ms exceeds SQLite integer range",
         )?;
+        if deadline_ms < created_at_ms {
+            return Err(StoreError::InvalidArgument(
+                "approval deadline_ms must not precede created_at_ms",
+            ));
+        }
 
         let agent_kind = redact_text(&self.redactor, &record.agent_kind, MAX_TAG_BYTES, true);
         require_non_empty(&agent_kind, "approval agent_kind must not be empty")?;
@@ -82,26 +88,66 @@ impl Store {
         );
         let reason = redact_text(&self.redactor, &record.reason, MAX_TEXT_BYTES, false);
 
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO approvals (
-                 approval_id, pane_id, agent_kind, hook_event, summary, redacted_command,
-                 payload_sha256, risk_level, reason, outcome, resolution_reason,
-                 created_at_ms, deadline_ms, resolved_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11, NULL)",
-        )?;
-        stmt.execute(params![
-            approval_id,
-            pane_id,
-            agent_kind,
-            hook_event,
-            summary,
-            redacted_command,
-            record.payload_sha256.as_slice(),
-            record.risk_level.as_str(),
-            reason,
-            created_at_ms,
-            deadline_ms,
-        ])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let max_seen_id: i64 = {
+            let mut watermark_stmt =
+                tx.prepare_cached("SELECT max_seen_id FROM approval_watermark WHERE id = 1")?;
+            watermark_stmt
+                .query_row([], |row| row.get(0))
+                .optional()?
+                .ok_or_else(|| StoreError::InvalidRowData {
+                    table: "approval_watermark",
+                    column: "max_seen_id",
+                    detail: "missing approval watermark row".to_owned(),
+                })?
+        };
+        if max_seen_id < 0 {
+            return Err(StoreError::InvalidRowData {
+                table: "approval_watermark",
+                column: "max_seen_id",
+                detail: "negative approval watermark value".to_owned(),
+            });
+        }
+        if approval_id <= max_seen_id {
+            return Err(StoreError::InvalidArgument(
+                "approval_id must strictly exceed previously seen approval IDs",
+            ));
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO approvals (
+                     approval_id, pane_id, agent_kind, hook_event, summary, redacted_command,
+                     payload_sha256, risk_level, reason, outcome, resolution_reason,
+                     created_at_ms, deadline_ms, resolved_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11, NULL)",
+            )?;
+            stmt.execute(params![
+                approval_id,
+                pane_id,
+                agent_kind,
+                hook_event,
+                summary,
+                redacted_command,
+                record.payload_sha256.as_slice(),
+                record.risk_level.as_str(),
+                reason,
+                created_at_ms,
+                deadline_ms,
+            ])?;
+        }
+        {
+            let mut update_stmt =
+                tx.prepare_cached("UPDATE approval_watermark SET max_seen_id = ?1 WHERE id = 1")?;
+            let updated = update_stmt.execute(params![approval_id])?;
+            if updated != 1 {
+                return Err(StoreError::InvalidRowData {
+                    table: "approval_watermark",
+                    column: "max_seen_id",
+                    detail: "failed to advance approval watermark row".to_owned(),
+                });
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -426,8 +472,10 @@ impl Store {
     }
 }
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, invisible `Cf` format
-/// characters, variation selectors, tag characters, and Unicode line/paragraph
+/// Returns `true` for Unicode `Default_Ignorable_Code_Point` characters, Bidi
+/// overrides/isolates/marks, invisible `Cf` format characters, Hangul/Halfwidth
+/// fillers, Khmer inherent vowels, variation selectors, Mongolian FVS, tag
+/// characters, unassigned default-ignorables, and Unicode line/paragraph
 /// separators that could split or spoof tokens.
 const fn is_unsafe_unicode_format_char(ch: char) -> bool {
     matches!(
@@ -440,32 +488,32 @@ const fn is_unsafe_unicode_format_char(ch: char) -> bool {
             | '\u{070F}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
             | '\u{110BD}'
             | '\u{110CD}'
             | '\u{13430}'..='\u{1343F}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+fn is_stripped_control_char(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')
 }
 
 fn is_disallowed_control_or_format(ch: char) -> bool {
     ch.is_control() || is_unsafe_unicode_format_char(ch)
-}
-
-fn needs_pre_clean(ch: char) -> bool {
-    ch == '\r'
-        || is_unsafe_unicode_format_char(ch)
-        || (ch.is_control() && !matches!(ch, '\n' | '\t'))
 }
 
 fn build_pre_cleaned(raw: &str) -> String {
@@ -476,9 +524,24 @@ fn build_pre_cleaned(raw: &str) -> String {
             if chars.peek() != Some(&'\n') {
                 out.push('\n');
             }
-        } else if !is_unsafe_unicode_format_char(ch)
-            && (!ch.is_control() || matches!(ch, '\n' | '\t'))
-        {
+        } else if !is_unsafe_unicode_format_char(ch) && !is_stripped_control_char(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn build_boundary_normalized(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+            }
+        } else if is_stripped_control_char(ch) {
+            out.push(' ');
+        } else if !is_unsafe_unicode_format_char(ch) {
             out.push(ch);
         }
     }
@@ -494,9 +557,7 @@ fn build_raw_to_pre_offsets(raw: &str) -> Vec<usize> {
         let raw_end = raw_start + ch_len;
         let emitted = if ch == '\r' {
             usize::from(chars.peek().is_none_or(|&(_, next)| next != '\n'))
-        } else if !is_unsafe_unicode_format_char(ch)
-            && (!ch.is_control() || matches!(ch, '\n' | '\t'))
-        {
+        } else if !is_unsafe_unicode_format_char(ch) && !is_stripped_control_char(ch) {
             ch_len
         } else {
             0
@@ -506,6 +567,36 @@ fn build_raw_to_pre_offsets(raw: &str) -> Vec<usize> {
         }
         pre_pos += emitted;
         if let Some(end_slot) = map.get_mut(raw_end) {
+            *end_slot = pre_pos;
+        }
+    }
+    map
+}
+
+fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
+    let mut map = vec![0usize; boundary_len + 1];
+    let mut boundary_pos = 0usize;
+    let mut pre_pos = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let (boundary_emitted, pre_emitted) = if ch == '\r' {
+            let emitted = usize::from(chars.peek() != Some(&'\n'));
+            (emitted, emitted)
+        } else if is_stripped_control_char(ch) {
+            (1, 0)
+        } else if is_unsafe_unicode_format_char(ch) {
+            (0, 0)
+        } else {
+            let ch_len = ch.len_utf8();
+            (ch_len, ch_len)
+        };
+        let boundary_end = boundary_pos + boundary_emitted;
+        if let Some(slice) = map.get_mut(boundary_pos..boundary_end) {
+            slice.fill(pre_pos);
+        }
+        boundary_pos = boundary_end;
+        pre_pos += pre_emitted;
+        if let Some(end_slot) = map.get_mut(boundary_pos) {
             *end_slot = pre_pos;
         }
     }
@@ -561,8 +652,45 @@ fn push_direct_findings(
 ) {
     let max_pre = pre_cleaned.len();
     for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
         let start = pre_cleaned.floor_char_boundary(finding.byte_range.start.min(max_pre));
         let end = pre_cleaned.ceil_char_boundary(finding.byte_range.end.min(max_pre));
+        if start < end {
+            intervals.push((start, end, finding.kind));
+        }
+    }
+}
+
+fn push_mapped_findings(
+    source: &str,
+    pre_cleaned: &str,
+    source_to_pre: &[usize],
+    findings: Vec<RedactionFinding>,
+    intervals: &mut Vec<(usize, usize, String)>,
+) {
+    let max_pre = pre_cleaned.len();
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let src_start = source.floor_char_boundary(finding.byte_range.start.min(source.len()));
+        let src_end = source.ceil_char_boundary(finding.byte_range.end.min(source.len()));
+        let start = pre_cleaned.floor_char_boundary(
+            source_to_pre
+                .get(src_start)
+                .copied()
+                .unwrap_or(0)
+                .min(max_pre),
+        );
+        let end = pre_cleaned.ceil_char_boundary(
+            source_to_pre
+                .get(src_end)
+                .copied()
+                .unwrap_or(max_pre)
+                .min(max_pre),
+        );
         if start < end {
             intervals.push((start, end, finding.kind));
         }
@@ -583,24 +711,44 @@ fn finalize_clean_text(
     truncate_utf8(&out, max_bytes).to_owned()
 }
 
-/// Redacts secrets across raw, pre-cleaned (control/`Cf`/variation-selector stripped and
-/// `\r\n`/bare `\r` normalized to `\n`), and control-collapsed forms so neither word-boundary
-/// breaking via control chars nor split-character evasion can leak secrets, then truncates
-/// cleanly on a UTF-8 char boundary to at most `max_bytes` AFTER redaction.
+/// Redacts secrets across raw, pre-cleaned (control/`Default_Ignorable`/variation-selector
+/// stripped and `\r\n`/bare `\r` normalized to `\n`), boundary-normalized (stripped control
+/// chars replaced with spaces while stripping invisible format chars), and control-collapsed
+/// forms so neither word-boundary breaking via control chars nor split-character evasion can
+/// leak secrets, then truncates cleanly on a UTF-8 char boundary to at most `max_bytes`
+/// AFTER redaction.
 fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bool) -> String {
     let report_raw = redactor.redact_with_report(raw);
 
-    let (pre_cleaned, pre_cleaned_changed): (Cow<'_, str>, bool) =
-        if raw.chars().any(needs_pre_clean) {
-            (Cow::Owned(build_pre_cleaned(raw)), true)
-        } else {
-            (Cow::Borrowed(raw), false)
-        };
+    let mut has_pre_clean = false;
+    let mut has_stripped_control = false;
+    for ch in raw.chars() {
+        if is_stripped_control_char(ch) {
+            has_pre_clean = true;
+            has_stripped_control = true;
+            break;
+        }
+        if ch == '\r' || is_unsafe_unicode_format_char(ch) {
+            has_pre_clean = true;
+        }
+    }
 
-    let report_pre_findings = if pre_cleaned_changed {
+    let pre_cleaned: Cow<'_, str> = if has_pre_clean {
+        Cow::Owned(build_pre_cleaned(raw))
+    } else {
+        Cow::Borrowed(raw)
+    };
+
+    let report_pre_findings = if has_pre_clean {
         redactor.redact_with_report(&pre_cleaned).findings
     } else {
         Vec::new()
+    };
+
+    let boundary_normalized = has_stripped_control.then(|| build_boundary_normalized(raw));
+    let report_boundary_findings = match boundary_normalized.as_deref() {
+        Some(view) => redactor.redact_with_report(view).findings,
+        None => Vec::new(),
     };
 
     let has_collapsed_controls = pre_cleaned.chars().any(is_disallowed_control_or_format);
@@ -616,8 +764,10 @@ fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bo
     };
     let report_collapsed = redactor.redact_collapsed_with_report(&collapsed);
 
-    let total_findings =
-        report_raw.findings.len() + report_pre_findings.len() + report_collapsed.findings.len();
+    let total_findings = report_raw.findings.len()
+        + report_pre_findings.len()
+        + report_boundary_findings.len()
+        + report_collapsed.findings.len();
     if total_findings == 0 {
         return finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls);
     }
@@ -626,27 +776,34 @@ fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bo
     let mut intervals: Vec<(usize, usize, String)> = Vec::with_capacity(total_findings);
 
     if !report_raw.findings.is_empty() {
-        if pre_cleaned_changed {
+        if has_pre_clean {
             let raw_to_pre = build_raw_to_pre_offsets(raw);
-            for finding in report_raw.findings {
-                let raw_start = raw.floor_char_boundary(finding.byte_range.start.min(raw.len()));
-                let raw_end = raw.ceil_char_boundary(finding.byte_range.end.min(raw.len()));
-                let start = raw_to_pre.get(raw_start).copied().unwrap_or(0).min(max_pre);
-                let end = raw_to_pre
-                    .get(raw_end)
-                    .copied()
-                    .unwrap_or(max_pre)
-                    .min(max_pre);
-                if start < end {
-                    intervals.push((start, end, finding.kind));
-                }
-            }
+            push_mapped_findings(
+                raw,
+                &pre_cleaned,
+                &raw_to_pre,
+                report_raw.findings,
+                &mut intervals,
+            );
         } else {
             push_direct_findings(&pre_cleaned, report_raw.findings, &mut intervals);
         }
     }
 
     push_direct_findings(&pre_cleaned, report_pre_findings, &mut intervals);
+
+    if !report_boundary_findings.is_empty()
+        && let Some(view) = boundary_normalized.as_deref()
+    {
+        let boundary_to_pre = build_boundary_to_pre_offsets(raw, view.len());
+        push_mapped_findings(
+            view,
+            &pre_cleaned,
+            &boundary_to_pre,
+            report_boundary_findings,
+            &mut intervals,
+        );
+    }
 
     if !report_collapsed.findings.is_empty() {
         if collapsed.len() == pre_cleaned.len() {
@@ -655,6 +812,9 @@ fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bo
             let (collapsed_to_pre_start, collapsed_to_pre_end) =
                 build_collapsed_to_pre_maps(&pre_cleaned, collapsed.len());
             for finding in report_collapsed.findings {
+                if finding.byte_range.is_empty() {
+                    continue;
+                }
                 let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
                     continue;
                 };

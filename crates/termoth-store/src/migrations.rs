@@ -94,8 +94,17 @@ CREATE TABLE IF NOT EXISTS approvals (
     resolution_reason TEXT,
     created_at_ms INTEGER NOT NULL,
     deadline_ms INTEGER NOT NULL,
-    resolved_at_ms INTEGER
+    resolved_at_ms INTEGER,
+    CHECK((outcome IS NULL) = (resolved_at_ms IS NULL)),
+    CHECK(deadline_ms >= created_at_ms)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS approval_watermark (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    max_seen_id INTEGER NOT NULL DEFAULT 0 CHECK (max_seen_id >= 0)
+) STRICT;
+
+INSERT OR IGNORE INTO approval_watermark (id, max_seen_id) VALUES (1, 0);
 
 CREATE INDEX IF NOT EXISTS idx_approvals_outcome_created
     ON approvals (outcome, created_at_ms);

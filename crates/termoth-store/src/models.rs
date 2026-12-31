@@ -37,7 +37,7 @@ impl PaneStatus {
             other => Err(StoreError::InvalidRowData {
                 table: "panes",
                 column: "status",
-                detail: format!("unrecognized pane status `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -73,7 +73,7 @@ impl NotificationSeverity {
             other => Err(StoreError::InvalidRowData {
                 table: "notifications",
                 column: "severity",
-                detail: format!("unrecognized notification severity `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -249,7 +249,7 @@ impl ApprovalRiskLevel {
             other => Err(StoreError::InvalidRowData {
                 table: "approvals",
                 column: "risk_level",
-                detail: format!("unrecognized approval risk level `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -285,7 +285,7 @@ impl ApprovalOutcome {
             other => Err(StoreError::InvalidRowData {
                 table: "approvals",
                 column: "outcome",
-                detail: format!("unrecognized approval outcome `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -330,7 +330,7 @@ impl TimelineActor {
             other => Err(StoreError::InvalidRowData {
                 table: "timeline_events",
                 column: "actor",
-                detail: format!("unrecognized timeline actor `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -360,7 +360,7 @@ impl TimelineDiffOrigin {
             other => Err(StoreError::InvalidRowData {
                 table: "timeline_events",
                 column: "diff_origin",
-                detail: format!("unrecognized timeline diff origin `{other}`"),
+                detail: format!("unrecognized enum value ({} bytes)", other.len()),
             }),
         }
     }
@@ -369,9 +369,10 @@ impl TimelineDiffOrigin {
 /// Unredacted input for persisting a pending compare-and-swap approval request.
 ///
 /// [`crate::Store::record_approval`] unconditionally redacts all free-form text
-/// fields (over both raw and control-collapsed forms) before UTF-8 truncation and
-/// SQLite binding. Free-form text and `payload_sha256` bytes are omitted from
-/// [`fmt::Debug`] output so structured logs never leak secrets or digests.
+/// fields (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms)
+/// before UTF-8 truncation and SQLite binding. Free-form text and `payload_sha256`
+/// bytes are omitted from [`fmt::Debug`] output so structured logs never leak
+/// secrets or digests.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewApprovalRecord {
     pub approval_id: u64,

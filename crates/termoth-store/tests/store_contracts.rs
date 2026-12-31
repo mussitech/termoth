@@ -846,6 +846,32 @@ fn approval_cas_enforces_digest_matching_and_single_resolution() -> Result<(), B
         "CHECK(length(payload_sha256) = 32) must reject non-32-byte digests"
     );
 
+    let half_resolved_err = raw_conn.execute(
+        "INSERT INTO approvals (
+             approval_id, pane_id, agent_kind, hook_event, summary, redacted_command,
+             payload_sha256, risk_level, reason, outcome, resolution_reason,
+             created_at_ms, deadline_ms, resolved_at_ms
+         ) VALUES (100, NULL, 'claude', 'PreToolUse', 'bad', 'cmd', ?1, 'normal', 'r', 'approved', NULL, 1, 2, NULL)",
+        params![expected_digest.as_slice()],
+    );
+    assert!(
+        half_resolved_err.is_err(),
+        "CHECK((outcome IS NULL) = (resolved_at_ms IS NULL)) must reject half-resolved rows"
+    );
+
+    let bad_deadline_err = raw_conn.execute(
+        "INSERT INTO approvals (
+             approval_id, pane_id, agent_kind, hook_event, summary, redacted_command,
+             payload_sha256, risk_level, reason, outcome, resolution_reason,
+             created_at_ms, deadline_ms, resolved_at_ms
+         ) VALUES (101, NULL, 'claude', 'PreToolUse', 'bad', 'cmd', ?1, 'normal', 'r', NULL, NULL, 10, 5, NULL)",
+        params![expected_digest.as_slice()],
+    );
+    assert!(
+        bad_deadline_err.is_err(),
+        "CHECK(deadline_ms >= created_at_ms) must reject inverted deadlines"
+    );
+
     Ok(())
 }
 
@@ -1192,6 +1218,19 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
     let aws_cf_raw = format!("{aws_left}\u{206A}{aws_right}");
     let aws_vs_raw = format!("{aws_left}\u{FE0F}{aws_right}");
     let aws_cr_raw = format!("status ok\r{aws_left}\r{aws_right}");
+    let default_ignorable_chars = [
+        '\u{3164}', '\u{115F}', '\u{17B4}', '\u{180B}', '\u{2065}', '\u{FFA0}',
+    ];
+    let default_ignorable_splits: Vec<String> = default_ignorable_chars
+        .into_iter()
+        .map(|ch| format!("{aws_left}{ch}{aws_right}"))
+        .collect();
+    let pem_line1 = "MIIEtruncatedbase64secret0123456789==";
+    let pem_line2 = "MIIEtruncatedsecondline9876543210==";
+    let bare_cr_pem = format!(
+        "{} PRIVATE KEY-----\r{pem_line1}\r{pem_line2}",
+        "-----BEGIN EC"
+    );
     let vault_secret = ["VAULT_", "ABCDEF123456"].concat();
     let expected_vault_tag = format!(
         "[REDACTED:custom_vault:{}]",
@@ -1199,6 +1238,7 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
     );
     let nul_vault_raw = format!("prefix\x00{vault_secret}\x00suffix");
     let utf8_nul_vault_raw = format!("café\x00{vault_secret}\x00日本語");
+    let combined_nul_zw_vault_raw = "prefix\x00VA\u{200B}ULT_ABCDEF123456\x00suffix".to_owned();
 
     {
         let store = Store::open_with_redactor(&db_path, custom_redactor)?;
@@ -1209,7 +1249,8 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             kind: "evasion_check".to_owned(),
             title: format!("check {aws_cf_raw} and {nul_vault_raw}"),
             body: format!(
-                "{aws_cf_raw} | {aws_vs_raw} | {aws_cr_raw} | {nul_vault_raw} | {utf8_nul_vault_raw}"
+                "{aws_cf_raw} | {aws_vs_raw} | {aws_cr_raw} | {} | {nul_vault_raw} | {utf8_nul_vault_raw}\n{bare_cr_pem}",
+                default_ignorable_splits.join(" | "),
             ),
             diff_origin: None,
             diff_path: None,
@@ -1217,10 +1258,24 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
             diff_deletions: 0,
             timestamp_ms: 1_000,
         })?);
+        assert!(store.insert_timeline_event(&NewTimelineEventRecord {
+            event_id: "evt-evasion-2".to_owned(),
+            pane_id: Some(7),
+            actor: TimelineActor::Hook,
+            kind: "evasion_check".to_owned(),
+            title: combined_nul_zw_vault_raw.clone(),
+            body: combined_nul_zw_vault_raw,
+            diff_origin: None,
+            diff_path: None,
+            diff_additions: 0,
+            diff_deletions: 0,
+            timestamp_ms: 1_001,
+        })?);
 
         let events = store.list_timeline_events(Some(7), 10)?;
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         let saved = &events[0];
+        let saved_combined = &events[1];
 
         assert!(saved.title.contains("[REDACTED:aws_key:"));
         assert!(
@@ -1229,6 +1284,7 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
                 .contains(&format!("prefix{expected_vault_tag}suffix"))
         );
         assert!(saved.body.contains("[REDACTED:aws_key:"));
+        assert!(saved.body.contains("[REDACTED:pem_private_key:"));
         assert!(
             saved
                 .body
@@ -1243,24 +1299,53 @@ fn v2_unicode_format_cr_and_control_boundary_evasion_redaction() -> Result<(), B
         assert!(!saved.body.contains('\x00'));
         assert!(!saved.body.contains('\u{206A}'));
         assert!(!saved.body.contains('\u{FE0F}'));
+        for ch in default_ignorable_chars {
+            assert!(!saved.body.contains(ch));
+        }
 
-        for forbidden in [aws_left.as_str(), aws_right, vault_secret.as_str()] {
+        let expected_combined = format!("prefix{expected_vault_tag}suffix");
+        assert_eq!(saved_combined.title, expected_combined);
+        assert_eq!(saved_combined.body, expected_combined);
+
+        for forbidden in [
+            aws_left.as_str(),
+            aws_right,
+            vault_secret.as_str(),
+            "BEGIN EC",
+            pem_line1,
+            pem_line2,
+        ] {
             assert!(!saved.title.contains(forbidden));
             assert!(!saved.body.contains(forbidden));
+            assert!(!saved_combined.title.contains(forbidden));
+            assert!(!saved_combined.body.contains(forbidden));
         }
     }
 
     let raw_conn = Connection::open(&db_path)?;
-    let (stored_title, stored_body): (String, String) = raw_conn.query_row(
-        "SELECT title, body FROM timeline_events WHERE event_id = 'evt-evasion-1'",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    for forbidden in [aws_left.as_str(), aws_right, vault_secret.as_str()] {
-        assert!(!stored_title.contains(forbidden));
-        assert!(!stored_body.contains(forbidden));
+    let mut stmt =
+        raw_conn.prepare("SELECT title, body FROM timeline_events ORDER BY timestamp_ms ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut count = 0usize;
+    for row in rows {
+        let (stored_title, stored_body) = row?;
+        count += 1;
+        for forbidden in [
+            aws_left.as_str(),
+            aws_right,
+            vault_secret.as_str(),
+            "BEGIN EC",
+            pem_line1,
+            pem_line2,
+        ] {
+            assert!(!stored_title.contains(forbidden));
+            assert!(!stored_body.contains(forbidden));
+        }
+        assert!(!stored_body.contains('\r'));
     }
-    assert!(!stored_body.contains('\r'));
+    assert_eq!(count, 2);
 
     Ok(())
 }
@@ -1339,6 +1424,64 @@ fn prune_resolved_approvals_removes_oldest_resolved_and_preserves_pending()
         .map(|row| row.approval_id)
         .collect();
     assert_eq!(pending_ids_zero, [1, 2]);
+
+    // Replaying an evicted approval_id (or any ID <= watermark) MUST fail fail-closed.
+    for replayed_id in [0u64, 2, 10, 13] {
+        let replay_err = store.record_approval(&NewApprovalRecord {
+            approval_id: replayed_id,
+            pane_id: Some(1),
+            agent_kind: "codex".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: format!("replayed {replayed_id}"),
+            redacted_command: "rm -rf /tmp/replay".to_owned(),
+            payload_sha256: [0x99u8; 32],
+            risk_level: ApprovalRiskLevel::Critical,
+            reason: "replay attempt".to_owned(),
+            created_at_ms: 4_000,
+            deadline_ms: 64_000,
+        });
+        assert!(
+            matches!(replay_err, Err(StoreError::InvalidArgument(_))),
+            "replaying approval_id {replayed_id} must be rejected: {replay_err:?}"
+        );
+    }
+    assert!(store.get_approval(10)?.is_none());
+    assert!(store.get_approval(13)?.is_none());
+
+    // Inverted deadline_ms < created_at_ms must be rejected without advancing the watermark.
+    let bad_deadline_err = store.record_approval(&NewApprovalRecord {
+        approval_id: 14,
+        pane_id: Some(1),
+        agent_kind: "codex".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: "inverted deadline".to_owned(),
+        redacted_command: "git status".to_owned(),
+        payload_sha256: digest,
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "invalid window".to_owned(),
+        created_at_ms: 5_000,
+        deadline_ms: 4_999,
+    });
+    assert!(matches!(
+        bad_deadline_err,
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    // Strictly newer approval_id with valid deadline_ms >= created_at_ms still succeeds.
+    store.record_approval(&NewApprovalRecord {
+        approval_id: 14,
+        pane_id: Some(1),
+        agent_kind: "codex".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: "fresh approval".to_owned(),
+        redacted_command: "git status".to_owned(),
+        payload_sha256: digest,
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "fresh".to_owned(),
+        created_at_ms: 5_000,
+        deadline_ms: 5_000,
+    })?;
+    assert!(store.get_approval(14)?.is_some());
 
     Ok(())
 }
