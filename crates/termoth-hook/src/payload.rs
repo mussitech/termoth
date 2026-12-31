@@ -10,7 +10,8 @@ use termoth_protocol::{
     MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
 };
 use termoth_redact::{
-    RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel, sha256_prefix4,
+    RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel,
+    is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
@@ -218,11 +219,11 @@ impl ExtractedCommand {
     /// runs as defense-in-depth.
     fn format_redacted_display(&self, redactor: &Redactor) -> String {
         match self {
-            Self::ShellString(s) => redactor.redact(s).into_owned(),
+            Self::ShellString(s) => redactor.redact_and_sanitize(s, false, usize::MAX),
             Self::Argv(args) => {
                 let redacted_args = redact_argv_cross_arg(args, redactor);
                 let formatted = format_posix_argv(&redacted_args);
-                redactor.redact(&formatted).into_owned()
+                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
             }
         }
     }
@@ -320,21 +321,7 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     input.get(..end).unwrap_or_default().to_owned()
 }
 
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-    )
-}
-
-/// Sanitizes text into a clean single line free of C0/C1 control characters, Unicode BiDi format
-/// characters, and escape sequences.
-#[must_use]
-pub(crate) fn sanitize_single_line(input: &str) -> String {
+fn collapse_single_line_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last_was_space = false;
 
@@ -344,10 +331,7 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
                 out.push(' ');
                 last_was_space = true;
             }
-        } else if ch.is_control() || is_bidi_format_char(ch) {
-            out.push('?');
-            last_was_space = false;
-        } else {
+        } else if !is_unsafe_invisible_or_control(ch) {
             out.push(ch);
             last_was_space = false;
         }
@@ -359,25 +343,12 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-/// Sanitizes a command preview while preserving `\n` and `\t` for multiline commands, replacing
-/// escape sequences, C0/C1 control characters, and Unicode BiDi format characters with `?`.
-fn sanitize_command_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| {
-            if ch == '\n' || ch == '\t' {
-                ch
-            } else if ch == '\r' {
-                ' '
-            } else if ch.is_control() || is_bidi_format_char(ch) {
-                '?'
-            } else {
-                ch
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+/// Sanitizes text into a clean single line free of ANSI escape sequences, C0/C1 control
+/// characters, and Unicode BiDi/invisible format characters.
+#[must_use]
+pub(crate) fn sanitize_single_line(input: &str) -> String {
+    let stripped = strip_terminal_escapes_and_invisibles(input, true);
+    collapse_single_line_whitespace(&stripped)
 }
 
 /// Redacts, single-line sanitizes, and UTF-8 truncates text AFTER redaction so secrets spanning a
@@ -388,69 +359,62 @@ pub(crate) fn redact_sanitize_and_bound_line(
     redactor: &Redactor,
     max_bytes: usize,
 ) -> String {
-    let redacted = redactor.redact(input);
-    let sanitized = sanitize_single_line(redacted.as_ref());
+    let redacted = redactor.redact_and_sanitize(input, true, usize::MAX);
+    let sanitized = collapse_single_line_whitespace(&redacted);
     truncate_utf8_bytes(&sanitized, max_bytes)
+}
+
+fn escape_non_marker_closing_brackets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut next_close = input.find(']');
+    while let Some(rest) = input.get(cursor..) {
+        if let Some(close_idx) = next_close
+            && close_idx < cursor
+        {
+            next_close = rest.find(']').map(|rel| cursor + rel);
+        }
+        if rest.starts_with("[REDACTED:")
+            && let Some(close_idx) = next_close
+        {
+            let end = close_idx + 1;
+            if let Some(candidate) = input.get(cursor..end)
+                && termoth_redact::is_redaction_marker(candidate)
+            {
+                out.push_str(candidate);
+                cursor = end;
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == ']' {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+        cursor += ch.len_utf8();
+    }
+    out
 }
 
 /// Redacts secrets in a target path and sanitizes it for single-line embedding inside a
 /// `[target: ...]` prefix, replacing unredacted `]` characters so untrusted paths cannot break out
 /// of or visually spoof the prefix while preserving emitted `[REDACTED:...]` tags.
 fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String {
-    let report = redactor.redact_with_report(path);
-    if report.findings.is_empty() {
-        return sanitize_single_line(path).replace(']', "?");
+    let (redacted, count) = redactor.redact_and_sanitize_with_count(path, true, usize::MAX);
+    let sanitized = collapse_single_line_whitespace(&redacted);
+    if count == 0 {
+        sanitized.replace(']', "?")
+    } else {
+        escape_non_marker_closing_brackets(&sanitized)
     }
-
-    let mut out = String::with_capacity(report.text.len());
-    let mut cursor = 0usize;
-    for finding in &report.findings {
-        if finding.byte_range.start < cursor || finding.byte_range.end > path.len() {
-            continue;
-        }
-        if let Some(plain) = path.get(cursor..finding.byte_range.start) {
-            let sanitized = sanitize_single_line(plain).replace(']', "?");
-            if !sanitized.is_empty() {
-                if !out.is_empty()
-                    && !out.ends_with(' ')
-                    && plain.chars().next().is_some_and(char::is_whitespace)
-                {
-                    out.push(' ');
-                }
-                out.push_str(&sanitized);
-                if plain.chars().last().is_some_and(char::is_whitespace) {
-                    out.push(' ');
-                }
-            } else if !plain.is_empty() && !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-        out.push_str("[REDACTED:");
-        out.push_str(&finding.kind);
-        out.push(':');
-        out.push_str(&finding.hash_prefix);
-        out.push(']');
-        cursor = finding.byte_range.end;
-    }
-    if let Some(tail) = path.get(cursor..) {
-        let sanitized = sanitize_single_line(tail).replace(']', "?");
-        if !sanitized.is_empty() {
-            if !out.is_empty()
-                && !out.ends_with(' ')
-                && tail.chars().next().is_some_and(char::is_whitespace)
-            {
-                out.push(' ');
-            }
-            out.push_str(&sanitized);
-        }
-    }
-    out.trim().to_owned()
 }
 
 fn redact_sanitize_and_bound_command(input: &str, redactor: &Redactor, max_bytes: usize) -> String {
-    let redacted = redactor.redact(input);
-    let sanitized = sanitize_command_text(redacted.as_ref());
-    truncate_utf8_bytes(&sanitized, max_bytes)
+    let redacted = redactor.redact_and_sanitize(input, false, usize::MAX);
+    truncate_utf8_bytes(redacted.trim(), max_bytes)
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -533,7 +497,7 @@ pub fn prepare_hook_action(
     let path_assessment = extracted
         .target_path
         .as_deref()
-        .map(|path| classifier.classify_path_write(path));
+        .map(|path| classify_target_path(path, classifier));
 
     let cmd_level = cmd_assessment
         .as_ref()
@@ -870,23 +834,17 @@ fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> Str
 fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String> {
     let mut redacted_args: Vec<String> = raw_args
         .iter()
-        .map(|arg| redactor.redact(arg).into_owned())
+        .map(|arg| redactor.redact_and_sanitize(arg, false, usize::MAX))
         .collect();
 
     // Redact atomic secret values whose introducing context sits in preceding argv elements
     // (such as `["Authorization:", "Bearer", "secret!value99"]` or
     // `["env", "API_KEY=", "a'mySecretPass99"]`) before joining or POSIX quoting.
     for idx in 1..redacted_args.len() {
-        let already_redacted = redacted_args
-            .get(idx)
-            .is_some_and(|arg| termoth_redact::is_redaction_marker(arg));
-        if already_redacted {
-            continue;
-        }
-        let Some(raw_arg) = raw_args.get(idx) else {
-            continue;
+        let trimmed_len = match redacted_args.get(idx) {
+            Some(arg) if !termoth_redact::is_redaction_marker(arg) => arg.trim().len(),
+            _ => continue,
         };
-        let trimmed_len = raw_arg.trim().len();
         if trimmed_len == 0 {
             continue;
         }
@@ -897,7 +855,7 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
         if let Some(kind) = probe_cross_arg_secret_kind(prev_window, trimmed_len, redactor)
             && let Some(slot) = redacted_args.get_mut(idx)
         {
-            *slot = format!("[REDACTED:{kind}:{}]", sha256_prefix4(raw_arg.as_bytes()));
+            *slot = format!("[REDACTED:{kind}:{}]", sha256_prefix4(slot.as_bytes()));
         }
     }
 
@@ -1014,8 +972,49 @@ fn classify_extracted_command(
     classifier: &RiskClassifier,
 ) -> RiskAssessment {
     match command {
-        ExtractedCommand::ShellString(s) => classifier.classify_command(s),
-        ExtractedCommand::Argv(argv) => classifier.classify_argv(argv),
+        ExtractedCommand::ShellString(s) => {
+            let raw = classifier.classify_command(s);
+            let stripped = strip_terminal_escapes_and_invisibles(s, false);
+            if stripped == *s {
+                return raw;
+            }
+            let stripped_assessment = classifier.classify_command(&stripped);
+            if stripped_assessment.level > raw.level {
+                stripped_assessment
+            } else {
+                raw
+            }
+        }
+        ExtractedCommand::Argv(argv) => {
+            let raw = classifier.classify_argv(argv);
+            let stripped_argv: Vec<String> = argv
+                .iter()
+                .map(|arg| strip_terminal_escapes_and_invisibles(arg, false))
+                .collect();
+            if stripped_argv == *argv {
+                return raw;
+            }
+            let stripped_assessment = classifier.classify_argv(&stripped_argv);
+            if stripped_assessment.level > raw.level {
+                stripped_assessment
+            } else {
+                raw
+            }
+        }
+    }
+}
+
+fn classify_target_path(path: &str, classifier: &RiskClassifier) -> RiskAssessment {
+    let raw = classifier.classify_path_write(path);
+    let stripped = strip_terminal_escapes_and_invisibles(path, false);
+    if stripped == path {
+        return raw;
+    }
+    let stripped_assessment = classifier.classify_path_write(&stripped);
+    if stripped_assessment.level > raw.level {
+        stripped_assessment
+    } else {
+        raw
     }
 }
 
@@ -1051,7 +1050,8 @@ fn build_redacted_command(
     match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
-            let safe_cmd = sanitize_command_text(redactor.redact(cmd).as_ref());
+            let safe_cmd_full = redactor.redact_and_sanitize(cmd, false, usize::MAX);
+            let safe_cmd = safe_cmd_full.trim();
             let combined = if safe_cmd.is_empty() {
                 format!("[target: {safe_path}]")
             } else {
@@ -1061,10 +1061,10 @@ fn build_redacted_command(
         }
         (Some(cmd), None) => redact_sanitize_and_bound_command(cmd, redactor, max_bytes),
         (None, Some(path)) => {
-            let safe_path = sanitize_single_line(redactor.redact(path).as_ref());
+            let safe_path = redact_sanitize_and_bound_line(path, redactor, usize::MAX);
             let combined = match extracted.tool_name.as_deref() {
                 Some(tool) => {
-                    let safe_tool = sanitize_single_line(redactor.redact(tool).as_ref());
+                    let safe_tool = redact_sanitize_and_bound_line(tool, redactor, usize::MAX);
                     format!("{safe_tool} {safe_path}")
                 }
                 None => safe_path,

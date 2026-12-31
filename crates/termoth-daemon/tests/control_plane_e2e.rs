@@ -1050,7 +1050,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
 
     let server = DaemonServer::bind(DaemonConfig::new(
         endpoint.clone(),
-        StoreConfig::Path(db_path),
+        StoreConfig::Path(db_path.clone()),
     ))
     .await?;
     let (_tx, rx) = oneshot::channel::<()>();
@@ -1216,6 +1216,176 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         .map_err(|_| "timed out awaiting CAS retry submit")???;
     assert_eq!(outcome.outcome, ApprovalOutcome::Approved);
 
+    // 2b. End-to-end `termoth-hook` -> `termothd` split-secret and escape-evasion regression:
+    //     CSI, 8-bit C1 CSI, OSC, BiDi, and NUL split secrets MUST leave zero secret halves or
+    //     escape/`?` residue across ApprovalRequest, ListPendingAsks, and SQLite `approvals`,
+    //     and CSI-obfuscated `rm -rf /` MUST escalate monotonically to Critical.
+    let hook_aws_left = ["AK", "IA0123"].concat();
+    let hook_aws_right = "456789ABCDEF";
+    let hook_full_aws = format!("{hook_aws_left}{hook_aws_right}");
+    let expected_hook_aws_tag = format!(
+        "[REDACTED:aws_key:{}]",
+        sha256_prefix4(hook_full_aws.as_bytes())
+    );
+    let hook_forbidden = [
+        hook_full_aws.as_str(),
+        hook_aws_left.as_str(),
+        hook_aws_right,
+        "[31m",
+        "[0m",
+        "31m",
+        "]0;t",
+        "0;t",
+        "\x1b",
+        "\u{009B}",
+        "\x07",
+        "\u{202E}",
+        "\u{0000}",
+        "?",
+    ];
+    let hook_cases = [
+        (
+            "csi7",
+            format!("echo {hook_aws_left}\x1b[31m{hook_aws_right}\x1b[0m"),
+            true,
+            false,
+        ),
+        (
+            "csi8",
+            format!("echo {hook_aws_left}\u{009B}31m{hook_aws_right}\u{009B}0m"),
+            true,
+            false,
+        ),
+        (
+            "osc",
+            format!("echo {hook_aws_left}\x1b]0;t\x07{hook_aws_right}"),
+            true,
+            false,
+        ),
+        (
+            "bidi",
+            format!("echo {hook_aws_left}\u{202E}{hook_aws_right}"),
+            true,
+            false,
+        ),
+        (
+            "nul",
+            format!("echo {hook_aws_left}\u{0000}{hook_aws_right}"),
+            true,
+            false,
+        ),
+        ("csi-rm", "r\x1b[31mm -rf /".to_owned(), false, true),
+    ];
+    let mut persisted_hook_cases: Vec<(&str, ApprovalId, bool, bool)> =
+        Vec::with_capacity(hook_cases.len());
+
+    for (label, cmd, expects_secret_tag, expects_critical) in hook_cases {
+        let stdin_bytes = serde_json::to_vec(&json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        }))?;
+        let digest = compute_payload_sha256(&stdin_bytes);
+
+        let hook_ep = endpoint.clone();
+        let hook_task = tokio::spawn(async move {
+            let mut opts = HookRunOptions::new(HookAgent::Claude);
+            opts.endpoint = Some(hook_ep);
+            opts.timeout_ms = 30_000;
+            execute_hook_bytes(&stdin_bytes, &opts).await
+        });
+
+        let hook_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        assert_eq!(hook_req.payload_sha256, digest, "case {label}");
+        if expects_secret_tag {
+            assert!(
+                hook_req.redacted_command.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in ApprovalRequest command: {}",
+                hook_req.redacted_command
+            );
+            assert!(
+                hook_req.summary.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in ApprovalRequest summary: {}",
+                hook_req.summary
+            );
+        }
+        if expects_critical {
+            assert_eq!(
+                hook_req.risk_level,
+                ApprovalRiskLevel::Critical,
+                "case {label} must escalate to Critical"
+            );
+            assert_eq!(hook_req.redacted_command, "rm -rf /", "case {label}");
+        }
+        for field in [
+            hook_req.summary.as_str(),
+            hook_req.redacted_command.as_str(),
+            hook_req.reason.as_str(),
+        ] {
+            for bad in hook_forbidden {
+                assert!(
+                    !field.contains(bad),
+                    "case {label} leaked {bad:?} in ApprovalRequest field: {field:?}"
+                );
+            }
+        }
+
+        let pending_asks = observer.list_pending_asks().await?;
+        let pending = pending_asks
+            .iter()
+            .find(|a| a.approval_id == Some(hook_req.approval_id))
+            .ok_or_else(|| format!("case {label}: missing approval in ListPendingAsks"))?;
+        if expects_secret_tag {
+            assert!(
+                pending.title.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in ListPendingAsks title: {}",
+                pending.title
+            );
+            assert!(
+                pending.detail.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in ListPendingAsks detail: {}",
+                pending.detail
+            );
+        }
+        if expects_critical {
+            assert_eq!(pending.priority, PendingAskPriority::P0Critical);
+            assert_eq!(pending.risk_level, ApprovalRiskLevel::Critical);
+        }
+        for field in [pending.title.as_str(), pending.detail.as_str()] {
+            for bad in hook_forbidden {
+                assert!(
+                    !field.contains(bad),
+                    "case {label} leaked {bad:?} in ListPendingAsks field: {field:?}"
+                );
+            }
+        }
+
+        let hook_ack = observer
+            .resolve_approval(
+                hook_req.approval_id,
+                digest,
+                ApprovalDecision::Approve,
+                None,
+            )
+            .await?;
+        assert!(hook_ack.applied, "case {label}");
+        let hook_stdout = tokio::time::timeout(Duration::from_secs(10), hook_task)
+            .await
+            .map_err(|_| format!("case {label}: timed out waiting for termoth-hook allow"))??;
+        let parsed: Value = serde_json::from_str(&hook_stdout)?;
+        assert_eq!(
+            parsed["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "case {label}"
+        );
+
+        persisted_hook_cases.push((
+            label,
+            hook_req.approval_id,
+            expects_secret_tag,
+            expects_critical,
+        ));
+    }
+
     // 3. EmitHookEvent with U+00AD/U+200B split secret surfaces newest-first in ListHookEvents
     //    alongside non-hook approval timeline events, fully redacted everywhere.
     observer
@@ -1264,6 +1434,41 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .map_err(|_| "timed out waiting for server shutdown")???;
+
+    let store = Store::open(&db_path)?;
+    for (label, approval_id, expects_secret_tag, expects_critical) in persisted_hook_cases {
+        let row = store
+            .get_approval(approval_id.0)?
+            .ok_or_else(|| format!("case {label}: missing persisted approval row"))?;
+        if expects_secret_tag {
+            assert!(
+                row.redacted_command.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in SQLite command: {}",
+                row.redacted_command
+            );
+            assert!(
+                row.summary.contains(&expected_hook_aws_tag),
+                "case {label} missing tag in SQLite summary: {}",
+                row.summary
+            );
+        }
+        if expects_critical {
+            assert_eq!(row.risk_level, StoreApprovalRiskLevel::Critical);
+            assert_eq!(row.redacted_command, "rm -rf /", "case {label}");
+        }
+        for field in [
+            row.summary.as_str(),
+            row.redacted_command.as_str(),
+            row.reason.as_str(),
+        ] {
+            for bad in hook_forbidden {
+                assert!(
+                    !field.contains(bad),
+                    "case {label} leaked {bad:?} in SQLite approvals field: {field:?}"
+                );
+            }
+        }
+    }
 
     Ok(())
 }

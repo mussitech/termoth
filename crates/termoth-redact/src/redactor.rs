@@ -942,7 +942,6 @@ impl Redactor {
             );
         }
 
-        let max_pre = pre_cleaned.len();
         let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
 
         if !report_raw.findings.is_empty() {
@@ -977,34 +976,13 @@ impl Redactor {
             );
         }
 
-        if !report_collapsed.findings.is_empty() {
-            if collapsed.len() == pre_cleaned.len() {
-                push_direct_findings(&pre_cleaned, report_collapsed.findings, 3, &mut intervals);
-            } else {
-                let (collapsed_to_pre_start, collapsed_to_pre_end) =
-                    build_collapsed_to_pre_maps(&pre_cleaned, collapsed.len());
-                for finding in report_collapsed.findings {
-                    if finding.byte_range.is_empty() {
-                        continue;
-                    }
-                    let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
-                        continue;
-                    };
-                    let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start)
-                    else {
-                        continue;
-                    };
-                    let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
-                        continue;
-                    };
-                    let start = pre_start.min(max_pre);
-                    let end = pre_end.min(max_pre);
-                    if start < end {
-                        intervals.push((start, end, 3, finding.kind));
-                    }
-                }
-            }
-        }
+        push_collapsed_findings(
+            &pre_cleaned,
+            collapsed.len(),
+            report_collapsed.findings,
+            3,
+            &mut intervals,
+        );
 
         if intervals.is_empty() {
             return (
@@ -1120,15 +1098,24 @@ impl Redactor {
         } else {
             Vec::new()
         };
-        let report_lf_collapsed = self.redact_collapsed_with_report(&lf_clean).findings;
+
+        let has_collapsed_controls = lf_clean.chars().any(is_unsafe_invisible_or_control);
+        let collapsed: Cow<'_, str> = if has_collapsed_controls {
+            Cow::Owned(
+                lf_clean
+                    .chars()
+                    .filter(|&ch| !is_unsafe_invisible_or_control(ch))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(lf_clean.as_ref())
+        };
+        let report_lf_collapsed = self.redact_collapsed_with_report(&collapsed).findings;
 
         let nl_view = has_synthetic_line_sep.then(|| build_pre_cleaned_view(raw));
-        let (report_nl, report_nl_collapsed) = match nl_view.as_deref() {
-            Some(view) => (
-                self.redact_with_report(view).findings,
-                self.redact_collapsed_with_report(view).findings,
-            ),
-            None => (Vec::new(), Vec::new()),
+        let report_nl = match nl_view.as_deref() {
+            Some(view) => self.redact_with_report(view).findings,
+            None => Vec::new(),
         };
 
         let boundary_view = has_stripped_control_or_escape.then(|| build_boundary_normalized(raw));
@@ -1141,7 +1128,6 @@ impl Redactor {
             + report_lf.len()
             + report_lf_collapsed.len()
             + report_nl.len()
-            + report_nl_collapsed.len()
             + report_boundary.len();
         if total_findings == 0 {
             return lf_clean;
@@ -1165,19 +1151,11 @@ impl Redactor {
             }
         }
 
-        if let Some(view) = nl_view.as_deref()
-            && (!report_nl.is_empty() || !report_nl_collapsed.is_empty())
+        if !report_nl.is_empty()
+            && let Some(view) = nl_view.as_deref()
         {
             let nl_to_lf = build_nl_to_lf_offsets(raw, view.len());
             push_mapped_findings(view, &lf_clean, &nl_to_lf, report_nl, 1, &mut intervals);
-            push_mapped_findings(
-                view,
-                &lf_clean,
-                &nl_to_lf,
-                report_nl_collapsed,
-                2,
-                &mut intervals,
-            );
         }
 
         if !report_boundary.is_empty()
@@ -1189,13 +1167,19 @@ impl Redactor {
                 &lf_clean,
                 &boundary_to_lf,
                 report_boundary,
-                3,
+                2,
                 &mut intervals,
             );
         }
 
-        push_direct_findings(&lf_clean, report_lf, 4, &mut intervals);
-        push_direct_findings(&lf_clean, report_lf_collapsed, 5, &mut intervals);
+        push_direct_findings(&lf_clean, report_lf, 3, &mut intervals);
+        push_collapsed_findings(
+            &lf_clean,
+            collapsed.len(),
+            report_lf_collapsed,
+            4,
+            &mut intervals,
+        );
 
         if intervals.is_empty() {
             return lf_clean;
@@ -1724,6 +1708,44 @@ fn push_direct_findings(
     }
 }
 
+fn push_collapsed_findings(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    if findings.is_empty() {
+        return;
+    }
+    if collapsed_len == pre_cleaned.len() {
+        push_direct_findings(pre_cleaned, findings, priority, intervals);
+        return;
+    }
+    let max_pre = pre_cleaned.len();
+    let (collapsed_to_pre_start, collapsed_to_pre_end) =
+        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len);
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
+            continue;
+        };
+        let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start) else {
+            continue;
+        };
+        let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
+            continue;
+        };
+        let start = pre_start.min(max_pre);
+        let end = pre_end.min(max_pre);
+        if start < end {
+            intervals.push((start, end, priority, finding.kind));
+        }
+    }
+}
+
 fn push_mapped_findings(
     source: &str,
     pre_cleaned: &str,
@@ -2126,6 +2148,50 @@ mod tests {
         assert_eq!(
             strip_terminal_escapes_and_invisibles(dirty, true),
             "abcd e f g hi"
+        );
+
+        // `redact_and_sanitize_preserving_lf` strips `\t`/`\n` in its collapsed pass while
+        // preserving exact literal `\n` counts across both unredacted and redacted spans.
+        let tab_split = format!("{aws_left}\t{aws_right}");
+        let tab_out = redactor.redact_and_sanitize_preserving_lf(&tab_split);
+        assert_eq!(
+            tab_out.as_ref(),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(tab_split.as_bytes())
+            )
+        );
+        assert!(!tab_out.contains(&aws_left));
+        assert!(!tab_out.contains(aws_right));
+        assert_eq!(tab_out.bytes().filter(|&b| b == b'\n').count(), 0);
+
+        let lf_secret = format!("{aws_left}\n{aws_right}");
+        let bare_lf_out = redactor.redact_and_sanitize_preserving_lf(&lf_secret);
+        assert_eq!(
+            bare_lf_out.as_ref(),
+            format!(
+                "[REDACTED:aws_key:{}]\n",
+                sha256_prefix4(lf_secret.as_bytes())
+            )
+        );
+        assert!(!bare_lf_out.contains(&aws_left));
+        assert!(!bare_lf_out.contains(aws_right));
+        assert_eq!(bare_lf_out.bytes().filter(|&b| b == b'\n').count(), 1);
+
+        let lf_multiline = format!("line1\n{lf_secret}\nline4\n");
+        let lf_multiline_out = redactor.redact_and_sanitize_preserving_lf(&lf_multiline);
+        assert_eq!(
+            lf_multiline_out.as_ref(),
+            format!(
+                "line1\n[REDACTED:aws_key:{}]\n\nline4\n",
+                sha256_prefix4(lf_secret.as_bytes())
+            )
+        );
+        assert!(!lf_multiline_out.contains(&aws_left));
+        assert!(!lf_multiline_out.contains(aws_right));
+        assert_eq!(
+            lf_multiline_out.bytes().filter(|&b| b == b'\n').count(),
+            lf_multiline.bytes().filter(|&b| b == b'\n').count()
         );
 
         // Adversarial unterminated OSC flood completes in linear time O(n).

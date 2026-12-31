@@ -841,6 +841,185 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     };
     assert_eq!(safe_git_req.risk_level, ApprovalRiskLevel::Normal);
 
+    // CSI, 8-bit C1 CSI, OSC, BiDi, and NUL split secrets MUST be fully redacted with zero
+    // secret halves or escape/`?` residue across shell-string, argv, and target-path inputs while
+    // keeping pre-redaction `payload_sha256` intact.
+    let split_left = ["AK", "IA0123"].concat();
+    let split_right = "456789ABCDEF";
+    let split_full = format!("{split_left}{split_right}");
+    let expected_split_tag = format!(
+        "[REDACTED:aws_key:{}]",
+        sha256_prefix4(split_full.as_bytes())
+    );
+    let split_variants = [
+        ("csi7", format!("{split_left}\x1b[31m{split_right}\x1b[0m")),
+        (
+            "csi8",
+            format!("{split_left}\u{009B}31m{split_right}\u{009B}0m"),
+        ),
+        ("osc", format!("{split_left}\x1b]0;t\x07{split_right}")),
+        ("bidi", format!("{split_left}\u{202E}{split_right}")),
+        ("nul", format!("{split_left}\u{0000}{split_right}")),
+    ];
+    let forbidden_escape_tokens = [
+        split_full.as_str(),
+        split_left.as_str(),
+        split_right,
+        "[31m",
+        "[0m",
+        "31m",
+        "]0;t",
+        "0;t",
+        "\x1b",
+        "\u{009B}",
+        "\x07",
+        "\u{202E}",
+        "\u{0000}",
+        "?",
+    ];
+
+    for (label, split_secret) in &split_variants {
+        for (mode, cmd_val) in [
+            ("shell", serde_json::json!(format!("echo {split_secret}"))),
+            ("argv", serde_json::json!(["echo", split_secret])),
+        ] {
+            let payload_bytes = serde_json::to_vec(&serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd_val }
+            }))?;
+            let expected_sha = compute_payload_sha256(&payload_bytes);
+            let PreparedHook::Approval { request, .. } = prepare_hook_action(
+                &payload_bytes,
+                HookAgent::Claude,
+                None,
+                Some(PaneId(12)),
+                30_000,
+                &redactor,
+                &classifier,
+            )?
+            else {
+                return Err(format!("expected PreparedHook::Approval for {label}/{mode}").into());
+            };
+            assert_eq!(request.payload_sha256, expected_sha);
+            assert!(
+                request.redacted_command.contains(&expected_split_tag),
+                "missing tag for {label}/{mode}: {}",
+                request.redacted_command
+            );
+            assert!(
+                request.summary.contains(&expected_split_tag),
+                "missing tag in summary for {label}/{mode}: {}",
+                request.summary
+            );
+            for field in [
+                request.summary.as_str(),
+                request.redacted_command.as_str(),
+                request.reason.as_str(),
+            ] {
+                for bad in forbidden_escape_tokens {
+                    assert!(
+                        !field.contains(bad),
+                        "{label}/{mode} leaked {bad:?} in {field:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Target path containing both a CSI-split secret and a literal `]` spoof redacts the secret,
+    // keeps the marker closing `]`, and escapes only the unredacted `]`.
+    let csi_target_bytes = serde_json::to_vec(&serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "echo ok",
+            "file_path": format!("dir/{split_left}\x1b[31m{split_right}\x1b[0m/f]x")
+        }
+    }))?;
+    let PreparedHook::Approval {
+        request: csi_target_req,
+        ..
+    } = prepare_hook_action(
+        &csi_target_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for CSI target_path".into());
+    };
+    assert_eq!(
+        csi_target_req.redacted_command,
+        format!("[target: dir/{expected_split_tag}/f?x] echo ok")
+    );
+
+    // Defensive risk classification escalates monotonically over ANSI/invisible-split commands
+    // (both shell strings and argv) and sensitive target paths.
+    for (label, tool_input, expected_cmd) in [
+        (
+            "csi-rm-shell",
+            serde_json::json!({ "command": "r\x1b[31mm -rf /" }),
+            Some("rm -rf /"),
+        ),
+        (
+            "zwsp-rm-shell",
+            serde_json::json!({ "command": "r\u{200B}m -rf /" }),
+            Some("rm -rf /"),
+        ),
+        (
+            "csi-rm-argv",
+            serde_json::json!({ "command": ["bash", "-lc", "r\x1b[31mm -rf /"] }),
+            Some("bash -lc 'rm -rf /'"),
+        ),
+        (
+            "csi-env-path",
+            serde_json::json!({ "file_path": "/srv/app/.\x1b[31menv" }),
+            None,
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": tool_input
+        }))?;
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            &bytes,
+            HookAgent::Claude,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err(format!("expected PreparedHook::Approval for {label}").into());
+        };
+        assert_eq!(
+            request.risk_level,
+            ApprovalRiskLevel::Critical,
+            "expected Critical for {label}"
+        );
+        if let Some(expected) = expected_cmd {
+            assert_eq!(request.redacted_command, expected, "case {label}");
+        }
+        for bad in ["\x1b", "[31m", "\u{200B}", "?"] {
+            assert!(
+                !request.redacted_command.contains(bad),
+                "{label} leaked {bad:?} in command: {}",
+                request.redacted_command
+            );
+            assert!(
+                !request.summary.contains(bad),
+                "{label} leaked {bad:?} in summary: {}",
+                request.summary
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -881,6 +1060,8 @@ fn agent_decision_json_formatter_contracts() -> Result<(), Box<dyn Error>> {
     assert!(!claude_msg.contains(&fake_aws));
     assert!(!claude_msg.contains('\n'));
     assert!(!claude_msg.contains('\x1b'));
+    assert!(!claude_msg.contains("[31m"));
+    assert!(!claude_msg.contains('?'));
     assert!(claude_msg.contains(&expected_aws_tag));
 
     // Claude PreToolUse & Agy PreToolUse: allow & deny.
