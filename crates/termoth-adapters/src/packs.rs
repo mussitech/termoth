@@ -440,7 +440,11 @@ fn unsafe_watch_path_reason(path_str: &str) -> Option<&'static str> {
             Component::CurDir | Component::Normal(_) => {}
         }
     }
-    if path_str.split(['/', '\\']).any(|segment| segment == "..") {
+    if path_str.split(['/', '\\']).any(|segment| {
+        segment
+            .strip_prefix("..")
+            .is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'.'))
+    }) {
         return Some("must not contain '..' path traversal");
     }
     None

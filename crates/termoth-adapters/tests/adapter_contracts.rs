@@ -12,14 +12,14 @@ use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
     MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
-    load_packs_from_dir, load_workflow_pack_file, parse_decisions_markdown,
+    load_packs_from_dir, load_workflow_pack_file, parse_decision_entries, parse_decisions_markdown,
     parse_work_state_markdown, parse_workflow_pack, read_decisions_file, read_work_state_file,
 };
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
     PendingAskSource, TimelineActor, TimelineDiffOrigin,
 };
-use termoth_redact::Redactor;
+use termoth_redact::{CustomRule, Redactor};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -344,12 +344,18 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
         Err(AdapterError::UnsafePath { .. })
     ));
 
-    // Watcher error conversion strips attached local filesystem paths.
+    // Watcher and SQLite error conversions strip attached local filesystem paths.
     let notify_err =
         notify::Error::path_not_found().add_path(PathBuf::from("/private-watch-dir/bus.db"));
     let watch_err = AdapterError::from(notify_err);
     assert!(!format!("{watch_err}").contains("private-watch-dir"));
     assert!(!format!("{watch_err:?}").contains("private-watch-dir"));
+
+    let sqlite_err = AdapterError::from(rusqlite::Error::InvalidPath(PathBuf::from(
+        "/private-db-dir/bus.db",
+    )));
+    assert!(!format!("{sqlite_err}").contains("private-db-dir"));
+    assert!(!format!("{sqlite_err:?}").contains("private-db-dir"));
 
     // Newer (v6) and older (v4) schema versions fail cleanly with UnsupportedSchemaVersion and zero writes.
     for (label, version) in [("v6", 6_i32), ("v4", 4_i32)] {
@@ -456,8 +462,56 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
     drop(bridge);
     drop(writer);
 
+    // >1024 departed recipients (not in sessions) must never starve live peers out of LIMIT 1024.
+    let starve_db = tmp.path().join("bus-starve.db");
+    {
+        let conn = Connection::open(&starve_db)?;
+        conn.execute_batch(MTHOP_V5_DDL)?;
+        conn.execute_batch("BEGIN")?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES ('zeta', 'acct', '/workspace', 3001, NULL, 'claude', 1767158400000, NULL)",
+            [],
+        )?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', ?1, 'stale', 1767158400000, NULL, 1, NULL, NULL)",
+        )?;
+        for idx in 0..1030_u32 {
+            stmt.execute([format!("0000-departed-{idx:04}")])?;
+        }
+        drop(stmt);
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES ('alpha', 'zeta', 'live ask', 1767158400000, NULL, 1, NULL, NULL)",
+            [],
+        )?;
+        conn.execute_batch("COMMIT")?;
+    }
+    let starve_bridge = MthopBridge::open(&starve_db)?;
+    let starve_snap = starve_bridge.snapshot(now_ms, &redactor)?;
+    let zeta = starve_snap
+        .peers
+        .iter()
+        .find(|p| p.name == "zeta")
+        .ok_or("missing zeta peer")?;
+    assert_eq!(zeta.pending_messages, 1);
+    assert_eq!(zeta.needs_reply_count, 1);
+
     #[cfg(unix)]
     {
+        // Atomic rename replacement of bus.db after open must fail closed on snapshot.
+        let replacement_db = tmp.path().join("bus-replacement.db");
+        {
+            let conn = Connection::open(&replacement_db)?;
+            conn.execute_batch(MTHOP_V5_DDL)?;
+        }
+        fs::rename(&replacement_db, &starve_db)?;
+        assert!(matches!(
+            starve_bridge.snapshot(now_ms, &redactor),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+
         let sidecar_db = tmp.path().join("bus-sidecar.db");
         {
             let conn = Connection::open(&sidecar_db)?;
@@ -481,6 +535,7 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
             Err(AdapterError::UnsafePath { .. })
         ));
     }
+    drop(starve_bridge);
 
     Ok(())
 }
@@ -621,6 +676,115 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
     assert!(!bypass_hook.command_or_input.contains(&aws_secret));
     assert!(!bypass_hook.command_or_input.contains(&zwsp_aws_clean));
     assert!(!bypass_hook.command_or_input.contains('\u{200B}'));
+
+    // Deprecated/invisible Unicode Cf characters (U+206A, U+2062), bare CR, custom `\b` rules,
+    // and truncated PEMs split across JSON content array items must all be caught cleanly.
+    let cf_aws_clean = ["AK", "IA", "2233445566778899"].concat();
+    let split_cf_aws = ["A\u{2062}K\u{206A}", "IA", "2233445566778899"].concat();
+    let cf_hook = claude.parse_hook_json(
+        &json!({
+            "hook_event_name": "Permission\u{206A}Request",
+            "tool_name": "Bash",
+            "tool_input": { "command": format!("echo {split_cf_aws}") }
+        }),
+        &redactor,
+    )?;
+    assert_eq!(cf_hook.hook_event, "PermissionRequest");
+    assert!(cf_hook.requires_approval);
+    assert!(cf_hook.command_or_input.contains("[REDACTED:aws_key:"));
+    assert!(!cf_hook.command_or_input.contains(&cf_aws_clean));
+    assert!(!cf_hook.command_or_input.contains('\u{206A}'));
+    assert!(!cf_hook.command_or_input.contains('\u{2062}'));
+
+    let split_cr_aws = ["AK\r", "IA", "0123456789ABCDEF"].concat();
+    let ec_hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
+    let cr_pem_l1 = "MIIEcrlineonebase640123456789==";
+    let cr_pem_l2 = "MIIEcrlinetwobase649876543210==";
+    let cr_line = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{
+                "type": "text",
+                "text": format!("key={split_cr_aws} pem={ec_hdr}\r{cr_pem_l1}\r{cr_pem_l2}")
+            }]
+        }
+    }))?;
+    let cr_rec = claude
+        .parse_jsonl_line(&cr_line, &redactor)
+        .ok_or("expected bare-CR Claude record")?;
+    assert!(cr_rec.summary.contains("[REDACTED:aws_key:"));
+    assert!(cr_rec.summary.contains("[REDACTED:pem_private_key:"));
+    assert!(!cr_rec.summary.contains(&aws_secret));
+    assert!(!cr_rec.summary.contains(cr_pem_l1));
+    assert!(!cr_rec.summary.contains(cr_pem_l2));
+    assert!(!cr_rec.summary.contains('\r'));
+
+    let custom_redactor =
+        Redactor::with_custom_rules([CustomRule::new("custom_vault", r"\bVAULT_[A-Z0-9]{12}\b")
+            .with_prefilter_hints(["VAULT_"])])?;
+    let vault_secret = "VAULT_ABCDEF123456";
+    let custom_line = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [{ "type": "text", "text": "prefixVA\u{200B}ULT_ABCDEF123456" }]
+        }
+    }))?;
+    let custom_rec = claude
+        .parse_jsonl_line(&custom_line, &custom_redactor)
+        .ok_or("expected custom-rule Claude record")?;
+    assert!(custom_rec.summary.contains("[REDACTED:custom_vault:"));
+    assert!(!custom_rec.summary.contains(vault_secret));
+    assert!(!custom_rec.summary.contains('\u{200B}'));
+
+    let split_pem_l1 = "MIIEarrayitemonebase640123456789==";
+    let split_pem_l2 = "MIIEarrayitemtwobase649876543210==";
+    let claude_array_pem = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": 1_767_158_400_000_u64,
+        "message": {
+            "content": [
+                { "type": "text", "text": ec_hdr },
+                { "type": "text", "text": split_pem_l1 },
+                { "type": "text", "text": split_pem_l2 }
+            ]
+        }
+    }))?;
+    let claude_array_rec = claude
+        .parse_jsonl_line(&claude_array_pem, &redactor)
+        .ok_or("expected split-PEM Claude record")?;
+    assert!(
+        claude_array_rec
+            .summary
+            .contains("[REDACTED:pem_private_key:")
+    );
+    assert!(!claude_array_rec.summary.contains(split_pem_l1));
+    assert!(!claude_array_rec.summary.contains(split_pem_l2));
+
+    let codex_array_pem = serde_json::to_string(&json!({
+        "type": "response_item",
+        "timestamp": 1_767_158_400_000_u64,
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "text": ec_hdr },
+                { "text": split_pem_l1 },
+                { "text": split_pem_l2 }
+            ]
+        }
+    }))?;
+    let codex_array_rec = CodexAdapter
+        .parse_jsonl_line(&codex_array_pem, &redactor)
+        .ok_or("expected split-PEM Codex record")?;
+    assert!(
+        codex_array_rec
+            .summary
+            .contains("[REDACTED:pem_private_key:")
+    );
+    assert!(!codex_array_rec.summary.contains(split_pem_l1));
+    assert!(!codex_array_rec.summary.contains(split_pem_l2));
 
     assert!(matches!(
         claude.parse_hook_json(
@@ -894,6 +1058,64 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
     assert!(!pipe_asks[1].title.contains(":pa"));
     assert!(!pipe_asks[1].title.contains("ss@"));
 
+    // Multi-line PEM blocks spanning markdown bullet/table rows are redacted before `.lines()`
+    // splitting while preserving exact 1-based line numbers and skipping empty checkboxes.
+    let pem_hdr = ["-----BEGIN RSA PRIVATE ", "KEY-----"].concat();
+    let pem_end = ["-----END RSA PRIVATE ", "KEY-----"].concat();
+    let pem_body_a = "MIIEmdtablebase64secret0123456789==";
+    let pem_body_b = "MIIEmdbulletbase64secret9876543210==";
+    let pem_work_md = format!(
+        "## Open Items\n\
+         - [ ]\n\
+         - [x]\n\
+         - {pem_hdr}\n\
+         - {pem_body_b}\n\
+         - {pem_end}\n\
+         - After PEM work item\n"
+    );
+    let pem_ws = parse_work_state_markdown(&pem_work_md, &redactor);
+    assert_eq!(pem_ws.open_items.len(), 2);
+    assert!(pem_ws.open_items[0].starts_with("[REDACTED:pem_private_key:"));
+    assert_eq!(pem_ws.open_items[1], "After PEM work item");
+    assert!(
+        !pem_ws
+            .open_items
+            .iter()
+            .any(|item| item.contains(pem_body_b))
+    );
+    assert!(
+        !pem_ws
+            .open_items
+            .iter()
+            .any(|item| item == "[ ]" || item == "[x]")
+    );
+
+    let pem_decisions_md = format!(
+        "| Question | Options | Recommendation |\n\
+         | --- | --- | --- |\n\
+         | {pem_hdr} | A | B |\n\
+         | {pem_body_a} | C | D |\n\
+         | {pem_end} | E | F |\n\
+         - [ ]\n\
+         | Real decision after PEM? | Yes, No | Yes |\n"
+    );
+    let pem_entries = parse_decision_entries(&pem_decisions_md, &redactor);
+    assert!(!pem_entries.iter().any(|e| {
+        e.question.contains(pem_body_a)
+            || e.options.as_deref().is_some_and(|o| o.contains(pem_body_a))
+            || e.recommendation
+                .as_deref()
+                .is_some_and(|r| r.contains(pem_body_a))
+            || e.question == "[ ]"
+    }));
+    let after_pem = pem_entries
+        .last()
+        .ok_or("expected decision entry after PEM block")?;
+    assert_eq!(after_pem.question, "Real decision after PEM?");
+    assert_eq!(after_pem.options.as_deref(), Some("Yes, No"));
+    assert_eq!(after_pem.recommendation.as_deref(), Some("Yes"));
+    assert_eq!(after_pem.line_number, 7);
+
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");
     fs::create_dir_all(&packs_dir)?;
@@ -1003,6 +1225,9 @@ path = 'docs\..\outside.md'
         r#""docs/state.md:$DATA""#,
         r#""docs/\u202Estate.md""#,
         r#""docs/\u200Bstate.md""#,
+        r#""docs/.. /state.md""#,
+        r#""docs/.. ./state.md""#,
+        r#""docs/.../state.md""#,
     ] {
         let bad_watch_toml = format!(
             "[pack]\nid = \"bad-watch\"\nname = \"Bad Watch\"\nversion = \"0.1.0\"\n\n\

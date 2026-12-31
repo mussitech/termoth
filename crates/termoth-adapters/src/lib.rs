@@ -61,14 +61,29 @@ pub enum AdapterError {
     InvalidPack { reason: String },
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("SQLite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("SQLite error: {message}")]
+    Sqlite { message: String },
     #[error("filesystem watcher error: {kind}")]
     Watch { kind: String },
     #[error("TOML parse error: {message}")]
     TomlParse { message: String },
     #[error("secret redactor error: {0}")]
     Redact(#[from] termoth_redact::RedactError),
+}
+
+impl From<rusqlite::Error> for AdapterError {
+    fn from(err: rusqlite::Error) -> Self {
+        let message = match err {
+            rusqlite::Error::InvalidPath(_) => "invalid database path".to_owned(),
+            rusqlite::Error::SqliteFailure(ffi_err, _)
+                if ffi_err.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                ffi_err.to_string()
+            }
+            other => other.to_string(),
+        };
+        Self::Sqlite { message }
+    }
 }
 
 impl From<notify::Error> for AdapterError {

@@ -379,7 +379,7 @@ fn extract_claude_content(
     if texts.is_empty() {
         return None;
     }
-    let joined = texts.join(" ");
+    let joined = texts.join("\n");
     let summary = redact_single_line(&joined, redactor, MAX_PROTOCOL_TEXT_BYTES);
     if summary.is_empty() {
         return None;
@@ -936,7 +936,7 @@ fn extract_text_from_value(val: &Value) -> Option<String> {
             }
         }
         if !parts.is_empty() {
-            return Some(parts.join(" "));
+            return Some(parts.join("\n"));
         }
     }
     None

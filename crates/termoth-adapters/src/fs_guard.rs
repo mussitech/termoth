@@ -6,24 +6,38 @@ use termoth_redact::Redactor;
 
 use crate::AdapterError;
 
-/// Returns `true` for Unicode BiDi override, embedding, isolate, and directional-mark
-/// characters (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`).
-pub(crate) fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// Returns `true` for Unicode control characters, BiDi override/isolate characters,
-/// or zero-width/invisible format (`Cf`) characters (`U+00AD`, `U+200B..=U+200D`,
-/// `U+2060`, `U+FEFF`).
+/// Unicode format (`Cf`), variation-selector, tag, and default-ignorable invisible
+/// filler characters.
 pub(crate) fn is_disallowed_control(ch: char) -> bool {
     ch.is_control()
-        || is_bidi_control(ch)
         || matches!(
             ch,
-            '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -312,18 +326,19 @@ pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or("")
 }
 
-/// Collapses whitespace into single spaces and strips control and Unicode BiDi override/isolate chars.
+/// Collapses whitespace into single spaces and strips disallowed control, BiDi, format,
+/// variation-selector, tag, and invisible filler characters.
 pub(crate) fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(256));
     let mut pending_space = false;
     for ch in input.chars() {
+        if is_disallowed_control(ch) && ch != '\n' && ch != '\t' {
+            continue;
+        }
         if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
             }
-            continue;
-        }
-        if is_disallowed_control(ch) {
             continue;
         }
         if pending_space {

@@ -1,4 +1,5 @@
 use core::fmt;
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,8 @@ pub fn parse_work_state_markdown(content: &str, redactor: &Redactor) -> WorkStat
     let mut section = WorkSection::None;
     let mut in_code_fence = false;
 
-    let lines: Vec<&str> = content.lines().collect();
+    let redacted_doc = redact_document_preserving_lines(content, redactor);
+    let lines: Vec<&str> = redacted_doc.lines().collect();
     let mut idx = 0usize;
     while idx < lines.len() {
         let Some(&raw_line) = lines.get(idx) else {
@@ -211,7 +213,8 @@ pub fn parse_decision_entries(content: &str, redactor: &Redactor) -> Vec<Decisio
     let mut entries = Vec::new();
     let mut in_code_fence = false;
 
-    let lines: Vec<&str> = content.lines().collect();
+    let redacted_doc = redact_document_preserving_lines(content, redactor);
+    let lines: Vec<&str> = redacted_doc.lines().collect();
     let mut idx = 0usize;
     while idx < lines.len() && entries.len() < MAX_PENDING_ASKS {
         let Some(&raw_line) = lines.get(idx) else {
@@ -426,6 +429,9 @@ fn extract_bullet_body(trimmed: &str, include_checked: bool) -> Option<String> {
         rest.trim()
     };
 
+    if after_marker == "[ ]" || after_marker == "[x]" || after_marker == "[X]" {
+        return None;
+    }
     if let Some(unchecked) = after_marker.strip_prefix("[ ] ") {
         let body = unchecked.trim();
         return (!body.is_empty()).then(|| body.to_owned());
@@ -442,6 +448,46 @@ fn extract_bullet_body(trimmed: &str, include_checked: bool) -> Option<String> {
     }
 
     (!after_marker.is_empty()).then(|| after_marker.to_owned())
+}
+
+/// Redacts multi-line secrets across the full markdown document before `.lines()` splitting,
+/// emitting the exact number of `\n` characters covered by each redacted span so 1-based line
+/// numbers of all subsequent entries remain accurate.
+fn redact_document_preserving_lines<'a>(content: &'a str, redactor: &Redactor) -> Cow<'a, str> {
+    let report = redactor.redact_with_report(content);
+    if report.findings.is_empty() {
+        return Cow::Borrowed(content);
+    }
+
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for finding in &report.findings {
+        let start = finding.byte_range.start;
+        let end = finding.byte_range.end;
+        if start < cursor || end > content.len() || start >= end {
+            continue;
+        }
+        let Some(span) = content.get(start..end) else {
+            continue;
+        };
+        if let Some(prefix) = content.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push_str("[REDACTED:");
+        out.push_str(&finding.kind);
+        out.push(':');
+        out.push_str(&finding.hash_prefix);
+        out.push(']');
+        let newline_count = span.bytes().filter(|&b| b == b'\n').count();
+        for _ in 0..newline_count {
+            out.push('\n');
+        }
+        cursor = end;
+    }
+    if let Some(tail) = content.get(cursor..) {
+        out.push_str(tail);
+    }
+    Cow::Owned(out)
 }
 
 fn sanitize_source_tag(raw: &str) -> String {

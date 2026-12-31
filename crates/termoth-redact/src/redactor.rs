@@ -18,6 +18,7 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
 const ENV_SECRET_TRIGGER_PATTERN: &str = r"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=";
+const TRUNCATED_PEM_PATTERN: &str = r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n)[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$|\r(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*\r)*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$))*";
 const JWT_MIN_SEG_LEN: usize = 6;
 const JWT_MIN_HEADER_LEN: usize = 3 + JWT_MIN_SEG_LEN;
 
@@ -65,10 +66,8 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     },
     BuiltinRule {
         kind: "pem_private_key",
-        pattern: r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
-        collapsed: BuiltinCollapsedKind::Regex(
-            r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
-        ),
+        pattern: TRUNCATED_PEM_PATTERN,
+        collapsed: BuiltinCollapsedKind::Regex(TRUNCATED_PEM_PATTERN),
         prefilter_hints: &[],
         collapsed_triggers: BuiltinTriggerSpec::Literals {
             patterns: &["-----BEGIN "],
@@ -565,9 +564,19 @@ impl Redactor {
             });
         }
         for (kind, pattern) in custom_collapsed {
-            let compiled = MetaBuilder::new()
-                .configure(meta_config())
-                .build(&pattern)?;
+            let stripped = strip_word_boundaries(&pattern);
+            let compiled = if !stripped.is_empty() && stripped != pattern {
+                match MetaBuilder::new().configure(meta_config()).build(&stripped) {
+                    Ok(re) => re,
+                    Err(_) => MetaBuilder::new()
+                        .configure(meta_config())
+                        .build(&pattern)?,
+                }
+            } else {
+                MetaBuilder::new()
+                    .configure(meta_config())
+                    .build(&pattern)?
+            };
             collapsed_rules.push(CompiledCollapsedRule {
                 kind,
                 strategy: CollapsedScanStrategy::Regex(compiled),
@@ -857,4 +866,170 @@ fn is_valid_kind(kind: &str) -> bool {
         && kind
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strips unescaped `\b` (and braced `\b{start}`/`\b{end}`/`\b{start-half}`/`\b{end-half}`)
+/// word-boundary assertions outside `[...]` character classes and `\Q...\E` literal quotes
+/// so custom rules still match glued/control-collapsed text in Pass 2.
+fn strip_word_boundaries(pattern: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ClassState {
+        AfterOpen,
+        AfterNegate,
+        Body,
+    }
+
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.char_indices().peekable();
+    let mut class_stack: Vec<ClassState> = Vec::new();
+    let mut in_literal_quote = false;
+
+    while let Some((_, ch)) = chars.next() {
+        if in_literal_quote {
+            out.push(ch);
+            if ch == '\\' && chars.next_if(|&(_, next)| next == 'E').is_some() {
+                out.push('E');
+                in_literal_quote = false;
+            }
+            continue;
+        }
+
+        if let Some(state) = class_stack.last_mut() {
+            match ch {
+                '\\' => {
+                    *state = ClassState::Body;
+                    out.push(ch);
+                    if let Some((_, next)) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                '^' if *state == ClassState::AfterOpen => {
+                    *state = ClassState::AfterNegate;
+                    out.push(ch);
+                }
+                ']' if *state != ClassState::Body => {
+                    *state = ClassState::Body;
+                    out.push(ch);
+                }
+                '[' => {
+                    *state = ClassState::Body;
+                    class_stack.push(ClassState::AfterOpen);
+                    out.push(ch);
+                }
+                ']' => {
+                    class_stack.pop();
+                    out.push(ch);
+                }
+                _ => {
+                    *state = ClassState::Body;
+                    out.push(ch);
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                let Some((next_idx, next)) = chars.next() else {
+                    out.push('\\');
+                    continue;
+                };
+                match next {
+                    'b' => {
+                        if let Some(rest) = pattern.get(next_idx + 1..)
+                            && let Some(suffix) = ["{start}", "{end}", "{start-half}", "{end-half}"]
+                                .into_iter()
+                                .find(|suffix| rest.starts_with(suffix))
+                        {
+                            let skip_end = next_idx + 1 + suffix.len();
+                            while chars.next_if(|&(pos, _)| pos < skip_end).is_some() {}
+                        }
+                    }
+                    'Q' => {
+                        out.push('\\');
+                        out.push('Q');
+                        in_literal_quote = true;
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+            }
+            '[' => {
+                class_stack.push(ClassState::AfterOpen);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_word_boundary_rule_redacts_collapsed_text_and_preserves_escapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            strip_word_boundaries(r"\bVAULT_[A-Z0-9]{12}\b"),
+            r"VAULT_[A-Z0-9]{12}"
+        );
+        assert_eq!(
+            strip_word_boundaries(r"\\b[\b][a-z--[\b]]\b"),
+            r"\\b[\b][a-z--[\b]]"
+        );
+        assert_eq!(
+            strip_word_boundaries(r"\[tag\b\]\Q\b[\E\b"),
+            r"\[tag\]\Q\b[\E"
+        );
+
+        let redactor = Redactor::with_custom_rules([CustomRule::new(
+            "custom_vault",
+            r"\bVAULT_[A-Z0-9]{12}\b",
+        )
+        .with_prefilter_hints(["VAULT_"])])?;
+        let secret = "VAULT_ABCDEF123456";
+        let report = redactor.redact_collapsed_with_report(&format!("prefix{secret}"));
+        assert_eq!(report.findings.len(), 1);
+        assert!(!report.text.contains(secret));
+        assert_eq!(
+            report.text.as_ref(),
+            format!(
+                "prefix[REDACTED:custom_vault:{}]",
+                sha256_prefix4(secret.as_bytes())
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_pem_with_bare_cr_redacts_all_continuation_lines_without_eating_prose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
+        let line1 = "MIIEbarecrbase64line0123456789==";
+        let line2 = "MIIEbarecrsecondline9876543210==";
+        let line3 = "MIIEbarecrthirdline0011223344==";
+
+        let eof_input = format!("{hdr}\r{line1}\r{line2}");
+        let eof_report = redactor.redact_with_report(&eof_input);
+        assert_eq!(eof_report.findings.len(), 1);
+        assert!(eof_report.text.starts_with("[REDACTED:pem_private_key:"));
+        assert!(!eof_report.text.contains(line1));
+        assert!(!eof_report.text.contains(line2));
+
+        let prose_input = format!("{hdr}\r{line1}\r{line2}\r{line3}\rNormal prose after key");
+        let prose_report = redactor.redact_with_report(&prose_input);
+        assert_eq!(prose_report.findings.len(), 1);
+        assert!(!prose_report.text.contains(line1));
+        assert!(!prose_report.text.contains(line2));
+        assert!(!prose_report.text.contains(line3));
+        assert!(prose_report.text.ends_with("Normal prose after key"));
+
+        Ok(())
+    }
 }

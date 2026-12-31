@@ -20,7 +20,7 @@ use termoth_redact::Redactor;
 use tracing::warn;
 
 #[cfg(unix)]
-use crate::fs_guard::unix_file_identity;
+use crate::fs_guard::{UnixFileIdentity, unix_file_identity};
 use crate::fs_guard::{
     open_verified_regular_file, redact_single_line, redact_text_bounded,
     validate_absolute_local_dir_path, validate_absolute_local_path, validate_real_dir_not_symlink,
@@ -101,11 +101,13 @@ impl fmt::Debug for MthopSnapshot {
 ///   `PRAGMA query_only = ON`, and `PRAGMA trusted_schema = OFF`.
 /// - Never executes migrations, `PRAGMA user_version = ...`, `PRAGMA journal_mode = ...`,
 ///   or any write against `sessions` or `messages`.
-/// - Rejects any `PRAGMA user_version != 5` with [`AdapterError::UnsupportedSchemaVersion`]
-///   without touching a single byte on disk.
+/// - Never modifies `bus.db` (SQLite WAL read-only mode may map `-shm` read-marks) and
+///   rejects any `PRAGMA user_version != 5` with [`AdapterError::UnsupportedSchemaVersion`].
 pub struct MthopBridge {
     conn: Connection,
     db_path: PathBuf,
+    #[cfg(unix)]
+    opened_identity: UnixFileIdentity,
 }
 
 impl fmt::Debug for MthopBridge {
@@ -165,6 +167,8 @@ impl MthopBridge {
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
+            #[cfg(unix)]
+            opened_identity: expected_id,
         })
     }
 
@@ -195,7 +199,15 @@ impl MthopBridge {
         F: Fn(u32) -> bool,
     {
         validate_parent_and_sidecars(&self.db_path)?;
-        let _db_meta = validate_regular_file_not_symlink(&self.db_path)?;
+        let db_meta = validate_regular_file_not_symlink(&self.db_path)?;
+        #[cfg(unix)]
+        if unix_file_identity(&db_meta) != self.opened_identity {
+            return Err(AdapterError::UnsafePath {
+                reason: "database file was replaced after opening",
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = db_meta;
 
         let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
         verify_schema_version(&self.conn)?;
@@ -325,12 +337,14 @@ where
 
 fn query_pending_counts(conn: &Connection) -> Result<HashMap<String, u32>, AdapterError> {
     let mut stmt = conn.prepare(
-        "SELECT recipient, COUNT(*) AS total \
-         FROM messages \
-         WHERE delivered_at IS NULL \
-           AND recipient NOT LIKE '% (forgotten)' \
-         GROUP BY recipient \
-         ORDER BY recipient ASC \
+        "SELECT m.recipient, COUNT(*) AS total \
+         FROM messages AS m \
+         INNER JOIN sessions AS s ON s.name = m.recipient \
+         WHERE m.delivered_at IS NULL \
+           AND LOWER(s.name) NOT LIKE '% (forgotten)' \
+           AND s.name NOT IN ('cli', 'mthop', 'all') \
+         GROUP BY m.recipient \
+         ORDER BY m.recipient ASC \
          LIMIT ?1",
     )?;
     let rows = stmt.query_map([MAX_AGGREGATE_RECIPIENT_ROWS], |row| {
@@ -351,9 +365,11 @@ fn query_open_reply_counts(conn: &Connection) -> Result<HashMap<String, u32>, Ad
     let mut stmt = conn.prepare(
         "SELECT m.recipient, COUNT(*) AS total \
          FROM messages AS m \
+         INNER JOIN sessions AS s ON s.name = m.recipient \
          WHERE m.needs_reply = 1 \
-           AND m.recipient NOT LIKE '% (forgotten)' \
-           AND m.sender NOT LIKE '% (forgotten)' \
+           AND LOWER(s.name) NOT LIKE '% (forgotten)' \
+           AND s.name NOT IN ('cli', 'mthop', 'all') \
+           AND LOWER(m.sender) NOT LIKE '% (forgotten)' \
            AND NOT EXISTS ( \
                SELECT 1 FROM messages AS r \
                WHERE r.reply_to = m.id AND r.sender = m.recipient \
@@ -386,12 +402,16 @@ fn query_peers<F>(
 where
     F: Fn(u32) -> bool,
 {
+    let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
     let mut stmt = conn.prepare(
         "SELECT name, agent, pid, listener_pid, used_at, limit_text \
          FROM sessions \
-         ORDER BY name ASC",
+         WHERE LOWER(name) NOT LIKE '% (forgotten)' \
+           AND name NOT IN ('cli', 'mthop', 'all') \
+         ORDER BY name ASC \
+         LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([limit], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
