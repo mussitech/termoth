@@ -186,10 +186,46 @@ impl fmt::Debug for PreparedHook {
     }
 }
 
-/// Extracted command preserving structured `argv` when supplied as a JSON array.
-struct ExtractedCommand {
-    display: String,
-    argv: Option<Vec<String>>,
+/// Extracted command preserving raw `argv` elements when supplied as a JSON array.
+enum ExtractedCommand {
+    ShellString(String),
+    Argv(Vec<String>),
+}
+
+impl ExtractedCommand {
+    fn raw_byte_len(&self) -> usize {
+        match self {
+            Self::ShellString(s) => s.len(),
+            Self::Argv(args) => args.iter().map(String::len).sum(),
+        }
+    }
+
+    const fn argc(&self) -> Option<usize> {
+        match self {
+            Self::ShellString(_) => None,
+            Self::Argv(args) => Some(args.len()),
+        }
+    }
+
+    /// Formats a redacted display command.
+    ///
+    /// For structured `argv` arrays, each raw argument is redacted BEFORE POSIX shell quoting so
+    /// escaping `'` as `'\''` cannot defeat secret patterns (such as single-quoted `API_KEY='...'`),
+    /// then the formatted string is redacted again so cross-argument secrets (such as
+    /// `["Authorization:", "Bearer", "<token>"]`) are also redacted.
+    fn format_redacted_display(&self, redactor: &Redactor) -> String {
+        match self {
+            Self::ShellString(s) => redactor.redact(s).into_owned(),
+            Self::Argv(args) => {
+                let redacted_args: Vec<String> = args
+                    .iter()
+                    .map(|arg| redactor.redact(arg).into_owned())
+                    .collect();
+                let formatted = format_posix_argv(&redacted_args);
+                redactor.redact(&formatted).into_owned()
+            }
+        }
+    }
 }
 
 /// Unredacted fields extracted from hook stdin JSON prior to redaction and classification.
@@ -215,14 +251,11 @@ impl fmt::Debug for ExtractedPayload {
             .field("tool_name_len", &self.tool_name.as_ref().map(String::len))
             .field(
                 "command_len",
-                &self.command.as_ref().map(|cmd| cmd.display.len()),
+                &self.command.as_ref().map(ExtractedCommand::raw_byte_len),
             )
             .field(
                 "command_argc",
-                &self
-                    .command
-                    .as_ref()
-                    .and_then(|cmd| cmd.argv.as_ref().map(Vec::len)),
+                &self.command.as_ref().and_then(ExtractedCommand::argc),
             )
             .field(
                 "target_path_len",
@@ -360,6 +393,60 @@ pub(crate) fn redact_sanitize_and_bound_line(
     truncate_utf8_bytes(&sanitized, max_bytes)
 }
 
+/// Redacts secrets in a target path and sanitizes it for single-line embedding inside a
+/// `[target: ...]` prefix, replacing unredacted `]` characters so untrusted paths cannot break out
+/// of or visually spoof the prefix while preserving emitted `[REDACTED:...]` tags.
+fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String {
+    let report = redactor.redact_with_report(path);
+    if report.findings.is_empty() {
+        return sanitize_single_line(path).replace(']', "?");
+    }
+
+    let mut out = String::with_capacity(report.text.len());
+    let mut cursor = 0usize;
+    for finding in &report.findings {
+        if finding.byte_range.start < cursor || finding.byte_range.end > path.len() {
+            continue;
+        }
+        if let Some(plain) = path.get(cursor..finding.byte_range.start) {
+            let sanitized = sanitize_single_line(plain).replace(']', "?");
+            if !sanitized.is_empty() {
+                if !out.is_empty()
+                    && !out.ends_with(' ')
+                    && plain.chars().next().is_some_and(char::is_whitespace)
+                {
+                    out.push(' ');
+                }
+                out.push_str(&sanitized);
+                if plain.chars().last().is_some_and(char::is_whitespace) {
+                    out.push(' ');
+                }
+            } else if !plain.is_empty() && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push_str("[REDACTED:");
+        out.push_str(&finding.kind);
+        out.push(':');
+        out.push_str(&finding.hash_prefix);
+        out.push(']');
+        cursor = finding.byte_range.end;
+    }
+    if let Some(tail) = path.get(cursor..) {
+        let sanitized = sanitize_single_line(tail).replace(']', "?");
+        if !sanitized.is_empty() {
+            if !out.is_empty()
+                && !out.ends_with(' ')
+                && tail.chars().next().is_some_and(char::is_whitespace)
+            {
+                out.push(' ');
+            }
+            out.push_str(&sanitized);
+        }
+    }
+    out.trim().to_owned()
+}
+
 fn redact_sanitize_and_bound_command(input: &str, redactor: &Redactor, max_bytes: usize) -> String {
     let redacted = redactor.redact(input);
     let sanitized = sanitize_command_text(redacted.as_ref());
@@ -400,8 +487,12 @@ pub fn prepare_hook_action(
         },
     };
 
-    let raw_summary = build_raw_summary(agent, &event, &extracted);
-    let raw_command = build_raw_command(&extracted);
+    let redacted_cmd_display = extracted
+        .command
+        .as_ref()
+        .map(|cmd| cmd.format_redacted_display(redactor));
+    let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
+    let raw_command = build_raw_command(&extracted, redacted_cmd_display.as_deref(), redactor);
 
     if !event.requires_approval() {
         let notice = pane_id.map(|pane_id| {
@@ -528,10 +619,7 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
                 }
             }
             Value::String(s) if !s.trim().is_empty() => {
-                command = Some(ExtractedCommand {
-                    display: s.clone(),
-                    argv: None,
-                });
+                command = Some(ExtractedCommand::ShellString(s.clone()));
             }
             Value::Array(items) => {
                 command = extract_argv_command(items);
@@ -595,10 +683,7 @@ fn first_command_value(map: &Map<String, Value>, keys: &[&str]) -> Option<Extrac
         };
         match val {
             Value::String(s) if !s.trim().is_empty() => {
-                return Some(ExtractedCommand {
-                    display: s.clone(),
-                    argv: None,
-                });
+                return Some(ExtractedCommand::ShellString(s.clone()));
             }
             Value::Array(items) => {
                 if let Some(cmd) = extract_argv_command(items) {
@@ -632,11 +717,7 @@ fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
     if !has_non_empty_string {
         return None;
     }
-    let display = format_posix_argv(&parts);
-    Some(ExtractedCommand {
-        display,
-        argv: Some(parts),
-    })
+    Some(ExtractedCommand::Argv(parts))
 }
 
 fn is_safe_unquoted_posix_byte(b: u8) -> bool {
@@ -682,21 +763,9 @@ fn classify_extracted_command(
     command: &ExtractedCommand,
     classifier: &RiskClassifier,
 ) -> RiskAssessment {
-    let mut best = classifier.classify_command(&command.display);
-    if let Some(argv) = command.argv.as_deref() {
-        merge_risk_assessment(&mut best, classifier.classify_argv(argv));
-    }
-    best
-}
-
-fn merge_risk_assessment(target: &mut RiskAssessment, other: RiskAssessment) {
-    if other.level > target.level {
-        target.level = other.level;
-    }
-    for finding in other.findings {
-        if !target.findings.contains(&finding) {
-            target.findings.push(finding);
-        }
+    match command {
+        ExtractedCommand::ShellString(s) => classifier.classify_command(s),
+        ExtractedCommand::Argv(argv) => classifier.classify_argv(argv),
     }
 }
 
@@ -704,11 +773,12 @@ fn build_raw_summary(
     agent: HookAgent,
     event: &HookEventKind,
     extracted: &ExtractedPayload,
+    redacted_cmd_display: Option<&str>,
 ) -> String {
     match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
-        extracted.command.as_ref().map(|cmd| cmd.display.as_str()),
+        redacted_cmd_display,
         extracted.target_path.as_deref(),
     ) {
         (Some(tool), Some(desc), _, _) => format!("{tool}: {desc}"),
@@ -722,17 +792,24 @@ fn build_raw_summary(
     }
 }
 
-fn build_raw_command(extracted: &ExtractedPayload) -> String {
-    match (
-        extracted.command.as_ref().map(|cmd| cmd.display.as_str()),
-        extracted.target_path.as_deref(),
-    ) {
-        (Some(cmd), Some(path)) => format!("[target: {path}] {cmd}"),
+fn build_raw_command(
+    extracted: &ExtractedPayload,
+    redacted_cmd_display: Option<&str>,
+    redactor: &Redactor,
+) -> String {
+    match (redacted_cmd_display, extracted.target_path.as_deref()) {
+        (Some(cmd), Some(path)) => {
+            let safe_path = redact_and_sanitize_target_bracket(path, redactor);
+            format!("[target: {safe_path}] {cmd}")
+        }
         (Some(cmd), None) => cmd.to_owned(),
-        (None, Some(path)) => match extracted.tool_name.as_deref() {
-            Some(tool) => format!("{tool} {path}"),
-            None => path.to_owned(),
-        },
+        (None, Some(path)) => {
+            let safe_path = sanitize_single_line(redactor.redact(path).as_ref());
+            match extracted.tool_name.as_deref() {
+                Some(tool) => format!("{tool} {safe_path}"),
+                None => safe_path,
+            }
+        }
         (None, None) => {
             if let Some(fallback) = extracted.fallback_input.as_deref() {
                 return fallback.to_owned();

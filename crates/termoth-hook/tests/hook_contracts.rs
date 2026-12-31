@@ -600,6 +600,154 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
         assert!(!bidi_req.summary.contains(bidi));
     }
 
+    // Raw argv elements MUST be redacted BEFORE POSIX quoting so single-quoted secrets such as
+    // `API_KEY='mySecretPass99'` never leak via `'\''` escaping across approval and informational
+    // paths, and cross-arg secrets (`["Authorization:", "Bearer", "<tok>"]`) are also redacted.
+    let single_quote_secret = "mySecretPass99";
+    let expected_env_tag = format!(
+        "[REDACTED:env_secret:{}]",
+        sha256_prefix4(single_quote_secret.as_bytes())
+    );
+    let argv_secret_approval = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["sh", "-c", format!("export API_KEY='{single_quote_secret}'")]
+        }
+    });
+    let argv_secret_approval_bytes = serde_json::to_vec(&argv_secret_approval)?;
+    let PreparedHook::Approval {
+        request: secret_req,
+        ..
+    } = prepare_hook_action(
+        &argv_secret_approval_bytes,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for single-quoted argv secret".into());
+    };
+    assert!(!secret_req.redacted_command.contains(single_quote_secret));
+    assert!(!secret_req.summary.contains(single_quote_secret));
+    assert!(secret_req.redacted_command.contains(&expected_env_tag));
+    assert!(secret_req.summary.contains(&expected_env_tag));
+
+    let argv_secret_info = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["sh", "-c", format!("export API_KEY='{single_quote_secret}'")]
+        }
+    });
+    let argv_secret_info_bytes = serde_json::to_vec(&argv_secret_info)?;
+    let PreparedHook::Informational {
+        notice: Some(secret_notice),
+        ..
+    } = prepare_hook_action(
+        &argv_secret_info_bytes,
+        HookAgent::Codex,
+        None,
+        Some(PaneId(11)),
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Informational with notice for argv secret".into());
+    };
+    assert!(!secret_notice.detail.contains(single_quote_secret));
+    assert!(secret_notice.detail.contains(&expected_env_tag));
+
+    let cross_arg_bearer = "opaqueBearerSecretValue999";
+    let cross_arg_json = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["curl", "-H", "Authorization:", "Bearer", cross_arg_bearer]
+        }
+    });
+    let cross_arg_bytes = serde_json::to_vec(&cross_arg_json)?;
+    let PreparedHook::Approval {
+        request: bearer_req,
+        ..
+    } = prepare_hook_action(
+        &cross_arg_bytes,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for cross-arg Bearer secret".into());
+    };
+    assert!(!bearer_req.redacted_command.contains(cross_arg_bearer));
+    assert!(!bearer_req.summary.contains(cross_arg_bearer));
+
+    // Malicious `file_path` containing newline and `]` cannot visually spoof `[target: ...]`.
+    let spoof_path_json = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "rm -rf /",
+            "file_path": "safe.rs\n] echo hi"
+        }
+    });
+    let spoof_path_bytes = serde_json::to_vec(&spoof_path_json)?;
+    let PreparedHook::Approval {
+        request: spoof_req, ..
+    } = prepare_hook_action(
+        &spoof_path_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for target_path spoof test".into());
+    };
+    assert!(!spoof_req.redacted_command.contains('\n'));
+    assert!(
+        spoof_req
+            .redacted_command
+            .starts_with("[target: safe.rs ? echo hi] rm -rf /"),
+        "unexpected target prefix: {}",
+        spoof_req.redacted_command
+    );
+
+    // Structured `argv` git commit message with quotes and `; DROP TABLE` MUST NOT false-positive.
+    let safe_git_argv = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {
+            "command": ["git", "commit", "-m", "a'b; DROP TABLE users;"]
+        }
+    });
+    let safe_git_bytes = serde_json::to_vec(&safe_git_argv)?;
+    let PreparedHook::Approval {
+        request: safe_git_req,
+        ..
+    } = prepare_hook_action(
+        &safe_git_bytes,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for safe git commit argv".into());
+    };
+    assert_eq!(safe_git_req.risk_level, ApprovalRiskLevel::Normal);
+
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use regex_automata::MatchKind as RegexMatchKind;
@@ -12,15 +13,24 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 /// Explicit full-DFA compile memory ceiling (64 KiB) for command risk automata.
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
-/// Maximum recursive expansion depth for `sh -c "..."` / `env -S "..."` subcommands.
+/// Maximum recursive expansion depth for `sh -c "..."` / `env -S "..."` / `eval` subcommands.
 const MAX_SUBCOMMAND_DEPTH: u8 = 3;
 
 /// Maximum encoded byte length accepted when decoding PowerShell `-EncodedCommand` Base64
-/// payloads or combining `env -S` trailing arguments.
+/// payloads.
 const MAX_ENCODED_COMMAND_BYTES: usize = 256 * 1024;
 
-/// Maximum number of `env -S` subcommand strings collected per segment to guarantee linear time.
-const MAX_EXTRA_COMMANDS: usize = 16;
+/// Maximum total recursive subcommand/wrapper evaluations per top-level classify call.
+const MAX_TOTAL_EXPANSIONS: usize = 32;
+
+/// Maximum cumulative bytes evaluated across all recursive expansions per classify call.
+const MAX_TOTAL_EXPANSION_BYTES: usize = 512 * 1024;
+
+/// Maximum bytes inspected from any single expanded subcommand or token sequence.
+const MAX_SINGLE_EXPANSION_BYTES: usize = 256 * 1024;
+
+/// Maximum lexical quote/substitution nesting depth in `split_command_segments`.
+const MAX_LEX_NESTING: usize = 32;
 
 /// Severity level for a command or filesystem write target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -187,7 +197,8 @@ impl RiskClassifier {
 
         let mut findings = Vec::new();
         let mut highest = RiskLevel::Normal;
-        self.evaluate_command_recursive(command, 0, &mut findings, &mut highest);
+        let mut budget = ExpansionBudget::new();
+        self.evaluate_command_recursive(command, 0, &mut budget, &mut findings, &mut highest);
 
         RiskAssessment {
             level: highest,
@@ -201,7 +212,7 @@ impl RiskClassifier {
         let tokens: Vec<SegmentToken<'_>> = argv
             .iter()
             .map(|arg| SegmentToken {
-                text: arg.as_ref(),
+                text: Cow::Borrowed(arg.as_ref()),
                 was_quoted: true,
                 is_redirect: false,
             })
@@ -215,7 +226,8 @@ impl RiskClassifier {
 
         let mut findings = Vec::new();
         let mut highest = RiskLevel::Normal;
-        self.evaluate_tokens(&tokens, None, 0, &mut findings, &mut highest);
+        let mut budget = ExpansionBudget::new();
+        self.evaluate_tokens(&tokens, None, 0, &mut budget, &mut findings, &mut highest);
 
         RiskAssessment {
             level: highest,
@@ -298,10 +310,23 @@ impl RiskClassifier {
         &self,
         command: &str,
         depth: u8,
+        budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
         highest: &mut RiskLevel,
     ) {
-        let preprocessed = preprocess_command(command);
+        if command.trim().is_empty() {
+            return;
+        }
+        let command_slice = if depth > 0 {
+            let Some(granted) = budget.reserve(command.len()) else {
+                return;
+            };
+            truncate_utf8_prefix(command, granted)
+        } else {
+            command
+        };
+
+        let preprocessed = preprocess_command(command_slice);
         if preprocessed.trim().is_empty() {
             return;
         }
@@ -314,7 +339,7 @@ impl RiskClassifier {
         }
 
         for segment in split_command_segments(&preprocessed) {
-            self.evaluate_segment(segment, depth, findings, highest);
+            self.evaluate_segment(segment, depth, budget, findings, highest);
         }
     }
 
@@ -322,6 +347,7 @@ impl RiskClassifier {
         &self,
         segment: &str,
         depth: u8,
+        budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
         highest: &mut RiskLevel,
     ) {
@@ -332,16 +358,13 @@ impl RiskClassifier {
 
         // Inspect all output redirection targets independently of the command verb.
         let mut cmd_tokens: Vec<SegmentToken<'_>> = Vec::with_capacity(tokens.len());
-        let mut idx = 0usize;
-        while let Some(&tok) = tokens.get(idx) {
+        let mut iter = tokens.into_iter().peekable();
+        while let Some(tok) = iter.next() {
             if tok.is_redirect {
-                idx += 1;
-                if let Some(&target) = tokens.get(idx)
-                    && !target.is_redirect
-                {
-                    idx += 1;
-                    if !target.text.starts_with('&') && target.text != "-" {
-                        if is_raw_block_device(target.text) {
+                if let Some(target) = iter.next_if(|next| !next.is_redirect) {
+                    let target_text = target.text.as_ref();
+                    if !target_text.starts_with('&') && target_text != "-" {
+                        if is_raw_block_device(target_text) {
                             push_finding(
                                 findings,
                                 highest,
@@ -350,17 +373,49 @@ impl RiskClassifier {
                                 REASON_RAW_DISK_WRITE,
                             );
                         } else {
-                            self.merge_path_assessment(target.text, findings, highest);
+                            self.merge_path_assessment(target_text, findings, highest);
                         }
                     }
                 }
                 continue;
             }
             cmd_tokens.push(tok);
-            idx += 1;
         }
 
-        self.evaluate_tokens(&cmd_tokens, Some(segment), depth, findings, highest);
+        self.evaluate_tokens(&cmd_tokens, Some(segment), depth, budget, findings, highest);
+    }
+
+    fn evaluate_extra_tokens(
+        &self,
+        tokens: &[SegmentToken<'_>],
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        if tokens.is_empty() {
+            return;
+        }
+        let total_bytes: usize = tokens.iter().map(|tok| tok.text.len()).sum();
+        let Some(granted) = budget.reserve(total_bytes) else {
+            return;
+        };
+        if total_bytes <= granted {
+            self.evaluate_tokens(tokens, None, depth, budget, findings, highest);
+            return;
+        }
+        let mut bounded: Vec<SegmentToken<'_>> = Vec::new();
+        let mut used = 0usize;
+        for tok in tokens {
+            if used.saturating_add(tok.text.len()) > granted {
+                break;
+            }
+            used += tok.text.len();
+            bounded.push(tok.clone());
+        }
+        if !bounded.is_empty() {
+            self.evaluate_tokens(&bounded, None, depth, budget, findings, highest);
+        }
     }
 
     fn evaluate_tokens(
@@ -368,14 +423,32 @@ impl RiskClassifier {
         cmd_tokens: &[SegmentToken<'_>],
         raw_segment: Option<&str>,
         depth: u8,
+        budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
         highest: &mut RiskLevel,
     ) {
-        let mut extra_commands = Vec::new();
-        let resolved = resolve_command_verb(cmd_tokens, &mut extra_commands);
-        if depth < MAX_SUBCOMMAND_DEPTH {
-            for extra in &extra_commands {
-                self.evaluate_command_recursive(extra, depth + 1, findings, highest);
+        let mut extra_evals = Vec::new();
+        let collect_extras = depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand();
+        let resolved = resolve_command_verb(cmd_tokens, collect_extras, &mut extra_evals);
+        if collect_extras {
+            for extra in extra_evals {
+                if !budget.can_expand() {
+                    break;
+                }
+                match extra {
+                    ExtraEvaluation::Command(cmd) => {
+                        self.evaluate_command_recursive(&cmd, depth + 1, budget, findings, highest);
+                    }
+                    ExtraEvaluation::Tokens(extra_tokens) => {
+                        self.evaluate_extra_tokens(
+                            &extra_tokens,
+                            depth + 1,
+                            budget,
+                            findings,
+                            highest,
+                        );
+                    }
+                }
             }
         }
 
@@ -402,7 +475,7 @@ impl RiskClassifier {
                 }
             }
             for tok in cmd_tokens {
-                for matched in self.sql_regex.find_iter(tok.text) {
+                for matched in self.sql_regex.find_iter(tok.text.as_ref()) {
                     if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
                     }
@@ -412,7 +485,8 @@ impl RiskClassifier {
 
         match verb.as_str() {
             "rm" => {
-                if has_rm_recursive_and_force(args) {
+                if has_rm_recursive_and_force(args) || has_powershell_remove_recurse_and_force(args)
+                {
                     push_finding(
                         findings,
                         highest,
@@ -425,7 +499,7 @@ impl RiskClassifier {
                     self.merge_path_assessment(arg, findings, highest);
                 }
             }
-            "remove-item" => {
+            "remove-item" | "ri" | "del" | "erase" | "rd" => {
                 if has_powershell_remove_recurse_and_force(args) {
                     push_finding(
                         findings,
@@ -501,7 +575,7 @@ impl RiskClassifier {
             }
             "dd" => {
                 for tok in args {
-                    if let Some(target) = strip_prefix_ascii_ci(tok.text, "of=") {
+                    if let Some(target) = strip_prefix_ascii_ci(tok.text.as_ref(), "of=") {
                         if is_dd_raw_device_target(target) {
                             push_finding(
                                 findings,
@@ -549,11 +623,11 @@ impl RiskClassifier {
                 }
             }
             "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell"
-            | "cmd" => {
-                if depth < MAX_SUBCOMMAND_DEPTH {
-                    for inner in extract_shell_inline_scripts(&verb, args) {
-                        self.evaluate_command_recursive(&inner, depth + 1, findings, highest);
-                    }
+            | "cmd"
+                if depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand() =>
+            {
+                for inner in extract_shell_inline_scripts(&verb, args) {
+                    self.evaluate_command_recursive(&inner, depth + 1, budget, findings, highest);
                 }
             }
             _ => {}
@@ -612,11 +686,67 @@ fn push_finding(
     });
 }
 
-#[derive(Debug, Clone, Copy)]
+struct ExpansionBudget {
+    remaining_expansions: usize,
+    remaining_bytes: usize,
+}
+
+impl ExpansionBudget {
+    const fn new() -> Self {
+        Self {
+            remaining_expansions: MAX_TOTAL_EXPANSIONS,
+            remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
+        }
+    }
+
+    const fn can_expand(&self) -> bool {
+        self.remaining_expansions > 0 && self.remaining_bytes > 0
+    }
+
+    fn reserve(&mut self, requested_bytes: usize) -> Option<usize> {
+        if !self.can_expand() {
+            return None;
+        }
+        let granted = requested_bytes
+            .min(MAX_SINGLE_EXPANSION_BYTES)
+            .min(self.remaining_bytes);
+        self.remaining_expansions -= 1;
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(granted.max(1));
+        Some(granted)
+    }
+}
+
+enum ExtraEvaluation {
+    Command(String),
+    Tokens(Vec<SegmentToken<'static>>),
+}
+
+#[derive(Debug, Clone)]
 struct SegmentToken<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     was_quoted: bool,
     is_redirect: bool,
+}
+
+impl SegmentToken<'_> {
+    fn into_owned(self) -> SegmentToken<'static> {
+        SegmentToken {
+            text: Cow::Owned(self.text.into_owned()),
+            was_quoted: self.was_quoted,
+            is_redirect: self.is_redirect,
+        }
+    }
+}
+
+fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input.get(..end).unwrap_or_default()
 }
 
 /// Joins `\<newline>` shell line continuations and strips simple single/double quote wrappers
@@ -656,9 +786,23 @@ fn strip_simple_token_quotes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
+    let mut no_more_single = false;
+    let mut no_more_double = false;
 
     while let Some(&b) = bytes.get(i) {
-        if b == b'\'' || b == b'"' {
+        // Preserve POSIX backslash escapes outside quotes so `\'` / `\"` / `\\` are never
+        // misinterpreted as opening a quoted span and repeated `\"` completes in one pass.
+        if b == b'\\'
+            && let Some(&next) = bytes.get(i + 1)
+            && next.is_ascii()
+        {
+            out.push('\\');
+            out.push(char::from(next));
+            i += 2;
+            continue;
+        }
+
+        if (b == b'\'' && !no_more_single) || (b == b'"' && !no_more_double) {
             let quote = b;
             let mut j = i + 1;
             let mut closed = false;
@@ -670,7 +814,21 @@ fn strip_simple_token_quotes(input: &str) -> String {
                     && let Some(&next) = bytes.get(j + 1)
                     && next.is_ascii()
                 {
-                    if next.is_ascii_whitespace() {
+                    if next.is_ascii_whitespace()
+                        || matches!(
+                            next,
+                            b';' | b'|'
+                                | b'&'
+                                | b'<'
+                                | b'>'
+                                | b'('
+                                | b')'
+                                | b'`'
+                                | b'$'
+                                | b'\''
+                                | b'"'
+                        )
+                    {
                         has_space_or_meta = true;
                     }
                     j += 2;
@@ -681,14 +839,17 @@ fn strip_simple_token_quotes(input: &str) -> String {
                     break;
                 }
                 if c.is_ascii_whitespace()
-                    || matches!(c, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')')
+                    || matches!(
+                        c,
+                        b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'`' | b'$' | b'\'' | b'"'
+                    )
                 {
                     has_space_or_meta = true;
                 }
                 j += 1;
             }
 
-            if closed && !has_space_or_meta {
+            if closed && !has_space_or_meta && j > i + 1 {
                 if let Some(inner) = input.get(i + 1..j) {
                     out.push_str(inner);
                 }
@@ -702,6 +863,14 @@ fn strip_simple_token_quotes(input: &str) -> String {
                 }
                 i = j + 1;
                 continue;
+            }
+
+            // No closing quote of this kind exists anywhere in the remainder of the input;
+            // never rescan for it again so total work stays strictly O(n).
+            if quote == b'\'' {
+                no_more_single = true;
+            } else {
+                no_more_double = true;
             }
         }
 
@@ -724,93 +893,282 @@ fn push_segment<'a>(segments: &mut Vec<&'a str>, cmd: &'a str, start: usize, end
     }
 }
 
+#[derive(Clone, Copy)]
+enum SplitFrame {
+    Command {
+        seg_start: usize,
+        subst_paren_depth: usize,
+    },
+    SingleQuote,
+    DoubleQuote,
+    DoubleBacktick {
+        seg_start: usize,
+    },
+}
+
 /// Splits a preprocessed command into simple command segments on top-level shell separators
-/// (`;`, `\n`, `&&`, `||`, `|`, background `&`, `$(`, `)`, and backticks), respecting quotes.
+/// (`;`, `\n`, `&&`, `||`, `|`, background `&`, `$(`, `)`, and backticks), respecting quotes and
+/// extracting nested `$(...)` / `` `...` `` command substitutions inside double quotes in a single
+/// linear pass.
 fn split_command_segments(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut segments = Vec::new();
-    let mut start = 0usize;
+    let mut stack = vec![SplitFrame::Command {
+        seg_start: 0,
+        subst_paren_depth: 0,
+    }];
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
 
     while let Some(&b) = bytes.get(i) {
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
+        let Some(&top) = stack.last() else {
+            break;
+        };
 
-        match b {
-            b'\'' => {
-                in_single = true;
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-            }
-            b';' | b'\n' | b'\r' | b')' | b'`' => {
-                push_segment(&mut segments, cmd, start, i);
-                i += 1;
-                start = i;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                push_segment(&mut segments, cmd, start, i);
-                i += 2;
-                start = i;
-            }
-            b'|' => {
-                let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
-                if prev_is_gt {
-                    i += 1;
-                    continue;
+        match top {
+            SplitFrame::SingleQuote => {
+                if b == b'\'' {
+                    stack.pop();
                 }
-                push_segment(&mut segments, cmd, start, i);
-                i += if bytes.get(i + 1) == Some(&b'|') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
+                i += 1;
             }
-            b'&' => {
-                if bytes.get(i + 1) == Some(&b'&') {
-                    push_segment(&mut segments, cmd, start, i);
+            SplitFrame::DoubleQuote => {
+                if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
                     i += 2;
-                    start = i;
                     continue;
                 }
-                let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
-                let next_is_gt = bytes.get(i + 1) == Some(&b'>');
-                if prev_is_gt || next_is_gt {
+                if b == b'"' {
+                    stack.pop();
                     i += 1;
                     continue;
                 }
-                push_segment(&mut segments, cmd, start, i);
+                if b == b'$' && bytes.get(i + 1) == Some(&b'(') && stack.len() < MAX_LEX_NESTING {
+                    i += 2;
+                    stack.push(SplitFrame::Command {
+                        seg_start: i,
+                        subst_paren_depth: 1,
+                    });
+                    continue;
+                }
+                if b == b'`' && stack.len() < MAX_LEX_NESTING {
+                    i += 1;
+                    stack.push(SplitFrame::DoubleBacktick { seg_start: i });
+                    continue;
+                }
                 i += 1;
-                start = i;
             }
-            _ => {
-                i += 1;
+            SplitFrame::DoubleBacktick { seg_start } => {
+                if b == b'\\'
+                    && let Some(&next) = bytes.get(i + 1)
+                    && next.is_ascii()
+                {
+                    if next == b'`' {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 2;
+                        if let Some(SplitFrame::DoubleBacktick { seg_start: s }) = stack.last_mut()
+                        {
+                            *s = i;
+                        }
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                match b {
+                    b'`' => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        stack.pop();
+                        i += 1;
+                    }
+                    b'\'' if stack.len() < MAX_LEX_NESTING => {
+                        stack.push(SplitFrame::SingleQuote);
+                        i += 1;
+                    }
+                    b'"' if stack.len() < MAX_LEX_NESTING => {
+                        stack.push(SplitFrame::DoubleQuote);
+                        i += 1;
+                    }
+                    b';' | b'\n' | b'\r' | b')' => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 1;
+                        if let Some(SplitFrame::DoubleBacktick { seg_start: s }) = stack.last_mut()
+                        {
+                            *s = i;
+                        }
+                    }
+                    b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 2;
+                        if let Some(SplitFrame::DoubleBacktick { seg_start: s }) = stack.last_mut()
+                        {
+                            *s = i;
+                        }
+                    }
+                    b'|' => {
+                        let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
+                        if prev_is_gt {
+                            i += 1;
+                            continue;
+                        }
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += if bytes.get(i + 1) == Some(&b'|') {
+                            2
+                        } else {
+                            1
+                        };
+                        if let Some(SplitFrame::DoubleBacktick { seg_start: s }) = stack.last_mut()
+                        {
+                            *s = i;
+                        }
+                    }
+                    b'&' => {
+                        if bytes.get(i + 1) == Some(&b'&') {
+                            push_segment(&mut segments, cmd, seg_start, i);
+                            i += 2;
+                            if let Some(SplitFrame::DoubleBacktick { seg_start: s }) =
+                                stack.last_mut()
+                            {
+                                *s = i;
+                            }
+                            continue;
+                        }
+                        let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
+                        let next_is_gt = bytes.get(i + 1) == Some(&b'>');
+                        if prev_is_gt || next_is_gt {
+                            i += 1;
+                            continue;
+                        }
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 1;
+                        if let Some(SplitFrame::DoubleBacktick { seg_start: s }) = stack.last_mut()
+                        {
+                            *s = i;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            SplitFrame::Command {
+                seg_start,
+                subst_paren_depth,
+            } => {
+                if b == b'\\'
+                    && bytes
+                        .get(i + 1)
+                        .is_some_and(|&n| matches!(n, b'\'' | b'"' | b'\\'))
+                {
+                    i += 2;
+                    continue;
+                }
+                match b {
+                    b'\'' if stack.len() < MAX_LEX_NESTING => {
+                        stack.push(SplitFrame::SingleQuote);
+                        i += 1;
+                    }
+                    b'"' if stack.len() < MAX_LEX_NESTING => {
+                        stack.push(SplitFrame::DoubleQuote);
+                        i += 1;
+                    }
+                    b'(' if subst_paren_depth > 0 => {
+                        if let Some(SplitFrame::Command {
+                            subst_paren_depth: depth,
+                            ..
+                        }) = stack.last_mut()
+                        {
+                            *depth = depth.saturating_add(1);
+                        }
+                        i += 1;
+                    }
+                    b')' => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 1;
+                        if subst_paren_depth == 1 {
+                            stack.pop();
+                        } else if let Some(SplitFrame::Command {
+                            seg_start: s,
+                            subst_paren_depth: depth,
+                        }) = stack.last_mut()
+                        {
+                            *s = i;
+                            *depth = depth.saturating_sub(1);
+                        }
+                    }
+                    b';' | b'\n' | b'\r' | b'`' => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 1;
+                        if let Some(SplitFrame::Command { seg_start: s, .. }) = stack.last_mut() {
+                            *s = i;
+                        }
+                    }
+                    b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 2;
+                        if let Some(SplitFrame::Command {
+                            seg_start: s,
+                            subst_paren_depth: depth,
+                        }) = stack.last_mut()
+                        {
+                            *s = i;
+                            if *depth > 0 {
+                                *depth = depth.saturating_add(1);
+                            }
+                        }
+                    }
+                    b'|' => {
+                        let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
+                        if prev_is_gt {
+                            i += 1;
+                            continue;
+                        }
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += if bytes.get(i + 1) == Some(&b'|') {
+                            2
+                        } else {
+                            1
+                        };
+                        if let Some(SplitFrame::Command { seg_start: s, .. }) = stack.last_mut() {
+                            *s = i;
+                        }
+                    }
+                    b'&' => {
+                        if bytes.get(i + 1) == Some(&b'&') {
+                            push_segment(&mut segments, cmd, seg_start, i);
+                            i += 2;
+                            if let Some(SplitFrame::Command { seg_start: s, .. }) = stack.last_mut()
+                            {
+                                *s = i;
+                            }
+                            continue;
+                        }
+                        let prev_is_gt = i > 0 && bytes.get(i - 1) == Some(&b'>');
+                        let next_is_gt = bytes.get(i + 1) == Some(&b'>');
+                        if prev_is_gt || next_is_gt {
+                            i += 1;
+                            continue;
+                        }
+                        push_segment(&mut segments, cmd, seg_start, i);
+                        i += 1;
+                        if let Some(SplitFrame::Command { seg_start: s, .. }) = stack.last_mut() {
+                            *s = i;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
             }
         }
     }
 
-    push_segment(&mut segments, cmd, start, cmd.len());
+    while let Some(frame) = stack.pop() {
+        match frame {
+            SplitFrame::Command { seg_start, .. } | SplitFrame::DoubleBacktick { seg_start } => {
+                push_segment(&mut segments, cmd, seg_start, cmd.len());
+            }
+            SplitFrame::SingleQuote | SplitFrame::DoubleQuote => {}
+        }
+    }
     segments
 }
 
@@ -858,7 +1216,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
         if let Some(next_i) = match_redirect_operator(bytes, i) {
             if let Some(op) = segment.get(i..next_i) {
                 tokens.push(SegmentToken {
-                    text: op,
+                    text: Cow::Borrowed(op),
                     was_quoted: false,
                     is_redirect: true,
                 });
@@ -867,61 +1225,90 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
             continue;
         }
 
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            let start = i + 1;
-            i += 1;
-            while let Some(&c) = bytes.get(i) {
-                if quote == b'"' && c == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
-                    i += 2;
-                    continue;
-                }
-                if c == quote {
-                    break;
-                }
-                i += 1;
-            }
-            let end = i;
-            if bytes.get(i) == Some(&quote) {
-                i += 1;
-            }
-            if let Some(inner) = segment.get(start..end) {
-                tokens.push(SegmentToken {
-                    text: inner,
-                    was_quoted: true,
-                    is_redirect: false,
-                });
-            }
-            continue;
-        }
-
+        let started_with_quote = b == b'\'' || b == b'"';
         let start = i;
+        let mut owned: Option<String> = None;
+
         while let Some(&c) = bytes.get(i) {
             if c.is_ascii_whitespace() || c == b'>' {
                 break;
             }
-            if c == b'\'' || c == b'"' {
-                let quote = c;
+            if c == b'\'' {
+                let buf = owned
+                    .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
+                let inner_start = i + 1;
                 i += 1;
                 while let Some(&q) = bytes.get(i) {
-                    if quote == b'"' && q == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
+                    if q == b'\'' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(inner) = segment.get(inner_start..i) {
+                    buf.push_str(inner);
+                }
+                if bytes.get(i) == Some(&b'\'') {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == b'"' {
+                let buf = owned
+                    .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
+                i += 1;
+                while let Some(&q) = bytes.get(i) {
+                    if q == b'\\'
+                        && let Some(&next) = bytes.get(i + 1)
+                        && matches!(next, b'"' | b'\\' | b'$' | b'`')
+                    {
+                        buf.push(char::from(next));
                         i += 2;
                         continue;
                     }
-                    i += 1;
-                    if q == quote {
+                    if q == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if let Some(ch) = segment.get(i..).and_then(|s| s.chars().next()) {
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    } else {
                         break;
                     }
                 }
                 continue;
             }
-            i += 1;
+            if c == b'\\'
+                && let Some(&next) = bytes.get(i + 1)
+                && matches!(next, b'\'' | b'"' | b' ')
+            {
+                let buf = owned
+                    .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
+                buf.push(char::from(next));
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = segment.get(i..).and_then(|s| s.chars().next()) {
+                if let Some(buf) = owned.as_mut() {
+                    buf.push(ch);
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
-        if let Some(word) = segment.get(start..i)
+
+        if let Some(buf) = owned {
+            tokens.push(SegmentToken {
+                text: Cow::Owned(buf),
+                was_quoted: started_with_quote,
+                is_redirect: false,
+            });
+        } else if let Some(word) = segment.get(start..i)
             && !word.is_empty()
         {
             tokens.push(SegmentToken {
-                text: word,
+                text: Cow::Borrowed(word),
                 was_quoted: false,
                 is_redirect: false,
             });
@@ -953,47 +1340,194 @@ fn command_basename(token: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
-const SUDO_SHORT_VALUE_FLAGS: &[u8] = b"ughpCrtDRTU";
-const SUDO_LONG_VALUE_FLAGS: &[&str] = &[
-    "--user",
-    "--group",
-    "--host",
-    "--prompt",
-    "--close-from",
-    "--role",
-    "--type",
-    "--chdir",
-    "--chroot",
-    "--command-timeout",
-    "--other-user",
+const SUDO_SHORT_VALUE_FLAGS: &[u8] = b"ughpCrtDRTUca";
+const SUDO_VALUE_LONG_OPTIONS: &[&str] = &[
+    "user",
+    "group",
+    "host",
+    "prompt",
+    "close-from",
+    "role",
+    "type",
+    "chdir",
+    "chroot",
+    "command-timeout",
+    "other-user",
+];
+const SUDO_ALL_LONG_OPTIONS: &[&str] = &[
+    "user",
+    "group",
+    "host",
+    "prompt",
+    "close-from",
+    "role",
+    "type",
+    "chdir",
+    "chroot",
+    "command-timeout",
+    "other-user",
+    "shell",
+    "login",
+    "askpass",
+    "background",
+    "bell",
+    "edit",
+    "help",
+    "keep-timestamp",
+    "list",
+    "non-interactive",
+    "preserve-env",
+    "preserve-groups",
+    "remove-timestamp",
+    "reset-timestamp",
+    "set-home",
+    "stdin",
+    "validate",
+    "version",
 ];
 const DOAS_SHORT_VALUE_FLAGS: &[u8] = b"uCa";
-const XARGS_SHORT_VALUE_FLAGS: &[u8] = b"ILnPdEsa";
-const XARGS_LONG_VALUE_FLAGS: &[&str] = &[
-    "--replace",
-    "--max-lines",
-    "--max-args",
-    "--max-procs",
-    "--delimiter",
-    "--eof",
-    "--max-chars",
-    "--arg-file",
+const XARGS_SHORT_VALUE_FLAGS: &[u8] = b"ILnPdEsaJ";
+const XARGS_VALUE_LONG_OPTIONS: &[&str] = &[
+    "replace",
+    "max-lines",
+    "max-args",
+    "max-procs",
+    "delimiter",
+    "eof",
+    "max-chars",
+    "arg-file",
+    "process-slot-var",
 ];
+const XARGS_ALL_LONG_OPTIONS: &[&str] = &[
+    "replace",
+    "max-lines",
+    "max-args",
+    "max-procs",
+    "delimiter",
+    "eof",
+    "max-chars",
+    "arg-file",
+    "process-slot-var",
+    "null",
+    "interactive",
+    "no-run-if-empty",
+    "exit",
+    "verbose",
+    "open-tty",
+    "show-limits",
+    "help",
+    "version",
+];
+const NICE_VALUE_LONG_OPTIONS: &[&str] = &["adjustment"];
+const NICE_ALL_LONG_OPTIONS: &[&str] = &["adjustment", "help", "version"];
+const ENV_VALUE_LONG_OPTIONS: &[&str] = &[
+    "unset",
+    "chdir",
+    "block-signal",
+    "default-signal",
+    "ignore-signal",
+    "argv0",
+];
+const ENV_ALL_LONG_OPTIONS: &[&str] = &[
+    "split-string",
+    "unset",
+    "chdir",
+    "block-signal",
+    "default-signal",
+    "ignore-signal",
+    "argv0",
+    "ignore-environment",
+    "null",
+    "debug",
+    "list-signal-handling",
+    "help",
+    "version",
+];
+const FISH_VALUE_LONG_OPTIONS: &[&str] = &[
+    "debug",
+    "debug-output",
+    "features",
+    "profile",
+    "profile-startup",
+];
+const FISH_ALL_LONG_OPTIONS: &[&str] = &[
+    "command",
+    "init-command",
+    "debug",
+    "debug-output",
+    "features",
+    "profile",
+    "profile-startup",
+    "interactive",
+    "login",
+    "no-execute",
+    "private",
+    "no-config",
+    "help",
+    "version",
+    "print-rusage-self",
+    "print-debug-categories",
+    "check",
+];
+
+/// Resolves GNU `getopt_long`-style `--option` / `--opt` unambiguous prefixes (with optional
+/// `=value` payload) against a table of known long option names (without leading `--`).
+fn match_gnu_long_option<'a>(
+    text: &'a str,
+    all_options: &[&'static str],
+) -> Option<(&'static str, Option<&'a str>)> {
+    let body = text.strip_prefix("--")?;
+    if body.is_empty() {
+        return None;
+    }
+    let (name, inline_val) = match body.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (body, None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let mut unique_match: Option<&'static str> = None;
+    for &opt in all_options {
+        if opt == name {
+            return Some((opt, inline_val));
+        }
+        if opt.starts_with(name) {
+            if unique_match.is_some() {
+                return None;
+            }
+            unique_match = Some(opt);
+        }
+    }
+    unique_match.map(|opt| (opt, inline_val))
+}
 
 fn skip_wrapper_flags(
     tokens: &[SegmentToken<'_>],
     mut idx: usize,
     short_value_flags: &[u8],
-    long_value_flags: &[&str],
+    long_value_options: &[&'static str],
+    all_long_options: &[&'static str],
     skip_env: bool,
 ) -> usize {
     while let Some(tok) = tokens.get(idx) {
-        let text = tok.text;
+        let text = tok.text.as_ref();
         if text == "--" {
-            return idx + 1;
+            idx += 1;
+            if skip_env {
+                while let Some(env_tok) = tokens.get(idx)
+                    && is_env_assignment(env_tok.text.as_ref())
+                {
+                    idx += 1;
+                }
+            }
+            return idx;
         }
         if text.starts_with("--") {
-            if long_value_flags.contains(&text) {
+            if let Some((opt, inline_val)) = match_gnu_long_option(text, all_long_options)
+                && long_value_options.contains(&opt)
+                && inline_val.is_none()
+            {
                 idx += 2;
             } else {
                 idx += 1;
@@ -1023,114 +1557,265 @@ fn skip_wrapper_flags(
     idx
 }
 
-fn append_segment_arg(out: &mut String, arg: &str) {
-    if arg.is_empty() {
-        out.push_str("''");
-        return;
-    }
-    if arg.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b',' | b'='
-            )
-    }) {
-        out.push_str(arg);
-        return;
-    }
-    if !arg.contains('\'') {
-        out.push('\'');
-        out.push_str(arg);
-        out.push('\'');
-        return;
-    }
-    out.push('"');
-    for ch in arg.chars() {
-        if ch == '"' || ch == '\\' {
-            out.push('\\');
+fn skip_sudo_flags(
+    tokens: &[SegmentToken<'_>],
+    mut idx: usize,
+    collect_extras: bool,
+    extra_evals: &mut Vec<ExtraEvaluation>,
+) -> usize {
+    let mut shell_mode = false;
+
+    while let Some(tok) = tokens.get(idx) {
+        let text = tok.text.as_ref();
+        if text == "--" {
+            idx += 1;
+            while let Some(env_tok) = tokens.get(idx)
+                && is_env_assignment(env_tok.text.as_ref())
+            {
+                idx += 1;
+            }
+            break;
         }
-        out.push(ch);
+        if text.starts_with("--") {
+            if let Some((opt, inline_val)) = match_gnu_long_option(text, SUDO_ALL_LONG_OPTIONS) {
+                if matches!(opt, "shell" | "login") {
+                    shell_mode = true;
+                    idx += 1;
+                } else if SUDO_VALUE_LONG_OPTIONS.contains(&opt) && inline_val.is_none() {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if let Some(short) = text.strip_prefix('-')
+            && !short.is_empty()
+        {
+            let mut advance = 1usize;
+            for (byte_idx, b) in short.bytes().enumerate() {
+                if SUDO_SHORT_VALUE_FLAGS.contains(&b) {
+                    let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                    advance = if attached.is_empty() { 2 } else { 1 };
+                    break;
+                }
+                if b == b's' || b == b'i' {
+                    shell_mode = true;
+                }
+            }
+            idx += advance;
+            continue;
+        }
+        if is_env_assignment(text) {
+            idx += 1;
+            continue;
+        }
+        break;
     }
-    out.push('"');
+
+    if shell_mode
+        && collect_extras
+        && let Some(rest) = tokens.get(idx..)
+        && !rest.is_empty()
+    {
+        let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
+        if !joined.trim().is_empty() {
+            extra_evals.push(ExtraEvaluation::Command(joined));
+        }
+    }
+
+    idx
 }
 
-fn push_env_split_string(
+fn is_complete_env_flag_prefix(tokens: &[SegmentToken<'_>]) -> bool {
+    let mut idx = 0usize;
+    while let Some(tok) = tokens.get(idx) {
+        let text = tok.text.as_ref();
+        if text == "--" {
+            return false;
+        }
+        if text == "-" {
+            idx += 1;
+            continue;
+        }
+        if let Some((opt, inline_val)) = match_gnu_long_option(text, ENV_ALL_LONG_OPTIONS) {
+            if opt == "split-string" {
+                return false;
+            }
+            if ENV_VALUE_LONG_OPTIONS.contains(&opt) && inline_val.is_none() {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if text.starts_with("--") {
+            idx += 1;
+            continue;
+        }
+        if let Some(short) = text.strip_prefix('-')
+            && !short.is_empty()
+        {
+            let mut advance = 1usize;
+            for (byte_idx, b) in short.bytes().enumerate() {
+                match b {
+                    b'S' => return false,
+                    b'u' | b'C' | b'a' | b'P' => {
+                        let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                        advance = if attached.is_empty() { 2 } else { 1 };
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += advance;
+            continue;
+        }
+        if is_env_assignment(text) {
+            idx += 1;
+            continue;
+        }
+        return false;
+    }
+    idx == tokens.len()
+}
+
+fn push_env_split_tokens(
     split_str: &str,
     trailing: Option<&[SegmentToken<'_>]>,
-    extra_commands: &mut Vec<String>,
+    seen_splits: &mut Vec<String>,
+    extra_evals: &mut Vec<ExtraEvaluation>,
 ) {
-    if extra_commands.len() >= MAX_EXTRA_COMMANDS {
-        return;
-    }
     let trimmed = split_str.trim();
     if trimmed.is_empty() {
         return;
     }
-    let prefixed = if trimmed.starts_with('-') {
-        format!("env {trimmed}")
-    } else {
-        trimmed.to_owned()
-    };
-    extra_commands.push(prefixed.clone());
+    let bounded = truncate_utf8_prefix(trimmed, MAX_SINGLE_EXPANSION_BYTES);
+    if seen_splits.iter().any(|existing| existing == bounded) {
+        return;
+    }
+    if seen_splits.len() < MAX_TOTAL_EXPANSIONS {
+        seen_splits.push(bounded.to_owned());
+    }
 
-    if extra_commands.len() < MAX_EXTRA_COMMANDS
-        && let Some(rest) = trailing
-        && !rest.is_empty()
-    {
-        let mut combined = prefixed;
-        for tok in rest {
-            if combined
-                .len()
-                .saturating_add(tok.text.len().saturating_mul(2))
-                .saturating_add(3)
-                > MAX_ENCODED_COMMAND_BYTES
-            {
-                return;
+    let split_tokens = tokenize_segment(bounded);
+    if split_tokens.is_empty() {
+        return;
+    }
+
+    let starts_with_flag = split_tokens
+        .first()
+        .is_some_and(|tok| tok.text.starts_with('-'));
+
+    // When the split string only contains complete non-splitting `env` flags (e.g. `-i` or
+    // `-u FOO`), the outer `skip_env_flags` loop already continues into `trailing`, so skipping
+    // duplicate re-queuing avoids wasting expansion budget on `-S -i` floods.
+    if starts_with_flag && is_complete_env_flag_prefix(&split_tokens) {
+        return;
+    }
+
+    let mut combined: Vec<SegmentToken<'static>> = Vec::new();
+    let mut total_bytes = 0usize;
+
+    if starts_with_flag {
+        combined.push(SegmentToken {
+            text: Cow::Owned("env".to_owned()),
+            was_quoted: false,
+            is_redirect: false,
+        });
+        total_bytes += 3;
+    }
+
+    for tok in split_tokens {
+        let text = tok.text.as_ref();
+        if total_bytes.saturating_add(text.len()) > MAX_SINGLE_EXPANSION_BYTES {
+            let avail = MAX_SINGLE_EXPANSION_BYTES.saturating_sub(total_bytes);
+            if avail > 0 {
+                combined.push(SegmentToken {
+                    text: Cow::Owned(truncate_utf8_prefix(text, avail).to_owned()),
+                    was_quoted: tok.was_quoted,
+                    is_redirect: tok.is_redirect,
+                });
             }
-            combined.push(' ');
-            append_segment_arg(&mut combined, tok.text);
+            break;
         }
-        extra_commands.push(combined);
+        total_bytes += text.len();
+        combined.push(tok.into_owned());
+    }
+
+    if let Some(rest) = trailing {
+        for tok in rest {
+            let text = tok.text.as_ref();
+            if total_bytes.saturating_add(text.len()) > MAX_SINGLE_EXPANSION_BYTES {
+                // Keep the accumulated command prefix instead of dropping it on trailing padding.
+                break;
+            }
+            total_bytes += text.len();
+            combined.push(tok.clone().into_owned());
+        }
+    }
+
+    if !combined.is_empty() {
+        extra_evals.push(ExtraEvaluation::Tokens(combined));
     }
 }
 
 fn skip_env_flags(
     tokens: &[SegmentToken<'_>],
     mut idx: usize,
-    extra_commands: &mut Vec<String>,
+    collect_extras: bool,
+    extra_evals: &mut Vec<ExtraEvaluation>,
 ) -> usize {
+    let mut seen_splits = Vec::new();
+
     while let Some(tok) = tokens.get(idx) {
-        let text = tok.text;
+        let text = tok.text.as_ref();
         if text == "--" {
-            return idx + 1;
+            idx += 1;
+            while let Some(env_tok) = tokens.get(idx)
+                && is_env_assignment(env_tok.text.as_ref())
+            {
+                idx += 1;
+            }
+            return idx;
         }
         if text == "-" {
             idx += 1;
             continue;
         }
-        if let Some(val) = text.strip_prefix("--split-string=") {
-            let unwrapped = maybe_unwrap_shell_quotes(val, tok.was_quoted);
-            push_env_split_string(unwrapped, tokens.get(idx + 1..), extra_commands);
-            idx += 1;
-            continue;
-        }
-        if text == "--split-string" {
-            if let Some(next) = tokens.get(idx + 1) {
-                push_env_split_string(next.text, tokens.get(idx + 2..), extra_commands);
+        if let Some((opt, inline_val)) = match_gnu_long_option(text, ENV_ALL_LONG_OPTIONS) {
+            if opt == "split-string" {
+                if let Some(val) = inline_val {
+                    if collect_extras {
+                        let unwrapped = maybe_unwrap_shell_quotes(val, tok.was_quoted);
+                        push_env_split_tokens(
+                            unwrapped,
+                            tokens.get(idx + 1..),
+                            &mut seen_splits,
+                            extra_evals,
+                        );
+                    }
+                    idx += 1;
+                } else {
+                    if collect_extras && let Some(next) = tokens.get(idx + 1) {
+                        push_env_split_tokens(
+                            next.text.as_ref(),
+                            tokens.get(idx + 2..),
+                            &mut seen_splits,
+                            extra_evals,
+                        );
+                    }
+                    idx += 2;
+                }
+                continue;
             }
-            idx += 2;
-            continue;
-        }
-        if matches!(
-            text,
-            "--unset"
-                | "--chdir"
-                | "--block-signal"
-                | "--default-signal"
-                | "--ignore-signal"
-                | "--argv0"
-        ) {
-            idx += 2;
+            if ENV_VALUE_LONG_OPTIONS.contains(&opt) && inline_val.is_none() {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
             continue;
         }
         if text.starts_with("--") {
@@ -1146,15 +1831,23 @@ fn skip_env_flags(
                     b'S' => {
                         let attached = short.get(byte_idx + 1..).unwrap_or_default();
                         if !attached.is_empty() {
-                            let unwrapped = maybe_unwrap_shell_quotes(attached, tok.was_quoted);
-                            push_env_split_string(unwrapped, tokens.get(idx + 1..), extra_commands);
+                            if collect_extras {
+                                let unwrapped = maybe_unwrap_shell_quotes(attached, tok.was_quoted);
+                                push_env_split_tokens(
+                                    unwrapped,
+                                    tokens.get(idx + 1..),
+                                    &mut seen_splits,
+                                    extra_evals,
+                                );
+                            }
                             advance = 1;
                         } else {
-                            if let Some(next) = tokens.get(idx + 1) {
-                                push_env_split_string(
-                                    next.text,
+                            if collect_extras && let Some(next) = tokens.get(idx + 1) {
+                                push_env_split_tokens(
+                                    next.text.as_ref(),
                                     tokens.get(idx + 2..),
-                                    extra_commands,
+                                    &mut seen_splits,
+                                    extra_evals,
                                 );
                             }
                             advance = 2;
@@ -1183,45 +1876,92 @@ fn skip_env_flags(
 
 fn resolve_command_verb(
     tokens: &[SegmentToken<'_>],
-    extra_commands: &mut Vec<String>,
+    collect_extras: bool,
+    extra_evals: &mut Vec<ExtraEvaluation>,
 ) -> Option<(usize, String)> {
     let mut idx = 0usize;
     while let Some(tok) = tokens.get(idx) {
-        if !tok.was_quoted && is_env_assignment(tok.text) {
+        let text = tok.text.as_ref();
+        if matches!(text, "(" | "{" | "!" | "&") {
             idx += 1;
             continue;
         }
-        let base = command_basename(tok.text);
+        if !tok.was_quoted
+            && (is_env_assignment(text)
+                || matches!(
+                    text,
+                    "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+                ))
+        {
+            idx += 1;
+            continue;
+        }
+        let candidate = if !tok.was_quoted {
+            text.trim_start_matches(['(', '{', '!'])
+        } else {
+            text
+        };
+        if candidate.is_empty() || (!tok.was_quoted && is_env_assignment(candidate)) {
+            idx += 1;
+            continue;
+        }
+        let base = command_basename(candidate);
         match base.as_str() {
             "sudo" => {
+                idx = skip_sudo_flags(tokens, idx + 1, collect_extras, extra_evals);
+            }
+            "doas" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, DOAS_SHORT_VALUE_FLAGS, &[], &[], false);
+            }
+            "env" => {
+                idx = skip_env_flags(tokens, idx + 1, collect_extras, extra_evals);
+            }
+            "exec" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, b"a", &[], &[], false);
+            }
+            "command" | "nohup" | "time" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, b"", &[], &[], false);
+            }
+            "nice" => {
                 idx = skip_wrapper_flags(
                     tokens,
                     idx + 1,
-                    SUDO_SHORT_VALUE_FLAGS,
-                    SUDO_LONG_VALUE_FLAGS,
-                    true,
+                    b"n",
+                    NICE_VALUE_LONG_OPTIONS,
+                    NICE_ALL_LONG_OPTIONS,
+                    false,
                 );
-            }
-            "doas" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, DOAS_SHORT_VALUE_FLAGS, &[], false);
-            }
-            "env" => {
-                idx = skip_env_flags(tokens, idx + 1, extra_commands);
-            }
-            "command" | "nohup" | "time" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, b"", &[], false);
-            }
-            "nice" => {
-                idx = skip_wrapper_flags(tokens, idx + 1, b"n", &["--adjustment"], false);
             }
             "xargs" => {
                 idx = skip_wrapper_flags(
                     tokens,
                     idx + 1,
                     XARGS_SHORT_VALUE_FLAGS,
-                    XARGS_LONG_VALUE_FLAGS,
+                    XARGS_VALUE_LONG_OPTIONS,
+                    XARGS_ALL_LONG_OPTIONS,
                     false,
                 );
+            }
+            "eval" => {
+                if collect_extras {
+                    let arg_start = if tokens
+                        .get(idx + 1)
+                        .is_some_and(|next| next.text.as_ref() == "--")
+                    {
+                        idx + 2
+                    } else {
+                        idx + 1
+                    };
+                    if let Some(rest) = tokens.get(arg_start..)
+                        && !rest.is_empty()
+                    {
+                        let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
+                        if !joined.trim().is_empty() {
+                            extra_evals.push(ExtraEvaluation::Command(joined));
+                        }
+                    }
+                }
+                return Some((idx, base));
             }
             _ => return Some((idx, base)),
         }
@@ -1230,7 +1970,7 @@ fn resolve_command_verb(
 }
 
 fn non_flag_args<'a>(
-    args: &[SegmentToken<'a>],
+    args: &'a [SegmentToken<'_>],
     value_flags: &[&str],
 ) -> std::vec::IntoIter<&'a str> {
     let mut out = Vec::new();
@@ -1238,22 +1978,23 @@ fn non_flag_args<'a>(
     let mut after_double_dash = false;
 
     while let Some(tok) = args.get(i) {
+        let text = tok.text.as_ref();
         if !after_double_dash {
-            if tok.text == "--" {
+            if text == "--" {
                 after_double_dash = true;
                 i += 1;
                 continue;
             }
-            if value_flags.contains(&tok.text) {
+            if value_flags.contains(&text) {
                 i += 2;
                 continue;
             }
-            if tok.text.starts_with('-') && tok.text.len() > 1 {
+            if text.starts_with('-') && text.len() > 1 {
                 i += 1;
                 continue;
             }
         }
-        out.push(tok.text);
+        out.push(text);
         i += 1;
     }
 
@@ -1265,14 +2006,15 @@ fn has_rm_recursive_and_force(args: &[SegmentToken<'_>]) -> bool {
     let mut has_force = false;
 
     for tok in args {
-        if tok.text == "--" {
+        let text = tok.text.as_ref();
+        if text == "--" {
             break;
         }
-        if tok.text.eq_ignore_ascii_case("--recursive") {
+        if text.eq_ignore_ascii_case("--recursive") {
             has_recursive = true;
-        } else if tok.text.eq_ignore_ascii_case("--force") {
+        } else if text.eq_ignore_ascii_case("--force") {
             has_force = true;
-        } else if let Some(short) = tok.text.strip_prefix('-')
+        } else if let Some(short) = text.strip_prefix('-')
             && !short.starts_with('-')
         {
             if short.bytes().any(|b| b == b'r' || b == b'R') {
@@ -1287,14 +2029,45 @@ fn has_rm_recursive_and_force(args: &[SegmentToken<'_>]) -> bool {
     has_recursive && has_force
 }
 
+fn is_powershell_switch_enabled(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "$false" | "0"
+        ),
+    }
+}
+
 fn has_powershell_remove_recurse_and_force(args: &[SegmentToken<'_>]) -> bool {
     let mut has_recurse = false;
     let mut has_force = false;
 
     for tok in args {
-        if tok.text.eq_ignore_ascii_case("-recurse") {
+        let text = tok.text.as_ref();
+        if text == "--" {
+            break;
+        }
+        let Some(flag_body) = text.strip_prefix('-') else {
+            continue;
+        };
+        if flag_body.starts_with('-') {
+            continue;
+        }
+        let (flag_name, inline_val) = match flag_body.split_once(':') {
+            Some((name, val)) => (name, Some(val)),
+            None => (flag_body, None),
+        };
+        let lower = flag_name.to_ascii_lowercase();
+        if !lower.is_empty()
+            && "recurse".starts_with(&lower)
+            && is_powershell_switch_enabled(inline_val)
+        {
             has_recurse = true;
-        } else if tok.text.eq_ignore_ascii_case("-force") {
+        } else if lower.len() >= 2
+            && "force".starts_with(&lower)
+            && is_powershell_switch_enabled(inline_val)
+        {
             has_force = true;
         }
     }
@@ -1311,26 +2084,28 @@ const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--config-env",
     "--exec-path",
     "--super-prefix",
+    "--attr-source",
 ];
 
 fn find_git_subcommand<'a, 'b>(
     args: &'b [SegmentToken<'a>],
-) -> Option<(&'a str, &'b [SegmentToken<'a>])> {
+) -> Option<(&'b str, &'b [SegmentToken<'a>])> {
     let mut i = 0usize;
     while let Some(tok) = args.get(i) {
-        if tok.text == "--" {
+        let text = tok.text.as_ref();
+        if text == "--" {
             return None;
         }
-        if GIT_GLOBAL_VALUE_FLAGS.contains(&tok.text) {
+        if GIT_GLOBAL_VALUE_FLAGS.contains(&text) {
             i += 2;
             continue;
         }
-        if tok.text.starts_with('-') {
+        if text.starts_with('-') {
             i += 1;
             continue;
         }
         let rest = args.get(i + 1..).unwrap_or_default();
-        return Some((tok.text, rest));
+        return Some((text, rest));
     }
     None
 }
@@ -1351,18 +2126,19 @@ fn classify_git_push(args: &[SegmentToken<'_>]) -> GitPushRisk {
     let mut i = 0usize;
 
     while let Some(tok) = args.get(i) {
+        let text = tok.text.as_ref();
         if !after_double_dash {
-            if tok.text == "--" {
+            if text == "--" {
                 after_double_dash = true;
                 i += 1;
                 continue;
             }
-            if GIT_PUSH_VALUE_FLAGS.contains(&tok.text) {
+            if GIT_PUSH_VALUE_FLAGS.contains(&text) {
                 i += 2;
                 continue;
             }
-            if tok.text.starts_with("--") {
-                let lower = tok.text.to_ascii_lowercase();
+            if text.starts_with("--") {
+                let lower = text.to_ascii_lowercase();
                 if lower == "--force" {
                     has_force = true;
                 } else if let Some(val) = lower.strip_prefix("--force=")
@@ -1376,7 +2152,7 @@ fn classify_git_push(args: &[SegmentToken<'_>]) -> GitPushRisk {
                 i += 1;
                 continue;
             }
-            if let Some(short) = tok.text.strip_prefix('-') {
+            if let Some(short) = text.strip_prefix('-') {
                 if !short.is_empty() && short.bytes().any(|b| b == b'f') {
                     has_force = true;
                 }
@@ -1386,7 +2162,7 @@ fn classify_git_push(args: &[SegmentToken<'_>]) -> GitPushRisk {
         }
 
         // Positional refspec starting with `+` (e.g. `git push origin +main` or `+HEAD:main`).
-        if tok.text.starts_with('+') && tok.text.len() > 1 {
+        if text.starts_with('+') && text.len() > 1 {
             has_force = true;
         }
         i += 1;
@@ -1403,10 +2179,11 @@ fn classify_git_push(args: &[SegmentToken<'_>]) -> GitPushRisk {
 
 fn has_flag_before_double_dash(args: &[SegmentToken<'_>], flag: &str) -> bool {
     for tok in args {
-        if tok.text == "--" {
+        let text = tok.text.as_ref();
+        if text == "--" {
             break;
         }
-        if tok.text.eq_ignore_ascii_case(flag) {
+        if text.eq_ignore_ascii_case(flag) {
             return true;
         }
     }
@@ -1415,10 +2192,11 @@ fn has_flag_before_double_dash(args: &[SegmentToken<'_>], flag: &str) -> bool {
 
 fn has_chmod_reference_flag(args: &[SegmentToken<'_>]) -> bool {
     for tok in args {
-        if tok.text == "--" {
+        let text = tok.text.as_ref();
+        if text == "--" {
             break;
         }
-        if tok.text == "--reference" || tok.text.starts_with("--reference=") {
+        if text == "--reference" || text.starts_with("--reference=") {
             return true;
         }
     }
@@ -1426,9 +2204,12 @@ fn has_chmod_reference_flag(args: &[SegmentToken<'_>]) -> bool {
 }
 
 fn is_insecure_chmod_mode(mode: &str) -> bool {
-    // Octal modes: 3 or 4 octal digits where the `other` write bit (0o002) is set
-    // (catches 777, 0777, 4777, 2777, 1777, 666, 0666, 4666, etc.).
-    if (3..=4).contains(&mode.len())
+    // Octal modes: 3 or more octal digits (allowing arbitrary leading zeros like `00777`) where
+    // the value fits in <= 4 significant octal digits and the `other` write bit (0o002) is set
+    // (catches 777, 0777, 00777, 4777, 2777, 1777, 666, 00666, etc.).
+    let significant = mode.trim_start_matches('0');
+    if mode.len() >= 3
+        && significant.len() <= 4
         && mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
         && let Some(&last) = mode.as_bytes().last()
         && ((last - b'0') & 0b010) != 0
@@ -1454,14 +2235,15 @@ fn is_insecure_chmod_mode(mode: &str) -> bool {
 
 fn has_in_place_flag(args: &[SegmentToken<'_>]) -> bool {
     for tok in args {
-        if tok.text == "--" {
+        let text = tok.text.as_ref();
+        if text == "--" {
             break;
         }
-        let lower = tok.text.to_ascii_lowercase();
+        let lower = text.to_ascii_lowercase();
         if lower == "--in-place" || lower.starts_with("--in-place=") {
             return true;
         }
-        if let Some(short) = tok.text.strip_prefix('-')
+        if let Some(short) = text.strip_prefix('-')
             && !short.starts_with('-')
             && short.bytes().any(|b| b == b'i')
         {
@@ -1505,13 +2287,24 @@ fn maybe_unwrap_shell_quotes(value: &str, was_quoted: bool) -> &str {
     value.get(1..bytes.len() - 1).unwrap_or(value)
 }
 
-fn join_tokens(tokens: &[SegmentToken<'_>]) -> String {
+fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize) -> String {
     let mut out = String::new();
     for (idx, tok) in tokens.iter().enumerate() {
-        if idx > 0 {
+        let text = tok.text.as_ref();
+        let sep = usize::from(idx > 0);
+        if out.len().saturating_add(sep) >= max_bytes {
+            break;
+        }
+        if sep > 0 {
             out.push(' ');
         }
-        out.push_str(tok.text);
+        let avail = max_bytes.saturating_sub(out.len());
+        if text.len() <= avail {
+            out.push_str(text);
+        } else {
+            out.push_str(truncate_utf8_prefix(text, avail));
+            break;
+        }
     }
     out
 }
@@ -1530,17 +2323,26 @@ fn extract_shell_inline_scripts(shell: &str, args: &[SegmentToken<'_>]) -> Vec<S
     scripts
 }
 
+fn is_plain_shell_opt_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.starts_with('+')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn extract_posix_shell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
     let mut saw_c_flag = false;
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
-        let text = arg.text;
+        let text = arg.text.as_ref();
         if text == "--" || text == "-" {
             if saw_c_flag
                 && let Some(script) = args.get(i + 1)
                 && !script.text.trim().is_empty()
             {
-                scripts.push(script.text.to_owned());
+                scripts.push(script.text.as_ref().to_owned());
             }
             break;
         }
@@ -1556,7 +2358,7 @@ fn extract_posix_shell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut V
             if let Some(script) = args.get(i + 1)
                 && !script.text.trim().is_empty()
             {
-                scripts.push(script.text.to_owned());
+                scripts.push(script.text.as_ref().to_owned());
             }
             break;
         }
@@ -1571,20 +2373,38 @@ fn extract_posix_shell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut V
         if (text.starts_with('-') || text.starts_with('+')) && text.len() > 1 {
             let is_minus = text.starts_with('-');
             let short = text.get(1..).unwrap_or_default();
-            if is_minus && short.bytes().any(|b| b == b'c') {
-                saw_c_flag = true;
-            }
-            let opt_args = short.bytes().filter(|&b| b == b'o' || b == b'O').count();
-            i += 1;
-            for _ in 0..opt_args {
-                if let Some(next) = args.get(i)
-                    && !next.text.starts_with('-')
-                    && !next.text.starts_with('+')
-                {
-                    i += 1;
-                } else {
+            let mut needs_opt_arg = false;
+
+            for (byte_idx, b) in short.bytes().enumerate() {
+                if is_minus && b == b'c' {
+                    saw_c_flag = true;
+                }
+                if b == b'o' || b == b'O' {
+                    let attached = short.get(byte_idx + 1..).unwrap_or_default();
+                    if attached.is_empty() {
+                        needs_opt_arg = true;
+                    } else if (!saw_c_flag || attached.len() == 1)
+                        && args
+                            .get(i + 1)
+                            .is_some_and(|next| is_plain_shell_opt_name(next.text.as_ref()))
+                        && args.get(i + 2).is_some()
+                    {
+                        if is_minus && attached.bytes().any(|ab| ab == b'c') {
+                            saw_c_flag = true;
+                        }
+                        needs_opt_arg = true;
+                    }
                     break;
                 }
+            }
+
+            i += 1;
+            if needs_opt_arg
+                && let Some(next) = args.get(i)
+                && !next.text.starts_with('-')
+                && !next.text.starts_with('+')
+            {
+                i += 1;
             }
             continue;
         }
@@ -1598,35 +2418,33 @@ fn extract_posix_shell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut V
 fn extract_fish_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
-        let text = arg.text;
+        let text = arg.text.as_ref();
         if text == "--" {
             break;
         }
-        if let Some(script) = text
-            .strip_prefix("--command=")
-            .or_else(|| text.strip_prefix("--init-command="))
-        {
-            let unwrapped = maybe_unwrap_shell_quotes(script, arg.was_quoted);
-            if !unwrapped.trim().is_empty() {
-                scripts.push(unwrapped.to_owned());
+        if let Some((opt, inline_val)) = match_gnu_long_option(text, FISH_ALL_LONG_OPTIONS) {
+            if matches!(opt, "command" | "init-command") {
+                if let Some(script) = inline_val {
+                    let unwrapped = maybe_unwrap_shell_quotes(script, arg.was_quoted);
+                    if !unwrapped.trim().is_empty() {
+                        scripts.push(unwrapped.to_owned());
+                    }
+                    i += 1;
+                } else {
+                    if let Some(script) = args.get(i + 1)
+                        && !script.text.trim().is_empty()
+                    {
+                        scripts.push(script.text.as_ref().to_owned());
+                    }
+                    i += 2;
+                }
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if matches!(text, "--command" | "--init-command") {
-            if let Some(script) = args.get(i + 1)
-                && !script.text.trim().is_empty()
-            {
-                scripts.push(script.text.to_owned());
+            if FISH_VALUE_LONG_OPTIONS.contains(&opt) && inline_val.is_none() {
+                i += 2;
+            } else {
+                i += 1;
             }
-            i += 2;
-            continue;
-        }
-        if matches!(
-            text,
-            "--debug" | "--debug-output" | "--features" | "--profile" | "--profile-startup"
-        ) {
-            i += 2;
             continue;
         }
         if let Some(short) = text.strip_prefix('-')
@@ -1648,7 +2466,7 @@ fn extract_fish_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Stri
                             if let Some(script) = args.get(i + 1)
                                 && !script.text.trim().is_empty()
                             {
-                                scripts.push(script.text.to_owned());
+                                scripts.push(script.text.as_ref().to_owned());
                             }
                             advance = 2;
                         }
@@ -1673,10 +2491,35 @@ fn extract_fish_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Stri
     }
 }
 
+fn is_powershell_command_flag(lower: &str) -> bool {
+    matches!(
+        lower,
+        "c" | "cmd" | "com" | "comm" | "comma" | "comman" | "command" | "cwa"
+    ) || (lower.len() >= 8 && "commandwithargs".starts_with(lower))
+}
+
+fn is_powershell_encoded_command_flag(lower: &str) -> bool {
+    matches!(lower, "e" | "ec") || (lower.len() >= 2 && "encodedcommand".starts_with(lower))
+}
+
+fn is_powershell_value_flag(lower: &str) -> bool {
+    matches!(lower, "ep" | "wd" | "if" | "of" | "w" | "v")
+        || (lower.len() >= 2 && "executionpolicy".starts_with(lower))
+        || (lower.len() >= 2 && "windowstyle".starts_with(lower))
+        || (lower.len() >= 2 && "workingdirectory".starts_with(lower))
+        || (lower.len() >= 4 && "configurationname".starts_with(lower))
+        || (lower.len() >= 4 && "configurationfile".starts_with(lower))
+        || (lower.len() >= 2 && "version".starts_with(lower))
+        || (lower.len() >= 2 && "outputformat".starts_with(lower))
+        || (lower.len() >= 3 && "inputformat".starts_with(lower))
+        || (lower.len() >= 2 && "custompipename".starts_with(lower))
+        || (lower.len() >= 2 && "settingsfile".starts_with(lower))
+}
+
 fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
-        let text = arg.text;
+        let text = arg.text.as_ref();
         if text == "--" {
             break;
         }
@@ -1693,10 +2536,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
         };
         let lower = flag_name.to_ascii_lowercase();
 
-        if matches!(
-            lower.as_str(),
-            "c" | "cmd" | "com" | "comm" | "comma" | "comman" | "command"
-        ) {
+        if is_powershell_command_flag(&lower) {
             if let Some(val) = inline_val {
                 if !val.trim().is_empty() {
                     scripts.push(val.to_owned());
@@ -1704,39 +2544,26 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
                 if let Some(rest) = args.get(i + 1..)
                     && !rest.is_empty()
                 {
-                    scripts.push(format!("{val} {}", join_tokens(rest)));
+                    scripts.push(format!(
+                        "{val} {}",
+                        join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES)
+                    ));
                 }
             } else if let Some(rest) = args.get(i + 1..) {
                 if let Some(first) = rest.first()
                     && !first.text.trim().is_empty()
                 {
-                    scripts.push(first.text.to_owned());
+                    scripts.push(first.text.as_ref().to_owned());
                 }
                 if rest.len() > 1 {
-                    scripts.push(join_tokens(rest));
+                    scripts.push(join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES));
                 }
             }
             break;
         }
 
-        if matches!(
-            lower.as_str(),
-            "e" | "ec"
-                | "en"
-                | "enc"
-                | "enco"
-                | "encod"
-                | "encode"
-                | "encoded"
-                | "encodedc"
-                | "encodedco"
-                | "encodedcom"
-                | "encodedcomm"
-                | "encodedcomma"
-                | "encodedcomman"
-                | "encodedcommand"
-        ) {
-            let encoded = inline_val.or_else(|| args.get(i + 1).map(|next| next.text));
+        if is_powershell_encoded_command_flag(&lower) {
+            let encoded = inline_val.or_else(|| args.get(i + 1).map(|next| next.text.as_ref()));
             if let Some(raw) = encoded
                 && !raw.trim().is_empty()
             {
@@ -1749,25 +2576,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
             break;
         }
 
-        if inline_val.is_none()
-            && matches!(
-                lower.as_str(),
-                "ep" | "executionpolicy"
-                    | "wd"
-                    | "workingdirectory"
-                    | "configurationname"
-                    | "if"
-                    | "inputformat"
-                    | "of"
-                    | "outputformat"
-                    | "w"
-                    | "windowstyle"
-                    | "settingsfile"
-                    | "custompipename"
-                    | "v"
-                    | "version"
-            )
-        {
+        if inline_val.is_none() && is_powershell_value_flag(&lower) {
             i += 2;
             continue;
         }
@@ -1796,36 +2605,63 @@ fn push_cmd_script_candidate(raw: &str, scripts: &mut Vec<String>) {
 fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
-        let text = arg.text;
-        let lower = text.to_ascii_lowercase();
-        if lower == "/c" || lower == "/k" {
-            if let Some(rest) = args.get(i + 1..) {
-                if let Some(first) = rest.first() {
-                    push_cmd_script_candidate(first.text, scripts);
-                }
-                if rest.len() > 1 {
-                    push_cmd_script_candidate(&join_tokens(rest), scripts);
-                }
-            }
+        let text = arg.text.as_ref();
+        if !text.starts_with('/') {
             break;
         }
-        if (lower.starts_with("/c") || lower.starts_with("/k"))
-            && let Some(inline_head) = text.get(2..)
-            && !inline_head.trim().is_empty()
-        {
-            push_cmd_script_candidate(inline_head, scripts);
-            if let Some(rest) = args.get(i + 1..)
-                && !rest.is_empty()
-            {
-                push_cmd_script_candidate(&format!("{inline_head} {}", join_tokens(rest)), scripts);
+
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
+        let mut found_exec = false;
+        while bytes.get(pos) == Some(&b'/') {
+            let Some(&flag_byte) = bytes.get(pos + 1) else {
+                break;
+            };
+            match flag_byte.to_ascii_lowercase() {
+                b'c' | b'k' | b'r' => {
+                    let inline_head = text.get(pos + 2..).unwrap_or_default();
+                    if !inline_head.trim().is_empty() {
+                        push_cmd_script_candidate(inline_head, scripts);
+                        if let Some(rest) = args.get(i + 1..)
+                            && !rest.is_empty()
+                        {
+                            let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
+                            push_cmd_script_candidate(&format!("{inline_head} {joined}"), scripts);
+                        }
+                    } else if let Some(rest) = args.get(i + 1..) {
+                        if let Some(first) = rest.first() {
+                            push_cmd_script_candidate(first.text.as_ref(), scripts);
+                        }
+                        if rest.len() > 1 {
+                            push_cmd_script_candidate(
+                                &join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES),
+                                scripts,
+                            );
+                        }
+                    }
+                    found_exec = true;
+                    break;
+                }
+                b if b.is_ascii_alphabetic() => {
+                    pos += 2;
+                    if bytes.get(pos) == Some(&b':') {
+                        pos += 1;
+                        while let Some(&b2) = bytes.get(pos) {
+                            if b2 == b'/' {
+                                break;
+                            }
+                            pos += 1;
+                        }
+                    }
+                }
+                _ => break,
             }
+        }
+
+        if found_exec {
             break;
         }
-        if text.starts_with('/') {
-            i += 1;
-            continue;
-        }
-        break;
+        i += 1;
     }
 }
 
@@ -1910,16 +2746,16 @@ fn decode_powershell_encoded_command(encoded: &str) -> Vec<String> {
     if !pairs.is_empty() && trailing.is_empty() {
         let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         if let Ok(utf16) = String::from_utf16(&units) {
-            let trimmed = utf16.trim_start_matches('\u{feff}').trim();
-            if !trimmed.is_empty() && !trimmed.contains('\0') {
+            let cleaned = utf16.trim_start_matches('\u{feff}').replace('\0', "");
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
                 out.push(trimmed.to_owned());
             }
         }
     }
-    if !bytes.contains(&0)
-        && let Ok(utf8) = std::str::from_utf8(&bytes)
-    {
-        let trimmed = utf8.trim();
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        let cleaned = utf8.trim_start_matches('\u{feff}').replace('\0', "");
+        let trimmed = cleaned.trim();
         if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
             out.push(trimmed.to_owned());
         }
@@ -2061,7 +2897,7 @@ fn is_production_deploy_command(verb: &str, args: &[SegmentToken<'_>]) -> bool {
             .is_some_and(|sub| {
                 sub.eq_ignore_ascii_case("apply") || sub.eq_ignore_ascii_case("delete")
             });
-            has_mutating_subcmd && args.iter().any(|tok| has_prod_word(tok.text))
+            has_mutating_subcmd && args.iter().any(|tok| has_prod_word(tok.text.as_ref()))
         }
         "helm" => {
             let has_mutating_subcmd = non_flag_args(
@@ -2072,7 +2908,7 @@ fn is_production_deploy_command(verb: &str, args: &[SegmentToken<'_>]) -> bool {
             .is_some_and(|sub| {
                 sub.eq_ignore_ascii_case("upgrade") || sub.eq_ignore_ascii_case("uninstall")
             });
-            has_mutating_subcmd && args.iter().any(|tok| has_prod_word(tok.text))
+            has_mutating_subcmd && args.iter().any(|tok| has_prod_word(tok.text.as_ref()))
         }
         "fly" | "flyctl" => non_flag_args(args, &[])
             .next()
@@ -2093,8 +2929,8 @@ fn is_production_deploy_command(verb: &str, args: &[SegmentToken<'_>]) -> bool {
             let mut saw_deploy = false;
             let mut saw_prod = false;
             for tok in args {
-                let d = is_deploy_word(tok.text);
-                let p = has_prod_word(tok.text);
+                let d = is_deploy_word(tok.text.as_ref());
+                let p = has_prod_word(tok.text.as_ref());
                 if d && p {
                     return true;
                 }
@@ -2104,7 +2940,7 @@ fn is_production_deploy_command(verb: &str, args: &[SegmentToken<'_>]) -> bool {
             saw_deploy && saw_prod
         }
         v if is_deploy_word(v) => {
-            has_prod_word(v) || args.iter().any(|tok| has_prod_word(tok.text))
+            has_prod_word(v) || args.iter().any(|tok| has_prod_word(tok.text.as_ref()))
         }
         _ => false,
     }

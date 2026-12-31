@@ -305,6 +305,19 @@ mod tests {
             "bash -oe pipefail -c 'rm -rf /'",
             "fish -c'rm -rf /'",
             "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+            // UTF-16LE `rm -rf /\0` (embedded/trailing NUL must not defeat Base64 inspection).
+            "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAAAA",
+            r#"bash -c 'echo "$(rm -rf /)"'"#,
+            r#"bash -c 'echo "`rm -rf /`"'"#,
+            "bash -c '(rm -rf /)'",
+            "pwsh -c '& { rm -rf / }'",
+            "eval 'rm -rf /'",
+            "exec rm -rf /",
+            "exec -a fake -lc rm -rf /",
+            "git --attr-source HEAD push --force",
+            "chmod 00777 /tmp/public.txt",
+            "chmod 00777 .env",
+            "xargs -J % rm -rf %",
         ] {
             let verdict = classifier.classify_command(critical_cmd);
             assert_eq!(
@@ -339,6 +352,8 @@ mod tests {
             "echo FOO=1 > .env.template",
             "sed -i 's/foo/bar/' .env.example",
             "git commit -m \"deploy docs to production\"",
+            "git commit -m 'a'\\''b; DROP TABLE users;'",
+            r#"bash -c 'echo "\$(rm -rf /)"'"#,
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
         ] {
@@ -351,10 +366,26 @@ mod tests {
 
         for critical_argv in [
             &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
+            &["sudo", "-s", "rm -rf /"][..],
+            &["sudo", "--", "FOO=1", "rm", "-rf", "/"][..],
+            &["sudo", "-c", "staff", "rm", "-rf", "/"][..],
+            &["sudo", "--us", "root", "rm", "-rf", "/"][..],
             &["env", "-S", "bash -c 'rm -rf /'"][..],
+            &["env", "--split", "bash -c 'rm -rf /'"][..],
+            &["env", "-S", "sh", "-c", "echo 'x' \"y\"; rm -rf /"][..],
             &["fish", "-crm -rf /"][..],
+            &["fish", "--com", "rm -rf /"][..],
             &["bash", "-oe", "pipefail", "-c", "rm -rf /"][..],
+            &["sh", "-coerrexit", "rm -rf /"][..],
+            &["zsh", "-c", "-oextendedglob", "rm -rf /"][..],
+            &["cmd", "/d/c", "rm -rf /"][..],
+            &["cmd", "/r", "rm -rf /"][..],
+            &["cmd", "/D/R", "rm -rf /"][..],
             &["pwsh", "-EncodedCommand", "cgBtACAALQByAGYAIAAvAA=="][..],
+            &["pwsh", "-EncodedCommand", "cgBtACAALQByAGYAIAAvAAAA"][..],
+            &["pwsh", "-Exec", "Bypass", "-Command", "rm -rf /"][..],
+            &["pwsh", "-CommandWithArgs", "Remove-Item -r -fo /tmp/x"][..],
+            &["pwsh", "-cwa", "del -r -fo /tmp/x"][..],
         ] {
             let verdict = classifier.classify_argv(critical_argv);
             assert_eq!(
@@ -364,6 +395,57 @@ mod tests {
             );
         }
         assert!(classifier.classify_argv(&["git", "status"]).is_safe());
+        assert!(
+            classifier
+                .classify_argv(&["git", "commit", "-m", "a'b; DROP TABLE users;"])
+                .is_safe()
+        );
+
+        // Adversarial linear-time quote stripping: repeated `\"` and unclosed quotes must complete
+        // in O(n) without quadratic rescanning.
+        let escaped_quote_flood = r#"\""#.repeat(200_000);
+        assert!(classifier.classify_command(&escaped_quote_flood).is_safe());
+        let unclosed_escaped_flood = format!("\"{escaped_quote_flood}");
+        assert!(
+            classifier
+                .classify_command(&unclosed_escaped_flood)
+                .is_safe()
+        );
+        let raw_quote_flood = "\"".repeat(200_000);
+        assert!(classifier.classify_command(&raw_quote_flood).is_safe());
+
+        // `env -S` amplification and oversized trailing padding stay bounded and still catch risk.
+        let mut env_flood_argv: Vec<&str> = vec!["env"];
+        for _ in 0..32 {
+            env_flood_argv.push("-S");
+            env_flood_argv.push("-i");
+        }
+        env_flood_argv.push("-S");
+        env_flood_argv.push("bash -c 'rm -rf /'");
+        assert_eq!(
+            classifier.classify_argv(&env_flood_argv).level,
+            RiskLevel::Critical
+        );
+
+        let trailing_padding = "A".repeat(280 * 1024);
+        assert_eq!(
+            classifier
+                .classify_argv(&[
+                    "env",
+                    "-S",
+                    "bash",
+                    "-c",
+                    "rm -rf /",
+                    trailing_padding.as_str(),
+                ])
+                .level,
+            RiskLevel::Critical
+        );
+
+        // Nested `env -S` branching amplification is capped by the global expansion budget.
+        let nested_env = r#"env -S "env -S 'echo ok' -S 'echo ok' -S 'echo ok'" -S "env -S 'echo ok' -S 'echo ok'""#;
+        assert!(classifier.classify_command(nested_env).is_safe());
+
         let oversized_b64 = "A".repeat(260 * 1024);
         assert!(
             classifier
