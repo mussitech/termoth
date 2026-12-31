@@ -408,3 +408,38 @@ fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
 
     Ok(())
 }
+
+#[test]
+fn resize_drains_mode_2048_size_report_and_render_hold_immediately() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+
+    // Enable Mode 2048 in-band size reports and DEC 2026 synchronized output.
+    let enable = pane.feed(b"\x1b[?2048h\x1b[?2026h")?;
+    assert!(enable.synchronized_output);
+    assert!(
+        enable
+            .effects
+            .contains(&VtEffect::WritePty(b"\x1b[48;24;80;480;800t".to_vec())),
+        "expected initial Mode 2048 size report on enable, got {:?}",
+        enable.effects
+    );
+
+    // Resizing must drain the Mode 2048 WritePty reply and RenderHold release immediately
+    // without stranding effects until a subsequent `feed()`.
+    let resize_effects = pane.resize(GridSizePx::new(120, 40, 10, 20))?;
+    assert!(
+        resize_effects.contains(&VtEffect::WritePty(b"\x1b[48;40;120;800;1200t".to_vec())),
+        "expected Mode 2048 in-band size report immediately on resize, got {resize_effects:?}"
+    );
+    assert!(
+        resize_effects.contains(&VtEffect::RenderHold { held: false }),
+        "expected RenderHold release immediately on resize, got {resize_effects:?}"
+    );
+
+    // Subsequent empty feed must not re-emit already-drained resize effects.
+    let after = pane.feed(b"")?;
+    assert!(!after.synchronized_output);
+    assert!(after.effects.is_empty());
+
+    Ok(())
+}

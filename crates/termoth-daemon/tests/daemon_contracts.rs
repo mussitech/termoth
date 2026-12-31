@@ -278,6 +278,53 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     )
     .await?;
 
+    // Verify no-op resize succeeds cleanly, grid resize delivers a Full delta at the new
+    // dimensions, and pixel-only resize updates VT pixel geometry cleanly.
+    client2.resize_pane(pane_id, size).await?;
+    let resized = TerminalSize {
+        cols: 100,
+        rows: 30,
+        pixel_width: 1000,
+        pixel_height: 600,
+    };
+    client2.resize_pane(pane_id, resized).await?;
+    let resize_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = resize_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for Full RenderDelta after resize".into());
+        }
+        let maybe_event = tokio::time::timeout(remaining, client2.recv_event())
+            .await
+            .map_err(|_| "timed out waiting for Full RenderDelta after resize")?;
+        let Some(event) = maybe_event else {
+            return Err("daemon disconnected before Full RenderDelta after resize".into());
+        };
+        if let DaemonEvent::RenderDelta {
+            pane_id: ev_pane,
+            seq,
+            delta,
+        } = event
+            && ev_pane == pane_id
+        {
+            client2.frame_ack(pane_id, seq).await?;
+            if delta.cols == resized.cols && delta.rows == resized.rows {
+                assert_eq!(
+                    delta.dirty,
+                    RenderDirtyKind::Full,
+                    "first delta after grid resize must be a clean Full frame"
+                );
+                break;
+            }
+        }
+    }
+    let pixel_only = TerminalSize {
+        pixel_width: 2000,
+        pixel_height: 1200,
+        ..resized
+    };
+    client2.resize_pane(pane_id, pixel_only).await?;
+
     // Cleanly close pane and verify it disappears from live pane listings.
     let _exit_code = client2.close_pane(pane_id, false).await?;
     let after_close = client2.list_panes().await?;

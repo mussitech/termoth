@@ -825,10 +825,21 @@ impl WorkspaceView {
         self.daemon.reconnect();
     }
 
-    fn reset_connection_tracking(&mut self) {
+    fn reset_connection_tracking(&mut self, cx: &mut Context<Self>) {
         self.last_reported_sizes.clear();
-        for entry in self.panes.values_mut() {
-            entry.last_applied_seq = None;
+        let canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .values_mut()
+            .map(|entry| {
+                entry.last_applied_seq = None;
+                entry.canvas.clone()
+            })
+            .collect();
+        for canvas in canvases {
+            canvas.update(cx, |canvas, cx| {
+                canvas.reset_reported_size();
+                cx.notify();
+            });
         }
         if let Some(monitor) = self.monitor.as_ref() {
             monitor.clear_targets();
@@ -847,9 +858,11 @@ impl WorkspaceView {
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
             TerminalCanvasEvent::Resize(size) => {
-                if self.last_reported_sizes.get(&pane_id) != Some(size) {
+                let prev = self.last_reported_sizes.get(&pane_id).copied();
+                if prev != Some(*size) {
+                    let immediate = prev.is_none();
                     self.last_reported_sizes.insert(pane_id, *size);
-                    self.daemon.resize_pane(pane_id, *size);
+                    self.daemon.resize_pane(pane_id, *size, immediate);
                 }
             }
             TerminalCanvasEvent::Focused(focused_pane_id) => {
@@ -934,18 +947,18 @@ impl WorkspaceView {
                 );
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
                 self.sync_existing_panes(existing_panes, window, cx);
                 self.daemon.list_pane_pids();
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_error = Some(self.sanitize(&message));
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::Disconnected => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
-                self.reset_connection_tracking();
+                self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::PaneList { panes } => {
                 self.sync_existing_panes(panes, window, cx);

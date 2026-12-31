@@ -13,7 +13,7 @@
 //!   and `PtySession` (`termoth-pty`) with zero GPU dependency, surviving UI disconnects and
 //!   reattaching with full viewport snapshots (`< 20 ms`).
 //! - **Credit-based VSync delta pacing + DEC 2026**: Emits at most one in-flight `RenderDelta`
-//!   per attached client, respects synchronized output up to a 16 ms safety cap, emits zero IPC
+//!   per attached client, respects synchronized output up to a 150 ms safety cap, emits zero IPC
 //!   for detached panes, and compresses scrollback when detached or idle.
 //! - **Redaction-first persistence**: Titles, working directories, shell labels, OSC 133 command
 //!   blocks, OSC 9/777 notifications, and hook notices pass through `termoth-redact` before
@@ -71,7 +71,7 @@ pub const UNIX_ELOOP: i32 = sys::UNIX_ELOOP;
 pub const DEFAULT_IDLE_COMPRESS_AFTER: Duration = Duration::from_secs(30);
 
 /// Default maximum time to hold a render delta while DEC 2026 synchronized output is active.
-pub const DEFAULT_DEC2026_MAX_HOLD: Duration = Duration::from_millis(16);
+pub const DEFAULT_DEC2026_MAX_HOLD: Duration = Duration::from_millis(150);
 
 /// Default maximum concurrent local IPC client connections accepted by `termothd`.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;

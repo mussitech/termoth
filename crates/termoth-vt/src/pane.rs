@@ -8,6 +8,7 @@ use crate::types::{
     FeedReport, FormatKind, FormatOpts, GridPos, GridSizePx, KeyModeState, KittyImageData,
     MemorySnapshot, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange,
     SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle, VtCapabilities,
+    VtEffect,
 };
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
@@ -156,8 +157,9 @@ pub trait VtEngine {
     /// Feeds raw PTY output bytes into the VT parser and drains all resulting side effects.
     fn feed(&mut self, bytes: &[u8]) -> Result<FeedReport, VtError>;
 
-    /// Resizes the terminal grid and cell pixel geometry.
-    fn resize(&mut self, size: GridSizePx) -> Result<(), VtError>;
+    /// Resizes the terminal grid and cell pixel geometry, draining any immediate side effects
+    /// (such as Mode 2048 in-band size reports or DEC 2026 render-hold releases).
+    fn resize(&mut self, size: GridSizePx) -> Result<Vec<VtEffect>, VtError>;
 
     /// Performs a full terminal reset (RIS).
     fn reset(&mut self) -> Result<(), VtError>;
@@ -922,13 +924,14 @@ impl VtEngine for GhosttyPane {
         })
     }
 
-    fn resize(&mut self, size: GridSizePx) -> Result<(), VtError> {
+    fn resize(&mut self, size: GridSizePx) -> Result<Vec<VtEffect>, VtError> {
         if size.cols == 0 || size.rows == 0 {
             return Err(VtError::ZeroDimension {
                 cols: size.cols,
                 rows: size.rows,
             });
         }
+        let prev_size = self.grid_size;
         self.grid_size = size;
         self.effect_sink.set_grid_size(size);
         // SAFETY: `self.terminal.0` is live and dimensions are validated non-zero.
@@ -941,7 +944,13 @@ impl VtEngine for GhosttyPane {
                 size.cell_height_px,
             )
         };
-        check_result(res, "terminal_resize")
+        if let Err(err) = check_result(res, "terminal_resize") {
+            self.grid_size = prev_size;
+            self.effect_sink.set_grid_size(prev_size);
+            let _ = self.effect_sink.drain_effects();
+            return Err(err);
+        }
+        Ok(self.effect_sink.drain_effects())
     }
 
     fn reset(&mut self) -> Result<(), VtError> {
@@ -1409,7 +1418,7 @@ impl fmt::Debug for GhosttyPane {
 ///
 /// Exact C value types are verified against `libghostty-vt` `1.1.0` `terminal.h`:
 /// - `KITTY_IMAGE_MEDIUM_FILE` / `KITTY_IMAGE_MEDIUM_SHARED_MEM` / `TITLE_REPORT`
-///   / `XT_CHECKSUM_REPORT` / `GLYPH_PROTOCOL`: `*const bool`
+///   / `XT_CHECKSUM_REPORT` / `GLYPH_PROTOCOL` / `RESIZE_PULL_SCROLLBACK`: `*const bool`
 /// - `KITTY_IMAGE_MEDIUM_TEMP_FILE`: `*const GhosttyString` (`NULL` disables)
 /// - `KITTY_IMAGE_STORAGE_LIMIT`: `*const u64`
 /// - `APC_MAX_BYTES` / `APC_MAX_BYTES_KITTY` / `SCROLLBACK_MAX_BYTES`
@@ -1529,6 +1538,17 @@ unsafe fn apply_pane_config(terminal: GhosttyTerminal, config: &PaneConfig) -> R
                 (&raw const disabled).cast::<c_void>(),
             ),
             "terminal_set(GLYPH_PROTOCOL=false)",
+        )?;
+        // Windows ConPTY maintains its own active screen buffer without scrollback; disable
+        // scrollback pull on resize so ConPTY and libghostty-vt agree on active rows.
+        #[cfg(windows)]
+        check_result(
+            ghostty_terminal_set(
+                terminal,
+                termoth_vt_sys::GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK,
+                (&raw const disabled).cast::<c_void>(),
+            ),
+            "terminal_set(RESIZE_PULL_SCROLLBACK=false)",
         )?;
     }
     Ok(())
