@@ -13,12 +13,14 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, SpawnPaneRequest, TerminalSize,
+    ApprovalRequest, MAX_PROTOCOL_TEXT_BYTES, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{
-    ProjectId, ProjectState, SplitAxis, SplitDirection, TabId, TabState, WorkspaceTree,
+    ClosePaneOutcome, ProjectId, ProjectState, SplitAxis, SplitDirection, TabId, TabState,
+    WorkspaceTree,
 };
 use termoth_ui::{
     DEFAULT_TERMINAL_FONT_SIZE, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent,
@@ -50,11 +52,11 @@ use crate::chrome::split_view::{
 };
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary,
-    aggregate_cursor_state, chrome_hairline, collapse_home_prefix, current_home_dir,
-    format_display_path, format_primary_shortcut, is_disallowed_ui_char,
-    pane_status_to_cursor_state, resolve_inline_rename_seed, sanitize_display_text_opt,
-    tab_shortcut_hint, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
+    RenameTarget, SanitizedGitSummary, aggregate_cursor_state, chrome_hairline,
+    collapse_home_prefix, current_home_dir, format_display_path, format_primary_shortcut,
+    is_disallowed_ui_char, pane_status_to_cursor_state, resolve_inline_rename_seed,
+    sanitize_display_text_opt, tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{ControlPlaneState, DEFAULT_TIMELINE_LIMIT, PaneAttentionState};
 use crate::git_bridge::{
@@ -594,6 +596,22 @@ impl WorkspaceView {
 
     fn sanitize(&self, raw: &str) -> String {
         sanitize_display_text_opt(self.redactor.as_ref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
+    }
+
+    fn sanitize_control_plane_text(&self, raw: &str) -> String {
+        if raw.is_empty() {
+            return String::new();
+        }
+        match self.redactor.as_ref() {
+            Some(redactor) => redactor.redact_and_sanitize(raw, true, MAX_PROTOCOL_TEXT_BYTES),
+            None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
+        }
+    }
+
+    fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
+        if self.control_plane.on_pane_closed(pane_id) {
+            self.daemon.list_timeline(None, DEFAULT_TIMELINE_LIMIT);
+        }
     }
 
     fn sanitize_path(&self, raw: &str) -> String {
@@ -1564,6 +1582,7 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_error = None;
                 self.control_plane.on_disconnected();
+                self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.sync_existing_panes(existing_panes, window, cx);
                 self.daemon.list_pane_pids();
@@ -1574,11 +1593,13 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_error = Some(self.sanitize(&message));
                 self.control_plane.on_disconnected();
+                self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::Disconnected => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.control_plane.on_disconnected();
+                self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
             }
             DaemonUiEvent::PaneList { panes } => {
@@ -1731,11 +1752,13 @@ impl WorkspaceView {
                         .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
                 }
                 self.last_reported_sizes.remove(&pane_id);
-                let _ = self.workspace.close_pane(pane_id);
-                if self.control_plane.timeline_filter_pane == Some(pane_id)
-                    && self.control_plane.set_timeline_filter_pane(None)
+                let close_outcome = self.workspace.close_pane(pane_id);
+                self.cleanup_closed_pane_control_plane(pane_id);
+                if let Ok(ClosePaneOutcome::Promoted {
+                    new_active_pane, ..
+                }) = close_outcome
                 {
-                    self.daemon.list_timeline(None, DEFAULT_TIMELINE_LIMIT);
+                    self.refresh_tab_metadata_for_pane(new_active_pane);
                 }
                 self.prune_stale_overlays();
                 self.evict_hidden_tab_images(Some(window), cx);
@@ -1745,10 +1768,22 @@ impl WorkspaceView {
                 self.daemon.list_pane_pids();
                 self.schedule_ui_state_save();
             }
-            DaemonUiEvent::ApprovalRequest(req) => {
-                let target_pane = (req.pane_id.0 != 0).then_some(req.pane_id);
-                self.control_plane.on_approval_request(&req);
-                if let Some(pane_id) = target_pane {
+            DaemonUiEvent::ApprovalRequest { request, event_seq } => {
+                let target_pane = (request.pane_id.0 != 0).then_some(request.pane_id);
+                let sanitized = ApprovalRequest {
+                    approval_id: request.approval_id,
+                    pane_id: request.pane_id,
+                    summary: self.sanitize_control_plane_text(&request.summary),
+                    redacted_command: self.sanitize_control_plane_text(&request.redacted_command),
+                    payload_sha256: request.payload_sha256,
+                    risk_level: request.risk_level,
+                    reason: self.sanitize_control_plane_text(&request.reason),
+                };
+                if self
+                    .control_plane
+                    .on_approval_request(&sanitized, event_seq)
+                    && let Some(pane_id) = target_pane
+                {
                     self.sync_pane_attention(pane_id, cx);
                 }
             }
@@ -1764,19 +1799,24 @@ impl WorkspaceView {
                 approval_id,
                 applied,
                 reason,
+                event_seq,
             } => {
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
-                self.control_plane
-                    .on_approval_resolved(approval_id, applied, safe_reason);
+                self.control_plane.on_approval_resolved(
+                    approval_id,
+                    applied,
+                    safe_reason,
+                    Some(event_seq),
+                );
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
                 } else {
                     self.sync_all_pane_attention(cx);
                 }
             }
-            DaemonUiEvent::PendingAsksSnapshot { asks } => {
-                self.control_plane.apply_pending_asks(asks);
+            DaemonUiEvent::PendingAsksSnapshot { asks, snapshot_seq } => {
+                self.control_plane.apply_pending_asks(asks, snapshot_seq);
                 self.sync_all_pane_attention(cx);
             }
             DaemonUiEvent::MthopPeersSnapshot { peers } => {
@@ -1790,15 +1830,22 @@ impl WorkspaceView {
             }
             DaemonUiEvent::ApprovalResolutionOutcome {
                 approval_id,
-                applied,
+                kind,
                 reason,
+                event_seq,
             } => {
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.control_plane.pane_for_approval(approval_id);
-                self.control_plane
-                    .on_approval_resolved(approval_id, applied, safe_reason);
+                self.control_plane.on_approval_resolution_outcome(
+                    approval_id,
+                    kind,
+                    safe_reason,
+                    event_seq,
+                );
                 if let Some(pane_id) = affected_pane {
                     self.sync_pane_attention(pane_id, cx);
+                } else {
+                    self.sync_all_pane_attention(cx);
                 }
             }
             DaemonUiEvent::Error { context, message } => {
@@ -2210,18 +2257,25 @@ impl WorkspaceView {
                     .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
             }
             SpawnPurpose::Restart { replacing_pane } => {
+                self.cleanup_closed_pane_control_plane(replacing_pane);
                 if self
                     .workspace
                     .split_pane(replacing_pane, SplitAxis::Horizontal, pane_id)
                     .is_ok()
                 {
-                    let _ = self.workspace.close_pane(replacing_pane);
+                    let close_outcome = self.workspace.close_pane(replacing_pane);
                     if let Some(removed) = self.panes.remove(&replacing_pane) {
                         removed
                             .canvas
                             .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
                     }
                     self.last_reported_sizes.remove(&replacing_pane);
+                    if let Ok(ClosePaneOutcome::Promoted {
+                        new_active_pane, ..
+                    }) = close_outcome
+                    {
+                        self.refresh_tab_metadata_for_pane(new_active_pane);
+                    }
                     self.daemon.close_pane(replacing_pane, false);
                     self.prune_stale_overlays();
                 } else {
@@ -2524,6 +2578,7 @@ impl WorkspaceView {
                     .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
             }
             self.last_reported_sizes.remove(&pane_id);
+            self.cleanup_closed_pane_control_plane(pane_id);
             self.daemon.close_pane(pane_id, false);
         }
         self.prune_stale_overlays();
@@ -2556,6 +2611,7 @@ impl WorkspaceView {
                     .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
             }
             self.last_reported_sizes.remove(&pane_id);
+            self.cleanup_closed_pane_control_plane(pane_id);
             self.daemon.close_pane(pane_id, false);
         }
         self.prune_stale_overlays();
@@ -2575,13 +2631,20 @@ impl WorkspaceView {
     ) {
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.workspace.active_pane();
-        let _ = self.workspace.close_pane(pane_id);
+        let close_outcome = self.workspace.close_pane(pane_id);
         if let Some(removed) = self.panes.remove(&pane_id) {
             removed
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
         self.last_reported_sizes.remove(&pane_id);
+        self.cleanup_closed_pane_control_plane(pane_id);
+        if let Ok(ClosePaneOutcome::Promoted {
+            new_active_pane, ..
+        }) = close_outcome
+        {
+            self.refresh_tab_metadata_for_pane(new_active_pane);
+        }
         self.daemon.close_pane(pane_id, false);
         self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);

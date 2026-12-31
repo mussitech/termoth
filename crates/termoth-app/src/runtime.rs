@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use termoth_protocol::{
     MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary, PendingAskSummary,
     SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
-use termoth_redact::strip_terminal_escapes_and_invisibles;
+use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
 use termoth_ui::layout::ProjectId;
 use termoth_vt::{KeyModeState, RenderFrameDelta};
@@ -26,7 +27,9 @@ use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runt
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::control_plane_state::{DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT};
+use crate::control_plane_state::{
+    DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, ResolutionFeedbackKind,
+};
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -55,6 +58,7 @@ const CONTROL_PLANE_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const CONTROL_PLANE_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CONTROL_PLANE_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_CONTROL_PLANE_REASON_BYTES: usize = 256;
+const REDACTOR_UNAVAILABLE_REASON: &str = "[redactor unavailable]";
 
 /// Errors encountered while initializing the dedicated Tokio background runtime.
 #[derive(Debug, Error)]
@@ -178,18 +182,26 @@ pub enum DaemonUiEvent {
         pane_id: PaneId,
         exit_code: Option<i32>,
     },
-    /// Pending approval request emitted by `termothd`.
-    ApprovalRequest(ApprovalRequest),
-    /// Approval resolution outcome emitted by `termothd`.
+    /// Pending approval request emitted by `termothd`, stamped with a per-connection sequence.
+    ApprovalRequest {
+        request: ApprovalRequest,
+        event_seq: u64,
+    },
+    /// Approval resolution outcome emitted by `termothd`, stamped with a per-connection sequence.
     ApprovalResolved {
         approval_id: ApprovalId,
         applied: bool,
         reason: Option<String>,
+        event_seq: u64,
     },
     /// External or shell-integration hook event notice.
     HookEventNotice(HookEventNotice),
-    /// Authoritative pending-asks snapshot (P0..P3) returned by `termothd`.
-    PendingAsksSnapshot { asks: Vec<PendingAskSummary> },
+    /// Authoritative pending-asks snapshot (P0..P3) returned by `termothd` alongside the
+    /// per-connection `snapshot_seq` sampled right before issuing `list_pending_asks`.
+    PendingAsksSnapshot {
+        asks: Vec<PendingAskSummary>,
+        snapshot_seq: u64,
+    },
     /// Authoritative discovered `mthop` peers snapshot returned by `termothd`.
     MthopPeersSnapshot { peers: Vec<MthopPeerSummary> },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
@@ -202,8 +214,9 @@ pub enum DaemonUiEvent {
     /// Outcome of a client-initiated CAS `resolve_approval` RPC.
     ApprovalResolutionOutcome {
         approval_id: ApprovalId,
-        applied: bool,
+        kind: ResolutionFeedbackKind,
         reason: Option<String>,
+        event_seq: Option<u64>,
     },
     /// Non-fatal daemon RPC or decode error.
     Error {
@@ -271,23 +284,30 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("exit_code", exit_code)
                 .finish(),
-            Self::ApprovalRequest(req) => f.debug_tuple("ApprovalRequest").field(req).finish(),
+            Self::ApprovalRequest { request, event_seq } => f
+                .debug_struct("ApprovalRequest")
+                .field("request", request)
+                .field("event_seq", event_seq)
+                .finish(),
             Self::ApprovalResolved {
                 approval_id,
                 applied,
                 reason,
+                event_seq,
             } => f
                 .debug_struct("ApprovalResolved")
                 .field("approval_id", approval_id)
                 .field("applied", applied)
                 .field("reason_len", &reason.as_ref().map(String::len))
+                .field("event_seq", event_seq)
                 .finish(),
             Self::HookEventNotice(notice) => {
                 f.debug_tuple("HookEventNotice").field(notice).finish()
             }
-            Self::PendingAsksSnapshot { asks } => f
+            Self::PendingAsksSnapshot { asks, snapshot_seq } => f
                 .debug_struct("PendingAsksSnapshot")
                 .field("count", &asks.len())
+                .field("snapshot_seq", snapshot_seq)
                 .finish(),
             Self::MthopPeersSnapshot { peers } => f
                 .debug_struct("MthopPeersSnapshot")
@@ -304,13 +324,15 @@ impl fmt::Debug for DaemonUiEvent {
                 .finish(),
             Self::ApprovalResolutionOutcome {
                 approval_id,
-                applied,
+                kind,
                 reason,
+                event_seq,
             } => f
                 .debug_struct("ApprovalResolutionOutcome")
                 .field("approval_id", approval_id)
-                .field("applied", applied)
+                .field("kind", kind)
                 .field("reason_len", &reason.as_ref().map(String::len))
+                .field("event_seq", event_seq)
                 .finish(),
             Self::Error { context, message } => f
                 .debug_struct("Error")
@@ -544,6 +566,13 @@ impl ControlPlaneRefreshMask {
         hooks: true,
     };
 
+    const INITIAL_IDLE: Self = Self {
+        asks: true,
+        peers: true,
+        timeline: true,
+        hooks: false,
+    };
+
     const ASKS_ONLY: Self = Self {
         asks: true,
         peers: false,
@@ -556,6 +585,20 @@ impl ControlPlaneRefreshMask {
         peers: true,
         timeline: false,
         hooks: false,
+    };
+
+    const TIMELINE_ONLY: Self = Self {
+        asks: false,
+        peers: false,
+        timeline: true,
+        hooks: false,
+    };
+
+    const TIMELINE_AND_HOOKS: Self = Self {
+        asks: false,
+        peers: false,
+        timeline: true,
+        hooks: true,
     };
 
     const ASKS_AND_PEERS: Self = Self {
@@ -631,6 +674,53 @@ impl ControlPlaneRefreshState {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.pending.merge(mask);
+        }
+        self.notify.notify_one();
+    }
+
+    fn request_initial_hydration(&self) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.pending = if inner.active {
+                ControlPlaneRefreshMask::ALL
+            } else {
+                ControlPlaneRefreshMask::INITIAL_IDLE
+            };
+        }
+        self.notify.notify_one();
+    }
+
+    fn request_periodic_poll(&self) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mask = if inner.active {
+                ControlPlaneRefreshMask::ALL
+            } else {
+                ControlPlaneRefreshMask::ASKS_AND_PEERS
+            };
+            inner.pending.merge(mask);
+        }
+        self.notify.notify_one();
+    }
+
+    fn request_for_hook_notice(&self) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mask = if inner.active {
+                ControlPlaneRefreshMask::TIMELINE_AND_HOOKS
+            } else {
+                ControlPlaneRefreshMask::TIMELINE_ONLY
+            };
             inner.pending.merge(mask);
         }
         self.notify.notify_one();
@@ -717,6 +807,7 @@ struct ConnectionState {
     input_tx: Option<mpsc::Sender<InputCommand>>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
     pending_resizes: Option<Arc<PendingResizes>>,
+    control_plane_event_seq: Option<Arc<AtomicU64>>,
     embedded_shutdown: Option<oneshot::Sender<()>>,
     embedded_task: Option<JoinHandle<()>>,
     pump_task: Option<JoinHandle<()>>,
@@ -731,6 +822,7 @@ fn clear_active_connection(guard: &mut ConnectionState) {
     guard.input_tx = None;
     guard.pending_acks = None;
     guard.pending_resizes = None;
+    guard.control_plane_event_seq = None;
     if let Some(input_task) = guard.input_task.take() {
         input_task.abort();
     }
@@ -755,6 +847,7 @@ pub struct DaemonBridge {
     event_tx: async_channel::Sender<DaemonUiEvent>,
     state: Arc<StdMutex<ConnectionState>>,
     control_plane_refresh: Arc<ControlPlaneRefreshState>,
+    redactor: Option<Arc<Redactor>>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -777,11 +870,21 @@ impl DaemonBridge {
     #[must_use]
     pub fn start(rt: TokioHandle) -> (Self, async_channel::Receiver<DaemonUiEvent>) {
         let (event_tx, event_rx) = async_channel::bounded(UI_EVENT_QUEUE_CAPACITY);
+        let redactor = match Redactor::new() {
+            Ok(redactor) => Some(Arc::new(redactor)),
+            Err(_) => {
+                tracing::error!(
+                    "failed to initialize daemon bridge secret redactor; control-plane reasons will fail closed"
+                );
+                None
+            }
+        };
         let bridge = Self {
             rt,
             event_tx,
             state: Arc::new(StdMutex::new(ConnectionState::default())),
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
+            redactor,
         };
         bridge.connect();
         (bridge, event_rx)
@@ -797,6 +900,7 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         let state = Arc::clone(&self.state);
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
+        let redactor = self.redactor.clone();
 
         let mut guard = self
             .state
@@ -848,6 +952,7 @@ impl DaemonBridge {
             let pending_acks = Arc::new(PendingFrameAcks::default());
             let pending_resizes = Arc::new(PendingResizes::default());
             let pump_pending_resizes = Arc::clone(&pending_resizes);
+            let control_plane_event_seq = Arc::new(AtomicU64::new(0));
 
             struct EmbeddedHandles {
                 shutdown_tx: Option<oneshot::Sender<()>>,
@@ -957,6 +1062,7 @@ impl DaemonBridge {
                     guard.input_tx = Some(input_tx);
                     guard.pending_acks = Some(pending_acks);
                     guard.pending_resizes = Some(pending_resizes);
+                    guard.control_plane_event_seq = Some(Arc::clone(&control_plane_event_seq));
                     guard.input_task = Some(input_task);
                     guard.ack_task = Some(ack_task);
                     guard.resize_task = Some(resize_task);
@@ -1034,29 +1140,30 @@ impl DaemonBridge {
                 let cp_client = Arc::clone(&client);
                 let cp_event_tx = event_tx.clone();
                 let cp_state = Arc::clone(&cp_refresh);
+                let cp_event_seq = Arc::clone(&control_plane_event_seq);
                 let cp_task = rt.spawn(async move {
-                    run_control_plane_worker(cp_client, cp_event_tx, cp_state).await;
+                    run_control_plane_worker(cp_client, cp_event_tx, cp_state, cp_event_seq).await;
                 });
                 guard.control_plane_task = Some(cp_task);
             }
 
             if let Some(mut stream) = event_stream {
                 while let Some(ev) = stream.recv().await {
-                    let trigger_cp_refresh = match &ev {
-                        DaemonEvent::PaneClosed { pane_id, .. } => {
-                            pump_pending_resizes.cancel_pane(*pane_id);
-                            false
-                        }
-                        DaemonEvent::ApprovalRequest(_)
-                        | DaemonEvent::ApprovalResolved { .. }
-                        | DaemonEvent::HookEventNotice(_) => true,
-                        _ => false,
-                    };
-                    if event_tx.send(map_daemon_event(ev)).await.is_err() {
+                    let (ui_event, trigger) = map_daemon_event(
+                        ev,
+                        &control_plane_event_seq,
+                        &pump_pending_resizes,
+                        redactor.as_deref(),
+                    );
+                    if event_tx.send(ui_event).await.is_err() {
                         break;
                     }
-                    if trigger_cp_refresh {
-                        cp_refresh.request(ControlPlaneRefreshMask::ALL);
+                    match trigger {
+                        ControlPlaneEventTrigger::None => {}
+                        ControlPlaneEventTrigger::Mask(mask) => cp_refresh.request(mask),
+                        ControlPlaneEventTrigger::HookNotice => {
+                            cp_refresh.request_for_hook_notice();
+                        }
                     }
                 }
             }
@@ -1086,6 +1193,16 @@ impl DaemonBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .client
             .clone()
+    }
+
+    fn current_control_plane_connection(&self) -> Option<(Arc<DaemonClient>, u64, Arc<AtomicU64>)> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client = guard.client.clone()?;
+        let event_seq = guard.control_plane_event_seq.clone()?;
+        Some((client, guard.generation, event_seq))
     }
 
     /// Queries the daemon for all currently live panes.
@@ -1126,7 +1243,7 @@ impl DaemonBridge {
                         .await;
                 }
                 Err(err) => {
-                    tracing::debug!(error = %err, "list_pane_pids failed");
+                    log_control_plane_rpc_error("list_pane_pids", &err);
                 }
             }
         });
@@ -1294,19 +1411,31 @@ impl DaemonBridge {
     /// Closes `pane_id` through the daemon's Drain-on-Close lifecycle.
     pub fn close_pane(&self, pane_id: PaneId, force: bool) {
         self.cancel_pending_resize(pane_id);
-        let Some(client) = self.current_client() else {
+        let Some((client, expected_generation, _)) = self.current_control_plane_connection() else {
             return;
         };
         let event_tx = self.event_tx.clone();
+        let state = Arc::clone(&self.state);
+        let cp_refresh = Arc::clone(&self.control_plane_refresh);
         self.rt.spawn(async move {
             match run_rpc(client.close_pane(pane_id, force)).await {
                 Ok(exit_code) => {
+                    if !is_connection_generation_current(&state, expected_generation) {
+                        return;
+                    }
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneClosed { pane_id, exit_code })
                         .await;
+                    if is_connection_generation_current(&state, expected_generation) {
+                        cp_refresh.request(ControlPlaneRefreshMask::ASKS_ONLY);
+                    }
                 }
                 Err(err) => {
-                    tracing::debug!(%pane_id, error = %err, "close_pane returned error");
+                    tracing::debug!(
+                        %pane_id,
+                        error_kind = safe_daemon_error_kind(&err),
+                        "close_pane returned error"
+                    );
                 }
             }
         });
@@ -1354,9 +1483,9 @@ impl DaemonBridge {
 
     /// Submits a CAS-verified `resolve_approval` RPC to `termothd` without blocking the UI thread.
     ///
-    /// Always emits [`DaemonUiEvent::ApprovalResolutionOutcome`] (even on `approval_not_applied`,
-    /// RPC timeout, or disconnect) and triggers a coalesced pending-asks refresh so UI state
-    /// never remains wedged in an in-flight state.
+    /// Always emits [`DaemonUiEvent::ApprovalResolutionOutcome`] (unless superseded by a
+    /// disconnect/reconnect generation change, which clears state via `on_disconnected`) and
+    /// triggers a coalesced asks+timeline refresh so UI state never wedges.
     pub fn resolve_approval(
         &self,
         approval_id: ApprovalId,
@@ -1365,11 +1494,14 @@ impl DaemonBridge {
         reason: Option<String>,
     ) {
         let event_tx = self.event_tx.clone();
-        let Some(client) = self.current_client() else {
+        let Some((client, expected_generation, event_seq_counter)) =
+            self.current_control_plane_connection()
+        else {
             let outcome = DaemonUiEvent::ApprovalResolutionOutcome {
                 approval_id,
-                applied: false,
+                kind: ResolutionFeedbackKind::Failed,
                 reason: Some("daemon disconnected".to_owned()),
+                event_seq: None,
             };
             if let Err(async_channel::TrySendError::Full(outcome)) = event_tx.try_send(outcome) {
                 self.rt.spawn(async move {
@@ -1379,41 +1511,92 @@ impl DaemonBridge {
             return;
         };
 
+        let state = Arc::clone(&self.state);
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
+        let redactor = self.redactor.clone();
         self.rt.spawn(async move {
-            match run_rpc(client.resolve_approval(
+            let rpc_res = run_rpc(client.resolve_approval(
                 approval_id,
                 expected_payload_sha256,
                 decision,
                 reason,
             ))
-            .await
-            {
-                Ok(ack) => {
+            .await;
+
+            if !is_connection_generation_current(&state, expected_generation) {
+                return;
+            }
+
+            match rpc_res {
+                Ok(ack) if ack.approval_id != approval_id => {
+                    tracing::debug!(
+                        expected = %approval_id,
+                        received = %ack.approval_id,
+                        "resolve_approval returned mismatched approval_id"
+                    );
                     let _ = event_tx
                         .send(DaemonUiEvent::ApprovalResolutionOutcome {
-                            approval_id: ack.approval_id,
-                            applied: ack.applied,
-                            reason: ack.reason.map(|text| sanitize_bounded_reason(&text)),
+                            approval_id,
+                            kind: ResolutionFeedbackKind::Failed,
+                            reason: Some(
+                                "daemon returned mismatched approval identifier".to_owned(),
+                            ),
+                            event_seq: None,
+                        })
+                        .await;
+                }
+                Ok(ack) if ack.applied => {
+                    let seq = event_seq_counter
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    let safe_reason = ack
+                        .reason
+                        .as_deref()
+                        .map(|text| sanitize_bounded_reason(redactor.as_deref(), text));
+                    let _ = event_tx
+                        .send(DaemonUiEvent::ApprovalResolutionOutcome {
+                            approval_id,
+                            kind: ResolutionFeedbackKind::Applied,
+                            reason: safe_reason,
+                            event_seq: Some(seq),
+                        })
+                        .await;
+                }
+                Ok(ack) => {
+                    let safe_reason = ack
+                        .reason
+                        .as_deref()
+                        .map(|text| sanitize_bounded_reason(redactor.as_deref(), text));
+                    let _ = event_tx
+                        .send(DaemonUiEvent::ApprovalResolutionOutcome {
+                            approval_id,
+                            kind: ResolutionFeedbackKind::NotApplied,
+                            reason: safe_reason,
+                            event_seq: None,
                         })
                         .await;
                 }
                 Err(DaemonError::Remote { code, message }) if code == "approval_not_applied" => {
+                    let safe_reason = sanitize_bounded_reason(redactor.as_deref(), &message);
                     let _ = event_tx
                         .send(DaemonUiEvent::ApprovalResolutionOutcome {
                             approval_id,
-                            applied: false,
-                            reason: Some(sanitize_bounded_reason(&message)),
+                            kind: ResolutionFeedbackKind::NotApplied,
+                            reason: Some(safe_reason),
+                            event_seq: None,
                         })
                         .await;
                 }
                 Err(err) => {
-                    let safe_reason = sanitize_bounded_reason(&err.to_string());
+                    log_control_plane_rpc_error("resolve_approval", &err);
+                    let safe_reason =
+                        sanitize_bounded_reason(redactor.as_deref(), &err.to_string());
                     let _ = event_tx
                         .send(DaemonUiEvent::ApprovalResolutionOutcome {
                             approval_id,
-                            applied: false,
+                            kind: ResolutionFeedbackKind::Failed,
                             reason: Some(safe_reason.clone()),
+                            event_seq: None,
                         })
                         .await;
                     let _ = event_tx
@@ -1424,7 +1607,10 @@ impl DaemonBridge {
                         .await;
                 }
             }
-            cp_refresh.request(ControlPlaneRefreshMask::ASKS_AND_TIMELINE);
+
+            if is_connection_generation_current(&state, expected_generation) {
+                cp_refresh.request(ControlPlaneRefreshMask::ASKS_AND_TIMELINE);
+            }
         });
     }
 }
@@ -1460,177 +1646,196 @@ where
     }
 }
 
-fn sanitize_bounded_reason(raw: &str) -> String {
-    let clean = strip_terminal_escapes_and_invisibles(raw, true);
-    let trimmed = clean.trim();
-    if trimmed.len() <= MAX_CONTROL_PLANE_REASON_BYTES {
-        return trimmed.to_owned();
+fn is_connection_generation_current(
+    state: &StdMutex<ConnectionState>,
+    expected_generation: u64,
+) -> bool {
+    let guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.generation == expected_generation && guard.client.is_some()
+}
+
+fn sanitize_bounded_reason(redactor: Option<&Redactor>, raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
     }
-    let cut = trimmed.floor_char_boundary(MAX_CONTROL_PLANE_REASON_BYTES);
-    trimmed.get(..cut).unwrap_or("").to_owned()
+    let Some(redactor) = redactor else {
+        return REDACTOR_UNAVAILABLE_REASON.to_owned();
+    };
+    redactor
+        .redact_and_sanitize(raw, true, MAX_CONTROL_PLANE_REASON_BYTES)
+        .trim()
+        .to_owned()
+}
+
+fn safe_daemon_error_kind(err: &DaemonError) -> &'static str {
+    match err {
+        DaemonError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut => "timeout",
+        DaemonError::Io(_) => "io",
+        DaemonError::Protocol(_) => "protocol",
+        DaemonError::Codec(_) => "codec",
+        DaemonError::Vt(_) => "vt",
+        DaemonError::Pty(_) => "pty",
+        DaemonError::Store(_) => "store",
+        DaemonError::Redact(_) => "redact",
+        DaemonError::Timeline(_) => "timeline",
+        DaemonError::MissingRuntimeDir => "missing_runtime_dir",
+        DaemonError::UnsafeSocketPath { .. } => "unsafe_socket_path",
+        DaemonError::InsecurePermissions { .. } => "insecure_permissions",
+        DaemonError::AlreadyRunning(_) => "already_running",
+        DaemonError::InvalidEndpoint { .. } => "invalid_endpoint",
+        DaemonError::Disconnected => "disconnected",
+        DaemonError::Remote { .. } => "remote",
+        DaemonError::UnexpectedReply { .. } => "unexpected_reply",
+        DaemonError::PaneNotFound(_) => "pane_not_found",
+        DaemonError::ShuttingDown => "shutting_down",
+        DaemonError::InvalidRequest(_) => "invalid_request",
+        DaemonError::LimitExceeded(_) => "limit_exceeded",
+        DaemonError::InputBackpressure(_) => "input_backpressure",
+        DaemonError::ClientBackpressure => "client_backpressure",
+        DaemonError::InternalClosed => "internal_closed",
+    }
+}
+
+fn log_control_plane_rpc_error(rpc: &'static str, err: &DaemonError) {
+    let error_kind = safe_daemon_error_kind(err);
+    if let DaemonError::Remote { code, .. } = err {
+        let safe_code: String = code
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            .take(64)
+            .collect();
+        tracing::debug!(
+            rpc,
+            error_kind,
+            remote_code = %safe_code,
+            "control-plane RPC failed"
+        );
+    } else {
+        tracing::debug!(rpc, error_kind, "control-plane RPC failed");
+    }
 }
 
 fn is_disconnect_error(err: &DaemonError) -> bool {
     matches!(err, DaemonError::Disconnected | DaemonError::ShuttingDown)
 }
 
-async fn maybe_fetch_asks(
+async fn fetch_and_emit_asks(
     client: &DaemonClient,
+    event_tx: &async_channel::Sender<DaemonUiEvent>,
+    event_seq: &AtomicU64,
     enabled: bool,
-) -> Option<Result<Vec<PendingAskSummary>, DaemonError>> {
-    if enabled {
-        Some(run_rpc(client.list_pending_asks()).await)
-    } else {
-        None
+) -> bool {
+    if !enabled {
+        return true;
+    }
+    let snapshot_seq = event_seq.load(Ordering::Acquire);
+    match run_rpc(client.list_pending_asks()).await {
+        Ok(asks) => event_tx
+            .send(DaemonUiEvent::PendingAsksSnapshot { asks, snapshot_seq })
+            .await
+            .is_ok(),
+        Err(err) => {
+            log_control_plane_rpc_error("list_pending_asks", &err);
+            !is_disconnect_error(&err)
+        }
     }
 }
 
-async fn maybe_fetch_peers(
+async fn fetch_and_emit_peers(
     client: &DaemonClient,
+    event_tx: &async_channel::Sender<DaemonUiEvent>,
     enabled: bool,
-) -> Option<Result<Vec<MthopPeerSummary>, DaemonError>> {
-    if enabled {
-        Some(run_rpc(client.list_mthop_peers()).await)
-    } else {
-        None
+) -> bool {
+    if !enabled {
+        return true;
+    }
+    match run_rpc(client.list_mthop_peers()).await {
+        Ok(peers) => event_tx
+            .send(DaemonUiEvent::MthopPeersSnapshot { peers })
+            .await
+            .is_ok(),
+        Err(err) => {
+            log_control_plane_rpc_error("list_mthop_peers", &err);
+            !is_disconnect_error(&err)
+        }
     }
 }
 
-async fn maybe_fetch_timeline(
+async fn fetch_and_emit_timeline(
     client: &DaemonClient,
+    event_tx: &async_channel::Sender<DaemonUiEvent>,
     enabled: bool,
     pane_id: Option<PaneId>,
     limit: u32,
-) -> Option<Result<Vec<TimelineEventSummary>, DaemonError>> {
-    if enabled {
-        Some(run_rpc(client.list_timeline(pane_id, limit)).await)
-    } else {
-        None
+) -> bool {
+    if !enabled {
+        return true;
+    }
+    match run_rpc(client.list_timeline(pane_id, limit)).await {
+        Ok(events) => event_tx
+            .send(DaemonUiEvent::TimelineSnapshot { pane_id, events })
+            .await
+            .is_ok(),
+        Err(err) => {
+            log_control_plane_rpc_error("list_timeline", &err);
+            !is_disconnect_error(&err)
+        }
     }
 }
 
-async fn maybe_fetch_hooks(
+async fn fetch_and_emit_hooks(
     client: &DaemonClient,
+    event_tx: &async_channel::Sender<DaemonUiEvent>,
     enabled: bool,
     limit: Option<u32>,
-) -> Option<Result<Vec<HookEventSummary>, DaemonError>> {
-    if enabled {
-        Some(run_rpc(client.list_hook_events(limit)).await)
-    } else {
-        None
+) -> bool {
+    if !enabled {
+        return true;
+    }
+    match run_rpc(client.list_hook_events(limit)).await {
+        Ok(events) => event_tx
+            .send(DaemonUiEvent::HookEventsSnapshot { events })
+            .await
+            .is_ok(),
+        Err(err) => {
+            log_control_plane_rpc_error("list_hook_events", &err);
+            !is_disconnect_error(&err)
+        }
     }
 }
 
 async fn execute_control_plane_refresh(
     client: &DaemonClient,
     event_tx: &async_channel::Sender<DaemonUiEvent>,
+    event_seq: &AtomicU64,
     req: ControlPlaneRefreshRequest,
 ) -> bool {
-    let (asks_res, peers_res, timeline_res, hooks_res) = tokio::join!(
-        maybe_fetch_asks(client, req.mask.asks),
-        maybe_fetch_peers(client, req.mask.peers),
-        maybe_fetch_timeline(
+    let (asks_ok, peers_ok, timeline_ok, hooks_ok) = tokio::join!(
+        fetch_and_emit_asks(client, event_tx, event_seq, req.mask.asks),
+        fetch_and_emit_peers(client, event_tx, req.mask.peers),
+        fetch_and_emit_timeline(
             client,
+            event_tx,
             req.mask.timeline,
             req.timeline_pane,
             req.timeline_limit
         ),
-        maybe_fetch_hooks(client, req.mask.hooks, req.hook_events_limit),
+        fetch_and_emit_hooks(client, event_tx, req.mask.hooks, req.hook_events_limit),
     );
 
-    if let Some(res) = asks_res {
-        match res {
-            Ok(asks) => {
-                if event_tx
-                    .send(DaemonUiEvent::PendingAsksSnapshot { asks })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "list_pending_asks refresh failed");
-                if is_disconnect_error(&err) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    if let Some(res) = peers_res {
-        match res {
-            Ok(peers) => {
-                if event_tx
-                    .send(DaemonUiEvent::MthopPeersSnapshot { peers })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "list_mthop_peers refresh failed");
-                if is_disconnect_error(&err) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    if let Some(res) = timeline_res {
-        match res {
-            Ok(events) => {
-                if event_tx
-                    .send(DaemonUiEvent::TimelineSnapshot {
-                        pane_id: req.timeline_pane,
-                        events,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "list_timeline refresh failed");
-                if is_disconnect_error(&err) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    if let Some(res) = hooks_res {
-        match res {
-            Ok(events) => {
-                if event_tx
-                    .send(DaemonUiEvent::HookEventsSnapshot { events })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "list_hook_events refresh failed");
-                if is_disconnect_error(&err) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    true
+    asks_ok && peers_ok && timeline_ok && hooks_ok
 }
 
 async fn run_control_plane_worker(
     client: Arc<DaemonClient>,
     event_tx: async_channel::Sender<DaemonUiEvent>,
     refresh_state: Arc<ControlPlaneRefreshState>,
+    event_seq: Arc<AtomicU64>,
 ) {
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
-    refresh_state.request(ControlPlaneRefreshMask::ALL);
+    refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
 
     loop {
@@ -1654,7 +1859,7 @@ async fn run_control_plane_worker(
                 };
             }
 
-            if !execute_control_plane_refresh(&client, &event_tx, req).await {
+            if !execute_control_plane_refresh(&client, &event_tx, &event_seq, req).await {
                 return;
             }
             last_refresh_at = Some(tokio::time::Instant::now());
@@ -1668,7 +1873,7 @@ async fn run_control_plane_worker(
         };
         tokio::select! {
             () = tokio::time::sleep(poll_interval) => {
-                refresh_state.request(ControlPlaneRefreshMask::ALL);
+                refresh_state.request_periodic_poll();
             }
             () = refresh_state.notify.notified() => {}
         }
@@ -1724,39 +1929,87 @@ fn shutdown_embedded_server(
     }
 }
 
-fn map_daemon_event(event: DaemonEvent) -> DaemonUiEvent {
+enum ControlPlaneEventTrigger {
+    None,
+    Mask(ControlPlaneRefreshMask),
+    HookNotice,
+}
+
+fn map_daemon_event(
+    event: DaemonEvent,
+    control_plane_event_seq: &AtomicU64,
+    pending_resizes: &PendingResizes,
+    redactor: Option<&Redactor>,
+) -> (DaemonUiEvent, ControlPlaneEventTrigger) {
     match event {
         DaemonEvent::RenderDelta {
             pane_id,
             seq,
             delta,
-        } => DaemonUiEvent::RenderDelta {
-            pane_id,
-            seq,
-            delta: Box::new(delta),
-        },
-        DaemonEvent::KeyModeChanged { pane_id, key_mode } => {
-            DaemonUiEvent::KeyModeChanged { pane_id, key_mode }
-        }
-        DaemonEvent::PaneStatusUpdate(update) => DaemonUiEvent::PaneStatusUpdate(update),
+        } => (
+            DaemonUiEvent::RenderDelta {
+                pane_id,
+                seq,
+                delta: Box::new(delta),
+            },
+            ControlPlaneEventTrigger::None,
+        ),
+        DaemonEvent::KeyModeChanged { pane_id, key_mode } => (
+            DaemonUiEvent::KeyModeChanged { pane_id, key_mode },
+            ControlPlaneEventTrigger::None,
+        ),
+        DaemonEvent::PaneStatusUpdate(update) => (
+            DaemonUiEvent::PaneStatusUpdate(update),
+            ControlPlaneEventTrigger::None,
+        ),
         DaemonEvent::PaneClosed { pane_id, exit_code } => {
-            DaemonUiEvent::PaneClosed { pane_id, exit_code }
+            pending_resizes.cancel_pane(pane_id);
+            (
+                DaemonUiEvent::PaneClosed { pane_id, exit_code },
+                ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_ONLY),
+            )
         }
-        DaemonEvent::ApprovalRequest(req) => DaemonUiEvent::ApprovalRequest(req),
+        DaemonEvent::ApprovalRequest(request) => {
+            let event_seq = control_plane_event_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            (
+                DaemonUiEvent::ApprovalRequest { request, event_seq },
+                ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_AND_TIMELINE),
+            )
+        }
         DaemonEvent::ApprovalResolved {
             approval_id,
             applied,
             reason,
-        } => DaemonUiEvent::ApprovalResolved {
-            approval_id,
-            applied,
-            reason,
-        },
-        DaemonEvent::HookEventNotice(notice) => DaemonUiEvent::HookEventNotice(notice),
-        DaemonEvent::Error { code, message } => DaemonUiEvent::Error {
-            context: "daemon_event",
-            message: format!("{code}: {message}"),
-        },
+        } => {
+            let event_seq = control_plane_event_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            let safe_reason = reason
+                .as_deref()
+                .map(|text| sanitize_bounded_reason(redactor, text));
+            (
+                DaemonUiEvent::ApprovalResolved {
+                    approval_id,
+                    applied,
+                    reason: safe_reason,
+                    event_seq,
+                },
+                ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_AND_TIMELINE),
+            )
+        }
+        DaemonEvent::HookEventNotice(notice) => (
+            DaemonUiEvent::HookEventNotice(notice),
+            ControlPlaneEventTrigger::HookNotice,
+        ),
+        DaemonEvent::Error { code, message } => (
+            DaemonUiEvent::Error {
+                context: "daemon_event",
+                message: format!("{code}: {message}"),
+            },
+            ControlPlaneEventTrigger::None,
+        ),
     }
 }
 
@@ -2330,5 +2583,35 @@ mod tests {
         let (ready, next) = resizes.take_ready_at(t2 + MAX_RESIZE_HOLD);
         assert_eq!(ready, vec![(PaneId(3), final_settled)]);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn sanitize_bounded_reason_redacts_before_truncation_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let synthetic_key = ["AKIA", "0123456789ABCDEF"].concat();
+        let prefix = format!("{} ", "a".repeat(MAX_CONTROL_PLANE_REASON_BYTES - 11));
+        let raw = format!("{prefix}{synthetic_key}");
+
+        let sanitized = sanitize_bounded_reason(Some(&redactor), &raw);
+        let key_prefix = synthetic_key.get(..10).ok_or("missing synthetic prefix")?;
+        assert!(sanitized.len() <= MAX_CONTROL_PLANE_REASON_BYTES);
+        assert!(!sanitized.contains(&synthetic_key));
+        assert!(!sanitized.contains(key_prefix));
+        assert!(sanitized.contains("[REDACTED:"));
+
+        let fail_closed = sanitize_bounded_reason(None, &raw);
+        assert_eq!(fail_closed, REDACTOR_UNAVAILABLE_REASON);
+        assert!(!fail_closed.contains(&synthetic_key));
+
+        let remote_err = DaemonError::Remote {
+            code: "internal".to_owned(),
+            message: format!("failed with {synthetic_key}"),
+        };
+        assert_eq!(safe_daemon_error_kind(&remote_err), "remote");
+        let timeout_err = DaemonError::Io(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        assert_eq!(safe_daemon_error_kind(&timeout_err), "timeout");
+
+        Ok(())
     }
 }
