@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
-    CURRENT_SCHEMA_VERSION, NewCommandBlock, NewNotification, NotificationSeverity, Pane,
-    PaneStatus, Project, Store, StoreError, Workspace,
+    ApprovalOutcome, ApprovalRiskLevel, CURRENT_SCHEMA_VERSION, MAX_PENDING_ASKS,
+    NewApprovalRecord, NewCommandBlock, NewHookEventRecord, NewNotification,
+    NewTimelineEventRecord, NotificationSeverity, Pane, PaneStatus, Project, Store, StoreError,
+    TimelineActor, TimelineDiffOrigin, Workspace,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -547,6 +549,632 @@ fn redaction_at_persistence_boundary_prevents_raw_secrets_on_disk() -> Result<()
             }
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn schema_v1_to_v2_upgrade_preserves_existing_rows() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("v1-upgrade")?;
+    let state_dir = temp.path().join("termoth-v1");
+    fs::create_dir_all(&state_dir)?;
+    let db_path = state_dir.join("state.db");
+
+    // Create a genuine v1 SQLite database populated with v1 rows before opening with v2 Store.
+    {
+        let raw = Connection::open(&db_path)?;
+        raw.pragma_update(None, "foreign_keys", "ON")?;
+        raw.execute_batch(
+            "CREATE TABLE projects (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 root_path TEXT NOT NULL,
+                 default_shell TEXT,
+                 sort_order INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE workspaces (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL,
+                 layout_json TEXT NOT NULL,
+                 active_pane_id TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE panes (
+                 id TEXT PRIMARY KEY,
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 title TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 shell TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 exit_code INTEGER,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 closed_at_ms INTEGER
+             ) STRICT;
+             CREATE TABLE command_blocks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pane_id TEXT NOT NULL REFERENCES panes(id) ON DELETE CASCADE,
+                 command_redacted TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 exit_code INTEGER,
+                 started_at_ms INTEGER NOT NULL,
+                 finished_at_ms INTEGER
+             ) STRICT;
+             CREATE TABLE notifications (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pane_id TEXT,
+                 source TEXT NOT NULL,
+                 severity TEXT NOT NULL,
+                 title_redacted TEXT NOT NULL,
+                 body_redacted TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 read_at_ms INTEGER,
+                 resolved_at_ms INTEGER
+             ) STRICT;
+             INSERT INTO projects (id, name, root_path, default_shell, sort_order, created_at_ms, updated_at_ms)
+                 VALUES ('proj-v1', 'Legacy Project', '/workspace/legacy', '/bin/zsh', 7, 1000, 1010);
+             INSERT INTO workspaces (id, project_id, name, layout_json, active_pane_id, created_at_ms, updated_at_ms)
+                 VALUES ('ws-v1', 'proj-v1', 'Primary', '{\"split\":\"none\"}', 'pane-v1', 1020, 1030);
+             INSERT INTO panes (id, workspace_id, title, cwd, shell, status, exit_code, created_at_ms, updated_at_ms, closed_at_ms)
+                 VALUES ('pane-v1', 'ws-v1', 'editor', '/workspace/legacy', '/bin/zsh', 'working', NULL, 1040, 1050, NULL);
+             INSERT INTO command_blocks (pane_id, command_redacted, cwd, exit_code, started_at_ms, finished_at_ms)
+                 VALUES ('pane-v1', 'cargo check', '/workspace/legacy', 0, 1060, 1070);
+             INSERT INTO notifications (pane_id, source, severity, title_redacted, body_redacted, created_at_ms, read_at_ms, resolved_at_ms)
+                 VALUES ('pane-v1', 'shell', 'info', 'Ready', 'Build green', 1080, NULL, NULL);",
+        )?;
+        raw.pragma_update(None, "user_version", 1)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    // Re-open with v2 Store and verify seamless upgrade without losing v1 rows.
+    {
+        let store = Store::open(&db_path)?;
+        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+        assert_eq!(store.schema_version()?, 2);
+
+        let project = store
+            .get_project("proj-v1")?
+            .ok_or("expected v1 project to survive upgrade")?;
+        assert_eq!(project.name, "Legacy Project");
+        assert_eq!(project.sort_order, 7);
+
+        let workspace = store
+            .get_workspace("ws-v1")?
+            .ok_or("expected v1 workspace to survive upgrade")?;
+        assert_eq!(workspace.active_pane_id.as_deref(), Some("pane-v1"));
+
+        let pane = store
+            .get_pane("pane-v1")?
+            .ok_or("expected v1 pane to survive upgrade")?;
+        assert_eq!(pane.title, "editor");
+        assert_eq!(pane.status, PaneStatus::Working);
+
+        let blocks = store.list_command_blocks("pane-v1", 10)?;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].command_redacted, "cargo check");
+
+        let notifs = store.list_notifications(10)?;
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].title_redacted, "Ready");
+
+        // All three new v2 tables must be immediately usable after migration.
+        store.record_approval(&NewApprovalRecord {
+            approval_id: 1,
+            pane_id: Some(11),
+            agent_kind: "claude".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: "Run migration check".to_owned(),
+            redacted_command: "git status".to_owned(),
+            payload_sha256: [0x11; 32],
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: "routine check".to_owned(),
+            created_at_ms: 2_000,
+            deadline_ms: 3_000,
+        })?;
+        assert!(store.insert_timeline_event(&NewTimelineEventRecord {
+            event_id: "evt-post-upgrade".to_owned(),
+            pane_id: Some(11),
+            actor: TimelineActor::System,
+            kind: "status_change".to_owned(),
+            title: "Schema upgraded".to_owned(),
+            body: "v1 -> v2".to_owned(),
+            diff_origin: None,
+            diff_path: None,
+            diff_additions: 0,
+            diff_deletions: 0,
+            timestamp_ms: 2_010,
+        })?);
+        store.record_hook_event(&NewHookEventRecord {
+            pane_id: Some(11),
+            agent_kind: "claude".to_owned(),
+            hook_name: "PostToolUse".to_owned(),
+            detail: "ok".to_owned(),
+            exit_code: Some(0),
+            duration_ms: Some(12),
+            outcome: Some("ok".to_owned()),
+            timestamp_ms: 2_020,
+        })?;
+    }
+
+    // Re-opening a second time must be idempotent and report PRAGMA user_version == 2.
+    {
+        let reopened = Store::open(&db_path)?;
+        assert_eq!(reopened.schema_version()?, 2);
+        assert_eq!(reopened.list_pending_approvals(10)?.len(), 1);
+        assert_eq!(reopened.list_timeline_events(None, 10)?.len(), 1);
+        assert_eq!(reopened.list_hook_events(10)?.len(), 1);
+    }
+    {
+        let raw_verify = Connection::open(&db_path)?;
+        let persisted_version: i32 = raw_verify.pragma_query_one(None, "user_version")?;
+        assert_eq!(persisted_version, 2);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn approval_cas_enforces_digest_matching_and_single_resolution() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("cas-approvals")?;
+    let db_path = temp.path().join("cas").join("state.db");
+    let store = Store::open(&db_path)?;
+
+    let expected_digest = [0x42u8; 32];
+    let wrong_digest = [0x99u8; 32];
+
+    store.record_approval(&NewApprovalRecord {
+        approval_id: 7,
+        pane_id: Some(3),
+        agent_kind: "codex".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: "Force push branch".to_owned(),
+        redacted_command: "git push --force-with-lease origin feat/test".to_owned(),
+        payload_sha256: expected_digest,
+        risk_level: ApprovalRiskLevel::Elevated,
+        reason: "Force push requested".to_owned(),
+        created_at_ms: 10_000,
+        deadline_ms: 70_000,
+    })?;
+
+    // Also insert an unbound (pane_id = None) pending approval to verify ordering and pane_id NULL.
+    store.record_approval(&NewApprovalRecord {
+        approval_id: 8,
+        pane_id: None,
+        agent_kind: "claude".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: "Apply infra plan".to_owned(),
+        redacted_command: "terraform apply".to_owned(),
+        payload_sha256: [0x24u8; 32],
+        risk_level: ApprovalRiskLevel::Critical,
+        reason: "Infrastructure mutation".to_owned(),
+        created_at_ms: 10_050,
+        deadline_ms: 70_050,
+    })?;
+
+    let pending_before = store.list_pending_approvals(MAX_PENDING_ASKS + 50)?;
+    assert_eq!(pending_before.len(), 2);
+    assert_eq!(pending_before[0].approval_id, 7);
+    assert_eq!(pending_before[1].approval_id, 8);
+    assert_eq!(pending_before[1].pane_id, None);
+    assert!(store.list_pending_approvals(0)?.is_empty());
+
+    // Wrong SHA-256 digest MUST return Ok(false) and leave approval 7 untouched & pending.
+    let wrong_applied = store.resolve_approval_cas(
+        7,
+        &wrong_digest,
+        ApprovalOutcome::Approved,
+        Some("wrong digest attempt"),
+        11_000,
+    )?;
+    assert!(!wrong_applied);
+    let still_pending = store
+        .get_approval(7)?
+        .ok_or("expected approval 7 to exist after failed CAS")?;
+    assert_eq!(still_pending.outcome, None);
+    assert_eq!(still_pending.resolution_reason, None);
+    assert_eq!(still_pending.resolved_at_ms, None);
+
+    // Matching SHA-256 digest MUST return Ok(true) and persist outcome, reason, and timestamp.
+    let right_applied = store.resolve_approval_cas(
+        7,
+        &expected_digest,
+        ApprovalOutcome::Approved,
+        Some("verified by operator"),
+        12_000,
+    )?;
+    assert!(right_applied);
+
+    let resolved = store
+        .get_approval(7)?
+        .ok_or("expected approval 7 to exist after CAS resolve")?;
+    assert_eq!(resolved.outcome, Some(ApprovalOutcome::Approved));
+    assert_eq!(
+        resolved.resolution_reason.as_deref(),
+        Some("verified by operator")
+    );
+    assert_eq!(resolved.resolved_at_ms, Some(12_000));
+
+    // Pending list must now omit the resolved row.
+    let pending_after = store.list_pending_approvals(10)?;
+    assert_eq!(pending_after.len(), 1);
+    assert_eq!(pending_after[0].approval_id, 8);
+
+    // Second resolve attempt (even with exact matching SHA-256) MUST fail immutably.
+    let second_applied = store.resolve_approval_cas(
+        7,
+        &expected_digest,
+        ApprovalOutcome::Denied,
+        Some("late overwrite attempt"),
+        13_000,
+    )?;
+    assert!(!second_applied);
+
+    let immutable = store
+        .get_approval(7)?
+        .ok_or("expected approval 7 to remain intact")?;
+    assert_eq!(immutable.outcome, Some(ApprovalOutcome::Approved));
+    assert_eq!(
+        immutable.resolution_reason.as_deref(),
+        Some("verified by operator")
+    );
+    assert_eq!(immutable.resolved_at_ms, Some(12_000));
+
+    // SQLite CHECK(length(payload_sha256) = 32) must reject malformed digest lengths fail-closed.
+    drop(store);
+    let raw_conn = Connection::open(&db_path)?;
+    let bad_blob = [0xAAu8; 31];
+    let check_err = raw_conn.execute(
+        "INSERT INTO approvals (
+             approval_id, pane_id, agent_kind, hook_event, summary, redacted_command,
+             payload_sha256, risk_level, reason, outcome, resolution_reason,
+             created_at_ms, deadline_ms, resolved_at_ms
+         ) VALUES (99, NULL, 'claude', 'PreToolUse', 'bad', 'cmd', ?1, 'normal', 'r', NULL, NULL, 1, 2, NULL)",
+        params![bad_blob.as_slice()],
+    );
+    assert!(
+        check_err.is_err(),
+        "CHECK(length(payload_sha256) = 32) must reject non-32-byte digests"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn v2_redaction_first_dedup_bounded_retention_and_redacted_debug() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("v2-security")?;
+    let db_path = temp.path().join("v2-sec").join("state.db");
+
+    // Assemble synthetic secrets dynamically so static scanners never flag test fixtures.
+    let aws_key = ["AKIA", "0123456789ABCDEF"].concat();
+    let split_aws_left = ["AKIA", "012345"].concat();
+    let split_aws_right = "6789FEDCBA";
+    let split_aws_raw = format!("{split_aws_left}\n{split_aws_right}");
+    let boundary_aws = ["AKIA", "FEDCBA9876543210"].concat();
+    let github_token = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+    let zw_gh_left = ["ghp", "_", "9988776655"].concat();
+    let zw_gh_right = "4433221100abcdefghij123456";
+    let zw_gh_raw = format!("{zw_gh_left}\u{200B}{zw_gh_right}");
+    let stripe_key = ["sk_", "live_", "0123456789abcdef01234567"].concat();
+    let bearer_secret = "opaqueBearerSecretValue999";
+    let db_secret = "s3cr3tDbPass!";
+    let digest = [0x5au8; 32];
+
+    {
+        let store = Store::open(&db_path)?;
+
+        // 1. Approval write + CAS resolution redaction & redacted Debug.
+        let new_approval = NewApprovalRecord {
+            approval_id: 50,
+            pane_id: Some(9),
+            agent_kind: format!("agent-{aws_key}"),
+            hook_event: format!("hook-{stripe_key}"),
+            summary: format!("Deploy with {github_token}"),
+            redacted_command: format!(
+                "curl -H 'Authorization: Bearer {bearer_secret}' postgres://svc:{db_secret}@db.local:5432/prod"
+            ),
+            payload_sha256: digest,
+            risk_level: ApprovalRiskLevel::Critical,
+            reason: format!("Split token {split_aws_raw}"),
+            created_at_ms: 1_000,
+            deadline_ms: 61_000,
+        };
+        let new_approval_dbg = format!("{new_approval:?}");
+        for forbidden in [
+            aws_key.as_str(),
+            stripe_key.as_str(),
+            github_token.as_str(),
+            bearer_secret,
+            db_secret,
+            split_aws_left.as_str(),
+            split_aws_right,
+            "90, 90",
+        ] {
+            assert!(
+                !new_approval_dbg.contains(forbidden),
+                "NewApprovalRecord Debug leaked `{forbidden}`: {new_approval_dbg}"
+            );
+        }
+        assert!(new_approval_dbg.contains("payload_sha256_len: 32"));
+
+        store.record_approval(&new_approval)?;
+        let resolution_reason = format!("approved despite {zw_gh_raw}");
+        assert!(store.resolve_approval_cas(
+            50,
+            &digest,
+            ApprovalOutcome::Denied,
+            Some(&resolution_reason),
+            2_000,
+        )?);
+        let saved_approval = store
+            .get_approval(50)?
+            .ok_or("expected approval 50 to exist")?;
+        let saved_approval_dbg = format!("{saved_approval:?}");
+        assert!(!saved_approval_dbg.contains("90, 90"));
+        assert!(!saved_approval_dbg.contains("[REDACTED:"));
+        assert!(saved_approval_dbg.contains("payload_sha256_len: 32"));
+        assert!(saved_approval.summary.contains("[REDACTED:github_token:"));
+        assert!(
+            saved_approval
+                .redacted_command
+                .contains("[REDACTED:bearer_token:")
+        );
+        assert!(
+            saved_approval
+                .redacted_command
+                .contains("[REDACTED:db_password:")
+        );
+        assert!(saved_approval.reason.contains("[REDACTED:aws_key:"));
+        assert!(
+            saved_approval
+                .resolution_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("[REDACTED:github_token:"))
+        );
+
+        // 2. Timeline event redaction (including truncation-boundary straddling secret),
+        //    idempotent event_id deduplication, and redacted Debug.
+        let boundary_title = format!("{} {boundary_aws}", "x".repeat(504));
+        let new_event = NewTimelineEventRecord {
+            event_id: format!("evt-{aws_key}"),
+            pane_id: Some(9),
+            actor: TimelineActor::Claude,
+            kind: format!("tool-{stripe_key}"),
+            title: boundary_title,
+            body: format!("Bearer {bearer_secret} and {split_aws_raw} and {zw_gh_raw}"),
+            diff_origin: Some(TimelineDiffOrigin::ToolExact),
+            diff_path: Some(format!("/workspace/secrets/{github_token}.txt")),
+            diff_additions: 12,
+            diff_deletions: 3,
+            timestamp_ms: 3_000,
+        };
+        let new_event_dbg = format!("{new_event:?}");
+        for forbidden in [
+            aws_key.as_str(),
+            stripe_key.as_str(),
+            boundary_aws.as_str(),
+            bearer_secret,
+            github_token.as_str(),
+        ] {
+            assert!(
+                !new_event_dbg.contains(forbidden),
+                "NewTimelineEventRecord Debug leaked `{forbidden}`"
+            );
+        }
+
+        assert!(store.insert_timeline_event(&new_event)?);
+        assert!(
+            !store.insert_timeline_event(&new_event)?,
+            "duplicate event_id must return Ok(false)"
+        );
+
+        let listed_events = store.list_timeline_events(Some(9), 10)?;
+        assert_eq!(listed_events.len(), 1);
+        let saved_event = &listed_events[0];
+        let saved_event_dbg = format!("{saved_event:?}");
+        assert!(!saved_event_dbg.contains("[REDACTED:"));
+        assert!(saved_event.title.len() <= 512);
+        assert!(!saved_event.title.contains("AKIA"));
+        assert!(!saved_event.title.contains("FEDCBA"));
+        assert!(saved_event.body.contains("[REDACTED:bearer_token:"));
+        assert!(saved_event.body.contains("[REDACTED:aws_key:"));
+        assert!(saved_event.body.contains("[REDACTED:github_token:"));
+        assert!(
+            saved_event
+                .diff_path
+                .as_deref()
+                .is_some_and(|p| p.contains("[REDACTED:github_token:"))
+        );
+
+        // 3. Hook event redaction & redacted Debug.
+        let new_hook = NewHookEventRecord {
+            pane_id: Some(9),
+            agent_kind: format!("agent-{stripe_key}"),
+            hook_name: format!("PreToolUse-{aws_key}"),
+            detail: format!("postgres://admin:{db_secret}@db.local:5432/app {split_aws_raw}"),
+            exit_code: Some(0),
+            duration_ms: Some(45),
+            outcome: Some(format!("denied-{github_token}")),
+            timestamp_ms: 4_000,
+        };
+        let new_hook_dbg = format!("{new_hook:?}");
+        for forbidden in [
+            stripe_key.as_str(),
+            aws_key.as_str(),
+            db_secret,
+            github_token.as_str(),
+        ] {
+            assert!(
+                !new_hook_dbg.contains(forbidden),
+                "NewHookEventRecord Debug leaked `{forbidden}`"
+            );
+        }
+
+        store.record_hook_event(&new_hook)?;
+        let listed_hooks = store.list_hook_events(10)?;
+        assert_eq!(listed_hooks.len(), 1);
+        let saved_hook = &listed_hooks[0];
+        let saved_hook_dbg = format!("{saved_hook:?}");
+        assert!(!saved_hook_dbg.contains("[REDACTED:"));
+        assert!(saved_hook.detail.contains("[REDACTED:db_password:"));
+        assert!(saved_hook.detail.contains("[REDACTED:aws_key:"));
+        assert!(
+            saved_hook
+                .outcome
+                .as_deref()
+                .is_some_and(|o| o.contains("[REDACTED:github_token:"))
+        );
+    }
+
+    // 4. Verify directly via raw SQLite SELECT and raw file/WAL bytes that zero secrets exist on disk.
+    let raw_secrets = [
+        aws_key.as_str(),
+        split_aws_left.as_str(),
+        split_aws_right,
+        boundary_aws.as_str(),
+        "FEDCBA9876543210",
+        github_token.as_str(),
+        zw_gh_left.as_str(),
+        zw_gh_right,
+        stripe_key.as_str(),
+        bearer_secret,
+        db_secret,
+    ];
+    {
+        let raw_conn = Connection::open(&db_path)?;
+        let approval_cells: Vec<String> = raw_conn.query_row(
+            "SELECT agent_kind, hook_event, summary, redacted_command, reason, COALESCE(resolution_reason, '')
+             FROM approvals WHERE approval_id = 50",
+            [],
+            |row| {
+                Ok(vec![
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ])
+            },
+        )?;
+        let timeline_cells: Vec<String> = raw_conn.query_row(
+            "SELECT event_id, kind, title, body, COALESCE(diff_path, '') FROM timeline_events",
+            [],
+            |row| {
+                Ok(vec![
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )?;
+        let hook_cells: Vec<String> = raw_conn.query_row(
+            "SELECT agent_kind, hook_name, detail, COALESCE(outcome, '') FROM hook_events",
+            [],
+            |row| Ok(vec![row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )?;
+
+        for cell in approval_cells
+            .iter()
+            .chain(timeline_cells.iter())
+            .chain(hook_cells.iter())
+        {
+            for secret in raw_secrets {
+                assert!(
+                    !cell.contains(secret),
+                    "raw secret `{secret}` leaked into SQLite cell `{cell}`"
+                );
+            }
+        }
+    }
+    for path in [
+        db_path.clone(),
+        sidecar_path(&db_path, "-wal"),
+        sidecar_path(&db_path, "-shm"),
+    ] {
+        if path.exists() {
+            let bytes = fs::read(&path)?;
+            for secret in raw_secrets {
+                assert!(
+                    !contains_bytes(&bytes, secret.as_bytes()),
+                    "raw secret bytes found on disk in `{}`",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // 5. Verify automatic bounded retention + chronological ordering + pane filtering.
+    assert!(matches!(
+        Store::open_in_memory()?.with_retention_limits(0, 2),
+        Err(StoreError::InvalidArgument(_))
+    ));
+    let bounded = Store::open_in_memory()?.with_retention_limits(3, 2)?;
+    for idx in 1..=5u64 {
+        let inserted = bounded.insert_timeline_event(&NewTimelineEventRecord {
+            event_id: format!("evt-{idx}"),
+            pane_id: Some(if idx.is_multiple_of(2) { 20 } else { 10 }),
+            actor: TimelineActor::Hook,
+            kind: "hook".to_owned(),
+            title: format!("Event {idx}"),
+            body: format!("Body {idx}"),
+            diff_origin: None,
+            diff_path: None,
+            diff_additions: 0,
+            diff_deletions: 0,
+            timestamp_ms: 1_000 + idx * 100,
+        })?;
+        assert!(inserted);
+    }
+
+    // Only the 3 newest events (evt-3, evt-4, evt-5) must remain, returned chronologically.
+    let surviving_timeline = bounded.list_timeline_events(None, 10)?;
+    let surviving_ids: Vec<&str> = surviving_timeline
+        .iter()
+        .map(|ev| ev.event_id.as_str())
+        .collect();
+    assert_eq!(surviving_ids, ["evt-3", "evt-4", "evt-5"]);
+
+    // Pane filtering + limit window must return the most recent N for that pane chronologically.
+    let pane10_latest = bounded.list_timeline_events(Some(10), 1)?;
+    assert_eq!(pane10_latest.len(), 1);
+    assert_eq!(pane10_latest[0].event_id, "evt-5");
+    let pane10_all = bounded.list_timeline_events(Some(10), 10)?;
+    let pane10_ids: Vec<&str> = pane10_all.iter().map(|ev| ev.event_id.as_str()).collect();
+    assert_eq!(pane10_ids, ["evt-3", "evt-5"]);
+    assert!(bounded.list_timeline_events(None, 0)?.is_empty());
+
+    for idx in 1..=4u64 {
+        bounded.record_hook_event(&NewHookEventRecord {
+            pane_id: Some(10),
+            agent_kind: "claude".to_owned(),
+            hook_name: format!("Hook{idx}"),
+            detail: format!("step {idx}"),
+            exit_code: Some(0),
+            duration_ms: Some(idx * 10),
+            outcome: Some("ok".to_owned()),
+            timestamp_ms: 2_000 + idx * 100,
+        })?;
+    }
+    let surviving_hooks = bounded.list_hook_events(10)?;
+    let hook_names: Vec<&str> = surviving_hooks
+        .iter()
+        .map(|ev| ev.hook_name.as_str())
+        .collect();
+    assert_eq!(hook_names, ["Hook4", "Hook3"]);
+    assert!(bounded.list_hook_events(0)?.is_empty());
 
     Ok(())
 }
