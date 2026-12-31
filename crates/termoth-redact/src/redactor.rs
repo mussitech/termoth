@@ -1,10 +1,11 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt;
 use std::ops::Range;
 
 use aho_corasick::{AhoCorasick, MatchKind as AcMatchKind};
-use regex_automata::MatchKind as RegexMatchKind;
 use regex_automata::meta::{Builder as MetaBuilder, Config as MetaConfig, Regex as MetaRegex};
+use regex_automata::{Input, MatchKind as RegexMatchKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -16,10 +17,31 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 /// Explicit full-DFA compile memory ceiling (64 KiB) to bound automaton construction.
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
+const ENV_SECRET_TRIGGER_PATTERN: &str = r"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=";
+const JWT_MIN_SEG_LEN: usize = 6;
+const JWT_MIN_HEADER_LEN: usize = 3 + JWT_MIN_SEG_LEN;
+
+enum BuiltinTriggerSpec {
+    Literals {
+        patterns: &'static [&'static str],
+        case_insensitive: bool,
+    },
+    Regex(&'static str),
+}
+
+enum BuiltinCollapsedKind {
+    AwsKey,
+    Jwt,
+    Regex(&'static str),
+}
+
 struct BuiltinRule {
     kind: &'static str,
     pattern: &'static str,
+    collapsed: BuiltinCollapsedKind,
     prefilter_hints: &'static [&'static str],
+    collapsed_triggers: BuiltinTriggerSpec,
+    min_tail_before_end: usize,
 }
 
 /// Ordered built-in secret detection rules.
@@ -31,56 +53,125 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         kind: "pem_private_key",
         pattern: r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        collapsed: BuiltinCollapsedKind::Regex(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        ),
         prefilter_hints: &["-----BEGIN "],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["-----BEGIN "],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "pem_private_key",
         pattern: r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
+        collapsed: BuiltinCollapsedKind::Regex(
+            r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n)*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?$)*",
+        ),
         prefilter_hints: &[],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["-----BEGIN "],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "aws_key",
         pattern: r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        collapsed: BuiltinCollapsedKind::AwsKey,
         prefilter_hints: &["AKIA", "ASIA"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["AKIA", "ASIA"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "anthropic_key",
         pattern: r"\bsk-ant-[A-Za-z0-9_-]{20,}\b",
+        collapsed: BuiltinCollapsedKind::Regex(r"sk-ant-[A-Za-z0-9_-]{20,}"),
         prefilter_hints: &["sk-ant-"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["sk-ant-"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "stripe_key",
         pattern: r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b",
+        collapsed: BuiltinCollapsedKind::Regex(r"(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
         prefilter_hints: &["sk_live_", "rk_live_"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["sk_live_", "rk_live_"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "openai_key",
         pattern: r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b",
+        collapsed: BuiltinCollapsedKind::Regex(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}"),
         prefilter_hints: &["sk-"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["sk-proj-", "sk-"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "github_token",
         pattern: r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
+        collapsed: BuiltinCollapsedKind::Regex(
+            r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})",
+        ),
         prefilter_hints: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "slack_token",
         pattern: r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+        collapsed: BuiltinCollapsedKind::Regex(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
         prefilter_hints: &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "jwt",
         pattern: r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+        collapsed: BuiltinCollapsedKind::Jwt,
         prefilter_hints: &["eyJ"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["eyJ"],
+            case_insensitive: false,
+        },
+        min_tail_before_end: 7,
     },
     BuiltinRule {
         kind: "bearer_token",
         pattern: r#"(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
+        collapsed: BuiltinCollapsedKind::Regex(r"(?i)bearer\s*(?P<secret>[A-Za-z0-9._\-~+/=]{8,})"),
         prefilter_hints: &["bearer"],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &["bearer"],
+            case_insensitive: true,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "db_password",
         pattern: r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:@/\s"'?]*:(?P<secret>[^/\s"'?]+)@"#,
+        collapsed: BuiltinCollapsedKind::Regex(
+            r#"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:@/\s"'?]*:(?P<secret>[^/\s"'?]+)@"#,
+        ),
         prefilter_hints: &[
             "postgres://",
             "postgresql://",
@@ -91,10 +182,27 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
             "redis://",
             "rediss://",
         ],
+        collapsed_triggers: BuiltinTriggerSpec::Literals {
+            patterns: &[
+                "postgres://",
+                "postgresql://",
+                "mysql://",
+                "mariadb://",
+                "mongodb://",
+                "mongodb+srv://",
+                "redis://",
+                "rediss://",
+            ],
+            case_insensitive: true,
+        },
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "env_secret",
         pattern: r#"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*"(?P<secret>(?:\\[^\r\n]|[^"\\\r\n]){4,})""#,
+        collapsed: BuiltinCollapsedKind::Regex(
+            r#"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*"(?P<secret>(?:\\[^\r\n]|[^"\\\r\n]){4,})""#,
+        ),
         prefilter_hints: &[
             "api_key",
             "apikey",
@@ -105,16 +213,28 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
             "password",
             "passwd",
         ],
+        collapsed_triggers: BuiltinTriggerSpec::Regex(ENV_SECRET_TRIGGER_PATTERN),
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "env_secret",
         pattern: r"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*'(?P<secret>(?:\\[^\r\n]|[^'\\\r\n]){4,})'",
+        collapsed: BuiltinCollapsedKind::Regex(
+            r"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*'(?P<secret>(?:\\[^\r\n]|[^'\\\r\n]){4,})'",
+        ),
         prefilter_hints: &[],
+        collapsed_triggers: BuiltinTriggerSpec::Regex(ENV_SECRET_TRIGGER_PATTERN),
+        min_tail_before_end: 1,
     },
     BuiltinRule {
         kind: "env_secret",
         pattern: r#"(?i)\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*(?P<secret>[^\s"']{4,})"#,
+        collapsed: BuiltinCollapsedKind::Regex(
+            r#"(?i)[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*(?P<secret>[^\s"']{4,})"#,
+        ),
         prefilter_hints: &[],
+        collapsed_triggers: BuiltinTriggerSpec::Regex(ENV_SECRET_TRIGGER_PATTERN),
+        min_tail_before_end: 1,
     },
 ];
 
@@ -179,10 +299,168 @@ impl RedactionReport<'_> {
     }
 }
 
+enum RuleTriggerFinder {
+    Literals(AhoCorasick),
+    Regex(MetaRegex),
+    None,
+}
+
+impl RuleTriggerFinder {
+    fn collect_triggers(&self, input: &str) -> Vec<usize> {
+        let mut triggers = Vec::new();
+        match self {
+            Self::Literals(ac) => {
+                if let Ok(iter) = ac.try_find_overlapping_iter(input) {
+                    for m in iter {
+                        triggers.push(m.start());
+                    }
+                }
+            }
+            Self::Regex(re) => {
+                for m in re.find_iter(input) {
+                    triggers.push(m.start());
+                }
+            }
+            Self::None => return triggers,
+        }
+        if !triggers.is_sorted() {
+            triggers.sort_unstable();
+        }
+        triggers.dedup();
+        triggers
+    }
+
+    const fn has_triggers(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+enum CollapsedScanStrategy {
+    AwsKey,
+    Jwt,
+    Regex(MetaRegex),
+}
+
+struct CompiledCollapsedRule {
+    kind: String,
+    strategy: CollapsedScanStrategy,
+    triggers: RuleTriggerFinder,
+    min_tail_before_end: usize,
+}
+
+fn is_jwt_seg_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn scan_collapsed_aws_keys<'a>(
+    input: &str,
+    triggers: &[usize],
+    rule_index: usize,
+    kind: &'a str,
+    out: &mut Vec<(usize, usize, usize, &'a str)>,
+) {
+    let bytes = input.as_bytes();
+    for &t in triggers {
+        let Some(end) = t.checked_add(20) else {
+            continue;
+        };
+        let Some(tail) = bytes.get(t + 4..end) else {
+            continue;
+        };
+        if tail
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            out.push((t, end, rule_index, kind));
+        }
+    }
+}
+
+fn scan_collapsed_jwts<'a>(
+    input: &str,
+    rule_index: usize,
+    kind: &'a str,
+    out: &mut Vec<(usize, usize, usize, &'a str)>,
+) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+
+    while pos < len {
+        while pos < len && !bytes.get(pos).copied().is_some_and(is_jwt_seg_byte) {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        segments.clear();
+        loop {
+            let seg_start = pos;
+            while pos < len && bytes.get(pos).copied().is_some_and(is_jwt_seg_byte) {
+                pos += 1;
+            }
+            segments.push((seg_start, pos));
+
+            if bytes.get(pos) == Some(&b'.')
+                && bytes.get(pos + 1).copied().is_some_and(is_jwt_seg_byte)
+            {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        if segments.len() >= 3 {
+            for win in segments.windows(3) {
+                let &[(s0, e0), (s1, e1), (s2, e2)] = win else {
+                    continue;
+                };
+                if e1.saturating_sub(s1) < JWT_MIN_SEG_LEN
+                    || e2.saturating_sub(s2) < JWT_MIN_SEG_LEN
+                {
+                    continue;
+                }
+                if let Some(seg0) = input.get(s0..e0)
+                    && let Some(rel) = seg0.find("eyJ")
+                {
+                    let start = s0.saturating_add(rel);
+                    if e0.saturating_sub(start) >= JWT_MIN_HEADER_LEN {
+                        out.push((start, e2, rule_index, kind));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_last_trigger(
+    triggers: &[usize],
+    m_start: usize,
+    last_reprobe: usize,
+    m_end: usize,
+    min_tail_before_end: usize,
+) -> Option<usize> {
+    let max_t = m_end.checked_sub(min_tail_before_end)?;
+    let upper = triggers.partition_point(|&t| t <= max_t);
+    let candidate = *triggers.get(upper.checked_sub(1)?)?;
+    (candidate > m_start && candidate > last_reprobe).then_some(candidate)
+}
+
+fn next_char_boundary(input: &str, idx: usize) -> usize {
+    let mut next = idx.saturating_add(1).min(input.len());
+    while next < input.len() && !input.is_char_boundary(next) {
+        next += 1;
+    }
+    next
+}
+
 /// Linear-time, ReDoS-immune secret redactor backed by `regex-automata` and `aho-corasick`.
 pub struct Redactor {
     prefilter: Option<AhoCorasick>,
     regex: MetaRegex,
+    collapsed_rules: Vec<CompiledCollapsedRule>,
     rule_kinds: Vec<String>,
 }
 
@@ -208,6 +486,7 @@ impl Redactor {
         let mut patterns = Vec::with_capacity(BUILTIN_RULES.len());
         let mut rule_kinds = Vec::with_capacity(BUILTIN_RULES.len());
         let mut hints: Vec<String> = Vec::new();
+        let mut custom_collapsed: Vec<(String, String)> = Vec::new();
 
         for rule in BUILTIN_RULES {
             patterns.push(rule.pattern.to_owned());
@@ -227,6 +506,7 @@ impl Redactor {
             } else {
                 hints.extend(custom.prefilter_hints);
             }
+            custom_collapsed.push((custom.kind.clone(), custom.pattern.clone()));
             patterns.push(custom.pattern);
             rule_kinds.push(custom.kind);
         }
@@ -241,18 +521,65 @@ impl Redactor {
             None
         };
 
+        let meta_config = || {
+            MetaConfig::new()
+                .match_kind(RegexMatchKind::LeftmostFirst)
+                .nfa_size_limit(Some(MAX_NFA_SIZE_BYTES))
+                .dfa_size_limit(Some(MAX_DFA_SIZE_BYTES))
+        };
+
         let regex = MetaBuilder::new()
-            .configure(
-                MetaConfig::new()
-                    .match_kind(RegexMatchKind::LeftmostFirst)
-                    .nfa_size_limit(Some(MAX_NFA_SIZE_BYTES))
-                    .dfa_size_limit(Some(MAX_DFA_SIZE_BYTES)),
-            )
+            .configure(meta_config())
             .build_many(&patterns)?;
+
+        let mut collapsed_rules = Vec::with_capacity(BUILTIN_RULES.len() + custom_collapsed.len());
+        for rule in BUILTIN_RULES {
+            let strategy = match rule.collapsed {
+                BuiltinCollapsedKind::AwsKey => CollapsedScanStrategy::AwsKey,
+                BuiltinCollapsedKind::Jwt => CollapsedScanStrategy::Jwt,
+                BuiltinCollapsedKind::Regex(pat) => CollapsedScanStrategy::Regex(
+                    MetaBuilder::new().configure(meta_config()).build(pat)?,
+                ),
+            };
+            let triggers = match rule.collapsed_triggers {
+                BuiltinTriggerSpec::Literals {
+                    patterns: lit_pats,
+                    case_insensitive,
+                } => {
+                    let ac = AhoCorasick::builder()
+                        .ascii_case_insensitive(case_insensitive)
+                        .match_kind(AcMatchKind::Standard)
+                        .build(lit_pats)?;
+                    RuleTriggerFinder::Literals(ac)
+                }
+                BuiltinTriggerSpec::Regex(pat) => {
+                    let re = MetaBuilder::new().configure(meta_config()).build(pat)?;
+                    RuleTriggerFinder::Regex(re)
+                }
+            };
+            collapsed_rules.push(CompiledCollapsedRule {
+                kind: rule.kind.to_owned(),
+                strategy,
+                triggers,
+                min_tail_before_end: rule.min_tail_before_end,
+            });
+        }
+        for (kind, pattern) in custom_collapsed {
+            let compiled = MetaBuilder::new()
+                .configure(meta_config())
+                .build(&pattern)?;
+            collapsed_rules.push(CompiledCollapsedRule {
+                kind,
+                strategy: CollapsedScanStrategy::Regex(compiled),
+                triggers: RuleTriggerFinder::None,
+                min_tail_before_end: 1,
+            });
+        }
 
         Ok(Self {
             prefilter,
             regex,
+            collapsed_rules,
             rule_kinds,
         })
     }
@@ -333,6 +660,160 @@ impl Redactor {
                 text: Cow::Borrowed(input),
                 findings,
             };
+        }
+
+        if let Some(tail) = input.get(cursor..) {
+            out.push_str(tail);
+        }
+
+        RedactionReport {
+            text: Cow::Owned(out),
+            findings,
+        }
+    }
+
+    /// Redacts secrets in control-collapsed display text where `\n`/`\r`/`\t` separators have
+    /// been removed. Each rule runs independently from byte `0` so a greedy match in one rule
+    /// cannot consume the keyword prefix of a following secret rule, then overlapping spans are
+    /// merged in linear time `O(R * n)`.
+    pub fn redact_collapsed_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
+        if input.is_empty()
+            || self
+                .prefilter
+                .as_ref()
+                .is_some_and(|ac| !ac.is_match(input))
+        {
+            return RedactionReport {
+                text: Cow::Borrowed(input),
+                findings: Vec::new(),
+            };
+        }
+
+        let mut raw_spans: Vec<(usize, usize, usize, &str)> = Vec::new();
+        for (rule_index, rule) in self.collapsed_rules.iter().enumerate() {
+            let triggers = rule.triggers.collect_triggers(input);
+            if rule.triggers.has_triggers() && triggers.is_empty() {
+                continue;
+            }
+
+            let regex = match &rule.strategy {
+                CollapsedScanStrategy::AwsKey => {
+                    scan_collapsed_aws_keys(
+                        input,
+                        &triggers,
+                        rule_index,
+                        rule.kind.as_str(),
+                        &mut raw_spans,
+                    );
+                    continue;
+                }
+                CollapsedScanStrategy::Jwt => {
+                    scan_collapsed_jwts(input, rule_index, rule.kind.as_str(), &mut raw_spans);
+                    continue;
+                }
+                CollapsedScanStrategy::Regex(regex) => regex,
+            };
+
+            let mut cursor = 0usize;
+            let mut high_water = 0usize;
+            let mut last_reprobe = 0usize;
+            let mut caps = regex.create_captures();
+
+            while cursor < input.len() {
+                let search = Input::new(input).span(cursor..input.len());
+                regex.captures(search, &mut caps);
+                let Some(whole) = caps.get_match() else {
+                    break;
+                };
+                let m_start = whole.start();
+                let m_end = whole.end();
+
+                if let Some(span) = caps
+                    .get_group_by_name("secret")
+                    .or_else(|| caps.get_group(0))
+                {
+                    let range = span.range();
+                    if !range.is_empty()
+                        && let Some(secret_text) = input.get(range.start..range.end)
+                        && !is_already_redacted(secret_text)
+                    {
+                        raw_spans.push((range.start, range.end, rule_index, rule.kind.as_str()));
+                    }
+                }
+
+                if m_end <= high_water {
+                    cursor = high_water.max(next_char_boundary(input, cursor));
+                    continue;
+                }
+                high_water = m_end;
+
+                if let Some(reprobe_start) = find_last_trigger(
+                    &triggers,
+                    m_start,
+                    last_reprobe,
+                    m_end,
+                    rule.min_tail_before_end,
+                ) {
+                    last_reprobe = reprobe_start;
+                    cursor = reprobe_start;
+                } else {
+                    cursor = m_end.max(next_char_boundary(input, cursor));
+                }
+            }
+        }
+
+        if raw_spans.is_empty() {
+            return RedactionReport {
+                text: Cow::Borrowed(input),
+                findings: Vec::new(),
+            };
+        }
+
+        raw_spans.sort_by_key(|&(start, end, rule_index, _)| (start, Reverse(end), rule_index));
+
+        let mut merged: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(raw_spans.len());
+        for (start, end, rule_index, kind) in raw_spans {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                last.1 = last.1.max(end);
+                if rule_index < last.2 {
+                    last.2 = rule_index;
+                    last.3 = kind;
+                }
+            } else {
+                merged.push((start, end, rule_index, kind));
+            }
+        }
+
+        let mut out = String::with_capacity(input.len());
+        let mut findings = Vec::with_capacity(merged.len());
+        let mut cursor = 0usize;
+
+        for (start, end, _rule_index, kind) in merged {
+            if start < cursor || end > input.len() || start >= end {
+                continue;
+            }
+            let Some(secret_text) = input.get(start..end) else {
+                continue;
+            };
+            if let Some(prefix) = input.get(cursor..start) {
+                out.push_str(prefix);
+            }
+
+            let hash_prefix = sha256_prefix4(secret_text.as_bytes());
+            out.push_str("[REDACTED:");
+            out.push_str(kind);
+            out.push(':');
+            out.push_str(&hash_prefix);
+            out.push(']');
+
+            findings.push(RedactionFinding {
+                kind: kind.to_owned(),
+                hash_prefix,
+                byte_range: start..end,
+            });
+            cursor = end;
         }
 
         if let Some(tail) = input.get(cursor..) {

@@ -19,7 +19,7 @@ use termoth_protocol::{PaneId, PaneStatus, TerminalSize};
 use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
-    KeyEventInput, KeyModeState, KeyMods, KittyPlacement, RenderFrameDelta,
+    KeyEventInput, KeyModeState, KeyMods, KittyDelta, KittyPlacement, RenderFrameDelta,
     UnderlineStyle as VtUnderlineStyle,
 };
 
@@ -160,9 +160,22 @@ impl TerminalCanvas {
         cx: &mut Context<Self>,
     ) -> Result<Self, ViewportError> {
         let viewport = TerminalViewport::new(cols, rows)?;
+        Ok(Self::from_viewport(pane_id, viewport, cx))
+    }
+
+    /// Creates a new [`TerminalCanvas`] entity from a pre-validated [`TerminalViewport`].
+    ///
+    /// Allows callers to perform fallible viewport allocation before entering GPUI's infallible
+    /// [`gpui::AppContext::new`] closure without introducing panic paths.
+    #[must_use]
+    pub fn from_viewport(
+        pane_id: PaneId,
+        viewport: TerminalViewport,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let default_line_h = terminal_line_height(DEFAULT_TERMINAL_FONT_SIZE);
         let default_cell_w = (DEFAULT_TERMINAL_FONT_SIZE * 0.6).max(1.0);
-        Ok(Self {
+        Self {
             pane_id,
             viewport,
             pane_status: PaneStatus::Idle,
@@ -183,7 +196,7 @@ impl TerminalCanvas {
             last_cell_size: size(px(default_cell_w), px(default_line_h)),
             scroll_pixel_remainder: 0.0,
             was_focused: false,
-        })
+        }
     }
 
     /// Daemon pane identifier bound to this canvas.
@@ -400,6 +413,14 @@ impl TerminalCanvas {
                 let _ = window.drop_image(entry.image);
             }
         }
+        cx.notify();
+    }
+
+    /// Applies a full Kitty graphics resync snapshot (e.g. after [`Self::evict_images`] /
+    /// [`Self::evict_images_with_window`] when returning to a previously hidden tab), restoring
+    /// cached images and clearing `viewport().needs_kitty_resync()`.
+    pub fn apply_kitty_resync(&mut self, kitty: &KittyDelta, cx: &mut Context<Self>) {
+        self.viewport.apply_kitty_resync(kitty);
         cx.notify();
     }
 

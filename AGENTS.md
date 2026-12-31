@@ -16,6 +16,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-daemon`: Persistent headless terminal daemon (`termothd`) with owner-only local IPC, authoritative VT/PTY pane actors, and serialized SQLite persistence. Minimal OS security-primitive `unsafe` is strictly isolated to `crates/termoth-daemon/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-cli`: Control CLI and daemon launcher (`termoth`) over the versioned daemon IPC protocol. `#![forbid(unsafe_code)]`.
 - `crates/termoth-ui`: GPUI theme conversion, bundled static desktop fonts (`Figtree` + `JetBrains Mono`), binary split-tree workspace layout, and thin terminal viewport mirror with bounded Kitty image cache and 0-RTT local key encoding. `#![forbid(unsafe_code)]`.
+- `crates/termoth-app`: Cross-platform native GPUI desktop terminal shell (`termoth-app`) wiring the Tokio `termoth-daemon` bridge, background `termoth-git` watcher bridge, and canonical Termoth window chrome (titlebar, sidebar, footer, interactive split view, opaque command palette, and find bar). `#![forbid(unsafe_code)]`.
 - `xtask`: Workspace build/check automation.
 
 Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.

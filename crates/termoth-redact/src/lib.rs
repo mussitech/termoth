@@ -189,6 +189,15 @@ mod tests {
             std::borrow::Cow::Borrowed(_)
         ));
 
+        // Collapsed-display redaction catches glued/back-to-back tokens and spaceless Bearer.
+        let aws_second = ["AKIA", "9876543210FEDCBA"].concat();
+        let glued = format!("prefix{aws_key}{aws_second}Authorization: Bearer0123456789");
+        let collapsed_report = redactor.redact_collapsed_with_report(&glued);
+        assert!(!collapsed_report.text.contains(&aws_key));
+        assert!(!collapsed_report.text.contains(&aws_second));
+        assert!(!collapsed_report.text.contains("0123456789"));
+        assert_eq!(collapsed_report.findings.len(), 3);
+
         Ok(())
     }
 
@@ -207,6 +216,32 @@ mod tests {
         assert!(report.text.contains("[REDACTED:env_secret:"));
         assert_eq!(report.findings.len(), 3);
         assert!(report.text.len() < adversarial.len());
+
+        // Collapsed-display reprobe scan stays strictly linear under adversarial trigger density.
+        let env_flood = "API_KEY=a".repeat(50_000);
+        let env_flood_report = redactor.redact_collapsed_with_report(&env_flood);
+        assert_eq!(env_flood_report.findings.len(), 1);
+        assert!(
+            env_flood_report
+                .text
+                .starts_with("API_KEY=[REDACTED:env_secret:")
+        );
+
+        let jwt_flood = "eyJ".repeat(50_000);
+        let jwt_flood_report = redactor.redact_collapsed_with_report(&jwt_flood);
+        assert!(jwt_flood_report.findings.is_empty());
+
+        // Zero-width custom rule must terminate cleanly without looping on empty matches.
+        let empty_rule_redactor = Redactor::with_custom_rules([CustomRule::new("empty", r"a*")])?;
+        let hello_report = empty_rule_redactor.redact_collapsed_with_report("hello");
+        assert!(hello_report.findings.is_empty());
+        assert_eq!(hello_report.text.as_ref(), "hello");
+        let ab_report = empty_rule_redactor.redact_collapsed_with_report("ab");
+        assert_eq!(ab_report.findings.len(), 1);
+        assert_eq!(
+            ab_report.text.as_ref(),
+            format!("[REDACTED:empty:{}]b", sha256_prefix4(b"a"))
+        );
 
         // Explicit NFA size limit rejects untrusted custom rules that blow compile memory.
         let oversized_rule = CustomRule::new("oversized", r"\w{1000}");

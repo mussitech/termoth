@@ -1,0 +1,919 @@
+pub mod find_bar;
+pub mod footer;
+pub mod palette;
+pub mod sidebar;
+pub mod split_view;
+pub mod titlebar;
+
+use std::cmp::Reverse;
+use std::sync::Arc;
+
+use gpui::{App, Div, FontWeight, ParentElement, SharedString, Styled, Window, div, px};
+use termoth_protocol::PaneStatus;
+use termoth_redact::{Redactor, sha256_prefix4};
+use termoth_theme::CursorState;
+use termoth_ui::{TermothTheme, mono_font, ui_font};
+
+/// Shared callback invoked with no payload from chrome UI elements.
+pub type UiAction = Arc<dyn Fn(&mut Window, &mut App)>;
+
+/// Shared callback invoked with a single payload argument from chrome UI elements.
+pub type UiCallback<T> = Arc<dyn Fn(T, &mut Window, &mut App)>;
+
+/// Shared callback invoked with two payload arguments from chrome UI elements.
+pub type UiCallback2<A, B> = Arc<dyn Fn(A, B, &mut Window, &mut App)>;
+
+/// Maximum length in Unicode scalar values for sanitized display labels and interactive queries.
+pub const DEFAULT_MAX_DISPLAY_CHARS: usize = 256;
+
+/// Fail-closed replacement emitted if the secret redactor is unavailable.
+pub const REDACTOR_UNAVAILABLE_PLACEHOLDER: &str = "[redactor unavailable]";
+
+/// Sanitized git summary safe for direct rendering inside sidebar and footer chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedGitSummary {
+    pub head_label: SharedString,
+    pub worktree_tag: Option<SharedString>,
+    pub is_dirty: bool,
+    pub staged: u32,
+    pub unstaged: u32,
+    pub untracked: u32,
+    pub broken_worktree: bool,
+}
+
+/// Converts a daemon [`PaneStatus`] into the canonical 4-state Termoth [`CursorState`].
+#[must_use]
+pub const fn pane_status_to_cursor_state(status: PaneStatus) -> CursorState {
+    match status {
+        PaneStatus::Working => CursorState::Working,
+        PaneStatus::NeedsYou => CursorState::NeedsYou,
+        PaneStatus::Idle => CursorState::Idle,
+        PaneStatus::Stuck => CursorState::Stuck,
+        PaneStatus::Exited { code } => {
+            if code == 0 {
+                CursorState::Idle
+            } else {
+                CursorState::Stuck
+            }
+        }
+    }
+}
+
+/// Aggregates the highest-priority attention state across a set of panes in a tab.
+///
+/// Priority order: `Stuck` > `NeedsYou` > `Working` > `Idle`.
+#[must_use]
+pub fn aggregate_cursor_state(states: impl IntoIterator<Item = CursorState>) -> CursorState {
+    let mut best = CursorState::Idle;
+    for state in states {
+        match state {
+            CursorState::Stuck => return CursorState::Stuck,
+            CursorState::NeedsYou => best = CursorState::NeedsYou,
+            CursorState::Working if best == CursorState::Idle => best = CursorState::Working,
+            CursorState::Working | CursorState::Idle => {}
+        }
+    }
+    best
+}
+
+/// Human-readable attention label rendered in the status footer.
+#[must_use]
+pub fn format_pane_status_label(status: PaneStatus) -> SharedString {
+    match status {
+        PaneStatus::Working => SharedString::from("Working"),
+        PaneStatus::NeedsYou => SharedString::from("Needs you"),
+        PaneStatus::Idle => SharedString::from("Idle"),
+        PaneStatus::Stuck => SharedString::from("Stuck"),
+        PaneStatus::Exited { code: 0 } => SharedString::from("Idle"),
+        PaneStatus::Exited { code } => SharedString::from(format!("Stuck (exit {code})")),
+    }
+}
+
+/// Platform-appropriate primary chrome modifier display prefix (`⌘` on macOS, `Ctrl+Shift+`
+/// on Linux/Windows so raw `Ctrl+W/D/B/F/K/T` always pass through to shell/tmux/vim).
+#[must_use]
+pub const fn primary_modifier_prefix() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+Shift+"
+    }
+}
+
+/// Compact shortcut badge text for primary chrome shortcuts (`⌘<key>` on macOS,
+/// `Ctrl+Shift+<key>` on Linux/Windows).
+#[must_use]
+pub fn format_primary_shortcut(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from(format!("⌘{key}"))
+    } else {
+        SharedString::from(format!("Ctrl+Shift+{key}"))
+    }
+}
+
+/// Compact shortcut badge text for shifted chrome actions (`⌘⇧<key>` on macOS,
+/// `Ctrl+Shift+<key>` on Linux/Windows).
+#[must_use]
+pub fn format_primary_shift_shortcut(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from(format!("⌘⇧{key}"))
+    } else {
+        SharedString::from(format!("Ctrl+Shift+{key}"))
+    }
+}
+
+/// Compact shortcut badge text for splitting downward (`⌘⇧D` on macOS, `Ctrl+Alt+Shift+D` on
+/// Linux/Windows so `Ctrl+Shift+D` splits right and raw `Ctrl+D` reaches the shell).
+#[must_use]
+pub fn format_split_down_shortcut() -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from("⌘⇧D")
+    } else {
+        SharedString::from("Ctrl+Alt+Shift+D")
+    }
+}
+
+/// Compact shortcut badge text for directional pane focus (`⌘⌥<key>` on macOS,
+/// `Ctrl+Alt+<key>` on Linux/Windows).
+#[must_use]
+pub fn format_primary_alt_shortcut(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from(format!("⌘⌥{key}"))
+    } else {
+        SharedString::from(format!("Ctrl+Alt+{key}"))
+    }
+}
+
+/// Renders one of the 4 canonical Termoth attention status dots (`Working`, `NeedsYou`, `Idle`,
+/// `Stuck`) using exact `TermothTheme` palette tokens.
+#[must_use]
+pub fn status_dot(theme: &TermothTheme, state: CursorState) -> Div {
+    let color = theme.cursor_color(state);
+    div()
+        .w(px(7.0))
+        .h(px(7.0))
+        .flex_shrink_0()
+        .rounded(theme.geometry.radius_pill)
+        .bg(color)
+}
+
+/// Renders a compact `JetBrains Mono` (`tabular-nums`) shortcut keycap badge.
+#[must_use]
+pub fn keycap_badge(theme: &TermothTheme, label: impl Into<SharedString>) -> Div {
+    let (size, line_height) =
+        TermothTheme::type_style_metrics(theme.source.typography.mono_shortcut);
+    let weight = TermothTheme::resolve_font_weight(theme.source.typography.mono_shortcut.weight);
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(theme.geometry.radius_compact)
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(theme.colors.linha)
+        .font(mono_font(weight))
+        .text_size(size)
+        .line_height(line_height)
+        .text_color(theme.colors.apagado)
+        .child(label.into())
+}
+
+/// Builds a canonical `Figtree` UI label font style helper.
+#[must_use]
+pub fn ui_label_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.ui_label;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    let weight = TermothTheme::resolve_font_weight(style.weight);
+    (ui_font(weight, style.tabular_nums), size, line_height)
+}
+
+/// Builds a canonical `Figtree` UI body font style helper.
+#[must_use]
+pub fn ui_body_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.ui_body;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    let weight = TermothTheme::resolve_font_weight(style.weight);
+    (ui_font(weight, style.tabular_nums), size, line_height)
+}
+
+/// Builds a canonical `Figtree` caption font style helper.
+#[must_use]
+pub fn caption_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.caption;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    let weight = TermothTheme::resolve_font_weight(style.weight);
+    (ui_font(weight, style.tabular_nums), size, line_height)
+}
+
+/// Builds a canonical `JetBrains Mono` (`tabular-nums`) metric font style helper.
+#[must_use]
+pub fn mono_metric_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.mono_metric;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    let weight = TermothTheme::resolve_font_weight(style.weight);
+    (mono_font(weight), size, line_height)
+}
+
+/// Builds a canonical `Figtree` (`tabular-nums`) footer font style helper.
+#[must_use]
+pub fn footer_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
+    let style = theme.source.typography.footer;
+    let (size, line_height) = TermothTheme::type_style_metrics(style);
+    let weight = TermothTheme::resolve_font_weight(style.weight);
+    (ui_font(weight, style.tabular_nums), size, line_height)
+}
+
+/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width spoofing characters,
+/// and Unicode line/paragraph separators.
+#[must_use]
+pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` for characters disallowed in single-line chrome labels and query inputs.
+#[must_use]
+pub fn is_disallowed_ui_char(ch: char) -> bool {
+    ch.is_control() || is_unsafe_unicode_format_char(ch)
+}
+
+/// Strips Bidi/zero-width/control spoofing characters, redacts secrets via [`Redactor`] over
+/// both `pre_cleaned` (retaining `\n`/`\r`/`\t`) and control-collapsed text (mapping collapsed
+/// spans back to `pre_cleaned` so embedded `\t`/`\r`/`\n` inside secrets are swallowed and
+/// word-glued/back-to-back secrets never evade detection), normalizes non-secret `\n`/`\r`/`\t`
+/// to `' '`, and caps output length on a UTF-8 char boundary at `max_chars`.
+#[must_use]
+pub fn sanitize_display_text(redactor: &Redactor, raw: &str, max_chars: usize) -> String {
+    // 1. Strip Bidi/zero-width/line-separator and non-whitespace C0/C1 controls BEFORE redaction
+    // so attackers cannot split secret tokens with invisible characters, while retaining
+    // `\n`/`\r`/`\t` for multiline PEM and pre-collapsed matching.
+    let pre_cleaned: String = raw
+        .chars()
+        .filter(|&ch| {
+            !is_unsafe_unicode_format_char(ch)
+                && (!ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+        })
+        .collect();
+
+    // 2. Build `collapsed` directly from `pre_cleaned` stripping `\n`/`\r`/`\t` while recording
+    // exact byte start/end offsets back into `pre_cleaned` for every byte in `collapsed`.
+    let mut collapsed = String::with_capacity(pre_cleaned.len());
+    let mut collapsed_to_pre_start: Vec<usize> = Vec::with_capacity(pre_cleaned.len());
+    let mut collapsed_to_pre_end: Vec<usize> = Vec::with_capacity(pre_cleaned.len());
+    for (pre_start, ch) in pre_cleaned.char_indices() {
+        if is_disallowed_ui_char(ch) {
+            continue;
+        }
+        let ch_len = ch.len_utf8();
+        let pre_end = pre_start + ch_len;
+        collapsed.push(ch);
+        for _ in 0..ch_len {
+            collapsed_to_pre_start.push(pre_start);
+            collapsed_to_pre_end.push(pre_end);
+        }
+    }
+
+    // 3. Run BOTH normal redaction on `pre_cleaned` (catches multiline PEM and standard tokens)
+    // and collapsed-display redaction on `collapsed` (catches tokens split anywhere by
+    // `\t`/`\r`/`\n` even when preceded by `<word>\n` or adjacent to another secret).
+    let report_pre = redactor.redact_with_report(&pre_cleaned);
+    let report_collapsed = redactor.redact_collapsed_with_report(&collapsed);
+
+    let max_pre = pre_cleaned.len();
+    let mut intervals: Vec<(usize, usize, String)> =
+        Vec::with_capacity(report_pre.findings.len() + report_collapsed.findings.len());
+    for finding in report_pre.findings {
+        let start = finding.byte_range.start.min(max_pre);
+        let end = finding.byte_range.end.min(max_pre);
+        if start < end {
+            intervals.push((start, end, finding.kind));
+        }
+    }
+    for finding in report_collapsed.findings {
+        let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
+            continue;
+        };
+        let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start) else {
+            continue;
+        };
+        let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
+            continue;
+        };
+        let start = pre_start.min(max_pre);
+        let end = pre_end.min(max_pre);
+        if start < end {
+            intervals.push((start, end, finding.kind));
+        }
+    }
+
+    if intervals.is_empty() {
+        return pre_cleaned
+            .chars()
+            .filter_map(|ch| {
+                if matches!(ch, '\n' | '\r' | '\t') {
+                    Some(' ')
+                } else if is_disallowed_ui_char(ch) {
+                    None
+                } else {
+                    Some(ch)
+                }
+            })
+            .take(max_chars)
+            .collect();
+    }
+
+    // 4. Sort and merge overlapping or adjacent intervals on `pre_cleaned`, emitting
+    // `[REDACTED:<kind>:<4hex>]` for secret spans and replacing `\n`/`\r`/`\t` with `' '`
+    // outside secret spans so adjacent words stay cleanly separated.
+    intervals.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
+    let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(intervals.len());
+    for (start, end, kind) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end, kind));
+        }
+    }
+
+    let mut redacted = String::with_capacity(pre_cleaned.len());
+    let mut cursor = 0usize;
+    for (start, end, kind) in merged {
+        if start < cursor || end > pre_cleaned.len() || start >= end {
+            continue;
+        }
+        if let Some(prefix) = pre_cleaned.get(cursor..start) {
+            push_single_line_text(&mut redacted, prefix);
+        }
+        if let Some(secret_slice) = pre_cleaned.get(start..end) {
+            let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
+            redacted.push_str("[REDACTED:");
+            redacted.push_str(&kind);
+            redacted.push(':');
+            redacted.push_str(&hash_prefix);
+            redacted.push(']');
+        }
+        cursor = end;
+    }
+    if let Some(tail) = pre_cleaned.get(cursor..) {
+        push_single_line_text(&mut redacted, tail);
+    }
+
+    // 5. Cap output length cleanly on a UTF-8 char boundary.
+    redacted.chars().take(max_chars).collect()
+}
+
+fn push_single_line_text(out: &mut String, slice: &str) {
+    for ch in slice.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !is_disallowed_ui_char(ch) {
+            out.push(ch);
+        }
+    }
+}
+
+/// Fail-closed wrapper around [`sanitize_display_text`]: if `redactor` is `None`, returns
+/// [`REDACTOR_UNAVAILABLE_PLACEHOLDER`] rather than passing raw unredacted text through.
+#[must_use]
+pub fn sanitize_display_text_opt(
+    redactor: Option<&Redactor>,
+    raw: &str,
+    max_chars: usize,
+) -> String {
+    match redactor {
+        Some(redactor) => sanitize_display_text(redactor, raw, max_chars),
+        None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
+    }
+}
+
+/// Convenience shortcut for medium weight `JetBrains Mono`.
+#[must_use]
+pub fn mono_medium_font() -> gpui::Font {
+    mono_font(FontWeight::MEDIUM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_display_text_strips_bidi_redacts_secrets_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let token = concat!("ghp", "_", "0123456789abcdefghij", "0123456789abcdef");
+        let aws_key = concat!("AKIA", "0123456789ABCDEF");
+        let split_token = concat!(
+            "ghp",
+            "\u{200B}",
+            "_",
+            "\u{202E}",
+            "0123456789abcdefghij",
+            "\u{2066}",
+            "0123456789abcdef",
+            "\u{2069}"
+        );
+        let tab_split_token = concat!("ghp", "_", "\t", "0123456789abcdefghij", "0123456789abcdef");
+        let cr_split_aws = concat!("AKIA", "\r", "0123456789ABCDEF");
+        let nl_split_env = concat!("API_KEY=su", "\n", "perSecretValue42");
+
+        let hostile = format!(
+            "\x1b]0;build\x07\u{202E}\u{061C}\u{FEFF}\u{2028} API_KEY=superSecretValue42 {split_token}\n\r\t"
+        );
+        let sanitized = sanitize_display_text(&redactor, &hostile, DEFAULT_MAX_DISPLAY_CHARS);
+
+        assert!(!sanitized.contains("superSecretValue42"));
+        assert!(!sanitized.contains(token));
+        assert!(!sanitized.chars().any(is_disallowed_ui_char));
+        assert!(sanitized.contains("[REDACTED:"));
+
+        // Secrets split by `\t`, `\r`, or `\n` must never reassemble after control stripping.
+        let tab_sanitized =
+            sanitize_display_text(&redactor, tab_split_token, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!tab_sanitized.contains(token));
+        assert!(tab_sanitized.contains("[REDACTED:"));
+        assert!(!tab_sanitized.chars().any(is_disallowed_ui_char));
+
+        let cr_sanitized =
+            sanitize_display_text(&redactor, cr_split_aws, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!cr_sanitized.contains(aws_key));
+        assert!(cr_sanitized.contains("[REDACTED:"));
+        assert!(!cr_sanitized.chars().any(is_disallowed_ui_char));
+
+        let nl_sanitized =
+            sanitize_display_text(&redactor, nl_split_env, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!nl_sanitized.contains("superSecretValue42"));
+        assert!(nl_sanitized.contains("[REDACTED:"));
+        assert!(!nl_sanitized.chars().any(is_disallowed_ui_char));
+
+        // Variable-length secrets split AFTER minimum match length must leave zero unredacted tail.
+        let gh_tail_split = concat!("ghp", "_", "0123456789abcdefghij", "\t", "0123456789abcdef");
+        let gh_tail_sanitized =
+            sanitize_display_text(&redactor, gh_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!gh_tail_sanitized.contains("0123456789abcdef"));
+        assert!(gh_tail_sanitized.contains("[REDACTED:"));
+
+        let bearer_tail_split =
+            concat!("Authorization: Bearer ", "01234567", "\n", "SUPERSECRET999");
+        let bearer_sanitized =
+            sanitize_display_text(&redactor, bearer_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_sanitized.contains("SUPERSECRET999"));
+        assert!(!bearer_sanitized.contains("01234567"));
+        assert!(bearer_sanitized.contains("[REDACTED:"));
+
+        let anthropic_tail_split = concat!(
+            "sk-",
+            "ant-",
+            "api03-",
+            "01234567890123",
+            "\r",
+            "LEAKEDTAIL"
+        );
+        let anthropic_sanitized =
+            sanitize_display_text(&redactor, anthropic_tail_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!anthropic_sanitized.contains("LEAKEDTAIL"));
+        assert!(!anthropic_sanitized.contains("01234567890123"));
+        assert!(anthropic_sanitized.contains("[REDACTED:"));
+
+        // `\b`-delimited secret after a newline still redacts cleanly while keeping preceding text
+        // separated by a single space.
+        let newline_delimited = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "0123456789abcdef"
+        );
+        let newline_sanitized =
+            sanitize_display_text(&redactor, newline_delimited, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(newline_sanitized.starts_with("foo [REDACTED:"));
+        assert!(!newline_sanitized.contains(token));
+
+        // Preceding `<word>\n` combined with internal control splits (post-min-len & pre-min-len),
+        // tab-separated Bearer, DB DSN passwords, back-to-back AWS keys, and multiline PEM must
+        // all redact with zero leaked fragments.
+        let word_nl_post_split = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\t",
+            "0123456789abcdef"
+        );
+        let word_nl_post_out =
+            sanitize_display_text(&redactor, word_nl_post_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(word_nl_post_out.starts_with("foo [REDACTED:"));
+        assert!(!word_nl_post_out.contains("0123456789abcdef"));
+        assert!(!word_nl_post_out.contains("0123456789abcdefghij"));
+
+        let word_nl_pre_split = concat!(
+            "foo\n",
+            "ghp",
+            "_",
+            "0123456789",
+            "\t",
+            "abcdefghij0123456789abcdef"
+        );
+        let word_nl_pre_out =
+            sanitize_display_text(&redactor, word_nl_pre_split, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(word_nl_pre_out.starts_with("foo [REDACTED:"));
+        assert!(!word_nl_pre_out.contains("0123456789"));
+        assert!(!word_nl_pre_out.contains("abcdefghij"));
+
+        let bearer_tab_post = concat!(
+            "Authorization: Bearer\t",
+            "01234567",
+            "\n",
+            "SUPERSECRET999"
+        );
+        let bearer_tab_post_out =
+            sanitize_display_text(&redactor, bearer_tab_post, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_tab_post_out.contains("01234567"));
+        assert!(!bearer_tab_post_out.contains("SUPERSECRET999"));
+        assert!(bearer_tab_post_out.contains("[REDACTED:bearer_token:"));
+
+        let bearer_tab_pre = concat!(
+            "Authorization: Bearer\t",
+            "0123",
+            "\n",
+            "4567SUPERSECRET999"
+        );
+        let bearer_tab_pre_out =
+            sanitize_display_text(&redactor, bearer_tab_pre, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!bearer_tab_pre_out.contains("0123"));
+        assert!(!bearer_tab_pre_out.contains("4567"));
+        assert!(!bearer_tab_pre_out.contains("SUPERSECRET999"));
+        assert!(bearer_tab_pre_out.contains("[REDACTED:bearer_token:"));
+
+        let msg_nl_anthropic = concat!(
+            "msg\n",
+            "sk-",
+            "ant-",
+            "api03-",
+            "01234567890123",
+            "\r",
+            "LEAKEDTAIL"
+        );
+        let msg_nl_anthropic_out =
+            sanitize_display_text(&redactor, msg_nl_anthropic, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(msg_nl_anthropic_out.starts_with("msg [REDACTED:anthropic_key:"));
+        assert!(!msg_nl_anthropic_out.contains("01234567890123"));
+        assert!(!msg_nl_anthropic_out.contains("LEAKEDTAIL"));
+
+        let dsn_tab_pw = concat!("dsn\n", "postgres://admin:p@ss", "\t", "word@db/app");
+        let dsn_out = sanitize_display_text(&redactor, dsn_tab_pw, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_dsn_out = format!(
+            "dsn postgres://admin:[REDACTED:db_password:{}]@db/app",
+            sha256_prefix4(b"p@ss\tword")
+        );
+        assert_eq!(dsn_out, expected_dsn_out);
+
+        let aws_second = concat!("AKIA", "9876543210FEDCBA");
+        let back_to_back_aws = concat!(
+            "AKIA",
+            "0123456789ABCDEF",
+            "\n",
+            "AKIA",
+            "\r",
+            "9876543210FEDCBA"
+        );
+        let back_to_back_aws_out =
+            sanitize_display_text(&redactor, back_to_back_aws, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!back_to_back_aws_out.contains(aws_key));
+        assert!(!back_to_back_aws_out.contains(aws_second));
+        assert!(!back_to_back_aws_out.contains("9876543210FEDCBA"));
+        assert_eq!(
+            back_to_back_aws_out.matches("[REDACTED:aws_key:").count(),
+            2
+        );
+
+        let aws_then_bearer = concat!(
+            "AKIA",
+            "0123456789ABCDEF",
+            "\nAuthorization: Bearer ",
+            "0123",
+            "\n",
+            "456789"
+        );
+        let aws_then_bearer_out =
+            sanitize_display_text(&redactor, aws_then_bearer, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(!aws_then_bearer_out.contains(aws_key));
+        assert!(!aws_then_bearer_out.contains("0123"));
+        assert!(!aws_then_bearer_out.contains("456789"));
+        assert!(aws_then_bearer_out.contains("[REDACTED:aws_key:"));
+        assert!(aws_then_bearer_out.contains("[REDACTED:bearer_token:"));
+
+        let multiline_pem = concat!(
+            "-----BEGIN RSA PRIVATE ",
+            "KEY-----\nMIIEpAIBAAKCAQEA0123456789abcdef\n-----END RSA PRIVATE ",
+            "KEY-----"
+        );
+        let pem_out = sanitize_display_text(&redactor, multiline_pem, DEFAULT_MAX_DISPLAY_CHARS);
+        assert!(pem_out.starts_with("[REDACTED:pem_private_key:"));
+        assert!(!pem_out.contains("MIIEpAIBAAKCAQEA0123456789abcdef"));
+
+        // Chained greedy secrets across stripped `\n` must never swallow a following secret's
+        // keyword prefix and leave the second secret unredacted.
+        let chained_bearers = concat!(
+            "Authorization: Bearer ",
+            "0123",
+            "\n",
+            "4567",
+            "\nAuthorization: Bearer ",
+            "9876",
+            "\n",
+            "5432"
+        );
+        let chained_bearers_out =
+            sanitize_display_text(&redactor, chained_bearers, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_chained_bearers = format!(
+            "Authorization: Bearer [REDACTED:bearer_token:{}]: Bearer [REDACTED:bearer_token:{}]",
+            sha256_prefix4(b"0123\n4567\nAuthorization"),
+            sha256_prefix4(b"9876\n5432")
+        );
+        assert_eq!(chained_bearers_out, expected_chained_bearers);
+
+        let gh_then_bearer = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\nAuthorization: Bearer ",
+            "0123",
+            "\n",
+            "456789"
+        );
+        let gh_then_bearer_out =
+            sanitize_display_text(&redactor, gh_then_bearer, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_gh_then_bearer = format!(
+            "[REDACTED:github_token:{}]: Bearer [REDACTED:bearer_token:{}]",
+            sha256_prefix4(concat!("ghp", "_", "0123456789abcdefghij\nAuthorization").as_bytes()),
+            sha256_prefix4(b"0123\n456789")
+        );
+        assert_eq!(gh_then_bearer_out, expected_gh_then_bearer);
+
+        let env_then_quoted_pw = concat!(
+            "API_KEY=",
+            "superSecret",
+            "\nPASSWORD=\"my",
+            "\n",
+            "Secret99\""
+        );
+        let env_then_quoted_pw_out =
+            sanitize_display_text(&redactor, env_then_quoted_pw, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_env_then_quoted_pw = format!(
+            "API_KEY=[REDACTED:env_secret:{}]\"[REDACTED:env_secret:{}]\"",
+            sha256_prefix4(b"superSecret\nPASSWORD="),
+            sha256_prefix4(b"my\nSecret99")
+        );
+        assert_eq!(env_then_quoted_pw_out, expected_env_then_quoted_pw);
+
+        let env_then_trunc_pem = concat!(
+            "API_KEY=",
+            "superSecret",
+            "\n-----BEGIN RSA \tPRIVATE ",
+            "KEY-----\n",
+            "MIIEtruncatedbase64secret",
+            "0123456789=="
+        );
+        let env_then_trunc_pem_out =
+            sanitize_display_text(&redactor, env_then_trunc_pem, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_env_then_trunc_pem = format!(
+            "API_KEY=[REDACTED:pem_private_key:{}]",
+            sha256_prefix4(
+                concat!(
+                    "superSecret\n-----BEGIN RSA \tPRIVATE ",
+                    "KEY-----\nMIIEtruncatedbase64secret0123456789=="
+                )
+                .as_bytes()
+            )
+        );
+        assert_eq!(env_then_trunc_pem_out, expected_env_then_trunc_pem);
+
+        let gh_then_dsn = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\npostgres://admin:",
+            "pass",
+            "\t",
+            "word@db/app"
+        );
+        let gh_then_dsn_out =
+            sanitize_display_text(&redactor, gh_then_dsn, DEFAULT_MAX_DISPLAY_CHARS);
+        let expected_gh_then_dsn = format!(
+            "[REDACTED:github_token:{}]://admin:[REDACTED:db_password:{}]@db/app",
+            sha256_prefix4(concat!("ghp", "_", "0123456789abcdefghij\npostgres").as_bytes()),
+            sha256_prefix4(b"pass\tword")
+        );
+        assert_eq!(gh_then_dsn_out, expected_gh_then_dsn);
+
+        // Same-rule overlapping reprobes across stripped controls must leave zero leaked bytes.
+        let gh_then_ghpat = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\n",
+            "github_pat_",
+            "0123456789",
+            "\t",
+            "012345678901"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, gh_then_ghpat, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:github_token:{}]",
+                sha256_prefix4(gh_then_ghpat.as_bytes())
+            )
+        );
+
+        let gh_then_gh = concat!(
+            "ghp",
+            "_",
+            "0123456789abcdefghij",
+            "\n",
+            "ghp",
+            "_",
+            "0123456789",
+            "\t",
+            "0123456789"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, gh_then_gh, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:github_token:{}]",
+                sha256_prefix4(gh_then_gh.as_bytes())
+            )
+        );
+
+        let stripe_then_stripe = concat!(
+            "sk_live_",
+            "0123456789abcdef",
+            "\n",
+            "sk_live_",
+            "98765432",
+            "\t",
+            "10fedcba"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, stripe_then_stripe, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:stripe_key:{}]",
+                sha256_prefix4(stripe_then_stripe.as_bytes())
+            )
+        );
+
+        let jwt_then_jwt = concat!(
+            "eyJaaaaaa.bbbbbb.cccccc",
+            "\n",
+            "eyJddd",
+            "\t",
+            "ddd.eeeeee.ffffff"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, jwt_then_jwt, DEFAULT_MAX_DISPLAY_CHARS),
+            format!("[REDACTED:jwt:{}]", sha256_prefix4(jwt_then_jwt.as_bytes()))
+        );
+
+        let bearer_then_bearer = concat!(
+            "Authorization: Bearer ",
+            "01234567",
+            "\nBearer ",
+            "9876",
+            "\t",
+            "5432"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, bearer_then_bearer, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "Authorization: Bearer [REDACTED:bearer_token:{}] [REDACTED:bearer_token:{}]",
+                sha256_prefix4(b"01234567\nBearer"),
+                sha256_prefix4(b"9876\t5432")
+            )
+        );
+
+        let bearer_with_eq = concat!(
+            "Authorization: Bearer ",
+            "0123=4567",
+            "\n",
+            "SUPERSECRET999"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, bearer_with_eq, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "Authorization: Bearer [REDACTED:bearer_token:{}]",
+                sha256_prefix4(b"0123=4567\nSUPERSECRET999")
+            )
+        );
+
+        let short_akia_then_akia = concat!(
+            "AKIA",
+            "0123456789AB",
+            "\n",
+            "AKIA",
+            "\t",
+            "9876543210FEDCBA"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, short_akia_then_akia, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(short_akia_then_akia.as_bytes())
+            )
+        );
+
+        let unclosed_quote_then_pw = concat!(
+            "API_KEY=\"unclosed",
+            "\n",
+            "PASSWORD=\"SUPER",
+            "\n",
+            "SECRET99\""
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, unclosed_quote_then_pw, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "API_KEY=\"[REDACTED:env_secret:{}]\"[REDACTED:env_secret:{}]\"",
+                sha256_prefix4(b"unclosed\nPASSWORD="),
+                sha256_prefix4(b"SUPER\nSECRET99")
+            )
+        );
+
+        let env_then_spaced_pw = concat!("API_KEY=", "val1", "\nPASSWORD= ", "se", "\n", "cret99");
+        assert_eq!(
+            sanitize_display_text(&redactor, env_then_spaced_pw, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "API_KEY=[REDACTED:env_secret:{}] [REDACTED:env_secret:{}]",
+                sha256_prefix4(b"val1\nPASSWORD="),
+                sha256_prefix4(b"se\ncret99")
+            )
+        );
+
+        // Exact overlapping `aws_key` and multi-segment `jwt` scanners must catch every overlap.
+        let akia_asia_overlap = concat!(
+            "AKIA",
+            "0123456789AB",
+            "\n",
+            "AKIA",
+            "\t",
+            "SIA1234567890123"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, akia_asia_overlap, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(akia_asia_overlap.as_bytes())
+            )
+        );
+
+        let triple_akia_overlap = concat!(
+            "AKIA",
+            "01234567",
+            "AKIA",
+            "\n",
+            "AKIA",
+            "\t",
+            "9876543210FE"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, triple_akia_overlap, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(triple_akia_overlap.as_bytes())
+            )
+        );
+
+        let multi_eyj_jwt_sig = concat!(
+            "eyJaaaaaa.eyJbbbbbb.aaeyJ",
+            "\t",
+            "cccccc.SUPERSECRET_SIGNATURE"
+        );
+        assert_eq!(
+            sanitize_display_text(&redactor, multi_eyj_jwt_sig, DEFAULT_MAX_DISPLAY_CHARS),
+            format!(
+                "[REDACTED:jwt:{}]",
+                sha256_prefix4(multi_eyj_jwt_sig.as_bytes())
+            )
+        );
+
+        let four_seg_jwt = concat!("eyJaaaaaa.eyJbbbbbb.eyJcccccc", "\n", ".dddddd");
+        assert_eq!(
+            sanitize_display_text(&redactor, four_seg_jwt, DEFAULT_MAX_DISPLAY_CHARS),
+            format!("[REDACTED:jwt:{}]", sha256_prefix4(four_seg_jwt.as_bytes()))
+        );
+
+        let capped = sanitize_display_text(&redactor, &"é".repeat(500), 32);
+        assert_eq!(capped.chars().count(), 32);
+
+        let fail_closed = sanitize_display_text_opt(None, token, DEFAULT_MAX_DISPLAY_CHARS);
+        assert_eq!(fail_closed, REDACTOR_UNAVAILABLE_PLACEHOLDER);
+        assert!(!fail_closed.contains(token));
+        Ok(())
+    }
+}
