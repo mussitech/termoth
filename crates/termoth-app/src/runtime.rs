@@ -13,8 +13,8 @@ use termoth_daemon::{
     AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer,
 };
 use termoth_protocol::{
-    ApprovalId, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate, PaneSummary,
-    SpawnPaneRequest, TerminalSize,
+    ApprovalId, ApprovalRequest, HookEventNotice, PaneId, PanePidInfo, PaneStatusUpdate,
+    PaneSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_ui::SplitAxis;
 use termoth_ui::layout::ProjectId;
@@ -125,11 +125,17 @@ pub enum DaemonUiEvent {
     Disconnected,
     /// Response to an explicit `list_panes` refresh.
     PaneList { panes: Vec<PaneSummary> },
+    /// Response to a `list_pane_pids` telemetry refresh mapping live panes to shell PIDs.
+    PanePids {
+        daemon_pid: u32,
+        panes: Vec<PanePidInfo>,
+    },
     /// A newly spawned pane is ready to be placed in the workspace and attached.
     PaneSpawned {
         pane_id: PaneId,
         purpose: SpawnPurpose,
         initial_size: TerminalSize,
+        initial_cwd: Option<PathBuf>,
     },
     /// Pane attachment succeeded with an authoritative full viewport snapshot.
     PaneAttached(Box<AttachedPane>),
@@ -188,10 +194,16 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("PaneList")
                 .field("count", &panes.len())
                 .finish(),
+            Self::PanePids { daemon_pid, panes } => f
+                .debug_struct("PanePids")
+                .field("daemon_pid", daemon_pid)
+                .field("count", &panes.len())
+                .finish(),
             Self::PaneSpawned {
                 pane_id,
                 purpose,
                 initial_size,
+                ..
             } => f
                 .debug_struct("PaneSpawned")
                 .field("pane_id", pane_id)
@@ -604,6 +616,27 @@ impl DaemonBridge {
         });
     }
 
+    /// Queries the daemon for its PID and spawned shell PIDs of all currently live panes.
+    pub fn list_pane_pids(&self) {
+        let Some(client) = self.current_client() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match run_rpc(client.list_pane_pids()).await {
+                Ok((daemon_pid, mut panes)) => {
+                    panes.truncate(termoth_monitor::MAX_TRACKED_PANES);
+                    let _ = event_tx
+                        .send(DaemonUiEvent::PanePids { daemon_pid, panes })
+                        .await;
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "list_pane_pids failed");
+                }
+            }
+        });
+    }
+
     /// Spawns a new persistent PTY/VT pane on `termothd` without blocking the UI thread.
     pub fn spawn_pane(
         &self,
@@ -615,6 +648,7 @@ impl DaemonBridge {
             return;
         };
         let initial_size = request.size;
+        let initial_cwd = request.cwd.as_deref().map(PathBuf::from);
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match run_rpc(client.spawn_pane(request, title)).await {
@@ -624,6 +658,7 @@ impl DaemonBridge {
                             pane_id,
                             purpose,
                             initial_size,
+                            initial_cwd,
                         })
                         .await;
                 }

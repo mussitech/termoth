@@ -1571,6 +1571,28 @@ impl WorkspaceTree {
         Err(LayoutError::TabNotFound(tab_id))
     }
 
+    /// Updates the auto-derived `title` (when `Some`) and aggregated `cursor_state` on `tab_id`
+    /// in place without modifying `active_project` or any project's `active_tab`.
+    pub fn set_tab_metadata(
+        &mut self,
+        tab_id: TabId,
+        title: Option<String>,
+        cursor_state: CursorState,
+    ) -> Result<(), LayoutError> {
+        for project in &mut self.projects {
+            if let Some(tab) = project.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.cursor_state = cursor_state;
+                if let Some(raw_title) = title
+                    && let Some(clean) = sanitize_label_text(&raw_title, MAX_WORKSPACE_NAME_CHARS)
+                {
+                    tab.title = clean;
+                }
+                return Ok(());
+            }
+        }
+        Err(LayoutError::TabNotFound(tab_id))
+    }
+
     /// Returns the number of panes in `tab_id`, or `None` if the tab does not exist.
     #[must_use]
     pub fn tab_pane_count(&self, tab_id: TabId) -> Option<usize> {
@@ -1657,12 +1679,17 @@ pub(crate) fn is_disallowed_label_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{061C}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'
+                | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 

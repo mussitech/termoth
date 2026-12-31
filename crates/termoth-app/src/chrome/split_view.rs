@@ -1,24 +1,56 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Empty, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-    relative,
+    AnyElement, App, AppContext as _, Context, Empty, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, relative,
 };
 use termoth_protocol::PaneId;
-use termoth_ui::TermothTheme;
+use termoth_theme::CursorState;
 use termoth_ui::layout::{
     MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, SplitAxis, SplitBranch, SplitNode, TabId,
 };
+use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::UiCallback2;
+use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
+use crate::chrome::{
+    InlineRenameState, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
+    render_inline_rename_input, session_badge_with_status, ui_label_font,
+};
 
 /// Callback invoked continuously while dragging a split divider handle.
 pub type SplitResizeCallback = UiCallback2<Vec<SplitBranch>, f32>;
 
 /// Pane renderer callback injected into [`render_split_node`].
 pub type PaneRenderer<'a> = &'a dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement;
+
+/// Per-pane header metadata used to render the `26px` split pane usability bar.
+#[derive(Debug, Clone)]
+pub struct PaneHeaderInfo {
+    pub title: SharedString,
+    pub badge: SessionBadgeKind,
+    pub cursor_state: CursorState,
+}
+
+/// Interactive callbacks exposed by each `26px` split pane usability header bar.
+pub struct SplitPaneActions {
+    pub on_focus_pane: UiCallback<PaneId>,
+    pub on_split_pane: UiCallback2<PaneId, SplitAxis>,
+    pub on_toggle_zoom: UiCallback2<TabId, PaneId>,
+    pub on_close_pane: UiCallback<PaneId>,
+    pub on_swap_panes: UiCallback3<TabId, PaneId, PaneId>,
+    pub on_start_rename_pane: UiCallback<PaneId>,
+    pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
+    pub on_dismiss_rename: UiAction,
+}
+
+impl fmt::Debug for SplitPaneActions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitPaneActions").finish_non_exhaustive()
+    }
+}
 
 /// Drag payload identifying which tab and internal [`SplitNode::Split`] divider is actively dragged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +74,13 @@ impl Render for EmptyDragGhost {
 pub struct SplitViewContext<'a> {
     pub tab_id: TabId,
     pub active_pane: PaneId,
+    pub zoomed_pane: Option<PaneId>,
+    pub pane_count: usize,
+    pub pane_headers: &'a HashMap<PaneId, PaneHeaderInfo>,
+    pub inline_rename: Option<&'a InlineRenameState>,
     pub theme: &'a TermothTheme,
     pub on_resize: &'a SplitResizeCallback,
+    pub pane_actions: &'a SplitPaneActions,
     pub render_pane: PaneRenderer<'a>,
 }
 
@@ -52,13 +89,16 @@ impl fmt::Debug for SplitViewContext<'_> {
         f.debug_struct("SplitViewContext")
             .field("tab_id", &self.tab_id)
             .field("active_pane", &self.active_pane)
+            .field("zoomed_pane", &self.zoomed_pane)
+            .field("pane_count", &self.pane_count)
             .finish_non_exhaustive()
     }
 }
 
 /// Renders a recursive binary [`SplitNode`] workspace tree with `1px` visual hairline dividers
-/// (`theme.colors.linha`) centered inside an `8px` interactive drag hitbox overlaid above both
-/// child panes (zero CLS, zero hitbox stealing).
+/// (`theme.colors.linha`) centered inside an `8px` interactive drag hitbox, plus `26px` per-pane
+/// usability bars (hidden on single unzoomed panes) supporting inline rename, drag-to-swap,
+/// 1-click split, zoom/unzoom, and close.
 #[must_use]
 pub fn render_split_node(
     node: &SplitNode,
@@ -66,8 +106,298 @@ pub fn render_split_node(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    if let Some(zoomed_id) = ctx.zoomed_pane
+        && node.contains_pane(zoomed_id)
+    {
+        return render_pane_leaf(zoomed_id, true, ctx, window, cx);
+    }
+
     let mut path = Vec::new();
     render_split_node_recursive(node, &mut path, 0, ctx, window, cx)
+}
+
+fn render_pane_leaf(
+    pane_id: PaneId,
+    is_focused: bool,
+    ctx: &SplitViewContext<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let show_header = ctx.pane_count >= 2 || ctx.zoomed_pane.is_some();
+    let canvas_el = (ctx.render_pane)(pane_id, is_focused, window, cx);
+
+    if !show_header {
+        return div()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(canvas_el)
+            .into_any_element();
+    }
+
+    let header_bar = render_pane_header_bar(pane_id, is_focused, ctx);
+
+    div()
+        .id(SharedString::from(format!(
+            "split-pane-container-{}",
+            pane_id.0
+        )))
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .bg(ctx.theme.colors.noite)
+        .child(header_bar)
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(canvas_el),
+        )
+        .into_any_element()
+}
+
+fn render_pane_header_bar(
+    pane_id: PaneId,
+    is_focused: bool,
+    ctx: &SplitViewContext<'_>,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let tab_id = ctx.tab_id;
+    let is_zoomed = ctx.zoomed_pane == Some(pane_id);
+    let (label_font, _, _) = ui_label_font(theme);
+
+    let fallback_title = SharedString::from(pane_id.to_string());
+    let (title, badge, cursor_state) = match ctx.pane_headers.get(&pane_id) {
+        Some(info) => (info.title.clone(), info.badge, info.cursor_state),
+        None => (fallback_title, SessionBadgeKind::Shell, CursorState::Idle),
+    };
+
+    let header_bg = if is_focused {
+        theme.colors.grafite
+    } else {
+        theme.colors.carvao
+    };
+    let drop_highlight = theme.colors.luz;
+    let drop_bg = theme.colors.dobra.alpha(0.35);
+
+    let drag_payload = DraggedPane {
+        tab_id,
+        pane_id,
+        title: title.clone(),
+        badge,
+    };
+
+    let on_focus = Rc::clone(&ctx.pane_actions.on_focus_pane);
+    let on_rename = Rc::clone(&ctx.pane_actions.on_start_rename_pane);
+    let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
+    let on_menu = Rc::clone(&ctx.pane_actions.on_open_pane_menu);
+    let on_split_right = Rc::clone(&ctx.pane_actions.on_split_pane);
+    let on_split_down = Rc::clone(&ctx.pane_actions.on_split_pane);
+    let on_zoom = Rc::clone(&ctx.pane_actions.on_toggle_zoom);
+    let on_close = Rc::clone(&ctx.pane_actions.on_close_pane);
+    let on_dismiss_header = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
+    let on_dismiss_close = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
+
+    let is_renaming = ctx
+        .inline_rename
+        .is_some_and(|r| r.target == RenameTarget::Pane(pane_id));
+
+    let title_el = if is_renaming && let Some(rename) = ctx.inline_rename {
+        render_inline_rename_input(theme, &rename.draft, label_font, px(12.0), px(16.0))
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .font(label_font)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(if is_focused {
+                theme.colors.papel
+            } else {
+                theme.colors.apagado
+            })
+            .child(title)
+            .into_any_element()
+    };
+
+    let hover_bg = theme.colors.linha.alpha(0.5);
+    let hover_fg = theme.colors.papel;
+    let close_hover_bg = theme.colors.erro.alpha(0.26);
+
+    let action_btn = |id: SharedString, symbol: &'static str, active: bool| {
+        let on_dismiss = Rc::clone(&ctx.pane_actions.on_dismiss_rename);
+        let mut btn = div()
+            .id(id)
+            .w(px(20.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.geometry.radius_compact)
+            .font(mono_font(FontWeight::MEDIUM))
+            .text_size(px(11.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_dismiss(window, cx);
+            });
+        if active {
+            btn = btn
+                .bg(theme.colors.dobra.alpha(0.55))
+                .text_color(theme.colors.luz);
+        } else {
+            btn = btn
+                .text_color(theme.colors.apagado)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+        }
+        btn.child(symbol)
+    };
+
+    let split_r_btn = action_btn(
+        SharedString::from(format!("pane-hdr-split-r-{}", pane_id.0)),
+        "\u{eb56}",
+        false,
+    )
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        on_split_right(pane_id, SplitAxis::Horizontal, window, cx);
+    });
+
+    let split_d_btn = action_btn(
+        SharedString::from(format!("pane-hdr-split-d-{}", pane_id.0)),
+        "\u{eb57}",
+        false,
+    )
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        on_split_down(pane_id, SplitAxis::Vertical, window, cx);
+    });
+
+    let zoom_btn = action_btn(
+        SharedString::from(format!("pane-hdr-zoom-{}", pane_id.0)),
+        if is_zoomed { "\u{f066}" } else { "\u{f065}" },
+        is_zoomed,
+    )
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        on_zoom(tab_id, pane_id, window, cx);
+    });
+
+    let close_btn = div()
+        .id(SharedString::from(format!("pane-hdr-close-{}", pane_id.0)))
+        .w(px(20.0))
+        .h(px(18.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.geometry.radius_compact)
+        .text_size(px(12.0))
+        .text_color(theme.colors.apagado)
+        .cursor_pointer()
+        .hover(move |s| s.bg(close_hover_bg).text_color(hover_fg))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_dismiss_close(window, cx);
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_close(pane_id, window, cx);
+        })
+        .child("×");
+
+    div()
+        .id(SharedString::from(format!("pane-header-{}", pane_id.0)))
+        .w_full()
+        .h(theme.geometry.pane_header_height)
+        .flex_shrink_0()
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .bg(header_bg)
+        .border_t_2()
+        .border_b_1()
+        .border_color(if is_focused {
+            theme.colors.luz
+        } else {
+            theme.colors.linha
+        })
+        .cursor_grab()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_dismiss_header(window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_menu(tab_id, pane_id, ev.position, window, cx);
+        })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            if ev.click_count() >= 2 {
+                on_rename(pane_id, window, cx);
+            } else {
+                on_focus(pane_id, window, cx);
+            }
+        })
+        .on_drag(drag_payload, |drag, _, _, cx| {
+            cx.new(|_| DragPreviewView::pane(drag))
+        })
+        .drag_over::<DraggedPane>(move |s, _, _, _| s.border_color(drop_highlight).bg(drop_bg))
+        .on_drop::<DraggedPane>(move |drag, window, cx| {
+            if drag.tab_id == tab_id && drag.pane_id != pane_id {
+                on_swap(tab_id, drag.pane_id, pane_id, window, cx);
+            }
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(theme.colors.apagado.alpha(0.75))
+                        .child("⋮⋮"),
+                )
+                .child(session_badge_with_status(
+                    theme,
+                    badge,
+                    cursor_state,
+                    header_bg,
+                    16.0,
+                ))
+                .child(title_el),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(split_r_btn)
+                .child(split_d_btn)
+                .child(zoom_btn)
+                .child(close_btn),
+        )
+        .into_any_element()
 }
 
 fn render_split_node_recursive(
@@ -88,13 +418,7 @@ fn render_split_node_recursive(
     match node {
         SplitNode::Leaf(pane_id) => {
             let is_focused = *pane_id == ctx.active_pane;
-            div()
-                .size_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child((ctx.render_pane)(*pane_id, is_focused, window, cx))
-                .into_any_element()
+            render_pane_leaf(*pane_id, is_focused, ctx, window, cx)
         }
         SplitNode::Split {
             axis,
@@ -160,7 +484,7 @@ fn render_split_node_recursive(
                 &path_key,
             );
 
-            let resize_cb = Arc::clone(ctx.on_resize);
+            let resize_cb = Rc::clone(ctx.on_resize);
             let move_tab_id = ctx.tab_id;
             let move_path = current_path;
             let split_axis = *axis;
@@ -170,9 +494,6 @@ fn render_split_node_recursive(
                 SplitAxis::Vertical => div().flex().flex_col(),
             };
 
-            // Render `divider_overlay` AFTER `second_box` inside this `.relative()` flex container
-            // so GPUI hit-testing evaluates the full `8px` drag hitbox above both `first_box` and
-            // `second_box` without either pane stealing half of the drag target.
             container
                 .relative()
                 .size_full()

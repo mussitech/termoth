@@ -2,49 +2,69 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity,
+    Window, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
-use termoth_theme::CursorState;
-use termoth_ui::layout::{ProjectId, SplitAxis, SplitDirection, TabId, WorkspaceTree};
+use termoth_theme::{CursorState, WorkspaceColor};
+use termoth_ui::layout::{
+    ProjectId, ProjectState, SplitAxis, SplitDirection, TabId, TabState, WorkspaceTree,
+};
 use termoth_ui::{
-    DEFAULT_TERMINAL_FONT_SIZE, TerminalCanvas, TerminalCanvasEvent, TerminalViewport,
-    TermothTheme, mono_font, sanitize_hyperlink_uri,
+    DEFAULT_TERMINAL_FONT_SIZE, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent,
+    TerminalViewport, TermothTheme, detect_session_badge, mono_font, sanitize_hyperlink_uri,
+    smart_session_title,
 };
 
+use crate::chrome::context_menu::{
+    ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
+};
 use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
 use crate::chrome::footer::{
-    DaemonConnectionState, FooterActions, FooterModel, format_footer_cwd, render_footer,
+    DaemonConnectionState, FooterActions, FooterModel, FooterTelemetry, format_footer_cwd,
+    render_footer,
+};
+use crate::chrome::monitor_modal::{
+    MonitorModalActions, MonitorModalModel, MonitorModalPaneRow, render_monitor_modal,
 };
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
 use crate::chrome::sidebar::{
     SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabItem, render_sidebar,
 };
-use crate::chrome::split_view::{SplitResizeCallback, SplitViewContext, render_split_node};
+use crate::chrome::split_view::{
+    PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
+};
 use crate::chrome::titlebar::{TitlebarActions, TitlebarTabItem, render_titlebar};
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, aggregate_cursor_state, collapse_home_prefix,
-    current_home_dir, format_display_path, format_primary_shortcut, is_disallowed_ui_char,
-    pane_status_to_cursor_state, sanitize_display_text_opt, ui_body_font, ui_label_font,
+    DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, RenameTarget, SanitizedGitSummary,
+    aggregate_cursor_state, collapse_home_prefix, current_home_dir, format_display_path,
+    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
+    sanitize_display_text_opt, tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
 };
+use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{DaemonBridge, DaemonUiEvent, SpawnPurpose, TokioRuntimeGlobal};
+use crate::state_persist::{
+    PersistedUiState, UiStateSaver, default_ui_state_path, load_ui_state_or_default,
+};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
 const MAX_GIT_EVENT_BATCH: usize = 16;
+const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const MIN_ZOOM_FONT_SIZE: f32 = 10.0;
 const MAX_ZOOM_FONT_SIZE: f32 = 28.0;
@@ -56,6 +76,7 @@ struct PaneEntry {
     status: PaneStatus,
     title: Option<String>,
     cwd: Option<String>,
+    active_command: Option<String>,
     last_exit_code: Option<i32>,
     last_applied_seq: Option<u64>,
 }
@@ -70,8 +91,45 @@ impl fmt::Debug for PaneEntry {
     }
 }
 
+/// Strictly validates and normalizes a local working directory path (plain path or `file://`
+/// OSC 7 URI), rejecting relative paths, remote hosts, UNC/SMB/device/verbatim paths,
+/// NUL/control/Bidi/unsafe format chars, and `[REDACTED` placeholders.
+#[must_use]
+pub fn sanitize_local_cwd(raw: &str) -> Option<PathBuf> {
+    termoth_daemon::normalize_local_cwd(raw).map(PathBuf::from)
+}
+
+/// Resolves the initial working directory for a Quick Terminal (and new-tab / split actions)
+/// using strict priority after validating every candidate through [`sanitize_local_cwd`]:
+/// 1. Live valid local CWD of the last active pane
+/// 2. Active workspace project's valid local root path
+/// 3. User's valid local home directory (`$HOME` / `%USERPROFILE%`)
+/// 4. Fallback directory
+#[must_use]
+pub fn resolve_quick_terminal_cwd(
+    active_pane_cwd: Option<&str>,
+    active_project_root: Option<&Path>,
+    home_dir: Option<&str>,
+    fallback_cwd: &Path,
+) -> PathBuf {
+    if let Some(cwd) = active_pane_cwd.and_then(sanitize_local_cwd) {
+        return cwd;
+    }
+    if let Some(root) = active_project_root
+        .and_then(Path::to_str)
+        .and_then(sanitize_local_cwd)
+    {
+        return root;
+    }
+    if let Some(home) = home_dir.and_then(sanitize_local_cwd) {
+        return home;
+    }
+    fallback_cwd.to_path_buf()
+}
+
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
-/// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, and canonical chrome.
+/// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
+/// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
     workspace: WorkspaceTree,
@@ -81,19 +139,31 @@ pub struct WorkspaceView {
     daemon_error: Option<String>,
     git: Option<GitBridge>,
     git_snapshots: GitSnapshotCache,
+    monitor: Option<MonitorBridge>,
+    monitor_state: MonitorState,
+    monitor_modal_open: bool,
+    ui_state_saver: Option<UiStateSaver>,
+    persisted_ui: PersistedUiState,
+    persisted_hydrated: bool,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
     hovered_tab: Option<TabId>,
+    hovered_sidebar_project: Option<ProjectId>,
+    hovered_sidebar_tab: Option<TabId>,
     sidebar_open: bool,
     palette: PaletteState,
     find_bar: FindState,
+    inline_rename: Option<InlineRenameState>,
+    context_menu: Option<ContextMenuState>,
     font_size: f32,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
+    _monitor_pump: Option<Task<()>>,
+    _pid_poll_task: Task<()>,
 }
 
 impl fmt::Debug for WorkspaceView {
@@ -104,6 +174,9 @@ impl fmt::Debug for WorkspaceView {
             .field("sidebar_open", &self.sidebar_open)
             .field("palette_open", &self.palette.open)
             .field("find_bar_open", &self.find_bar.open)
+            .field("monitor_modal_open", &self.monitor_modal_open)
+            .field("inline_rename_active", &self.inline_rename.is_some())
+            .field("context_menu_open", &self.context_menu.is_some())
             .field("font_size", &self.font_size)
             .finish_non_exhaustive()
     }
@@ -116,8 +189,9 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// Initializes the workspace shell, connects or starts `termothd`, launches `GitBridge`,
-    /// and starts pumping bounded `async_channel` streams on GPUI's foreground executor.
+    /// Initializes the workspace shell, loads persisted UI state, connects or starts `termothd`,
+    /// launches `GitBridge` and `MonitorBridge`, and pumps bounded `async_channel` streams on
+    /// GPUI's foreground executor.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -135,6 +209,24 @@ impl WorkspaceView {
                     "failed to initialize UI secret redactor; chrome display text will fail closed"
                 );
                 None
+            }
+        };
+
+        let (persisted_ui, ui_state_saver) = match default_ui_state_path() {
+            Ok(path) => {
+                let loaded = load_ui_state_or_default(&path);
+                let saver = match UiStateSaver::spawn(path) {
+                    Ok(saver) => Some(saver),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to spawn background UI state saver");
+                        None
+                    }
+                };
+                (loaded, saver)
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
+                (PersistedUiState::default(), None)
             }
         };
 
@@ -170,6 +262,30 @@ impl WorkspaceView {
             }
         };
 
+        let (monitor, monitor_pump) = match MonitorBridge::start() {
+            Ok((monitor, monitor_rx)) => {
+                let pump = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    while let Ok(mut latest) = monitor_rx.recv().await {
+                        while let Ok(newer) = monitor_rx.try_recv() {
+                            latest = newer;
+                        }
+                        let updated = this.update(cx, |view, cx| {
+                            view.monitor_state.apply_snapshot(latest);
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                });
+                (Some(monitor), Some(pump))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start system monitor bridge");
+                (None, None)
+            }
+        };
+
         let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             while let Ok(first) = daemon_rx.recv().await {
                 let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
@@ -198,6 +314,20 @@ impl WorkspaceView {
             }
         });
 
+        let pid_poll_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(PID_POLL_INTERVAL).await;
+                let keep_alive = this.update(cx, |view, _| {
+                    if matches!(view.daemon_state, DaemonConnectionState::Connected) {
+                        view.daemon.list_pane_pids();
+                    }
+                });
+                if keep_alive.is_err() {
+                    break;
+                }
+            }
+        });
+
         Self {
             focus_handle,
             workspace: WorkspaceTree::new(),
@@ -207,19 +337,31 @@ impl WorkspaceView {
             daemon_error: None,
             git,
             git_snapshots: GitSnapshotCache::default(),
+            monitor,
+            monitor_state: MonitorState::default(),
+            monitor_modal_open: false,
+            ui_state_saver,
+            persisted_ui,
+            persisted_hydrated: false,
             redactor,
             next_project_id: 1,
             next_tab_id: 1,
             hovered_tab: None,
+            hovered_sidebar_project: None,
+            hovered_sidebar_tab: None,
             sidebar_open: true,
             palette: PaletteState::default(),
             find_bar: FindState::default(),
+            inline_rename: None,
+            context_menu: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             home_dir,
             last_reported_sizes: HashMap::new(),
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
+            _monitor_pump: monitor_pump,
+            _pid_poll_task: pid_poll_task,
         }
     }
 
@@ -233,6 +375,15 @@ impl WorkspaceView {
         let id = TabId(self.next_tab_id);
         self.next_tab_id = self.next_tab_id.saturating_add(1);
         id
+    }
+
+    fn schedule_ui_state_save(&self) {
+        let (Some(saver), Some(redactor)) = (self.ui_state_saver.as_ref(), self.redactor.as_ref())
+        else {
+            return;
+        };
+        let snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
+        saver.schedule(snapshot);
     }
 
     fn sanitize(&self, raw: &str) -> String {
@@ -268,8 +419,10 @@ impl WorkspaceView {
     }
 
     fn watch_path(&self, path: &Path) {
-        if let Some(git) = self.git.as_ref() {
-            git.watch_dir(path.to_path_buf());
+        if let Some(git) = self.git.as_ref()
+            && let Some(valid) = path.to_str().and_then(sanitize_local_cwd)
+        {
+            git.watch_dir(valid);
         }
     }
 
@@ -301,6 +454,14 @@ impl WorkspaceView {
         }
     }
 
+    fn has_modal_or_inline_focus(&self) -> bool {
+        self.inline_rename.is_some()
+            || self.context_menu.is_some()
+            || self.palette.open
+            || self.monitor_modal_open
+            || self.find_bar.open
+    }
+
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane_id) = self.workspace.active_pane()
             && let Some(entry) = self.panes.get(&pane_id)
@@ -313,11 +474,346 @@ impl WorkspaceView {
     }
 
     fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.open || self.find_bar.open {
+        if self.has_modal_or_inline_focus() {
             window.focus(&self.focus_handle, cx);
         } else {
             self.focus_active_canvas(window, cx);
         }
+    }
+
+    fn close_transient_overlays(&mut self) {
+        self.context_menu = None;
+        self.palette.close();
+        self.monitor_modal_open = false;
+        self.inline_rename = None;
+    }
+
+    fn pane_badge(&self, pane_id: PaneId) -> SessionBadgeKind {
+        let entry = self.panes.get(&pane_id);
+        let osc_title = entry.and_then(|e| e.title.as_deref());
+        let command = entry.and_then(|e| e.active_command.as_deref());
+        let proc_name = self.monitor_state.foreground_process(pane_id);
+        detect_session_badge(osc_title, command, proc_name)
+    }
+
+    fn tab_badge(&self, tab: &TabState) -> SessionBadgeKind {
+        let active_badge = self.pane_badge(tab.active_pane);
+        if active_badge != SessionBadgeKind::Shell {
+            return active_badge;
+        }
+        let mut best: Option<(usize, SessionBadgeKind)> = None;
+        for pane_id in tab.root.pane_ids() {
+            let badge = self.pane_badge(pane_id);
+            if badge == SessionBadgeKind::Shell {
+                continue;
+            }
+            let rank = SessionBadgeKind::ALL
+                .iter()
+                .position(|&k| k == badge)
+                .unwrap_or(usize::MAX);
+            if best.is_none_or(|(cur, _)| rank < cur) {
+                best = Some((rank, badge));
+            }
+        }
+        best.map_or(SessionBadgeKind::Shell, |(_, badge)| badge)
+    }
+
+    fn pane_display_title(&self, pane_id: PaneId) -> String {
+        let custom = self
+            .workspace
+            .pane_custom_title(pane_id)
+            .map(|raw| self.sanitize(raw));
+        let entry = self.panes.get(&pane_id);
+        let osc = entry
+            .and_then(|e| e.title.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let cwd = entry
+            .and_then(|e| e.cwd.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let fallback = pane_id.to_string();
+        smart_session_title(custom.as_deref(), osc.as_deref(), cwd.as_deref(), &fallback)
+    }
+
+    fn tab_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
+        let custom = tab.custom_title.as_deref().map(|raw| self.sanitize(raw));
+        let entry = self.panes.get(&tab.active_pane);
+        let osc = entry
+            .and_then(|e| e.title.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let cwd = entry
+            .and_then(|e| e.cwd.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let fallback = if !tab.title.trim().is_empty() {
+            self.sanitize(&tab.title)
+        } else if !project.name.trim().is_empty() {
+            self.sanitize(&project.name)
+        } else {
+            "shell".to_owned()
+        };
+        smart_session_title(custom.as_deref(), osc.as_deref(), cwd.as_deref(), &fallback)
+    }
+
+    fn pane_cwd_or_project(&self, pane_id: PaneId, project: &ProjectState) -> PathBuf {
+        if let Some(cwd) = self
+            .panes
+            .get(&pane_id)
+            .and_then(|e| e.cwd.as_deref())
+            .and_then(sanitize_local_cwd)
+        {
+            return cwd;
+        }
+        project.root_path.clone()
+    }
+
+    fn start_inline_rename(
+        &mut self,
+        target: RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.redactor.is_none() {
+            return;
+        }
+        self.close_transient_overlays();
+        let initial = match target {
+            RenameTarget::Workspace(project_id) => self
+                .workspace
+                .projects()
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| self.sanitize(&p.name))
+                .unwrap_or_default(),
+            RenameTarget::Tab(tab_id) => self
+                .workspace
+                .projects()
+                .iter()
+                .find_map(|project| {
+                    project
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|tab| self.tab_display_title(tab, project))
+                })
+                .unwrap_or_default(),
+            RenameTarget::Pane(pane_id) => self.pane_display_title(pane_id),
+        };
+        self.inline_rename = Some(InlineRenameState::start(target, &initial));
+        self.sync_focus(window, cx);
+    }
+
+    fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.inline_rename.take() else {
+            return;
+        };
+        if self.redactor.is_none() {
+            self.sync_focus(window, cx);
+            return;
+        }
+        let sanitized = state
+            .trimmed_draft()
+            .map(|draft| self.sanitize(&draft))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        match state.target {
+            RenameTarget::Workspace(project_id) => {
+                if let Some(name) = sanitized {
+                    let _ = self.workspace.rename_project(project_id, name);
+                    self.schedule_ui_state_save();
+                }
+            }
+            RenameTarget::Tab(tab_id) => {
+                let _ = self.workspace.rename_tab(tab_id, sanitized);
+                self.schedule_ui_state_save();
+            }
+            RenameTarget::Pane(pane_id) => {
+                let _ = self.workspace.rename_pane(pane_id, sanitized);
+                self.schedule_ui_state_save();
+            }
+        }
+        self.sync_focus(window, cx);
+    }
+
+    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_rename = None;
+        self.sync_focus(window, cx);
+    }
+
+    fn dismiss_inline_rename_if_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_or_commit_rename_before_close(
+        &mut self,
+        closing_project: Option<ProjectId>,
+        closing_tab: Option<TabId>,
+        closing_pane: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rename) = self.inline_rename.as_ref() else {
+            return;
+        };
+        let targets_closing = match rename.target {
+            RenameTarget::Workspace(pid) => closing_project == Some(pid),
+            RenameTarget::Tab(tid) => {
+                closing_tab == Some(tid)
+                    || closing_project.is_some_and(|pid| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .is_some_and(|p| p.tabs.iter().any(|t| t.id == tid))
+                    })
+                    || closing_pane.is_some_and(|pane_id| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .flat_map(|p| p.tabs.iter())
+                            .find(|t| t.id == tid)
+                            .is_some_and(|t| t.root.contains_pane(pane_id) && t.pane_count() <= 1)
+                    })
+            }
+            RenameTarget::Pane(pane_id) => {
+                closing_pane == Some(pane_id)
+                    || closing_tab.is_some_and(|tid| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .flat_map(|p| p.tabs.iter())
+                            .find(|t| t.id == tid)
+                            .is_some_and(|t| t.root.contains_pane(pane_id))
+                    })
+                    || closing_project.is_some_and(|pid| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .is_some_and(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
+                    })
+            }
+        };
+        if targets_closing {
+            self.inline_rename = None;
+        } else {
+            self.commit_inline_rename(window, cx);
+        }
+    }
+
+    fn prune_stale_overlays(&mut self) {
+        if let Some(rename) = self.inline_rename.as_ref() {
+            let valid = match rename.target {
+                RenameTarget::Workspace(pid) => {
+                    self.sidebar_open && self.workspace.projects().iter().any(|p| p.id == pid)
+                }
+                RenameTarget::Tab(tid) => self.workspace.projects().iter().any(|p| {
+                    p.tabs.iter().any(|t| t.id == tid)
+                        && (!p.collapsed || self.workspace.active_project_id() == Some(p.id))
+                }),
+                RenameTarget::Pane(pane_id) => self.workspace.contains_pane(pane_id),
+            };
+            if !valid {
+                self.inline_rename = None;
+            }
+        }
+
+        if let Some(menu) = self.context_menu.as_ref() {
+            let valid = match menu.kind {
+                ContextMenuKind::Workspace { project_id, .. } => {
+                    self.workspace.projects().iter().any(|p| p.id == project_id)
+                }
+                ContextMenuKind::Tab {
+                    project_id, tab_id, ..
+                } => self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .any(|p| p.id == project_id && p.tabs.iter().any(|t| t.id == tab_id)),
+                ContextMenuKind::Pane {
+                    tab_id, pane_id, ..
+                } => self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .any(|t| t.id == tab_id && t.root.contains_pane(pane_id)),
+            };
+            if !valid {
+                self.context_menu = None;
+            }
+        }
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+        }
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            self.hovered_sidebar_project = None;
+            self.hovered_sidebar_tab = None;
+        }
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_collapse_workspace(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+        }
+        if self.workspace.toggle_project_collapsed(project_id).is_ok() {
+            self.schedule_ui_state_save();
+        }
+        self.sync_focus(window, cx);
+    }
+
+    fn is_pane_pinned_single_tab(&self, pane_id: PaneId) -> bool {
+        self.workspace
+            .projects()
+            .iter()
+            .flat_map(|p| p.tabs.iter())
+            .find(|t| t.root.contains_pane(pane_id))
+            .is_some_and(|t| t.pinned && t.pane_count() <= 1)
+    }
+
+    fn open_context_menu(
+        &mut self,
+        kind: ContextMenuKind,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_transient_overlays();
+        self.context_menu = Some(ContextMenuState { kind, position });
+        self.sync_focus(window, cx);
+    }
+
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.sync_focus(window, cx);
+    }
+
+    fn toggle_monitor_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.monitor_modal_open {
+            self.monitor_modal_open = false;
+        } else {
+            self.close_transient_overlays();
+            self.monitor_modal_open = true;
+            if matches!(self.daemon_state, DaemonConnectionState::Connected) {
+                self.daemon.list_pane_pids();
+            }
+            if let Some(monitor) = self.monitor.as_ref() {
+                monitor.refresh_now();
+            }
+        }
+        self.sync_focus(window, cx);
     }
 
     fn request_reconnect(&mut self) {
@@ -333,6 +829,9 @@ impl WorkspaceView {
         self.last_reported_sizes.clear();
         for entry in self.panes.values_mut() {
             entry.last_applied_seq = None;
+        }
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor.clear_targets();
         }
     }
 
@@ -368,7 +867,10 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
-                if self.find_bar.open || self.palette.open {
+                if self.inline_rename.is_some() {
+                    self.commit_inline_rename(window, cx);
+                    cx.notify();
+                } else if changed || self.has_modal_or_inline_focus() {
                     self.sync_focus(window, cx);
                 }
             }
@@ -434,6 +936,7 @@ impl WorkspaceView {
                 self.daemon_error = None;
                 self.reset_connection_tracking();
                 self.sync_existing_panes(existing_panes, window, cx);
+                self.daemon.list_pane_pids();
             }
             DaemonUiEvent::ConnectionFailed { message } => {
                 self.daemon_state = DaemonConnectionState::Disconnected;
@@ -446,13 +949,20 @@ impl WorkspaceView {
             }
             DaemonUiEvent::PaneList { panes } => {
                 self.sync_existing_panes(panes, window, cx);
+                self.daemon.list_pane_pids();
+            }
+            DaemonUiEvent::PanePids { daemon_pid, panes } => {
+                if let Some(monitor) = self.monitor.as_ref() {
+                    monitor.update_pane_pids(daemon_pid, &panes);
+                }
             }
             DaemonUiEvent::PaneSpawned {
                 pane_id,
                 purpose,
                 initial_size,
+                initial_cwd,
             } => {
-                self.on_pane_spawned(pane_id, purpose, initial_size, window, cx);
+                self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
             }
             DaemonUiEvent::PaneAttached(attached) => {
                 let pane_id = attached.pane_id;
@@ -479,7 +989,9 @@ impl WorkspaceView {
                         if !stale_seq {
                             entry.status = status;
                             entry.title = attached.summary.title.clone();
-                            entry.cwd = attached.summary.cwd.clone();
+                            if attached.summary.cwd.is_some() {
+                                entry.cwd = attached.summary.cwd.clone();
+                            }
                             entry.last_applied_seq = Some(seq);
                         }
                         (Some(canvas), needs_resync, stale_seq)
@@ -513,7 +1025,7 @@ impl WorkspaceView {
                 self.refresh_tab_metadata_for_pane(pane_id);
                 self.daemon.frame_ack(pane_id, seq);
                 if self.workspace.active_pane() == Some(pane_id) {
-                    if !self.palette.open && !self.find_bar.open {
+                    if !self.has_modal_or_inline_focus() {
                         self.focus_active_canvas(window, cx);
                     }
                     if self.find_bar.open {
@@ -563,6 +1075,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::PaneClosed { pane_id, .. } => {
                 let prev_pane = self.workspace.active_pane();
+                self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
                 if let Some(removed) = self.panes.remove(&pane_id) {
                     removed
                         .canvas
@@ -570,10 +1083,13 @@ impl WorkspaceView {
                 }
                 self.last_reported_sizes.remove(&pane_id);
                 let _ = self.workspace.close_pane(pane_id);
+                self.prune_stale_overlays();
                 self.evict_hidden_tab_images(Some(window), cx);
                 self.resync_visible_kitty_images(cx);
                 self.sync_find_after_pane_switch(prev_pane, cx);
                 self.sync_focus(window, cx);
+                self.daemon.list_pane_pids();
+                self.schedule_ui_state_save();
             }
             DaemonUiEvent::ApprovalRequest(req) => {
                 let target_canvas = if let Some(entry) = self.panes.get_mut(&req.pane_id) {
@@ -589,7 +1105,15 @@ impl WorkspaceView {
                 }
                 self.refresh_tab_metadata_for_pane(req.pane_id);
             }
-            DaemonUiEvent::ApprovalResolved { .. } | DaemonUiEvent::HookEventNotice(_) => {}
+            DaemonUiEvent::HookEventNotice(notice) => {
+                let safe_cmd = self.sanitize(&notice.hook_name);
+                if let Some(entry) = self.panes.get_mut(&notice.pane_id)
+                    && !safe_cmd.trim().is_empty()
+                {
+                    entry.active_command = Some(safe_cmd);
+                }
+            }
+            DaemonUiEvent::ApprovalResolved { .. } => {}
             DaemonUiEvent::Error { context, message } => {
                 let safe_message = self.sanitize(&message);
                 tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
@@ -610,7 +1134,10 @@ impl WorkspaceView {
             return;
         }
 
-        let mut attached_any = false;
+        let mut summary_by_id: HashMap<PaneId, PaneSummary> =
+            HashMap::with_capacity(existing.len());
+        let mut ordered_ids: Vec<PaneId> = Vec::with_capacity(existing.len());
+
         for summary in existing {
             let pane_id = summary.pane_id;
             let cols = summary.size.cols.max(1);
@@ -628,22 +1155,129 @@ impl WorkspaceView {
             if let Some(canvas) = target_canvas {
                 canvas.update(cx, |canvas, cx| canvas.set_pane_status(status, cx));
             }
+            if let Some(cwd) = summary.cwd.as_deref() {
+                self.watch_path(Path::new(cwd));
+            }
+            ordered_ids.push(pane_id);
+            summary_by_id.insert(pane_id, summary);
+        }
 
+        // First hydration on connect restores persisted workspace order, colors, collapse flags,
+        // pinned tabs, and custom tab/pane names for live panes.
+        let mut hydrated_panes: HashSet<PaneId> = HashSet::new();
+        if !self.persisted_hydrated && self.workspace.projects().is_empty() {
+            let saved_workspaces = self.persisted_ui.workspaces.clone();
+            for ws in saved_workspaces {
+                let ws_color = ws.resolved_color();
+                let ws_collapsed = ws.collapsed;
+                let mut matched_tabs: Vec<(crate::state_persist::PersistedTab, Vec<PaneId>)> =
+                    Vec::new();
+                for tab in ws.tabs {
+                    let live_panes: Vec<PaneId> = tab
+                        .pane_ids
+                        .iter()
+                        .map(|&raw| PaneId(raw))
+                        .filter(|id| summary_by_id.contains_key(id) && !hydrated_panes.contains(id))
+                        .collect();
+                    if !live_panes.is_empty() {
+                        for &id in &live_panes {
+                            hydrated_panes.insert(id);
+                        }
+                        matched_tabs.push((tab, live_panes));
+                    }
+                }
+                if matched_tabs.is_empty() {
+                    continue;
+                }
+
+                let project_id = self.alloc_project_id();
+                let root_path = sanitize_local_cwd(&ws.root_path)
+                    .or_else(|| {
+                        matched_tabs
+                            .first()
+                            .and_then(|(_, ids)| ids.first())
+                            .and_then(|id| summary_by_id.get(id))
+                            .and_then(|s| s.cwd.as_deref())
+                            .and_then(sanitize_local_cwd)
+                    })
+                    .unwrap_or_else(|| self.default_cwd.clone());
+                self.watch_path(&root_path);
+                let ws_name = if !ws.name.trim().is_empty() {
+                    ws.name.clone()
+                } else {
+                    folder_display_name(&root_path, self.home_dir.as_deref())
+                };
+
+                let mut project_created = false;
+                let mut pinned_tab_ids: Vec<TabId> = Vec::new();
+                for (persisted_tab, live_panes) in matched_tabs {
+                    let Some(&first_pane) = live_panes.first() else {
+                        continue;
+                    };
+                    let tab_id = self.alloc_tab_id();
+                    let initial_title =
+                        self.initial_title_for_summary(summary_by_id.get(&first_pane), &root_path);
+                    if !project_created {
+                        let _ = self.workspace.add_project(
+                            project_id,
+                            ws_name.clone(),
+                            root_path.clone(),
+                            tab_id,
+                            initial_title,
+                            first_pane,
+                        );
+                        let _ = self.workspace.set_project_color(project_id, ws_color);
+                        let _ = self
+                            .workspace
+                            .set_project_collapsed(project_id, ws_collapsed);
+                        project_created = true;
+                    } else {
+                        let _ =
+                            self.workspace
+                                .add_tab(project_id, tab_id, initial_title, first_pane);
+                    }
+
+                    let mut prev_pane = first_pane;
+                    for &extra_pane in live_panes.iter().skip(1) {
+                        let _ =
+                            self.workspace
+                                .split_pane(prev_pane, SplitAxis::Horizontal, extra_pane);
+                        prev_pane = extra_pane;
+                    }
+
+                    if let Some(custom) = persisted_tab.custom_title {
+                        let _ = self.workspace.rename_tab(tab_id, Some(custom));
+                    }
+                    for (raw_pane_id, custom_pane_title) in persisted_tab.pane_titles {
+                        let pid = PaneId(raw_pane_id);
+                        if live_panes.contains(&pid) {
+                            let _ = self.workspace.rename_pane(pid, Some(custom_pane_title));
+                        }
+                    }
+                    if persisted_tab.pinned {
+                        pinned_tab_ids.push(tab_id);
+                    }
+                }
+                for pinned_id in pinned_tab_ids {
+                    let _ = self.workspace.toggle_pin_tab(pinned_id);
+                }
+            }
+            self.persisted_hydrated = true;
+        }
+
+        let mut attached_any = false;
+        for pane_id in ordered_ids {
+            let Some(summary) = summary_by_id.get(&pane_id) else {
+                continue;
+            };
             let pane_cwd = summary
                 .cwd
                 .as_deref()
-                .map(PathBuf::from)
+                .and_then(sanitize_local_cwd)
                 .unwrap_or_else(|| self.default_cwd.clone());
-            self.watch_path(&pane_cwd);
 
             if !self.workspace.contains_pane(pane_id) {
-                let tab_title = summary
-                    .title
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| self.sanitize_path(s))
-                    .unwrap_or_else(|| folder_display_name(&pane_cwd, self.home_dir.as_deref()));
-
+                let tab_title = self.initial_title_for_summary(Some(summary), &pane_cwd);
                 if let Some(existing_project_id) = self.find_project_by_path(&pane_cwd) {
                     let tab_id = self.alloc_tab_id();
                     let _ = self
@@ -652,7 +1286,14 @@ impl WorkspaceView {
                 } else {
                     let project_id = self.alloc_project_id();
                     let tab_id = self.alloc_tab_id();
-                    let project_name = folder_display_name(&pane_cwd, self.home_dir.as_deref());
+                    let saved_meta = self.persisted_ui.find_workspace_by_root(&pane_cwd).cloned();
+                    let project_name = saved_meta
+                        .as_ref()
+                        .filter(|ws| !ws.name.trim().is_empty())
+                        .map(|ws| ws.name.clone())
+                        .unwrap_or_else(|| {
+                            folder_display_name(&pane_cwd, self.home_dir.as_deref())
+                        });
                     let _ = self.workspace.add_project(
                         project_id,
                         project_name,
@@ -661,6 +1302,14 @@ impl WorkspaceView {
                         tab_title,
                         pane_id,
                     );
+                    if let Some(ws) = saved_meta {
+                        let _ = self
+                            .workspace
+                            .set_project_color(project_id, ws.resolved_color());
+                        let _ = self
+                            .workspace
+                            .set_project_collapsed(project_id, ws.collapsed);
+                    }
                 }
             }
 
@@ -672,6 +1321,21 @@ impl WorkspaceView {
         if attached_any && self.find_bar.open {
             self.apply_find_query_to_active_canvas(cx);
         }
+    }
+
+    fn initial_title_for_summary(
+        &self,
+        summary: Option<&PaneSummary>,
+        fallback_cwd: &Path,
+    ) -> String {
+        let osc = summary
+            .and_then(|s| s.title.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let cwd = summary
+            .and_then(|s| s.cwd.as_deref())
+            .map(|raw| self.sanitize(raw));
+        let fallback = folder_display_name(fallback_cwd, self.home_dir.as_deref());
+        smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
     fn find_project_by_path(&self, path: &Path) -> Option<ProjectId> {
@@ -718,6 +1382,7 @@ impl WorkspaceView {
                     status: PaneStatus::Idle,
                     title: None,
                     cwd: None,
+                    active_command: None,
                     last_exit_code: None,
                     last_applied_seq: None,
                 }))
@@ -730,37 +1395,70 @@ impl WorkspaceView {
         pane_id: PaneId,
         purpose: SpawnPurpose,
         initial_size: TerminalSize,
+        initial_cwd: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+        }
         let prev_pane = self.workspace.active_pane();
         let cols = initial_size.cols.max(1);
         let rows = initial_size.rows.max(1);
-        let _ = self.ensure_pane_entry(pane_id, cols, rows, window, cx);
+        let valid_initial_cwd = initial_cwd
+            .as_deref()
+            .and_then(Path::to_str)
+            .and_then(sanitize_local_cwd);
+        if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx)
+            && entry.cwd.is_none()
+            && let Some(cwd) = valid_initial_cwd.as_ref()
+        {
+            entry.cwd = Some(cwd.to_string_lossy().into_owned());
+        }
+        if let Some(cwd) = valid_initial_cwd.as_ref() {
+            self.watch_path(cwd);
+        }
+
+        let effective_cwd = valid_initial_cwd.unwrap_or_else(|| self.default_cwd.clone());
 
         match purpose {
             SpawnPurpose::Initial => {
                 let project_id = self.alloc_project_id();
                 let tab_id = self.alloc_tab_id();
-                let name = folder_display_name(&self.default_cwd, self.home_dir.as_deref());
+                let saved_meta = (!self.persisted_hydrated)
+                    .then(|| {
+                        self.persisted_ui
+                            .find_workspace_by_root(&effective_cwd)
+                            .cloned()
+                    })
+                    .flatten();
+                let default_name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                let project_name = saved_meta
+                    .as_ref()
+                    .filter(|ws| !ws.name.trim().is_empty())
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| default_name.clone());
                 let _ = self.workspace.add_project(
                     project_id,
-                    name.clone(),
-                    self.default_cwd.clone(),
+                    project_name,
+                    effective_cwd,
                     tab_id,
-                    name,
+                    default_name,
                     pane_id,
                 );
+                if let Some(ws) = saved_meta {
+                    let _ = self
+                        .workspace
+                        .set_project_color(project_id, ws.resolved_color());
+                    let _ = self
+                        .workspace
+                        .set_project_collapsed(project_id, ws.collapsed);
+                }
+                self.persisted_hydrated = true;
             }
             SpawnPurpose::NewTab { project_id } => {
                 let tab_id = self.alloc_tab_id();
-                let title = self
-                    .workspace
-                    .projects()
-                    .iter()
-                    .find(|p| p.id == project_id)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "shell".to_owned());
+                let title = folder_display_name(&effective_cwd, self.home_dir.as_deref());
                 if self
                     .workspace
                     .add_tab(project_id, tab_id, title.clone(), pane_id)
@@ -770,11 +1468,13 @@ impl WorkspaceView {
                     let _ = self.workspace.add_project(
                         new_project_id,
                         title.clone(),
-                        self.default_cwd.clone(),
+                        effective_cwd,
                         tab_id,
                         title,
                         pane_id,
                     );
+                } else {
+                    let _ = self.workspace.set_project_collapsed(project_id, false);
                 }
             }
             SpawnPurpose::Split { target_pane, axis } => {
@@ -784,15 +1484,15 @@ impl WorkspaceView {
                     .is_err()
                 {
                     let tab_id = self.alloc_tab_id();
+                    let name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
                     if let Some(project_id) = self.workspace.active_project_id() {
-                        let _ = self.workspace.add_tab(project_id, tab_id, "shell", pane_id);
+                        let _ = self.workspace.add_tab(project_id, tab_id, name, pane_id);
                     } else {
                         let project_id = self.alloc_project_id();
-                        let name = folder_display_name(&self.default_cwd, self.home_dir.as_deref());
                         let _ = self.workspace.add_project(
                             project_id,
                             name.clone(),
-                            self.default_cwd.clone(),
+                            effective_cwd,
                             tab_id,
                             name,
                             pane_id,
@@ -827,9 +1527,23 @@ impl WorkspaceView {
                     }
                     self.last_reported_sizes.remove(&replacing_pane);
                     self.daemon.close_pane(replacing_pane, false);
-                } else if let Some(project_id) = self.workspace.active_project_id() {
+                    self.prune_stale_overlays();
+                } else {
                     let tab_id = self.alloc_tab_id();
-                    let _ = self.workspace.add_tab(project_id, tab_id, "shell", pane_id);
+                    let name = folder_display_name(&effective_cwd, self.home_dir.as_deref());
+                    if let Some(project_id) = self.workspace.active_project_id() {
+                        let _ = self.workspace.add_tab(project_id, tab_id, name, pane_id);
+                    } else {
+                        let project_id = self.alloc_project_id();
+                        let _ = self.workspace.add_project(
+                            project_id,
+                            name.clone(),
+                            effective_cwd,
+                            tab_id,
+                            name,
+                            pane_id,
+                        );
+                    }
                 }
             }
         }
@@ -838,6 +1552,8 @@ impl WorkspaceView {
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
         self.daemon.attach_pane(pane_id, initial_size);
+        self.daemon.list_pane_pids();
+        self.schedule_ui_state_save();
     }
 
     fn apply_pane_status_update(&mut self, update: PaneStatusUpdate, cx: &mut Context<Self>) {
@@ -847,6 +1563,9 @@ impl WorkspaceView {
         let new_cwd = update.cwd.clone();
         let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
             entry.status = status;
+            if matches!(status, PaneStatus::Idle | PaneStatus::Exited { .. }) {
+                entry.active_command = None;
+            }
             if update.title.is_some() {
                 entry.title = update.title;
             }
@@ -875,81 +1594,68 @@ impl WorkspaceView {
     }
 
     fn refresh_tab_metadata_for_pane(&mut self, pane_id: PaneId) {
-        let sanitized_titles: HashMap<PaneId, String> = self
-            .panes
-            .iter()
-            .filter_map(|(&id, entry)| {
-                let raw = entry.title.as_deref()?.trim();
-                if raw.is_empty() {
-                    return None;
-                }
-                Some((id, self.sanitize_path(raw)))
-            })
-            .collect();
-
-        let pane_states: HashMap<PaneId, CursorState> = self
-            .panes
-            .iter()
-            .map(|(&id, entry)| (id, pane_status_to_cursor_state(entry.status)))
-            .collect();
-
-        let mut target_location: Option<(ProjectId, TabId)> = None;
-        for project in self.workspace.projects() {
-            for tab in &project.tabs {
-                if tab.root.contains_pane(pane_id) {
-                    target_location = Some((project.id, tab.id));
-                    break;
-                }
-            }
-        }
-
-        let Some((project_id, tab_id)) = target_location else {
-            return;
-        };
-
-        let prev_project = self.workspace.active_project_id();
-        let prev_tab = self.workspace.active_tab().map(|t| t.id);
-        let prev_target_project_tab = self
+        let target_tab = self
             .workspace
             .projects()
             .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.active_tab);
+            .flat_map(|project| project.tabs.iter())
+            .find(|tab| tab.root.contains_pane(pane_id))
+            .map(|tab| (tab.id, tab.active_pane, tab.root.pane_ids()));
 
-        if self.workspace.select_tab(project_id, tab_id).is_ok()
-            && let Some(tab) = self.workspace.active_tab_mut()
-        {
-            let ids = tab.root.pane_ids();
-            tab.cursor_state = aggregate_cursor_state(
-                ids.iter()
-                    .map(|id| pane_states.get(id).copied().unwrap_or(CursorState::Idle)),
-            );
-            if let Some(title) = sanitized_titles.get(&tab.active_pane) {
-                tab.title = title.clone();
-            }
-        }
+        let Some((tab_id, tab_active_pane, tab_pane_ids)) = target_tab else {
+            return;
+        };
 
-        if let Some(prev_target_tab) = prev_target_project_tab
-            && prev_target_tab != tab_id
-        {
-            let _ = self.workspace.select_tab(project_id, prev_target_tab);
-        }
-        if let (Some(p_id), Some(t_id)) = (prev_project, prev_tab) {
-            let _ = self.workspace.select_tab(p_id, t_id);
-        }
+        let cursor_state = aggregate_cursor_state(tab_pane_ids.iter().map(|id| {
+            self.panes.get(id).map_or(CursorState::Idle, |entry| {
+                pane_status_to_cursor_state(entry.status)
+            })
+        }));
+
+        let resolved_title = self.panes.get(&tab_active_pane).and_then(|entry| {
+            let osc = entry.title.as_deref().map(|raw| self.sanitize(raw));
+            let cwd = entry.cwd.as_deref().map(|raw| self.sanitize(raw));
+            let resolved = smart_session_title(None, osc.as_deref(), cwd.as_deref(), "");
+            (!resolved.is_empty()).then_some(resolved)
+        });
+
+        let _ = self
+            .workspace
+            .set_tab_metadata(tab_id, resolved_title, cursor_state);
     }
 
     fn active_cwd(&self) -> PathBuf {
-        if let Some(pane_id) = self.workspace.active_pane()
-            && let Some(cwd) = self.panes.get(&pane_id).and_then(|p| p.cwd.as_deref())
-            && !cwd.is_empty()
-        {
-            return PathBuf::from(cwd);
-        }
-        if let Some(project) = self.workspace.active_project() {
-            return project.root_path.clone();
-        }
-        self.default_cwd.clone()
+        let pane_cwd = self
+            .workspace
+            .active_pane()
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|p| p.cwd.as_deref());
+        let project_root = self
+            .workspace
+            .active_project()
+            .map(|p| p.root_path.as_path());
+        resolve_quick_terminal_cwd(
+            pane_cwd,
+            project_root,
+            self.home_dir.as_deref(),
+            &self.default_cwd,
+        )
+    }
+
+    fn pane_cwd_for(&self, pane_id: PaneId) -> PathBuf {
+        let pane_cwd = self.panes.get(&pane_id).and_then(|p| p.cwd.as_deref());
+        let project_root = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
+            .map(|p| p.root_path.as_path());
+        resolve_quick_terminal_cwd(
+            pane_cwd,
+            project_root,
+            self.home_dir.as_deref(),
+            &self.default_cwd,
+        )
     }
 
     fn default_terminal_size(&self, cx: &App) -> TerminalSize {
@@ -980,8 +1686,12 @@ impl WorkspaceView {
         cx: &App,
     ) {
         let size = self.default_terminal_size(cx);
+        let validated_cwd = cwd
+            .to_str()
+            .and_then(sanitize_local_cwd)
+            .or_else(|| self.default_cwd.to_str().and_then(sanitize_local_cwd));
         let request = SpawnPaneRequest {
-            cwd: Some(cwd.to_string_lossy().into_owned()),
+            cwd: validated_cwd.map(|p| p.to_string_lossy().into_owned()),
             shell: None,
             args: Vec::new(),
             env: Vec::new(),
@@ -990,7 +1700,7 @@ impl WorkspaceView {
         self.daemon.spawn_pane(request, title, purpose);
     }
 
-    fn action_new_tab(&mut self, cx: &App) {
+    fn action_quick_terminal(&mut self, cx: &App) {
         let cwd = self.active_cwd();
         if let Some(project_id) = self.workspace.active_project_id() {
             self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
@@ -999,14 +1709,27 @@ impl WorkspaceView {
         }
     }
 
+    fn action_new_tab(&mut self, cx: &App) {
+        self.action_quick_terminal(cx);
+    }
+
     fn action_new_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
-        let cwd = self
-            .workspace
-            .projects()
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.root_path.clone())
-            .unwrap_or_else(|| self.default_cwd.clone());
+        let cwd = if self.workspace.active_project_id() == Some(project_id) {
+            self.active_cwd()
+        } else {
+            let project_root = self
+                .workspace
+                .projects()
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| p.root_path.as_path());
+            resolve_quick_terminal_cwd(
+                None,
+                project_root,
+                self.home_dir.as_deref(),
+                &self.default_cwd,
+            )
+        };
         self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
@@ -1015,11 +1738,22 @@ impl WorkspaceView {
             self.action_new_tab(cx);
             return;
         };
-        let cwd = self.active_cwd();
+        self.action_split_pane(target_pane, axis, cx);
+    }
+
+    fn action_split_pane(&mut self, target_pane: PaneId, axis: SplitAxis, cx: &App) {
+        let cwd = self.pane_cwd_for(target_pane);
         self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
 
     fn action_close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Protect single-pane pinned tabs from accidental close until unpinned.
+        if let Some(tab) = self.workspace.active_tab()
+            && tab.pinned
+            && tab.pane_count() <= 1
+        {
+            return;
+        }
         let Some(pane_id) = self.workspace.active_pane() else {
             return;
         };
@@ -1027,18 +1761,29 @@ impl WorkspaceView {
     }
 
     fn action_close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        let prev_pane = self.workspace.active_pane();
-        if self.hovered_tab == Some(tab_id) {
-            self.hovered_tab = None;
-        }
-        let pane_ids: Vec<PaneId> = self
+        let Some((is_pinned, pane_ids)) = self
             .workspace
             .projects()
             .iter()
             .flat_map(|p| p.tabs.iter())
             .find(|t| t.id == tab_id)
-            .map(|t| t.root.pane_ids())
-            .unwrap_or_default();
+            .map(|t| (t.pinned, t.root.pane_ids()))
+        else {
+            return;
+        };
+        // Protect pinned tabs from accidental close until explicitly unpinned.
+        if is_pinned {
+            return;
+        }
+
+        self.cancel_or_commit_rename_before_close(None, Some(tab_id), None, window, cx);
+        let prev_pane = self.workspace.active_pane();
+        if self.hovered_tab == Some(tab_id) {
+            self.hovered_tab = None;
+        }
+        if self.hovered_sidebar_tab == Some(tab_id) {
+            self.hovered_sidebar_tab = None;
+        }
         for pane_id in pane_ids {
             let _ = self.workspace.close_pane(pane_id);
             if let Some(removed) = self.panes.remove(&pane_id) {
@@ -1049,10 +1794,45 @@ impl WorkspaceView {
             self.last_reported_sizes.remove(&pane_id);
             self.daemon.close_pane(pane_id, false);
         }
+        self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
+        self.daemon.list_pane_pids();
+        self.schedule_ui_state_save();
+    }
+
+    fn action_close_workspace(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_or_commit_rename_before_close(Some(project_id), None, None, window, cx);
+        if self.hovered_sidebar_project == Some(project_id) {
+            self.hovered_sidebar_project = None;
+        }
+        let prev_pane = self.workspace.active_pane();
+        let Ok(pane_ids) = self.workspace.close_project(project_id) else {
+            return;
+        };
+        for pane_id in pane_ids {
+            if let Some(removed) = self.panes.remove(&pane_id) {
+                removed
+                    .canvas
+                    .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+            }
+            self.last_reported_sizes.remove(&pane_id);
+            self.daemon.close_pane(pane_id, false);
+        }
+        self.prune_stale_overlays();
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+        self.daemon.list_pane_pids();
+        self.schedule_ui_state_save();
     }
 
     fn close_pane_local_and_remote(
@@ -1061,6 +1841,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.workspace.active_pane();
         let _ = self.workspace.close_pane(pane_id);
         if let Some(removed) = self.panes.remove(&pane_id) {
@@ -1070,10 +1851,59 @@ impl WorkspaceView {
         }
         self.last_reported_sizes.remove(&pane_id);
         self.daemon.close_pane(pane_id, false);
+        self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
+        self.daemon.list_pane_pids();
+        self.schedule_ui_state_save();
+    }
+
+    fn action_toggle_pin_tab(&mut self, tab_id: TabId) {
+        if self.workspace.toggle_pin_tab(tab_id).is_ok() {
+            self.schedule_ui_state_save();
+        }
+    }
+
+    fn action_toggle_zoom_pane(
+        &mut self,
+        tab_id: TabId,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.toggle_zoom_pane(tab_id, pane_id).is_ok() {
+            self.sync_focus(window, cx);
+        }
+    }
+
+    fn action_toggle_active_pane_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.workspace.active_tab() {
+            let tab_id = tab.id;
+            let pane_id = tab.active_pane;
+            self.action_toggle_zoom_pane(tab_id, pane_id, window, cx);
+        }
+    }
+
+    fn action_cycle_workspace_color(&mut self) {
+        let Some(project) = self.workspace.active_project() else {
+            return;
+        };
+        let project_id = project.id;
+        let current = project.color;
+        let next_idx = WorkspaceColor::ALL
+            .iter()
+            .position(|&c| c == current)
+            .map_or(0, |idx| (idx + 1) % WorkspaceColor::ALL.len());
+        if let Some(&next_color) = WorkspaceColor::ALL.get(next_idx)
+            && self
+                .workspace
+                .set_project_color(project_id, next_color)
+                .is_ok()
+        {
+            self.schedule_ui_state_save();
+        }
     }
 
     fn action_new_workspace(&mut self, cx: &App) {
@@ -1123,6 +1953,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+        }
         let prev_pane = self.workspace.active_pane();
         let _ = self.workspace.focus_direction(direction);
         self.sync_find_after_pane_switch(prev_pane, cx);
@@ -1135,6 +1968,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inline_rename.is_some() {
+            self.commit_inline_rename(window, cx);
+        }
         let prev_pane = self.workspace.active_pane();
         let Some(project) = self.workspace.active_project() else {
             return;
@@ -1300,6 +2136,7 @@ impl WorkspaceView {
     }
 
     fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient_overlays();
         self.find_bar.open();
         self.apply_find_query_to_active_canvas(cx);
         self.sync_focus(window, cx);
@@ -1361,9 +2198,42 @@ impl WorkspaceView {
     ) {
         self.palette.close();
         match cmd {
+            PaletteCommand::QuickTerminal => self.action_quick_terminal(cx),
             PaletteCommand::NewTab => self.action_new_tab(cx),
+            PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
+            PaletteCommand::RenameWorkspace => {
+                if let Some(project_id) = self.workspace.active_project_id() {
+                    self.sidebar_open = true;
+                    self.start_inline_rename(RenameTarget::Workspace(project_id), window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+            PaletteCommand::RenameTab => {
+                if let Some(tab) = self.workspace.active_tab() {
+                    let tab_id = tab.id;
+                    self.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+            PaletteCommand::RenamePane => {
+                if let Some(pane_id) = self.workspace.active_pane() {
+                    self.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+            PaletteCommand::TogglePinTab => {
+                if let Some(tab) = self.workspace.active_tab() {
+                    let tab_id = tab.id;
+                    self.action_toggle_pin_tab(tab_id);
+                }
+            }
+            PaletteCommand::CycleWorkspaceColor => self.action_cycle_workspace_color(),
             PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, cx),
             PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, cx),
+            PaletteCommand::TogglePaneZoom => self.action_toggle_active_pane_zoom(window, cx),
             PaletteCommand::ClosePane => self.action_close_active_pane(window, cx),
             PaletteCommand::FocusLeft => {
                 self.action_focus_direction(SplitDirection::Left, window, cx)
@@ -1376,12 +2246,16 @@ impl WorkspaceView {
                 self.action_focus_direction(SplitDirection::Down, window, cx)
             }
             PaletteCommand::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
+                self.toggle_sidebar(window, cx);
+            }
+            PaletteCommand::ToggleSystemMonitor => {
+                self.toggle_monitor_modal(window, cx);
+                cx.notify();
+                return;
             }
             PaletteCommand::FindInTerminal => {
                 self.open_find_bar(window, cx);
             }
-            PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
             PaletteCommand::RestartShell => self.action_restart_shell(cx),
         }
         self.sync_focus(window, cx);
@@ -1398,7 +2272,77 @@ impl WorkspaceView {
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
 
-        // 1. Command Palette modal captures keyboard navigation and query editing.
+        // 1. Inline rename captures all typing, Enter, Esc, Backspace, and Paste cleanly.
+        if self.inline_rename.is_some() {
+            match key {
+                "escape" => {
+                    self.cancel_inline_rename(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.commit_inline_rename(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    if let Some(rename) = self.inline_rename.as_mut() {
+                        if mods.platform || mods.control {
+                            rename.clear();
+                        } else {
+                            rename.pop_char();
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if is_text_paste_shortcut(mods, key) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                            && let Some(rename) = self.inline_rename.as_mut()
+                            && rename.push_str(&text)
+                        {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && let Some(text) = ks.key_char.as_deref()
+                        && !text.chars().all(is_disallowed_ui_char)
+                        && let Some(rename) = self.inline_rename.as_mut()
+                        && rename.push_str(text)
+                    {
+                        cx.notify();
+                    }
+                    if !ks.is_modifier_key() {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 2. Floating context menu captures Escape and blocks stray typing into terminal.
+        if self.context_menu.is_some() {
+            if key == "escape" {
+                self.dismiss_context_menu(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !ks.is_modifier_key() {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // 3. Command Palette modal captures keyboard navigation and query editing.
         if self.palette.open {
             if is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("k") {
                 self.palette.close();
@@ -1445,6 +2389,14 @@ impl WorkspaceView {
                     return;
                 }
                 _ => {
+                    if is_text_paste_shortcut(mods, key) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            self.palette.push_str(&text);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !mods.control
                         && !mods.platform
                         && !mods.alt
@@ -1460,8 +2412,25 @@ impl WorkspaceView {
             }
         }
 
-        // 2. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` / `Ctrl+Alt` on
-        // Linux/Windows so raw `Ctrl+W/D/B/F/K/T/C` always pass untouched to shell/tmux/vim).
+        // 4. System Monitor modal captures Escape and toggle shortcut cleanly.
+        if self.monitor_modal_open {
+            if key == "escape"
+                || (is_chrome_secondary_shift_modifier(mods) && key.eq_ignore_ascii_case("m"))
+            {
+                self.monitor_modal_open = false;
+                self.sync_focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !ks.is_modifier_key() {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // 5. Global desktop workspace shortcuts (`Cmd` on macOS, `Ctrl+Shift` / `Ctrl+Alt` on
+        // Linux/Windows so raw `Ctrl+W/D/B/F/K/T/N/C` always pass untouched to shell/tmux/vim).
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
                 "left" => Some(SplitDirection::Left),
@@ -1478,15 +2447,14 @@ impl WorkspaceView {
             }
         }
 
-        if is_chrome_split_down_modifier(mods) && key.eq_ignore_ascii_case("d") {
-            self.action_split(SplitAxis::Vertical, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        if is_chrome_shift_action_modifier(mods) {
+        if is_chrome_secondary_shift_modifier(mods) {
             match key.to_ascii_lowercase().as_str() {
+                "d" => {
+                    self.action_split(SplitAxis::Vertical, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "n" => {
                     self.action_new_workspace(cx);
                     cx.stop_propagation();
@@ -1495,6 +2463,18 @@ impl WorkspaceView {
                 }
                 "r" => {
                     self.action_restart_shell(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "z" => {
+                    self.action_toggle_active_pane_zoom(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "m" => {
+                    self.toggle_monitor_modal(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1531,8 +2511,15 @@ impl WorkspaceView {
                 return;
             }
             match key.to_ascii_lowercase().as_str() {
+                "n" => {
+                    self.action_quick_terminal(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "k" => {
-                    self.palette.toggle();
+                    self.close_transient_overlays();
+                    self.palette.open_fresh();
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1545,7 +2532,7 @@ impl WorkspaceView {
                     return;
                 }
                 "b" => {
-                    self.sidebar_open = !self.sidebar_open;
+                    self.toggle_sidebar(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1593,7 +2580,7 @@ impl WorkspaceView {
             }
         }
 
-        // 3. Floating terminal find bar keyboard editing when open.
+        // 6. Floating terminal find bar keyboard editing when open.
         if self.find_bar.open {
             match key {
                 "escape" => {
@@ -1618,6 +2605,16 @@ impl WorkspaceView {
                     cx.notify();
                 }
                 _ => {
+                    if is_text_paste_shortcut(mods, key) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                            && self.find_bar.push_str(&text)
+                        {
+                            self.apply_find_query_to_active_canvas(cx);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !mods.control
                         && !mods.platform
                         && !mods.alt
@@ -1635,7 +2632,7 @@ impl WorkspaceView {
             }
         }
 
-        // 4. All remaining terminal keystrokes (including IME / dead-key composition) propagate
+        // 7. All remaining terminal keystrokes (including IME / dead-key composition) propagate
         // untouched to the focused `TerminalCanvas`.
     }
 
@@ -1648,7 +2645,10 @@ impl WorkspaceView {
             .iter()
             .map(|tab| TitlebarTabItem {
                 id: tab.id,
-                title: SharedString::from(self.sanitize_path(&tab.title)),
+                project_id: project.id,
+                title: SharedString::from(self.tab_display_title(tab, project)),
+                badge: self.tab_badge(tab),
+                pinned: tab.pinned,
                 active: tab.id == project.active_tab,
                 hovered: self.hovered_tab == Some(tab.id),
                 cursor_state: tab.cursor_state,
@@ -1667,22 +2667,21 @@ impl WorkspaceView {
                 let tabs = project
                     .tabs
                     .iter()
-                    .map(|tab| {
+                    .enumerate()
+                    .map(|(tab_idx, tab)| {
                         let panes = tab
                             .root
                             .pane_ids()
                             .into_iter()
                             .map(|pane_id| {
-                                let entry = self.panes.get(&pane_id);
-                                let status = entry.map_or(PaneStatus::Idle, |e| e.status);
-                                let label = entry
-                                    .and_then(|e| e.title.as_deref())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(|s| self.sanitize_path(s))
-                                    .unwrap_or_else(|| pane_id.to_string());
+                                let status = self
+                                    .panes
+                                    .get(&pane_id)
+                                    .map_or(PaneStatus::Idle, |e| e.status);
                                 SidebarPaneItem {
                                     id: pane_id,
-                                    label: SharedString::from(label),
+                                    label: SharedString::from(self.pane_display_title(pane_id)),
+                                    badge: self.pane_badge(pane_id),
                                     active: is_active_project
                                         && tab.id == project.active_tab
                                         && tab.active_pane == pane_id,
@@ -1691,10 +2690,28 @@ impl WorkspaceView {
                             })
                             .collect();
 
+                        let tab_cwd = self.pane_cwd_or_project(tab.active_pane, project);
+                        let subline_branch = self
+                            .git_snapshot_for_path(&tab_cwd)
+                            .map(|summary| summary.head_label);
+                        let subline_path =
+                            SharedString::from(self.sanitize_path(&tab_cwd.to_string_lossy()));
+                        let shortcut_hint = if is_active_project {
+                            tab_shortcut_hint(tab_idx.saturating_add(1))
+                        } else {
+                            None
+                        };
+
                         SidebarTabItem {
                             id: tab.id,
-                            title: SharedString::from(self.sanitize_path(&tab.title)),
+                            title: SharedString::from(self.tab_display_title(tab, project)),
+                            subline_branch,
+                            subline_path,
+                            badge: self.tab_badge(tab),
+                            pinned: tab.pinned,
+                            shortcut_hint,
                             active: tab.id == project.active_tab,
+                            hovered: self.hovered_sidebar_tab == Some(tab.id),
                             cursor_state: tab.cursor_state,
                             panes,
                         }
@@ -1703,8 +2720,11 @@ impl WorkspaceView {
 
                 SidebarProjectItem {
                     id: project.id,
-                    name: SharedString::from(self.sanitize_path(&project.name)),
+                    name: SharedString::from(self.sanitize(&project.name)),
+                    color: project.color,
+                    collapsed: project.collapsed,
                     active: is_active_project,
+                    hovered: self.hovered_sidebar_project == Some(project.id),
                     git,
                     tabs,
                 }
@@ -1733,6 +2753,12 @@ impl WorkspaceView {
             None => (DEFAULT_COLS, DEFAULT_ROWS, None),
         };
 
+        let telemetry = self.monitor_state.snapshot().map(|snap| FooterTelemetry {
+            host_cpu_percent: snap.host_cpu_percent,
+            host_memory_percent: snap.host_memory_percent(),
+            termoth_rss_bytes: snap.total_termoth_rss_bytes(),
+        });
+
         FooterModel {
             daemon_state: self.daemon_state.clone(),
             cwd_display,
@@ -1740,6 +2766,270 @@ impl WorkspaceView {
             cols,
             rows,
             pane_status,
+            telemetry,
+            monitor_open: self.monitor_modal_open,
+        }
+    }
+
+    fn build_pane_headers(&self, tab: &TabState) -> HashMap<PaneId, PaneHeaderInfo> {
+        let mut map = HashMap::new();
+        for pane_id in tab.root.pane_ids() {
+            let status = self
+                .panes
+                .get(&pane_id)
+                .map_or(PaneStatus::Idle, |e| e.status);
+            map.insert(
+                pane_id,
+                PaneHeaderInfo {
+                    title: SharedString::from(self.pane_display_title(pane_id)),
+                    badge: self.pane_badge(pane_id),
+                    cursor_state: pane_status_to_cursor_state(status),
+                },
+            );
+        }
+        map
+    }
+
+    fn build_monitor_modal_model(&self) -> MonitorModalModel {
+        let active_pane = self.workspace.active_pane();
+        let mut rows: Vec<MonitorModalPaneRow> = Vec::new();
+        let mut seen: HashSet<PaneId> = HashSet::new();
+
+        // First include panes present in the sorted monitor snapshot (CPU desc, RSS desc).
+        for usage in self.monitor_state.sorted_panes() {
+            if !self.workspace.contains_pane(usage.pane_id) {
+                continue;
+            }
+            seen.insert(usage.pane_id);
+            let status = self
+                .panes
+                .get(&usage.pane_id)
+                .map_or(PaneStatus::Idle, |e| e.status);
+            rows.push(MonitorModalPaneRow {
+                pane_id: usage.pane_id,
+                title: SharedString::from(self.pane_display_title(usage.pane_id)),
+                badge: self.pane_badge(usage.pane_id),
+                cursor_state: pane_status_to_cursor_state(status),
+                foreground_process: usage
+                    .foreground_process
+                    .as_deref()
+                    .map(|p| SharedString::from(self.sanitize(p))),
+                process_count: usage.process_count,
+                cpu_percent: usage.cpu_percent,
+                rss_bytes: usage.rss_bytes,
+                active: active_pane == Some(usage.pane_id),
+                pinned_protected: self.is_pane_pinned_single_tab(usage.pane_id),
+            });
+        }
+
+        // Also include any live workspace panes not yet sampled by the monitor.
+        for project in self.workspace.projects() {
+            for tab in &project.tabs {
+                for pane_id in tab.root.pane_ids() {
+                    if !seen.insert(pane_id) {
+                        continue;
+                    }
+                    let status = self
+                        .panes
+                        .get(&pane_id)
+                        .map_or(PaneStatus::Idle, |e| e.status);
+                    rows.push(MonitorModalPaneRow {
+                        pane_id,
+                        title: SharedString::from(self.pane_display_title(pane_id)),
+                        badge: self.pane_badge(pane_id),
+                        cursor_state: pane_status_to_cursor_state(status),
+                        foreground_process: None,
+                        process_count: 0,
+                        cpu_percent: 0.0,
+                        rss_bytes: 0,
+                        active: active_pane == Some(pane_id),
+                        pinned_protected: self.is_pane_pinned_single_tab(pane_id),
+                    });
+                }
+            }
+        }
+
+        MonitorModalModel {
+            snapshot: self.monitor_state.snapshot().cloned(),
+            panes: rows,
+        }
+    }
+
+    fn build_context_menu_actions(&self, view: WeakEntity<Self>) -> ContextMenuActions {
+        ContextMenuActions {
+            on_dismiss: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_rename_workspace: {
+                let view = view.clone();
+                Rc::new(move |project_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_inline_rename(RenameTarget::Workspace(project_id), window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_set_workspace_color: {
+                let view = view.clone();
+                Rc::new(move |project_id, color, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.workspace.set_project_color(project_id, color).is_ok() {
+                            this.schedule_ui_state_save();
+                        }
+                        if let Some(menu) = this.context_menu.as_mut()
+                            && let ContextMenuKind::Workspace {
+                                project_id: menu_pid,
+                                current_color,
+                                ..
+                            } = &mut menu.kind
+                            && *menu_pid == project_id
+                        {
+                            *current_color = color;
+                        } else {
+                            this.dismiss_context_menu(window, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_new_tab_in_project: {
+                let view = view.clone();
+                Rc::new(move |project_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_new_tab_in_project(project_id, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_collapse_workspace: {
+                let view = view.clone();
+                Rc::new(move |project_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.toggle_collapse_workspace(project_id, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_close_workspace: {
+                let view = view.clone();
+                Rc::new(move |project_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_close_workspace(project_id, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_rename_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_pin_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_toggle_pin_tab(tab_id);
+                        cx.notify();
+                    });
+                })
+            },
+            on_split_tab_right: {
+                let view = view.clone();
+                Rc::new(move |project_id, tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        let _ = this.workspace.select_tab(project_id, tab_id);
+                        this.action_split(SplitAxis::Horizontal, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_split_tab_down: {
+                let view = view.clone();
+                Rc::new(move |project_id, tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        let _ = this.workspace.select_tab(project_id, tab_id);
+                        this.action_split(SplitAxis::Vertical, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_close_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_close_tab(tab_id, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_rename_pane: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_split_pane_right: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Horizontal, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_split_pane_down: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Vertical, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_zoom_pane: {
+                let view = view.clone();
+                Rc::new(move |tab_id, pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.action_toggle_zoom_pane(tab_id, pane_id, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_close_pane: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        if !this.is_pane_pinned_single_tab(pane_id) {
+                            this.close_pane_local_and_remote(pane_id, window, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
         }
     }
 
@@ -1885,14 +3175,25 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<TermothTheme>().clone();
         let view = cx.entity().downgrade();
+        let viewport_size = window.viewport_size();
+
+        let on_dismiss_rename: crate::chrome::UiAction = {
+            let view = view.clone();
+            Rc::new(move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.dismiss_inline_rename_if_active(window, cx);
+                });
+            })
+        };
 
         // Titlebar wiring.
         let titlebar_tabs = self.build_titlebar_items();
         let titlebar_actions = TitlebarActions {
             on_select_tab: {
                 let view = view.clone();
-                Arc::new(move |tab_id, window, cx| {
+                Rc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
                         let prev_pane = this.workspace.active_pane();
                         if let Some(project_id) = this.workspace.active_project_id() {
                             let _ = this.workspace.select_tab(project_id, tab_id);
@@ -1907,16 +3208,90 @@ impl Render for WorkspaceView {
             },
             on_close_tab: {
                 let view = view.clone();
-                Arc::new(move |tab_id, window, cx| {
+                Rc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.action_close_tab(tab_id, window, cx);
                         cx.notify();
                     });
                 })
             },
+            on_toggle_pin_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.action_toggle_pin_tab(tab_id);
+                        this.sync_focus(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_reorder_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, target_project_id, target_index, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        let prev_pane = this.workspace.active_pane();
+                        let same_project_from_idx = this
+                            .workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.id == target_project_id)
+                            .and_then(|p| p.tabs.iter().position(|t| t.id == tab_id));
+                        let adjusted_idx =
+                            adjusted_insert_before_index(same_project_from_idx, target_index);
+                        if this
+                            .workspace
+                            .reorder_tab(tab_id, target_project_id, adjusted_idx)
+                            .is_ok()
+                        {
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.schedule_ui_state_save();
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_start_rename_tab: {
+                let view = view.clone();
+                Rc::new(move |tab_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_open_tab_menu: {
+                let view = view.clone();
+                Rc::new(move |project_id, tab_id, pos, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let pinned = this
+                            .workspace
+                            .projects()
+                            .iter()
+                            .flat_map(|p| p.tabs.iter())
+                            .find(|t| t.id == tab_id)
+                            .is_some_and(|t| t.pinned);
+                        this.open_context_menu(
+                            ContextMenuKind::Tab {
+                                project_id,
+                                tab_id,
+                                pinned,
+                            },
+                            pos,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                })
+            },
             on_hover_tab: {
                 let view = view.clone();
-                Arc::new(move |tab_id, is_hovered, _, cx| {
+                Rc::new(move |tab_id, is_hovered, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if is_hovered {
                             if this.hovered_tab != Some(tab_id) {
@@ -1930,10 +3305,12 @@ impl Render for WorkspaceView {
                     });
                 })
             },
+            on_dismiss_rename: Rc::clone(&on_dismiss_rename),
             on_new_tab: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
                         this.action_new_tab(cx);
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -1942,18 +3319,18 @@ impl Render for WorkspaceView {
             },
             on_toggle_sidebar: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        this.sync_focus(window, cx);
+                        this.toggle_sidebar(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_split_right: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
                         this.action_split(SplitAxis::Horizontal, cx);
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -1962,8 +3339,9 @@ impl Render for WorkspaceView {
             },
             on_split_down: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
                         this.action_split(SplitAxis::Vertical, cx);
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -1972,17 +3350,27 @@ impl Render for WorkspaceView {
             },
             on_toggle_palette: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.palette.toggle();
+                        if this.palette.open {
+                            this.palette.close();
+                        } else {
+                            this.close_transient_overlays();
+                            this.palette.open_fresh();
+                        }
                         this.sync_focus(window, cx);
                         cx.notify();
                     });
                 })
             },
         };
-        let titlebar =
-            render_titlebar(&theme, &titlebar_tabs, self.sidebar_open, &titlebar_actions);
+        let titlebar = render_titlebar(
+            &theme,
+            &titlebar_tabs,
+            self.sidebar_open,
+            self.inline_rename.as_ref(),
+            &titlebar_actions,
+        );
 
         // Sidebar wiring.
         let sidebar_element = if self.sidebar_open {
@@ -1990,8 +3378,9 @@ impl Render for WorkspaceView {
             let sidebar_actions = SidebarActions {
                 on_select_project: {
                     let view = view.clone();
-                    Arc::new(move |project_id, window, cx| {
+                    Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_project(project_id);
                             this.evict_hidden_tab_images(Some(window), cx);
@@ -2002,10 +3391,108 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_toggle_collapse_project: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_collapse_workspace(project_id, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_close_project: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.action_close_workspace(project_id, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_reorder_project: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, target_index, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            let from_idx = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .position(|p| p.id == project_id);
+                            let adjusted_idx = adjusted_insert_before_index(from_idx, target_index);
+                            if this
+                                .workspace
+                                .reorder_project(project_id, adjusted_idx)
+                                .is_ok()
+                            {
+                                this.schedule_ui_state_save();
+                                this.sync_focus(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_start_rename_workspace: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.start_inline_rename(
+                                RenameTarget::Workspace(project_id),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_workspace_menu: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, pos, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Some(proj) = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .find(|p| p.id == project_id)
+                            {
+                                let current_color = proj.color;
+                                let collapsed = proj.collapsed;
+                                this.open_context_menu(
+                                    ContextMenuKind::Workspace {
+                                        project_id,
+                                        current_color,
+                                        collapsed,
+                                    },
+                                    pos,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_hover_project: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, is_hovered, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if is_hovered {
+                                if this.hovered_sidebar_project != Some(project_id) {
+                                    this.hovered_sidebar_project = Some(project_id);
+                                    cx.notify();
+                                }
+                            } else if this.hovered_sidebar_project == Some(project_id) {
+                                this.hovered_sidebar_project = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
                 on_select_tab: {
                     let view = view.clone();
-                    Arc::new(move |project_id, tab_id, window, cx| {
+                    Rc::new(move |project_id, tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_tab(project_id, tab_id);
                             this.evict_hidden_tab_images(Some(window), cx);
@@ -2016,10 +3503,113 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_close_tab: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.action_close_tab(tab_id, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_pin_tab: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.action_toggle_pin_tab(tab_id);
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_reorder_tab: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, target_project_id, target_index, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            let prev_pane = this.workspace.active_pane();
+                            let same_project_from_idx = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .find(|p| p.id == target_project_id)
+                                .and_then(|p| p.tabs.iter().position(|t| t.id == tab_id));
+                            let adjusted_idx =
+                                adjusted_insert_before_index(same_project_from_idx, target_index);
+                            if this
+                                .workspace
+                                .reorder_tab(tab_id, target_project_id, adjusted_idx)
+                                .is_ok()
+                            {
+                                let _ = this
+                                    .workspace
+                                    .set_project_collapsed(target_project_id, false);
+                                this.evict_hidden_tab_images(Some(window), cx);
+                                this.resync_visible_kitty_images(cx);
+                                this.sync_find_after_pane_switch(prev_pane, cx);
+                                this.schedule_ui_state_save();
+                                this.sync_focus(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_start_rename_tab: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.start_inline_rename(RenameTarget::Tab(tab_id), window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_tab_menu: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, tab_id, pos, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let pinned = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .flat_map(|p| p.tabs.iter())
+                                .find(|t| t.id == tab_id)
+                                .is_some_and(|t| t.pinned);
+                            this.open_context_menu(
+                                ContextMenuKind::Tab {
+                                    project_id,
+                                    tab_id,
+                                    pinned,
+                                },
+                                pos,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    })
+                },
+                on_hover_tab: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, is_hovered, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if is_hovered {
+                                if this.hovered_sidebar_tab != Some(tab_id) {
+                                    this.hovered_sidebar_tab = Some(tab_id);
+                                    cx.notify();
+                                }
+                            } else if this.hovered_sidebar_tab == Some(tab_id) {
+                                this.hovered_sidebar_tab = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
                 on_select_pane: {
                     let view = view.clone();
-                    Arc::new(move |pane_id, window, cx| {
+                    Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             let prev_pane = this.workspace.active_pane();
                             let _ = this.workspace.select_pane(pane_id);
                             this.evict_hidden_tab_images(Some(window), cx);
@@ -2030,19 +3620,48 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_close_tab: {
+                on_start_rename_pane: {
                     let view = view.clone();
-                    Arc::new(move |tab_id, window, cx| {
+                    Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.action_close_tab(tab_id, window, cx);
+                            this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_pane_menu: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, pane_id, pos, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let (zoomed, can_zoom) = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .flat_map(|p| p.tabs.iter())
+                                .find(|t| t.id == tab_id)
+                                .map_or((false, false), |t| {
+                                    (t.zoomed_pane == Some(pane_id), t.pane_count() >= 2)
+                                });
+                            this.open_context_menu(
+                                ContextMenuKind::Pane {
+                                    tab_id,
+                                    pane_id,
+                                    zoomed,
+                                    can_zoom,
+                                },
+                                pos,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         });
                     })
                 },
                 on_new_tab_in_project: {
                     let view = view.clone();
-                    Arc::new(move |project_id, window, cx| {
+                    Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.action_new_tab_in_project(project_id, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
@@ -2051,16 +3670,34 @@ impl Render for WorkspaceView {
                 },
                 on_new_workspace: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.action_new_workspace(cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
                     })
                 },
+                on_quick_terminal: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.action_quick_terminal(cx);
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_rename: Rc::clone(&on_dismiss_rename),
             };
-            Some(render_sidebar(&theme, &sidebar_projects, &sidebar_actions))
+            Some(render_sidebar(
+                &theme,
+                &sidebar_projects,
+                self.inline_rename.as_ref(),
+                &sidebar_actions,
+            ))
         } else {
             None
         };
@@ -2070,18 +3707,34 @@ impl Render for WorkspaceView {
         let footer_actions = FooterActions {
             on_reconnect: {
                 let view = view.clone();
-                Arc::new(move |_, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
                         this.request_reconnect();
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_monitor: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.toggle_monitor_modal(window, cx);
                         cx.notify();
                     });
                 })
             },
             on_toggle_palette: {
                 let view = view.clone();
-                Arc::new(move |window, cx| {
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.palette.toggle();
+                        if this.palette.open {
+                            this.palette.close();
+                        } else {
+                            this.close_transient_overlays();
+                            this.palette.open_fresh();
+                        }
                         this.sync_focus(window, cx);
                         cx.notify();
                     });
@@ -2095,10 +3748,13 @@ impl Render for WorkspaceView {
             let active_tab_id = active_tab.id;
             let split_root = active_tab.root.clone();
             let active_pane = active_tab.active_pane;
+            let zoomed_pane = active_tab.zoomed_pane;
             let split_pane_count = split_root.pane_count();
+            let pane_headers = self.build_pane_headers(active_tab);
+
             let on_resize: SplitResizeCallback = {
                 let view = view.clone();
-                Arc::new(move |path, ratio, _, cx| {
+                Rc::new(move |path, ratio, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this
                             .workspace
@@ -2112,17 +3768,114 @@ impl Render for WorkspaceView {
                 })
             };
 
+            let pane_actions = SplitPaneActions {
+                on_focus_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            let prev_pane = this.workspace.active_pane();
+                            let _ = this.workspace.select_pane(pane_id);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_split_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, axis, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.action_split_pane(pane_id, axis, cx);
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_zoom: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.action_toggle_zoom_pane(tab_id, pane_id, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_close_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.is_pane_pinned_single_tab(pane_id) {
+                                this.close_pane_local_and_remote(pane_id, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_swap_panes: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, pane_a, pane_b, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            if this.workspace.swap_panes(tab_id, pane_a, pane_b).is_ok() {
+                                this.schedule_ui_state_save();
+                                this.sync_focus(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_start_rename_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.start_inline_rename(RenameTarget::Pane(pane_id), window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_pane_menu: {
+                    let view = view.clone();
+                    Rc::new(move |tab_id, pane_id, pos, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let (zoomed, can_zoom) = this
+                                .workspace
+                                .projects()
+                                .iter()
+                                .flat_map(|p| p.tabs.iter())
+                                .find(|t| t.id == tab_id)
+                                .map_or((false, false), |t| {
+                                    (t.zoomed_pane == Some(pane_id), t.pane_count() >= 2)
+                                });
+                            this.open_context_menu(
+                                ContextMenuKind::Pane {
+                                    tab_id,
+                                    pane_id,
+                                    zoomed,
+                                    can_zoom,
+                                },
+                                pos,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_rename,
+            };
+
             let panes = &self.panes;
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
-                               is_focused: bool,
+                               _is_focused: bool,
                                _window: &mut Window,
                                _cx: &mut App|
              -> AnyElement {
                 render_pane_canvas(
                     pane_id,
-                    is_focused,
-                    split_pane_count > 1,
                     panes.get(&pane_id).map(|entry| entry.canvas.clone()),
                     &pane_theme,
                 )
@@ -2131,8 +3884,13 @@ impl Render for WorkspaceView {
             let split_ctx = SplitViewContext {
                 tab_id: active_tab_id,
                 active_pane,
+                zoomed_pane,
+                pane_count: split_pane_count,
+                pane_headers: &pane_headers,
+                inline_rename: self.inline_rename.as_ref(),
                 theme: &theme,
                 on_resize: &on_resize,
+                pane_actions: &pane_actions,
                 render_pane: &render_pane,
             };
             render_split_node(&split_root, &split_ctx, window, cx)
@@ -2154,16 +3912,18 @@ impl Render for WorkspaceView {
             let find_actions = FindBarActions {
                 on_focus: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.sync_focus(window, cx);
                         });
                     })
                 },
                 on_toggle_case: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.find_bar.toggle_case_sensitive();
                             this.apply_find_query_to_active_canvas(cx);
                             this.sync_focus(window, cx);
@@ -2173,8 +3933,9 @@ impl Render for WorkspaceView {
                 },
                 on_prev: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.find_prev_match(cx);
                             this.sync_focus(window, cx);
                             cx.notify();
@@ -2183,8 +3944,9 @@ impl Render for WorkspaceView {
                 },
                 on_next: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.find_next_match(cx);
                             this.sync_focus(window, cx);
                             cx.notify();
@@ -2193,8 +3955,9 @@ impl Render for WorkspaceView {
                 },
                 on_close: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
                             this.close_find_bar(window, cx);
                             cx.notify();
                         });
@@ -2227,17 +3990,73 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .text_color(theme.colors.texto)
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_inline_rename_if_active(window, cx);
+                }),
+            )
             .capture_key_down(cx.listener(Self::handle_key_down))
             .child(titlebar)
             .child(middle_row)
             .child(footer);
+
+        // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
+        if self.monitor_modal_open {
+            let modal_model = self.build_monitor_modal_model();
+            let modal_actions = MonitorModalActions {
+                on_dismiss: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.monitor_modal_open = false;
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_focus_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            let prev_pane = this.workspace.active_pane();
+                            this.monitor_modal_open = false;
+                            let _ = this.workspace.select_pane(pane_id);
+                            this.evict_hidden_tab_images(Some(window), cx);
+                            this.resync_visible_kitty_images(cx);
+                            this.sync_find_after_pane_switch(prev_pane, cx);
+                            this.sync_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_close_pane: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.is_pane_pinned_single_tab(pane_id) {
+                                this.close_pane_local_and_remote(pane_id, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+            };
+            root = root.child(render_monitor_modal(
+                &theme,
+                &modal_model,
+                viewport_size,
+                &modal_actions,
+            ));
+        }
 
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
             let palette_actions = PaletteActions {
                 on_execute: {
                     let view = view.clone();
-                    Arc::new(move |cmd, window, cx| {
+                    Rc::new(move |cmd, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.execute_palette_command(cmd, window, cx);
                         });
@@ -2245,7 +4064,7 @@ impl Render for WorkspaceView {
                 },
                 on_dismiss: {
                     let view = view.clone();
-                    Arc::new(move |window, cx| {
+                    Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.palette.close();
                             this.sync_focus(window, cx);
@@ -2257,16 +4076,24 @@ impl Render for WorkspaceView {
             root = root.child(render_palette(&theme, &self.palette, &palette_actions));
         }
 
+        // Opaque floating context menu popover for workspaces, tabs, and panes (zero blur).
+        if let Some(menu_state) = self.context_menu.as_ref() {
+            let menu_actions = self.build_context_menu_actions(view);
+            root = root.child(render_context_menu(
+                &theme,
+                menu_state,
+                viewport_size,
+                &menu_actions,
+            ));
+        }
+
         root
     }
 }
 
-/// Renders a live 120Hz [`TerminalCanvas`] entity inside `split_view`, adding a subtle `1px` top
-/// accent hairline when multiple split panes are visible.
+/// Renders a live 120Hz [`TerminalCanvas`] entity inside `split_view`.
 fn render_pane_canvas(
     pane_id: PaneId,
-    is_focused: bool,
-    show_focus_accent: bool,
     canvas: Option<Entity<TerminalCanvas>>,
     theme: &TermothTheme,
 ) -> AnyElement {
@@ -2289,35 +4116,7 @@ fn render_pane_canvas(
             .into_any_element();
     };
 
-    if !show_focus_accent {
-        return canvas.into_any_element();
-    }
-
-    div()
-        .id(SharedString::from(format!("terminal-pane-{}", pane_id.0)))
-        .size_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .bg(theme.colors.noite)
-        .border_t_1()
-        .border_color(if is_focused {
-            theme.colors.asa
-        } else {
-            gpui::transparent_black()
-        })
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(canvas.into_any_element()),
-        )
-        .into_any_element()
+    canvas.into_any_element()
 }
 
 fn is_chrome_primary_modifier(mods: &gpui::Modifiers) -> bool {
@@ -2328,19 +4127,11 @@ fn is_chrome_primary_modifier(mods: &gpui::Modifiers) -> bool {
     }
 }
 
-fn is_chrome_split_down_modifier(mods: &gpui::Modifiers) -> bool {
+fn is_chrome_secondary_shift_modifier(mods: &gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         mods.platform && mods.shift && !mods.control && !mods.alt
     } else {
         mods.control && mods.shift && mods.alt && !mods.platform
-    }
-}
-
-fn is_chrome_shift_action_modifier(mods: &gpui::Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
-        mods.platform && mods.shift && !mods.control && !mods.alt
-    } else {
-        mods.control && mods.shift && !mods.platform && !mods.alt
     }
 }
 
@@ -2350,6 +4141,15 @@ fn is_chrome_focus_modifier(mods: &gpui::Modifiers) -> bool {
     } else {
         mods.control && mods.alt && !mods.platform && !mods.shift
     }
+}
+
+fn is_text_paste_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    let paste_mod = if cfg!(target_os = "macos") {
+        mods.platform && !mods.control && !mods.alt && !mods.shift
+    } else {
+        mods.control && !mods.platform && !mods.alt && !mods.shift
+    };
+    paste_mod && key.eq_ignore_ascii_case("v")
 }
 
 fn is_zoom_modifier(mods: &gpui::Modifiers) -> bool {
@@ -2402,6 +4202,16 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
         #[cfg(not(target_os = "macos"))]
         "(" => Some(9),
         _ => None,
+    }
+}
+
+/// Adjusts a pre-removal "insert before `target_index`" drag-drop target into a post-removal
+/// index so forward drags (`from_idx < target_index`) land directly before the highlighted target.
+#[must_use]
+const fn adjusted_insert_before_index(from_idx: Option<usize>, target_index: usize) -> usize {
+    match from_idx {
+        Some(from) if from < target_index => target_index.saturating_sub(1),
+        _ => target_index,
     }
 }
 

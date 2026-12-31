@@ -13,6 +13,14 @@ pub(crate) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Portable Unix `O_NOFOLLOW | O_NONBLOCK` flag bitmask for symlink-safe, non-blocking file opens.
+#[cfg(unix)]
+pub(crate) const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+/// Portable Unix `ELOOP` errno returned by `open(2)` with `O_NOFOLLOW` on a symlink.
+#[cfg(unix)]
+pub(crate) const UNIX_ELOOP: i32 = libc::ELOOP;
+
 #[cfg(windows)]
 pub(crate) mod win {
     use std::ffi::c_void;

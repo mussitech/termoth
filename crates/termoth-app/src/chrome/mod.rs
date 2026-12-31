@@ -1,27 +1,39 @@
+pub mod context_menu;
+pub mod drag_preview;
 pub mod find_bar;
 pub mod footer;
+pub mod monitor_modal;
 pub mod palette;
 pub mod sidebar;
 pub mod split_view;
 pub mod titlebar;
 
 use std::cmp::Reverse;
-use std::sync::Arc;
+use std::rc::Rc;
 
-use gpui::{App, Div, FontWeight, ParentElement, SharedString, Styled, Window, div, px};
-use termoth_protocol::PaneStatus;
+use gpui::{
+    App, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, SharedString,
+    Styled, Window, div, px,
+};
+use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
 use termoth_theme::CursorState;
-use termoth_ui::{TermothTheme, mono_font, ui_font};
+use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
+use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
-/// Shared callback invoked with no payload from chrome UI elements.
-pub type UiAction = Arc<dyn Fn(&mut Window, &mut App)>;
+use crate::monitor_bridge::TelemetrySeverity;
 
-/// Shared callback invoked with a single payload argument from chrome UI elements.
-pub type UiCallback<T> = Arc<dyn Fn(T, &mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with no payload from chrome UI elements.
+pub type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Shared callback invoked with two payload arguments from chrome UI elements.
-pub type UiCallback2<A, B> = Arc<dyn Fn(A, B, &mut Window, &mut App)>;
+/// Shared single-threaded UI callback invoked with a single payload argument from chrome UI elements.
+pub type UiCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+
+/// Shared single-threaded UI callback invoked with two payload arguments from chrome UI elements.
+pub type UiCallback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
+
+/// Shared single-threaded UI callback invoked with three payload arguments from chrome UI elements.
+pub type UiCallback3<A, B, C> = Rc<dyn Fn(A, B, C, &mut Window, &mut App)>;
 
 /// Maximum length in Unicode scalar values for sanitized display labels and interactive queries.
 pub const DEFAULT_MAX_DISPLAY_CHARS: usize = 256;
@@ -223,18 +235,23 @@ pub fn footer_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pix
     (ui_font(weight, style.tabular_nums), size, line_height)
 }
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width spoofing characters,
-/// and Unicode line/paragraph separators.
+/// Returns `true` for Unicode Bidi overrides/isolates/marks, invisible/format spoofing
+/// characters, tag characters, and Unicode line/paragraph separators.
 #[must_use]
 pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -497,6 +514,222 @@ pub fn sanitize_display_text_opt(
 #[must_use]
 pub fn mono_medium_font() -> gpui::Font {
     mono_font(FontWeight::MEDIUM)
+}
+
+/// Entity currently targeted by inline rename in chrome headers and rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameTarget {
+    Workspace(ProjectId),
+    Tab(TabId),
+    Pane(PaneId),
+}
+
+/// Active inline rename editing state captured away from terminal canvases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineRenameState {
+    pub target: RenameTarget,
+    pub draft: String,
+}
+
+impl InlineRenameState {
+    /// Starts an inline rename session seeded with sanitized `initial` text.
+    #[must_use]
+    pub fn start(target: RenameTarget, initial: &str) -> Self {
+        let mut state = Self {
+            target,
+            draft: String::new(),
+        };
+        state.push_str(initial);
+        state
+    }
+
+    /// Appends filtered text up to [`MAX_WORKSPACE_NAME_CHARS`].
+    pub fn push_str(&mut self, text: &str) -> bool {
+        let mut current = self.draft.chars().count();
+        let mut appended = false;
+        for ch in text.chars() {
+            if current >= MAX_WORKSPACE_NAME_CHARS {
+                break;
+            }
+            if is_disallowed_ui_char(ch) {
+                continue;
+            }
+            self.draft.push(ch);
+            current += 1;
+            appended = true;
+        }
+        appended
+    }
+
+    /// Deletes the trailing Unicode scalar from the draft buffer.
+    pub fn pop_char(&mut self) -> bool {
+        self.draft.pop().is_some()
+    }
+
+    /// Clears the entire draft buffer.
+    pub fn clear(&mut self) {
+        self.draft.clear();
+    }
+
+    /// Returns the trimmed non-empty draft, or `None` when blank.
+    #[must_use]
+    pub fn trimmed_draft(&self) -> Option<String> {
+        let trimmed = self.draft.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
+/// Renders an inline single-line rename input box with `luz`/`asa` focus outline and `cursor` caret.
+#[must_use]
+pub fn render_inline_rename_input(
+    theme: &TermothTheme,
+    draft: &str,
+    font: gpui::Font,
+    text_size: gpui::Pixels,
+    line_height: gpui::Pixels,
+) -> Div {
+    let mut box_el = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(20.0))
+        .px(px(5.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .overflow_hidden()
+        .rounded(theme.geometry.radius_compact)
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(theme.colors.luz)
+        .font(font)
+        .text_size(text_size)
+        .line_height(line_height)
+        .text_color(theme.colors.papel)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        });
+
+    if !draft.is_empty() {
+        box_el = box_el.child(
+            div()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(SharedString::from(draft.to_owned())),
+        );
+    }
+
+    box_el.child(
+        div()
+            .w(px(1.5))
+            .h(px(12.0))
+            .ml(px(1.0))
+            .flex_shrink_0()
+            .bg(theme.colors.cursor),
+    )
+}
+
+/// Renders a circular [`SessionBadgeKind`] icon paired with a crisp bottom-right [`CursorState`]
+/// attention dot ringed by `ring_bg` for clean separation over tinted cards and chrome bars.
+#[must_use]
+pub fn session_badge_with_status(
+    theme: &TermothTheme,
+    kind: SessionBadgeKind,
+    cursor_state: CursorState,
+    ring_bg: Hsla,
+    size_px: f32,
+) -> Div {
+    let colors = kind.colors();
+    let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
+        (size_px * 0.38).max(7.5)
+    } else {
+        (size_px * 0.52).max(9.0)
+    };
+    let dot_outer = if size_px >= 22.0 { 9.5 } else { 7.5 };
+    let dot_offset = if size_px >= 22.0 { -1.5 } else { -1.0 };
+
+    div()
+        .relative()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.geometry.radius_pill)
+                .bg(colors.circle_bg)
+                .border_1()
+                .border_color(colors.accent.alpha(0.35))
+                .font(mono_font(FontWeight::SEMIBOLD))
+                .text_size(px(glyph_size))
+                .line_height(px(glyph_size + 1.0))
+                .text_color(colors.fg)
+                .child(kind.glyph()),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(dot_offset))
+                .right(px(dot_offset))
+                .w(px(dot_outer))
+                .h(px(dot_outer))
+                .rounded(theme.geometry.radius_pill)
+                .bg(theme.cursor_color(cursor_state))
+                .border_1()
+                .border_color(ring_bg),
+        )
+}
+
+/// Formats a compact 1..=9 tab shortcut hint (`⌘1`..`⌘9` on macOS, `Ctrl+1`..`Ctrl+9` elsewhere).
+#[must_use]
+pub fn tab_shortcut_hint(one_based_index: usize) -> Option<SharedString> {
+    if !(1..=9).contains(&one_based_index) {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        Some(SharedString::from(format!("⌘{one_based_index}")))
+    } else {
+        Some(SharedString::from(format!("Ctrl+{one_based_index}")))
+    }
+}
+
+/// Compact shortcut badge text for shifted actions that would otherwise collide with primary
+/// `Ctrl+Shift+` shortcuts on Linux/Windows (`⌘⇧<key>` on macOS, `Ctrl+Alt+Shift+<key>` elsewhere).
+#[must_use]
+pub fn format_secondary_shift_shortcut(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from(format!("⌘⇧{key}"))
+    } else {
+        SharedString::from(format!("Ctrl+Alt+Shift+{key}"))
+    }
+}
+
+/// Resolves text color for CPU/RAM telemetry readouts (`#8b918a` neutral, `#d9b36a` >75%, `#e0736b` >90%).
+#[must_use]
+pub const fn telemetry_text_color(theme: &TermothTheme, severity: TelemetrySeverity) -> Hsla {
+    match severity {
+        TelemetrySeverity::Normal => theme.colors.apagado,
+        TelemetrySeverity::Warning => theme.colors.cursor,
+        TelemetrySeverity::Critical => theme.colors.erro,
+    }
+}
+
+/// Resolves progress bar fill color for CPU/RAM telemetry meters.
+#[must_use]
+pub const fn telemetry_bar_color(theme: &TermothTheme, severity: TelemetrySeverity) -> Hsla {
+    match severity {
+        TelemetrySeverity::Normal => theme.colors.luz,
+        TelemetrySeverity::Warning => theme.colors.cursor,
+        TelemetrySeverity::Critical => theme.colors.erro,
+    }
 }
 
 #[cfg(test)]

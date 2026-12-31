@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
+use termoth_monitor::{format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneStatus;
 use termoth_redact::Redactor;
 use termoth_ui::TermothTheme;
@@ -11,8 +12,9 @@ use termoth_ui::TermothTheme;
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, footer_font, format_display_path,
     format_pane_status_label, format_primary_shortcut, keycap_badge, mono_metric_font,
-    pane_status_to_cursor_state, status_dot,
+    pane_status_to_cursor_state, status_dot, telemetry_bar_color, telemetry_text_color,
 };
+use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,14 @@ pub enum DaemonConnectionState {
     Connected,
     Reconnecting,
     Disconnected,
+}
+
+/// Live CPU/RAM telemetry summary displayed inside the right-aligned footer pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FooterTelemetry {
+    pub host_cpu_percent: f32,
+    pub host_memory_percent: f32,
+    pub termoth_rss_bytes: u64,
 }
 
 /// Snapshot of sanitized values rendered inside the `26px` status footer.
@@ -32,11 +42,14 @@ pub struct FooterModel {
     pub cols: u16,
     pub rows: u16,
     pub pane_status: Option<PaneStatus>,
+    pub telemetry: Option<FooterTelemetry>,
+    pub monitor_open: bool,
 }
 
 /// Interactive actions exposed by the status footer.
 pub struct FooterActions {
     pub on_reconnect: UiAction,
+    pub on_toggle_monitor: UiAction,
     pub on_toggle_palette: UiAction,
 }
 
@@ -63,8 +76,9 @@ pub fn format_footer_cwd(
 }
 
 /// Renders the `26px` Termoth status footer (`#1c1d1f`, `1px` top border, `tabular-nums` live
-/// metrics, daemon status, home-folded redacted CWD, sanitized git branch + dirty counts, pane
-/// dimensions, attention state, and `⌘K` / `Ctrl+Shift+K` shortcut hint).
+/// metrics, daemon status, home-folded redacted CWD, sanitized git branch + dirty counts, live
+/// CPU/RAM telemetry pill toggling the opaque monitor modal, pane dimensions, attention state, and
+/// `⌘K` / `Ctrl+Shift+K` shortcut hint).
 #[must_use]
 pub fn render_footer(
     theme: &TermothTheme,
@@ -89,7 +103,7 @@ pub fn render_footer(
         DaemonConnectionState::Disconnected => (theme.colors.erro, "Disconnected", true),
     };
 
-    let on_reconnect = Arc::clone(&actions.on_reconnect);
+    let on_reconnect = Rc::clone(&actions.on_reconnect);
     let mut daemon_chip = div()
         .id("footer-daemon-status")
         .flex()
@@ -132,7 +146,7 @@ pub fn render_footer(
         .child(sep())
         .child(
             div()
-                .max_w(px(280.0))
+                .max_w(px(260.0))
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -154,7 +168,7 @@ pub fn render_footer(
             .line_height(metric_lh)
             .child(
                 div()
-                    .max_w(px(160.0))
+                    .max_w(px(150.0))
                     .truncate()
                     .text_color(theme.colors.texto)
                     .child(git.head_label.clone()),
@@ -193,13 +207,97 @@ pub fn render_footer(
         left = left.child(git_seg);
     }
 
-    let on_palette = Arc::clone(&actions.on_toggle_palette);
+    // Discreet live CPU/RAM telemetry pill using canonical `mono_metric` (`12px` JetBrains Mono, `tabular-nums`).
+    let (telemetry_label, fill_ratio, severity) = match model.telemetry {
+        Some(t) => {
+            let sev = classify_pressure(t.host_cpu_percent, t.host_memory_percent);
+            let cpu = format_cpu_compact(t.host_cpu_percent);
+            let ram = format_bytes_compact(t.termoth_rss_bytes);
+            let ratio = if t.host_cpu_percent.is_finite() {
+                (t.host_cpu_percent / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (
+                SharedString::from(format!("CPU {cpu} · RAM {ram}")),
+                ratio,
+                sev,
+            )
+        }
+        None => (
+            SharedString::from("CPU --% · RAM --"),
+            0.0,
+            TelemetrySeverity::Normal,
+        ),
+    };
+
+    let on_toggle_monitor = Rc::clone(&actions.on_toggle_monitor);
+    let pill_hover_bg = theme.colors.grafite;
+    let mut telemetry_pill = div()
+        .id("footer-telemetry-pill")
+        .h(px(20.0))
+        .px(px(7.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(theme.geometry.radius_compact)
+        .border_1()
+        .cursor_pointer()
+        .font(metric_font.clone())
+        .text_size(metric_size)
+        .line_height(metric_lh)
+        .text_color(if model.monitor_open {
+            theme.colors.papel
+        } else {
+            telemetry_text_color(theme, severity)
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_toggle_monitor(window, cx);
+        })
+        .child(
+            div()
+                .w(px(22.0))
+                .h(px(4.0))
+                .flex_shrink_0()
+                .rounded(theme.geometry.radius_pill)
+                .bg(theme.colors.noite)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fill_ratio))
+                        .rounded(theme.geometry.radius_pill)
+                        .bg(telemetry_bar_color(theme, severity)),
+                ),
+        )
+        .child(telemetry_label);
+
+    if model.monitor_open {
+        telemetry_pill = telemetry_pill
+            .bg(theme.colors.grafite)
+            .border_color(theme.colors.asa);
+    } else {
+        telemetry_pill = telemetry_pill
+            .bg(theme.colors.noite.alpha(0.6))
+            .border_color(theme.colors.linha.alpha(0.75))
+            .hover(move |s| s.bg(pill_hover_bg));
+    }
+
+    let on_palette = Rc::clone(&actions.on_toggle_palette);
     let mut right = div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap(theme.geometry.spacing_sm)
+        .child(telemetry_pill)
+        .child(sep())
         .child(
             div()
                 .font(metric_font)

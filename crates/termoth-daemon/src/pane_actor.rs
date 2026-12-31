@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -205,11 +205,23 @@ impl PaneHandle {
             .as_deref()
             .map(|s| redact_and_bound(&params.redactor, s))
             .unwrap_or_else(|| "default".to_owned());
-        let initial_cwd = params
+        let validated_cwd = params
             .request
             .cwd
             .as_deref()
-            .map(|c| redact_and_bound(&params.redactor, c));
+            .and_then(normalize_local_cwd)
+            .map(PathBuf::from)
+            .filter(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()));
+        if params.request.cwd.is_some() && validated_cwd.is_none() {
+            tracing::debug!(
+                pane_id = %params.pane_id,
+                "ignoring invalid or nonexistent spawn cwd; falling back to default directory"
+            );
+        }
+
+        let initial_cwd = validated_cwd
+            .as_deref()
+            .map(|c| redact_and_bound(&params.redactor, &c.to_string_lossy()));
         let initial_title = params
             .initial_title
             .as_deref()
@@ -218,7 +230,7 @@ impl PaneHandle {
         let pty_cfg = PtyConfig {
             program: params.request.shell,
             args: params.request.args,
-            cwd: params.request.cwd.map(PathBuf::from),
+            cwd: validated_cwd,
             env: params.request.env,
             size: PtySize {
                 cols: size.cols,
@@ -1411,11 +1423,12 @@ pub fn process_vt_effects_to_store(
                 }
             }
             VtEffect::PwdChanged(raw_pwd) => {
-                let normalized = normalize_osc7_pwd(raw_pwd);
-                let redacted = redact_and_bound(redactor, &normalized);
-                if state.cwd.as_deref() != Some(redacted.as_str()) {
-                    *state.cwd = Some(redacted);
-                    outcome.metadata_changed = true;
+                if let Some(normalized) = normalize_osc7_pwd(raw_pwd) {
+                    let redacted = redact_and_bound(redactor, &normalized);
+                    if state.cwd.as_deref() != Some(redacted.as_str()) {
+                        *state.cwd = Some(redacted);
+                        outcome.metadata_changed = true;
+                    }
                 }
             }
             VtEffect::DesktopNotification { title, body } => {
@@ -1560,18 +1573,124 @@ fn terminal_size_to_grid_px(size: TerminalSize) -> GridSizePx {
     GridSizePx::new(size.cols, size.rows, cell_width_px, cell_height_px)
 }
 
-fn normalize_osc7_pwd(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Some(without_scheme) = trimmed.strip_prefix("file://") else {
-        return trimmed.to_owned();
-    };
-    let Some(slash_idx) = without_scheme.find('/') else {
-        return trimmed.to_owned();
-    };
-    percent_decode_utf8(&without_scheme[slash_idx..])
+fn is_disallowed_cwd_char(ch: char) -> bool {
+    ch == '\0'
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
-fn percent_decode_utf8(input: &str) -> String {
+fn has_unc_or_device_prefix(candidate: &str) -> bool {
+    candidate.starts_with(r"\\")
+        || candidate.starts_with("//")
+        || candidate.starts_with(r"\?")
+        || candidate.starts_with(r"\.")
+        || candidate.starts_with(r"/\")
+        || candidate.starts_with(r"\/")
+}
+
+#[cfg(windows)]
+fn is_strict_local_absolute(candidate: &str) -> bool {
+    use std::path::{Component, Prefix};
+
+    let path = Path::new(candidate);
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        )
+}
+
+#[cfg(not(windows))]
+fn is_strict_local_absolute(candidate: &str) -> bool {
+    Path::new(candidate).is_absolute()
+}
+
+#[cfg(windows)]
+fn strip_leading_slash_for_windows_drive(decoded: &str) -> &str {
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\'))
+    {
+        &decoded[1..]
+    } else {
+        decoded
+    }
+}
+
+/// Strictly validates and normalizes a local working directory string (plain path or `file://`
+/// OSC 7 URI).
+///
+/// - For `file://<host>/<path>`: allows ONLY an empty host or ASCII case-insensitive `"localhost"`,
+///   rejecting all remote hostnames.
+/// - Rejects relative paths, NUL/control/Bidi/unsafe format characters, `[REDACTED` placeholders,
+///   and Windows UNC/SMB/device/verbatim paths (`\\...`, `//...`, `\\?\...`, `\\.\...`).
+#[must_use]
+pub fn normalize_local_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_METADATA_STR_BYTES {
+        return None;
+    }
+
+    let candidate = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        let without_scheme = &trimmed[7..];
+        let slash_idx = without_scheme.find('/')?;
+        let host = &without_scheme[..slash_idx];
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let decoded = percent_decode_utf8(&without_scheme[slash_idx..])?;
+        #[cfg(windows)]
+        let decoded = strip_leading_slash_for_windows_drive(&decoded).to_owned();
+        decoded
+    } else if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+    {
+        return None;
+    } else {
+        trimmed.to_owned()
+    };
+
+    if candidate.is_empty()
+        || candidate.len() > MAX_METADATA_STR_BYTES
+        || candidate.chars().any(is_disallowed_cwd_char)
+        || candidate.contains("[REDACTED")
+        || candidate.contains("[redactor unavailable]")
+        || has_unc_or_device_prefix(&candidate)
+        || !is_strict_local_absolute(&candidate)
+    {
+        return None;
+    }
+
+    Some(candidate)
+}
+
+fn normalize_osc7_pwd(raw: &str) -> Option<String> {
+    normalize_local_cwd(raw)
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1580,14 +1699,18 @@ fn percent_decode_utf8(input: &str) -> String {
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
-            out.push((hi << 4) | lo);
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
             i += 3;
             continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {

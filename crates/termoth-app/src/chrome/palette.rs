@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
@@ -8,7 +8,7 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, format_primary_alt_shortcut,
-    format_primary_shift_shortcut, format_primary_shortcut, format_split_down_shortcut,
+    format_primary_shortcut, format_secondary_shift_shortcut, format_split_down_shortcut,
     is_disallowed_ui_char, keycap_badge, ui_body_font, ui_label_font,
 };
 
@@ -18,33 +18,49 @@ pub const MAX_PALETTE_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
 /// Executable workspace commands surfaced in the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteCommand {
+    QuickTerminal,
     NewTab,
+    NewWorkspace,
+    RenameWorkspace,
+    RenameTab,
+    RenamePane,
+    TogglePinTab,
+    CycleWorkspaceColor,
     SplitRight,
     SplitDown,
+    TogglePaneZoom,
     ClosePane,
     FocusLeft,
     FocusRight,
     FocusUp,
     FocusDown,
     ToggleSidebar,
+    ToggleSystemMonitor,
     FindInTerminal,
-    NewWorkspace,
     RestartShell,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 12] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 20] = [
+    PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
+    PaletteCommand::NewWorkspace,
+    PaletteCommand::RenameWorkspace,
+    PaletteCommand::RenameTab,
+    PaletteCommand::RenamePane,
+    PaletteCommand::TogglePinTab,
+    PaletteCommand::CycleWorkspaceColor,
     PaletteCommand::SplitRight,
     PaletteCommand::SplitDown,
+    PaletteCommand::TogglePaneZoom,
     PaletteCommand::ClosePane,
     PaletteCommand::FocusLeft,
     PaletteCommand::FocusRight,
     PaletteCommand::FocusUp,
     PaletteCommand::FocusDown,
     PaletteCommand::ToggleSidebar,
+    PaletteCommand::ToggleSystemMonitor,
     PaletteCommand::FindInTerminal,
-    PaletteCommand::NewWorkspace,
     PaletteCommand::RestartShell,
 ];
 
@@ -53,17 +69,25 @@ impl PaletteCommand {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::QuickTerminal => "Quick Terminal (Last Active)",
             Self::NewTab => "New Tab",
+            Self::NewWorkspace => "New Workspace",
+            Self::RenameWorkspace => "Rename Workspace",
+            Self::RenameTab => "Rename Tab",
+            Self::RenamePane => "Rename Pane",
+            Self::TogglePinTab => "Pin / Unpin Tab",
+            Self::CycleWorkspaceColor => "Cycle Workspace Color",
             Self::SplitRight => "Split Right",
             Self::SplitDown => "Split Down",
+            Self::TogglePaneZoom => "Toggle Pane Zoom",
             Self::ClosePane => "Close Pane",
             Self::FocusLeft => "Focus Left",
             Self::FocusRight => "Focus Right",
             Self::FocusUp => "Focus Up",
             Self::FocusDown => "Focus Down",
             Self::ToggleSidebar => "Toggle Sidebar",
+            Self::ToggleSystemMonitor => "Toggle System Monitor",
             Self::FindInTerminal => "Find in Terminal",
-            Self::NewWorkspace => "New Workspace",
             Self::RestartShell => "Restart Shell",
         }
     }
@@ -72,34 +96,51 @@ impl PaletteCommand {
     #[must_use]
     pub const fn category(self) -> &'static str {
         match self {
-            Self::NewTab | Self::ClosePane | Self::NewWorkspace => "Workspace",
-            Self::SplitRight
+            Self::QuickTerminal
+            | Self::NewTab
+            | Self::NewWorkspace
+            | Self::RenameWorkspace
+            | Self::RenameTab
+            | Self::TogglePinTab
+            | Self::CycleWorkspaceColor
+            | Self::ClosePane => "Workspace",
+            Self::RenamePane
+            | Self::SplitRight
             | Self::SplitDown
+            | Self::TogglePaneZoom
             | Self::FocusLeft
             | Self::FocusRight
             | Self::FocusUp
             | Self::FocusDown => "Panes",
-            Self::ToggleSidebar => "View",
+            Self::ToggleSidebar | Self::ToggleSystemMonitor => "View",
             Self::FindInTerminal | Self::RestartShell => "Terminal",
         }
     }
 
-    /// Platform-formatted keyboard shortcut badge (`tabular-nums`).
+    /// Optional platform-formatted keyboard shortcut badge (`tabular-nums`).
     #[must_use]
-    pub fn shortcut(self) -> SharedString {
+    pub fn shortcut(self) -> Option<SharedString> {
         match self {
-            Self::NewTab => format_primary_shortcut("T"),
-            Self::SplitRight => format_primary_shortcut("D"),
-            Self::SplitDown => format_split_down_shortcut(),
-            Self::ClosePane => format_primary_shortcut("W"),
-            Self::FocusLeft => format_primary_alt_shortcut("←"),
-            Self::FocusRight => format_primary_alt_shortcut("→"),
-            Self::FocusUp => format_primary_alt_shortcut("↑"),
-            Self::FocusDown => format_primary_alt_shortcut("↓"),
-            Self::ToggleSidebar => format_primary_shortcut("B"),
-            Self::FindInTerminal => format_primary_shortcut("F"),
-            Self::NewWorkspace => format_primary_shift_shortcut("N"),
-            Self::RestartShell => format_primary_shift_shortcut("R"),
+            Self::QuickTerminal => Some(format_primary_shortcut("N")),
+            Self::NewTab => Some(format_primary_shortcut("T")),
+            Self::NewWorkspace => Some(format_secondary_shift_shortcut("N")),
+            Self::SplitRight => Some(format_primary_shortcut("D")),
+            Self::SplitDown => Some(format_split_down_shortcut()),
+            Self::TogglePaneZoom => Some(format_secondary_shift_shortcut("Z")),
+            Self::ClosePane => Some(format_primary_shortcut("W")),
+            Self::FocusLeft => Some(format_primary_alt_shortcut("←")),
+            Self::FocusRight => Some(format_primary_alt_shortcut("→")),
+            Self::FocusUp => Some(format_primary_alt_shortcut("↑")),
+            Self::FocusDown => Some(format_primary_alt_shortcut("↓")),
+            Self::ToggleSidebar => Some(format_primary_shortcut("B")),
+            Self::ToggleSystemMonitor => Some(format_secondary_shift_shortcut("M")),
+            Self::FindInTerminal => Some(format_primary_shortcut("F")),
+            Self::RestartShell => Some(format_secondary_shift_shortcut("R")),
+            Self::RenameWorkspace
+            | Self::RenameTab
+            | Self::RenamePane
+            | Self::TogglePinTab
+            | Self::CycleWorkspaceColor => None,
         }
     }
 }
@@ -248,7 +289,7 @@ impl std::fmt::Debug for PaletteActions {
 
 /// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `overlay_shadows()`,
 /// ZERO backdrop blur) Command Palette modal overlay with responsive scrollable list sizing so
-/// all 12 commands remain reachable via keyboard and mouse even in a `420px`-tall window.
+/// every command remains reachable via keyboard and mouse even in compact windows.
 #[must_use]
 pub fn render_palette(
     theme: &TermothTheme,
@@ -329,7 +370,7 @@ pub fn render_palette(
         .w_full()
         .flex_1()
         .min_h(px(0.0))
-        .max_h(px(300.0))
+        .max_h(px(340.0))
         .overflow_y_scroll()
         .track_scroll(&state.scroll_handle)
         .flex()
@@ -354,7 +395,7 @@ pub fn render_palette(
     } else {
         for (idx, cmd) in matches.iter().copied().enumerate() {
             let is_selected = idx == selected;
-            let on_execute = Arc::clone(&actions.on_execute);
+            let on_execute = Rc::clone(&actions.on_execute);
             let hover_bg = theme.colors.noite.alpha(0.6);
 
             let mut row = div()
@@ -388,34 +429,36 @@ pub fn render_palette(
                     .hover(move |s| s.bg(hover_bg));
             }
 
-            row = row
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(theme.geometry.spacing_sm)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .truncate()
-                                .font(label_font.clone())
-                                .text_size(label_size)
-                                .line_height(label_lh)
-                                .child(cmd.label()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font(body_font.clone())
-                                .text_size(px(11.0))
-                                .text_color(theme.colors.apagado)
-                                .child(cmd.category()),
-                        ),
-                )
-                .child(keycap_badge(theme, cmd.shortcut()));
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.geometry.spacing_sm)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .truncate()
+                            .font(label_font.clone())
+                            .text_size(label_size)
+                            .line_height(label_lh)
+                            .child(cmd.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(body_font.clone())
+                            .text_size(px(11.0))
+                            .text_color(theme.colors.apagado)
+                            .child(cmd.category()),
+                    ),
+            );
+
+            if let Some(shortcut) = cmd.shortcut() {
+                row = row.child(keycap_badge(theme, shortcut));
+            }
 
             list = list.child(row);
         }
@@ -439,10 +482,14 @@ pub fn render_palette(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(search_header)
         .child(list);
 
-    let on_dismiss = Arc::clone(&actions.on_dismiss);
+    let on_dismiss_left = Rc::clone(&actions.on_dismiss);
+    let on_dismiss_right = Rc::clone(&actions.on_dismiss);
     div()
         .id("termoth-command-palette-scrim")
         .absolute()
@@ -458,7 +505,12 @@ pub fn render_palette(
         .items_center()
         .bg(theme.colors.noite.alpha(0.55))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_dismiss(window, cx);
+            cx.stop_propagation();
+            on_dismiss_left(window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            on_dismiss_right(window, cx);
         })
         .child(card)
         .into_any_element()
