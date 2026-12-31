@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path};
 
-use termoth_redact::{RedactionFinding, Redactor};
+use termoth_redact::{RedactionFinding, Redactor, sha256_prefix4};
 
 use crate::AdapterError;
 
@@ -351,104 +352,307 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-fn apply_findings_preserving_newlines<'a>(
-    input: &'a str,
+#[derive(Clone, Copy)]
+enum ViewMode {
+    Stripped,
+    NormalizedLineSeps,
+}
+
+struct MappedInterval {
+    start: usize,
+    end: usize,
+    priority: u8,
+    kind: String,
+}
+
+fn is_kept_multiline_char(ch: char) -> bool {
+    !is_disallowed_control(ch) || ch == '\n' || ch == '\t'
+}
+
+fn for_each_projected_char(raw: &str, mode: ViewMode, mut emit: impl FnMut(char, usize, usize)) {
+    match mode {
+        ViewMode::Stripped => {
+            for (idx, ch) in raw.char_indices() {
+                if is_kept_multiline_char(ch) {
+                    emit(ch, idx, idx + ch.len_utf8());
+                }
+            }
+        }
+        ViewMode::NormalizedLineSeps => {
+            let mut pending_cr: Option<(usize, usize)> = None;
+            for (idx, ch) in raw.char_indices() {
+                let end = idx + ch.len_utf8();
+                if ch == '\r' {
+                    if let Some((cr_start, cr_end)) = pending_cr.replace((idx, end)) {
+                        emit('\n', cr_start, cr_end);
+                    }
+                } else if ch == '\n' {
+                    if let Some((cr_start, _)) = pending_cr.take() {
+                        emit('\n', cr_start, end);
+                    } else {
+                        emit('\n', idx, end);
+                    }
+                } else if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                    if let Some((cr_start, cr_end)) = pending_cr.take() {
+                        emit('\n', cr_start, cr_end);
+                    }
+                    emit('\n', idx, end);
+                } else if is_kept_multiline_char(ch) {
+                    if let Some((cr_start, cr_end)) = pending_cr.take() {
+                        emit('\n', cr_start, cr_end);
+                    }
+                    emit(ch, idx, end);
+                }
+            }
+            if let Some((cr_start, cr_end)) = pending_cr {
+                emit('\n', cr_start, cr_end);
+            }
+        }
+    }
+}
+
+fn build_projected_view(raw: &str, mode: ViewMode) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for_each_projected_char(raw, mode, |ch, _, _| out.push(ch));
+    out
+}
+
+fn map_findings_to_raw(
+    raw: &str,
+    mode: ViewMode,
     findings: &[RedactionFinding],
-) -> Cow<'a, str> {
+    priority: u8,
+    out: &mut Vec<MappedInterval>,
+) {
     if findings.is_empty() {
-        return Cow::Borrowed(input);
+        return;
     }
 
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    for finding in findings {
-        let start = finding.byte_range.start;
-        let end = finding.byte_range.end;
-        if start < cursor || end > input.len() || start >= end {
-            continue;
+    let mut view_pos = 0usize;
+    let mut f_idx = 0usize;
+    let mut current_raw_start: Option<usize> = None;
+    let mut current_raw_end = 0usize;
+
+    for_each_projected_char(raw, mode, |ch, raw_start, raw_end| {
+        let unit_start = view_pos;
+        let unit_end = view_pos + ch.len_utf8();
+        view_pos = unit_end;
+
+        while let Some(finding) = findings.get(f_idx) {
+            let f_start = finding.byte_range.start;
+            let f_end = finding.byte_range.end;
+            if f_start >= f_end || f_end <= unit_start {
+                if let Some(rs) = current_raw_start.take()
+                    && rs < current_raw_end
+                {
+                    out.push(MappedInterval {
+                        start: rs,
+                        end: current_raw_end,
+                        priority,
+                        kind: finding.kind.clone(),
+                    });
+                }
+                f_idx += 1;
+                continue;
+            }
+            if f_start < unit_end {
+                if current_raw_start.is_none() {
+                    current_raw_start = Some(raw_start);
+                }
+                current_raw_end = raw_end;
+                if f_end <= unit_end {
+                    if let Some(rs) = current_raw_start.take()
+                        && rs < current_raw_end
+                    {
+                        out.push(MappedInterval {
+                            start: rs,
+                            end: current_raw_end,
+                            priority,
+                            kind: finding.kind.clone(),
+                        });
+                    }
+                    f_idx += 1;
+                }
+            }
+            break;
         }
-        let Some(span) = input.get(start..end) else {
-            continue;
-        };
-        if let Some(prefix) = input.get(cursor..start) {
-            out.push_str(prefix);
-        }
-        out.push_str("[REDACTED:");
-        out.push_str(&finding.kind);
-        out.push(':');
-        out.push_str(&finding.hash_prefix);
-        out.push(']');
-        let newline_count = span.bytes().filter(|&b| b == b'\n').count();
-        for _ in 0..newline_count {
-            out.push('\n');
-        }
-        cursor = end;
+    });
+
+    if let Some(rs) = current_raw_start.take()
+        && let Some(finding) = findings.get(f_idx)
+        && rs < current_raw_end
+    {
+        out.push(MappedInterval {
+            start: rs,
+            end: current_raw_end,
+            priority,
+            kind: finding.kind.clone(),
+        });
     }
-    if let Some(tail) = input.get(cursor..) {
-        out.push_str(tail);
-    }
-    Cow::Owned(out)
 }
 
-fn advance_to_nl_offset(
-    chars: &mut std::str::Chars<'_>,
-    nl_pos: &mut usize,
-    base_pos: &mut usize,
-    target_nl: usize,
-) -> Option<usize> {
-    while *nl_pos < target_nl {
-        let ch = chars.next()?;
-        let base_step = ch.len_utf8();
-        let nl_step = if matches!(ch, '\u{2028}' | '\u{2029}') {
-            1
-        } else {
-            base_step
-        };
-        *nl_pos += nl_step;
-        *base_pos += base_step;
+fn push_clean_multiline(out: &mut String, slice: &str, has_disallowed: bool) {
+    if !has_disallowed {
+        out.push_str(slice);
+        return;
     }
-    (*nl_pos == target_nl).then_some(*base_pos)
+    for ch in slice.chars() {
+        if is_kept_multiline_char(ch) {
+            out.push(ch);
+        }
+    }
 }
 
-fn apply_line_sep_findings(
-    base: &str,
-    with_nl_len: usize,
-    findings: &[RedactionFinding],
+/// Scans unmutated views of `raw` (raw input, a line-separator-normalized view where bare `\r`,
+/// `U+0085`, `U+2028`, and `U+2029` become `\n` and other disallowed controls are stripped, and
+/// a disallowed-stripped view retaining only literal `\n` and `\t`), maps all findings back to
+/// `raw` byte boundaries, merges overlapping spans, and emits the redacted clean output once.
+///
+/// Scanning unmutated views prevents an earlier pass from replacing a token or PEM prefix with
+/// `[REDACTED:...]` before normalized or stripped passes see the full secret.
+///
+/// When `preserve_newlines` is `true`, each redacted span emits the exact count of literal `\n`
+/// bytes it covered so caller 1-based line numbers remain accurate.
+pub(crate) fn redact_multiline_clean<'a>(
+    raw: &'a str,
+    redactor: &Redactor,
     preserve_newlines: bool,
-) -> String {
-    let mut out = String::with_capacity(base.len());
-    let mut chars = base.chars();
-    let mut nl_pos = 0usize;
-    let mut base_pos = 0usize;
-    let mut cursor = 0usize;
+) -> Cow<'a, str> {
+    let mut has_disallowed = false;
+    let mut has_bare_line_sep = false;
+    let mut pending_cr = false;
+    for ch in raw.chars() {
+        if ch == '\r' {
+            has_disallowed = true;
+            if pending_cr {
+                has_bare_line_sep = true;
+            }
+            pending_cr = true;
+        } else if ch == '\n' {
+            pending_cr = false;
+        } else if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            has_disallowed = true;
+            has_bare_line_sep = true;
+            pending_cr = false;
+        } else if is_kept_multiline_char(ch) {
+            if pending_cr {
+                has_bare_line_sep = true;
+                pending_cr = false;
+            }
+        } else {
+            has_disallowed = true;
+        }
+    }
+    if pending_cr {
+        has_bare_line_sep = true;
+    }
 
-    for finding in findings {
-        let start = finding.byte_range.start;
-        let end = finding.byte_range.end;
-        if start < nl_pos || end > with_nl_len || start >= end {
+    let mut intervals: Vec<MappedInterval> = Vec::new();
+
+    for finding in redactor.redact_with_report(raw).findings {
+        if finding.byte_range.start < finding.byte_range.end {
+            intervals.push(MappedInterval {
+                start: finding.byte_range.start,
+                end: finding.byte_range.end,
+                priority: 0,
+                kind: finding.kind,
+            });
+        }
+    }
+
+    let stripped_view = if has_disallowed {
+        if has_bare_line_sep {
+            let nl_view = build_projected_view(raw, ViewMode::NormalizedLineSeps);
+            let nl_report = redactor.redact_with_report(&nl_view);
+            map_findings_to_raw(
+                raw,
+                ViewMode::NormalizedLineSeps,
+                &nl_report.findings,
+                1,
+                &mut intervals,
+            );
+            let nl_collapsed = redactor.redact_collapsed_with_report(&nl_view);
+            map_findings_to_raw(
+                raw,
+                ViewMode::NormalizedLineSeps,
+                &nl_collapsed.findings,
+                2,
+                &mut intervals,
+            );
+        }
+
+        let stripped = build_projected_view(raw, ViewMode::Stripped);
+        let stripped_report = redactor.redact_with_report(&stripped);
+        map_findings_to_raw(
+            raw,
+            ViewMode::Stripped,
+            &stripped_report.findings,
+            3,
+            &mut intervals,
+        );
+        let stripped_collapsed = redactor.redact_collapsed_with_report(&stripped);
+        map_findings_to_raw(
+            raw,
+            ViewMode::Stripped,
+            &stripped_collapsed.findings,
+            4,
+            &mut intervals,
+        );
+        Some(stripped)
+    } else {
+        for finding in redactor.redact_collapsed_with_report(raw).findings {
+            if finding.byte_range.start < finding.byte_range.end {
+                intervals.push(MappedInterval {
+                    start: finding.byte_range.start,
+                    end: finding.byte_range.end,
+                    priority: 1,
+                    kind: finding.kind,
+                });
+            }
+        }
+        None
+    };
+
+    if intervals.is_empty() {
+        return match stripped_view {
+            Some(stripped) => Cow::Owned(stripped),
+            None => Cow::Borrowed(raw),
+        };
+    }
+
+    intervals.sort_by_key(|iv| (iv.start, Reverse(iv.end), iv.priority));
+
+    let mut merged: Vec<MappedInterval> = Vec::with_capacity(intervals.len());
+    for iv in intervals {
+        if iv.start >= iv.end || iv.end > raw.len() {
             continue;
         }
-        let Some(base_start) = advance_to_nl_offset(&mut chars, &mut nl_pos, &mut base_pos, start)
-        else {
-            break;
-        };
-        let Some(base_end) = advance_to_nl_offset(&mut chars, &mut nl_pos, &mut base_pos, end)
-        else {
-            break;
-        };
-        if base_start < cursor || base_start >= base_end {
+        if let Some(last) = merged.last_mut()
+            && iv.start < last.end
+        {
+            last.end = last.end.max(iv.end);
+        } else {
+            merged.push(iv);
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for iv in merged {
+        if iv.start < cursor || iv.end > raw.len() || iv.start >= iv.end {
             continue;
         }
-        let Some(span) = base.get(base_start..base_end) else {
+        let Some(span) = raw.get(iv.start..iv.end) else {
             continue;
         };
-        if let Some(prefix) = base.get(cursor..base_start) {
-            out.push_str(prefix);
+        if let Some(prefix) = raw.get(cursor..iv.start) {
+            push_clean_multiline(&mut out, prefix, has_disallowed);
         }
+        let hash_prefix = sha256_prefix4(span.as_bytes());
         out.push_str("[REDACTED:");
-        out.push_str(&finding.kind);
+        out.push_str(&iv.kind);
         out.push(':');
-        out.push_str(&finding.hash_prefix);
+        out.push_str(&hash_prefix);
         out.push(']');
         if preserve_newlines {
             let newline_count = span.bytes().filter(|&b| b == b'\n').count();
@@ -456,114 +660,13 @@ fn apply_line_sep_findings(
                 out.push('\n');
             }
         }
-        cursor = base_end;
+        cursor = iv.end;
     }
-    if let Some(tail) = base.get(cursor..) {
-        out.push_str(tail);
-    }
-    out
-}
-
-/// Runs raw redaction, then strips disallowed invisible/control characters while preserving
-/// `\n` and `\t` (running an intermediate collapsed pass with `U+2028`/`U+2029` normalized
-/// to `\n` before deleting them so both Unicode-line-separated multiline secrets and
-/// intra-token `U+2028`/`U+2029` splits are caught).
-///
-/// When `preserve_newlines` is `true`, each redacted span emits the exact count of `\n`
-/// bytes it covered so caller 1-based line numbers remain accurate.
-pub(crate) fn redact_multiline_clean<'a>(
-    raw: &'a str,
-    redactor: &Redactor,
-    preserve_newlines: bool,
-) -> Cow<'a, str> {
-    let pass1 = {
-        let report = redactor.redact_with_report(raw);
-        if report.findings.is_empty() {
-            Cow::Borrowed(raw)
-        } else if preserve_newlines {
-            apply_findings_preserving_newlines(raw, &report.findings)
-        } else {
-            report.text
-        }
-    };
-
-    let mut has_other_invisible = false;
-    let mut has_line_sep = false;
-    for ch in pass1.chars() {
-        if matches!(ch, '\u{2028}' | '\u{2029}') {
-            has_line_sep = true;
-        } else if is_disallowed_control(ch) && ch != '\n' && ch != '\t' {
-            has_other_invisible = true;
-        }
+    if let Some(tail) = raw.get(cursor..) {
+        push_clean_multiline(&mut out, tail, has_disallowed);
     }
 
-    let base_owned = if has_other_invisible {
-        let mut out = String::with_capacity(pass1.len());
-        for ch in pass1.chars() {
-            if is_disallowed_control(ch) && !matches!(ch, '\n' | '\t' | '\u{2028}' | '\u{2029}') {
-                continue;
-            }
-            out.push(ch);
-        }
-        Some(out)
-    } else {
-        None
-    };
-
-    let stripped_owned = if has_line_sep {
-        let base = base_owned.as_deref().unwrap_or(pass1.as_ref());
-        let mut with_nl = String::with_capacity(base.len());
-        for ch in base.chars() {
-            if matches!(ch, '\u{2028}' | '\u{2029}') {
-                with_nl.push('\n');
-            } else {
-                with_nl.push(ch);
-            }
-        }
-        let after_ls_owned = {
-            let ls_report = redactor.redact_collapsed_with_report(&with_nl);
-            if ls_report.findings.is_empty() {
-                None
-            } else {
-                Some(apply_line_sep_findings(
-                    base,
-                    with_nl.len(),
-                    &ls_report.findings,
-                    preserve_newlines,
-                ))
-            }
-        };
-        let src = after_ls_owned.as_deref().unwrap_or(base);
-        let mut no_ls = String::with_capacity(src.len());
-        for ch in src.chars() {
-            if !matches!(ch, '\u{2028}' | '\u{2029}') {
-                no_ls.push(ch);
-            }
-        }
-        Some(no_ls)
-    } else {
-        base_owned
-    };
-
-    let pass2_input = stripped_owned.as_deref().unwrap_or(pass1.as_ref());
-    let pass2_owned = {
-        let report = redactor.redact_collapsed_with_report(pass2_input);
-        if report.findings.is_empty() {
-            None
-        } else if preserve_newlines {
-            Some(apply_findings_preserving_newlines(pass2_input, &report.findings).into_owned())
-        } else {
-            Some(report.text.into_owned())
-        }
-    };
-
-    if let Some(redacted) = pass2_owned {
-        Cow::Owned(redacted)
-    } else if let Some(stripped) = stripped_owned {
-        Cow::Owned(stripped)
-    } else {
-        pass1
-    }
+    Cow::Owned(out)
 }
 
 /// Redacts `raw` first (catching multiline secrets such as PEM blocks), strips disallowed

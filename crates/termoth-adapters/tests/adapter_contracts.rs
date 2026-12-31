@@ -809,6 +809,97 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
     assert!(!ls_rec.summary.contains(ls_pem_l2));
     assert!(!ls_rec.summary.contains('\u{2028}'));
 
+    // Non-mutating span-union regression cases: prefix-eating ZWSP/U+2028 tokens, mixed
+    // `\n` + U+2028 PEM, ZWSP inside PEM line 2 / END footer, and bare `\r` + ZWSP + space PEM.
+    let r5_suffix = "REALSECRETSUFFIX99";
+    let r5_gh_prefix = ["gh", "p_", "01234567890123456789"].concat();
+    let r5_gh_zwsp = [
+        "gh\u{200B}",
+        "p_",
+        "01234567890123456789\u{2028}",
+        r5_suffix,
+    ]
+    .concat();
+    let r5_gh_ls = format!("{r5_gh_prefix}\u{2028}{r5_suffix}");
+    let r5_rsa_hdr = ["-----BEGIN RSA PRIVATE ", "KEY-----"].concat();
+    let r5_rsa_hdr_zwsp = ["-----BEGIN\u{200B} RSA PRIVATE ", "KEY-----"].concat();
+    let r5_rsa_end_zwsp = ["-----EN\u{200B}D RSA PRIVATE ", "KEY-----"].concat();
+    let r5_l1 = "MIIEline1base640123456789==";
+    let r5_l2_tail = "line2base649876543210==";
+    let r5_l2 = format!("MIIE{r5_l2_tail}");
+    for (label, payload, expected_tag, forbidden) in [
+        (
+            "zwsp+u2028-gh",
+            r5_gh_zwsp,
+            "[REDACTED:github_token:",
+            [r5_suffix, "\u{200B}", "\u{2028}"].as_slice(),
+        ),
+        (
+            "u2028-gh",
+            r5_gh_ls,
+            "[REDACTED:github_token:",
+            [r5_suffix, "\u{2028}"].as_slice(),
+        ),
+        (
+            "mixed-lf-u2028-pem",
+            format!("{r5_rsa_hdr}\n{r5_l1}\u{2028}{r5_l2}"),
+            "[REDACTED:pem_private_key:",
+            [r5_l1, r5_l2.as_str(), "\u{2028}"].as_slice(),
+        ),
+        (
+            "zwsp-pem-line2",
+            format!("{r5_rsa_hdr}\n{r5_l1}\nMIIE\u{200B}{r5_l2_tail}"),
+            "[REDACTED:pem_private_key:",
+            [r5_l1, r5_l2_tail, "\u{200B}"].as_slice(),
+        ),
+        (
+            "zwsp-pem-end",
+            format!("{r5_rsa_hdr}\n{r5_l1}\n{r5_l2}\n{r5_rsa_end_zwsp}"),
+            "[REDACTED:pem_private_key:",
+            [r5_l1, r5_l2.as_str(), "-----END", "\u{200B}"].as_slice(),
+        ),
+        (
+            "cr-zwsp-space-pem",
+            format!("{r5_rsa_hdr_zwsp}\r{r5_l1} \r{r5_l2}"),
+            "[REDACTED:pem_private_key:",
+            [r5_l1, r5_l2.as_str(), "\r", "\u{200B}"].as_slice(),
+        ),
+    ] {
+        let jsonl = serde_json::to_string(&json!({
+            "type": "assistant",
+            "timestamp": 1_767_158_400_000_u64,
+            "message": { "content": [{ "type": "text", "text": &payload }] }
+        }))?;
+        let rec = claude
+            .parse_jsonl_line(&jsonl, &redactor)
+            .ok_or_else(|| format!("expected Claude record for {label}"))?;
+        let hook = claude.parse_hook_json(
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": &payload }
+            }),
+            &redactor,
+        )?;
+        assert!(
+            rec.summary.starts_with(expected_tag) && rec.summary.ends_with(']'),
+            "jsonl {label}: {}",
+            rec.summary
+        );
+        assert!(
+            hook.command_or_input.starts_with(expected_tag) && hook.command_or_input.ends_with(']'),
+            "hook {label}: {}",
+            hook.command_or_input
+        );
+        for &bad in forbidden {
+            assert!(!rec.summary.contains(bad), "jsonl {label} leaked {bad:?}");
+            assert!(
+                !hook.command_or_input.contains(bad),
+                "hook {label} leaked {bad:?}"
+            );
+        }
+    }
+
     let custom_redactor =
         Redactor::with_custom_rules([CustomRule::new("custom_vault", r"\bVAULT_[A-Z0-9]{12}\b")
             .with_prefilter_hints(["VAULT_"])])?;
@@ -1248,6 +1339,74 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
         .ok_or("expected decision entry after ZWSP PEM")?;
     assert_eq!(after_zwsp.question, "Real decision after ZWSP PEM?");
     assert_eq!(after_zwsp.line_number, 4);
+
+    // Mixed `\n` + U+2028 PEM and ZWSP+U+2028 token redact completely while preserving
+    // exact 1-based line numbers in both work-state and pending-decisions parsers.
+    let mix_l1 = "MIIEmixmdline1base640123456789==";
+    let mix_l2 = "MIIEmixmdline2base649876543210==";
+    let mix_suffix = "REALSECRETSUFFIX99";
+    let mix_gh = [
+        "gh\u{200B}",
+        "p_",
+        "01234567890123456789\u{2028}",
+        mix_suffix,
+    ]
+    .concat();
+    let mix_work_md = format!(
+        "## Open Items\n\
+         - {pem_hdr}\n\
+         {mix_l1}\u{2028}{mix_l2}\n\
+         - Rotate {mix_gh}\n\
+         - After mixed U+2028 PEM\n"
+    );
+    let mix_ws = parse_work_state_markdown(&mix_work_md, &redactor);
+    assert_eq!(mix_ws.open_items.len(), 3);
+    assert!(
+        mix_ws.open_items[0].starts_with("[REDACTED:pem_private_key:")
+            && mix_ws.open_items[0].ends_with(']')
+    );
+    assert!(
+        mix_ws.open_items[1].starts_with("Rotate [REDACTED:github_token:")
+            && mix_ws.open_items[1].ends_with(']')
+    );
+    assert_eq!(mix_ws.open_items[2], "After mixed U+2028 PEM");
+    for bad in [mix_l1, mix_l2, mix_suffix, "\u{200B}", "\u{2028}"] {
+        assert!(
+            !mix_ws.open_items.iter().any(|item| item.contains(bad)),
+            "work_state leaked {bad:?}"
+        );
+    }
+
+    let mix_decisions_md = format!(
+        "- [ ] {pem_hdr}\n\
+         {mix_l1}\u{2028}{mix_l2}\n\
+         - [ ] Rotate {mix_gh} | A | B\n\
+         - [ ] Real decision after mixed U+2028 PEM? | Yes, No | Yes\n"
+    );
+    let mix_entries = parse_decision_entries(&mix_decisions_md, &redactor);
+    assert_eq!(mix_entries.len(), 3);
+    assert_eq!(mix_entries[1].line_number, 3);
+    assert!(
+        mix_entries[1]
+            .question
+            .starts_with("Rotate [REDACTED:github_token:")
+            && mix_entries[1].question.ends_with(']')
+    );
+    assert_eq!(
+        mix_entries[2].question,
+        "Real decision after mixed U+2028 PEM?"
+    );
+    assert_eq!(mix_entries[2].line_number, 4);
+    for bad in [mix_l1, mix_l2, mix_suffix, "\u{200B}", "\u{2028}"] {
+        assert!(
+            !mix_entries.iter().any(|e| {
+                e.question.contains(bad)
+                    || e.options.as_deref().is_some_and(|o| o.contains(bad))
+                    || e.recommendation.as_deref().is_some_and(|r| r.contains(bad))
+            }),
+            "decision_entries leaked {bad:?}"
+        );
+    }
 
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");

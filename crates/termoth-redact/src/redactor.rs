@@ -18,7 +18,7 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
 const ENV_SECRET_TRIGGER_PATTERN: &str = r"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=";
-const TRUNCATED_PEM_PATTERN: &str = r"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n|\r)(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$))?";
+const TRUNCATED_PEM_PATTERN: &str = r#"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n|\r)(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$|["']))?"#;
 const JWT_MIN_SEG_LEN: usize = 6;
 const JWT_MIN_HEADER_LEN: usize = 3 + JWT_MIN_SEG_LEN;
 
@@ -933,6 +933,9 @@ fn strip_word_boundaries(pattern: &str) -> String {
                     class_stack.pop();
                     out.push(ch);
                 }
+                _ if verbose && ch.is_whitespace() => {
+                    out.push(ch);
+                }
                 _ => {
                     *state = ClassState::Body;
                     out.push(ch);
@@ -1054,6 +1057,7 @@ mod tests {
             strip_word_boundaries("(?x:(?-x:#[\\b])#[\n\\b)"),
             "(?x:(?-x:#[\\b])#[\n)"
         );
+        assert_eq!(strip_word_boundaries("(?x)[ ]\\b]\\b"), "(?x)[ ]\\b]");
 
         let redactor = Redactor::with_custom_rules([CustomRule::new(
             "custom_vault",
@@ -1082,34 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_pem_with_bare_cr_redacts_all_continuation_lines_without_eating_prose()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let redactor = Redactor::new()?;
-        let hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
-        let line1 = "MIIEbarecrbase64line0123456789==";
-        let line2 = "MIIEbarecrsecondline9876543210==";
-        let line3 = "MIIEbarecrthirdline0011223344==";
-
-        let eof_input = format!("{hdr}\r{line1}\r{line2}");
-        let eof_report = redactor.redact_with_report(&eof_input);
-        assert_eq!(eof_report.findings.len(), 1);
-        assert!(eof_report.text.starts_with("[REDACTED:pem_private_key:"));
-        assert!(!eof_report.text.contains(line1));
-        assert!(!eof_report.text.contains(line2));
-
-        let prose_input = format!("{hdr}\r{line1}\r{line2}\r{line3}\rNormal prose after key");
-        let prose_report = redactor.redact_with_report(&prose_input);
-        assert_eq!(prose_report.findings.len(), 1);
-        assert!(!prose_report.text.contains(line1));
-        assert!(!prose_report.text.contains(line2));
-        assert!(!prose_report.text.contains(line3));
-        assert!(prose_report.text.ends_with("Normal prose after key"));
-
-        Ok(())
-    }
-
-    #[test]
-    fn truncated_pem_mixed_eol_redacts_all_lines_and_preserves_prose()
+    fn truncated_pem_mixed_eol_and_quotes_redact_all_lines_and_preserve_prose()
     -> Result<(), Box<dyn std::error::Error>> {
         let redactor = Redactor::new()?;
         let hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
@@ -1119,6 +1096,11 @@ mod tests {
         let line4 = "MIIEmixedeolline4base6444556677==";
 
         for (label, input, lines) in [
+            (
+                "bare-cr",
+                format!("{hdr}\r{line1}\r{line2}"),
+                [line1, line2].as_slice(),
+            ),
             (
                 "lf+cr",
                 format!("{hdr}\n{line1}\n{line2}\r{line3}"),
@@ -1147,11 +1129,12 @@ mod tests {
             }
         }
 
-        let cr_prose = format!("{hdr}\r{line1}\r{line2}\rNormal prose");
+        let cr_prose = format!("{hdr}\r{line1}\r{line2}\r{line3}\rNormal prose");
         let cr_report = redactor.redact_with_report(&cr_prose);
         assert_eq!(cr_report.findings.len(), 1);
-        assert!(!cr_report.text.contains(line1));
-        assert!(!cr_report.text.contains(line2));
+        for line in [line1, line2, line3] {
+            assert!(!cr_report.text.contains(line));
+        }
         assert!(cr_report.text.ends_with("]Normal prose"));
 
         let lf_prose = format!("{hdr}\n{line1}\n{line2}\nNormal prose");
@@ -1160,6 +1143,19 @@ mod tests {
         assert!(!lf_report.text.contains(line1));
         assert!(!lf_report.text.contains(line2));
         assert!(lf_report.text.ends_with("]\nNormal prose"));
+
+        for (label, quote) in [("double-quote", '"'), ("single-quote", '\'')] {
+            let quoted = format!("echo {quote}{hdr}\n{line1}\n{line2}{quote} && echo ok");
+            let report = redactor.redact_with_report(&quoted);
+            assert_eq!(report.findings.len(), 1, "case {label}");
+            assert!(!report.text.contains(line1), "case {label} leaked line1");
+            assert!(!report.text.contains(line2), "case {label} leaked line2");
+            assert!(
+                report.text.ends_with("] && echo ok"),
+                "case {label}: {}",
+                report.text
+            );
+        }
 
         Ok(())
     }
