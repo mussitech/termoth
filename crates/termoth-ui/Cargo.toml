@@ -12,7 +12,9 @@ publish = false
 gpui.workspace = true
 gpui_platform.workspace = true
 harfrust.workspace = true
+image.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 termoth-protocol = { path = "../termoth-protocol" }
 termoth-theme = { path = "../termoth-theme" }
 termoth-vt = { path = "../termoth-vt" }
