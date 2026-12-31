@@ -1,0 +1,134 @@
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::StoreError;
+
+/// Current SQLite schema version managed via `PRAGMA user_version`.
+pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+
+const BUSY_TIMEOUT_MS: i64 = 5_000;
+
+const MIGRATION_V1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    default_shell TEXT,
+    sort_order INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    layout_json TEXT NOT NULL,
+    active_pane_id TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS panes (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    shell TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS command_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pane_id TEXT NOT NULL REFERENCES panes(id) ON DELETE CASCADE,
+    command_redacted TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    exit_code INTEGER,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pane_id TEXT,
+    source TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title_redacted TEXT NOT NULL,
+    body_redacted TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    read_at_ms INTEGER,
+    resolved_at_ms INTEGER
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_workspaces_project_id
+    ON workspaces (project_id);
+
+CREATE INDEX IF NOT EXISTS idx_panes_workspace_id
+    ON panes (workspace_id);
+
+CREATE INDEX IF NOT EXISTS idx_command_blocks_pane_started
+    ON command_blocks (pane_id, started_at_ms DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_created
+    ON notifications (created_at_ms DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_pane_id
+    ON notifications (pane_id);
+"#;
+
+/// Configures connection PRAGMAs and applies transactional migrations.
+///
+/// Checks `PRAGMA user_version` read-only before changing `journal_mode` so a
+/// database written by a newer Termoth release is rejected fail-closed without
+/// mutating even a single header byte.
+pub(crate) fn configure_and_migrate(
+    conn: &mut Connection,
+    file_backed: bool,
+) -> Result<(), StoreError> {
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+
+    let precheck_version = read_user_version(conn)?;
+    validate_supported_version(precheck_version)?;
+
+    let journal_mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if file_backed && !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::UnsupportedJournalMode {
+            actual: journal_mode,
+        });
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = read_user_version(&tx)?;
+    validate_supported_version(version)?;
+
+    if version < 1 {
+        tx.execute_batch(MIGRATION_V1_SQL)?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn read_user_version(conn: &Connection) -> Result<i32, StoreError> {
+    Ok(conn.pragma_query_one(None, "user_version")?)
+}
+
+fn validate_supported_version(found: i32) -> Result<(), StoreError> {
+    if found < 0 {
+        return Err(StoreError::InvalidSchemaVersion { found });
+    }
+    if found > CURRENT_SCHEMA_VERSION {
+        return Err(StoreError::NewerSchemaVersion {
+            found,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}

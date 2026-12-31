@@ -1,0 +1,18 @@
+[package]
+name = "termoth-store"
+description = "Owner-only SQLite persistence with automatic secret redaction for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+termoth-redact = { path = "../termoth-redact" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

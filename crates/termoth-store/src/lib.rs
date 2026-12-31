@@ -1,0 +1,150 @@
+#![forbid(unsafe_code)]
+
+//! Owner-only SQLite persistence with automatic secret redaction for Termoth.
+//!
+//! Security boundaries enforced by construction:
+//! - Unix parent directories are created/hardened to `0o700` and database plus
+//!   SQLite WAL/SHM sidecar files to `0o600`; symlinks and un-hardenable
+//!   permissive paths are refused fail-closed.
+//! - Windows state defaults to user-local `%LOCALAPPDATA%\termoth\state.db`
+//!   (inheriting the current user's profile ACLs) with zero `unsafe` FFI.
+//! - Schema migrations run inside `BEGIN IMMEDIATE` transactions and refuse any
+//!   database with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` without
+//!   modifying the file.
+//! - [`Store`] owns a [`termoth_redact::Redactor`] and unconditionally redacts
+//!   command text, notification titles, and notification bodies before writing
+//!   to SQLite.
+
+mod fs_security;
+mod migrations;
+mod models;
+mod queries;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use termoth_redact::Redactor;
+
+pub use fs_security::default_db_path;
+pub use migrations::CURRENT_SCHEMA_VERSION;
+pub use models::{
+    CommandBlock, NewCommandBlock, NewNotification, Notification, NotificationSeverity, Pane,
+    PaneStatus, Project, Workspace,
+};
+
+/// Errors returned while opening, migrating, hardening, or querying [`Store`].
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("filesystem I/O error at `{}`: {source}", .path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("secret redactor initialization failed: {0}")]
+    Redact(#[from] termoth_redact::RedactError),
+    #[error("database schema version {found} is newer than supported version {supported}")]
+    NewerSchemaVersion { found: i32, supported: i32 },
+    #[error("invalid database schema version: {found}")]
+    InvalidSchemaVersion { found: i32 },
+    #[error("database journal mode `{actual}` does not match required WAL mode")]
+    UnsupportedJournalMode { actual: String },
+    #[error(
+        "insecure filesystem permissions {mode:#05o} on `{}` (expected owner-only {expected:#05o})",
+        .path.display()
+    )]
+    InsecurePermissions {
+        path: PathBuf,
+        mode: u32,
+        expected: u32,
+    },
+    #[error("unsafe store path `{}`: {reason}", .path.display())]
+    UnsafePath { path: PathBuf, reason: &'static str },
+    #[error("could not determine user state or home directory")]
+    MissingHomeDirectory,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(&'static str),
+    #[error("invalid persisted data in {table}.{column}: {detail}")]
+    InvalidRowData {
+        table: &'static str,
+        column: &'static str,
+        detail: String,
+    },
+}
+
+/// Persistent SQLite state store enforcing owner-only storage and automatic redaction.
+pub struct Store {
+    conn: Connection,
+    redactor: Redactor,
+    path: Option<PathBuf>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("redactor", &self.redactor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Opens (or initializes) a persistent SQLite store at `path` with the default [`Redactor`].
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let redactor = Redactor::new()?;
+        Self::open_with_redactor(path, redactor)
+    }
+
+    /// Opens (or initializes) a persistent SQLite store at `path` with a caller-supplied [`Redactor`].
+    pub fn open_with_redactor(path: &Path, redactor: Redactor) -> Result<Self, StoreError> {
+        fs_security::prepare_storage_path(path)?;
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags)?;
+        migrations::configure_and_migrate(&mut conn, true)?;
+        fs_security::harden_database_files(path)?;
+
+        Ok(Self {
+            conn,
+            redactor,
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    /// Opens an ephemeral in-memory SQLite store with the default [`Redactor`].
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let redactor = Redactor::new()?;
+        Self::open_in_memory_with_redactor(redactor)
+    }
+
+    /// Opens an ephemeral in-memory SQLite store with a caller-supplied [`Redactor`].
+    pub fn open_in_memory_with_redactor(redactor: Redactor) -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        migrations::configure_and_migrate(&mut conn, false)?;
+        Ok(Self {
+            conn,
+            redactor,
+            path: None,
+        })
+    }
+
+    /// Returns the filesystem path of this store, or `None` when opened in memory.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Returns the store's compiled secret [`Redactor`].
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    /// Queries the current SQLite `PRAGMA user_version` of the open database.
+    pub fn schema_version(&self) -> Result<i32, StoreError> {
+        migrations::read_user_version(&self.conn)
+    }
+}
