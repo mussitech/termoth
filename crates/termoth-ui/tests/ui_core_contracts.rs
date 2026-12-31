@@ -2,13 +2,14 @@ use std::error::Error;
 
 use termoth_protocol::PaneId;
 use termoth_ui::{
-    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect,
+    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, MAX_BADGE_SCAN_BYTES,
     MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_SEARCH_MATCHES,
     MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO,
     MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, MAX_VIEWPORT_TEXT_BYTES,
-    MIN_SPLIT_RATIO, ProjectId, SelectionMode, SplitAxis, SplitBranch, SplitDirection, SplitNode,
-    TabId, TerminalSelection, TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree,
-    encode_paste_bytes, hyperlink_at, sanitize_hyperlink_uri, shape_mono_run,
+    MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode, SessionBadgeKind,
+    SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection, TerminalViewport,
+    ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge, encode_paste_bytes,
+    hyperlink_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -869,4 +870,237 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
     assert_eq!(search.matches().len(), MAX_SEARCH_MATCHES);
 
     Ok(())
+}
+
+#[test]
+fn workspace_dnd_pinning_swap_zoom_and_close_contract() -> Result<(), Box<dyn Error>> {
+    let mut tree = WorkspaceTree::new();
+    tree.add_project(
+        ProjectId(1),
+        format!("  \u{202E}alpha\x07\u{200B}{}  ", "x".repeat(200)),
+        "/tmp/a",
+        TabId(1),
+        "t1\u{2028}",
+        PaneId(1),
+    )?;
+    tree.add_tab(ProjectId(1), TabId(2), "t2", PaneId(2))?;
+    tree.add_tab(ProjectId(1), TabId(3), "t3", PaneId(3))?;
+    tree.add_project(ProjectId(2), "beta", "/tmp/b", TabId(4), "t4", PaneId(4))?;
+
+    // Label sanitization & length cap enforced on construction and rename.
+    assert_eq!(
+        tree.rename_project(ProjectId(1), " \u{202E}\u{200B}\x07 "),
+        Err(LayoutError::InvalidName)
+    );
+    let p1 = tree
+        .projects()
+        .iter()
+        .find(|p| p.id == ProjectId(1))
+        .ok_or("missing project 1")?;
+    assert_eq!(p1.name.chars().count(), MAX_WORKSPACE_NAME_CHARS);
+    assert!(p1.name.starts_with("alpha"));
+    assert!(!p1.name.contains(['\u{202E}', '\x07', '\u{200B}']));
+
+    // Workspace reorder clamps out-of-bounds indices cleanly.
+    tree.reorder_project(ProjectId(1), 99)?;
+    let order: Vec<ProjectId> = tree.projects().iter().map(|p| p.id).collect();
+    assert_eq!(order, vec![ProjectId(2), ProjectId(1)]);
+    tree.reorder_project(ProjectId(1), 0)?;
+
+    // Pinned-first invariant across pin/unpin and intra- + cross-project reorder.
+    assert!(tree.toggle_pin_tab(TabId(3))?);
+    assert!(tree.toggle_pin_tab(TabId(2))?);
+    tree.reorder_tab(TabId(3), ProjectId(1), 99)?;
+    tree.reorder_tab(TabId(1), ProjectId(1), 0)?;
+    assert!(!tree.toggle_pin_tab(TabId(2))?);
+
+    tree.select_tab(ProjectId(2), TabId(4))?;
+    tree.reorder_tab(TabId(4), ProjectId(1), 0)?;
+    let p1_tabs: Vec<(TabId, bool)> = tree
+        .projects()
+        .iter()
+        .find(|p| p.id == ProjectId(1))
+        .map(|p| p.tabs.iter().map(|t| (t.id, t.pinned)).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        p1_tabs,
+        vec![
+            (TabId(3), true),
+            (TabId(4), false),
+            (TabId(2), false),
+            (TabId(1), false),
+        ]
+    );
+    let p2 = tree
+        .projects()
+        .iter()
+        .find(|p| p.id == ProjectId(2))
+        .ok_or("empty source project must stay alive")?;
+    assert!(p2.tabs.is_empty() && p2.active_tab == TabId(0));
+    assert_eq!(tree.active_project_id(), Some(ProjectId(1)));
+    assert_eq!(tree.active_tab().map(|t| t.id), Some(TabId(4)));
+    assert!(tree.invariants_hold());
+
+    // Zoom invariants: 1-pane no-op, zoomed blocks hidden directional focus, select/swap/split/close clear zoom.
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(4))?, None);
+    tree.split_pane(PaneId(4), SplitAxis::Horizontal, PaneId(5))?;
+    tree.rename_pane(PaneId(5), Some("  \u{202E}logs\u{200B}  ".into()))?;
+    assert_eq!(tree.pane_custom_title(PaneId(5)), Some("logs"));
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    assert_eq!(tree.compute_pane_rects(LayoutRect::UNIT)?.len(), 1);
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Left, LayoutRect::UNIT),
+        None
+    );
+    tree.select_pane(PaneId(4))?;
+    assert_eq!(tree.active_tab().and_then(|t| t.zoomed_pane), None);
+
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    tree.swap_panes(TabId(4), PaneId(4), PaneId(5))?;
+    let t4 = tree.active_tab().ok_or("missing active tab 4")?;
+    assert_eq!(t4.root.pane_ids(), vec![PaneId(5), PaneId(4)]);
+    assert_eq!(t4.zoomed_pane, None);
+
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    tree.split_pane(PaneId(5), SplitAxis::Vertical, PaneId(6))?;
+    assert_eq!(tree.active_tab().and_then(|t| t.zoomed_pane), None);
+    assert_eq!(tree.toggle_zoom_pane(TabId(4), PaneId(5))?, Some(PaneId(5)));
+    tree.close_pane(PaneId(5))?;
+    assert_eq!(tree.active_tab().and_then(|t| t.zoomed_pane), None);
+    assert_eq!(tree.pane_custom_title(PaneId(5)), None);
+    assert!(tree.invariants_hold());
+
+    // Atomic swap_panes on a malformed deep tree (> MAX_SPLIT_DEPTH) must fail with zero mutation.
+    let mut deep_branch = SplitNode::Leaf(PaneId(90_000));
+    for idx in 0..=(MAX_SPLIT_DEPTH + 1) {
+        deep_branch = SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf(PaneId(90_001 + idx as u64))),
+            second: Box::new(deep_branch),
+        };
+    }
+    let mut malformed = SplitNode::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.5,
+        first: Box::new(SplitNode::Leaf(PaneId(80_001))),
+        second: Box::new(deep_branch),
+    };
+    let snapshot = malformed.clone();
+    assert_eq!(
+        malformed.swap_panes(PaneId(80_001), PaneId(90_001)),
+        Err(LayoutError::MaxSplitDepthExceeded)
+    );
+    assert_eq!(malformed, snapshot);
+
+    // Closing a tab in a background project reports the workspace active tab/pane consistently.
+    tree.add_tab(ProjectId(2), TabId(5), "bg1", PaneId(7))?;
+    tree.add_tab(ProjectId(2), TabId(6), "bg2", PaneId(8))?;
+    tree.select_tab(ProjectId(1), TabId(4))?;
+    assert_eq!(
+        tree.close_pane(PaneId(8))?,
+        ClosePaneOutcome::TabClosed {
+            project_id: ProjectId(2),
+            closed_tab: TabId(6),
+            new_active_tab: Some(TabId(4)),
+            new_active_pane: Some(PaneId(6)),
+        }
+    );
+
+    // Closing a project returns every owned pane ID and advances active_project cleanly.
+    let closed_panes = tree.close_project(ProjectId(1))?;
+    assert_eq!(
+        closed_panes,
+        vec![PaneId(3), PaneId(6), PaneId(4), PaneId(2), PaneId(1)]
+    );
+    assert_eq!(tree.active_project_id(), Some(ProjectId(2)));
+    assert_eq!(tree.close_project(ProjectId(2))?, vec![PaneId(7)]);
+    assert_eq!(tree.active_project_id(), None);
+    assert!(tree.invariants_hold());
+
+    Ok(())
+}
+
+#[test]
+fn session_badge_detection_and_smart_title_contract() {
+    // Agent priority over host runtime + env-assignment skip across agent & dev passes.
+    assert_eq!(
+        detect_session_badge(
+            Some("✳ Claude — termoth"),
+            Some("node /opt/claude/cli.js"),
+            Some("node"),
+        ),
+        SessionBadgeKind::Claude
+    );
+    assert_eq!(
+        detect_session_badge(None, Some("CLAUDE_CONFIG_DIR=/tmp cargo check"), None),
+        SessionBadgeKind::Rust
+    );
+
+    // Hidden dotfiles, file path arguments, and shell prompts must not misfire.
+    assert_eq!(
+        detect_session_badge(Some("vim Cargo.toml"), None, None),
+        SessionBadgeKind::Editor
+    );
+    for cmd in [
+        "ls ~/.claude/settings.json",
+        "cat /tmp/docker-compose.yml",
+        "ls -la .git",
+    ] {
+        assert_eq!(
+            detect_session_badge(Some(cmd), Some(cmd), Some("zsh")),
+            SessionBadgeKind::Shell
+        );
+    }
+    assert_eq!(
+        detect_session_badge(Some("dev@box:~/projects/docker"), None, Some("zsh")),
+        SessionBadgeKind::Shell
+    );
+
+    // MAX_BADGE_SCAN_BYTES: UTF-8 boundary safe and backs up on mid-word truncation ("github" != "git").
+    let mid_word = format!("{} github", "a".repeat(MAX_BADGE_SCAN_BYTES - 4));
+    assert_eq!(
+        detect_session_badge(Some(&mid_word), None, None),
+        SessionBadgeKind::Shell
+    );
+    let oversized_utf8 = format!("{} claude", "é".repeat(MAX_BADGE_SCAN_BYTES));
+    assert_eq!(
+        detect_session_badge(Some(&oversized_utf8), None, None),
+        SessionBadgeKind::Shell
+    );
+
+    // smart_session_title: strips controls/Bidi/zero-width/line-sep, caps at 128 chars, leaves URLs intact.
+    let hostile = format!(
+        "  \x1b\u{009b}\u{061C}\u{200B}\u{200E}\u{2028}\u{202E}\u{2060}\u{2066}\u{FEFF}{}  ",
+        "a".repeat(200)
+    );
+    let sanitized = smart_session_title(Some(&hostile), None, None, "shell");
+    assert_eq!(sanitized.chars().count(), MAX_WORKSPACE_NAME_CHARS);
+    assert!(sanitized.chars().all(|c| c == 'a'));
+
+    assert_eq!(
+        smart_session_title(
+            Some(" \u{202E}\x07 "),
+            Some("dev@box:~/path/repo"),
+            None,
+            "shell"
+        ),
+        "repo"
+    );
+    assert_eq!(
+        smart_session_title(None, Some("dev@box:~"), None, "shell"),
+        "~"
+    );
+    assert_eq!(
+        smart_session_title(None, Some("https://user@host:8080/api/v1"), None, "shell"),
+        "https://user@host:8080/api/v1"
+    );
+    assert_eq!(
+        smart_session_title(None, Some("ssh://git@host:org/repo"), None, "shell"),
+        "ssh://git@host:org/repo"
+    );
+    assert_eq!(
+        smart_session_title(None, None, Some("C:\\work\\my-repo\\"), "shell"),
+        "my-repo"
+    );
 }

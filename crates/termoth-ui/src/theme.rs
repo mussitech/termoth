@@ -2,7 +2,7 @@ use core::time::Duration;
 use gpui::{BoxShadow, FontWeight, Global, Hsla, Pixels, Rgba, px};
 use termoth_theme::{
     ChromeGeometry, Color, CubicBezier, CursorState, Elevation, FontWeight as ThemeFontWeight,
-    Motion, Palette, Radii, Spacing, Theme, TypeStyle,
+    Motion, Palette, Radii, Spacing, Theme, TypeStyle, WorkspaceColor,
 };
 use termoth_vt::RgbColor;
 
@@ -123,6 +123,28 @@ pub struct ThemeCursorPresentation {
     pub blink_period: Option<Duration>,
 }
 
+/// Resolved GPUI [`Hsla`] surface colors for a tinted sidebar workspace card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceCardColors {
+    pub card_bg: Hsla,
+    pub card_border: Hsla,
+    pub tab_active_bg: Hsla,
+    pub swatch: Hsla,
+}
+
+impl WorkspaceCardColors {
+    /// Converts a canonical [`WorkspaceColor`] into native GPUI [`Hsla`] values.
+    #[must_use]
+    pub fn from_color(color: WorkspaceColor) -> Self {
+        Self {
+            card_bg: color_to_hsla(color.card_bg()),
+            card_border: color_to_hsla(color.card_border()),
+            tab_active_bg: color_to_hsla(color.tab_active_bg()),
+            swatch: color_to_hsla(color.swatch()),
+        }
+    }
+}
+
 /// Native GPUI [`Pixels`] geometry, spacing, and corner radii tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeGeometry {
@@ -136,6 +158,8 @@ pub struct ThemeGeometry {
     pub footer_height: Pixels,
     /// Minimum status footer height (`24px`).
     pub footer_min_height: Pixels,
+    /// Split pane header bar height shown when multiple panes or zoom are active (`26px`).
+    pub pane_header_height: Pixels,
     /// Visual split divider thickness (`1px`).
     pub split_divider_visual: Pixels,
     /// Centered drag hitbox for split dividers (`8px`).
@@ -178,6 +202,7 @@ impl ThemeGeometry {
             sidebar_width: px(f32::from(chrome.sidebar_width_px)),
             footer_height: px(f32::from(chrome.footer_height_px)),
             footer_min_height: px(f32::from(chrome.footer_min_height_px)),
+            pane_header_height: px(f32::from(chrome.pane_header_height_px)),
             split_divider_visual: px(f32::from(chrome.split_divider_visual_px)),
             split_divider_hitbox: px(f32::from(chrome.split_divider_hitbox_px)),
             command_block_rail: px(f32::from(chrome.command_block_rail_px)),
@@ -331,6 +356,12 @@ impl TermothTheme {
                 .spread_radius(px(-2.0)),
         );
         shadows
+    }
+
+    /// Resolves GPUI [`Hsla`] card colors for a [`WorkspaceColor`] tint.
+    #[must_use]
+    pub fn workspace_card_colors(&self, color: WorkspaceColor) -> WorkspaceCardColors {
+        WorkspaceCardColors::from_color(color)
     }
 
     /// Converts a canonical [`termoth_theme::FontWeight`] into a GPUI [`FontWeight`].

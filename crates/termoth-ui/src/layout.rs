@@ -1,10 +1,10 @@
 use core::fmt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::PaneId;
-use termoth_theme::CursorState;
+use termoth_theme::{CursorState, WorkspaceColor};
 use thiserror::Error;
 
 /// Minimum allowed split ratio (`15%`).
@@ -18,6 +18,9 @@ pub const DEFAULT_SPLIT_RATIO: f32 = 0.50;
 
 /// Maximum permitted nesting depth of a [`SplitNode`] tree (guards recursive traversals).
 pub const MAX_SPLIT_DEPTH: usize = 64;
+
+/// Maximum permitted Unicode scalar count for custom project, tab, or pane names.
+pub const MAX_WORKSPACE_NAME_CHARS: usize = 128;
 
 /// Unique identifier for a tab inside a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -177,6 +180,8 @@ pub enum LayoutError {
     InvalidSplitPath,
     #[error("viewport rectangle must have finite coordinates and positive dimensions")]
     InvalidViewportRect,
+    #[error("workspace name must not be empty")]
+    InvalidName,
 }
 
 /// Result of closing a pane in [`WorkspaceTree::close_pane`].
@@ -199,6 +204,7 @@ pub enum ClosePaneOutcome {
 
 enum RemoveLeafResult {
     NotFound,
+    MaxDepthExceeded,
     RemovedSelf,
     Removed { promoted_neighbor: PaneId },
 }
@@ -360,7 +366,26 @@ impl SplitNode {
         }
     }
 
+    fn exceeds_max_depth(&self) -> bool {
+        self.exceeds_max_depth_at(0)
+    }
+
+    fn exceeds_max_depth_at(&self, depth: usize) -> bool {
+        if depth > MAX_SPLIT_DEPTH {
+            return true;
+        }
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.exceeds_max_depth_at(depth + 1) || second.exceeds_max_depth_at(depth + 1)
+            }
+        }
+    }
+
     fn remove_leaf(&mut self, target: PaneId) -> RemoveLeafResult {
+        if self.exceeds_max_depth() {
+            return RemoveLeafResult::MaxDepthExceeded;
+        }
         self.remove_leaf_depth(target, 0)
     }
 
@@ -413,6 +438,51 @@ impl SplitNode {
         }
 
         RemoveLeafResult::NotFound
+    }
+
+    /// Atomically swaps the positions of two leaf panes inside this split tree.
+    ///
+    /// Validates `MAX_SPLIT_DEPTH` and leaf membership before mutating any node so
+    /// errors leave the tree completely unchanged.
+    pub fn swap_panes(&mut self, pane_a: PaneId, pane_b: PaneId) -> Result<(), LayoutError> {
+        if self.exceeds_max_depth() {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
+        if !self.contains_pane(pane_a) {
+            return Err(LayoutError::PaneNotFound(pane_a));
+        }
+        if !self.contains_pane(pane_b) {
+            return Err(LayoutError::PaneNotFound(pane_b));
+        }
+        if pane_a == pane_b {
+            return Ok(());
+        }
+        self.swap_panes_depth(pane_a, pane_b, 0)
+    }
+
+    fn swap_panes_depth(
+        &mut self,
+        pane_a: PaneId,
+        pane_b: PaneId,
+        depth: usize,
+    ) -> Result<(), LayoutError> {
+        if depth > MAX_SPLIT_DEPTH {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
+        match self {
+            Self::Leaf(id) => {
+                if *id == pane_a {
+                    *id = pane_b;
+                } else if *id == pane_b {
+                    *id = pane_a;
+                }
+                Ok(())
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_panes_depth(pane_a, pane_b, depth + 1)?;
+                second.swap_panes_depth(pane_a, pane_b, depth + 1)
+            }
+        }
     }
 
     /// Updates the split ratio at `path`, clamping to `0.15..=0.85` and rejecting non-finite floats.
@@ -563,9 +633,12 @@ impl SplitNode {
 pub struct TabState {
     pub id: TabId,
     pub title: String,
+    pub custom_title: Option<String>,
     pub root: SplitNode,
     pub active_pane: PaneId,
     pub pinned: bool,
+    pub zoomed_pane: Option<PaneId>,
+    pub pane_titles: BTreeMap<PaneId, String>,
     pub cursor_state: CursorState,
 }
 
@@ -573,17 +646,27 @@ impl TabState {
     /// Creates a new unpinned idle tab containing a single pane.
     #[must_use]
     pub fn new(id: TabId, title: impl Into<String>, initial_pane: PaneId) -> Self {
+        let raw_title = title.into();
         Self {
             id,
-            title: title.into(),
+            title: sanitize_label_text(&raw_title, MAX_WORKSPACE_NAME_CHARS).unwrap_or_default(),
+            custom_title: None,
             root: SplitNode::leaf(initial_pane),
             active_pane: initial_pane,
             pinned: false,
+            zoomed_pane: None,
+            pane_titles: BTreeMap::new(),
             cursor_state: CursorState::Idle,
         }
     }
 
-    /// Splits `target` along `axis`, inserts `new_pane`, and focuses `new_pane`.
+    /// Returns the number of terminal panes inside this tab.
+    #[must_use]
+    pub fn pane_count(&self) -> usize {
+        self.root.pane_count()
+    }
+
+    /// Splits `target` along `axis`, inserts `new_pane`, clears active zoom, and focuses `new_pane`.
     pub fn split_pane(
         &mut self,
         target: PaneId,
@@ -592,7 +675,41 @@ impl TabState {
     ) -> Result<(), LayoutError> {
         self.root.split_pane(target, axis, new_pane)?;
         self.active_pane = new_pane;
+        self.zoomed_pane = None;
         Ok(())
+    }
+
+    /// Swaps two leaf panes in place, clearing `zoomed_pane` if either swapped pane was zoomed.
+    pub fn swap_panes(&mut self, pane_a: PaneId, pane_b: PaneId) -> Result<(), LayoutError> {
+        self.root.swap_panes(pane_a, pane_b)?;
+        if pane_a != pane_b
+            && self
+                .zoomed_pane
+                .is_some_and(|zoomed| zoomed == pane_a || zoomed == pane_b)
+        {
+            self.zoomed_pane = None;
+        }
+        Ok(())
+    }
+
+    /// Toggles zoom state for `pane_id`, focusing it when zooming in.
+    ///
+    /// Single-pane tabs cannot be zoomed; returns `Ok(None)` without mutating zoom state.
+    pub fn toggle_zoom_pane(&mut self, pane_id: PaneId) -> Result<Option<PaneId>, LayoutError> {
+        if !self.root.contains_pane(pane_id) {
+            return Err(LayoutError::PaneNotFound(pane_id));
+        }
+        if self.pane_count() <= 1 {
+            self.zoomed_pane = None;
+            return Ok(None);
+        }
+        if self.zoomed_pane == Some(pane_id) {
+            self.zoomed_pane = None;
+        } else {
+            self.zoomed_pane = Some(pane_id);
+            self.active_pane = pane_id;
+        }
+        Ok(self.zoomed_pane)
     }
 
     /// Updates the split ratio at `path`, clamping to `0.15..=0.85` and rejecting non-finite values.
@@ -605,7 +722,20 @@ impl TabState {
     }
 
     /// Computes exact geometric pane rectangles for this tab inside `viewport`.
+    ///
+    /// When a pane is zoomed, returns that single pane filling the entire `viewport`.
     pub fn compute_pane_rects(&self, viewport: LayoutRect) -> Result<Vec<PaneRect>, LayoutError> {
+        if let Some(zoomed) = self.zoomed_pane
+            && self.root.contains_pane(zoomed)
+        {
+            if !viewport.is_valid_viewport() {
+                return Err(LayoutError::InvalidViewportRect);
+            }
+            return Ok(vec![PaneRect {
+                pane_id: zoomed,
+                rect: viewport,
+            }]);
+        }
         self.root.compute_pane_rects(viewport)
     }
 
@@ -622,7 +752,7 @@ impl TabState {
         direction: SplitDirection,
         viewport: LayoutRect,
     ) -> Option<PaneId> {
-        let rects = self.root.compute_pane_rects(viewport).ok()?;
+        let rects = self.compute_pane_rects(viewport).ok()?;
         let active = rects.iter().find(|p| p.pane_id == self.active_pane)?;
         let eps_x = 1e-4 * viewport.width;
         let eps_y = 1e-4 * viewport.height;
@@ -726,11 +856,40 @@ pub struct ProjectState {
     pub id: ProjectId,
     pub name: String,
     pub root_path: PathBuf,
+    pub color: WorkspaceColor,
+    pub collapsed: bool,
     pub tabs: Vec<TabState>,
     pub active_tab: TabId,
 }
 
 impl ProjectState {
+    /// Creates a new expanded workspace project initialized with [`WorkspaceColor::Default`].
+    #[must_use]
+    pub fn new(
+        id: ProjectId,
+        name: impl Into<String>,
+        root_path: impl Into<PathBuf>,
+        initial_tab: TabState,
+    ) -> Self {
+        let active_tab = initial_tab.id;
+        let raw_name = name.into();
+        Self {
+            id,
+            name: sanitize_label_text(&raw_name, MAX_WORKSPACE_NAME_CHARS).unwrap_or_default(),
+            root_path: root_path.into(),
+            color: WorkspaceColor::Default,
+            collapsed: false,
+            tabs: vec![initial_tab],
+            active_tab,
+        }
+    }
+
+    /// Returns the number of pinned tabs in this project.
+    #[must_use]
+    pub fn pinned_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.pinned).count()
+    }
+
     /// Returns the active tab inside this project, if present.
     #[must_use]
     pub fn active_tab(&self) -> Option<&TabState> {
@@ -840,13 +999,8 @@ impl WorkspaceTree {
         }
 
         let tab = TabState::new(initial_tab_id, initial_tab_title, initial_pane);
-        self.projects.push(ProjectState {
-            id,
-            name: name.into(),
-            root_path: root_path.into(),
-            tabs: vec![tab],
-            active_tab: initial_tab_id,
-        });
+        self.projects
+            .push(ProjectState::new(id, name, root_path, tab));
         self.active_project = Some(id);
         Ok(())
     }
@@ -903,11 +1057,16 @@ impl WorkspaceTree {
     }
 
     /// Switches focus directly to `pane_id`, activating its owning project and tab.
+    ///
+    /// Clears `zoomed_pane` when focusing a different pane inside a zoomed tab.
     pub fn select_pane(&mut self, pane_id: PaneId) -> Result<(), LayoutError> {
         for project in &mut self.projects {
             for tab in &mut project.tabs {
                 if tab.root.contains_pane(pane_id) {
                     tab.active_pane = pane_id;
+                    if tab.zoomed_pane.is_some_and(|zoomed| zoomed != pane_id) {
+                        tab.zoomed_pane = None;
+                    }
                     project.active_tab = tab.id;
                     self.active_project = Some(project.id);
                     return Ok(());
@@ -974,14 +1133,23 @@ impl WorkspaceTree {
 
         match outcome {
             RemoveLeafResult::NotFound => Err(LayoutError::PaneNotFound(target)),
+            RemoveLeafResult::MaxDepthExceeded => Err(LayoutError::MaxSplitDepthExceeded),
             RemoveLeafResult::Removed { promoted_neighbor } => {
                 let tab = self
                     .projects
                     .get_mut(p_idx)
                     .and_then(|p| p.tabs.get_mut(t_idx))
                     .ok_or(LayoutError::PaneNotFound(target))?;
+                tab.pane_titles.remove(&target);
                 if tab.active_pane == target || !tab.root.contains_pane(tab.active_pane) {
                     tab.active_pane = promoted_neighbor;
+                }
+                if tab
+                    .zoomed_pane
+                    .is_some_and(|zoomed| zoomed != tab.active_pane)
+                    || tab.root.pane_count() <= 1
+                {
+                    tab.zoomed_pane = None;
                 }
                 let new_active_pane = tab.active_pane;
                 Ok(ClosePaneOutcome::Promoted {
@@ -991,6 +1159,7 @@ impl WorkspaceTree {
                 })
             }
             RemoveLeafResult::RemovedSelf => {
+                let mut project_has_remaining_tabs = false;
                 {
                     let project = self
                         .projects
@@ -1007,15 +1176,19 @@ impl WorkspaceTree {
                                 project.active_tab = fallback_tab.id;
                             }
                         }
-                        let new_active_tab = project.active_tab;
-                        let new_active_pane = project.active_tab().map(|t| t.active_pane);
-                        return Ok(ClosePaneOutcome::TabClosed {
-                            project_id,
-                            closed_tab: tab_id,
-                            new_active_tab: Some(new_active_tab),
-                            new_active_pane,
-                        });
+                        project_has_remaining_tabs = true;
                     }
+                }
+
+                if project_has_remaining_tabs {
+                    let new_active_tab = self.active_tab().map(|t| t.id);
+                    let new_active_pane = self.active_pane();
+                    return Ok(ClosePaneOutcome::TabClosed {
+                        project_id,
+                        closed_tab: tab_id,
+                        new_active_tab,
+                        new_active_pane,
+                    });
                 }
 
                 if p_idx < self.projects.len() {
@@ -1095,6 +1268,320 @@ impl WorkspaceTree {
             .focus_direction_in(direction, viewport)
     }
 
+    /// Renames `project_id`, trimming whitespace, rejecting empty names, and capping at
+    /// [`MAX_WORKSPACE_NAME_CHARS`].
+    pub fn rename_project(
+        &mut self,
+        project_id: ProjectId,
+        name: impl Into<String>,
+    ) -> Result<(), LayoutError> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        let raw = name.into();
+        let clean =
+            sanitize_label_text(&raw, MAX_WORKSPACE_NAME_CHARS).ok_or(LayoutError::InvalidName)?;
+        project.name = clean;
+        Ok(())
+    }
+
+    /// Assigns a curated dark-mode [`WorkspaceColor`] tint to `project_id`.
+    pub fn set_project_color(
+        &mut self,
+        project_id: ProjectId,
+        color: WorkspaceColor,
+    ) -> Result<(), LayoutError> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        project.color = color;
+        Ok(())
+    }
+
+    /// Sets the collapsed visibility state of `project_id` in the sidebar.
+    pub fn set_project_collapsed(
+        &mut self,
+        project_id: ProjectId,
+        collapsed: bool,
+    ) -> Result<(), LayoutError> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        project.collapsed = collapsed;
+        Ok(())
+    }
+
+    /// Toggles the collapsed state of `project_id` and returns the new value.
+    pub fn toggle_project_collapsed(&mut self, project_id: ProjectId) -> Result<bool, LayoutError> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        project.collapsed = !project.collapsed;
+        Ok(project.collapsed)
+    }
+
+    /// Moves `project_id` to `target_index` in sidebar order, clamping to valid bounds.
+    pub fn reorder_project(
+        &mut self,
+        project_id: ProjectId,
+        target_index: usize,
+    ) -> Result<(), LayoutError> {
+        let from_idx = self
+            .projects
+            .iter()
+            .position(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        let clamped = target_index.min(self.projects.len().saturating_sub(1));
+        if from_idx == clamped {
+            return Ok(());
+        }
+        let project = self.projects.remove(from_idx);
+        self.projects.insert(clamped, project);
+        Ok(())
+    }
+
+    /// Removes `project_id`, returning all owned pane IDs across every tab and updating
+    /// `active_project` to the nearest remaining project (or `None`).
+    pub fn close_project(&mut self, project_id: ProjectId) -> Result<Vec<PaneId>, LayoutError> {
+        let p_idx = self
+            .projects
+            .iter()
+            .position(|p| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        let project = self.projects.remove(p_idx);
+        let mut panes = Vec::new();
+        for tab in &project.tabs {
+            panes.extend(tab.root.pane_ids());
+        }
+        if self.projects.is_empty() {
+            self.active_project = None;
+        } else if self.active_project == Some(project_id) {
+            let fallback_idx = p_idx.min(self.projects.len().saturating_sub(1));
+            self.active_project = self.projects.get(fallback_idx).map(|p| p.id);
+        }
+        Ok(panes)
+    }
+
+    /// Sets or clears a custom title on `tab_id` (empty/whitespace clears to `None`).
+    pub fn rename_tab(
+        &mut self,
+        tab_id: TabId,
+        custom_title: Option<String>,
+    ) -> Result<(), LayoutError> {
+        for project in &mut self.projects {
+            if let Some(tab) = project.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.custom_title =
+                    custom_title.and_then(|s| sanitize_label_text(&s, MAX_WORKSPACE_NAME_CHARS));
+                return Ok(());
+            }
+        }
+        Err(LayoutError::TabNotFound(tab_id))
+    }
+
+    /// Sets or clears a custom title for `pane_id` inside its owning tab.
+    pub fn rename_pane(
+        &mut self,
+        pane_id: PaneId,
+        custom_title: Option<String>,
+    ) -> Result<(), LayoutError> {
+        for project in &mut self.projects {
+            for tab in &mut project.tabs {
+                if tab.root.contains_pane(pane_id) {
+                    match custom_title
+                        .and_then(|s| sanitize_label_text(&s, MAX_WORKSPACE_NAME_CHARS))
+                    {
+                        Some(clean) => {
+                            tab.pane_titles.insert(pane_id, clean);
+                        }
+                        None => {
+                            tab.pane_titles.remove(&pane_id);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(LayoutError::PaneNotFound(pane_id))
+    }
+
+    /// Returns the custom title assigned to `pane_id`, if any.
+    #[must_use]
+    pub fn pane_custom_title(&self, pane_id: PaneId) -> Option<&str> {
+        for project in &self.projects {
+            for tab in &project.tabs {
+                if tab.root.contains_pane(pane_id) {
+                    return tab.pane_titles.get(&pane_id).map(String::as_str);
+                }
+            }
+        }
+        None
+    }
+
+    /// Toggles the pinned state of `tab_id`, maintaining the contiguous pinned-first
+    /// invariant (`0..pinned_count` pinned, `pinned_count..` unpinned).
+    ///
+    /// Pinning moves the tab to the end of the pinned section; unpinning moves it to the
+    /// start of the unpinned section.
+    pub fn toggle_pin_tab(&mut self, tab_id: TabId) -> Result<bool, LayoutError> {
+        for project in &mut self.projects {
+            if let Some(t_idx) = project.tabs.iter().position(|t| t.id == tab_id) {
+                let mut tab = project.tabs.remove(t_idx);
+                tab.pinned = !tab.pinned;
+                let new_pinned = tab.pinned;
+                let insert_idx = project.pinned_tab_count();
+                project.tabs.insert(insert_idx, tab);
+                return Ok(new_pinned);
+            }
+        }
+        Err(LayoutError::TabNotFound(tab_id))
+    }
+
+    /// Moves `tab_id` to `target_index` inside `target_project_id` (supporting both
+    /// intra-project reorder and cross-workspace tab moves).
+    ///
+    /// Enforces the pinned-first invariant in `target_project_id`, keeps the source
+    /// project alive even if its final tab was moved out, and activates
+    /// `target_project_id` + `tab_id` if the moved tab was active.
+    pub fn reorder_tab(
+        &mut self,
+        tab_id: TabId,
+        target_project_id: ProjectId,
+        target_index: usize,
+    ) -> Result<(), LayoutError> {
+        let mut src_location: Option<(usize, usize)> = None;
+        'outer: for (p_idx, project) in self.projects.iter().enumerate() {
+            for (t_idx, tab) in project.tabs.iter().enumerate() {
+                if tab.id == tab_id {
+                    src_location = Some((p_idx, t_idx));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((src_p_idx, src_t_idx)) = src_location else {
+            return Err(LayoutError::TabNotFound(tab_id));
+        };
+        let dst_p_idx = self
+            .projects
+            .iter()
+            .position(|p| p.id == target_project_id)
+            .ok_or(LayoutError::ProjectNotFound(target_project_id))?;
+
+        if src_p_idx == dst_p_idx {
+            let project = self
+                .projects
+                .get_mut(src_p_idx)
+                .ok_or(LayoutError::ProjectNotFound(target_project_id))?;
+            let tab = project.tabs.remove(src_t_idx);
+            let pinned_count = project.pinned_tab_count();
+            let insert_idx = if tab.pinned {
+                target_index.min(pinned_count)
+            } else {
+                target_index.clamp(pinned_count, project.tabs.len())
+            };
+            project.tabs.insert(insert_idx, tab);
+            return Ok(());
+        }
+
+        let (src_project_id, was_source_active_tab) = {
+            let src = self
+                .projects
+                .get(src_p_idx)
+                .ok_or(LayoutError::TabNotFound(tab_id))?;
+            (src.id, src.active_tab == tab_id)
+        };
+        let was_workspace_active_tab =
+            self.active_project == Some(src_project_id) && was_source_active_tab;
+
+        let tab = {
+            let src = self
+                .projects
+                .get_mut(src_p_idx)
+                .ok_or(LayoutError::TabNotFound(tab_id))?;
+            let tab = src.tabs.remove(src_t_idx);
+            if src.tabs.is_empty() {
+                src.active_tab = TabId(0);
+            } else if was_source_active_tab {
+                let fallback_idx = src_t_idx.min(src.tabs.len().saturating_sub(1));
+                if let Some(fallback_tab) = src.tabs.get(fallback_idx) {
+                    src.active_tab = fallback_tab.id;
+                }
+            }
+            tab
+        };
+
+        {
+            let dst = self
+                .projects
+                .get_mut(dst_p_idx)
+                .ok_or(LayoutError::ProjectNotFound(target_project_id))?;
+            let dst_was_empty = dst.tabs.is_empty();
+            let pinned_count = dst.pinned_tab_count();
+            let insert_idx = if tab.pinned {
+                target_index.min(pinned_count)
+            } else {
+                target_index.clamp(pinned_count, dst.tabs.len())
+            };
+            dst.tabs.insert(insert_idx, tab);
+            if dst_was_empty || was_workspace_active_tab {
+                dst.active_tab = tab_id;
+            }
+        }
+
+        if was_workspace_active_tab {
+            self.active_project = Some(target_project_id);
+        }
+
+        Ok(())
+    }
+
+    /// Swaps two leaf panes inside `tab_id`, clearing `zoomed_pane` if affected.
+    pub fn swap_panes(
+        &mut self,
+        tab_id: TabId,
+        pane_a: PaneId,
+        pane_b: PaneId,
+    ) -> Result<(), LayoutError> {
+        for project in &mut self.projects {
+            if let Some(tab) = project.tabs.iter_mut().find(|t| t.id == tab_id) {
+                return tab.swap_panes(pane_a, pane_b);
+            }
+        }
+        Err(LayoutError::TabNotFound(tab_id))
+    }
+
+    /// Toggles zoom state for `pane_id` inside `tab_id` and returns the new zoomed pane.
+    pub fn toggle_zoom_pane(
+        &mut self,
+        tab_id: TabId,
+        pane_id: PaneId,
+    ) -> Result<Option<PaneId>, LayoutError> {
+        for project in &mut self.projects {
+            if let Some(tab) = project.tabs.iter_mut().find(|t| t.id == tab_id) {
+                return tab.toggle_zoom_pane(pane_id);
+            }
+        }
+        Err(LayoutError::TabNotFound(tab_id))
+    }
+
+    /// Returns the number of panes in `tab_id`, or `None` if the tab does not exist.
+    #[must_use]
+    pub fn tab_pane_count(&self, tab_id: TabId) -> Option<usize> {
+        for project in &self.projects {
+            if let Some(tab) = project.tabs.iter().find(|t| t.id == tab_id) {
+                return Some(tab.pane_count());
+            }
+        }
+        None
+    }
+
     /// Validates all structural invariants across projects, tabs, active pointers, and split trees.
     #[must_use]
     pub fn invariants_hold(&self) -> bool {
@@ -1116,12 +1603,21 @@ impl WorkspaceTree {
                 return false;
             }
             if project.tabs.is_empty() {
+                if project.active_tab != TabId(0) {
+                    return false;
+                }
+            } else if !project.tabs.iter().any(|t| t.id == project.active_tab) {
                 return false;
             }
-            if !project.tabs.iter().any(|t| t.id == project.active_tab) {
-                return false;
-            }
+            let mut seen_unpinned = false;
             for tab in &project.tabs {
+                if tab.pinned {
+                    if seen_unpinned {
+                        return false;
+                    }
+                } else {
+                    seen_unpinned = true;
+                }
                 if !seen_tabs.insert(tab.id) {
                     return false;
                 }
@@ -1129,6 +1625,20 @@ impl WorkspaceTree {
                     return false;
                 }
                 if !tab.root.contains_pane(tab.active_pane) {
+                    return false;
+                }
+                if let Some(zoomed) = tab.zoomed_pane
+                    && (tab.root.pane_count() <= 1
+                        || !tab.root.contains_pane(zoomed)
+                        || tab.active_pane != zoomed)
+                {
+                    return false;
+                }
+                if !tab
+                    .pane_titles
+                    .keys()
+                    .all(|pane_id| tab.root.contains_pane(*pane_id))
+                {
                     return false;
                 }
                 for pane_id in tab.root.pane_ids() {
@@ -1141,4 +1651,44 @@ impl WorkspaceTree {
 
         true
     }
+}
+
+pub(crate) fn is_disallowed_label_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strips C0/C1 controls, Unicode Bidi overrides/isolates/marks, zero-width characters,
+/// and line/paragraph separators, trims surrounding whitespace, and caps length to
+/// `max_chars` Unicode scalar values on a valid UTF-8 boundary.
+pub(crate) fn sanitize_label_text(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if is_disallowed_label_char(ch) {
+            continue;
+        }
+        if out.is_empty() && ch.is_whitespace() {
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+        if count >= max_chars {
+            break;
+        }
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if out.is_empty() { None } else { Some(out) }
 }

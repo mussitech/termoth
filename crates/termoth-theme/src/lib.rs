@@ -12,7 +12,7 @@ mod tokens;
 mod typography;
 
 pub use color::{Color, Rgb, Rgba};
-pub use palette::{CursorState, CursorStyle, Palette};
+pub use palette::{CursorState, CursorStyle, Palette, ParseWorkspaceColorError, WorkspaceColor};
 pub use tokens::{ChromeGeometry, CubicBezier, Elevation, Motion, Radii, Spacing};
 pub use typography::{
     FontRole, FontWeight, MONO_FONT_FAMILY, TypeStyle, Typography, UI_FONT_FAMILY,

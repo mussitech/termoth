@@ -9,8 +9,11 @@
 //! - [`fonts`]: 9 embedded static TTF faces (`Figtree` v2.0.3 + `JetBrains Mono`
 //!   v2.304, SIL OFL 1.1; `Symbols Nerd Font Mono` v3.5.1, MIT) with
 //!   [`load_bundled_fonts`] and ordered Nerd Font/symbol fallbacks.
+//! - [`badges`]: bounded linear-time tool/agent session badge detection and smart
+//!   session title normalization.
 //! - [`layout`]: pure-Rust binary split tree and workspace/project/tab state
-//!   machine with geometric pane layout and directional focus navigation.
+//!   machine with geometric pane layout, drag-and-drop reorder, pinning, pane swap,
+//!   pane zoom, and directional focus navigation.
 //! - [`viewport`]: thin [`TerminalViewport`] mirror over `termoth-vt` deltas with
 //!   bounded LRU Kitty RGBA caching, zero-GPU hidden-pane eviction, OSC 133 command
 //!   block markers, and 0-RTT local [`termoth_vt::KeyEncoder`] input encoding.
@@ -21,6 +24,7 @@
 //!   [`TerminalGridElement`] renderer with native IME, Kitty BGRA image caching,
 //!   4-state identity cursor, and flat 2px OSC 133 command block rails.
 
+pub mod badges;
 pub mod canvas;
 pub mod fonts;
 pub mod layout;
@@ -28,6 +32,10 @@ pub mod selection;
 pub mod theme;
 pub mod viewport;
 
+pub use badges::{
+    MAX_BADGE_SCAN_BYTES, SessionBadgeColors, SessionBadgeKind, detect_session_badge,
+    smart_session_title,
+};
 pub use canvas::{
     CANVAS_PADDING_X, CANVAS_PADDING_Y, DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES,
     TerminalCanvas, TerminalCanvasEvent, TerminalGridElement, TerminalGridPrepaintState,
@@ -40,8 +48,8 @@ pub use fonts::{
 };
 pub use layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutError, LayoutRect, MAX_SPLIT_DEPTH,
-    MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState, SplitAxis, SplitBranch,
-    SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
+    MAX_SPLIT_RATIO, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState,
+    SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
@@ -49,9 +57,10 @@ pub use selection::{
     SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, hyperlink_at,
     sanitize_hyperlink_uri,
 };
+pub use termoth_theme::WorkspaceColor;
 pub use theme::{
     TOP_RIM_CHROME_ALPHA, TOP_RIM_OVERLAY_ALPHA, TermothTheme, ThemeCursorPresentation,
-    ThemeGeometry, ThemeMotion, ThemePalette, color_to_hsla, rgb_to_hsla,
+    ThemeGeometry, ThemeMotion, ThemePalette, WorkspaceCardColors, color_to_hsla, rgb_to_hsla,
 };
 pub use viewport::{
     CachedKittyImage, CommandBlockMarker, MAX_UI_KITTY_DIM, MAX_UI_KITTY_IMAGES,
