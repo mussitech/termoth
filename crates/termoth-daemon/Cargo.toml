@@ -1,0 +1,34 @@
+[package]
+name = "termoth-daemon"
+description = "Persistent headless terminal daemon (termothd) with owner-only IPC, authoritative VT/PTY actors, and SQLite state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "termothd"
+path = "src/main.rs"
+
+[dependencies]
+termoth-protocol = { path = "../termoth-protocol" }
+termoth-pty = { path = "../termoth-pty" }
+termoth-redact = { path = "../termoth-redact" }
+termoth-store = { path = "../termoth-store" }
+termoth-vt = { path = "../termoth-vt" }
+interprocess.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(not(unix))'.dependencies]
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

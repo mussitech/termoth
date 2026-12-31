@@ -117,6 +117,22 @@ impl KittyGraphicsBridge {
         image_iter: GhosttyRenderStateImageIterator,
     ) -> Result<KittyDelta, VtError> {
         // SAFETY: Caller guarantees `terminal`, `render_state`, and `image_iter` are valid.
+        unsafe { self.extract_delta_with_mode(terminal, render_state, image_iter, false) }
+    }
+
+    /// Extracts Kitty graphics placements and RGBA image payloads.
+    ///
+    /// When `force_full` is `true`, returns all currently visible placements and every referenced
+    /// image payload (for full viewport snapshots on client attach) while keeping generation
+    /// tracking synchronized for subsequent incremental deltas.
+    pub(crate) unsafe fn extract_delta_with_mode(
+        &mut self,
+        terminal: GhosttyTerminal,
+        render_state: GhosttyRenderState,
+        image_iter: GhosttyRenderStateImageIterator,
+        force_full: bool,
+    ) -> Result<KittyDelta, VtError> {
+        // SAFETY: Caller guarantees `terminal`, `render_state`, and `image_iter` are valid.
         let graphics = unsafe { fetch_storage(terminal)? };
         let mut storage_gen: u64 = 0;
         if !graphics.is_null() {
@@ -146,7 +162,8 @@ impl KittyGraphicsBridge {
             "render_state_get(IMAGE_PLACEMENTS_GENERATION)",
         )?;
 
-        let generations_changed = self.dirty_from_animation
+        let generations_changed = force_full
+            || self.dirty_from_animation
             || storage_gen != self.last_storage_generation
             || placements_gen != self.last_placements_generation;
 
@@ -201,11 +218,12 @@ impl KittyGraphicsBridge {
             let placement = unsafe { read_kitty_placement(iter_handle)? };
 
             referenced_ids.insert(placement.image_id);
-            if self
-                .known_image_generations
-                .get(&placement.image_id)
-                .copied()
-                != Some(placement.image_generation)
+            if force_full
+                || self
+                    .known_image_generations
+                    .get(&placement.image_id)
+                    .copied()
+                    != Some(placement.image_generation)
             {
                 updated_ids.insert(placement.image_id);
             }
@@ -241,10 +259,11 @@ impl KittyGraphicsBridge {
         self.last_placements_generation = placements_gen;
         self.dirty_from_animation = false;
 
+        let changed = !force_full || !placements.is_empty() || !images.is_empty();
         Ok(KittyDelta {
             storage_generation: storage_gen,
             placements_generation: placements_gen,
-            changed: true,
+            changed,
             images,
             placements,
         })

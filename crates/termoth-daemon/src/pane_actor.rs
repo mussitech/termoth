@@ -1,0 +1,1266 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use termoth_protocol::{
+    DaemonMessage, HookEventNotice, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
+};
+use termoth_pty::{PtyConfig, PtySession, PtySize, PtyWriter};
+use termoth_redact::Redactor;
+use termoth_store::{
+    NewNotification, NotificationSeverity, Pane as StorePane, PaneStatus as StorePaneStatus,
+};
+use termoth_vt::{
+    CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
+    PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind, RenderFrameDelta,
+    SemanticEventKind, VtEffect, VtEngine,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
+use crate::transport::{ClientOutbound, OutboundStatus};
+use crate::{
+    DaemonError, PaneSnapshotPayload, encode_key_mode, encode_pane_snapshot, encode_render_delta,
+};
+
+/// Unique identifier for a connected IPC client session.
+pub(crate) type ClientId = u64;
+
+const CMD_QUEUE_CAPACITY: usize = 256;
+const INPUT_QUEUE_CAPACITY: usize = 256;
+const PTY_BRIDGE_CAPACITY: usize = 32;
+const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
+const FORCE_CLOSE_GRACE_MS: u64 = 50;
+
+enum PtyBridgeEvent {
+    Output(Vec<u8>),
+    Eof,
+}
+
+pub(crate) enum PaneCmd {
+    Attach {
+        client_id: ClientId,
+        size: TerminalSize,
+        outbound: ClientOutbound,
+        reply: oneshot::Sender<Result<(Vec<u8>, u64), DaemonError>>,
+    },
+    Detach {
+        client_id: ClientId,
+        reply: Option<oneshot::Sender<()>>,
+    },
+    Resize {
+        size: TerminalSize,
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
+    FrameAck {
+        client_id: ClientId,
+        seq: u64,
+    },
+    SetTitle {
+        title: String,
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
+    EmitHook {
+        notice: HookEventNotice,
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
+    GetSummary {
+        reply: oneshot::Sender<PaneSummary>,
+    },
+    Close {
+        force: bool,
+        reply: oneshot::Sender<Result<Option<i32>, DaemonError>>,
+    },
+}
+
+/// Handle stored in the daemon registry for interacting with a live [`PaneActor`].
+#[derive(Clone)]
+pub(crate) struct PaneHandle {
+    pane_id: PaneId,
+    cmd_tx: mpsc::Sender<PaneCmd>,
+    input_tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl fmt::Debug for PaneHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaneHandle")
+            .field("pane_id", &self.pane_id)
+            .field("closed", &self.cmd_tx.is_closed())
+            .finish()
+    }
+}
+
+pub(crate) struct PaneSpawnParams {
+    pub(crate) pane_id: PaneId,
+    pub(crate) request: SpawnPaneRequest,
+    pub(crate) initial_title: Option<String>,
+    pub(crate) pane_config: PaneConfig,
+    pub(crate) pty_grace_period_ms: u64,
+    pub(crate) idle_compress_after: Duration,
+    pub(crate) dec2026_max_hold: Duration,
+    pub(crate) store: StoreHandle,
+    pub(crate) redactor: Arc<Redactor>,
+    pub(crate) exited_tx: mpsc::UnboundedSender<PaneId>,
+}
+
+impl PaneHandle {
+    pub(crate) fn spawn(params: PaneSpawnParams) -> Result<Self, DaemonError> {
+        let size = normalize_terminal_size(params.request.size);
+        let grid_size = terminal_size_to_grid_px(size);
+
+        let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
+        let initial_key_mode = vt.key_mode_state()?;
+
+        let shell_label = params
+            .request
+            .shell
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let initial_cwd = params
+            .request
+            .cwd
+            .as_deref()
+            .map(|c| params.redactor.redact(c).into_owned());
+        let initial_title = params
+            .initial_title
+            .as_deref()
+            .map(|t| params.redactor.redact(t).into_owned());
+
+        let pty_cfg = PtyConfig {
+            program: params.request.shell,
+            args: params.request.args,
+            cwd: params.request.cwd.map(PathBuf::from),
+            env: params.request.env,
+            size: PtySize {
+                cols: size.cols,
+                rows: size.rows,
+                pixel_width: size.pixel_width,
+                pixel_height: size.pixel_height,
+            },
+            grace_period_ms: params.pty_grace_period_ms,
+            ..PtyConfig::default()
+        };
+
+        let pty = Arc::new(PtySession::spawn(pty_cfg)?);
+        let pty_writer = pty.writer();
+
+        let now = now_unix_ms();
+        params.store.upsert_pane(StorePane {
+            id: params.pane_id.to_string(),
+            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
+            title: initial_title.clone().unwrap_or_default(),
+            cwd: initial_cwd.clone().unwrap_or_default(),
+            shell: shell_label.clone(),
+            status: StorePaneStatus::Working,
+            exit_code: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            closed_at_ms: None,
+        });
+
+        // Dedicated FIFO Lane-0 input writer decoupled from PTY output backpressure.
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE_CAPACITY);
+        let input_writer = pty_writer.clone();
+        let input_pane_id = params.pane_id;
+        tokio::task::spawn_blocking(move || {
+            while let Some(bytes) = input_rx.blocking_recv() {
+                if bytes.is_empty() {
+                    continue;
+                }
+                if let Err(err) = input_writer.write_all(&bytes) {
+                    tracing::debug!(
+                        pane_id = %input_pane_id,
+                        error = %err,
+                        "PTY input writer exiting after write failure"
+                    );
+                    break;
+                }
+            }
+        });
+
+        // Dedicated blocking bridge pumping PTY output chunks into the actor's bounded channel.
+        let (pty_out_tx, pty_out_rx) = mpsc::channel::<PtyBridgeEvent>(PTY_BRIDGE_CAPACITY);
+        let bridge_pty = Arc::clone(&pty);
+        let bridge_handle = tokio::task::spawn_blocking(move || {
+            while let Some(chunk) = bridge_pty.read_chunk() {
+                if !chunk.is_empty()
+                    && pty_out_tx
+                        .blocking_send(PtyBridgeEvent::Output(chunk))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = pty_out_tx.blocking_send(PtyBridgeEvent::Eof);
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<PaneCmd>(CMD_QUEUE_CAPACITY);
+        let actor = PaneActor {
+            pane_id: params.pane_id,
+            vt,
+            pty,
+            pty_writer,
+            input_tx: Some(input_tx.clone()),
+            cmd_rx,
+            pty_out_rx,
+            bridge_handle: Some(bridge_handle),
+            store: params.store,
+            redactor: params.redactor,
+            exited_tx: params.exited_tx,
+            subscribers: HashMap::new(),
+            size,
+            shell_label,
+            title: initial_title,
+            cwd: initial_cwd,
+            status: PaneStatus::Working,
+            last_exit_code: None,
+            created_at_ms: now,
+            frame_seq: 0,
+            has_vt_dirty: false,
+            last_key_mode: initial_key_mode,
+            last_frame_meta: FrameMeta::empty(size.cols, size.rows),
+            sync_hold_deadline: None,
+            dec2026_max_hold: params.dec2026_max_hold,
+            idle_compress_after: params.idle_compress_after,
+            pty_grace_period_ms: params.pty_grace_period_ms,
+            last_activity: Instant::now(),
+            compressed_since_activity: false,
+        };
+
+        tokio::spawn(actor.run());
+
+        Ok(Self {
+            pane_id: params.pane_id,
+            cmd_tx,
+            input_tx,
+        })
+    }
+
+    pub(crate) async fn attach(
+        &self,
+        client_id: ClientId,
+        size: TerminalSize,
+        outbound: ClientOutbound,
+    ) -> Result<(Vec<u8>, u64), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Attach {
+                client_id,
+                size,
+                outbound,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
+    }
+
+    pub(crate) async fn detach(&self, client_id: ClientId) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Detach {
+                client_id,
+                reply: Some(reply_tx),
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    pub(crate) fn detach_nonblocking(&self, client_id: ClientId) {
+        let _ = self.cmd_tx.try_send(PaneCmd::Detach {
+            client_id,
+            reply: None,
+        });
+    }
+
+    pub(crate) async fn send_input(&self, bytes: Vec<u8>) -> Result<(), DaemonError> {
+        if self.cmd_tx.is_closed() {
+            return Err(DaemonError::PaneNotFound(self.pane_id));
+        }
+        self.input_tx
+            .send(bytes)
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    pub(crate) async fn resize(&self, size: TerminalSize) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Resize {
+                size,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
+    }
+
+    pub(crate) fn frame_ack(&self, client_id: ClientId, seq: u64) {
+        let _ = self.cmd_tx.try_send(PaneCmd::FrameAck { client_id, seq });
+    }
+
+    pub(crate) async fn set_title(&self, title: String) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::SetTitle {
+                title,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
+    }
+
+    pub(crate) async fn emit_hook(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::EmitHook {
+                notice,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
+    }
+
+    pub(crate) async fn summary(&self) -> Result<PaneSummary, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::GetSummary { reply: reply_tx })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    pub(crate) async fn close(&self, force: bool) -> Result<Option<i32>, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Close {
+                force,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        reply_rx
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FrameMeta {
+    cols: u16,
+    rows: u16,
+    synchronized_output: bool,
+    active_screen_alt: bool,
+    cursor: CursorSnapshot,
+    colors: RenderColors,
+}
+
+impl FrameMeta {
+    fn empty(cols: u16, rows: u16) -> Self {
+        Self {
+            cols,
+            rows,
+            synchronized_output: false,
+            active_screen_alt: false,
+            cursor: CursorSnapshot::default(),
+            colors: RenderColors::default(),
+        }
+    }
+
+    fn update_from(&mut self, delta: &RenderFrameDelta) {
+        self.cols = delta.cols;
+        self.rows = delta.rows;
+        self.synchronized_output = delta.synchronized_output;
+        self.active_screen_alt = delta.active_screen_alt;
+        self.cursor = delta.cursor;
+        self.colors = delta.colors;
+    }
+}
+
+struct SubscriberState {
+    outbound: ClientOutbound,
+    in_flight: bool,
+    dirty: bool,
+    pending_full: bool,
+    pending_rows: BTreeMap<i32, DirtyRow>,
+    pending_kitty: Option<KittyDelta>,
+    last_acked_seq: u64,
+}
+
+impl SubscriberState {
+    fn new(outbound: ClientOutbound, initial_seq: u64) -> Self {
+        Self {
+            outbound,
+            in_flight: false,
+            dirty: false,
+            pending_full: false,
+            pending_rows: BTreeMap::new(),
+            pending_kitty: None,
+            last_acked_seq: initial_seq,
+        }
+    }
+
+    fn merge_delta(&mut self, delta: &RenderFrameDelta) {
+        self.dirty = true;
+        if delta.dirty == RenderDirtyKind::Full {
+            self.pending_full = true;
+        }
+        for row in &delta.dirty_rows {
+            self.pending_rows.insert(row.viewport_y, row.clone());
+        }
+        if delta.kitty.changed {
+            match &mut self.pending_kitty {
+                Some(existing) => {
+                    existing.storage_generation = delta.kitty.storage_generation;
+                    existing.placements_generation = delta.kitty.placements_generation;
+                    existing.changed = true;
+                    existing.placements = delta.kitty.placements.clone();
+                    for img in &delta.kitty.images {
+                        if let Some(slot) = existing
+                            .images
+                            .iter_mut()
+                            .find(|e| e.image_id == img.image_id)
+                        {
+                            *slot = img.clone();
+                        } else {
+                            existing.images.push(img.clone());
+                        }
+                    }
+                }
+                None => {
+                    self.pending_kitty = Some(delta.kitty.clone());
+                }
+            }
+        }
+    }
+}
+
+struct PaneActor {
+    pane_id: PaneId,
+    vt: GhosttyPane,
+    pty: Arc<PtySession>,
+    pty_writer: PtyWriter,
+    input_tx: Option<mpsc::Sender<Vec<u8>>>,
+    cmd_rx: mpsc::Receiver<PaneCmd>,
+    pty_out_rx: mpsc::Receiver<PtyBridgeEvent>,
+    bridge_handle: Option<tokio::task::JoinHandle<()>>,
+    store: StoreHandle,
+    redactor: Arc<Redactor>,
+    exited_tx: mpsc::UnboundedSender<PaneId>,
+    subscribers: HashMap<ClientId, SubscriberState>,
+    size: TerminalSize,
+    shell_label: String,
+    title: Option<String>,
+    cwd: Option<String>,
+    status: PaneStatus,
+    last_exit_code: Option<i32>,
+    created_at_ms: i64,
+    frame_seq: u64,
+    has_vt_dirty: bool,
+    last_key_mode: KeyModeState,
+    last_frame_meta: FrameMeta,
+    sync_hold_deadline: Option<Instant>,
+    dec2026_max_hold: Duration,
+    idle_compress_after: Duration,
+    pty_grace_period_ms: u64,
+    last_activity: Instant,
+    compressed_since_activity: bool,
+}
+
+impl PaneActor {
+    async fn run(mut self) {
+        let mut pty_eof = false;
+
+        loop {
+            let dec2026_deadline = self.sync_hold_deadline;
+            let idle_deadline = if !self.compressed_since_activity {
+                Some(self.last_activity + self.idle_compress_after)
+            } else {
+                None
+            };
+
+            tokio::select! {
+                biased;
+
+                maybe_cmd = self.cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(PaneCmd::Close { force, reply }) => {
+                            let res = self.close_and_reap(force).await;
+                            let _ = reply.send(res);
+                            break;
+                        }
+                        Some(cmd) => {
+                            self.handle_command(cmd);
+                        }
+                        None => {
+                            let _ = self.close_and_reap(false).await;
+                            break;
+                        }
+                    }
+                }
+
+                maybe_pty = self.pty_out_rx.recv(), if !pty_eof => {
+                    match maybe_pty {
+                        Some(PtyBridgeEvent::Output(first_chunk)) => {
+                            let hit_eof = self.consume_pty_batch(first_chunk);
+                            if hit_eof {
+                                pty_eof = true;
+                                self.handle_natural_eof().await;
+                                break;
+                            }
+                        }
+                        Some(PtyBridgeEvent::Eof) | None => {
+                            pty_eof = true;
+                            self.handle_natural_eof().await;
+                            break;
+                        }
+                    }
+                }
+
+                () = sleep_until_optional(dec2026_deadline), if dec2026_deadline.is_some() => {
+                    // DEC 2026 safety cap expired: flush coalesced delta anyway so a misbehaving
+                    // application cannot freeze rendering indefinitely.
+                    self.sync_hold_deadline = None;
+                    self.flush_render_deltas();
+                }
+
+                () = sleep_until_optional(idle_deadline), if idle_deadline.is_some() => {
+                    self.compress_scrollback();
+                    self.compressed_since_activity = true;
+                }
+            }
+        }
+
+        let _ = self.exited_tx.send(self.pane_id);
+    }
+
+    fn consume_pty_batch(&mut self, first_chunk: Vec<u8>) -> bool {
+        let mut combined = first_chunk;
+        let mut hit_eof = false;
+
+        while combined.len() < MAX_PTY_BATCH_BYTES {
+            match self.pty_out_rx.try_recv() {
+                Ok(PtyBridgeEvent::Output(next)) => combined.extend_from_slice(&next),
+                Ok(PtyBridgeEvent::Eof) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+
+        match self.vt.feed(&combined) {
+            Ok(report) => {
+                self.has_vt_dirty = true;
+                self.handle_vt_effects(&report.effects);
+
+                if let Ok(key_mode) = self.vt.key_mode_state()
+                    && key_mode != self.last_key_mode
+                {
+                    self.last_key_mode = key_mode;
+                    if !self.subscribers.is_empty()
+                        && let Ok(encoded_key_mode) = encode_key_mode(&key_mode)
+                    {
+                        self.broadcast_control_or_event(DaemonMessage::KeyModeChanged {
+                            pane_id: self.pane_id,
+                            encoded_key_mode,
+                        });
+                    }
+                }
+
+                if !self.subscribers.is_empty() {
+                    if report.synchronized_output {
+                        let deadline = *self
+                            .sync_hold_deadline
+                            .get_or_insert_with(|| Instant::now() + self.dec2026_max_hold);
+                        if Instant::now() >= deadline {
+                            self.sync_hold_deadline = None;
+                            self.flush_render_deltas();
+                        }
+                    } else {
+                        self.sync_hold_deadline = None;
+                        self.flush_render_deltas();
+                    }
+                } else {
+                    // Detached pane: zero IPC, zero render-state extraction.
+                    self.sync_hold_deadline = None;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT feed error");
+            }
+        }
+
+        hit_eof
+    }
+
+    fn handle_vt_effects(&mut self, effects: &[VtEffect]) {
+        if effects.is_empty() {
+            return;
+        }
+
+        let mut state = PaneEffectState {
+            title: &mut self.title,
+            cwd: &mut self.cwd,
+            status: &mut self.status,
+            last_exit_code: &mut self.last_exit_code,
+        };
+        let outcome = process_vt_effects_to_store(
+            self.pane_id,
+            effects,
+            &self.redactor,
+            &self.store,
+            &mut state,
+        );
+
+        for reply_bytes in outcome.write_pty_replies {
+            if let Some(tx) = &self.input_tx {
+                let _ = tx.try_send(reply_bytes);
+            }
+        }
+
+        for notice in outcome.hook_notices {
+            self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
+        }
+
+        if outcome.metadata_changed {
+            self.persist_pane_metadata();
+            self.broadcast_control_or_event(DaemonMessage::PaneStatusUpdate(self.status_update()));
+        }
+    }
+
+    fn handle_command(&mut self, cmd: PaneCmd) {
+        match cmd {
+            PaneCmd::Attach {
+                client_id,
+                size,
+                outbound,
+                reply,
+            } => {
+                let res = self.handle_attach(client_id, size, outbound);
+                let _ = reply.send(res);
+            }
+            PaneCmd::Detach { client_id, reply } => {
+                self.subscribers.remove(&client_id);
+                if self.subscribers.is_empty() {
+                    self.sync_hold_deadline = None;
+                    self.compress_scrollback();
+                    self.compressed_since_activity = true;
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+            }
+            PaneCmd::Resize { size, reply } => {
+                let res = self.handle_resize(size);
+                let _ = reply.send(res);
+            }
+            PaneCmd::FrameAck { client_id, seq } => {
+                let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
+                    sub.last_acked_seq = sub.last_acked_seq.max(seq);
+                    sub.in_flight = false;
+                    sub.dirty || (self.has_vt_dirty && self.sync_hold_deadline.is_none())
+                } else {
+                    false
+                };
+                if should_flush {
+                    self.flush_render_deltas();
+                }
+            }
+            PaneCmd::SetTitle { title, reply } => {
+                let redacted = self.redactor.redact(&title).into_owned();
+                self.title = Some(redacted);
+                self.persist_pane_metadata();
+                self.broadcast_control_or_event(DaemonMessage::PaneStatusUpdate(
+                    self.status_update(),
+                ));
+                let _ = reply.send(Ok(()));
+            }
+            PaneCmd::EmitHook { mut notice, reply } => {
+                notice.detail = self.redactor.redact(&notice.detail).into_owned();
+                self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
+                let _ = reply.send(Ok(()));
+            }
+            PaneCmd::GetSummary { reply } => {
+                let _ = reply.send(self.summary());
+            }
+            PaneCmd::Close { .. } => {}
+        }
+    }
+
+    fn handle_attach(
+        &mut self,
+        client_id: ClientId,
+        requested_size: TerminalSize,
+        outbound: ClientOutbound,
+    ) -> Result<(Vec<u8>, u64), DaemonError> {
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+
+        if requested_size.cols > 0
+            && requested_size.rows > 0
+            && (requested_size.cols != self.size.cols || requested_size.rows != self.size.rows)
+        {
+            self.apply_resize(requested_size)?;
+        }
+
+        // Preserve any un-extracted dirty rows for already-attached subscribers before
+        // `render_full_delta` resets `render_state` dirty flags.
+        if !self.subscribers.is_empty() && self.has_vt_dirty {
+            self.extract_dirty_into_subscribers();
+        }
+
+        let full_frame = self.vt.render_full_delta()?;
+        self.has_vt_dirty = false;
+        self.last_frame_meta.update_from(&full_frame);
+
+        let key_mode = self.vt.key_mode_state()?;
+        self.last_key_mode = key_mode;
+
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let seq = self.frame_seq;
+        let payload = PaneSnapshotPayload {
+            frame: full_frame,
+            key_mode,
+            summary: self.summary(),
+        };
+        let encoded = encode_pane_snapshot(&payload)?;
+
+        self.subscribers
+            .insert(client_id, SubscriberState::new(outbound, seq));
+
+        Ok((encoded, seq))
+    }
+
+    fn handle_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
+        self.apply_resize(size)?;
+        if !self.subscribers.is_empty() && self.sync_hold_deadline.is_none() {
+            self.flush_render_deltas();
+        }
+        Ok(())
+    }
+
+    fn apply_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
+        let grid = terminal_size_to_grid_px(size);
+        let pty_size = PtySize {
+            cols: size.cols,
+            rows: size.rows,
+            pixel_width: size.pixel_width,
+            pixel_height: size.pixel_height,
+        };
+        pty_size.validate()?;
+        self.vt.resize(grid)?;
+        self.pty_writer.resize(pty_size)?;
+        self.size = size;
+        self.has_vt_dirty = true;
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+        Ok(())
+    }
+
+    fn extract_dirty_into_subscribers(&mut self) {
+        if !self.has_vt_dirty {
+            return;
+        }
+        match self.vt.render_delta() {
+            Ok(delta) => {
+                self.has_vt_dirty = false;
+                self.last_frame_meta.update_from(&delta);
+                if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed {
+                    for sub in self.subscribers.values_mut() {
+                        sub.merge_delta(&delta);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT render_delta error");
+            }
+        }
+    }
+
+    fn flush_render_deltas(&mut self) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+
+        self.extract_dirty_into_subscribers();
+
+        let mut closed_clients = Vec::new();
+        for (&client_id, sub) in &mut self.subscribers {
+            if sub.in_flight || !sub.dirty {
+                continue;
+            }
+
+            let dirty_rows_vec: Vec<DirtyRow> = sub.pending_rows.values().cloned().collect();
+            let kitty = sub.pending_kitty.clone().unwrap_or_default();
+            let dirty_kind = if sub.pending_full {
+                RenderDirtyKind::Full
+            } else if !dirty_rows_vec.is_empty() {
+                RenderDirtyKind::Partial
+            } else {
+                RenderDirtyKind::Clean
+            };
+
+            let frame_delta = RenderFrameDelta {
+                cols: self.last_frame_meta.cols,
+                rows: self.last_frame_meta.rows,
+                dirty: dirty_kind,
+                synchronized_output: self.last_frame_meta.synchronized_output,
+                active_screen_alt: self.last_frame_meta.active_screen_alt,
+                cursor: self.last_frame_meta.cursor,
+                colors: self.last_frame_meta.colors,
+                dirty_rows: dirty_rows_vec,
+                kitty,
+            };
+
+            let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
+                tracing::warn!(pane_id = %self.pane_id, "failed to encode RenderFrameDelta");
+                continue;
+            };
+
+            let row_indices: Vec<u16> = frame_delta
+                .dirty_rows
+                .iter()
+                .filter_map(|r| u16::try_from(r.viewport_y).ok())
+                .collect();
+
+            self.frame_seq = self.frame_seq.saturating_add(1);
+            let seq = self.frame_seq;
+            let payload = RenderDeltaPayload {
+                pane_id: self.pane_id,
+                seq,
+                dirty_rows: row_indices,
+                encoded_cells,
+                cursor_col: frame_delta.cursor.pos.map_or(0, |p| p.col),
+                cursor_row: frame_delta.cursor.pos.map_or(0, |p| p.row),
+                cursor_visible: frame_delta.cursor.visible,
+            };
+
+            match sub
+                .outbound
+                .try_send_message(0, DaemonMessage::RenderDelta(payload))
+            {
+                Ok(OutboundStatus::Sent) => {
+                    sub.in_flight = true;
+                    sub.dirty = false;
+                    sub.pending_full = false;
+                    sub.pending_rows.clear();
+                    sub.pending_kitty = None;
+                }
+                Ok(OutboundStatus::Full) => {
+                    // Stalled client: leave pending rows intact and never block the pane actor.
+                    tracing::debug!(
+                        pane_id = %self.pane_id,
+                        client_id,
+                        "client outbound render channel full; coalescing delta"
+                    );
+                }
+                Ok(OutboundStatus::Closed) => {
+                    closed_clients.push(client_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        pane_id = %self.pane_id,
+                        client_id,
+                        error = %err,
+                        "failed to frame RenderDelta for client"
+                    );
+                }
+            }
+        }
+
+        if !closed_clients.is_empty() {
+            for cid in closed_clients {
+                self.subscribers.remove(&cid);
+            }
+            if self.subscribers.is_empty() {
+                self.sync_hold_deadline = None;
+                self.compress_scrollback();
+                self.compressed_since_activity = true;
+            }
+        }
+    }
+
+    fn broadcast_control_or_event(&mut self, msg: DaemonMessage) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let mut closed_clients = Vec::new();
+        for (&client_id, sub) in &self.subscribers {
+            match sub.outbound.try_send_message(0, msg.clone()) {
+                Ok(OutboundStatus::Closed) => closed_clients.push(client_id),
+                Ok(OutboundStatus::Sent | OutboundStatus::Full) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        pane_id = %self.pane_id,
+                        client_id,
+                        error = %err,
+                        "failed to encode broadcast event"
+                    );
+                }
+            }
+        }
+        if !closed_clients.is_empty() {
+            for cid in closed_clients {
+                self.subscribers.remove(&cid);
+            }
+            if self.subscribers.is_empty() {
+                self.sync_hold_deadline = None;
+                self.compress_scrollback();
+                self.compressed_since_activity = true;
+            }
+        }
+    }
+
+    fn compress_scrollback(&mut self) {
+        if let Err(err) = self.vt.compress(CompressionMode::Full) {
+            tracing::debug!(
+                pane_id = %self.pane_id,
+                error = %err,
+                "scrollback compression skipped or failed"
+            );
+        }
+    }
+
+    async fn handle_natural_eof(&mut self) {
+        // Flush any remaining rendered output to attached clients before reporting exit.
+        self.sync_hold_deadline = None;
+        self.flush_render_deltas();
+        let _ = self.close_and_reap(false).await;
+    }
+
+    async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
+        self.input_tx.take();
+
+        let pty = Arc::clone(&self.pty);
+        let grace = Duration::from_millis(if force {
+            FORCE_CLOSE_GRACE_MS
+        } else {
+            self.pty_grace_period_ms
+        });
+        let exit_status = tokio::task::spawn_blocking(move || pty.close_with_grace(grace))
+            .await
+            .map_err(|_| DaemonError::InternalClosed)??;
+
+        if let Some(handle) = self.bridge_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+
+        let exit_code = exit_status.code.and_then(|c| i32::try_from(c).ok());
+        self.last_exit_code = exit_code;
+        self.status = PaneStatus::Exited {
+            code: exit_code.unwrap_or(-1),
+        };
+
+        let now = now_unix_ms();
+        self.store.update_pane_status(
+            self.pane_id.to_string(),
+            StorePaneStatus::Exited,
+            exit_code,
+            now,
+            Some(now),
+        );
+
+        self.broadcast_control_or_event(DaemonMessage::PaneStatusUpdate(self.status_update()));
+        self.broadcast_control_or_event(DaemonMessage::PaneClosed {
+            pane_id: self.pane_id,
+            exit_code,
+        });
+
+        Ok(exit_code)
+    }
+
+    fn persist_pane_metadata(&self) {
+        let now = now_unix_ms();
+        self.store.upsert_pane(StorePane {
+            id: self.pane_id.to_string(),
+            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
+            title: self.title.clone().unwrap_or_default(),
+            cwd: self.cwd.clone().unwrap_or_default(),
+            shell: self.shell_label.clone(),
+            status: protocol_to_store_status(self.status),
+            exit_code: self.last_exit_code,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: now,
+            closed_at_ms: matches!(self.status, PaneStatus::Exited { .. }).then_some(now),
+        });
+    }
+
+    fn summary(&self) -> PaneSummary {
+        PaneSummary {
+            pane_id: self.pane_id,
+            status: self.status,
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            size: self.size,
+        }
+    }
+
+    fn status_update(&self) -> PaneStatusUpdate {
+        PaneStatusUpdate {
+            pane_id: self.pane_id,
+            status: self.status,
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            last_exit_code: self.last_exit_code,
+        }
+    }
+}
+
+/// Mutable pane metadata updated while draining [`VtEffect`]s.
+#[derive(Debug)]
+pub struct PaneEffectState<'a> {
+    pub title: &'a mut Option<String>,
+    pub cwd: &'a mut Option<String>,
+    pub status: &'a mut PaneStatus,
+    pub last_exit_code: &'a mut Option<i32>,
+}
+
+/// Side effects produced by [`process_vt_effects_to_store`] for the owning actor to dispatch.
+#[derive(Debug, Default)]
+pub struct VtEffectOutcome {
+    pub write_pty_replies: Vec<Vec<u8>>,
+    pub hook_notices: Vec<HookEventNotice>,
+    pub metadata_changed: bool,
+}
+
+/// Processes drained [`VtEffect`]s from a pane, applying secret redaction and persisting
+/// OSC 133 command blocks and OSC 9/777 desktop notifications into [`StoreHandle`].
+pub fn process_vt_effects_to_store(
+    pane_id: PaneId,
+    effects: &[VtEffect],
+    redactor: &Redactor,
+    store: &StoreHandle,
+    state: &mut PaneEffectState<'_>,
+) -> VtEffectOutcome {
+    let mut outcome = VtEffectOutcome::default();
+    let pane_id_str = pane_id.to_string();
+
+    for effect in effects {
+        match effect {
+            VtEffect::WritePty(bytes) => {
+                outcome.write_pty_replies.push(bytes.clone());
+            }
+            VtEffect::TitleChanged(raw_title) => {
+                let redacted = redactor.redact(raw_title).into_owned();
+                if state.title.as_deref() != Some(redacted.as_str()) {
+                    *state.title = Some(redacted);
+                    outcome.metadata_changed = true;
+                }
+            }
+            VtEffect::PwdChanged(raw_pwd) => {
+                let normalized = normalize_osc7_pwd(raw_pwd);
+                let redacted = redactor.redact(&normalized).into_owned();
+                if state.cwd.as_deref() != Some(redacted.as_str()) {
+                    *state.cwd = Some(redacted);
+                    outcome.metadata_changed = true;
+                }
+            }
+            VtEffect::DesktopNotification { title, body } => {
+                let source = if title.is_empty() { "osc9" } else { "osc777" }.to_owned();
+                let now = now_unix_ms();
+                let title_redacted = redactor.redact(title).into_owned();
+                let body_redacted = redactor.redact(body).into_owned();
+                store.insert_notification(NewNotification {
+                    pane_id: Some(pane_id_str.clone()),
+                    source: source.clone(),
+                    severity: NotificationSeverity::Info,
+                    title: title_redacted.clone(),
+                    body: body_redacted.clone(),
+                    created_at_ms: now,
+                });
+                let detail = if title_redacted.is_empty() {
+                    body_redacted
+                } else {
+                    format!("{title_redacted}: {body_redacted}")
+                };
+                outcome.hook_notices.push(HookEventNotice {
+                    pane_id,
+                    hook_name: source,
+                    detail,
+                    timestamp_ms: u64::try_from(now).unwrap_or(0),
+                });
+            }
+            VtEffect::SemanticPrompt {
+                kind,
+                exit_code,
+                command,
+                ..
+            } => {
+                let now = now_unix_ms();
+                let cwd = state.cwd.clone().unwrap_or_default();
+                match kind {
+                    SemanticEventKind::PromptStart | SemanticEventKind::InputStart => {
+                        if !matches!(*state.status, PaneStatus::Idle | PaneStatus::Exited { .. }) {
+                            *state.status = PaneStatus::Idle;
+                            outcome.metadata_changed = true;
+                        }
+                    }
+                    SemanticEventKind::OutputStart => {
+                        let cmd = command
+                            .as_deref()
+                            .map(|c| redactor.redact(c).into_owned())
+                            .unwrap_or_default();
+                        store.start_command_block(pane_id_str.clone(), cmd, cwd, now);
+                        if !matches!(
+                            *state.status,
+                            PaneStatus::Working | PaneStatus::Exited { .. }
+                        ) {
+                            *state.status = PaneStatus::Working;
+                            outcome.metadata_changed = true;
+                        }
+                    }
+                    SemanticEventKind::CommandEnd => {
+                        store.finish_command_block(pane_id_str.clone(), cwd, *exit_code, now);
+                        if *state.last_exit_code != *exit_code {
+                            *state.last_exit_code = *exit_code;
+                            outcome.metadata_changed = true;
+                        }
+                        if !matches!(*state.status, PaneStatus::Idle | PaneStatus::Exited { .. }) {
+                            *state.status = PaneStatus::Idle;
+                            outcome.metadata_changed = true;
+                        }
+                    }
+                }
+            }
+            VtEffect::ProgramStatus {
+                state: prog_state, ..
+            } => {
+                let mapped = match prog_state {
+                    ProgramStatusState::Working => PaneStatus::Working,
+                    ProgramStatusState::Blocked | ProgramStatusState::Error => PaneStatus::NeedsYou,
+                    ProgramStatusState::Idle
+                    | ProgramStatusState::Done
+                    | ProgramStatusState::Clear => PaneStatus::Idle,
+                };
+                if !matches!(*state.status, PaneStatus::Exited { .. }) && *state.status != mapped {
+                    *state.status = mapped;
+                    outcome.metadata_changed = true;
+                }
+            }
+            VtEffect::Bell => {
+                let now = now_unix_ms();
+                outcome.hook_notices.push(HookEventNotice {
+                    pane_id,
+                    hook_name: "bell".to_owned(),
+                    detail: String::new(),
+                    timestamp_ms: u64::try_from(now).unwrap_or(0),
+                });
+            }
+            VtEffect::ProgressReport { .. }
+            | VtEffect::RenderHold { .. }
+            | VtEffect::ClipboardWrite { .. }
+            | VtEffect::ResizeWindowRequest { .. }
+            | VtEffect::Reset => {}
+        }
+    }
+
+    outcome
+}
+
+fn protocol_to_store_status(status: PaneStatus) -> StorePaneStatus {
+    match status {
+        PaneStatus::Working => StorePaneStatus::Working,
+        PaneStatus::NeedsYou => StorePaneStatus::NeedsYou,
+        PaneStatus::Idle => StorePaneStatus::Idle,
+        PaneStatus::Stuck => StorePaneStatus::Stuck,
+        PaneStatus::Exited { .. } => StorePaneStatus::Exited,
+    }
+}
+
+fn normalize_terminal_size(size: TerminalSize) -> TerminalSize {
+    TerminalSize {
+        cols: if size.cols == 0 { 80 } else { size.cols },
+        rows: if size.rows == 0 { 24 } else { size.rows },
+        pixel_width: size.pixel_width,
+        pixel_height: size.pixel_height,
+    }
+}
+
+fn terminal_size_to_grid_px(size: TerminalSize) -> GridSizePx {
+    let cols = size.cols.max(1);
+    let rows = size.rows.max(1);
+    let cell_width_px = if size.pixel_width > 0 {
+        (u32::from(size.pixel_width) / u32::from(cols)).max(1)
+    } else {
+        10
+    };
+    let cell_height_px = if size.pixel_height > 0 {
+        (u32::from(size.pixel_height) / u32::from(rows)).max(1)
+    } else {
+        20
+    };
+    GridSizePx::new(size.cols, size.rows, cell_width_px, cell_height_px)
+}
+
+fn normalize_osc7_pwd(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(without_scheme) = trimmed.strip_prefix("file://") else {
+        return trimmed.to_owned();
+    };
+    let Some(slash_idx) = without_scheme.find('/') else {
+        return trimmed.to_owned();
+    };
+    percent_decode_utf8(&without_scheme[slash_idx..])
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}

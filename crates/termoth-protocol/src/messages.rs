@@ -209,6 +209,24 @@ pub enum ClientMessage {
         expected_payload_sha256: [u8; 32],
         decision: ApprovalDecision,
     },
+    /// Liveness and protocol version probe.
+    Ping,
+    /// Query summaries of all live daemon-managed panes.
+    ListPanes,
+    /// Request graceful daemon shutdown (closing all panes via Drain-on-Close).
+    Shutdown,
+    /// Spawn a pane with an optional initial title (additive over [`Self::SpawnPane`]).
+    SpawnPaneWithTitle {
+        request: SpawnPaneRequest,
+        title: Option<String>,
+    },
+    /// Update a pane's display title (redacted by the daemon before broadcast or persistence).
+    SetPaneTitle {
+        pane_id: PaneId,
+        title: String,
+    },
+    /// Forward an external or shell-integration hook event into a pane timeline.
+    EmitHookEvent(HookEventNotice),
 }
 
 impl fmt::Debug for ClientMessage {
@@ -259,6 +277,20 @@ impl fmt::Debug for ClientMessage {
                 .field("expected_payload_sha256", expected_payload_sha256)
                 .field("decision", decision)
                 .finish(),
+            Self::Ping => f.write_str("Ping"),
+            Self::ListPanes => f.write_str("ListPanes"),
+            Self::Shutdown => f.write_str("Shutdown"),
+            Self::SpawnPaneWithTitle { request, title } => f
+                .debug_struct("SpawnPaneWithTitle")
+                .field("request", request)
+                .field("title_len", &title.as_ref().map(String::len))
+                .finish(),
+            Self::SetPaneTitle { pane_id, title } => f
+                .debug_struct("SetPaneTitle")
+                .field("pane_id", pane_id)
+                .field("title_len", &title.len())
+                .finish(),
+            Self::EmitHookEvent(notice) => f.debug_tuple("EmitHookEvent").field(notice).finish(),
         }
     }
 }
@@ -268,14 +300,19 @@ impl ClientMessage {
     pub const fn default_lane(&self) -> Lane {
         match self {
             Self::FrameAck { .. } => Lane::RenderDelta,
-            Self::ResolveApproval { .. } => Lane::EventsHooks,
+            Self::ResolveApproval { .. } | Self::EmitHookEvent(_) => Lane::EventsHooks,
             Self::SpawnPane(_)
+            | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }
             | Self::DetachPane { .. }
             | Self::ResizePane { .. }
             | Self::ClosePane { .. }
             | Self::InputBytes { .. }
-            | Self::KeyEvent { .. } => Lane::ControlInput,
+            | Self::KeyEvent { .. }
+            | Self::Ping
+            | Self::ListPanes
+            | Self::Shutdown
+            | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
 }
@@ -311,6 +348,24 @@ pub enum DaemonMessage {
         code: String,
         message: String,
     },
+    /// Reply to [`ClientMessage::Ping`].
+    Pong {
+        proto_major: u16,
+        proto_minor: u16,
+    },
+    /// Reply to [`ClientMessage::ListPanes`].
+    PaneList {
+        panes: Vec<PaneSummary>,
+    },
+    /// Generic success acknowledgment for control commands (`InputBytes`, `ResizePane`, etc.).
+    Ack,
+    /// Serialized `KeyModeState` update so attached clients can keep 0-RTT key encoders in sync.
+    KeyModeChanged {
+        pane_id: PaneId,
+        encoded_key_mode: Vec<u8>,
+    },
+    /// Acknowledgment emitted before the daemon begins graceful shutdown.
+    ShutdownAck,
 }
 
 impl DaemonMessage {
@@ -322,11 +377,16 @@ impl DaemonMessage {
             Self::PaneStatusUpdate(_)
             | Self::ApprovalRequest(_)
             | Self::ApprovalResolved { .. }
-            | Self::HookEventNotice(_) => Lane::EventsHooks,
+            | Self::HookEventNotice(_)
+            | Self::KeyModeChanged { .. } => Lane::EventsHooks,
             Self::PaneSpawned { .. }
             | Self::PaneDetached { .. }
             | Self::PaneClosed { .. }
-            | Self::Error { .. } => Lane::ControlInput,
+            | Self::Error { .. }
+            | Self::Pong { .. }
+            | Self::PaneList { .. }
+            | Self::Ack
+            | Self::ShutdownAck => Lane::ControlInput,
         }
     }
 }
@@ -358,6 +418,7 @@ pub enum CtlRequest {
         decision: ApprovalDecision,
     },
     EmitHookEvent(HookEventNotice),
+    Shutdown,
 }
 
 impl fmt::Debug for CtlRequest {
@@ -392,6 +453,7 @@ impl fmt::Debug for CtlRequest {
                 .field("decision", decision)
                 .finish(),
             Self::EmitHookEvent(notice) => f.debug_tuple("EmitHookEvent").field(notice).finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
         }
     }
 }
