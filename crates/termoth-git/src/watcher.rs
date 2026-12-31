@@ -601,17 +601,27 @@ impl RepoWatcher {
     fn find_registered_root(&self, target: &Path) -> Option<PathBuf> {
         let canonical_target = fs::canonicalize(target).ok();
         let registry = lock_unpoisoned(&self.registry);
+
+        if let Some(exact) = registry.iter().find(|item| {
+            item.worktree_root == target
+                || canonical_target
+                    .as_deref()
+                    .is_some_and(|canon| item.canonical_worktree_root.as_deref() == Some(canon))
+        }) {
+            return Some(exact.worktree_root.clone());
+        }
+
+        let canon = canonical_target.as_deref()?;
         registry
             .iter()
-            .find(|item| {
-                item.worktree_root == target
-                    || canonical_target.as_deref().is_some_and(|canon| {
-                        item.canonical_worktree_root
-                            .as_deref()
-                            .is_some_and(|root| canon == root || canon.starts_with(root))
-                    })
+            .filter_map(|item| {
+                let root = item.canonical_worktree_root.as_deref()?;
+                canon
+                    .starts_with(root)
+                    .then_some((item, root.as_os_str().len()))
             })
-            .map(|item| item.worktree_root.clone())
+            .max_by_key(|&(_, len)| len)
+            .map(|(item, _)| item.worktree_root.clone())
     }
 }
 

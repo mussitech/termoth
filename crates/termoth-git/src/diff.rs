@@ -604,7 +604,7 @@ fn read_contained_worktree_file(
             return Ok(WorktreeFile::SkippedUnsafeOrNonFile);
         }
 
-        let file = match File::open(&canonical_target) {
+        let file = match open_worktree_file(&canonical_target) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(WorktreeFile::Removed),
             Err(err) => return Err(err),
@@ -639,6 +639,23 @@ fn read_contained_worktree_file(
 }
 
 #[cfg(windows)]
+fn open_worktree_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Prevent following a symlink or junction swapped into place after `canonicalize`,
+    // so `file.metadata()` exposes `FILE_ATTRIBUTE_REPARSE_POINT` and is rejected.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_worktree_file(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(windows)]
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -662,6 +679,9 @@ fn same_file_identity(lstat_meta: &fs::Metadata, fstat_meta: &fs::Metadata) -> b
 
 #[cfg(not(unix))]
 fn same_file_identity(_lstat_meta: &fs::Metadata, _fstat_meta: &fs::Metadata) -> bool {
+    // On Windows, `open_worktree_file` opens with `FILE_FLAG_OPEN_REPARSE_POINT` so any
+    // symlink/junction swapped in after `canonicalize` surfaces `FILE_ATTRIBUTE_REPARSE_POINT`
+    // on `opened_meta` and is rejected by `is_symlink_or_reparse`.
     true
 }
 
@@ -677,9 +697,10 @@ fn redact_bytes(raw: &[u8], redactor: &Redactor) -> Vec<u8> {
     redactor.redact(text.as_ref()).into_owned().into_bytes()
 }
 
-/// Redacts secrets (when enabled) and escapes all control characters (`\r`, `\n`, `\t`,
-/// ASCII C0/DEL, C1 controls such as `\x1b`/`\u{9b}`, and Unicode line separators) so
-/// filenames cannot inject fake diff headers or terminal escape sequences.
+/// Redacts secrets (when enabled) and escapes control characters (`\r`, `\n`, `\t`,
+/// ASCII C0/DEL, C1 controls such as `\x1b`/`\u{9b}`), Unicode line separators, and
+/// Unicode Bidi override/isolate/mark characters so filenames cannot inject fake diff
+/// headers, terminal escape sequences, or Trojan-Source visual spoofing.
 fn format_display_path(raw: &str, redactor: Option<&Redactor>) -> String {
     match redactor {
         Some(redactor) => {
@@ -704,7 +725,13 @@ fn escape_control_chars(input: &str) -> String {
             c if c.is_control() => {
                 let _ = write!(&mut out, "\\x{:02x}", c as u32);
             }
-            '\u{2028}' | '\u{2029}' => {
+            '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}' => {
                 let _ = write!(&mut out, "\\u{{{:04x}}}", ch as u32);
             }
             _ => out.push(ch),

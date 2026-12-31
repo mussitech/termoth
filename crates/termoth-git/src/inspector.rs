@@ -81,11 +81,19 @@ fn untrusted_repo_config_filter(meta: &gix::config::file::Metadata) -> bool {
     )
 }
 
-/// Builds isolated, reduced-trust `gix` open options so malicious `.git/config` files
-/// cannot execute external commands (`filter.*`, `diff.*.external`, `diff.*.textconv`,
-/// `core.fsmonitor`), load arbitrary includes (`include.path`), or redirect paths.
-fn safe_open_options() -> gix::open::Options {
+/// Builds the hardened base `gix` open options: isolated permissions (explicitly
+/// disabling `include` / `includeIf` config includes), reduced trust, repository-local
+/// config section filtering, and explicit overrides for external-command/redirect keys.
+fn build_hardened_open_options() -> gix::open::Options {
+    let permissions = gix::open::Permissions {
+        config: gix::open::permissions::Config {
+            includes: false,
+            ..gix::open::permissions::Config::isolated()
+        },
+        ..gix::open::Permissions::isolated()
+    };
     gix::open::Options::isolated()
+        .permissions(permissions)
         .with_enforced_trust(gix::sec::Trust::Reduced)
         .filter_config_section(untrusted_repo_config_filter)
         .config_overrides([
@@ -94,12 +102,17 @@ fn safe_open_options() -> gix::open::Options {
             "core.fsmonitor=false",
             "diff.external=",
         ])
-        .configure_related_repository(|_related, opts| {
-            Ok(ControlFlow::Continue(
-                opts.with_enforced_trust(gix::sec::Trust::Reduced)
-                    .filter_config_section(untrusted_repo_config_filter),
-            ))
-        })
+}
+
+/// Builds isolated, reduced-trust `gix` open options so malicious `.git/config` files
+/// cannot execute external commands (`filter.*`, `diff.*.external`, `diff.*.textconv`,
+/// `core.fsmonitor`), load arbitrary includes (`include.path` / `includeIf.*`), or
+/// redirect paths — including when opening related repositories (main repo, linked
+/// worktrees, or submodules).
+fn safe_open_options() -> gix::open::Options {
+    build_hardened_open_options().configure_related_repository(|_related, _opts| {
+        Ok(ControlFlow::Continue(build_hardened_open_options()))
+    })
 }
 
 pub(crate) fn discover_repo(path: &Path) -> Result<gix::Repository, GitError> {
@@ -155,12 +168,19 @@ fn validate_worktree_containment(
     });
 
     let canon_expected = match expected_workdir.as_deref() {
-        Some(expected) => Some(
-            fs::canonicalize(expected).map_err(|err| GitError::Repository {
+        Some(expected) => {
+            let canon = fs::canonicalize(expected).map_err(|err| GitError::Repository {
                 context: "validate_worktree_containment",
                 detail: format!("failed to canonicalize discovered repository root: {err}"),
-            })?,
-        ),
+            })?;
+            if canon.parent().is_none() {
+                return Err(GitError::Repository {
+                    context: "validate_worktree_containment",
+                    detail: "repository root resolved to filesystem root".to_owned(),
+                });
+            }
+            Some(canon)
+        }
         None => None,
     };
 
@@ -280,16 +300,7 @@ fn resolve_roots_and_kind(
             context: "main_repo",
             detail: err.to_string(),
         })?;
-        let expected_main = main_repo.workdir().and_then(|wt| fs::canonicalize(wt).ok());
-        if let Some(canon_main) = expected_main.as_deref()
-            && canon_main.parent().is_none()
-        {
-            return Err(GitError::Repository {
-                context: "validate_worktree_containment",
-                detail: "main repository working tree resolved to filesystem root".to_owned(),
-            });
-        }
-        validate_configured_core_worktree(&main_repo, expected_main.as_deref())?;
+        validate_worktree_containment(&main_repo, main_repo.git_dir(), None)?;
 
         let repo_root = main_repo
             .workdir()
