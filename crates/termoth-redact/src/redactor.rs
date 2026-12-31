@@ -1020,14 +1020,28 @@ impl Redactor {
         )
     }
 
-    /// Like [`Self::redact_and_sanitize`], stripping ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences
-    /// and disallowed invisible/BiDi/control characters in linear time while preserving the exact
+    /// Multiline document redactor that strips ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences and
+    /// disallowed invisible/BiDi/control characters in linear time while preserving the exact
     /// count and positions of literal `\n` bytes across both unredacted and redacted spans.
     ///
-    /// Synthetic line separators (bare `\r`, `U+0085`, `U+2028`, `U+2029`) are normalized to `\n`
-    /// inside a non-mutating scan view so multiline secrets split across them are still caught,
-    /// but they are stripped rather than emitted as extra `\n` bytes in the final output so
-    /// caller 1-based line numbers remain exact.
+    /// # Architectural boundary
+    /// - [`Self::redact_and_sanitize`] is the **single-field** redactor (used by `termoth-store`,
+    ///   `termoth-timeline`, `termoth-daemon`, `termoth-hook`, `mthop`, JSONL transcripts, and
+    ///   single-line fields); its collapsed pass strips ALL controls including literal `\n` and
+    ///   `\t` so secrets split across `\n` (such as `AKIA0123\n456789ABCDEF`) are caught on every
+    ///   field.
+    /// - `redact_and_sanitize_preserving_lf` is the **multiline document** redactor (used before
+    ///   `.lines()` on whole Markdown documents such as work-state and decisions files):
+    ///   - Runs `raw`, `lf_clean`, `boundary` (word-boundary recovery across stripped controls),
+    ///     and synthetic-newline `nl` passes so full-document multiline PEM blocks spanning `\n`,
+    ///     `\r\n`, bare `\r`, `U+0085`, `U+2028`, and `U+2029` are always redacted while stripping
+    ///     synthetic line separators rather than emitting extra `\n` bytes so caller 1-based line
+    ///     numbers remain exact.
+    ///   - Runs an **intra-line collapsed pass** (`build_collapsed_view(&lf_clean, true)`) that
+    ///     strips all ANSI escapes, BiDi/invisible format characters, C0/C1 controls, and `\t`
+    ///     while **intentionally preserving literal `\n` as a document line boundary** so adjacent
+    ///     Markdown lines (lists, tables, headings, code fences) are never glued together and
+    ///     repeated passes remain strictly linear and idempotent.
     #[must_use]
     pub fn redact_and_sanitize_preserving_lf<'a>(&self, raw: &'a str) -> Cow<'a, str> {
         if raw.is_empty() {
@@ -1113,17 +1127,16 @@ impl Redactor {
             None => Vec::new(),
         };
 
-        let has_lf = lf_clean.contains('\n');
-        let base_findings = report_raw.findings.len()
+        let total_findings = report_raw.findings.len()
             + report_lf.len()
             + report_intra_collapsed.len()
             + report_nl.len()
             + report_boundary.len();
-        if base_findings == 0 && !has_lf {
+        if total_findings == 0 {
             return lf_clean;
         }
 
-        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(base_findings);
+        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
 
         if !report_raw.findings.is_empty() {
             if has_lf_clean {
@@ -1172,19 +1185,11 @@ impl Redactor {
             &mut intervals,
         );
 
-        let mut merged = merge_intervals(intervals);
-        if has_lf {
-            let accepted_cross_lf =
-                collect_cross_lf_collapsed_findings(self, &lf_clean, &merged, 5);
-            if !accepted_cross_lf.is_empty() {
-                merged.extend(accepted_cross_lf);
-                merged = merge_intervals(merged);
-            }
-        }
-
-        if merged.is_empty() {
+        if intervals.is_empty() {
             return lf_clean;
         }
+
+        let merged = merge_intervals(intervals);
 
         let mut out = String::with_capacity(lf_clean.len());
         let mut cursor = 0usize;
@@ -1782,178 +1787,6 @@ fn push_collapsed_findings(
     );
 }
 
-fn is_standalone_marker_terminator(byte: u8) -> bool {
-    matches!(
-        byte,
-        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b',' | b';' | b'|'
-    )
-}
-
-fn collect_handled_lf_spans(
-    lf_clean: &str,
-    existing_disjoint: &[(usize, usize, u8, String)],
-) -> Vec<(usize, usize)> {
-    const MARKER_PREFIX: &str = "[REDACTED:";
-
-    let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(existing_disjoint.len());
-    for &(start, end, _, _) in existing_disjoint {
-        raw_spans.push((start, end));
-    }
-
-    let bytes = lf_clean.as_bytes();
-    let mut cursor = 0usize;
-    let mut next_close: Option<usize> = None;
-    while let Some(rest) = lf_clean.get(cursor..) {
-        let Some(rel_start) = rest.find(MARKER_PREFIX) else {
-            break;
-        };
-        let start = cursor + rel_start;
-        let search_from = start + MARKER_PREFIX.len();
-        if next_close.is_none_or(|close| close < search_from) {
-            next_close = lf_clean
-                .get(search_from..)
-                .and_then(|tail| tail.find(']').map(|rel| search_from + rel));
-        }
-        let Some(close_idx) = next_close else {
-            break;
-        };
-        let end = close_idx + 1;
-        if let Some(candidate) = lf_clean.get(start..end)
-            && is_redaction_marker(candidate)
-            && bytes
-                .get(end)
-                .copied()
-                .is_none_or(is_standalone_marker_terminator)
-        {
-            raw_spans.push((start, end));
-            cursor = end;
-        } else {
-            cursor = search_from;
-        }
-    }
-
-    if raw_spans.is_empty() {
-        return raw_spans;
-    }
-
-    raw_spans.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
-    let max_lf = lf_clean.len();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
-    for (start, end) in raw_spans {
-        let s = lf_clean.floor_char_boundary(start.min(max_lf));
-        let e = lf_clean.ceil_char_boundary(end.min(max_lf));
-        if s >= e {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-
-    merged
-}
-
-fn is_short_unquoted_env_markdown_gluing(
-    lf_clean: &str,
-    start: usize,
-    end: usize,
-    kind: &str,
-) -> bool {
-    if kind != "env_secret" {
-        return false;
-    }
-    let bytes = lf_clean.as_bytes();
-    let mut prev_idx = start;
-    while prev_idx > 0
-        && bytes
-            .get(prev_idx - 1)
-            .is_some_and(|&b| matches!(b, b'\n' | b'\t' | b' '))
-    {
-        prev_idx -= 1;
-    }
-    if prev_idx > 0
-        && bytes
-            .get(prev_idx - 1)
-            .is_some_and(|&b| matches!(b, b'"' | b'\''))
-    {
-        return false;
-    }
-    let Some(span) = lf_clean.get(start..end) else {
-        return false;
-    };
-    let Some((pre_lf, post_lf)) = span.split_once('\n') else {
-        return false;
-    };
-    pre_lf.len() < 4
-        && !post_lf.is_empty()
-        && post_lf
-            .chars()
-            .all(|ch| ch.is_whitespace() || matches!(ch, '-' | '|' | '#' | '`'))
-}
-
-fn collect_cross_lf_collapsed_findings(
-    redactor: &Redactor,
-    lf_clean: &str,
-    existing_disjoint: &[(usize, usize, u8, String)],
-    priority: u8,
-) -> Vec<(usize, usize, u8, String)> {
-    let handled_spans = collect_handled_lf_spans(lf_clean, existing_disjoint);
-    let mut accepted = Vec::new();
-    let mut chunk_start = 0usize;
-
-    let mut scan_chunk = |c_start: usize, c_end: usize| {
-        let Some(chunk) = lf_clean.get(c_start..c_end) else {
-            return;
-        };
-        if !chunk.contains('\n') {
-            return;
-        }
-        let chunk_collapsed = build_collapsed_view(chunk, false);
-        if chunk_collapsed.is_empty() {
-            return;
-        }
-        let findings = redactor
-            .redact_collapsed_with_report(&chunk_collapsed)
-            .findings;
-        if findings.is_empty() {
-            return;
-        }
-        map_collapsed_findings(
-            chunk,
-            chunk_collapsed.len(),
-            false,
-            findings,
-            |rel_start, rel_end, kind| {
-                let start = c_start + rel_start;
-                let end = c_start + rel_end;
-                if start >= end
-                    || end > c_end
-                    || is_short_unquoted_env_markdown_gluing(lf_clean, start, end, &kind)
-                {
-                    return;
-                }
-                accepted.push((start, end, priority, kind));
-            },
-        );
-    };
-
-    for (h_start, h_end) in handled_spans {
-        if chunk_start < h_start {
-            scan_chunk(chunk_start, h_start);
-        }
-        chunk_start = chunk_start.max(h_end);
-    }
-    if chunk_start < lf_clean.len() {
-        scan_chunk(chunk_start, lf_clean.len());
-    }
-
-    accepted
-}
-
 fn push_mapped_findings(
     source: &str,
     pre_cleaned: &str,
@@ -2347,6 +2180,20 @@ mod tests {
             assert!(!out.chars().any(is_unsafe_invisible_or_control));
         }
 
+        // Single-field `redact_and_sanitize` collapses ALL controls including literal `\n` and
+        // `\t`, so cross-`\n` split secrets are always redacted.
+        let lf_secret = format!("{aws_left}\n{aws_right}");
+        let lf_expected = format!(
+            "key=[REDACTED:aws_key:{}]",
+            sha256_prefix4(lf_secret.as_bytes())
+        );
+        for single_line in [true, false] {
+            let out = redactor.redact_and_sanitize(&format!("key={lf_secret}"), single_line, 1024);
+            assert_eq!(out, lf_expected, "single_line={single_line}");
+            assert!(!out.contains(&aws_left));
+            assert!(!out.contains(aws_right));
+        }
+
         // Line normalization (including NEL U+0085) and C1/BiDi stripping on clean text.
         let dirty = "a\x1b[31mb\u{009B}1mc\u{202E}d\r\ne\u{2028}f\u{2029}g\u{0085}h\u{200B}i";
         assert_eq!(
@@ -2358,8 +2205,9 @@ mod tests {
             "abcd e f g hi"
         );
 
-        // `redact_and_sanitize_preserving_lf` strips `\t`/`\n` in its collapsed pass while
-        // preserving exact literal `\n` counts across both unredacted and redacted spans.
+        // `redact_and_sanitize_preserving_lf` collapses intra-line `\t`, escapes, BiDi,
+        // invisibles, and synthetic line separators (`U+2028`, `U+0085`) while keeping exact
+        // literal `\n` counts across both unredacted and redacted spans.
         let tab_split = format!("{aws_left}\t{aws_right}");
         let tab_out = redactor.redact_and_sanitize_preserving_lf(&tab_split);
         assert_eq!(
@@ -2373,33 +2221,65 @@ mod tests {
         assert!(!tab_out.contains(aws_right));
         assert_eq!(tab_out.bytes().filter(|&b| b == b'\n').count(), 0);
 
-        let lf_secret = format!("{aws_left}\n{aws_right}");
-        let bare_lf_out = redactor.redact_and_sanitize_preserving_lf(&lf_secret);
-        assert_eq!(
-            bare_lf_out.as_ref(),
-            format!(
-                "[REDACTED:aws_key:{}]\n",
-                sha256_prefix4(lf_secret.as_bytes())
-            )
-        );
-        assert!(!bare_lf_out.contains(&aws_left));
-        assert!(!bare_lf_out.contains(aws_right));
-        assert_eq!(bare_lf_out.bytes().filter(|&b| b == b'\n').count(), 1);
+        for intra_payload in [
+            format!("{aws_left}\x1b[31m{aws_right}\x1b[0m"),
+            format!("{aws_left}\u{009B}31m{aws_right}\u{009B}0m"),
+            format!("{aws_left}\x1b]0;title\x07{aws_right}"),
+            format!("{aws_left}\u{202E}{aws_right}"),
+            format!("{aws_left}\u{200B}{aws_right}"),
+            format!("{aws_left}\u{2028}{aws_right}"),
+            format!("{aws_left}\u{0085}{aws_right}"),
+        ] {
+            let out = redactor.redact_and_sanitize_preserving_lf(&intra_payload);
+            assert_eq!(out.as_ref(), expected_tag, "input: {intra_payload:?}");
+            assert_eq!(out.bytes().filter(|&b| b == b'\n').count(), 0);
+        }
 
-        let lf_multiline = format!("line1\n{lf_secret}\nline4\n");
-        let lf_multiline_out = redactor.redact_and_sanitize_preserving_lf(&lf_multiline);
+        // Multiline PEM blocks across `\n`, `\r\n`, bare `\r`, `U+2028`, and `U+0085` redact
+        // cleanly while preserving exact literal `\n` counts.
+        let pem_hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
+        let pem_ftr = ["-----END EC PRIVATE ", "KEY-----"].concat();
+        let pem_l1 = "MIIEmultilinepemline1base6401234==";
+        let pem_l2 = "MIIEmultilinepemline2base6498765==";
+        let pem_block = format!("{pem_hdr}\n{pem_l1}\n{pem_l2}\n{pem_ftr}");
+        let pem_doc = format!("line1\n{pem_block}\nline6\n");
+        let pem_out = redactor.redact_and_sanitize_preserving_lf(&pem_doc);
         assert_eq!(
-            lf_multiline_out.as_ref(),
+            pem_out.as_ref(),
             format!(
-                "line1\n[REDACTED:aws_key:{}]\n\nline4\n",
-                sha256_prefix4(lf_secret.as_bytes())
+                "line1\n[REDACTED:pem_private_key:{}]\n\n\n\nline6\n",
+                sha256_prefix4(pem_block.as_bytes())
             )
         );
-        assert!(!lf_multiline_out.contains(&aws_left));
-        assert!(!lf_multiline_out.contains(aws_right));
         assert_eq!(
-            lf_multiline_out.bytes().filter(|&b| b == b'\n').count(),
-            lf_multiline.bytes().filter(|&b| b == b'\n').count()
+            pem_out.bytes().filter(|&b| b == b'\n').count(),
+            pem_doc.bytes().filter(|&b| b == b'\n').count()
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&pem_out)
+                .as_ref(),
+            pem_out.as_ref()
+        );
+
+        let synthetic_pem = format!("line1\n{pem_hdr}\r{pem_l1}\u{2028}{pem_l2}\u{0085}\nline3\n");
+        let synthetic_out = redactor.redact_and_sanitize_preserving_lf(&synthetic_pem);
+        assert_eq!(
+            synthetic_out.as_ref(),
+            format!(
+                "line1\n[REDACTED:pem_private_key:{}]\nline3\n",
+                sha256_prefix4(format!("{pem_hdr}{pem_l1}{pem_l2}").as_bytes())
+            )
+        );
+        assert_eq!(
+            synthetic_out.bytes().filter(|&b| b == b'\n').count(),
+            synthetic_pem.bytes().filter(|&b| b == b'\n').count()
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&synthetic_out)
+                .as_ref(),
+            synthetic_out.as_ref()
         );
 
         // Adversarial unterminated OSC flood completes in linear time O(n).
@@ -2438,7 +2318,8 @@ mod tests {
         let second = redactor.redact_and_sanitize_preserving_lf(&first);
         assert_eq!(second.as_ref(), first.as_ref());
 
-        // Short non-secret values must not glue onto following markdown punctuation across `\n`.
+        // Literal `\n` stays a document line boundary so short values never glue onto following
+        // Markdown tables, headings, lists, or code fences.
         let short_md = "API_KEY=abc\n| Q2 | A | B |\nTOKEN=x\n### Heading\nPASSWORD=no\n```";
         assert_eq!(
             redactor
@@ -2447,287 +2328,28 @@ mod tests {
             short_md
         );
 
-        // Genuine secrets split across `\n` inside markdown lines remain caught with `\n` intact.
-        let aws_left = ["AK", "IA0123"].concat();
-        let aws_right = "456789ABCDEF";
-        let split_secret = format!("{aws_left}\n{aws_right}");
-        let split_md = format!("- [ ] Rotate {split_secret} | A | B");
-        let split_out = redactor.redact_and_sanitize_preserving_lf(&split_md);
-        assert_eq!(
-            split_out.as_ref(),
-            format!(
-                "- [ ] Rotate [REDACTED:aws_key:{}]\n | A | B",
-                sha256_prefix4(split_secret.as_bytes())
-            )
-        );
-        assert_eq!(
-            split_out.bytes().filter(|&b| b == b'\n').count(),
-            split_md.bytes().filter(|&b| b == b'\n').count()
-        );
-
-        // Unvalidated `[REDACTED:` literals inside secrets must NOT bypass cross-LF redaction.
-        let spoof_db = "postgres://admin:super\n[REDACTED:Secret99@db.local/app";
-        let spoof_db_out = redactor.redact_and_sanitize_preserving_lf(spoof_db);
-        assert_eq!(
-            spoof_db_out.as_ref(),
-            format!(
-                "postgres://admin:[REDACTED:db_password:{}]\n@db.local/app",
-                sha256_prefix4(b"super\n[REDACTED:Secret99")
-            )
-        );
-        assert_eq!(
-            redactor
-                .redact_and_sanitize_preserving_lf(&spoof_db_out)
-                .as_ref(),
-            spoof_db_out.as_ref()
-        );
-
-        let spoof_env_unquoted = "API_KEY=ab\n[REDACTED:x]realSecret99";
-        let spoof_env_unquoted_out = redactor.redact_and_sanitize_preserving_lf(spoof_env_unquoted);
-        assert_eq!(
-            spoof_env_unquoted_out.as_ref(),
-            format!(
-                "API_KEY=[REDACTED:env_secret:{}]\n",
-                sha256_prefix4(b"ab\n[REDACTED:x]realSecret99")
-            )
-        );
-        assert_eq!(
-            redactor
-                .redact_and_sanitize_preserving_lf(&spoof_env_unquoted_out)
-                .as_ref(),
-            spoof_env_unquoted_out.as_ref()
-        );
-
-        let spoof_env_quoted = "API_KEY=\"ab\n[REDACTED:fake]realSecret99\"";
-        let spoof_env_quoted_out = redactor.redact_and_sanitize_preserving_lf(spoof_env_quoted);
-        assert_eq!(
-            spoof_env_quoted_out.as_ref(),
-            format!(
-                "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
-                sha256_prefix4(b"ab\n[REDACTED:fake]realSecret99")
-            )
-        );
-        assert_eq!(
-            redactor
-                .redact_and_sanitize_preserving_lf(&spoof_env_quoted_out)
-                .as_ref(),
-            spoof_env_quoted_out.as_ref()
-        );
-
-        // Already-matched secrets and valid redaction markers act as 1-to-1 barriers so a
-        // subsequent cross-LF secret is still redacted while valid markers stay intact.
-        let env_then_aws = format!("API_KEY=temp1234\n{split_secret}");
-        let env_then_aws_out = redactor.redact_and_sanitize_preserving_lf(&env_then_aws);
-        assert_eq!(
-            env_then_aws_out.as_ref(),
-            format!(
-                "API_KEY={expected_temp_tag}\n[REDACTED:aws_key:{}]\n",
-                sha256_prefix4(split_secret.as_bytes())
-            )
-        );
-        assert_eq!(
-            redactor
-                .redact_and_sanitize_preserving_lf(&env_then_aws_out)
-                .as_ref(),
-            env_then_aws_out.as_ref()
-        );
-
-        let marker_then_aws = format!("API_KEY=[REDACTED:env_secret:abcd]\n{split_secret}");
-        let marker_then_aws_out = redactor.redact_and_sanitize_preserving_lf(&marker_then_aws);
-        assert_eq!(
-            marker_then_aws_out.as_ref(),
-            format!(
-                "API_KEY=[REDACTED:env_secret:abcd]\n[REDACTED:aws_key:{}]\n",
-                sha256_prefix4(split_secret.as_bytes())
-            )
-        );
-        assert_eq!(
-            redactor
-                .redact_and_sanitize_preserving_lf(&marker_then_aws_out)
-                .as_ref(),
-            marker_then_aws_out.as_ref()
-        );
-
-        // Split prefixes, trailing-LF/punct quoted values, DB passwords with trailing dashes,
-        // glued marker spoofs, and multi-line secrets adjacent to handled spans/markers must all
-        // redact cleanly & idempotently without corrupting standalone markers.
-        let aws_full = format!("{aws_left}{aws_right}");
-        let quoted_env_then_aws = format!("API_KEY=\"mySecret99\n\"\n{aws_full}\"");
-        let single_quoted_env_then_aws = format!("API_KEY='mySecret99\n'{aws_full}'");
-        let anth_left = ["sk-", "ant-", "api03-abcd"].concat();
-        let anth_split_bullet = format!("{anth_left}\nefghijklmnop\n- done");
+        // Intra-line spoofed markers glued to real secrets still redact cleanly and idempotently.
         for (input, expected, forbidden) in [
             (
-                "API_\nKEY=superSecret99",
+                "API_KEY=[REDACTED:a:0000]Secret99",
                 format!(
-                    "API_\nKEY=[REDACTED:env_secret:{}]",
-                    sha256_prefix4(b"superSecret99")
-                ),
-                "superSecret99",
-            ),
-            (
-                "Authori\nzation: Bearer superSecret99",
-                format!(
-                    "Authori\nzation: Bearer [REDACTED:bearer_token:{}]",
-                    sha256_prefix4(b"superSecret99")
-                ),
-                "superSecret99",
-            ),
-            (
-                "Authorization: Bea\nrer superSecret99",
-                format!(
-                    "Authorization: Bea\nrer [REDACTED:bearer_token:{}]",
-                    sha256_prefix4(b"superSecret99")
-                ),
-                "superSecret99",
-            ),
-            (
-                "post\ngres://admin:superSecret99@db/app",
-                format!(
-                    "post\ngres://admin:[REDACTED:db_password:{}]@db/app",
-                    sha256_prefix4(b"superSecret99")
-                ),
-                "superSecret99",
-            ),
-            (
-                "API_KEY=\"mySecretPass\n\"",
-                format!(
-                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"mySecretPass")
-                ),
-                "mySecretPass",
-            ),
-            (
-                "API_KEY=\"mySecretPass\n----\"",
-                format!(
-                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"mySecretPass\n----")
-                ),
-                "mySecretPass",
-            ),
-            (
-                "API_KEY=\"mySecretPass\n \"",
-                format!(
-                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"mySecretPass\n ")
-                ),
-                "mySecretPass",
-            ),
-            (
-                "postgres://admin:mySecretPass\n---@db/app",
-                format!(
-                    "postgres://admin:[REDACTED:db_password:{}]\n@db/app",
-                    sha256_prefix4(b"mySecretPass\n---")
-                ),
-                "mySecretPass",
-            ),
-            (
-                "API_KEY=ab\ncdSuperSecret99\n- next bullet",
-                format!(
-                    "API_KEY=[REDACTED:env_secret:{}]\n\n next bullet",
-                    sha256_prefix4(b"ab\ncdSuperSecret99\n-")
-                ),
-                "SuperSecret99",
-            ),
-            (
-                anth_split_bullet.as_str(),
-                format!(
-                    "[REDACTED:anthropic_key:{}]\n\n done",
-                    sha256_prefix4(format!("{anth_left}\nefghijklmnop\n-").as_bytes())
-                ),
-                "efghijklmnop",
-            ),
-            (
-                quoted_env_then_aws.as_str(),
-                format!(
-                    "API_KEY=\"[REDACTED:env_secret:{}]\n\"\n[REDACTED:aws_key:{}]\"",
-                    sha256_prefix4(b"mySecret99"),
-                    sha256_prefix4(aws_full.as_bytes())
-                ),
-                "mySecret99",
-            ),
-            (
-                single_quoted_env_then_aws.as_str(),
-                format!(
-                    "API_KEY='[REDACTED:env_secret:{}]\n'[REDACTED:aws_key:{}]'",
-                    sha256_prefix4(b"mySecret99"),
-                    sha256_prefix4(aws_full.as_bytes())
-                ),
-                "mySecret99",
-            ),
-            (
-                "API_KEY=\"\nabc\n----\"",
-                format!(
-                    "API_KEY=\"\n[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"abc\n----")
-                ),
-                "\nabc",
-            ),
-            (
-                "PASSWORD='\nxy\n----'",
-                format!(
-                    "PASSWORD='\n[REDACTED:env_secret:{}]\n'",
-                    sha256_prefix4(b"xy\n----")
-                ),
-                "\nxy",
-            ),
-            (
-                "API_KEY=\"\tabc\n----\"",
-                format!(
-                    "API_KEY=\"\t[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"abc\n----")
-                ),
-                "\tabc",
-            ),
-            (
-                "TOKEN=\"\nabc\n####\"",
-                format!(
-                    "TOKEN=\"\n[REDACTED:env_secret:{}]\n\"",
-                    sha256_prefix4(b"abc\n####")
-                ),
-                "\nabc",
-            ),
-            (
-                "postgres://admin:super\n[REDACTED:a:0000]Secret99@db.local/app",
-                format!(
-                    "postgres://admin:[REDACTED:db_password:{}]\n@db.local/app",
-                    sha256_prefix4(b"super\n[REDACTED:a:0000]Secret99")
+                    "API_KEY=[REDACTED:env_secret:{}]",
+                    sha256_prefix4(b"[REDACTED:a:0000]Secret99")
                 ),
                 "Secret99",
             ),
             (
-                "API_KEY=ab\n[REDACTED:a:0000]Secret99",
+                "postgres://admin:super\t[REDACTED:a:0000]Secret99@db.local/app",
                 format!(
-                    "API_KEY=[REDACTED:env_secret:{}]\n",
-                    sha256_prefix4(b"ab\n[REDACTED:a:0000]Secret99")
+                    "postgres://admin:[REDACTED:db_password:{}]@db.local/app",
+                    sha256_prefix4(b"super\t[REDACTED:a:0000]Secret99")
                 ),
                 "Secret99",
-            ),
-            (
-                "API_KEY=ab\n[REDACTED:a:0000]]",
-                format!(
-                    "API_KEY=[REDACTED:env_secret:{}]\n",
-                    sha256_prefix4(b"ab\n[REDACTED:a:0000]]")
-                ),
-                "=ab",
-            ),
-            (
-                "API_KEY=ab\ncdSecret99\n[REDACTED:aws_key:abcd]",
-                format!(
-                    "API_KEY=[REDACTED:env_secret:{}]\n\n[REDACTED:aws_key:abcd]",
-                    sha256_prefix4(b"ab\ncdSecret99")
-                ),
-                "cdSecret99",
             ),
         ] {
             let out = redactor.redact_and_sanitize_preserving_lf(input);
             assert_eq!(out.as_ref(), expected, "input: {input:?}");
             assert!(!out.contains(forbidden), "leaked {forbidden} in {out:?}");
-            assert_eq!(
-                out.bytes().filter(|&b| b == b'\n').count(),
-                input.bytes().filter(|&b| b == b'\n').count(),
-                "LF count mismatch for {input:?}"
-            );
             assert_eq!(
                 redactor.redact_and_sanitize_preserving_lf(&out).as_ref(),
                 out.as_ref(),
@@ -2735,7 +2357,9 @@ mod tests {
             );
         }
 
+        // Pass-1 idempotency: valid markers stay intact across multiline Markdown documents.
         for unchanged in [
+            "API_KEY=[REDACTED:env_secret:1234]\n- Next? | A | B",
             "API_KEY=dev\n[REDACTED:env_secret:abcd]",
             "Authorization: Bearer 1234567\n[REDACTED:aws_key:abcd]",
             "API_KEY=\"[REDACTED:env_secret:abcd]\n\t \"",

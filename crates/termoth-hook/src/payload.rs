@@ -693,32 +693,36 @@ fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     input.get(start..).unwrap_or_default()
 }
 
+fn strip_filler_quotes_and_ws(input: &str) -> &str {
+    input.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+}
+
+fn is_filler_arg(input: &str) -> bool {
+    strip_filler_quotes_and_ws(input).is_empty()
+}
+
 fn probe_cross_arg_secret_kind(
-    prev_window: &[String],
+    prev_non_filler: &[&str],
     arg_len: usize,
     redactor: &Redactor,
 ) -> Option<String> {
     const PROBE_TOKEN: &str = "AAAAAAAA";
     const MAX_PREFIX_TAIL: usize = 128;
 
-    let prev = prev_window.last()?;
-    let prev_tail = prev.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+    let prev = *prev_non_filler.last()?;
+    let prev_tail = strip_filler_quotes_and_ws(prev);
 
     if let Some(before_eq_in_arg) = prev_tail.strip_suffix('=')
         && arg_len >= 4
     {
-        let lhs = before_eq_in_arg.trim_end();
+        let lhs = strip_filler_quotes_and_ws(before_eq_in_arg);
         let lhs_slice = if lhs.is_empty() {
-            prev_window
-                .get(..prev_window.len().saturating_sub(1))
-                .and_then(|earlier| {
-                    earlier
-                        .iter()
-                        .rev()
-                        .map(|s| s.trim_end())
-                        .find(|s| !s.is_empty())
-                })
-                .unwrap_or("")
+            prev_non_filler
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| prev_non_filler.get(idx))
+                .copied()
+                .map_or("", strip_filler_quotes_and_ws)
         } else {
             lhs
         };
@@ -747,14 +751,14 @@ fn probe_cross_arg_secret_kind(
         && arg_len >= 8
     {
         let mut probe = String::new();
-        for (i, item) in prev_window.iter().enumerate() {
+        for (i, item) in prev_non_filler.iter().enumerate() {
             if i > 0 {
                 probe.push(' ');
             }
-            let trimmed = if i + 1 == prev_window.len() {
+            let trimmed = if i + 1 == prev_non_filler.len() {
                 prev_tail
             } else {
-                item.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                strip_filler_quotes_and_ws(item)
             };
             probe.push_str(suffix_utf8_bytes(trimmed, MAX_PREFIX_TAIL));
         }
@@ -818,29 +822,57 @@ fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> Str
 
 fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String> {
     let mut redacted_args: Vec<String> = Vec::with_capacity(raw_args.len());
+    // Rolling 3-slot window of the most recent non-filler indices in `redacted_args` so any
+    // number of empty, whitespace, quote-only, or invisible filler arguments is skipped in O(1)
+    // per argument (strictly O(n) overall).
+    let mut recent_non_filler = [0usize; 3];
+    let mut recent_len = 0usize;
 
     // Process arguments left-to-right so atomic secret values whose introducing context sits in
     // preceding argv elements (such as `["Authorization:", "Bearer", "secret!value99"]` or
     // `["env", "API_KEY=", "a'mySecretPass99"]`) are hashed and redacted as a whole BEFORE
     // per-argument collapsed rules can partially mutate them or POSIX quoting can escape them.
     for (idx, raw_arg) in raw_args.iter().enumerate() {
-        if idx >= 1 && !termoth_redact::is_redaction_marker(raw_arg) {
+        let mut cross_arg_redacted = None;
+        if recent_len > 0 && !termoth_redact::is_redaction_marker(raw_arg) {
             let stripped = strip_terminal_escapes_and_invisibles(raw_arg, false);
-            let raw_trimmed_len = stripped.trim().len();
-            let window_start = idx.saturating_sub(3);
-            if raw_trimmed_len > 0
-                && let Some(prev_window) = redacted_args.get(window_start..idx)
-                && let Some(kind) =
+            if !is_filler_arg(&stripped) {
+                let raw_trimmed_len = stripped.trim().len();
+                let mut prev_non_filler = [""; 3];
+                let mut prev_len = 0usize;
+                for &prev_idx in recent_non_filler.get(..recent_len).unwrap_or_default() {
+                    if let Some(arg) = redacted_args.get(prev_idx)
+                        && let Some(slot) = prev_non_filler.get_mut(prev_len)
+                    {
+                        *slot = arg.as_str();
+                        prev_len += 1;
+                    }
+                }
+                let prev_window = prev_non_filler.get(..prev_len).unwrap_or_default();
+                if let Some(kind) =
                     probe_cross_arg_secret_kind(prev_window, raw_trimmed_len, redactor)
-            {
-                redacted_args.push(format!(
-                    "[REDACTED:{kind}:{}]",
-                    sha256_prefix4(raw_arg.as_bytes())
-                ));
-                continue;
+                {
+                    cross_arg_redacted = Some(format!(
+                        "[REDACTED:{kind}:{}]",
+                        sha256_prefix4(raw_arg.as_bytes())
+                    ));
+                }
             }
         }
-        redacted_args.push(redactor.redact_and_sanitize(raw_arg, false, usize::MAX));
+        let final_arg = cross_arg_redacted
+            .unwrap_or_else(|| redactor.redact_and_sanitize(raw_arg, false, usize::MAX));
+        if !is_filler_arg(&final_arg) {
+            if let Some(slot) = recent_non_filler.get_mut(recent_len) {
+                *slot = idx;
+                recent_len += 1;
+            } else {
+                recent_non_filler.rotate_left(1);
+                if let Some(last) = recent_non_filler.last_mut() {
+                    *last = idx;
+                }
+            }
+        }
+        redacted_args.push(final_arg);
     }
 
     // Scan the unquoted space-joined view and map any remaining cross-argument findings back onto
