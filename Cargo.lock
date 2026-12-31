@@ -6409,6 +6409,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "termoth-monitor"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "sysinfo",
+ "termoth-protocol",
+]
+
+[[package]]
 name = "termoth-protocol"
 version = "0.1.0"
 dependencies = [

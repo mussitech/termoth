@@ -16,8 +16,8 @@ pub use frame::{
 };
 pub use messages::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, ClientMessage, CtlRequest,
-    CtlResponse, DaemonMessage, HookEventNotice, KeyEvent, KeyModifiers, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
+    CtlResponse, DaemonMessage, HookEventNotice, KeyEvent, KeyModifiers, PaneId, PanePidInfo,
+    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -224,6 +224,35 @@ mod tests {
         let (lane, decoded_resp): (Lane, Envelope<CtlResponse>) = decode_frame(&encoded_resp)?;
         assert_eq!(lane, Lane::ControlInput);
         assert_eq!(decoded_resp, ctl_resp);
+
+        let list_pids = Envelope::new(7, ClientMessage::ListPanePids);
+        let encoded_list_pids = encode_frame(list_pids.payload.default_lane(), &list_pids)?;
+        let (lane, decoded_list_pids): (Lane, Envelope<ClientMessage>) =
+            decode_frame(&encoded_list_pids)?;
+        assert_eq!(lane, Lane::ControlInput);
+        assert_eq!(decoded_list_pids, list_pids);
+
+        let pane_pids = Envelope::new(
+            7,
+            DaemonMessage::PanePids {
+                daemon_pid: 4242,
+                panes: vec![
+                    PanePidInfo {
+                        pane_id: PaneId(7),
+                        shell_pid: Some(9001),
+                    },
+                    PanePidInfo {
+                        pane_id: PaneId(8),
+                        shell_pid: None,
+                    },
+                ],
+            },
+        );
+        let encoded_pane_pids = encode_frame(pane_pids.payload.default_lane(), &pane_pids)?;
+        let (lane, decoded_pane_pids): (Lane, Envelope<DaemonMessage>) =
+            decode_frame(&encoded_pane_pids)?;
+        assert_eq!(lane, Lane::ControlInput);
+        assert_eq!(decoded_pane_pids, pane_pids);
 
         Ok(())
     }

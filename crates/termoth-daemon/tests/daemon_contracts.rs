@@ -206,6 +206,14 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
         )
         .await?;
 
+    let (daemon_pid, pane_pids) = client1.list_pane_pids().await?;
+    assert_eq!(daemon_pid, std::process::id());
+    assert!(
+        pane_pids
+            .iter()
+            .any(|info| info.pane_id == pane_id && info.shell_pid.is_some())
+    );
+
     let attached1 = client1.attach_pane(pane_id, size).await?;
     assert_eq!(attached1.pane_id, pane_id);
     assert_eq!(attached1.frame.dirty, RenderDirtyKind::Full);

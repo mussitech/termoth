@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, KeyEvent, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
+    ClientMessage, DaemonMessage, KeyEvent, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
     SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
@@ -135,6 +135,17 @@ impl DaemonState {
             }
         }
         summaries
+    }
+
+    fn list_pane_pids(&self) -> Vec<PanePidInfo> {
+        let reg = self.lock_panes();
+        reg.live
+            .iter()
+            .map(|(&pane_id, handle)| PanePidInfo {
+                pane_id,
+                shell_pid: handle.shell_pid(),
+            })
+            .collect()
     }
 }
 
@@ -474,6 +485,13 @@ async fn dispatch_client_message(
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
+        }
+        ClientMessage::ListPanePids => {
+            let panes = state.list_pane_pids();
+            DispatchOutcome::Reply(DaemonMessage::PanePids {
+                daemon_pid: std::process::id(),
+                panes,
+            })
         }
         ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None).await {
             Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),

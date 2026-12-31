@@ -1,0 +1,17 @@
+[package]
+name = "termoth-monitor"
+description = "Cross-platform real-time CPU/RAM and pane process-tree telemetry for Termoth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+async-channel.workspace = true
+sysinfo.workspace = true
+termoth-protocol = { path = "../termoth-protocol" }
+
+[lints]
+workspace = true
