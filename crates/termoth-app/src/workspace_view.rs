@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity,
-    Window, div, px,
+    AnimationExt, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
+    Point, Render, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -51,16 +51,18 @@ use crate::chrome::split_view::{
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary,
-    aggregate_cursor_state, collapse_home_prefix, current_home_dir, format_display_path,
-    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    resolve_inline_rename_seed, sanitize_display_text_opt, tab_shortcut_hint, ui_body_font,
-    ui_label_font,
+    aggregate_cursor_state, chrome_hairline, collapse_home_prefix, current_home_dir,
+    format_display_path, format_primary_shortcut, is_disallowed_ui_char,
+    pane_status_to_cursor_state, resolve_inline_rename_seed, sanitize_display_text_opt,
+    tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
-use crate::runtime::{DaemonBridge, DaemonUiEvent, SpawnPurpose, TokioRuntimeGlobal};
+use crate::runtime::{
+    DaemonBridge, DaemonUiEvent, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal,
+};
 use crate::state_persist::{
     PersistedUiState, UiStateSaver, default_ui_state_path, load_ui_state_or_default,
 };
@@ -302,6 +304,7 @@ pub struct WorkspaceView {
     monitor: Option<MonitorBridge>,
     monitor_state: MonitorState,
     monitor_modal_open: bool,
+    monitor_modal_generation: u64,
     ui_state_saver: Option<UiStateSaver>,
     persisted_ui: PersistedUiState,
     persisted_hydrated: bool,
@@ -322,6 +325,9 @@ pub struct WorkspaceView {
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
+    _focus_sub: Subscription,
+    _focus_lost_sub: Subscription,
+    _window_activation_sub: Subscription,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
     _monitor_pump: Option<Task<()>>,
@@ -359,6 +365,31 @@ impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        // Forward root focus back down to the active `TerminalCanvas` whenever no modal or inline
+        // editor owns keyboard input, and restore focus automatically if a focused pane unmounts
+        // or the window regains OS activation so the active terminal cursor stays solid.
+        let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
+            if !this.has_modal_or_inline_focus()
+                && this
+                    .workspace
+                    .active_pane()
+                    .is_some_and(|id| this.panes.contains_key(&id))
+            {
+                this.focus_active_canvas(window, cx);
+            }
+        });
+        let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.sync_focus(window, cx);
+            }
+        });
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.sync_focus(window, cx);
+            }
+            cx.notify();
+        });
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -505,6 +536,7 @@ impl WorkspaceView {
             monitor,
             monitor_state: MonitorState::default(),
             monitor_modal_open: false,
+            monitor_modal_generation: 0,
             ui_state_saver,
             persisted_ui,
             persisted_hydrated: false,
@@ -525,6 +557,9 @@ impl WorkspaceView {
             default_cwd,
             home_dir,
             last_reported_sizes: HashMap::new(),
+            _focus_sub: focus_sub,
+            _focus_lost_sub: focus_lost_sub,
+            _window_activation_sub: window_activation_sub,
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
@@ -1221,15 +1256,18 @@ impl WorkspaceView {
         false
     }
 
-    fn finish_live_drag(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn finish_live_drag(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(drag) = self.live_drag.take() else {
             return;
         };
         self.last_drag_end = Some(Instant::now());
         if drag.mutated {
-            self.evict_hidden_tab_images(window, cx);
+            self.evict_hidden_tab_images(window.as_deref_mut(), cx);
             self.resync_visible_kitty_images(cx);
             self.schedule_ui_state_save();
+        }
+        if let Some(win) = window {
+            self.sync_focus(win, cx);
         }
     }
 
@@ -1307,15 +1345,22 @@ impl WorkspaceView {
         }
     }
 
+    fn set_sidebar_open(&mut self, open: bool) {
+        if self.sidebar_open != open {
+            self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
+            self.sidebar_open = open;
+            if !open {
+                self.hovered_sidebar_project = None;
+                self.hovered_sidebar_tab = None;
+            }
+        }
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inline_rename.is_some() {
             self.commit_inline_rename(window, cx);
         }
-        self.sidebar_open = !self.sidebar_open;
-        if !self.sidebar_open {
-            self.hovered_sidebar_project = None;
-            self.hovered_sidebar_tab = None;
-        }
+        self.set_sidebar_open(!self.sidebar_open);
         self.sync_focus(window, cx);
     }
 
@@ -1366,6 +1411,7 @@ impl WorkspaceView {
         } else {
             self.close_transient_overlays();
             self.monitor_modal_open = true;
+            self.monitor_modal_generation = self.monitor_modal_generation.wrapping_add(1);
             if matches!(self.daemon_state, DaemonConnectionState::Connected) {
                 self.daemon.list_pane_pids();
             }
@@ -1415,6 +1461,9 @@ impl WorkspaceView {
     ) {
         match event {
             TerminalCanvasEvent::Input(bytes) => {
+                if self.has_modal_or_inline_focus() {
+                    return;
+                }
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
             TerminalCanvasEvent::Resize(size) => {
@@ -1455,6 +1504,9 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::ScrollLines(lines) => {
+                if self.palette.open || self.monitor_modal_open || self.context_menu.is_some() {
+                    return;
+                }
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
         }
@@ -1557,6 +1609,12 @@ impl WorkspaceView {
                         let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
                         let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
                         if stale_seq && !needs_resync {
+                            if self.workspace.active_pane() == Some(pane_id)
+                                && !self.has_modal_or_inline_focus()
+                            {
+                                let handle = canvas.read(cx).focus_handle();
+                                window.focus(&handle, cx);
+                            }
                             return;
                         }
                         if !stale_seq {
@@ -1705,7 +1763,7 @@ impl WorkspaceView {
     fn sync_existing_panes(
         &mut self,
         existing: Vec<PaneSummary>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if existing.is_empty() {
@@ -1899,8 +1957,11 @@ impl WorkspaceView {
             attached_any = true;
         }
 
-        if attached_any && self.find_bar.open {
-            self.apply_find_query_to_active_canvas(cx);
+        if attached_any {
+            if self.find_bar.open {
+                self.apply_find_query_to_active_canvas(cx);
+            }
+            self.sync_focus(window, cx);
         }
     }
 
@@ -2793,7 +2854,7 @@ impl WorkspaceView {
             PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
             PaletteCommand::RenameWorkspace => {
                 if let Some(project_id) = self.workspace.active_project_id() {
-                    self.sidebar_open = true;
+                    self.set_sidebar_open(true);
                     self.start_inline_rename(
                         RenameTarget::Workspace(project_id),
                         RenameSurface::Sidebar,
@@ -2807,7 +2868,7 @@ impl WorkspaceView {
             PaletteCommand::RenameTab => {
                 if let Some(tab) = self.workspace.active_tab() {
                     let tab_id = tab.id;
-                    self.sidebar_open = true;
+                    self.set_sidebar_open(true);
                     if let Some(project_id) = self.workspace.active_project_id() {
                         let _ = self.workspace.set_project_collapsed(project_id, false);
                     }
@@ -2837,7 +2898,7 @@ impl WorkspaceView {
                     }
                     // Single-pane unzoomed tab has no pane header bar: rename the active tab cleanly in Sidebar.
                     let tab_id = tab.id;
-                    self.sidebar_open = true;
+                    self.set_sidebar_open(true);
                     if let Some(project_id) = self.workspace.active_project_id() {
                         let _ = self.workspace.set_project_collapsed(project_id, false);
                     }
@@ -3104,18 +3165,21 @@ impl WorkspaceView {
             match key.to_ascii_lowercase().as_str() {
                 "d" => {
                     self.action_split(SplitAxis::Vertical, cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "n" => {
                     self.action_new_workspace(cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "r" => {
                     self.action_restart_shell(cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3166,6 +3230,7 @@ impl WorkspaceView {
             match key.to_ascii_lowercase().as_str() {
                 "n" => {
                     self.action_quick_terminal(cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3192,6 +3257,7 @@ impl WorkspaceView {
                 }
                 "t" => {
                     self.action_new_tab(cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3204,6 +3270,7 @@ impl WorkspaceView {
                 }
                 "d" => {
                     self.action_split(SplitAxis::Horizontal, cx);
+                    self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3528,6 +3595,7 @@ impl WorkspaceView {
         }
 
         MonitorModalModel {
+            open_generation: self.monitor_modal_generation,
             snapshot: self.monitor_state.snapshot().cloned(),
             panes: rows,
         }
@@ -3548,7 +3616,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |project_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.sidebar_open = true;
+                        this.set_sidebar_open(true);
                         this.start_inline_rename(
                             RenameTarget::Workspace(project_id),
                             RenameSurface::Sidebar,
@@ -3971,8 +4039,8 @@ impl Render for WorkspaceView {
         };
         let titlebar = render_titlebar(&theme, &titlebar_state, &titlebar_actions);
 
-        // Sidebar wiring.
-        let sidebar_element = if self.sidebar_open {
+        // Sidebar wiring (always mounted inside an interruptible critically damped spring drawer).
+        let sidebar_element = {
             let sidebar_projects = self.build_sidebar_items();
             let sidebar_actions = SidebarActions {
                 on_select_project: {
@@ -4329,16 +4397,14 @@ impl Render for WorkspaceView {
                 },
                 on_dismiss_rename: Rc::clone(&on_dismiss_rename),
             };
-            Some(render_sidebar(
+            render_sidebar(
                 &theme,
                 &sidebar_projects,
                 self.inline_rename.as_ref(),
                 dragging_workspace,
                 dragging_tab,
                 &sidebar_actions,
-            ))
-        } else {
-            None
+            )
         };
 
         // Footer wiring.
@@ -4560,6 +4626,11 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .child(canvas_element);
 
+        let active_has_pane_header = self
+            .workspace
+            .active_tab()
+            .is_some_and(|tab| tab.pane_count() >= 2 || tab.zoomed_pane.is_some());
+
         // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar.
         if self.find_bar.open {
             let find_actions = FindBarActions {
@@ -4617,22 +4688,79 @@ impl Render for WorkspaceView {
                     })
                 },
             };
-            workspace_area =
-                workspace_area.child(render_find_bar(&theme, &self.find_bar, &find_actions));
+            workspace_area = workspace_area.child(render_find_bar(
+                &theme,
+                &self.find_bar,
+                active_has_pane_header,
+                &find_actions,
+            ));
         }
 
-        let mut middle_row = div()
+        // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,
+        // ~270ms full settle to epsilon = 0.002 inside the 300ms resize hold) interruptible
+        // spring sidebar drawer. Stable `ElementId` preserves position/velocity across rapid
+        // mid-flight retargets while defaulting first-mount position to `sidebar_target`.
+        let sidebar_width = f32::from(theme.geometry.sidebar_width);
+        let inner_sidebar_width = (sidebar_width - 1.0).max(0.0);
+        let drawer_hairline = chrome_hairline(&theme);
+        let drawer_bg = theme.colors.carvao;
+        let sidebar_target = if self.sidebar_open { 1.0_f32 } else { 0.0_f32 };
+        let apply_sidebar_drawer = move |el: Div, raw_t: f32| {
+            let t = if raw_t.is_finite() {
+                raw_t.clamp(0.0, 1.0)
+            } else {
+                sidebar_target
+            };
+            let width = (sidebar_width * t).max(0.0);
+            let mut drawer = el
+                .w(px(width))
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .bg(drawer_bg);
+            if width > 0.5 {
+                drawer = drawer
+                    .border_r_1()
+                    .border_color(drawer_hairline.alpha(drawer_hairline.a * t))
+                    .child(
+                        div()
+                            .w(px(inner_sidebar_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .ml(px(-18.0 * (1.0 - t)))
+                            .opacity(t)
+                            .child(sidebar_element),
+                    );
+            } else {
+                drawer = drawer.border_r_0();
+            }
+            drawer
+        };
+
+        let sidebar_drawer: AnyElement = if theme.source.reduced_motion {
+            apply_sidebar_drawer(div(), sidebar_target).into_any_element()
+        } else {
+            let sidebar_spring = SpringAnimation::new(SpringConfig::new(1225.0, 70.0, 1.0))
+                .to(sidebar_target)
+                .with_epsilon(0.002);
+            div()
+                .with_spring(
+                    "workspace-sidebar-drawer",
+                    sidebar_spring,
+                    apply_sidebar_drawer,
+                )
+                .into_any_element()
+        };
+
+        let middle_row = div()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .flex()
             .flex_row()
-            .overflow_hidden();
-
-        if let Some(sidebar) = sidebar_element {
-            middle_row = middle_row.child(sidebar);
-        }
-        middle_row = middle_row.child(workspace_area);
+            .overflow_hidden()
+            .child(sidebar_drawer)
+            .child(workspace_area);
 
         let mut root = div()
             .id("termoth-workspace-root")
@@ -4647,6 +4775,21 @@ impl Render for WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dismiss_inline_rename_if_active(window, cx);
+                    if !window.default_prevented() && !this.has_modal_or_inline_focus() {
+                        // Prevent root `.track_focus(&self.focus_handle)` from stealing focus
+                        // off the active terminal canvas when clicking passive chrome surfaces.
+                        window.prevent_default();
+                        this.focus_active_canvas(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() && !this.has_modal_or_inline_focus() {
+                        window.prevent_default();
+                        this.focus_active_canvas(window, cx);
+                    }
                 }),
             )
             .on_drop::<DraggedWorkspace>(cx.listener(|this, _, window, cx| {

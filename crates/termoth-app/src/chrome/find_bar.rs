@@ -1,8 +1,9 @@
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
@@ -23,6 +24,7 @@ pub const MAX_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
 #[derive(Debug, Clone, Default)]
 pub struct FindState {
     pub open: bool,
+    pub open_generation: u64,
     pub query: String,
     pub case_sensitive: bool,
     pub active_index: usize,
@@ -32,6 +34,9 @@ pub struct FindState {
 impl FindState {
     /// Opens the find bar while preserving the last query for fast re-open.
     pub fn open(&mut self) {
+        if !self.open {
+            self.open_generation = self.open_generation.wrapping_add(1);
+        }
         self.open = true;
     }
 
@@ -122,6 +127,7 @@ impl std::fmt::Debug for FindBarActions {
 pub fn render_find_bar(
     theme: &TermothTheme,
     state: &FindState,
+    has_pane_header: bool,
     actions: &FindBarActions,
 ) -> AnyElement {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
@@ -252,11 +258,13 @@ pub fn render_find_bar(
         })
         .child(state.counter_label());
 
-    div()
+    let top_inset = if has_pane_header { px(36.0) } else { px(10.0) };
+
+    let bar = div()
         .id("termoth-find-bar")
         .absolute()
-        .top(px(10.0))
-        .right(px(14.0))
+        .top(top_inset)
+        .right(px(18.0))
         .h(px(38.0))
         .px(px(5.0))
         .flex()
@@ -277,8 +285,25 @@ pub fn render_find_bar(
         .child(case_btn)
         .child(icon_btn("find-bar-prev", "↑", on_prev))
         .child(icon_btn("find-bar-next", "↓", on_next))
-        .child(icon_btn("find-bar-close", "×", on_close))
+        .child(icon_btn("find-bar-close", "×", on_close));
+
+    if theme.source.reduced_motion {
+        bar.into_any_element()
+    } else {
+        bar.with_animation(
+            SharedString::from(format!("find-bar-enter-{}", state.open_generation)),
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            |el, raw_t| {
+                let t = if raw_t.is_finite() {
+                    raw_t.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                el.mt(px(4.0 * (1.0 - t))).opacity(t)
+            },
+        )
         .into_any_element()
+    }
 }
 
 #[cfg(test)]

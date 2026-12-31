@@ -112,7 +112,7 @@ fn build_window_options(cx: &App) -> WindowOptions {
         Some(TitlebarOptions {
             title: Some(APP_NAME.into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.0), px(14.0))),
+            traffic_light_position: Some(point(px(14.0), px(12.5))),
         }),
         None,
     );
