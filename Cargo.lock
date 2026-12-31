@@ -6350,8 +6350,11 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "gpui",
+ "serde",
+ "serde_json",
  "termoth-daemon",
  "termoth-git",
+ "termoth-monitor",
  "termoth-protocol",
  "termoth-redact",
  "termoth-theme",

@@ -7,14 +7,20 @@
 //!   `termoth-daemon` bridge with sibling `termothd` auto-start and embedded server fallback.
 //! - [`git_bridge`]: background `termoth-git` watcher/inspector bridge pumping live
 //!   [`termoth_git::RepoSnapshot`] updates over a bounded `async_channel`.
+//! - [`monitor_bridge`]: background `termoth-monitor` CPU/RAM/process-tree telemetry bridge.
+//! - [`state_persist`]: owner-only (`0600` in `0700` state dir) atomic JSON persistence for
+//!   workspace customization, tab ordering, pinning, and custom names.
 //! - [`chrome`]: canonical Termoth desktop chrome (`42px` integrated titlebar + tab strip +
-//!   `32px` pill dock, `244px` collapsible Projects & Workspaces sidebar, `26px` status footer,
-//!   interactive `1px`/`8px` split-tree dividers, 100% opaque Command Palette, and 100% opaque
+//!   `32px` pill dock, `244px` collapsible Projects & Workspaces sidebar with tinted cards and
+//!   circular tool/agent badges, `26px` split pane usability bars, `26px` status footer with
+//!   real-time telemetry pill, 100% opaque Monitor Modal, Context Menus, Command Palette, and
 //!   terminal find bar).
 //! - [`workspace_view`]: root GPUI [`WorkspaceView`] entity orchestrating workspace state,
-//!   keyboard shortcuts, and live 120Hz `termoth_ui::TerminalCanvas` panes.
+//!   keyboard shortcuts, drag-and-drop, and live 120Hz `termoth_ui::TerminalCanvas` panes.
 
 pub mod chrome;
 pub mod git_bridge;
+pub mod monitor_bridge;
 pub mod runtime;
+pub mod state_persist;
 pub mod workspace_view;
