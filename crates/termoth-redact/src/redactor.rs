@@ -834,6 +834,992 @@ impl Redactor {
             findings,
         }
     }
+
+    /// Performs non-mutating multi-pass span-union redaction across `raw`, ANSI/invisible-stripped
+    /// `pre_cleaned`, control-boundary-normalized, and control-collapsed views, emits each merged
+    /// `[REDACTED:<kind>:<hash4>]` marker once, sanitizes residual control/C1/BiDi/invisible
+    /// characters, and truncates safely at a UTF-8 character boundary to at most `max_bytes`.
+    #[must_use]
+    pub fn redact_and_sanitize(&self, raw: &str, single_line: bool, max_bytes: usize) -> String {
+        self.redact_and_sanitize_with_count(raw, single_line, max_bytes)
+            .0
+    }
+
+    /// Like [`Self::redact_and_sanitize`], returning `(sanitized_text, merged_redaction_count)`.
+    #[must_use]
+    pub fn redact_and_sanitize_with_count(
+        &self,
+        raw: &str,
+        single_line: bool,
+        max_bytes: usize,
+    ) -> (String, usize) {
+        if raw.is_empty() {
+            return (String::new(), 0);
+        }
+
+        let report_raw = self.redact_with_report(raw);
+
+        let mut has_pre_clean = false;
+        let mut has_stripped_control_or_escape = false;
+        let mut pre_cleaned_buf = String::new();
+        for_each_clean_unit(raw, |unit| match unit {
+            CleanUnit::Keep { ch, .. } => {
+                if has_pre_clean {
+                    pre_cleaned_buf.push(ch);
+                }
+            }
+            CleanUnit::LineSep { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+                pre_cleaned_buf.push('\n');
+            }
+            CleanUnit::StrippedControlOrEscape { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+                has_stripped_control_or_escape = true;
+            }
+            CleanUnit::StrippedInvisible { start, .. } => {
+                if !has_pre_clean {
+                    has_pre_clean = true;
+                    pre_cleaned_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        pre_cleaned_buf.push_str(prefix);
+                    }
+                }
+            }
+        });
+
+        let pre_cleaned: Cow<'_, str> = if has_pre_clean {
+            Cow::Owned(pre_cleaned_buf)
+        } else {
+            Cow::Borrowed(raw)
+        };
+
+        let report_pre_findings = if has_pre_clean {
+            self.redact_with_report(&pre_cleaned).findings
+        } else {
+            Vec::new()
+        };
+
+        let boundary_normalized =
+            has_stripped_control_or_escape.then(|| build_boundary_normalized(raw));
+        let report_boundary_findings = match boundary_normalized.as_deref() {
+            Some(view) => self.redact_with_report(view).findings,
+            None => Vec::new(),
+        };
+
+        let (has_collapsed_controls, collapsed_len, report_collapsed_findings) = {
+            let collapsed = build_collapsed_view(&pre_cleaned, false);
+            let has_controls = matches!(collapsed, Cow::Owned(_));
+            let len = collapsed.len();
+            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            (has_controls, len, findings)
+        };
+
+        let total_findings = report_raw.findings.len()
+            + report_pre_findings.len()
+            + report_boundary_findings.len()
+            + report_collapsed_findings.len();
+        if total_findings == 0 {
+            return (
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
+                0,
+            );
+        }
+
+        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
+
+        if !report_raw.findings.is_empty() {
+            if has_pre_clean {
+                let raw_to_pre = build_raw_to_pre_offsets(raw);
+                push_mapped_findings(
+                    raw,
+                    &pre_cleaned,
+                    &raw_to_pre,
+                    report_raw.findings,
+                    0,
+                    &mut intervals,
+                );
+            } else {
+                push_direct_findings(&pre_cleaned, report_raw.findings, 0, &mut intervals);
+            }
+        }
+
+        push_direct_findings(&pre_cleaned, report_pre_findings, 1, &mut intervals);
+
+        if !report_boundary_findings.is_empty()
+            && let Some(view) = boundary_normalized.as_deref()
+        {
+            let boundary_to_pre = build_boundary_to_pre_offsets(raw, view.len());
+            push_mapped_findings(
+                view,
+                &pre_cleaned,
+                &boundary_to_pre,
+                report_boundary_findings,
+                2,
+                &mut intervals,
+            );
+        }
+
+        push_collapsed_findings(
+            &pre_cleaned,
+            collapsed_len,
+            false,
+            report_collapsed_findings,
+            3,
+            &mut intervals,
+        );
+
+        if intervals.is_empty() {
+            return (
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
+                0,
+            );
+        }
+
+        let merged = merge_intervals(intervals);
+
+        let mut redacted = String::with_capacity(pre_cleaned.len());
+        let mut cursor = 0usize;
+        let mut emitted_count = 0usize;
+        for (start, end, _priority, kind) in merged {
+            if start < cursor || end > pre_cleaned.len() || start >= end {
+                continue;
+            }
+            if let Some(prefix) = pre_cleaned.get(cursor..start) {
+                push_clean_slice(&mut redacted, prefix, single_line);
+            }
+            if let Some(secret_slice) = pre_cleaned.get(start..end) {
+                let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
+                redacted.push_str("[REDACTED:");
+                redacted.push_str(&kind);
+                redacted.push(':');
+                redacted.push_str(&hash_prefix);
+                redacted.push(']');
+                emitted_count += 1;
+            }
+            cursor = end;
+        }
+        if let Some(tail) = pre_cleaned.get(cursor..) {
+            push_clean_slice(&mut redacted, tail, single_line);
+        }
+
+        (
+            truncate_utf8(&redacted, max_bytes).to_owned(),
+            emitted_count,
+        )
+    }
+
+    /// Multiline document redactor that strips ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences and
+    /// disallowed invisible/BiDi/control characters in linear time while preserving the exact
+    /// count and positions of literal `\n` bytes across both unredacted and redacted spans.
+    ///
+    /// # Architectural boundary
+    /// - [`Self::redact_and_sanitize`] is the **single-field** redactor (used by `termoth-store`,
+    ///   `termoth-timeline`, `termoth-daemon`, `termoth-hook`, `mthop`, JSONL transcripts, and
+    ///   single-line fields); its collapsed pass strips ALL controls including literal `\n` and
+    ///   `\t` so secrets split across `\n` (such as `AKIA0123\n456789ABCDEF`) are caught on every
+    ///   field.
+    /// - `redact_and_sanitize_preserving_lf` is the **multiline document** redactor (used before
+    ///   `.lines()` on whole Markdown documents such as work-state and decisions files):
+    ///   - Runs `raw`, `lf_clean`, `boundary` (word-boundary recovery across stripped controls),
+    ///     and synthetic-newline `nl` passes so full-document multiline PEM blocks spanning `\n`,
+    ///     `\r\n`, bare `\r`, `U+0085`, `U+2028`, and `U+2029` are always redacted while stripping
+    ///     synthetic line separators rather than emitting extra `\n` bytes so caller 1-based line
+    ///     numbers remain exact.
+    ///   - Runs an **intra-line collapsed pass** (`build_collapsed_view(&lf_clean, true)`) that
+    ///     strips all ANSI escapes, BiDi/invisible format characters, C0/C1 controls, and `\t`
+    ///     while **intentionally preserving literal `\n` as a document line boundary** so adjacent
+    ///     Markdown lines (lists, tables, headings, code fences) are never glued together and
+    ///     repeated passes remain strictly linear and idempotent.
+    #[must_use]
+    pub fn redact_and_sanitize_preserving_lf<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        if raw.is_empty() {
+            return Cow::Borrowed(raw);
+        }
+
+        let raw_bytes = raw.as_bytes();
+        let mut has_lf_clean = false;
+        let mut has_synthetic_line_sep = false;
+        let mut has_stripped_control_or_escape = false;
+        let mut lf_clean_buf = String::new();
+
+        for_each_clean_unit(raw, |unit| match unit {
+            CleanUnit::Keep { ch, .. } => {
+                if has_lf_clean {
+                    lf_clean_buf.push(ch);
+                }
+            }
+            CleanUnit::LineSep { start, end } => {
+                let is_crlf = is_crlf_unit(raw_bytes, start, end);
+                if !has_lf_clean {
+                    has_lf_clean = true;
+                    lf_clean_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        lf_clean_buf.push_str(prefix);
+                    }
+                }
+                if is_crlf {
+                    lf_clean_buf.push('\n');
+                } else {
+                    has_synthetic_line_sep = true;
+                }
+            }
+            CleanUnit::StrippedControlOrEscape { start, .. } => {
+                if !has_lf_clean {
+                    has_lf_clean = true;
+                    lf_clean_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        lf_clean_buf.push_str(prefix);
+                    }
+                }
+                has_stripped_control_or_escape = true;
+            }
+            CleanUnit::StrippedInvisible { start, .. } => {
+                if !has_lf_clean {
+                    has_lf_clean = true;
+                    lf_clean_buf.reserve(raw.len());
+                    if let Some(prefix) = raw.get(..start) {
+                        lf_clean_buf.push_str(prefix);
+                    }
+                }
+            }
+        });
+
+        let lf_clean: Cow<'a, str> = if has_lf_clean {
+            Cow::Owned(lf_clean_buf)
+        } else {
+            Cow::Borrowed(raw)
+        };
+
+        let report_raw = self.redact_with_report(raw);
+        let report_lf = if has_lf_clean {
+            self.redact_with_report(&lf_clean).findings
+        } else {
+            Vec::new()
+        };
+
+        let (intra_collapsed_len, report_intra_collapsed) = {
+            let collapsed = build_collapsed_view(&lf_clean, true);
+            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            (collapsed.len(), findings)
+        };
+
+        let nl_view = has_synthetic_line_sep.then(|| build_pre_cleaned_view(raw));
+        let report_nl = match nl_view.as_deref() {
+            Some(view) => self.redact_with_report(view).findings,
+            None => Vec::new(),
+        };
+
+        let boundary_view = has_stripped_control_or_escape.then(|| build_boundary_normalized(raw));
+        let report_boundary = match boundary_view.as_deref() {
+            Some(view) => self.redact_with_report(view).findings,
+            None => Vec::new(),
+        };
+
+        let total_findings = report_raw.findings.len()
+            + report_lf.len()
+            + report_intra_collapsed.len()
+            + report_nl.len()
+            + report_boundary.len();
+        if total_findings == 0 {
+            return lf_clean;
+        }
+
+        let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
+
+        if !report_raw.findings.is_empty() {
+            if has_lf_clean {
+                let raw_to_lf = build_raw_to_lf_offsets(raw);
+                push_mapped_findings(
+                    raw,
+                    &lf_clean,
+                    &raw_to_lf,
+                    report_raw.findings,
+                    0,
+                    &mut intervals,
+                );
+            } else {
+                push_direct_findings(&lf_clean, report_raw.findings, 0, &mut intervals);
+            }
+        }
+
+        if !report_nl.is_empty()
+            && let Some(view) = nl_view.as_deref()
+        {
+            let nl_to_lf = build_nl_to_lf_offsets(raw, view.len());
+            push_mapped_findings(view, &lf_clean, &nl_to_lf, report_nl, 1, &mut intervals);
+        }
+
+        if !report_boundary.is_empty()
+            && let Some(view) = boundary_view.as_deref()
+        {
+            let boundary_to_lf = build_boundary_to_lf_offsets(raw, view.len());
+            push_mapped_findings(
+                view,
+                &lf_clean,
+                &boundary_to_lf,
+                report_boundary,
+                2,
+                &mut intervals,
+            );
+        }
+
+        push_direct_findings(&lf_clean, report_lf, 3, &mut intervals);
+        push_collapsed_findings(
+            &lf_clean,
+            intra_collapsed_len,
+            true,
+            report_intra_collapsed,
+            4,
+            &mut intervals,
+        );
+
+        if intervals.is_empty() {
+            return lf_clean;
+        }
+
+        let merged = merge_intervals(intervals);
+
+        let mut out = String::with_capacity(lf_clean.len());
+        let mut cursor = 0usize;
+        for (start, end, _priority, kind) in merged {
+            if start < cursor || end > lf_clean.len() || start >= end {
+                continue;
+            }
+            if let Some(prefix) = lf_clean.get(cursor..start) {
+                out.push_str(prefix);
+            }
+            if let Some(secret_slice) = lf_clean.get(start..end) {
+                let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
+                out.push_str("[REDACTED:");
+                out.push_str(&kind);
+                out.push(':');
+                out.push_str(&hash_prefix);
+                out.push(']');
+                let lf_count = secret_slice.bytes().filter(|&b| b == b'\n').count();
+                for _ in 0..lf_count {
+                    out.push('\n');
+                }
+            }
+            cursor = end;
+        }
+        if let Some(tail) = lf_clean.get(cursor..) {
+            out.push_str(tail);
+        }
+
+        Cow::Owned(out)
+    }
+}
+
+const fn is_unsafe_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+const fn is_unicode_line_separator(ch: char) -> bool {
+    matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Returns `true` for C0/C1 control characters and Unicode `Default_Ignorable_Code_Point`,
+/// BiDi override/isolate, variation-selector, filler, and tag characters that can split
+/// tokens or spoof terminal/UI display.
+#[must_use]
+pub fn is_unsafe_invisible_or_control(ch: char) -> bool {
+    ch.is_control() || is_unsafe_invisible_format(ch)
+}
+
+enum CleanUnit {
+    Keep { ch: char, start: usize, end: usize },
+    LineSep { start: usize, end: usize },
+    StrippedControlOrEscape { start: usize, end: usize },
+    StrippedInvisible { start: usize, end: usize },
+}
+
+fn scan_csi_tail(bytes: &[u8], mut p: usize) -> usize {
+    while bytes.get(p).is_some_and(|&b| (0x30..=0x3F).contains(&b)) {
+        p += 1;
+    }
+    while bytes.get(p).is_some_and(|&b| (0x20..=0x2F).contains(&b)) {
+        p += 1;
+    }
+    if bytes.get(p).is_some_and(|&b| (0x40..=0x7E).contains(&b)) {
+        p += 1;
+    }
+    p
+}
+
+fn scan_delimited_escape(
+    bytes: &[u8],
+    payload_start: usize,
+    allow_bel: bool,
+    no_term_before: &mut usize,
+) -> usize {
+    if payload_start < *no_term_before {
+        return payload_start;
+    }
+    let mut p = payload_start;
+    while let Some(&b) = bytes.get(p) {
+        if allow_bel && b == 0x07 {
+            return p + 1;
+        }
+        if b == 0x1B && bytes.get(p + 1) == Some(&b'\\') {
+            return p + 2;
+        }
+        if b == 0xC2 && bytes.get(p + 1) == Some(&0x9C) {
+            return p + 2;
+        }
+        if b == b'\n' || b == b'\r' {
+            *no_term_before = p;
+            return payload_start;
+        }
+        p += 1;
+    }
+    *no_term_before = bytes.len();
+    payload_start
+}
+
+fn for_each_clean_unit(raw: &str, mut emit: impl FnMut(CleanUnit)) {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut osc_no_term_before = 0usize;
+    let mut st_no_term_before = 0usize;
+
+    while let Some(rest) = raw.get(pos..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let ch_end = pos + ch.len_utf8();
+
+        if ch == '\x1b' {
+            let esc_end = match bytes.get(ch_end).copied() {
+                Some(b'[') => scan_csi_tail(bytes, ch_end + 1),
+                Some(b']') => {
+                    scan_delimited_escape(bytes, ch_end + 1, true, &mut osc_no_term_before)
+                }
+                Some(b'P' | b'X' | b'^' | b'_') => {
+                    scan_delimited_escape(bytes, ch_end + 1, false, &mut st_no_term_before)
+                }
+                Some(b) if (0x20..=0x2F).contains(&b) => {
+                    let mut p = ch_end + 1;
+                    while bytes.get(p).is_some_and(|&c| (0x20..=0x2F).contains(&c)) {
+                        p += 1;
+                    }
+                    if bytes.get(p).is_some_and(|&c| (0x30..=0x7E).contains(&c)) {
+                        p += 1;
+                    }
+                    p
+                }
+                _ => ch_end,
+            };
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+
+        if ch == '\u{009B}' {
+            let esc_end = scan_csi_tail(bytes, ch_end);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+        if ch == '\u{009D}' {
+            let esc_end = scan_delimited_escape(bytes, ch_end, true, &mut osc_no_term_before);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+        if matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}') {
+            let esc_end = scan_delimited_escape(bytes, ch_end, false, &mut st_no_term_before);
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: esc_end,
+            });
+            pos = esc_end;
+            continue;
+        }
+
+        if ch == '\r' {
+            let end = if bytes.get(ch_end) == Some(&b'\n') {
+                ch_end + 1
+            } else {
+                ch_end
+            };
+            emit(CleanUnit::LineSep { start: pos, end });
+            pos = end;
+            continue;
+        }
+
+        if is_unicode_line_separator(ch) {
+            emit(CleanUnit::LineSep {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        if is_unsafe_invisible_format(ch) {
+            emit(CleanUnit::StrippedInvisible {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            emit(CleanUnit::StrippedControlOrEscape {
+                start: pos,
+                end: ch_end,
+            });
+            pos = ch_end;
+            continue;
+        }
+
+        emit(CleanUnit::Keep {
+            ch,
+            start: pos,
+            end: ch_end,
+        });
+        pos = ch_end;
+    }
+}
+
+/// Strips ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences (both 7-bit `ESC` and 8-bit C1 forms)
+/// and all [`is_unsafe_invisible_or_control`] characters in strict linear time `O(n)`.
+///
+/// Line breaks (`\r\n`, bare `\r`, `\u{0085}`, `\u{2028}`, `\u{2029}`) are normalized to `\n` when
+/// `single_line == false`, or replaced alongside `\n` and `\t` with ASCII space `' '` when
+/// `single_line == true`.
+#[must_use]
+pub fn strip_terminal_escapes_and_invisibles(input: &str, single_line: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for_each_clean_unit(input, |unit| match unit {
+        CleanUnit::Keep { ch, .. } => {
+            if single_line && matches!(ch, '\n' | '\t') {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        CleanUnit::LineSep { .. } => {
+            out.push(if single_line { ' ' } else { '\n' });
+        }
+        CleanUnit::StrippedControlOrEscape { .. } | CleanUnit::StrippedInvisible { .. } => {}
+    });
+    out
+}
+
+fn is_crlf_unit(raw_bytes: &[u8], start: usize, end: usize) -> bool {
+    end.saturating_sub(start) == 2
+        && raw_bytes.get(start) == Some(&b'\r')
+        && raw_bytes.get(start + 1) == Some(&b'\n')
+}
+
+fn build_pre_cleaned_view(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for_each_clean_unit(raw, |unit| match unit {
+        CleanUnit::Keep { ch, .. } => out.push(ch),
+        CleanUnit::LineSep { .. } => out.push('\n'),
+        CleanUnit::StrippedControlOrEscape { .. } | CleanUnit::StrippedInvisible { .. } => {}
+    });
+    out
+}
+
+fn build_boundary_normalized(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for_each_clean_unit(raw, |unit| match unit {
+        CleanUnit::Keep { ch, .. } => out.push(ch),
+        CleanUnit::LineSep { .. } => out.push('\n'),
+        CleanUnit::StrippedControlOrEscape { .. } => out.push(' '),
+        CleanUnit::StrippedInvisible { .. } => {}
+    });
+    out
+}
+
+fn build_raw_to_lf_offsets(raw: &str) -> Vec<usize> {
+    let raw_bytes = raw.as_bytes();
+    let mut map = vec![0usize; raw.len() + 1];
+    let mut lf_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (start, end, emitted) = match unit {
+            CleanUnit::Keep { ch, start, end } => (start, end, ch.len_utf8()),
+            CleanUnit::LineSep { start, end } => {
+                (start, end, usize::from(is_crlf_unit(raw_bytes, start, end)))
+            }
+            CleanUnit::StrippedControlOrEscape { start, end }
+            | CleanUnit::StrippedInvisible { start, end } => (start, end, 0),
+        };
+        if let Some(slice) = map.get_mut(start..end) {
+            slice.fill(lf_pos);
+        }
+        lf_pos += emitted;
+        if let Some(end_slot) = map.get_mut(end) {
+            *end_slot = lf_pos;
+        }
+    });
+    map
+}
+
+fn build_nl_to_lf_offsets(raw: &str, nl_len: usize) -> Vec<usize> {
+    let raw_bytes = raw.as_bytes();
+    let mut map = vec![0usize; nl_len + 1];
+    let mut nl_pos = 0usize;
+    let mut lf_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (nl_emitted, lf_emitted) = match unit {
+            CleanUnit::Keep { ch, .. } => {
+                let len = ch.len_utf8();
+                (len, len)
+            }
+            CleanUnit::LineSep { start, end } => {
+                (1, usize::from(is_crlf_unit(raw_bytes, start, end)))
+            }
+            CleanUnit::StrippedControlOrEscape { .. } | CleanUnit::StrippedInvisible { .. } => {
+                (0, 0)
+            }
+        };
+        let nl_end = nl_pos + nl_emitted;
+        if let Some(slice) = map.get_mut(nl_pos..nl_end) {
+            slice.fill(lf_pos);
+        }
+        nl_pos = nl_end;
+        lf_pos += lf_emitted;
+        if let Some(end_slot) = map.get_mut(nl_pos) {
+            *end_slot = lf_pos;
+        }
+    });
+    map
+}
+
+fn build_boundary_to_lf_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
+    let raw_bytes = raw.as_bytes();
+    let mut map = vec![0usize; boundary_len + 1];
+    let mut boundary_pos = 0usize;
+    let mut lf_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (boundary_emitted, lf_emitted) = match unit {
+            CleanUnit::Keep { ch, .. } => {
+                let len = ch.len_utf8();
+                (len, len)
+            }
+            CleanUnit::LineSep { start, end } => {
+                (1, usize::from(is_crlf_unit(raw_bytes, start, end)))
+            }
+            CleanUnit::StrippedControlOrEscape { .. } => (1, 0),
+            CleanUnit::StrippedInvisible { .. } => (0, 0),
+        };
+        let boundary_end = boundary_pos + boundary_emitted;
+        if let Some(slice) = map.get_mut(boundary_pos..boundary_end) {
+            slice.fill(lf_pos);
+        }
+        boundary_pos = boundary_end;
+        lf_pos += lf_emitted;
+        if let Some(end_slot) = map.get_mut(boundary_pos) {
+            *end_slot = lf_pos;
+        }
+    });
+    map
+}
+
+fn merge_intervals(
+    mut intervals: Vec<(usize, usize, u8, String)>,
+) -> Vec<(usize, usize, u8, String)> {
+    intervals.sort_by_key(|entry| (entry.0, Reverse(entry.1), entry.2));
+    let mut merged: Vec<(usize, usize, u8, String)> = Vec::with_capacity(intervals.len());
+    for (start, end, priority, kind) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+            if priority < last.2 {
+                last.2 = priority;
+                last.3 = kind;
+            }
+        } else {
+            merged.push((start, end, priority, kind));
+        }
+    }
+    merged
+}
+
+fn build_raw_to_pre_offsets(raw: &str) -> Vec<usize> {
+    let mut map = vec![0usize; raw.len() + 1];
+    let mut pre_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (start, end, emitted) = match unit {
+            CleanUnit::Keep { ch, start, end } => (start, end, ch.len_utf8()),
+            CleanUnit::LineSep { start, end } => (start, end, 1),
+            CleanUnit::StrippedControlOrEscape { start, end }
+            | CleanUnit::StrippedInvisible { start, end } => (start, end, 0),
+        };
+        if let Some(slice) = map.get_mut(start..end) {
+            slice.fill(pre_pos);
+        }
+        pre_pos += emitted;
+        if let Some(end_slot) = map.get_mut(end) {
+            *end_slot = pre_pos;
+        }
+    });
+    map
+}
+
+fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
+    let mut map = vec![0usize; boundary_len + 1];
+    let mut boundary_pos = 0usize;
+    let mut pre_pos = 0usize;
+    for_each_clean_unit(raw, |unit| {
+        let (boundary_emitted, pre_emitted) = match unit {
+            CleanUnit::Keep { ch, .. } => {
+                let len = ch.len_utf8();
+                (len, len)
+            }
+            CleanUnit::LineSep { .. } => (1, 1),
+            CleanUnit::StrippedControlOrEscape { .. } => (1, 0),
+            CleanUnit::StrippedInvisible { .. } => (0, 0),
+        };
+        let boundary_end = boundary_pos + boundary_emitted;
+        if let Some(slice) = map.get_mut(boundary_pos..boundary_end) {
+            slice.fill(pre_pos);
+        }
+        boundary_pos = boundary_end;
+        pre_pos += pre_emitted;
+        if let Some(end_slot) = map.get_mut(boundary_pos) {
+            *end_slot = pre_pos;
+        }
+    });
+    map
+}
+
+fn is_collapsed_control(ch: char, keep_lf: bool) -> bool {
+    is_unsafe_invisible_or_control(ch) && (!keep_lf || ch != '\n')
+}
+
+fn build_collapsed_view(pre: &str, keep_lf: bool) -> Cow<'_, str> {
+    if pre.chars().any(|ch| is_collapsed_control(ch, keep_lf)) {
+        Cow::Owned(
+            pre.chars()
+                .filter(|&ch| !is_collapsed_control(ch, keep_lf))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(pre)
+    }
+}
+
+fn build_collapsed_to_pre_maps(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+    keep_lf: bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut to_pre_start = Vec::with_capacity(collapsed_len);
+    let mut to_pre_end = Vec::with_capacity(collapsed_len);
+    for (pre_start, ch) in pre_cleaned.char_indices() {
+        if is_collapsed_control(ch, keep_lf) {
+            continue;
+        }
+        let ch_len = ch.len_utf8();
+        let pre_end = pre_start + ch_len;
+        for _ in 0..ch_len {
+            to_pre_start.push(pre_start);
+            to_pre_end.push(pre_end);
+        }
+    }
+    (to_pre_start, to_pre_end)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let end = input.floor_char_boundary(max_bytes);
+    input.get(..end).unwrap_or_default()
+}
+
+fn push_clean_slice(out: &mut String, slice: &str, single_line: bool) {
+    if single_line {
+        for ch in slice.chars() {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                out.push(' ');
+            } else if !is_unsafe_invisible_or_control(ch) {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(slice);
+    }
+}
+
+fn finalize_clean_text(
+    pre_cleaned: &str,
+    max_bytes: usize,
+    single_line: bool,
+    has_collapsed_controls: bool,
+) -> String {
+    if !single_line || !has_collapsed_controls {
+        return truncate_utf8(pre_cleaned, max_bytes).to_owned();
+    }
+    let mut out = String::with_capacity(pre_cleaned.len());
+    push_clean_slice(&mut out, pre_cleaned, true);
+    truncate_utf8(&out, max_bytes).to_owned()
+}
+
+fn push_direct_findings(
+    pre_cleaned: &str,
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    let max_pre = pre_cleaned.len();
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let start = pre_cleaned.floor_char_boundary(finding.byte_range.start.min(max_pre));
+        let end = pre_cleaned.ceil_char_boundary(finding.byte_range.end.min(max_pre));
+        if start < end {
+            intervals.push((start, end, priority, finding.kind));
+        }
+    }
+}
+
+fn map_collapsed_findings(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+    keep_lf: bool,
+    findings: Vec<RedactionFinding>,
+    mut on_span: impl FnMut(usize, usize, String),
+) {
+    if findings.is_empty() {
+        return;
+    }
+    let max_pre = pre_cleaned.len();
+    let (collapsed_to_pre_start, collapsed_to_pre_end) =
+        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, keep_lf);
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let Some(last_byte) = finding.byte_range.end.checked_sub(1) else {
+            continue;
+        };
+        let Some(&pre_start) = collapsed_to_pre_start.get(finding.byte_range.start) else {
+            continue;
+        };
+        let Some(&pre_end) = collapsed_to_pre_end.get(last_byte) else {
+            continue;
+        };
+        let start = pre_start.min(max_pre);
+        let end = pre_end.min(max_pre);
+        if start < end {
+            on_span(start, end, finding.kind);
+        }
+    }
+}
+
+fn push_collapsed_findings(
+    pre_cleaned: &str,
+    collapsed_len: usize,
+    keep_lf: bool,
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    if findings.is_empty() {
+        return;
+    }
+    if collapsed_len == pre_cleaned.len() {
+        push_direct_findings(pre_cleaned, findings, priority, intervals);
+        return;
+    }
+    map_collapsed_findings(
+        pre_cleaned,
+        collapsed_len,
+        keep_lf,
+        findings,
+        |start, end, kind| intervals.push((start, end, priority, kind)),
+    );
+}
+
+fn push_mapped_findings(
+    source: &str,
+    pre_cleaned: &str,
+    source_to_pre: &[usize],
+    findings: Vec<RedactionFinding>,
+    priority: u8,
+    intervals: &mut Vec<(usize, usize, u8, String)>,
+) {
+    let max_pre = pre_cleaned.len();
+    for finding in findings {
+        if finding.byte_range.is_empty() {
+            continue;
+        }
+        let src_start = source.floor_char_boundary(finding.byte_range.start.min(source.len()));
+        let src_end = source.ceil_char_boundary(finding.byte_range.end.min(source.len()));
+        let start = pre_cleaned.floor_char_boundary(
+            source_to_pre
+                .get(src_start)
+                .copied()
+                .unwrap_or(0)
+                .min(max_pre),
+        );
+        let end = pre_cleaned.ceil_char_boundary(
+            source_to_pre
+                .get(src_end)
+                .copied()
+                .unwrap_or(max_pre)
+                .min(max_pre),
+        );
+        if start < end {
+            intervals.push((start, end, priority, finding.kind));
+        }
+    }
 }
 
 /// Computes the first 4 lowercase hex characters of `SHA-256(bytes)`.
@@ -1163,6 +2149,228 @@ mod tests {
                 report.text.ends_with("] && echo ok"),
                 "case {label}: {}",
                 report.text
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn redact_and_sanitize_defeats_ansi_bidi_and_invisible_evasion_linearly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let aws_left = ["AK", "IA0123"].concat();
+        let aws_right = "456789ABCDEF";
+        let full_aws = format!("{aws_left}{aws_right}");
+        let expected_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(full_aws.as_bytes()));
+
+        // Split secrets across ZWSP, soft hyphen, 7-bit CSI, 8-bit CSI, OSC, and BiDi overrides.
+        for payload in [
+            format!("key={aws_left}\u{200B}{aws_right}"),
+            format!("key={aws_left}\u{00AD}{aws_right}"),
+            format!("key={aws_left}\x1b[31m{aws_right}\x1b[0m"),
+            format!("key={aws_left}\u{009B}31m{aws_right}\u{009B}0m"),
+            format!("key={aws_left}\x1b]0;title\x07{aws_right}"),
+            format!("key={aws_left}\u{202E}{aws_right}"),
+        ] {
+            let out = redactor.redact_and_sanitize(&payload, true, 1024);
+            assert_eq!(out, format!("key={expected_tag}"), "input: {payload:?}");
+            assert!(!out.contains(&aws_left));
+            assert!(!out.contains(aws_right));
+            assert!(!out.chars().any(is_unsafe_invisible_or_control));
+        }
+
+        // Single-field `redact_and_sanitize` collapses ALL controls including literal `\n` and
+        // `\t`, so cross-`\n` split secrets are always redacted.
+        let lf_secret = format!("{aws_left}\n{aws_right}");
+        let lf_expected = format!(
+            "key=[REDACTED:aws_key:{}]",
+            sha256_prefix4(lf_secret.as_bytes())
+        );
+        for single_line in [true, false] {
+            let out = redactor.redact_and_sanitize(&format!("key={lf_secret}"), single_line, 1024);
+            assert_eq!(out, lf_expected, "single_line={single_line}");
+            assert!(!out.contains(&aws_left));
+            assert!(!out.contains(aws_right));
+        }
+
+        // Line normalization (including NEL U+0085) and C1/BiDi stripping on clean text.
+        let dirty = "a\x1b[31mb\u{009B}1mc\u{202E}d\r\ne\u{2028}f\u{2029}g\u{0085}h\u{200B}i";
+        assert_eq!(
+            strip_terminal_escapes_and_invisibles(dirty, false),
+            "abcd\ne\nf\ng\nhi"
+        );
+        assert_eq!(
+            strip_terminal_escapes_and_invisibles(dirty, true),
+            "abcd e f g hi"
+        );
+
+        // `redact_and_sanitize_preserving_lf` collapses intra-line `\t`, escapes, BiDi,
+        // invisibles, and synthetic line separators (`U+2028`, `U+0085`) while keeping exact
+        // literal `\n` counts across both unredacted and redacted spans.
+        let tab_split = format!("{aws_left}\t{aws_right}");
+        let tab_out = redactor.redact_and_sanitize_preserving_lf(&tab_split);
+        assert_eq!(
+            tab_out.as_ref(),
+            format!(
+                "[REDACTED:aws_key:{}]",
+                sha256_prefix4(tab_split.as_bytes())
+            )
+        );
+        assert!(!tab_out.contains(&aws_left));
+        assert!(!tab_out.contains(aws_right));
+        assert_eq!(tab_out.bytes().filter(|&b| b == b'\n').count(), 0);
+
+        for intra_payload in [
+            format!("{aws_left}\x1b[31m{aws_right}\x1b[0m"),
+            format!("{aws_left}\u{009B}31m{aws_right}\u{009B}0m"),
+            format!("{aws_left}\x1b]0;title\x07{aws_right}"),
+            format!("{aws_left}\u{202E}{aws_right}"),
+            format!("{aws_left}\u{200B}{aws_right}"),
+            format!("{aws_left}\u{2028}{aws_right}"),
+            format!("{aws_left}\u{0085}{aws_right}"),
+        ] {
+            let out = redactor.redact_and_sanitize_preserving_lf(&intra_payload);
+            assert_eq!(out.as_ref(), expected_tag, "input: {intra_payload:?}");
+            assert_eq!(out.bytes().filter(|&b| b == b'\n').count(), 0);
+        }
+
+        // Multiline PEM blocks across `\n`, `\r\n`, bare `\r`, `U+2028`, and `U+0085` redact
+        // cleanly while preserving exact literal `\n` counts.
+        let pem_hdr = ["-----BEGIN EC PRIVATE ", "KEY-----"].concat();
+        let pem_ftr = ["-----END EC PRIVATE ", "KEY-----"].concat();
+        let pem_l1 = "MIIEmultilinepemline1base6401234==";
+        let pem_l2 = "MIIEmultilinepemline2base6498765==";
+        let pem_block = format!("{pem_hdr}\n{pem_l1}\n{pem_l2}\n{pem_ftr}");
+        let pem_doc = format!("line1\n{pem_block}\nline6\n");
+        let pem_out = redactor.redact_and_sanitize_preserving_lf(&pem_doc);
+        assert_eq!(
+            pem_out.as_ref(),
+            format!(
+                "line1\n[REDACTED:pem_private_key:{}]\n\n\n\nline6\n",
+                sha256_prefix4(pem_block.as_bytes())
+            )
+        );
+        assert_eq!(
+            pem_out.bytes().filter(|&b| b == b'\n').count(),
+            pem_doc.bytes().filter(|&b| b == b'\n').count()
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&pem_out)
+                .as_ref(),
+            pem_out.as_ref()
+        );
+
+        let synthetic_pem =
+            format!("line1\n{pem_hdr}\r{pem_l1}\u{2028}{pem_l2}\u{0085}\nnormal prose\n");
+        let synthetic_out = redactor.redact_and_sanitize_preserving_lf(&synthetic_pem);
+        assert_eq!(
+            synthetic_out.as_ref(),
+            format!(
+                "line1\n[REDACTED:pem_private_key:{}]\nnormal prose\n",
+                sha256_prefix4(format!("{pem_hdr}{pem_l1}{pem_l2}").as_bytes())
+            )
+        );
+        assert_eq!(
+            synthetic_out.bytes().filter(|&b| b == b'\n').count(),
+            synthetic_pem.bytes().filter(|&b| b == b'\n').count()
+        );
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(&synthetic_out)
+                .as_ref(),
+            synthetic_out.as_ref()
+        );
+
+        // Adversarial unterminated OSC flood completes in linear time O(n).
+        let osc_flood = "\x1b]".repeat(50_000);
+        assert!(strip_terminal_escapes_and_invisibles(&osc_flood, true).is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn redact_and_sanitize_preserving_lf_preserves_markdown_and_is_idempotent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = Redactor::new()?;
+        let expected_temp_tag = format!("[REDACTED:env_secret:{}]", sha256_prefix4(b"temp1234"));
+
+        let list_md = "- Rotate API_KEY=temp1234\n- Enable MFA? | Yes / No | Yes";
+        let list_out = redactor.redact_and_sanitize_preserving_lf(list_md);
+        assert_eq!(
+            list_out.as_ref(),
+            format!("- Rotate API_KEY={expected_temp_tag}\n- Enable MFA? | Yes / No | Yes")
+        );
+
+        let blocks_md = "API_KEY=temp1234\n| Q2 | A | B |\n## Done\n```\ncode\n```";
+        let blocks_out = redactor.redact_and_sanitize_preserving_lf(blocks_md);
+        assert_eq!(
+            blocks_out.as_ref(),
+            format!("API_KEY={expected_temp_tag}\n| Q2 | A | B |\n## Done\n```\ncode\n```")
+        );
+
+        let idem_md = "- Rotate API_KEY=temp1234\n- Next? | A | B";
+        let first = redactor.redact_and_sanitize_preserving_lf(idem_md);
+        assert_eq!(
+            first.as_ref(),
+            format!("- Rotate API_KEY={expected_temp_tag}\n- Next? | A | B")
+        );
+        let second = redactor.redact_and_sanitize_preserving_lf(&first);
+        assert_eq!(second.as_ref(), first.as_ref());
+
+        // Literal `\n` stays a document line boundary so short values never glue onto following
+        // Markdown tables, headings, lists, or code fences.
+        let short_md = "API_KEY=abc\n| Q2 | A | B |\nTOKEN=x\n### Heading\nPASSWORD=no\n```";
+        assert_eq!(
+            redactor
+                .redact_and_sanitize_preserving_lf(short_md)
+                .as_ref(),
+            short_md
+        );
+
+        // Intra-line spoofed markers glued to real secrets still redact cleanly and idempotently.
+        for (input, expected, forbidden) in [
+            (
+                "API_KEY=[REDACTED:a:0000]Secret99",
+                format!(
+                    "API_KEY=[REDACTED:env_secret:{}]",
+                    sha256_prefix4(b"[REDACTED:a:0000]Secret99")
+                ),
+                "Secret99",
+            ),
+            (
+                "postgres://admin:super\t[REDACTED:a:0000]Secret99@db.local/app",
+                format!(
+                    "postgres://admin:[REDACTED:db_password:{}]@db.local/app",
+                    sha256_prefix4(b"super\t[REDACTED:a:0000]Secret99")
+                ),
+                "Secret99",
+            ),
+        ] {
+            let out = redactor.redact_and_sanitize_preserving_lf(input);
+            assert_eq!(out.as_ref(), expected, "input: {input:?}");
+            assert!(!out.contains(forbidden), "leaked {forbidden} in {out:?}");
+            assert_eq!(
+                redactor.redact_and_sanitize_preserving_lf(&out).as_ref(),
+                out.as_ref(),
+                "not idempotent for {input:?}"
+            );
+        }
+
+        // Pass-1 idempotency: valid markers stay intact across multiline Markdown documents.
+        for unchanged in [
+            "API_KEY=[REDACTED:env_secret:1234]\n- Next? | A | B",
+            "API_KEY=dev\n[REDACTED:env_secret:abcd]",
+            "Authorization: Bearer 1234567\n[REDACTED:aws_key:abcd]",
+            "API_KEY=\"[REDACTED:env_secret:abcd]\n\t \"",
+        ] {
+            assert_eq!(
+                redactor
+                    .redact_and_sanitize_preserving_lf(unchanged)
+                    .as_ref(),
+                unchanged,
+                "standalone marker must stay intact on pass 1: {unchanged:?}"
             );
         }
 

@@ -1712,6 +1712,7 @@ struct MacosBundleInputs {
     app_bin: PathBuf,
     daemon_bin: PathBuf,
     cli_bin: PathBuf,
+    hook_bin: PathBuf,
     info_plist: PathBuf,
     icns_icon: PathBuf,
 }
@@ -1920,11 +1921,11 @@ fn resolve_macos_bundle_inputs(
     profile: &str,
 ) -> Result<MacosBundleInputs, Box<dyn Error>> {
     let build_hint = if profile == "release" {
-        "cargo build --release -p termoth-app -p termoth-daemon -p termoth-cli"
+        "cargo build --release -p termoth-app -p termoth-daemon -p termoth-cli -p termoth-hook"
     } else if profile == "debug" {
-        "cargo build -p termoth-app -p termoth-daemon -p termoth-cli"
+        "cargo build -p termoth-app -p termoth-daemon -p termoth-cli -p termoth-hook"
     } else {
-        "cargo build --profile <name> -p termoth-app -p termoth-daemon -p termoth-cli"
+        "cargo build --profile <name> -p termoth-app -p termoth-daemon -p termoth-cli -p termoth-hook"
     };
 
     let require_bin = |name: &str| -> Result<PathBuf, Box<dyn Error>> {
@@ -1942,6 +1943,7 @@ fn resolve_macos_bundle_inputs(
     let app_bin = require_bin("termoth-app")?;
     let daemon_bin = require_bin("termothd")?;
     let cli_bin = require_bin("termoth")?;
+    let hook_bin = require_bin("termoth-hook")?;
 
     let info_plist = verify_regular_file_under(root, &["assets", "macos", "Info.plist"])?;
     let icns_icon = verify_regular_file_under(root, &["assets", "icons", "Termoth.icns"])?;
@@ -1951,6 +1953,7 @@ fn resolve_macos_bundle_inputs(
         app_bin,
         daemon_bin,
         cli_bin,
+        hook_bin,
         info_plist,
         icns_icon,
     })
@@ -2160,6 +2163,11 @@ fn populate_macos_bundle_dir(
     copy_regular_verified(&inputs.app_bin, &macos_dir.join("Termoth"), 0o755)?;
     copy_regular_verified(&inputs.daemon_bin, &macos_dir.join("termothd"), 0o755)?;
     copy_regular_verified(&inputs.cli_bin, &resources_bin_dir.join("termoth"), 0o755)?;
+    copy_regular_verified(
+        &inputs.hook_bin,
+        &resources_bin_dir.join("termoth-hook"),
+        0o755,
+    )?;
 
     Ok(())
 }
@@ -2201,6 +2209,13 @@ fn adhoc_codesign_macos_bundle(bundle_dir: &Path) -> Result<(), Box<dyn Error>> 
                 .join("Resources")
                 .join("bin")
                 .join("termoth"),
+        )?;
+        adhoc_codesign_target(
+            &bundle_dir
+                .join("Contents")
+                .join("Resources")
+                .join("bin")
+                .join("termoth-hook"),
         )?;
         adhoc_codesign_target(bundle_dir)?;
         Ok(())
@@ -2394,12 +2409,14 @@ mod tests {
         let app_bin = src_dir.join("termoth-app");
         let daemon_bin = src_dir.join("termothd");
         let cli_bin = src_dir.join("termoth");
+        let hook_bin = src_dir.join("termoth-hook");
         let info_plist = src_dir.join("Info.plist");
         let icns_icon = src_dir.join("Termoth.icns");
 
         fs::write(&app_bin, b"app-binary-v1")?;
         fs::write(&daemon_bin, b"daemon-binary-v1")?;
         fs::write(&cli_bin, b"cli-binary-v1")?;
+        fs::write(&hook_bin, b"hook-binary-v1")?;
         fs::write(&info_plist, b"<plist/>")?;
         fs::write(&icns_icon, b"icns-payload")?;
 
@@ -2407,6 +2424,7 @@ mod tests {
         let repo_root = workspace_root()?;
         let resolved = resolve_macos_bundle_inputs(&repo_root, &src_dir, "release")?;
         assert_eq!(resolved.app_bin, app_bin);
+        assert_eq!(resolved.hook_bin, hook_bin);
 
         let bad_root = tmp.join("bad-root");
         fs::create_dir_all(bad_root.join("assets").join("macos"))?;
@@ -2435,6 +2453,7 @@ mod tests {
             app_bin: app_bin.clone(),
             daemon_bin,
             cli_bin,
+            hook_bin,
             info_plist,
             icns_icon,
         };
@@ -2464,6 +2483,10 @@ mod tests {
             fs::read(bundle.join("Contents/Resources/bin/termoth"))?,
             b"cli-binary-v1"
         );
+        assert_eq!(
+            fs::read(bundle.join("Contents/Resources/bin/termoth-hook"))?,
+            b"hook-binary-v1"
+        );
         assert_eq!(fs::read(bundle.join("Contents/Info.plist"))?, b"<plist/>");
         assert_eq!(
             fs::read(bundle.join("Contents/Resources/Termoth.icns"))?,
@@ -2485,6 +2508,7 @@ mod tests {
                 "Contents/MacOS/Termoth",
                 "Contents/MacOS/termothd",
                 "Contents/Resources/bin/termoth",
+                "Contents/Resources/bin/termoth-hook",
             ] {
                 let bin_mode = fs::symlink_metadata(bundle.join(bin_rel))?
                     .permissions()
@@ -2504,6 +2528,10 @@ mod tests {
         assert_eq!(
             fs::read(bundle.join("Contents/Resources/bin/termoth"))?,
             b"cli-binary-v1"
+        );
+        assert_eq!(
+            fs::read(bundle.join("Contents/Resources/bin/termoth-hook"))?,
+            b"hook-binary-v1"
         );
 
         let mut out_entries: Vec<String> = fs::read_dir(&out_dir)?

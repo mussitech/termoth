@@ -17,12 +17,12 @@ pub use frame::{
 pub use messages::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DaemonMessage, HookEventNotice,
-    KeyEvent, KeyModifiers, MAX_APPROVAL_TIMEOUT_MS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus,
-    MthopPeerSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary,
+    HookEventSummary, KeyEvent, KeyModifiers, MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS,
+    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MAX_TIMELINE_EVENTS, MthopPeerStatus, MthopPeerSummary, PaneId, PanePidInfo, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    RenderDeltaPayload, SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -50,6 +50,8 @@ pub enum ProtocolError {
     },
     #[error("postcard codec error: {0}")]
     Codec(#[from] postcard::Error),
+    #[error("invalid 64-character hexadecimal SHA-256 digest")]
+    InvalidSha256Hex,
 }
 
 #[cfg(test)]
@@ -537,6 +539,23 @@ mod tests {
             list_timeline,
         )?;
 
+        let resolve_with_reason = ClientMessage::ResolveApprovalWithReason {
+            approval_id: ApprovalId(42),
+            expected_payload_sha256: digest,
+            decision: ApprovalDecision::Deny,
+            reason: Some("secret_deny_reason".to_owned()),
+        };
+        let resolve_reason_debug = format!("{resolve_with_reason:?}");
+        assert!(!resolve_reason_debug.contains("secret_deny_reason"));
+        assert!(!resolve_reason_debug.contains("90, 90"));
+        assert!(resolve_reason_debug.contains("reason_len: Some(18)"));
+        assert_v13_round_trip(
+            205,
+            Lane::EventsHooks,
+            resolve_with_reason.default_lane(),
+            resolve_with_reason,
+        )?;
+
         let ask = PendingAskSummary {
             ask_id: "secret_ask_id".to_owned(),
             priority: PendingAskPriority::P1Approval,
@@ -624,6 +643,123 @@ mod tests {
             timeline_msg.default_lane(),
             timeline_msg,
         )?;
+
+        let list_hooks = ClientMessage::ListHookEvents { limit: Some(25) };
+        assert_v13_round_trip(
+            206,
+            Lane::EventsHooks,
+            list_hooks.default_lane(),
+            list_hooks,
+        )?;
+
+        let hook_summary = HookEventSummary {
+            hook_event_id: 11,
+            pane_id: Some(PaneId(7)),
+            hook_name: "secret_hook_name".to_owned(),
+            agent_kind: "secret_hook_agent".to_owned(),
+            detail: "secret_hook_detail".to_owned(),
+            outcome: Some("secret_hook_outcome".to_owned()),
+            exit_code: Some(0),
+            duration_ms: Some(12),
+            created_at_ms: 1_767_158_700_000,
+        };
+        let hook_summary_debug = format!("{hook_summary:?}");
+        for sentinel in [
+            "secret_hook_name",
+            "secret_hook_agent",
+            "secret_hook_detail",
+            "secret_hook_outcome",
+        ] {
+            assert!(!hook_summary_debug.contains(sentinel));
+        }
+        let hooks_list = DaemonMessage::HookEventsList {
+            events: vec![hook_summary],
+        };
+        let hooks_list_debug = format!("{hooks_list:?}");
+        assert!(!hooks_list_debug.contains("secret_hook_detail"));
+        assert_v13_round_trip(
+            206,
+            Lane::EventsHooks,
+            hooks_list.default_lane(),
+            hooks_list,
+        )?;
+
+        // Verify redacted Debug on ApprovalRequest, HookEventNotice, DaemonMessage, and ResolveApproval.
+        let req_notice = ApprovalRequest {
+            approval_id: ApprovalId(55),
+            pane_id: PaneId(7),
+            summary: "secret_req_summary".to_owned(),
+            redacted_command: "secret_req_cmd".to_owned(),
+            payload_sha256: digest,
+            risk_level: ApprovalRiskLevel::Critical,
+            reason: "secret_req_reason".to_owned(),
+        };
+        let req_notice_debug = format!("{req_notice:?}");
+        for sentinel in [
+            "secret_req_summary",
+            "secret_req_cmd",
+            "secret_req_reason",
+            "90, 90",
+        ] {
+            assert!(!req_notice_debug.contains(sentinel));
+        }
+        let hook_notice_debug = format!(
+            "{:?}",
+            HookEventNotice {
+                pane_id: PaneId(7),
+                hook_name: "secret_notice_name".to_owned(),
+                detail: "secret_notice_detail".to_owned(),
+                timestamp_ms: 1_767_158_800_000,
+            }
+        );
+        assert!(!hook_notice_debug.contains("secret_notice_name"));
+        assert!(!hook_notice_debug.contains("secret_notice_detail"));
+
+        let resolve_client_debug = format!(
+            "{:?}",
+            ClientMessage::ResolveApproval {
+                approval_id: ApprovalId(55),
+                expected_payload_sha256: digest,
+                decision: ApprovalDecision::Approve,
+            }
+        );
+        assert!(!resolve_client_debug.contains("90, 90"));
+        assert!(resolve_client_debug.contains("expected_payload_sha256_len: 32"));
+
+        let resolve_ctl_debug = format!(
+            "{:?}",
+            CtlRequest::ResolveApproval {
+                approval_id: ApprovalId(55),
+                expected_payload_sha256: digest,
+                decision: ApprovalDecision::Approve,
+            }
+        );
+        assert!(!resolve_ctl_debug.contains("90, 90"));
+        assert!(resolve_ctl_debug.contains("expected_payload_sha256_len: 32"));
+
+        let resolved_daemon_debug = format!(
+            "{:?}",
+            DaemonMessage::ApprovalResolved {
+                approval_id: ApprovalId(55),
+                applied: true,
+                reason: Some("secret_resolved_reason".to_owned()),
+            }
+        );
+        assert!(!resolved_daemon_debug.contains("secret_resolved_reason"));
+        assert!(resolved_daemon_debug.contains("reason_len: Some(22)"));
+
+        // Canonical SHA-256 hex round-trip and malformed input rejection.
+        let encoded_hex = encode_sha256_hex(&digest);
+        assert_eq!(encoded_hex.len(), SHA256_HEX_LEN);
+        assert_eq!(decode_sha256_hex(&encoded_hex)?, digest);
+        assert_eq!(
+            decode_sha256_hex(&encoded_hex.to_ascii_uppercase())?,
+            digest
+        );
+        assert!(matches!(
+            decode_sha256_hex("not-hex"),
+            Err(ProtocolError::InvalidSha256Hex)
+        ));
 
         // PendingAskPriority ordering: P0Critical < P1Approval < P2Reply < P3Decision.
         let mut priorities = [

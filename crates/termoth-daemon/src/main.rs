@@ -19,7 +19,9 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("termothd: failed to initialize async runtime: {err}");
+            let safe_err =
+                termoth_redact::strip_terminal_escapes_and_invisibles(&err.to_string(), true);
+            eprintln!("termothd: failed to initialize async runtime: {safe_err}");
             return ExitCode::FAILURE;
         }
     };
@@ -27,7 +29,9 @@ fn main() -> ExitCode {
     match runtime.block_on(run_from_args()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("termothd: {err}");
+            let safe_err =
+                termoth_redact::strip_terminal_escapes_and_invisibles(&err.to_string(), true);
+            eprintln!("termothd: {safe_err}");
             ExitCode::FAILURE
         }
     }
@@ -83,7 +87,7 @@ async fn run_from_args() -> Result<(), DaemonError> {
         None => StoreConfig::Default,
     };
 
-    let config = DaemonConfig::new(endpoint, store);
+    let config = DaemonConfig::new(endpoint, store).with_default_mthop();
     let server = DaemonServer::bind(config).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(wait_for_termination_signal(shutdown_tx));

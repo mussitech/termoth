@@ -20,6 +20,7 @@
 //!   persistence or broadcast.
 
 mod client;
+mod control_plane;
 mod pane_actor;
 mod server;
 mod store_worker;
@@ -29,22 +30,27 @@ mod store_worker;
 mod sys;
 mod transport;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
-    ApprovalId, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate, PaneSummary,
-    ProtocolError,
+    ApprovalId, ApprovalOutcome, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate,
+    PaneSummary, ProtocolError,
 };
 use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
 use termoth_redact::RedactError;
 use termoth_store::StoreError;
+use termoth_timeline::TimelineError;
 use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
 pub use client::{DaemonClient, DaemonEventStream};
+pub use control_plane::{
+    DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
+};
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
 };
@@ -128,6 +134,8 @@ pub enum DaemonError {
     Store(#[from] StoreError),
     #[error("secret redactor error: {0}")]
     Redact(#[from] RedactError),
+    #[error("timeline/approval broker error: {0}")]
+    Timeline(#[from] TimelineError),
     #[error("could not determine user runtime directory for local IPC socket")]
     MissingRuntimeDir,
     #[error("unsafe IPC socket path `{}`: {reason}", .path.display())]
@@ -206,11 +214,15 @@ pub struct DaemonConfig {
     pub max_panes: usize,
     /// Maximum concurrent attached subscribers per pane.
     pub max_subscribers_per_pane: usize,
+    /// Optional path to a read-only `mthop` v5 `bus.db` mailbox (`None` disables `mthop` reading).
+    pub mthop_db_path: Option<PathBuf>,
+    /// Additional workspace root directories scanned read-only for P3 pending-decision files.
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 impl DaemonConfig {
-    /// Builds a default daemon configuration using the platform's owner-only IPC endpoint and
-    /// default SQLite state store path.
+    /// Builds a default daemon configuration using the platform's owner-only IPC endpoint,
+    /// default SQLite state store path, and default read-only `mthop` path (when resolvable).
     pub fn with_defaults() -> Result<Self, DaemonError> {
         Ok(Self {
             endpoint: default_ipc_endpoint()?,
@@ -222,10 +234,15 @@ impl DaemonConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_panes: DEFAULT_MAX_PANES,
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
+            mthop_db_path: termoth_adapters::default_mthop_db_path().ok(),
+            workspace_roots: Vec::new(),
         })
     }
 
     /// Builds a daemon configuration targeting an explicit IPC endpoint and store configuration.
+    ///
+    /// Leaves `mthop_db_path = None` and `workspace_roots = []` by default so isolated instances
+    /// and tests never read host `mthop` state unless configured explicitly.
     #[must_use]
     pub fn new(endpoint: IpcEndpoint, store: StoreConfig) -> Self {
         Self {
@@ -238,7 +255,58 @@ impl DaemonConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_panes: DEFAULT_MAX_PANES,
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
+            mthop_db_path: None,
+            workspace_roots: Vec::new(),
         }
+    }
+
+    /// Enables default read-only `mthop` v5 discovery on this daemon configuration when resolvable.
+    #[must_use]
+    pub fn with_default_mthop(mut self) -> Self {
+        self.mthop_db_path = termoth_adapters::default_mthop_db_path().ok();
+        self
+    }
+}
+
+/// Terminal outcome returned by [`DaemonClient::submit_approval`].
+///
+/// The optional `reason` string is redacted in [`fmt::Debug`] output so structured logs
+/// never leak denial or resolution text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalSubmissionOutcome {
+    pub approval_id: ApprovalId,
+    pub outcome: ApprovalOutcome,
+    pub reason: Option<String>,
+}
+
+impl fmt::Debug for ApprovalSubmissionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalSubmissionOutcome")
+            .field("approval_id", &self.approval_id)
+            .field("outcome", &self.outcome)
+            .field("reason_len", &self.reason.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// Confirmation returned by [`DaemonClient::resolve_approval`].
+///
+/// The optional `reason` string is redacted in [`fmt::Debug`] output so structured logs
+/// never leak user-supplied denial reasons.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalResolutionAck {
+    pub approval_id: ApprovalId,
+    pub applied: bool,
+    pub reason: Option<String>,
+}
+
+impl fmt::Debug for ApprovalResolutionAck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalResolutionAck")
+            .field("approval_id", &self.approval_id)
+            .field("applied", &self.applied)
+            .field("reason_len", &self.reason.as_ref().map(String::len))
+            .finish()
     }
 }
 
@@ -261,7 +329,11 @@ pub struct AttachedPane {
 }
 
 /// Asynchronous server-pushed event delivered by [`DaemonClient::recv_event`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Free-text fields, terminal cell buffers, and digests are redacted in [`fmt::Debug`] output
+/// (printing byte lengths or metadata only) so structured logs never leak terminal output or
+/// approval/hook payloads.
+#[derive(Clone, PartialEq, Eq)]
 pub enum DaemonEvent {
     RenderDelta {
         pane_id: PaneId,
@@ -288,6 +360,55 @@ pub enum DaemonEvent {
         code: String,
         message: String,
     },
+}
+
+impl fmt::Debug for DaemonEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RenderDelta { pane_id, seq, .. } => f
+                .debug_struct("RenderDelta")
+                .field("pane_id", pane_id)
+                .field("seq", seq)
+                .finish(),
+            Self::KeyModeChanged { pane_id, key_mode } => f
+                .debug_struct("KeyModeChanged")
+                .field("pane_id", pane_id)
+                .field("key_mode", key_mode)
+                .finish(),
+            Self::PaneStatusUpdate(update) => f
+                .debug_struct("PaneStatusUpdate")
+                .field("pane_id", &update.pane_id)
+                .field("status", &update.status)
+                .field("title_len", &update.title.as_ref().map(String::len))
+                .field("cwd_len", &update.cwd.as_ref().map(String::len))
+                .field("last_exit_code", &update.last_exit_code)
+                .finish(),
+            Self::PaneClosed { pane_id, exit_code } => f
+                .debug_struct("PaneClosed")
+                .field("pane_id", pane_id)
+                .field("exit_code", exit_code)
+                .finish(),
+            Self::ApprovalRequest(req) => f.debug_tuple("ApprovalRequest").field(req).finish(),
+            Self::ApprovalResolved {
+                approval_id,
+                applied,
+                reason,
+            } => f
+                .debug_struct("ApprovalResolved")
+                .field("approval_id", approval_id)
+                .field("applied", applied)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
+            Self::HookEventNotice(notice) => {
+                f.debug_tuple("HookEventNotice").field(notice).finish()
+            }
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message_len", &message.len())
+                .finish(),
+        }
+    }
 }
 
 /// Encodes a [`PaneSnapshotPayload`] into compact binary bytes for `DaemonMessage::PaneAttached`.

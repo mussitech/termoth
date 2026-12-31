@@ -20,8 +20,8 @@ mod tailer;
 
 pub use approval_fsm::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason,
-    DEFAULT_MAX_RESOLVED_HISTORY, MAX_PENDING_APPROVALS, PendingApproval, compute_payload_sha256,
-    decode_payload_sha256_hex, encode_payload_sha256_hex,
+    DEFAULT_MAX_RESOLVED_HISTORY, MAX_PENDING_APPROVALS, PendingApproval, PreparedApproval,
+    compute_payload_sha256, decode_payload_sha256_hex, encode_payload_sha256_hex,
 };
 pub use model::{
     MAX_DIFF_HUNK_PREVIEW_BYTES, MAX_DIFF_PATH_BYTES, MAX_EVENT_BODY_BYTES, MAX_EVENT_ID_BYTES,

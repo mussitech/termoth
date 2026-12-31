@@ -1,46 +1,17 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path};
 
-use termoth_redact::{RedactionFinding, Redactor, sha256_prefix4};
+use termoth_redact::{Redactor, is_unsafe_invisible_or_control};
 
 use crate::AdapterError;
 
 /// Returns `true` for Unicode control characters, BiDi override/isolate characters,
-/// Unicode format (`Cf`), variation-selector, tag, and default-ignorable invisible
-/// filler characters.
+/// Unicode format (`Cf`), line/paragraph separators (`U+2028`/`U+2029`), variation-selector,
+/// tag, and default-ignorable invisible filler characters.
 pub(crate) fn is_disallowed_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{115F}'..='\u{1160}'
-                | '\u{17B4}'..='\u{17B5}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-                | '\u{FFF0}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0000}'..='\u{E0FFF}'
-        )
+    is_unsafe_invisible_or_control(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 fn reject_parent_dir_and_control_bytes(path: &Path) -> Result<(), AdapterError> {
@@ -212,6 +183,15 @@ pub(crate) fn validate_real_dir_not_symlink(dir: &Path) -> Result<Metadata, Adap
     Ok(meta)
 }
 
+/// Validates that `dir` is an absolute local path resolving to a real non-symlink directory
+/// (rejecting `..` traversal, control characters, UNC/device paths, Unix symlinks, and
+/// Windows NTFS reparse points).
+pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
+    validate_absolute_local_dir_path(dir)?;
+    let _ = validate_real_dir_not_symlink(dir)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnixFileIdentity {
@@ -352,349 +332,44 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy)]
-enum ViewMode {
-    Stripped,
-    NormalizedLineSeps,
-}
-
-struct MappedInterval {
-    start: usize,
-    end: usize,
-    priority: u8,
-    kind: String,
-}
-
-fn is_kept_multiline_char(ch: char) -> bool {
-    !is_disallowed_control(ch) || ch == '\n' || ch == '\t'
-}
-
-fn for_each_projected_char(raw: &str, mode: ViewMode, mut emit: impl FnMut(char, usize, usize)) {
-    match mode {
-        ViewMode::Stripped => {
-            for (idx, ch) in raw.char_indices() {
-                if is_kept_multiline_char(ch) {
-                    emit(ch, idx, idx + ch.len_utf8());
-                }
-            }
-        }
-        ViewMode::NormalizedLineSeps => {
-            let mut pending_cr: Option<(usize, usize)> = None;
-            for (idx, ch) in raw.char_indices() {
-                let end = idx + ch.len_utf8();
-                if ch == '\r' {
-                    if let Some((cr_start, cr_end)) = pending_cr.replace((idx, end)) {
-                        emit('\n', cr_start, cr_end);
-                    }
-                } else if ch == '\n' {
-                    if let Some((cr_start, _)) = pending_cr.take() {
-                        emit('\n', cr_start, end);
-                    } else {
-                        emit('\n', idx, end);
-                    }
-                } else if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
-                    if let Some((cr_start, cr_end)) = pending_cr.take() {
-                        emit('\n', cr_start, cr_end);
-                    }
-                    emit('\n', idx, end);
-                } else if is_kept_multiline_char(ch) {
-                    if let Some((cr_start, cr_end)) = pending_cr.take() {
-                        emit('\n', cr_start, cr_end);
-                    }
-                    emit(ch, idx, end);
-                }
-            }
-            if let Some((cr_start, cr_end)) = pending_cr {
-                emit('\n', cr_start, cr_end);
-            }
-        }
-    }
-}
-
-fn build_projected_view(raw: &str, mode: ViewMode) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for_each_projected_char(raw, mode, |ch, _, _| out.push(ch));
-    out
-}
-
-fn map_findings_to_raw(
-    raw: &str,
-    mode: ViewMode,
-    findings: &[RedactionFinding],
-    priority: u8,
-    out: &mut Vec<MappedInterval>,
-) {
-    if findings.is_empty() {
-        return;
-    }
-
-    let mut view_pos = 0usize;
-    let mut f_idx = 0usize;
-    let mut current_raw_start: Option<usize> = None;
-    let mut current_raw_end = 0usize;
-
-    for_each_projected_char(raw, mode, |ch, raw_start, raw_end| {
-        let unit_start = view_pos;
-        let unit_end = view_pos + ch.len_utf8();
-        view_pos = unit_end;
-
-        while let Some(finding) = findings.get(f_idx) {
-            let f_start = finding.byte_range.start;
-            let f_end = finding.byte_range.end;
-            if f_start >= f_end || f_end <= unit_start {
-                if let Some(rs) = current_raw_start.take()
-                    && rs < current_raw_end
-                {
-                    out.push(MappedInterval {
-                        start: rs,
-                        end: current_raw_end,
-                        priority,
-                        kind: finding.kind.clone(),
-                    });
-                }
-                f_idx += 1;
-                continue;
-            }
-            if f_start < unit_end {
-                if current_raw_start.is_none() {
-                    current_raw_start = Some(raw_start);
-                }
-                current_raw_end = raw_end;
-                if f_end <= unit_end {
-                    if let Some(rs) = current_raw_start.take()
-                        && rs < current_raw_end
-                    {
-                        out.push(MappedInterval {
-                            start: rs,
-                            end: current_raw_end,
-                            priority,
-                            kind: finding.kind.clone(),
-                        });
-                    }
-                    f_idx += 1;
-                }
-            }
-            break;
-        }
-    });
-
-    if let Some(rs) = current_raw_start.take()
-        && let Some(finding) = findings.get(f_idx)
-        && rs < current_raw_end
-    {
-        out.push(MappedInterval {
-            start: rs,
-            end: current_raw_end,
-            priority,
-            kind: finding.kind.clone(),
-        });
-    }
-}
-
-fn push_clean_multiline(out: &mut String, slice: &str, has_disallowed: bool) {
-    if !has_disallowed {
-        out.push_str(slice);
-        return;
-    }
-    for ch in slice.chars() {
-        if is_kept_multiline_char(ch) {
-            out.push(ch);
-        }
-    }
-}
-
-/// Scans unmutated views of `raw` (raw input, a line-separator-normalized view where bare `\r`,
-/// `U+0085`, `U+2028`, and `U+2029` become `\n` and other disallowed controls are stripped, and
-/// a disallowed-stripped view retaining only literal `\n` and `\t`), maps all findings back to
-/// `raw` byte boundaries, merges overlapping spans, and emits the redacted clean output once.
+/// Redacts `raw` across ANSI CSI/OSC/DCS/APC/PM/SOS escape-stripped, line-normalized, and
+/// boundary-normalized views via `termoth-redact`'s linear-time span-union engine.
 ///
-/// Scanning unmutated views prevents an earlier pass from replacing a token or PEM prefix with
-/// `[REDACTED:...]` before normalized or stripped passes see the full secret.
-///
-/// When `preserve_newlines` is `true`, each redacted span emits the exact count of literal `\n`
-/// bytes it covered so caller 1-based line numbers remain accurate.
+/// When `preserve_newlines` is `true`, delegates to
+/// [`Redactor::redact_and_sanitize_preserving_lf`] so exact literal `\n` counts are preserved
+/// across unredacted and redacted spans without turning bare `\r`/`U+0085`/`U+2028`/`U+2029`
+/// into extra output lines.
 pub(crate) fn redact_multiline_clean<'a>(
     raw: &'a str,
     redactor: &Redactor,
     preserve_newlines: bool,
 ) -> Cow<'a, str> {
-    let mut has_disallowed = false;
-    let mut has_bare_line_sep = false;
-    let mut pending_cr = false;
-    for ch in raw.chars() {
-        if ch == '\r' {
-            has_disallowed = true;
-            if pending_cr {
-                has_bare_line_sep = true;
-            }
-            pending_cr = true;
-        } else if ch == '\n' {
-            pending_cr = false;
-        } else if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
-            has_disallowed = true;
-            has_bare_line_sep = true;
-            pending_cr = false;
-        } else if is_kept_multiline_char(ch) {
-            if pending_cr {
-                has_bare_line_sep = true;
-                pending_cr = false;
-            }
-        } else {
-            has_disallowed = true;
-        }
-    }
-    if pending_cr {
-        has_bare_line_sep = true;
-    }
-
-    let mut intervals: Vec<MappedInterval> = Vec::new();
-
-    for finding in redactor.redact_with_report(raw).findings {
-        if finding.byte_range.start < finding.byte_range.end {
-            intervals.push(MappedInterval {
-                start: finding.byte_range.start,
-                end: finding.byte_range.end,
-                priority: 0,
-                kind: finding.kind,
-            });
-        }
-    }
-
-    let stripped_view = if has_disallowed {
-        if has_bare_line_sep {
-            let nl_view = build_projected_view(raw, ViewMode::NormalizedLineSeps);
-            let nl_report = redactor.redact_with_report(&nl_view);
-            map_findings_to_raw(
-                raw,
-                ViewMode::NormalizedLineSeps,
-                &nl_report.findings,
-                1,
-                &mut intervals,
-            );
-            let nl_collapsed = redactor.redact_collapsed_with_report(&nl_view);
-            map_findings_to_raw(
-                raw,
-                ViewMode::NormalizedLineSeps,
-                &nl_collapsed.findings,
-                2,
-                &mut intervals,
-            );
-        }
-
-        let stripped = build_projected_view(raw, ViewMode::Stripped);
-        let stripped_report = redactor.redact_with_report(&stripped);
-        map_findings_to_raw(
-            raw,
-            ViewMode::Stripped,
-            &stripped_report.findings,
-            3,
-            &mut intervals,
-        );
-        let stripped_collapsed = redactor.redact_collapsed_with_report(&stripped);
-        map_findings_to_raw(
-            raw,
-            ViewMode::Stripped,
-            &stripped_collapsed.findings,
-            4,
-            &mut intervals,
-        );
-        Some(stripped)
+    if preserve_newlines {
+        redactor.redact_and_sanitize_preserving_lf(raw)
     } else {
-        for finding in redactor.redact_collapsed_with_report(raw).findings {
-            if finding.byte_range.start < finding.byte_range.end {
-                intervals.push(MappedInterval {
-                    start: finding.byte_range.start,
-                    end: finding.byte_range.end,
-                    priority: 1,
-                    kind: finding.kind,
-                });
-            }
-        }
-        None
-    };
-
-    if intervals.is_empty() {
-        return match stripped_view {
-            Some(stripped) => Cow::Owned(stripped),
-            None => Cow::Borrowed(raw),
-        };
+        Cow::Owned(redactor.redact_and_sanitize(raw, false, usize::MAX))
     }
-
-    intervals.sort_by_key(|iv| (iv.start, Reverse(iv.end), iv.priority));
-
-    let mut merged: Vec<MappedInterval> = Vec::with_capacity(intervals.len());
-    for iv in intervals {
-        if iv.start >= iv.end || iv.end > raw.len() {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && iv.start < last.end
-        {
-            last.end = last.end.max(iv.end);
-        } else {
-            merged.push(iv);
-        }
-    }
-
-    let mut out = String::with_capacity(raw.len());
-    let mut cursor = 0usize;
-    for iv in merged {
-        if iv.start < cursor || iv.end > raw.len() || iv.start >= iv.end {
-            continue;
-        }
-        let Some(span) = raw.get(iv.start..iv.end) else {
-            continue;
-        };
-        if let Some(prefix) = raw.get(cursor..iv.start) {
-            push_clean_multiline(&mut out, prefix, has_disallowed);
-        }
-        let hash_prefix = sha256_prefix4(span.as_bytes());
-        out.push_str("[REDACTED:");
-        out.push_str(&iv.kind);
-        out.push(':');
-        out.push_str(&hash_prefix);
-        out.push(']');
-        if preserve_newlines {
-            let newline_count = span.bytes().filter(|&b| b == b'\n').count();
-            for _ in 0..newline_count {
-                out.push('\n');
-            }
-        }
-        cursor = iv.end;
-    }
-    if let Some(tail) = raw.get(cursor..) {
-        push_clean_multiline(&mut out, tail, has_disallowed);
-    }
-
-    Cow::Owned(out)
 }
 
-/// Redacts `raw` first (catching multiline secrets such as PEM blocks), strips disallowed
-/// invisible/control characters while preserving `\n`/`\t` and runs collapsed redaction
-/// (catching invisible-char-split and `U+2028`/`U+2029`-split multiline secrets before
-/// newlines collapse into spaces), then normalizes into a single line and runs a final
-/// collapsed redaction pass.
+/// Redacts `raw` via `termoth-redact`'s escape-aware multi-pass span-union engine and collapses
+/// whitespace into a clean, trimmed single line without truncating.
 pub(crate) fn redact_single_line_unbounded(raw: &str, redactor: &Redactor) -> String {
-    let multiline_clean = redact_multiline_clean(raw, redactor, false);
-    let clean = sanitize_single_line(multiline_clean.as_ref());
-    redactor
-        .redact_collapsed_with_report(&clean)
-        .text
-        .into_owned()
+    let sanitized = redactor.redact_and_sanitize(raw, true, usize::MAX);
+    sanitize_single_line(&sanitized)
 }
 
-/// Redacts `raw` first (catching multiline secrets such as PEM blocks), normalizes into a
-/// control-, BiDi-, and zero-width-free single line, re-runs collapsed redaction to catch
-/// control-char-split secrets, and bounds the result to `max_bytes`.
+/// Redacts `raw` via `termoth-redact`'s escape-aware multi-pass span-union engine, collapses
+/// whitespace into a clean, trimmed single line, and bounds the result to `max_bytes`.
 pub(crate) fn redact_single_line(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
     let final_text = redact_single_line_unbounded(raw, redactor);
     truncate_utf8(&final_text, max_bytes).to_owned()
 }
 
-/// Redacts `raw` first, strips disallowed control/BiDi characters (preserving `\n` and `\t`),
-/// re-runs collapsed redaction to catch control-char-split secrets, and bounds to `max_bytes`.
+/// Redacts `raw` via `termoth-redact`'s escape-aware multi-pass span-union engine (preserving
+/// `\n` and `\t` while stripping ANSI escapes and disallowed controls/BiDi/invisibles), trims
+/// surrounding whitespace, and bounds the result to `max_bytes`.
 pub(crate) fn redact_text_bounded(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
-    let clean = redact_multiline_clean(raw, redactor, false);
+    let clean = redactor.redact_and_sanitize(raw, false, usize::MAX);
     truncate_utf8(clean.trim(), max_bytes).to_owned()
 }
 

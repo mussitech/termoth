@@ -10,8 +10,16 @@ use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, MAX_QUEUED_INPUT_BYTES,
     StoreConfig, default_ipc_endpoint, init_tracing, wait_for_termination_signal,
 };
-use termoth_protocol::{PaneId, PaneStatus, PaneSummary, SpawnPaneRequest, TerminalSize};
+use termoth_protocol::{
+    ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
+    MthopPeerSummary, PaneId, PaneStatus, PaneSummary, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
+    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+};
+use termoth_redact::strip_terminal_escapes_and_invisibles;
 use tokio::sync::oneshot;
+
+const DEFAULT_LIST_LIMIT: u32 = 50;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,6 +38,14 @@ enum TopCommand {
     Daemon(DaemonArgs),
     /// Send control commands to a running termothd instance.
     Ctl(CtlArgs),
+    /// List or CAS-resolve pending user-attention asks (P0..P3).
+    Asks(AsksArgs),
+    /// List recent redacted hook events recorded by termothd.
+    Hooks(HooksArgs),
+    /// Show live read-only mthop v5 peers and unread/reply counters.
+    Mthop(MthopArgs),
+    /// List recent redacted activity timeline events.
+    Timeline(TimelineArgs),
 }
 
 #[derive(Debug, Args)]
@@ -52,6 +68,84 @@ struct CtlArgs {
     json: bool,
     #[command(subcommand)]
     action: CtlAction,
+}
+
+#[derive(Debug, Args)]
+struct AsksArgs {
+    /// Override the Unix socket path or Windows named pipe endpoint.
+    #[arg(long, global = true)]
+    socket: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Option<AsksAction>,
+}
+
+#[derive(Debug, Subcommand)]
+enum AsksAction {
+    /// List pending asks ordered P0..P3 (default when no subcommand is given).
+    List,
+    /// Approve a pending CAS approval request by ID and exact 64-hex SHA-256 digest.
+    Approve {
+        /// Target approval ID (e.g. `1` or `approval-1`).
+        #[arg(value_parser = parse_approval_id)]
+        approval_id: ApprovalId,
+        /// Exact 64-character hexadecimal SHA-256 digest of the approved payload.
+        #[arg(long, value_parser = parse_sha256_hex)]
+        sha256: [u8; 32],
+    },
+    /// Deny a pending CAS approval request by ID and exact 64-hex SHA-256 digest.
+    Deny {
+        /// Target approval ID (e.g. `1` or `approval-1`).
+        #[arg(value_parser = parse_approval_id)]
+        approval_id: ApprovalId,
+        /// Exact 64-character hexadecimal SHA-256 digest of the denied payload.
+        #[arg(long, value_parser = parse_sha256_hex)]
+        sha256: [u8; 32],
+        /// Optional denial reason surfaced to the waiting hook (redacted by termothd).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct HooksArgs {
+    /// Override the Unix socket path or Windows named pipe endpoint.
+    #[arg(long)]
+    socket: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+    /// Maximum number of recent hook events to display.
+    #[arg(long, default_value_t = DEFAULT_LIST_LIMIT)]
+    limit: u32,
+}
+
+#[derive(Debug, Args)]
+struct MthopArgs {
+    /// Override the Unix socket path or Windows named pipe endpoint.
+    #[arg(long)]
+    socket: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TimelineArgs {
+    /// Override the Unix socket path or Windows named pipe endpoint.
+    #[arg(long)]
+    socket: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+    /// Filter timeline events to a single pane ID (e.g. `1` or `pane-1`).
+    #[arg(long, value_parser = parse_pane_id)]
+    pane: Option<PaneId>,
+    /// Maximum number of recent timeline events to display.
+    #[arg(long, default_value_t = DEFAULT_LIST_LIMIT)]
+    limit: u32,
 }
 
 #[derive(Debug, Subcommand)]
@@ -127,6 +221,37 @@ fn parse_pane_id(raw: &str) -> Result<PaneId, String> {
     Ok(PaneId(id))
 }
 
+fn parse_approval_id(raw: &str) -> Result<ApprovalId, String> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_prefix("approval-").unwrap_or(trimmed);
+    let id = numeric.parse::<u64>().map_err(|_| {
+        format!("invalid approval id `{raw}` (expected positive integer or `approval-<id>`)")
+    })?;
+    if id == 0 {
+        return Err("approval id must be greater than zero".to_owned());
+    }
+    Ok(ApprovalId(id))
+}
+
+/// Strictly parses a 64-character hexadecimal SHA-256 digest into `[u8; 32]` without panicking.
+fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != SHA256_HEX_LEN {
+        return Err(format!(
+            "invalid --sha256 length: expected exactly {SHA256_HEX_LEN} hex characters, got {}",
+            bytes.len()
+        ));
+    }
+
+    decode_sha256_hex(raw).map_err(|_| {
+        "invalid --sha256: contains non-hexadecimal character (expected 0-9, a-f, A-F)".to_owned()
+    })
+}
+
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    encode_sha256_hex(digest)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -140,7 +265,10 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("termoth: failed to initialize async runtime: {err}");
+            eprintln!(
+                "termoth: failed to initialize async runtime: {}",
+                sanitize_terminal_text(&err.to_string())
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -148,7 +276,7 @@ fn main() -> ExitCode {
     match runtime.block_on(dispatch(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("termoth: {err}");
+            eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -158,6 +286,10 @@ async fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.command {
         TopCommand::Daemon(args) => run_daemon(args).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
+        TopCommand::Asks(args) => run_asks(args).await,
+        TopCommand::Hooks(args) => run_hooks(args).await,
+        TopCommand::Mthop(args) => run_mthop(args).await,
+        TopCommand::Timeline(args) => run_timeline(args).await,
     }
 }
 
@@ -168,10 +300,204 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {
         None => StoreConfig::Default,
     };
 
-    let server = DaemonServer::bind(DaemonConfig::new(endpoint, store)).await?;
+    let config = DaemonConfig::new(endpoint, store).with_default_mthop();
+    let server = DaemonServer::bind(config).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(wait_for_termination_signal(shutdown_tx));
     server.serve_until(shutdown_rx).await
+}
+
+async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
+    let endpoint = resolve_endpoint(args.socket.as_deref())?;
+    let client = DaemonClient::connect(&endpoint).await?;
+
+    match args.action.unwrap_or(AsksAction::List) {
+        AsksAction::List => {
+            let asks = client.list_pending_asks().await?;
+            if args.json {
+                let rows: Vec<PendingAskJson> =
+                    asks.into_iter().map(PendingAskJson::from).collect();
+                print_json(&rows)?;
+            } else if asks.is_empty() {
+                println!("no pending asks");
+            } else {
+                for ask in asks {
+                    let id_col = ask
+                        .approval_id
+                        .map_or_else(|| sanitize_terminal_text(&ask.ask_id), |id| id.to_string());
+                    let source_col = match ask.pane_id {
+                        Some(pane) => format!("{}({pane})", format_ask_source(ask.source)),
+                        None => format_ask_source(ask.source).to_owned(),
+                    };
+                    let title = sanitize_terminal_text(&ask.title);
+                    let detail = sanitize_terminal_text(&ask.detail);
+                    let summary = if detail.is_empty() || detail == title {
+                        title
+                    } else if title.is_empty() {
+                        detail
+                    } else {
+                        format!("{title} | {detail}")
+                    };
+                    let sha_col = ask
+                        .payload_sha256
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), format_sha256_hex);
+                    println!(
+                        "{id_col}\t{}\t{}\t{source_col}\t{summary}\t{sha_col}",
+                        format_priority(ask.priority),
+                        format_risk(ask.risk_level),
+                    );
+                }
+            }
+        }
+        AsksAction::Approve {
+            approval_id,
+            sha256,
+        } => {
+            let ack = client
+                .resolve_approval(approval_id, sha256, ApprovalDecision::Approve, None)
+                .await?;
+            if args.json {
+                print_json(&ResolveAskJson {
+                    ok: true,
+                    approval_id: ack.approval_id.0,
+                    label: ack.approval_id.to_string(),
+                    decision: "approve",
+                    applied: ack.applied,
+                    reason: ack.reason.as_deref().map(sanitize_json_text),
+                })?;
+            } else {
+                println!("approved {}", ack.approval_id);
+            }
+        }
+        AsksAction::Deny {
+            approval_id,
+            sha256,
+            reason,
+        } => {
+            let ack = client
+                .resolve_approval(approval_id, sha256, ApprovalDecision::Deny, reason)
+                .await?;
+            if args.json {
+                print_json(&ResolveAskJson {
+                    ok: true,
+                    approval_id: ack.approval_id.0,
+                    label: ack.approval_id.to_string(),
+                    decision: "deny",
+                    applied: ack.applied,
+                    reason: ack.reason.as_deref().map(sanitize_json_text),
+                })?;
+            } else {
+                match ack.reason.as_deref() {
+                    Some(text) if !text.is_empty() => {
+                        println!(
+                            "denied {} ({})",
+                            ack.approval_id,
+                            sanitize_terminal_text(text)
+                        );
+                    }
+                    _ => println!("denied {}", ack.approval_id),
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
+    let endpoint = resolve_endpoint(args.socket.as_deref())?;
+    let client = DaemonClient::connect(&endpoint).await?;
+    let events = client.list_hook_events(Some(args.limit)).await?;
+
+    if args.json {
+        let rows: Vec<HookEventJson> = events.into_iter().map(HookEventJson::from).collect();
+        print_json(&rows)?;
+    } else if events.is_empty() {
+        println!("no hook events");
+    } else {
+        for ev in events {
+            let pane = ev
+                .pane_id
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let outcome = ev
+                .outcome
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            println!(
+                "{}\t{pane}\t{}\t{}\t{outcome}\t{}",
+                ev.created_at_ms,
+                sanitize_terminal_text(&ev.agent_kind),
+                sanitize_terminal_text(&ev.hook_name),
+                sanitize_terminal_text(&ev.detail),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_mthop(args: MthopArgs) -> Result<(), DaemonError> {
+    let endpoint = resolve_endpoint(args.socket.as_deref())?;
+    let client = DaemonClient::connect(&endpoint).await?;
+    let peers = client.list_mthop_peers().await?;
+
+    if args.json {
+        let rows: Vec<MthopPeerJson> = peers.into_iter().map(MthopPeerJson::from).collect();
+        print_json(&rows)?;
+    } else if peers.is_empty() {
+        println!("no mthop peers");
+    } else {
+        for peer in peers {
+            let agent = peer
+                .agent
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .unwrap_or_else(|| "-".to_owned());
+            println!(
+                "{}\t{agent}\t{}\tpending={}\treply={}\tlast_used_ms={}",
+                sanitize_terminal_text(&peer.name),
+                format_mthop_status(peer.status),
+                peer.pending_messages,
+                peer.needs_reply_count,
+                peer.last_used_at_ms,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_timeline(args: TimelineArgs) -> Result<(), DaemonError> {
+    let endpoint = resolve_endpoint(args.socket.as_deref())?;
+    let client = DaemonClient::connect(&endpoint).await?;
+    let events = client.list_timeline(args.pane, args.limit).await?;
+
+    if args.json {
+        let rows: Vec<TimelineEventJson> =
+            events.into_iter().map(TimelineEventJson::from).collect();
+        print_json(&rows)?;
+    } else if events.is_empty() {
+        println!("no timeline events");
+    } else {
+        for ev in events {
+            let pane = ev
+                .pane_id
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let diff = ev.diff_origin.map_or("-", format_diff_origin);
+            println!(
+                "{}\t{pane}\t{}\t{}\t{diff}\t{}",
+                ev.timestamp_ms,
+                format_actor(ev.actor),
+                sanitize_terminal_text(&ev.kind),
+                sanitize_terminal_text(&ev.summary),
+            );
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
@@ -373,14 +699,18 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
     Ok(buf)
 }
 
-/// Replaces C0 (`U+0000..=U+001F`, `U+007F`) and C1 (`U+0080..=U+009F`) control characters with
-/// `?` so untrusted pane titles or working directories cannot inject escape sequences or spoof
-/// table columns in `termoth ctl list`.
+/// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
+/// default-ignorable invisibles and collapses line breaks/tabs to spaces so untrusted text
+/// cannot inject escape sequences or forge columns in human CLI output or stderr.
 fn sanitize_terminal_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
+    strip_terminal_escapes_and_invisibles(input, true)
+}
+
+/// Strips ANSI CSI/OSC escape sequences, C0/C1 controls (including raw C1 `U+009B`),
+/// Unicode BiDi overrides, and default-ignorable invisibles while preserving normalized `\n`
+/// for machine-readable `--json` string fields.
+fn sanitize_json_text(input: &str) -> String {
+    strip_terminal_escapes_and_invisibles(input, false)
 }
 
 #[derive(Serialize)]
@@ -400,10 +730,128 @@ impl From<PaneSummary> for PaneJson {
             pane_id: summary.pane_id.0,
             label: summary.pane_id.to_string(),
             status: format_status(summary.status),
-            title: summary.title,
-            cwd: summary.cwd,
+            title: summary.title.as_deref().map(sanitize_json_text),
+            cwd: summary.cwd.as_deref().map(sanitize_json_text),
             cols: summary.size.cols,
             rows: summary.size.rows,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PendingAskJson {
+    ask_id: String,
+    priority: &'static str,
+    source: &'static str,
+    pane_id: Option<u64>,
+    approval_id: Option<u64>,
+    payload_sha256: Option<String>,
+    title: String,
+    detail: String,
+    risk_level: &'static str,
+    created_at_ms: u64,
+}
+
+impl From<PendingAskSummary> for PendingAskJson {
+    fn from(ask: PendingAskSummary) -> Self {
+        Self {
+            ask_id: sanitize_json_text(&ask.ask_id),
+            priority: format_priority(ask.priority),
+            source: format_ask_source(ask.source),
+            pane_id: ask.pane_id.map(|id| id.0),
+            approval_id: ask.approval_id.map(|id| id.0),
+            payload_sha256: ask.payload_sha256.as_ref().map(format_sha256_hex),
+            title: sanitize_json_text(&ask.title),
+            detail: sanitize_json_text(&ask.detail),
+            risk_level: format_risk(ask.risk_level),
+            created_at_ms: ask.created_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ResolveAskJson {
+    ok: bool,
+    approval_id: u64,
+    label: String,
+    decision: &'static str,
+    applied: bool,
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MthopPeerJson {
+    name: String,
+    agent: Option<String>,
+    status: &'static str,
+    pending_messages: u32,
+    needs_reply_count: u32,
+    last_used_at_ms: u64,
+}
+
+impl From<MthopPeerSummary> for MthopPeerJson {
+    fn from(peer: MthopPeerSummary) -> Self {
+        Self {
+            name: sanitize_json_text(&peer.name),
+            agent: peer.agent.as_deref().map(sanitize_json_text),
+            status: format_mthop_status(peer.status),
+            pending_messages: peer.pending_messages,
+            needs_reply_count: peer.needs_reply_count,
+            last_used_at_ms: peer.last_used_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TimelineEventJson {
+    event_id: String,
+    pane_id: Option<u64>,
+    actor: &'static str,
+    kind: String,
+    summary: String,
+    diff_origin: Option<&'static str>,
+    timestamp_ms: u64,
+}
+
+impl From<TimelineEventSummary> for TimelineEventJson {
+    fn from(ev: TimelineEventSummary) -> Self {
+        Self {
+            event_id: sanitize_json_text(&ev.event_id),
+            pane_id: ev.pane_id.map(|id| id.0),
+            actor: format_actor(ev.actor),
+            kind: sanitize_json_text(&ev.kind),
+            summary: sanitize_json_text(&ev.summary),
+            diff_origin: ev.diff_origin.map(format_diff_origin),
+            timestamp_ms: ev.timestamp_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HookEventJson {
+    hook_event_id: u64,
+    pane_id: Option<u64>,
+    agent_kind: String,
+    hook_name: String,
+    detail: String,
+    outcome: Option<String>,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    created_at_ms: u64,
+}
+
+impl From<HookEventSummary> for HookEventJson {
+    fn from(ev: HookEventSummary) -> Self {
+        Self {
+            hook_event_id: ev.hook_event_id,
+            pane_id: ev.pane_id.map(|id| id.0),
+            agent_kind: sanitize_json_text(&ev.agent_kind),
+            hook_name: sanitize_json_text(&ev.hook_name),
+            detail: sanitize_json_text(&ev.detail),
+            outcome: ev.outcome.as_deref().map(sanitize_json_text),
+            exit_code: ev.exit_code,
+            duration_ms: ev.duration_ms,
+            created_at_ms: ev.created_at_ms,
         }
     }
 }
@@ -415,6 +863,60 @@ fn format_status(status: PaneStatus) -> String {
         PaneStatus::Idle => "idle".to_owned(),
         PaneStatus::Stuck => "stuck".to_owned(),
         PaneStatus::Exited { code } => format!("exited({code})"),
+    }
+}
+
+const fn format_priority(priority: PendingAskPriority) -> &'static str {
+    match priority {
+        PendingAskPriority::P0Critical => "P0",
+        PendingAskPriority::P1Approval => "P1",
+        PendingAskPriority::P2Reply => "P2",
+        PendingAskPriority::P3Decision => "P3",
+    }
+}
+
+const fn format_ask_source(source: PendingAskSource) -> &'static str {
+    match source {
+        PendingAskSource::HookApproval => "hook",
+        PendingAskSource::MthopMessage => "mthop",
+        PendingAskSource::DecisionFile => "decision",
+        PendingAskSource::SystemAlert => "system",
+    }
+}
+
+const fn format_risk(risk: ApprovalRiskLevel) -> &'static str {
+    match risk {
+        ApprovalRiskLevel::Normal => "normal",
+        ApprovalRiskLevel::Elevated => "elevated",
+        ApprovalRiskLevel::Critical => "critical",
+    }
+}
+
+const fn format_mthop_status(status: MthopPeerStatus) -> &'static str {
+    match status {
+        MthopPeerStatus::Online => "online",
+        MthopPeerStatus::Listening => "listening",
+        MthopPeerStatus::Limited => "limited",
+        MthopPeerStatus::Offline => "offline",
+    }
+}
+
+const fn format_actor(actor: TimelineActor) -> &'static str {
+    match actor {
+        TimelineActor::User => "user",
+        TimelineActor::Claude => "claude",
+        TimelineActor::Codex => "codex",
+        TimelineActor::Agy => "agy",
+        TimelineActor::Subagent => "subagent",
+        TimelineActor::Hook => "hook",
+        TimelineActor::System => "system",
+    }
+}
+
+const fn format_diff_origin(origin: TimelineDiffOrigin) -> &'static str {
+    match origin {
+        TimelineDiffOrigin::ToolExact => "tool_exact",
+        TimelineDiffOrigin::WorktreeDelta => "worktree_delta",
     }
 }
 
@@ -430,4 +932,137 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), DaemonError> {
         .map_err(|err| DaemonError::Io(std::io::Error::other(err.to_string())))?;
     println!("{text}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_hex_parser_accepts_valid_64_hex_and_rejects_malformed_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let decoded_lower = parse_sha256_hex(lower)?;
+        let decoded_upper = parse_sha256_hex(upper)?;
+        assert_eq!(decoded_lower, decoded_upper);
+        assert_eq!(format_sha256_hex(&decoded_lower), lower);
+
+        // Reject wrong lengths, 0x prefix, whitespace, non-hex ASCII, and non-ASCII bytes.
+        for bad in [
+            "",
+            "deadbeef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd",
+            " 123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                parse_sha256_hex(bad).is_err(),
+                "expected parse_sha256_hex to reject `{bad}`"
+            );
+        }
+
+        // Verify approval ID parser and clap subcommand wiring.
+        assert_eq!(parse_approval_id("7")?, ApprovalId(7));
+        assert_eq!(parse_approval_id("approval-42")?, ApprovalId(42));
+        assert!(parse_approval_id("0").is_err());
+        assert!(parse_approval_id("approval-0").is_err());
+
+        let parsed_approve = Cli::try_parse_from([
+            "termoth",
+            "asks",
+            "approve",
+            "approval-3",
+            "--sha256",
+            lower,
+            "--json",
+        ])?;
+        assert!(matches!(
+            parsed_approve.command,
+            TopCommand::Asks(AsksArgs {
+                json: true,
+                action: Some(AsksAction::Approve {
+                    approval_id: ApprovalId(3),
+                    sha256,
+                }),
+                ..
+            }) if sha256 == decoded_lower
+        ));
+
+        let parsed_deny = Cli::try_parse_from([
+            "termoth",
+            "asks",
+            "deny",
+            "5",
+            "--sha256",
+            upper,
+            "--reason",
+            "blocked by policy",
+        ])?;
+        assert!(matches!(
+            parsed_deny.command,
+            TopCommand::Asks(AsksArgs {
+                action: Some(AsksAction::Deny {
+                    approval_id: ApprovalId(5),
+                    sha256,
+                    reason: Some(ref r),
+                }),
+                ..
+            }) if sha256 == decoded_upper && r == "blocked by policy"
+        ));
+
+        assert!(
+            Cli::try_parse_from(["termoth", "asks", "approve", "1", "--sha256", "bad"]).is_err()
+        );
+        let parsed_default_asks = Cli::try_parse_from(["termoth", "asks", "--json"])?;
+        assert!(matches!(
+            parsed_default_asks.command,
+            TopCommand::Asks(AsksArgs {
+                json: true,
+                action: None,
+                ..
+            })
+        ));
+        let parsed_hooks = Cli::try_parse_from(["termoth", "hooks", "--limit", "10"])?;
+        assert!(matches!(
+            parsed_hooks.command,
+            TopCommand::Hooks(HooksArgs { limit: 10, .. })
+        ));
+        let parsed_mthop = Cli::try_parse_from(["termoth", "mthop", "--json"])?;
+        assert!(matches!(
+            parsed_mthop.command,
+            TopCommand::Mthop(MthopArgs { json: true, .. })
+        ));
+        let parsed_timeline =
+            Cli::try_parse_from(["termoth", "timeline", "--pane", "pane-9", "--limit", "25"])?;
+        assert!(matches!(
+            parsed_timeline.command,
+            TopCommand::Timeline(TimelineArgs {
+                pane: Some(PaneId(9)),
+                limit: 25,
+                ..
+            })
+        ));
+
+        // JSON projections strip C1 (`U+009B`), ANSI CSI, BiDi overrides, and ZWSP invisibles.
+        let hook_json = HookEventJson::from(HookEventSummary {
+            hook_event_id: 7,
+            pane_id: Some(PaneId(1)),
+            hook_name: "claude:\u{009B}31mPostToolUse\u{200B}".to_owned(),
+            agent_kind: "\x1b[31mclaude\x1b[0m".to_owned(),
+            detail: "ok\u{202E}done\u{009B}0m".to_owned(),
+            outcome: Some("allow\u{200B}".to_owned()),
+            exit_code: Some(0),
+            duration_ms: Some(4),
+            created_at_ms: 1_767_158_400_000,
+        });
+        assert_eq!(hook_json.hook_name, "claude:PostToolUse");
+        assert_eq!(hook_json.agent_kind, "claude");
+        assert_eq!(hook_json.detail, "okdone");
+        assert_eq!(hook_json.outcome.as_deref(), Some("allow"));
+
+        Ok(())
+    }
 }

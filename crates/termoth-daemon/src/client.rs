@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, Envelope, PaneId, PanePidInfo, PaneSummary, SpawnPaneRequest,
-    TerminalSize, encode_frame,
+    ApprovalDecision, ApprovalId, ClientMessage, DaemonMessage, Envelope, HookEventNotice,
+    HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -15,8 +16,8 @@ use crate::transport::{
     IpcEndpoint, SharedStream, connect_stream, default_ipc_endpoint, read_framed,
 };
 use crate::{
-    AttachedPane, DaemonError, DaemonEvent, decode_key_mode, decode_pane_snapshot,
-    decode_render_delta,
+    ApprovalResolutionAck, ApprovalSubmissionOutcome, AttachedPane, DaemonError, DaemonEvent,
+    decode_key_mode, decode_pane_snapshot, decode_render_delta,
 };
 
 const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -463,6 +464,122 @@ impl DaemonClient {
         }
     }
 
+    /// Submits a redacted CAS approval request to `termothd` and awaits its terminal outcome.
+    pub async fn submit_approval(
+        &self,
+        request: SubmitApprovalRequest,
+    ) -> Result<ApprovalSubmissionOutcome, DaemonError> {
+        match self.request(ClientMessage::SubmitApproval(request)).await? {
+            DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id,
+                outcome,
+                reason,
+            } => Ok(ApprovalSubmissionOutcome {
+                approval_id,
+                outcome,
+                reason,
+            }),
+            other => Err(unexpected_reply("ApprovalSubmissionOutcome", &other)),
+        }
+    }
+
+    /// Resolves a pending CAS approval request using its exact 32-byte `expected_payload_sha256`.
+    pub async fn resolve_approval(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> Result<ApprovalResolutionAck, DaemonError> {
+        let msg = match reason {
+            Some(reason) => ClientMessage::ResolveApprovalWithReason {
+                approval_id,
+                expected_payload_sha256,
+                decision,
+                reason: Some(reason),
+            },
+            None => ClientMessage::ResolveApproval {
+                approval_id,
+                expected_payload_sha256,
+                decision,
+            },
+        };
+        match self.request(msg).await? {
+            DaemonMessage::ApprovalResolved {
+                approval_id,
+                applied,
+                reason,
+            } => {
+                if !applied {
+                    return Err(DaemonError::Remote {
+                        code: "approval_not_applied".to_owned(),
+                        message: reason
+                            .unwrap_or_else(|| "approval resolution was not applied".to_owned()),
+                    });
+                }
+                Ok(ApprovalResolutionAck {
+                    approval_id,
+                    applied,
+                    reason,
+                })
+            }
+            other => Err(unexpected_reply("ApprovalResolved", &other)),
+        }
+    }
+
+    /// Emits a redacted external or shell hook event into the daemon's hook store and timeline.
+    pub async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
+        match self.request(ClientMessage::EmitHookEvent(notice)).await? {
+            DaemonMessage::Ack => Ok(()),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// Queries all pending user-attention asks merged across P0..P3 in strict priority order.
+    pub async fn list_pending_asks(&self) -> Result<Vec<PendingAskSummary>, DaemonError> {
+        match self.request(ClientMessage::ListPendingAsks).await? {
+            DaemonMessage::PendingAsksList { asks } => Ok(asks),
+            other => Err(unexpected_reply("PendingAsksList", &other)),
+        }
+    }
+
+    /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
+    pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
+        match self.request(ClientMessage::ListMthopPeers).await? {
+            DaemonMessage::MthopPeersList { peers } => Ok(peers),
+            other => Err(unexpected_reply("MthopPeersList", &other)),
+        }
+    }
+
+    /// Queries recent redacted timeline events (optionally filtered to a single `pane_id`).
+    pub async fn list_timeline(
+        &self,
+        pane_id: Option<PaneId>,
+        limit: u32,
+    ) -> Result<Vec<TimelineEventSummary>, DaemonError> {
+        match self
+            .request(ClientMessage::ListTimeline { pane_id, limit })
+            .await?
+        {
+            DaemonMessage::TimelineList { events } => Ok(events),
+            other => Err(unexpected_reply("TimelineList", &other)),
+        }
+    }
+
+    /// Queries recent redacted hook execution events directly from SQLite `hook_events` (newest first).
+    pub async fn list_hook_events(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<HookEventSummary>, DaemonError> {
+        match self
+            .request(ClientMessage::ListHookEvents { limit })
+            .await?
+        {
+            DaemonMessage::HookEventsList { events } => Ok(events),
+            other => Err(unexpected_reply("HookEventsList", &other)),
+        }
+    }
+
     /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected or after
     /// [`Self::take_events`] has been called.
     pub async fn recv_event(&mut self) -> Option<DaemonEvent> {
@@ -523,7 +640,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::ApprovalSubmissionOutcome { .. }
         | DaemonMessage::PendingAsksList { .. }
         | DaemonMessage::MthopPeersList { .. }
-        | DaemonMessage::TimelineList { .. } => None,
+        | DaemonMessage::TimelineList { .. }
+        | DaemonMessage::HookEventsList { .. } => None,
     }
 }
 
@@ -549,6 +667,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::PendingAsksList { .. } => "PendingAsksList",
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
         DaemonMessage::TimelineList { .. } => "TimelineList",
+        DaemonMessage::HookEventsList { .. } => "HookEventsList",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
