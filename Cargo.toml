@@ -6,6 +6,7 @@ members = [
     "crates/termoth-protocol",
     "crates/termoth-vt-sys",
     "crates/termoth-vt",
+    "crates/termoth-git",
 ]
 resolver = "3"
 
@@ -38,3 +39,5 @@ regex-automata = "0.4.19"
 aho-corasick = "1.1.5"
 sha2 = "0.10"
 hex = "0.4"
+gix = { version = "0.90.0", default-features = false, features = ["sha1", "status", "blob-diff"] }
+notify = "9.0.1"
