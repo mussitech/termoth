@@ -1,13 +1,79 @@
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use termoth_redact::Redactor;
 
 use crate::AdapterError;
 
+/// Returns `true` for Unicode BiDi override, embedding, isolate, and directional-mark
+/// characters (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`).
+pub(crate) fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Returns `true` for Unicode control characters or BiDi override/isolate characters.
+pub(crate) fn is_disallowed_control(ch: char) -> bool {
+    ch.is_control() || is_bidi_control(ch)
+}
+
+fn reject_parent_dir_and_control_bytes(path: &Path) -> Result<(), AdapterError> {
+    if path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(AdapterError::UnsafePath {
+            reason: "path must not contain '..' traversal segments",
+        });
+    }
+
+    if let Some(raw) = path.to_str() {
+        if raw.chars().any(is_disallowed_control) {
+            return Err(AdapterError::UnsafePath {
+                reason: "path must not contain NUL or control characters",
+            });
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            if path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .any(|&b| b == 0 || b.is_ascii_control())
+            {
+                return Err(AdapterError::UnsafePath {
+                    reason: "path must not contain NUL or control bytes",
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+
+            if path
+                .as_os_str()
+                .encode_wide()
+                .any(|unit| unit == 0 || unit < 0x20 || unit == 0x7F)
+            {
+                return Err(AdapterError::UnsafePath {
+                    reason: "path must not contain NUL or control units",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates that `path` is an absolute path on a local filesystem (rejecting
-/// relative paths, missing file names, and Windows UNC/device prefixes).
+/// relative paths, missing file names, `..` traversal, control bytes, and Windows
+/// UNC/device prefixes).
 pub(crate) fn validate_absolute_local_path(path: &Path) -> Result<(), AdapterError> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(AdapterError::UnsafePath {
@@ -19,9 +85,10 @@ pub(crate) fn validate_absolute_local_path(path: &Path) -> Result<(), AdapterErr
             reason: "path must be absolute",
         });
     }
+    reject_parent_dir_and_control_bytes(path)?;
     #[cfg(windows)]
     {
-        use std::path::{Component, Prefix};
+        use std::path::Prefix;
 
         if let Some(raw) = path.to_str()
             && (raw.starts_with(r"\\") || raw.starts_with("//"))
@@ -51,9 +118,10 @@ pub(crate) fn validate_absolute_local_dir_path(dir: &Path) -> Result<(), Adapter
             reason: "directory path must be absolute",
         });
     }
+    reject_parent_dir_and_control_bytes(dir)?;
     #[cfg(windows)]
     {
-        use std::path::{Component, Prefix};
+        use std::path::Prefix;
 
         if let Some(raw) = dir.to_str()
             && (raw.starts_with(r"\\") || raw.starts_with("//"))
@@ -121,37 +189,91 @@ pub(crate) fn validate_real_dir_not_symlink(dir: &Path) -> Result<Metadata, Adap
     Ok(meta)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnixFileIdentity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_file_identity(meta: &Metadata) -> UnixFileIdentity {
+    use std::os::unix::fs::MetadataExt;
+
+    UnixFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+fn open_readonly_no_follow(path: &Path) -> Result<File, AdapterError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return AdapterError::UnsafePath {
+                reason: "symlinks and reparse points are not permitted",
+            };
+        }
+        AdapterError::Io(err)
+    })
+}
+
+/// Opens an existing regular non-symlink, non-reparse file without following symlinks
+/// or blocking on FIFOs, verifying handle metadata and Unix `(dev, ino)` consistency.
+pub(crate) fn open_verified_regular_file(path: &Path) -> Result<(File, Metadata), AdapterError> {
+    let pre_meta = validate_regular_file_not_symlink(path)?;
+    let file = open_readonly_no_follow(path)?;
+    let open_meta = file.metadata()?;
+
+    if open_meta.file_type().is_symlink() || is_reparse_point(&open_meta) {
+        return Err(AdapterError::UnsafePath {
+            reason: "symlinks and reparse points are not permitted",
+        });
+    }
+    if !open_meta.is_file() {
+        return Err(AdapterError::UnsafePath {
+            reason: "opened path is not a regular file",
+        });
+    }
+
+    #[cfg(unix)]
+    if unix_file_identity(&open_meta) != unix_file_identity(&pre_meta) {
+        return Err(AdapterError::UnsafePath {
+            reason: "file changed concurrently while opening",
+        });
+    }
+
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+
+    Ok((file, open_meta))
+}
+
 /// Reads a regular non-symlink UTF-8 file strictly bounded to `max_bytes`.
 pub(crate) fn read_bounded_utf8_file(
     path: &Path,
     max_bytes: usize,
 ) -> Result<String, AdapterError> {
-    let pre_meta = validate_regular_file_not_symlink(path)?;
+    let (file, open_meta) = open_verified_regular_file(path)?;
     let max_u64 = max_bytes as u64;
-    if pre_meta.len() > max_u64 {
-        return Err(AdapterError::FileTooLarge {
-            actual: pre_meta.len(),
-            max: max_bytes,
-        });
-    }
-
-    let file = File::open(path)?;
-    let open_meta = file.metadata()?;
-    if !open_meta.file_type().is_file() || is_reparse_point(&open_meta) {
-        return Err(AdapterError::UnsafePath {
-            reason: "opened path is not a regular file",
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        if open_meta.ino() != pre_meta.ino() || open_meta.dev() != pre_meta.dev() {
-            return Err(AdapterError::UnsafePath {
-                reason: "file changed concurrently while opening",
-            });
-        }
-    }
     if open_meta.len() > max_u64 {
         return Err(AdapterError::FileTooLarge {
             actual: open_meta.len(),
@@ -183,7 +305,7 @@ pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or("")
 }
 
-/// Collapses whitespace into single spaces and strips ASCII control bytes.
+/// Collapses whitespace into single spaces and strips control and Unicode BiDi override/isolate chars.
 pub(crate) fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(256));
     let mut pending_space = false;
@@ -194,7 +316,7 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
             }
             continue;
         }
-        if ch.is_control() {
+        if is_disallowed_control(ch) {
             continue;
         }
         if pending_space {
@@ -206,25 +328,30 @@ pub(crate) fn sanitize_single_line(input: &str) -> String {
     out
 }
 
-/// Redacts `raw` first (so truncation can never split a secret past regex detection),
-/// normalizes into a control-char-free single line, and bounds to `max_bytes`.
+/// Redacts `raw` first (catching multiline secrets such as PEM blocks), normalizes into a
+/// control- and BiDi-free single line, re-runs collapsed redaction to catch control-char-split
+/// secrets, and bounds the result to `max_bytes`.
 pub(crate) fn redact_single_line(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
     let redacted = redactor.redact(raw);
     let clean = sanitize_single_line(redacted.as_ref());
-    truncate_utf8(&clean, max_bytes).to_owned()
+    let final_text = redactor.redact_collapsed_with_report(&clean).text;
+    truncate_utf8(final_text.as_ref(), max_bytes).to_owned()
 }
 
-/// Redacts `raw` first, strips non-newline control bytes, and bounds to `max_bytes`.
+/// Redacts `raw` first, strips disallowed control/BiDi characters (preserving `\n` and `\t`),
+/// re-runs collapsed redaction to catch control-char-split secrets, and bounds to `max_bytes`.
 pub(crate) fn redact_text_bounded(raw: &str, redactor: &Redactor, max_bytes: usize) -> String {
     let redacted = redactor.redact(raw);
     let mut clean = String::with_capacity(redacted.len().min(max_bytes));
     for ch in redacted.chars() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
+        if is_disallowed_control(ch) && ch != '\n' && ch != '\t' {
             continue;
         }
         clean.push(ch);
     }
-    truncate_utf8(clean.trim(), max_bytes).to_owned()
+    let trimmed = clean.trim();
+    let final_text = redactor.redact_collapsed_with_report(trimmed).text;
+    truncate_utf8(final_text.as_ref(), max_bytes).to_owned()
 }
 
 /// Parses an epoch millisecond/second value or ISO-8601 UTC/offset timestamp into epoch ms.
@@ -251,7 +378,10 @@ pub(crate) fn parse_timestamp_ms(value: Option<&serde_json::Value>) -> u64 {
     }
     if let Some(text) = val.as_str() {
         let trimmed = text.trim();
-        if let Ok(num) = trimmed.parse::<u64>() {
+        if !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(num) = trimmed.parse::<u64>()
+        {
             return normalize_epoch_num(num);
         }
         return parse_iso8601_to_ms(trimmed).unwrap_or(0);
@@ -265,6 +395,39 @@ const fn normalize_epoch_num(raw: u64) -> u64 {
         raw.saturating_mul(1000)
     } else {
         raw
+    }
+}
+
+fn parse_ascii_digits_u32(slice: &str) -> Option<u32> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse().ok()
+}
+
+fn parse_ascii_digits_i64(slice: &str) -> Option<i64> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse().ok()
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -284,19 +447,15 @@ fn parse_iso8601_to_ms(input: &str) -> Option<u64> {
         return None;
     }
 
-    let year: i64 = input.get(0..4)?.parse().ok()?;
-    let month: u32 = input.get(5..7)?.parse().ok()?;
-    let day: u32 = input.get(8..10)?.parse().ok()?;
-    let hour: u32 = input.get(11..13)?.parse().ok()?;
-    let minute: u32 = input.get(14..16)?.parse().ok()?;
-    let second: u32 = input.get(17..19)?.parse().ok()?;
+    let year = parse_ascii_digits_i64(input.get(0..4)?)?;
+    let month = parse_ascii_digits_u32(input.get(5..7)?)?;
+    let day = parse_ascii_digits_u32(input.get(8..10)?)?;
+    let hour = parse_ascii_digits_u32(input.get(11..13)?)?;
+    let minute = parse_ascii_digits_u32(input.get(14..16)?)?;
+    let second = parse_ascii_digits_u32(input.get(17..19)?)?;
 
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
 
@@ -327,8 +486,8 @@ fn parse_iso8601_to_ms(input: &str) -> Option<u64> {
         if rest.as_bytes().get(3) != Some(&b':') {
             return None;
         }
-        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
-        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        let off_h = parse_ascii_digits_i64(rest.get(1..3)?)?;
+        let off_m = parse_ascii_digits_i64(rest.get(4..6)?)?;
         if off_h > 23 || off_m > 59 {
             return None;
         }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,11 +19,14 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 use tracing::warn;
 
-use crate::AdapterError;
+#[cfg(unix)]
+use crate::fs_guard::unix_file_identity;
 use crate::fs_guard::{
-    redact_single_line, redact_text_bounded, validate_absolute_local_dir_path,
-    validate_absolute_local_path, validate_real_dir_not_symlink, validate_regular_file_not_symlink,
+    open_verified_regular_file, redact_single_line, redact_text_bounded,
+    validate_absolute_local_dir_path, validate_absolute_local_path, validate_real_dir_not_symlink,
+    validate_regular_file_not_symlink,
 };
+use crate::{AdapterError, format_notify_error_kind};
 
 /// Exact `mthop@0.1.7` SQLite `PRAGMA user_version` supported by [`MthopBridge`].
 pub const MTHOP_SCHEMA_VERSION: i32 = 5;
@@ -116,13 +120,44 @@ impl MthopBridge {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AdapterError> {
         let path = path.as_ref();
         validate_absolute_local_path(path)?;
-        let _meta = validate_regular_file_not_symlink(path)?;
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(AdapterError::UnsafePath {
+                reason: "database path must have a parent directory",
+            });
+        };
+        let _parent_meta = validate_real_dir_not_symlink(parent)?;
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = sidecar_path(path, suffix);
+            match validate_regular_file_not_symlink(&sidecar) {
+                Ok(_) => {}
+                Err(AdapterError::Io(err)) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let (pre_file, pre_meta) = open_verified_regular_file(path)?;
+        #[cfg(unix)]
+        let expected_id = unix_file_identity(&pre_meta);
+        #[cfg(not(unix))]
+        let _ = pre_meta;
 
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
         conn.pragma_update(None, "query_only", "ON")?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
+
+        let post_meta = validate_regular_file_not_symlink(path)?;
+        #[cfg(unix)]
+        if unix_file_identity(&post_meta) != expected_id {
+            return Err(AdapterError::UnsafePath {
+                reason: "database file changed concurrently while opening",
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = post_meta;
+        drop(pre_file);
 
         verify_schema_version(&conn)?;
 
@@ -155,6 +190,7 @@ impl MthopBridge {
     where
         F: Fn(u32) -> bool,
     {
+        let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
         verify_schema_version(&self.conn)?;
 
         let pending_counts = query_pending_counts(&self.conn)?;
@@ -167,6 +203,7 @@ impl MthopBridge {
             &is_pid_alive,
         )?;
         let pending_asks = query_open_reply_asks(&self.conn, now_ms, redactor)?;
+        tx.finish()?;
 
         Ok(MthopSnapshot {
             captured_at_ms: now_ms,
@@ -174,6 +211,38 @@ impl MthopBridge {
             pending_asks,
         })
     }
+}
+
+struct ReadTransactionGuard<'conn> {
+    conn: &'conn Connection,
+    active: bool,
+}
+
+impl<'conn> ReadTransactionGuard<'conn> {
+    fn begin_deferred(conn: &'conn Connection) -> Result<Self, AdapterError> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { conn, active: true })
+    }
+
+    fn finish(mut self) -> Result<(), AdapterError> {
+        self.active = false;
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+}
+
+impl Drop for ReadTransactionGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn verify_schema_version(conn: &Connection) -> Result<(), AdapterError> {
@@ -250,7 +319,7 @@ fn query_open_reply_counts(conn: &Connection) -> Result<HashMap<String, u32>, Ad
            AND m.sender NOT LIKE '% (forgotten)' \
            AND NOT EXISTS ( \
                SELECT 1 FROM messages AS r \
-               WHERE r.reply_to = m.id AND r.sender != 'mthop' \
+               WHERE r.reply_to = m.id AND r.sender = m.recipient \
            ) \
          GROUP BY m.recipient",
     )?;
@@ -339,6 +408,7 @@ fn query_open_reply_asks(
     now_ms: u64,
     redactor: &Redactor,
 ) -> Result<Vec<PendingAskSummary>, AdapterError> {
+    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
     let limit = i64::try_from(MAX_PENDING_ASKS).unwrap_or(256);
     let mut stmt = conn.prepare(
         "SELECT m.id, m.sender, m.recipient, m.body, m.sent_at, m.reply_by \
@@ -348,12 +418,17 @@ fn query_open_reply_asks(
            AND m.sender NOT LIKE '% (forgotten)' \
            AND NOT EXISTS ( \
                SELECT 1 FROM messages AS r \
-               WHERE r.reply_to = m.id AND r.sender != 'mthop' \
+               WHERE r.reply_to = m.id AND r.sender = m.recipient \
            ) \
-         ORDER BY m.sent_at ASC, m.id ASC \
-         LIMIT ?1",
+         ORDER BY \
+           CASE WHEN m.reply_by IS NOT NULL AND m.reply_by > 0 AND m.reply_by <= ?1 THEN 0 ELSE 1 END ASC, \
+           CASE WHEN m.reply_by IS NOT NULL AND m.reply_by > 0 THEN 0 ELSE 1 END ASC, \
+           COALESCE(m.reply_by, 0) ASC, \
+           m.sent_at ASC, \
+           m.id ASC \
+         LIMIT ?2",
     )?;
-    let rows = stmt.query_map([limit], |row| {
+    let rows = stmt.query_map([now_i64, limit], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -471,7 +546,8 @@ impl MthopWalWatcher {
                     }
                 }
                 Err(err) => {
-                    warn!(error = %err, "mthop WAL filesystem watcher error");
+                    let error_kind = format_notify_error_kind(&err.kind);
+                    warn!(error_kind = %error_kind, "mthop WAL filesystem watcher error");
                     MthopWatchSignal::RescanNeeded
                 }
             };

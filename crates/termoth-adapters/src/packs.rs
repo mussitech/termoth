@@ -9,7 +9,8 @@ use termoth_protocol::MAX_APPROVAL_TIMEOUT_MS;
 
 use crate::AdapterError;
 use crate::fs_guard::{
-    read_bounded_utf8_file, validate_absolute_local_dir_path, validate_real_dir_not_symlink,
+    is_disallowed_control, read_bounded_utf8_file, validate_absolute_local_dir_path,
+    validate_real_dir_not_symlink,
 };
 
 /// Maximum file size accepted for a TOML workflow pack manifest (128 KiB).
@@ -81,7 +82,10 @@ fn non_empty_env_os(name: &str) -> Option<OsString> {
 }
 
 /// Metadata header (`[pack]`) of an external TOML workflow pack manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The free-text `description` is redacted as `description_len` in [`fmt::Debug`]
+/// output so diagnostic logs never expose free-form pack descriptions.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackMetadata {
     pub id: String,
@@ -89,6 +93,17 @@ pub struct PackMetadata {
     pub version: String,
     #[serde(default)]
     pub description: String,
+}
+
+impl fmt::Debug for PackMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackMetadata")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("description_len", &self.description.len())
+            .finish()
+    }
 }
 
 /// Declarative hook definition (`[[hooks]]`) inside a workflow pack.
@@ -188,9 +203,33 @@ pub fn parse_workflow_pack(toml_src: &str) -> Result<WorkflowPack, AdapterError>
             max: MAX_PACK_BYTES,
         });
     }
-    let pack: WorkflowPack = toml::from_str(toml_src)?;
+    let pack: WorkflowPack = toml::from_str(toml_src).map_err(|err| {
+        let message = match err.span() {
+            Some(span) => {
+                let (line, col) = line_col_for_byte_offset(toml_src, span.start);
+                format!(
+                    "invalid workflow pack TOML at line {line}, column {col} (byte offset {}..{})",
+                    span.start, span.end
+                )
+            }
+            None => "invalid workflow pack TOML".to_owned(),
+        };
+        AdapterError::TomlParse { message }
+    })?;
     validate_pack(&pack)?;
     Ok(pack)
+}
+
+fn line_col_for_byte_offset(src: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(src.len());
+    let safe_end = src.floor_char_boundary(clamped);
+    let prefix = src.get(..safe_end).unwrap_or("");
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(nl) => prefix.get(nl + 1..).unwrap_or("").chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
 }
 
 /// Loads and validates a single regular non-symlink `.toml` workflow pack file.
@@ -214,18 +253,17 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
         if is_toml {
+            if paths.len() >= MAX_PACKS_PER_DIR {
+                return Err(AdapterError::InvalidPack {
+                    reason: format!(
+                        "packs directory exceeds maximum of {MAX_PACKS_PER_DIR} workflow packs"
+                    ),
+                });
+            }
             paths.push(path);
         }
     }
     paths.sort();
-
-    if paths.len() > MAX_PACKS_PER_DIR {
-        return Err(AdapterError::InvalidPack {
-            reason: format!(
-                "packs directory exceeds maximum of {MAX_PACKS_PER_DIR} workflow packs"
-            ),
-        });
-    }
 
     let mut packs = Vec::with_capacity(paths.len());
     for path in paths {
@@ -299,9 +337,9 @@ fn validate_non_empty_plain(
             reason: format!("{field} must be non-empty and at most {max_bytes} bytes"),
         });
     }
-    if value.bytes().any(|b| b.is_ascii_control()) {
+    if value.chars().any(is_disallowed_control) {
         return Err(AdapterError::InvalidPack {
-            reason: format!("{field} must not contain NUL or control bytes"),
+            reason: format!("{field} must not contain control or BiDi override characters"),
         });
     }
     Ok(())
@@ -328,11 +366,11 @@ fn validate_description(value: &str) -> Result<(), AdapterError> {
         });
     }
     if value
-        .bytes()
-        .any(|b| b == 0 || (b.is_ascii_control() && b != b'\n' && b != b'\t'))
+        .chars()
+        .any(|ch| is_disallowed_control(ch) && ch != '\n' && ch != '\t')
     {
         return Err(AdapterError::InvalidPack {
-            reason: "pack.description contains disallowed control bytes".to_owned(),
+            reason: "pack.description contains disallowed control or BiDi characters".to_owned(),
         });
     }
     Ok(())
@@ -369,20 +407,43 @@ fn validate_watch_file(wf: &PackWatchFile, idx: usize) -> Result<(), AdapterErro
         MAX_WATCH_PATH_BYTES,
     )?;
     let trimmed = wf.path.trim();
-    if has_parent_dir_traversal(trimmed) {
+    if let Some(reason) = unsafe_watch_path_reason(trimmed) {
         return Err(AdapterError::InvalidPack {
-            reason: format!("watch_files[{idx}].path must not contain '..' path traversal"),
+            reason: format!("watch_files[{idx}].path {reason}"),
         });
     }
     Ok(())
 }
 
-fn has_parent_dir_traversal(path_str: &str) -> bool {
-    if Path::new(path_str)
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        return true;
+fn unsafe_watch_path_reason(path_str: &str) -> Option<&'static str> {
+    if path_str.starts_with('/') || path_str.starts_with('\\') {
+        return Some("must be a workspace-relative local path without leading '/' or '\\'");
     }
-    path_str.split(['/', '\\']).any(|segment| segment == "..")
+    if path_str.as_bytes().get(1) == Some(&b':')
+        && path_str
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return Some("must be a workspace-relative local path without drive prefix");
+    }
+    let path = Path::new(path_str);
+    if path.is_absolute() {
+        return Some("must be a workspace-relative local path");
+    }
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => {
+                return Some("must be a workspace-relative local path");
+            }
+            Component::ParentDir => {
+                return Some("must not contain '..' path traversal");
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    if path_str.split(['/', '\\']).any(|segment| segment == "..") {
+        return Some("must not contain '..' path traversal");
+    }
+    None
 }

@@ -63,10 +63,33 @@ pub enum AdapterError {
     Io(#[from] std::io::Error),
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("filesystem watcher error: {0}")]
-    Watch(#[from] notify::Error),
-    #[error("TOML parse error: {0}")]
-    Toml(#[from] toml::de::Error),
+    #[error("filesystem watcher error: {kind}")]
+    Watch { kind: String },
+    #[error("TOML parse error: {message}")]
+    TomlParse { message: String },
     #[error("secret redactor error: {0}")]
     Redact(#[from] termoth_redact::RedactError),
+}
+
+impl From<notify::Error> for AdapterError {
+    fn from(err: notify::Error) -> Self {
+        Self::Watch {
+            kind: format_notify_error_kind(&err.kind),
+        }
+    }
+}
+
+/// Formats only the sanitized category of a `notify::ErrorKind` without ever exposing
+/// local filesystem paths attached to `notify::Error::paths` or raw backend messages.
+pub(crate) fn format_notify_error_kind(kind: &notify::ErrorKind) -> String {
+    match kind {
+        notify::ErrorKind::PathNotFound => "path not found".to_owned(),
+        notify::ErrorKind::WatchNotFound => "watch not found".to_owned(),
+        notify::ErrorKind::InvalidConfig(_) => "invalid watcher configuration".to_owned(),
+        notify::ErrorKind::Io(err) => format!("io error ({:?})", err.kind()),
+        notify::ErrorKind::MaxFilesWatch => "OS file watch limit reached".to_owned(),
+        notify::ErrorKind::WatchStartFailed => "failed to start watching".to_owned(),
+        notify::ErrorKind::Generic(_) => "generic watcher error".to_owned(),
+        _ => "unknown watcher error".to_owned(),
+    }
 }

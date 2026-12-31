@@ -121,7 +121,17 @@ pub fn parse_work_state_markdown(content: &str, redactor: &Redactor) -> WorkStat
             continue;
         }
 
-        if section == WorkSection::None {
+        let target_len = match section {
+            WorkSection::OpenItems => summary.open_items.len(),
+            WorkSection::RunningNow => summary.running_now.len(),
+            WorkSection::DecisionsPending => summary.decisions_pending.len(),
+            WorkSection::Done => summary.done.len(),
+            WorkSection::None => {
+                idx += 1;
+                continue;
+            }
+        };
+        if target_len >= MAX_WORK_STATE_ITEMS_PER_SECTION {
             idx += 1;
             continue;
         }
@@ -153,18 +163,12 @@ pub fn parse_work_state_markdown(content: &str, redactor: &Redactor) -> WorkStat
         if let Some(raw_item) = item_raw {
             let redacted = redact_single_line(&raw_item, redactor, MAX_PROTOCOL_TEXT_BYTES);
             if !redacted.is_empty() {
-                let target = match section {
-                    WorkSection::OpenItems => &mut summary.open_items,
-                    WorkSection::RunningNow => &mut summary.running_now,
-                    WorkSection::DecisionsPending => &mut summary.decisions_pending,
-                    WorkSection::Done => &mut summary.done,
-                    WorkSection::None => {
-                        idx += 1;
-                        continue;
-                    }
-                };
-                if target.len() < MAX_WORK_STATE_ITEMS_PER_SECTION {
-                    target.push(redacted);
+                match section {
+                    WorkSection::OpenItems => summary.open_items.push(redacted),
+                    WorkSection::RunningNow => summary.running_now.push(redacted),
+                    WorkSection::DecisionsPending => summary.decisions_pending.push(redacted),
+                    WorkSection::Done => summary.done.push(redacted),
+                    WorkSection::None => {}
                 }
             }
         }
@@ -276,7 +280,8 @@ pub fn parse_decisions_markdown(
     redactor: &Redactor,
 ) -> Vec<PendingAskSummary> {
     let entries = parse_decision_entries(content, redactor);
-    let safe_tag = sanitize_source_tag(source_tag);
+    let redacted_tag = redact_single_line(source_tag, redactor, MAX_PROTOCOL_TAG_BYTES);
+    let safe_tag = sanitize_source_tag(&redacted_tag);
 
     entries
         .into_iter()

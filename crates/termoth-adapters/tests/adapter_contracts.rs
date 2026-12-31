@@ -12,12 +12,12 @@ use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
     MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
-    load_packs_from_dir, load_workflow_pack_file, parse_workflow_pack, read_decisions_file,
-    read_work_state_file,
+    load_packs_from_dir, load_workflow_pack_file, parse_decisions_markdown, parse_workflow_pack,
+    read_decisions_file, read_work_state_file,
 };
 use termoth_protocol::{
-    ApprovalRiskLevel, MthopPeerStatus, PendingAskPriority, PendingAskSource, TimelineActor,
-    TimelineDiffOrigin,
+    ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
+    PendingAskSource, TimelineActor, TimelineDiffOrigin,
 };
 use termoth_redact::Redactor;
 
@@ -319,11 +319,23 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
     assert!(!watcher_dbg.contains("bus.db"));
     drop(watcher);
 
-    // Relative paths rejected fail-closed.
+    // Relative and traversal paths rejected fail-closed.
     assert!(matches!(
         MthopBridge::open(Path::new("relative/bus.db")),
         Err(AdapterError::UnsafePath { .. })
     ));
+    let traversal_db = tmp.path().join("nested").join("..").join("bus.db");
+    assert!(matches!(
+        MthopBridge::open(&traversal_db),
+        Err(AdapterError::UnsafePath { .. })
+    ));
+
+    // Watcher error conversion strips attached local filesystem paths.
+    let notify_err =
+        notify::Error::path_not_found().add_path(PathBuf::from("/private-watch-dir/bus.db"));
+    let watch_err = AdapterError::from(notify_err);
+    assert!(!format!("{watch_err}").contains("private-watch-dir"));
+    assert!(!format!("{watch_err:?}").contains("private-watch-dir"));
 
     // Newer (v6) and older (v4) schema versions fail cleanly with UnsupportedSchemaVersion and zero writes.
     for (label, version) in [("v6", 6_i32), ("v4", 4_i32)] {
@@ -350,6 +362,99 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
         std::os::unix::fs::symlink(&db_path, &link_path)?;
         assert!(matches!(
             MthopBridge::open(&link_path),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("mthop-wal")?;
+    let db_path = tmp.path().join("bus.db");
+    let redactor = Redactor::new()?;
+
+    let writer = Connection::open(&db_path)?;
+    let journal_mode: String =
+        writer.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    assert!(journal_mode.eq_ignore_ascii_case("wal"));
+    writer.execute_batch(MTHOP_V5_DDL)?;
+
+    for (name, pid) in [("alpha", 2001_i64), ("beta", 2002_i64), ("gamma", 2003_i64)] {
+        writer.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, 'acct', '/workspace', ?2, NULL, 'claude', 1767158400000, NULL)",
+            rusqlite::params![name, pid],
+        )?;
+    }
+
+    // Ask 1: earlier sent_at, future reply_by, replied to ONLY by third party `gamma` (not recipient `beta`).
+    writer.execute(
+        "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+         VALUES ('alpha', 'beta', 'Needs beta reply', 1767158400000, NULL, 1, NULL, 1767158900000)",
+        [],
+    )?;
+    writer.execute(
+        "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+         VALUES ('gamma', 'alpha', 'Third-party comment', 1767158410000, 1767158411000, 0, 1, NULL)",
+        [],
+    )?;
+    // Ask 2: later sent_at, already overdue reply_by at now_ms -> must sort first.
+    writer.execute(
+        "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+         VALUES ('alpha', 'gamma', 'Overdue ask', 1767158450000, NULL, 1, NULL, 1767158500000)",
+        [],
+    )?;
+
+    let bridge = MthopBridge::open(&db_path)?;
+    let now_ms = 1_767_158_600_000_u64;
+    let snap = bridge.snapshot(now_ms, &redactor)?;
+    assert_eq!(snap.pending_asks.len(), 2);
+    assert_eq!(snap.pending_asks[0].ask_id, "mthop-msg-3");
+    assert_eq!(snap.pending_asks[0].risk_level, ApprovalRiskLevel::Elevated);
+    assert_eq!(snap.pending_asks[1].ask_id, "mthop-msg-1");
+    assert_eq!(snap.pending_asks[1].risk_level, ApprovalRiskLevel::Normal);
+
+    let beta = snap
+        .peers
+        .iter()
+        .find(|p| p.name == "beta")
+        .ok_or("missing beta peer")?;
+    assert_eq!(beta.needs_reply_count, 1);
+
+    // Once recipient `beta` itself replies, Ask 1 is answered and disappears on the next WAL snapshot.
+    writer.execute(
+        "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+         VALUES ('beta', 'alpha', 'Confirmed by beta', 1767158550000, 1767158551000, 0, 1, NULL)",
+        [],
+    )?;
+    let after_reply = bridge.snapshot(now_ms, &redactor)?;
+    assert_eq!(after_reply.pending_asks.len(), 1);
+    assert_eq!(after_reply.pending_asks[0].ask_id, "mthop-msg-3");
+    let beta_after = after_reply
+        .peers
+        .iter()
+        .find(|p| p.name == "beta")
+        .ok_or("missing beta peer after reply")?;
+    assert_eq!(beta_after.needs_reply_count, 0);
+
+    drop(bridge);
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        let sidecar_db = tmp.path().join("bus-sidecar.db");
+        {
+            let conn = Connection::open(&sidecar_db)?;
+            conn.execute_batch(MTHOP_V5_DDL)?;
+        }
+        let target = tmp.path().join("outside-wal");
+        fs::write(&target, b"decoy")?;
+        let bad_wal = tmp.path().join("bus-sidecar.db-wal");
+        std::os::unix::fs::symlink(&target, &bad_wal)?;
+        assert!(matches!(
+            MthopBridge::open(&sidecar_db),
             Err(AdapterError::UnsafePath { .. })
         ));
     }
@@ -440,6 +545,65 @@ fn builtin_agent_adapters_parse_redact_and_handle_malformed_inputs() -> Result<(
     let hook_dbg = format!("{claude_hook:?}");
     assert!(!hook_dbg.contains(bearer_secret));
     assert!(!hook_dbg.contains("curl"));
+
+    // Control-char-split and BiDi-split secrets must be caught on the second redaction pass.
+    let split_nul_aws = ["A\u{0000}K", "IA", "0123456789ABCDEF"].concat();
+    let split_bidi_aws = ["A\u{202E}K", "IA", "FEDCBA9876543210"].concat();
+    let clean_bidi_aws = ["AK", "IA", "FEDCBA9876543210"].concat();
+    let split_line = serde_json::to_string(&json!({
+        "type": "assistant",
+        "timestamp": "2024-02-29T00:00:00Z",
+        "message": {
+            "content": [{ "type": "text", "text": format!("leaked {split_nul_aws} and {split_bidi_aws}") }]
+        }
+    }))?;
+    let split_rec = claude
+        .parse_jsonl_line(&split_line, &redactor)
+        .ok_or("expected split-secret Claude record")?;
+    assert!(split_rec.timestamp_ms > 0);
+    assert!(split_rec.summary.contains("[REDACTED:aws_key:"));
+    assert!(!split_rec.summary.contains(&aws_secret));
+    assert!(!split_rec.summary.contains(&clean_bidi_aws));
+    assert!(!split_rec.summary.contains('\u{202E}'));
+
+    // Invalid calendar date and leading '+' timestamps are rejected to 0.
+    for bad_ts in ["2026-02-29T00:00:00Z", "+026-01-01T00:00:00Z"] {
+        let bad_ts_line = serde_json::to_string(&json!({
+            "type": "assistant",
+            "timestamp": bad_ts,
+            "message": { "content": "ping" }
+        }))?;
+        let ts_rec = claude
+            .parse_jsonl_line(&bad_ts_line, &redactor)
+            .ok_or("expected bad-ts record")?;
+        assert_eq!(ts_rec.timestamp_ms, 0, "expected 0 for invalid ts {bad_ts}");
+    }
+
+    // Sanitized hook_event_name prevents control-char bypass of PermissionRequest approval,
+    // control-char-split secrets in command_or_input are redacted, and oversized fallback
+    // tool_input is safely capped.
+    let bypass_hook = claude.parse_hook_json(
+        &json!({
+            "hook_event_name": "Permission\u{0000}Request",
+            "tool_name": "Bash",
+            "tool_input": { "command": format!("echo {split_nul_aws}") }
+        }),
+        &redactor,
+    )?;
+    assert_eq!(bypass_hook.hook_event, "PermissionRequest");
+    assert!(bypass_hook.requires_approval);
+    assert!(bypass_hook.command_or_input.contains("[REDACTED:aws_key:"));
+    assert!(!bypass_hook.command_or_input.contains(&aws_secret));
+
+    let oversized_hook = claude.parse_hook_json(
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "CustomTool",
+            "tool_input": { "blob": "z".repeat(200_000) }
+        }),
+        &redactor,
+    )?;
+    assert!(oversized_hook.command_or_input.len() <= MAX_PROTOCOL_TEXT_BYTES);
 
     // Malformed & oversized JSONL lines never panic and return None.
     assert!(
@@ -603,6 +767,16 @@ fn work_state_decisions_and_workflow_pack_validation_contract() -> Result<(), Bo
         "Options: Canary, Stable | Recommendation: Canary"
     );
 
+    // Source tag containing a synthetic secret is redacted before becoming part of ask_id.
+    let tagged_asks = parse_decisions_markdown(
+        "- [ ] Ship v1? | Yes, No | Yes\n",
+        &format!("decisions-{aws_secret}"),
+        1_767_158_700_000,
+        &redactor,
+    );
+    assert_eq!(tagged_asks.len(), 1);
+    assert!(!tagged_asks[0].ask_id.contains(&aws_secret.to_lowercase()));
+
     // 3. Valid external TOML workflow pack + directory loading.
     let packs_dir = tmp.path().join("packs");
     fs::create_dir_all(&packs_dir)?;
@@ -644,11 +818,13 @@ night_limit = 6
     assert_eq!(pack.agent_caps.and_then(|c| c.day_limit), Some(3));
     assert_eq!(pack.agent_caps.and_then(|c| c.night_limit), Some(6));
 
-    // Redacted Debug never prints commands or file paths.
+    // Redacted Debug never prints commands, descriptions, or file paths.
     let pack_dbg = format!("{pack:?}");
+    let meta_dbg = format!("{:?}", pack.pack);
     let hook_dbg = format!("{:?}", pack.hooks[0]);
     let watch_dbg = format!("{:?}", pack.watch_files[0]);
     assert!(!pack_dbg.contains("termoth-hook"));
+    assert!(!meta_dbg.contains("User-configured work-state"));
     assert!(!hook_dbg.contains("termoth-hook"));
     assert!(!watch_dbg.contains("docs/work-state.md"));
 
@@ -700,6 +876,27 @@ path = 'docs\..\outside.md'
         Err(AdapterError::InvalidPack { .. })
     ));
 
+    for bad_watch_toml_value in [
+        r#""/etc/passwd""#,
+        r#""//server/share/state.md""#,
+        r#"'\Windows\win.ini'"#,
+        r#"'\\server\share\state.md'"#,
+        r#"'C:\docs\state.md'"#,
+        r#""docs/\u202Estate.md""#,
+    ] {
+        let bad_watch_toml = format!(
+            "[pack]\nid = \"bad-watch\"\nname = \"Bad Watch\"\nversion = \"0.1.0\"\n\n\
+             [[watch_files]]\nkind = \"work_state\"\npath = {bad_watch_toml_value}\n"
+        );
+        assert!(
+            matches!(
+                parse_workflow_pack(&bad_watch_toml),
+                Err(AdapterError::InvalidPack { .. })
+            ),
+            "expected InvalidPack for watch path {bad_watch_toml_value}"
+        );
+    }
+
     let empty_cmd_toml = r#"
 [pack]
 id = "bad-cmd"
@@ -738,17 +935,18 @@ command = "   "
         Err(AdapterError::InvalidPack { .. })
     ));
 
-    let unknown_field_toml = r#"
-[pack]
-id = "unknown"
-name = "Unknown Field"
-version = "0.1.0"
-unexpected = true
-"#;
-    assert!(matches!(
-        parse_workflow_pack(unknown_field_toml),
-        Err(AdapterError::Toml(_))
-    ));
+    let unknown_field_toml = format!(
+        "[pack]\nid = \"unknown\"\nname = \"Unknown Field\"\nversion = \"0.1.0\"\n\
+         leaked_secret_key = \"{aws_secret}\"\n"
+    );
+    let toml_err = match parse_workflow_pack(&unknown_field_toml) {
+        Err(err @ AdapterError::TomlParse { .. }) => err,
+        other => return Err(format!("expected TomlParse error, got {other:?}").into()),
+    };
+    assert!(!format!("{toml_err}").contains("leaked_secret_key"));
+    assert!(!format!("{toml_err}").contains(&aws_secret));
+    assert!(!format!("{toml_err:?}").contains("leaked_secret_key"));
+    assert!(!format!("{toml_err:?}").contains(&aws_secret));
 
     #[cfg(unix)]
     {

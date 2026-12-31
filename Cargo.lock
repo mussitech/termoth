@@ -6348,6 +6348,7 @@ dependencies = [
 name = "termoth-adapters"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "notify",
  "rusqlite",
  "serde",
