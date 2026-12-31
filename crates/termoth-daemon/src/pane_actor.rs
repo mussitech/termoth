@@ -150,10 +150,6 @@ pub(crate) enum PaneCmd {
         title: String,
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
-    EmitHook {
-        notice: HookEventNotice,
-        reply: oneshot::Sender<Result<(), DaemonError>>,
-    },
     GetSummary {
         reply: oneshot::Sender<PaneSummary>,
     },
@@ -477,27 +473,6 @@ impl PaneHandle {
         self.cmd_tx
             .send(PaneCmd::SetTitle {
                 title,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
-        reply_rx
-            .await
-            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
-    }
-
-    pub(crate) async fn emit_hook(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
-        if notice.hook_name.len() > MAX_METADATA_STR_BYTES
-            || notice.detail.len() > MAX_METADATA_STR_BYTES
-        {
-            return Err(DaemonError::LimitExceeded(
-                "hook notice exceeds maximum metadata length",
-            ));
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(PaneCmd::EmitHook {
-                notice,
                 reply: reply_tx,
             })
             .await
@@ -1025,13 +1000,6 @@ impl PaneActor {
                 self.broadcast_control_or_event(DaemonMessage::PaneStatusUpdate(
                     self.status_update(),
                 ));
-                let _ = reply.send(Ok(()));
-                None
-            }
-            PaneCmd::EmitHook { mut notice, reply } => {
-                notice.hook_name = redact_and_bound(&self.redactor, &notice.hook_name);
-                notice.detail = redact_and_bound(&self.redactor, &notice.detail);
-                self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
                 let _ = reply.send(Ok(()));
                 None
             }

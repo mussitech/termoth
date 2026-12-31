@@ -236,6 +236,67 @@ impl ApprovalBrokerState {
         self.pending_count
     }
 
+    /// Seeds the next allocated [`ApprovalId`] monotonically to at least `next_id.max(1)`.
+    ///
+    /// Used on daemon startup to restore persisted `approval_watermark + 1` so approval IDs
+    /// never collide across restarts even after resolved rows are pruned.
+    pub fn seed_next_approval_id(&mut self, next_id: u64) {
+        self.next_approval_id = self.next_approval_id.max(next_id.max(1));
+    }
+
+    /// Removes a still-pending approval entry (e.g., to roll back in-memory state when durable
+    /// persistence fails before broadcast). Never decrements the monotonic ID watermark.
+    pub fn rollback_pending(&mut self, approval_id: ApprovalId) -> bool {
+        let is_pending = self
+            .entries
+            .get(&approval_id)
+            .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending));
+        if !is_pending {
+            return false;
+        }
+        self.entries.remove(&approval_id);
+        self.pending_count = self.pending_count.saturating_sub(1);
+        true
+    }
+
+    /// Returns `true` when at least one [`ApprovalState::Pending`] approval is bound to `pane_id`.
+    #[must_use]
+    pub fn has_pending_for_pane(&self, pane_id: PaneId) -> bool {
+        if self.pending_count == 0 {
+            return false;
+        }
+        self.entries.values().any(|entry| {
+            matches!(entry.state, ApprovalState::Pending) && entry.pane_id == Some(pane_id)
+        })
+    }
+
+    /// Returns all currently [`ApprovalState::Pending`] approval IDs bound to `pane_id`.
+    #[must_use]
+    pub fn pending_ids_for_pane(&self, pane_id: PaneId) -> Vec<ApprovalId> {
+        if self.pending_count == 0 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                (matches!(entry.state, ApprovalState::Pending) && entry.pane_id == Some(pane_id))
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    /// Returns all currently [`ApprovalState::Pending`] approval IDs across all panes.
+    #[must_use]
+    pub fn all_pending_ids(&self) -> Vec<ApprovalId> {
+        if self.pending_count == 0 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| matches!(entry.state, ApprovalState::Pending).then_some(id))
+            .collect()
+    }
+
     /// Looks up a tracked approval (pending or recently resolved) by [`ApprovalId`].
     #[must_use]
     pub fn get(&self, approval_id: ApprovalId) -> Option<&PendingApproval> {
@@ -427,6 +488,33 @@ impl ApprovalBrokerState {
             reason.map(|text| redact_event_text(&self.redactor, &text, MAX_PROTOCOL_TEXT_BYTES).0);
         let resolution = ApprovalResolution {
             outcome: ApprovalOutcome::Superseded,
+            reason: redacted_reason,
+            resolved_at_ms: now_ms,
+        };
+
+        entry.state = ApprovalState::Resolved(resolution.clone());
+        self.pending_count = self.pending_count.saturating_sub(1);
+        self.record_resolved(approval_id);
+        Some(resolution)
+    }
+
+    /// Transitions a single [`ApprovalState::Pending`] approval to [`ApprovalOutcome::TimedOut`],
+    /// returning its resolution if a transition occurred.
+    pub fn expire(
+        &mut self,
+        approval_id: ApprovalId,
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Option<ApprovalResolution> {
+        let entry = self.entries.get_mut(&approval_id)?;
+        if !matches!(entry.state, ApprovalState::Pending) {
+            return None;
+        }
+
+        let redacted_reason =
+            reason.map(|text| redact_event_text(&self.redactor, &text, MAX_PROTOCOL_TEXT_BYTES).0);
+        let resolution = ApprovalResolution {
+            outcome: ApprovalOutcome::TimedOut,
             reason: redacted_reason,
             resolved_at_ms: now_ms,
         };

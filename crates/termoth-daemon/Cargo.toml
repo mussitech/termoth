@@ -13,10 +13,12 @@ name = "termothd"
 path = "src/main.rs"
 
 [dependencies]
+termoth-adapters = { path = "../termoth-adapters" }
 termoth-protocol = { path = "../termoth-protocol" }
 termoth-pty = { path = "../termoth-pty" }
 termoth-redact = { path = "../termoth-redact" }
 termoth-store = { path = "../termoth-store" }
+termoth-timeline = { path = "../termoth-timeline" }
 termoth-vt = { path = "../termoth-vt" }
 interprocess.workspace = true
 postcard.workspace = true
@@ -25,6 +27,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+serde_json.workspace = true
+termoth-hook = { path = "../termoth-hook" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

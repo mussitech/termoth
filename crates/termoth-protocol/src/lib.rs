@@ -537,6 +537,23 @@ mod tests {
             list_timeline,
         )?;
 
+        let resolve_with_reason = ClientMessage::ResolveApprovalWithReason {
+            approval_id: ApprovalId(42),
+            expected_payload_sha256: digest,
+            decision: ApprovalDecision::Deny,
+            reason: Some("secret_deny_reason".to_owned()),
+        };
+        let resolve_reason_debug = format!("{resolve_with_reason:?}");
+        assert!(!resolve_reason_debug.contains("secret_deny_reason"));
+        assert!(!resolve_reason_debug.contains("90, 90"));
+        assert!(resolve_reason_debug.contains("reason_len: Some(18)"));
+        assert_v13_round_trip(
+            205,
+            Lane::EventsHooks,
+            resolve_with_reason.default_lane(),
+            resolve_with_reason,
+        )?;
+
         let ask = PendingAskSummary {
             ask_id: "secret_ask_id".to_owned(),
             priority: PendingAskPriority::P1Approval,

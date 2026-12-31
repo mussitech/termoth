@@ -490,6 +490,14 @@ pub enum ClientMessage {
         pane_id: Option<PaneId>,
         limit: u32,
     },
+    /// Compare-and-swap approval resolution carrying an optional redacted user reason
+    /// (additive over [`Self::ResolveApproval`]).
+    ResolveApprovalWithReason {
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -569,6 +577,21 @@ impl fmt::Debug for ClientMessage {
                 .field("pane_id", pane_id)
                 .field("limit", limit)
                 .finish(),
+            Self::ResolveApprovalWithReason {
+                approval_id,
+                expected_payload_sha256,
+                decision,
+                reason,
+            } => f
+                .debug_struct("ResolveApprovalWithReason")
+                .field("approval_id", approval_id)
+                .field(
+                    "expected_payload_sha256_len",
+                    &expected_payload_sha256.len(),
+                )
+                .field("decision", decision)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
         }
     }
 }
@@ -578,9 +601,10 @@ impl ClientMessage {
     pub const fn default_lane(&self) -> Lane {
         match self {
             Self::FrameAck { .. } => Lane::RenderDelta,
-            Self::ResolveApproval { .. } | Self::EmitHookEvent(_) | Self::SubmitApproval(_) => {
-                Lane::EventsHooks
-            }
+            Self::ResolveApproval { .. }
+            | Self::ResolveApprovalWithReason { .. }
+            | Self::EmitHookEvent(_)
+            | Self::SubmitApproval(_) => Lane::EventsHooks,
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }

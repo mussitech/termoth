@@ -222,6 +222,67 @@ impl Store {
         Ok(deleted)
     }
 
+    /// Returns the highest approval ID ever observed by this store across both
+    /// `approval_watermark.max_seen_id` and `approvals.approval_id`.
+    ///
+    /// Used on daemon startup to seed the in-memory approval broker monotonically even after
+    /// all resolved rows have been pruned.
+    pub fn max_seen_approval_id(&self) -> Result<u64, StoreError> {
+        let watermark_i64: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT max_seen_id FROM approval_watermark WHERE id = 1")?;
+            stmt.query_row([], |row| row.get(0))
+                .optional()?
+                .unwrap_or(0)
+        };
+        let watermark = i64_to_u64(watermark_i64, "approval_watermark", "max_seen_id")?;
+
+        let max_row_i64: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT COALESCE(MAX(approval_id), 0) FROM approvals")?;
+            stmt.query_row([], |row| row.get(0))?
+        };
+        let max_row = i64_to_u64(max_row_i64, "approvals", "approval_id")?;
+
+        Ok(watermark.max(max_row))
+    }
+
+    /// Marks any orphaned pending approvals (`outcome IS NULL`) left behind by a prior daemon
+    /// process as [`ApprovalOutcome::Superseded`], enforcing resolved retention in the same
+    /// transaction.
+    pub fn supersede_stale_pending_approvals(
+        &self,
+        resolved_at_ms: i64,
+    ) -> Result<usize, StoreError> {
+        if resolved_at_ms < 0 {
+            return Err(StoreError::InvalidArgument(
+                "approval resolved_at_ms must not be negative",
+            ));
+        }
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let updated = {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE approvals
+                 SET outcome = ?1, resolution_reason = ?2, resolved_at_ms = ?3
+                 WHERE outcome IS NULL",
+            )?;
+            stmt.execute(params![
+                ApprovalOutcome::Superseded.as_str(),
+                "superseded on daemon restart",
+                resolved_at_ms,
+            ])?
+        };
+        if updated > 0 {
+            let mut prune_stmt = tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?;
+            prune_stmt.execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Lists up to `min(limit, MAX_PENDING_ASKS)` pending approvals (`outcome IS NULL`),
     /// ordered oldest first by `(created_at_ms ASC, approval_id ASC)`.
     pub fn list_pending_approvals(&self, limit: usize) -> Result<Vec<ApprovalRecord>, StoreError> {

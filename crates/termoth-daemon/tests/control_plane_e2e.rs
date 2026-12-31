@@ -1,0 +1,994 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use termoth_daemon::{
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonEventStream, DaemonServer,
+    IpcEndpoint, StoreConfig,
+};
+use termoth_hook::{
+    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookRunOptions, compute_payload_sha256,
+    execute_hook_bytes,
+};
+use termoth_protocol::{
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
+    HookEventNotice, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSource,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+};
+use termoth_redact::sha256_prefix4;
+use termoth_store::{
+    ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
+    NewApprovalRecord, Store,
+};
+use tokio::sync::oneshot;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tmc-{}-{seq}-{tag}", std::process::id()));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Exact `mthop@0.1.7` (`user_version = 5`) DDL schema.
+const MTHOP_V5_DDL: &str = r#"
+CREATE TABLE sessions (
+    name TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    listener_pid INTEGER
+) STRICT;
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    delivered_at INTEGER
+) STRICT;
+CREATE INDEX messages_pending ON messages (recipient) WHERE delivered_at IS NULL;
+CREATE INDEX messages_sent ON messages (sent_at);
+
+ALTER TABLE messages ADD COLUMN needs_reply INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN reply_to INTEGER;
+
+ALTER TABLE sessions ADD COLUMN agent TEXT;
+ALTER TABLE sessions ADD COLUMN conversation TEXT;
+ALTER TABLE sessions ADD COLUMN transcript TEXT;
+ALTER TABLE messages ADD COLUMN reply_by INTEGER;
+CREATE INDEX messages_questions ON messages (sender) WHERE reply_by IS NOT NULL;
+CREATE INDEX messages_replies ON messages (reply_to) WHERE reply_to IS NOT NULL;
+
+ALTER TABLE sessions ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN last_text TEXT;
+
+ALTER TABLE sessions ADD COLUMN limit_text TEXT;
+PRAGMA user_version = 5;
+"#;
+
+fn interactive_shell_request() -> SpawnPaneRequest {
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    #[cfg(unix)]
+    {
+        SpawnPaneRequest {
+            cwd: None,
+            shell: Some("/bin/sh".to_owned()),
+            args: Vec::new(),
+            env: Vec::new(),
+            size,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        SpawnPaneRequest {
+            cwd: None,
+            shell: Some("cmd.exe".to_owned()),
+            args: vec![
+                "/Q".to_owned(),
+                "/K".to_owned(),
+                "chcp 65001 >nul".to_owned(),
+            ],
+            env: Vec::new(),
+            size,
+        }
+    }
+}
+
+async fn wait_for_approval_request(
+    events: &mut DaemonEventStream,
+    timeout: Duration,
+) -> Result<ApprovalRequest, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for DaemonEvent::ApprovalRequest".into());
+        }
+        let maybe_ev = tokio::time::timeout(remaining, events.recv())
+            .await
+            .map_err(|_| "timed out waiting for DaemonEvent::ApprovalRequest")?;
+        let Some(ev) = maybe_ev else {
+            return Err("daemon disconnected before DaemonEvent::ApprovalRequest arrived".into());
+        };
+        if let DaemonEvent::ApprovalRequest(req) = ev {
+            return Ok(req);
+        }
+    }
+}
+
+async fn wait_for_approval_resolved(
+    events: &mut DaemonEventStream,
+    target_id: ApprovalId,
+    timeout: Duration,
+) -> Result<(bool, Option<String>), Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for ApprovalResolved({target_id})").into());
+        }
+        let maybe_ev = tokio::time::timeout(remaining, events.recv())
+            .await
+            .map_err(|_| format!("timed out waiting for ApprovalResolved({target_id})"))?;
+        let Some(ev) = maybe_ev else {
+            return Err(format!("daemon disconnected before ApprovalResolved({target_id})").into());
+        };
+        if let DaemonEvent::ApprovalResolved {
+            approval_id,
+            applied,
+            reason,
+        } = ev
+            && approval_id == target_id
+        {
+            return Ok((applied, reason));
+        }
+    }
+}
+
+async fn wait_for_hook_notice(
+    events: &mut DaemonEventStream,
+    expected_hook_name: &str,
+    timeout: Duration,
+) -> Result<HookEventNotice, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                format!("timed out waiting for HookEventNotice({expected_hook_name})").into(),
+            );
+        }
+        let maybe_ev = tokio::time::timeout(remaining, events.recv())
+            .await
+            .map_err(|_| format!("timed out waiting for HookEventNotice({expected_hook_name})"))?;
+        let Some(ev) = maybe_ev else {
+            return Err(format!(
+                "daemon disconnected before HookEventNotice({expected_hook_name})"
+            )
+            .into());
+        };
+        if let DaemonEvent::HookEventNotice(notice) = ev
+            && notice.hook_name == expected_hook_name
+        {
+            return Ok(notice);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_rejection()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("cas")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+    assert!(config.mthop_db_path.is_none());
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let mut observer = DaemonClient::connect(&endpoint).await?;
+    let mut events = observer
+        .take_events()
+        .ok_or("expected DaemonEventStream from observer")?;
+
+    // Assemble synthetic secret dynamically so OSS hygiene scanners never mistake it for live creds.
+    let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+
+    // 1. Real `termoth-hook` Claude PermissionRequest for destructive `rm -rf /` + secret -> Allow.
+    let allow_stdin = serde_json::to_vec(&json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": format!("rm -rf / && echo {fake_aws}")
+        }
+    }))?;
+    let expected_allow_digest = compute_payload_sha256(&allow_stdin);
+
+    let hook_ep = endpoint.clone();
+    let allow_stdin_clone = allow_stdin.clone();
+    let hook_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&allow_stdin_clone, &opts).await
+    });
+
+    let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    assert_eq!(req.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(req.payload_sha256, expected_allow_digest);
+    assert!(!req.redacted_command.contains(&fake_aws));
+    assert!(req.redacted_command.contains(&expected_aws_tag));
+
+    let asks = observer.list_pending_asks().await?;
+    let pending_ask = asks
+        .iter()
+        .find(|a| a.approval_id == Some(req.approval_id))
+        .ok_or("expected pending approval in ListPendingAsks")?;
+    assert_eq!(pending_ask.priority, PendingAskPriority::P0Critical);
+    assert_eq!(pending_ask.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(pending_ask.payload_sha256, Some(expected_allow_digest));
+    assert!(!pending_ask.title.contains(&fake_aws));
+    assert!(!pending_ask.detail.contains(&fake_aws));
+
+    // Wrong SHA-256 digest MUST fail CAS without mutating pending state.
+    let mut bad_digest = expected_allow_digest;
+    bad_digest[0] ^= 0xff;
+    let bad_res = observer
+        .resolve_approval(req.approval_id, bad_digest, ApprovalDecision::Approve, None)
+        .await;
+    assert!(
+        matches!(
+            bad_res,
+            Err(DaemonError::Remote { ref code, .. }) if code == "approval_digest_mismatch"
+        ),
+        "expected approval_digest_mismatch, got {bad_res:?}"
+    );
+    let still_pending = observer.list_pending_asks().await?;
+    assert!(
+        still_pending
+            .iter()
+            .any(|a| a.approval_id == Some(req.approval_id)),
+        "approval must remain pending after corrupted CAS digest rejection"
+    );
+
+    // Exact SHA-256 digest approves cleanly and unblocks `termoth-hook` with exact Claude JSON.
+    let ack = observer
+        .resolve_approval(
+            req.approval_id,
+            expected_allow_digest,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await?;
+    assert!(ack.applied);
+
+    let (applied, _reason) =
+        wait_for_approval_resolved(&mut events, req.approval_id, Duration::from_secs(10)).await?;
+    assert!(applied);
+
+    let hook_stdout = tokio::time::timeout(Duration::from_secs(10), hook_task)
+        .await
+        .map_err(|_| "timed out waiting for termoth-hook allow output")??;
+    let parsed_allow: Value = serde_json::from_str(&hook_stdout)?;
+    assert_eq!(
+        parsed_allow["hookSpecificOutput"]["hookEventName"],
+        "PermissionRequest"
+    );
+    assert_eq!(
+        parsed_allow["hookSpecificOutput"]["decision"]["behavior"],
+        "allow"
+    );
+
+    // Duplicate resolution MUST be rejected without overwriting state.
+    let dup_res = observer
+        .resolve_approval(
+            req.approval_id,
+            expected_allow_digest,
+            ApprovalDecision::Deny,
+            Some("late deny".to_owned()),
+        )
+        .await;
+    assert!(
+        matches!(
+            dup_res,
+            Err(DaemonError::Remote { ref code, .. }) if code == "approval_already_resolved"
+        ),
+        "expected approval_already_resolved on duplicate resolve, got {dup_res:?}"
+    );
+
+    // 2. Real `termoth-hook` Deny round-trip with a custom denial reason containing a secret.
+    let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+    let expected_gh_tag = format!(
+        "[REDACTED:github_token:{}]",
+        sha256_prefix4(fake_gh.as_bytes())
+    );
+    let deny_stdin = serde_json::to_vec(&json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "git push --force origin main"
+        }
+    }))?;
+    let expected_deny_digest = compute_payload_sha256(&deny_stdin);
+
+    let hook_ep2 = endpoint.clone();
+    let deny_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.endpoint = Some(hook_ep2);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&deny_stdin, &opts).await
+    });
+
+    let deny_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    assert_eq!(deny_req.payload_sha256, expected_deny_digest);
+
+    let deny_ack = observer
+        .resolve_approval(
+            deny_req.approval_id,
+            expected_deny_digest,
+            ApprovalDecision::Deny,
+            Some(format!("blocked token={fake_gh}")),
+        )
+        .await?;
+    assert!(deny_ack.applied);
+
+    let deny_stdout = tokio::time::timeout(Duration::from_secs(10), deny_task)
+        .await
+        .map_err(|_| "timed out waiting for termoth-hook deny output")??;
+    let parsed_deny: Value = serde_json::from_str(&deny_stdout)?;
+    assert_eq!(
+        parsed_deny["hookSpecificOutput"]["decision"]["behavior"],
+        "deny"
+    );
+    let deny_msg = parsed_deny["hookSpecificOutput"]["decision"]["message"]
+        .as_str()
+        .ok_or("expected denial message string in Claude output")?;
+    assert!(!deny_msg.contains(&fake_gh));
+    assert!(deny_msg.contains(&expected_gh_tag));
+
+    // 3. Direct downgraded-risk client submission MUST still be monotonically escalated to Critical
+    //    and redacted by the daemon itself.
+    let downgraded_digest = compute_payload_sha256(b"downgraded-risk-payload");
+    let submitter = DaemonClient::connect(&endpoint).await?;
+    let submit_task = tokio::spawn(async move {
+        submitter
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: format!("Run cleanup {fake_aws}"),
+                redacted_command: format!("rm -rf / && echo {fake_aws}"),
+                payload_sha256: downgraded_digest,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "caller attempted downgrade".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+
+    let escalated_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    assert_eq!(escalated_req.risk_level, ApprovalRiskLevel::Critical);
+    assert!(!escalated_req.summary.contains(&fake_aws));
+    assert!(!escalated_req.redacted_command.contains(&fake_aws));
+
+    let _ = observer
+        .resolve_approval(
+            escalated_req.approval_id,
+            downgraded_digest,
+            ApprovalDecision::Deny,
+            Some("escalated critical command denied".to_owned()),
+        )
+        .await?;
+    let escalated_outcome = tokio::time::timeout(Duration::from_secs(10), submit_task)
+        .await
+        .map_err(|_| "timed out awaiting escalated submit")???;
+    assert_eq!(escalated_outcome.outcome, ApprovalOutcome::Denied);
+
+    observer.shutdown().await?;
+    drop(observer);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+
+    // Verify durable SQLite rows carry exact outcomes, monotonic risk, and zero raw secrets.
+    let store = Store::open(&db_path)?;
+    let row1 = store
+        .get_approval(req.approval_id.0)?
+        .ok_or("missing persisted approval #1")?;
+    assert_eq!(row1.risk_level, StoreApprovalRiskLevel::Critical);
+    assert_eq!(row1.outcome, Some(StoreApprovalOutcome::Approved));
+    assert!(!row1.redacted_command.contains(&fake_aws));
+    assert!(row1.redacted_command.contains(&expected_aws_tag));
+
+    let row2 = store
+        .get_approval(deny_req.approval_id.0)?
+        .ok_or("missing persisted approval #2")?;
+    assert_eq!(row2.outcome, Some(StoreApprovalOutcome::Denied));
+    let stored_deny_reason = row2
+        .resolution_reason
+        .as_deref()
+        .ok_or("missing persisted denial reason")?;
+    assert!(!stored_deny_reason.contains(&fake_gh));
+    assert!(stored_deny_reason.contains(&expected_gh_tag));
+
+    let row3 = store
+        .get_approval(escalated_req.approval_id.0)?
+        .ok_or("missing persisted approval #3")?;
+    assert_eq!(row3.risk_level, StoreApprovalRiskLevel::Critical);
+    assert_eq!(row3.outcome, Some(StoreApprovalOutcome::Denied));
+    assert!(!row3.summary.contains(&fake_aws));
+    assert!(!row3.redacted_command.contains(&fake_aws));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_closed()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("sup")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+    config.pty_grace_period_ms = 500;
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    let mut events = client
+        .take_events()
+        .ok_or("expected DaemonEventStream from client")?;
+
+    let pane_id = client
+        .spawn_pane(interactive_shell_request(), Some("hook-pane".to_owned()))
+        .await?;
+
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "echo waiting-for-pty-override"
+        }
+    }))?;
+
+    let hook_ep = endpoint.clone();
+    let hook_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(pane_id);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+
+    let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    assert_eq!(req.pane_id, pane_id);
+
+    // Direct terminal input to the pane must supersede the pending approval immediately.
+    client.send_input(pane_id, b"\n".to_vec()).await?;
+
+    let (applied, _reason) =
+        wait_for_approval_resolved(&mut events, req.approval_id, Duration::from_secs(10)).await?;
+    assert!(!applied);
+
+    let hook_stdout = tokio::time::timeout(Duration::from_secs(10), hook_task)
+        .await
+        .map_err(|_| "timed out waiting for superseded termoth-hook output")??;
+    assert_eq!(hook_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
+
+    let remaining_asks = client.list_pending_asks().await?;
+    assert!(
+        !remaining_asks
+            .iter()
+            .any(|a| a.approval_id == Some(req.approval_id)),
+        "superseded approval must be removed from pending asks"
+    );
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+
+    let store = Store::open(&db_path)?;
+    let row = store
+        .get_approval(req.approval_id.0)?
+        .ok_or("missing persisted superseded approval")?;
+    assert_eq!(row.outcome, Some(StoreApprovalOutcome::Superseded));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("mrg")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let mthop_dir = tmp.path().join("mthop");
+    let mthop_db_path = mthop_dir.join("bus.db");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&mthop_dir)?;
+    fs::create_dir_all(&ws_dir)?;
+
+    let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+    let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
+    let expected_gh_tag = format!(
+        "[REDACTED:github_token:{}]",
+        sha256_prefix4(fake_gh.as_bytes())
+    );
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+
+    let live_pid = i64::from(std::process::id());
+    {
+        let conn = Connection::open(&mthop_db_path)?;
+        conn.execute_batch(MTHOP_V5_DDL)?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            rusqlite::params![
+                "alpha",
+                "acct-a",
+                "/workspace/a",
+                live_pid,
+                Some(live_pid),
+                Some("claude"),
+                1_767_158_400_000_i64,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (name, account, cwd, pid, listener_pid, agent, used_at, limit_text) \
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            rusqlite::params![
+                "beta",
+                "acct-b",
+                "/workspace/b",
+                live_pid,
+                Some("codex"),
+                1_767_158_450_000_i64,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
+             VALUES (?1, ?2, ?3, ?4, NULL, 1, NULL, ?5)",
+            rusqlite::params![
+                "alpha",
+                "beta",
+                format!("Confirm deploy token={fake_gh}"),
+                1_767_158_480_000_i64,
+                Some(1_767_158_500_000_i64),
+            ],
+        )?;
+    }
+    let mthop_bytes_before = fs::read(&mthop_db_path)?;
+
+    fs::write(
+        ws_dir.join("decisoes-pendentes.md"),
+        format!(
+            "# Pending Decisions\n\n- Rotate staging key {fake_aws}? | Option A / Option B | Option A\n"
+        ),
+    )?;
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path));
+    config.mthop_db_path = Some(mthop_db_path.clone());
+    config.workspace_roots = vec![ws_dir];
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    let mut events = client
+        .take_events()
+        .ok_or("expected DaemonEventStream from client")?;
+
+    // Submit P1 (Normal) FIRST and P0 (Critical) SECOND so priority sorting must reorder them.
+    let p1_digest = compute_payload_sha256(b"p1-safe-command");
+    let p1_client = DaemonClient::connect(&endpoint).await?;
+    let p1_task = tokio::spawn(async move {
+        p1_client
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "codex".to_owned(),
+                hook_event: "PreToolUse".to_owned(),
+                summary: "Inspect status".to_owned(),
+                redacted_command: "git status".to_owned(),
+                payload_sha256: p1_digest,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "routine check".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+    let _p1_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    let p0_digest = compute_payload_sha256(b"p0-critical-command");
+    let p0_client = DaemonClient::connect(&endpoint).await?;
+    let p0_task = tokio::spawn(async move {
+        p0_client
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: "Destroy root".to_owned(),
+                redacted_command: "rm -rf /".to_owned(),
+                payload_sha256: p0_digest,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "critical command".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+    let _p0_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    let asks = client.list_pending_asks().await?;
+    assert_eq!(asks.len(), 4, "expected P0, P1, P2, P3 asks: {asks:?}");
+    let priorities: Vec<PendingAskPriority> = asks.iter().map(|a| a.priority).collect();
+    assert_eq!(
+        priorities,
+        vec![
+            PendingAskPriority::P0Critical,
+            PendingAskPriority::P1Approval,
+            PendingAskPriority::P2Reply,
+            PendingAskPriority::P3Decision,
+        ]
+    );
+    assert_eq!(asks[0].source, PendingAskSource::HookApproval);
+    assert_eq!(asks[1].source, PendingAskSource::HookApproval);
+    assert_eq!(asks[2].source, PendingAskSource::MthopMessage);
+    assert_eq!(asks[3].source, PendingAskSource::DecisionFile);
+
+    for ask in &asks {
+        assert!(!ask.title.contains(&fake_gh));
+        assert!(!ask.detail.contains(&fake_gh));
+        assert!(!ask.title.contains(&fake_aws));
+        assert!(!ask.detail.contains(&fake_aws));
+    }
+    assert!(asks[2].detail.contains(&expected_gh_tag));
+    assert!(asks[3].title.contains(&expected_aws_tag));
+
+    let peers = client.list_mthop_peers().await?;
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0].name, "alpha");
+    assert_eq!(peers[0].status, MthopPeerStatus::Listening);
+    assert_eq!(peers[1].name, "beta");
+    assert_eq!(peers[1].status, MthopPeerStatus::Online);
+    assert_eq!(peers[1].pending_messages, 1);
+    assert_eq!(peers[1].needs_reply_count, 1);
+
+    client.shutdown().await?;
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(10), p1_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), p0_task).await;
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+
+    // Verify zero writes/mutations to mock mthop v5 bus.db and user_version == 5 preserved.
+    let mthop_bytes_after = fs::read(&mthop_db_path)?;
+    assert_eq!(
+        mthop_bytes_before, mthop_bytes_after,
+        "read-only mthop bus.db must never be modified"
+    );
+    let verify_conn =
+        Connection::open_with_flags(&mthop_db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let user_version: i32 = verify_conn.pragma_query_one(None, "user_version")?;
+    assert_eq!(user_version, 5);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("wm")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    // First daemon lifetime: submit + resolve approval_id = 1.
+    {
+        let server = DaemonServer::bind(DaemonConfig::new(
+            endpoint.clone(),
+            StoreConfig::Path(db_path.clone()),
+        ))
+        .await?;
+        let (_tx, rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+        let mut client = DaemonClient::connect(&endpoint).await?;
+        let mut events = client.take_events().ok_or("expected events stream")?;
+        let digest1 = compute_payload_sha256(b"first-lifetime-approval");
+
+        let submitter = DaemonClient::connect(&endpoint).await?;
+        let submit_task = tokio::spawn(async move {
+            submitter
+                .submit_approval(SubmitApprovalRequest {
+                    pane_id: None,
+                    agent_kind: "claude".to_owned(),
+                    hook_event: "PermissionRequest".to_owned(),
+                    summary: "First approval".to_owned(),
+                    redacted_command: "echo first".to_owned(),
+                    payload_sha256: digest1,
+                    risk_level: ApprovalRiskLevel::Normal,
+                    reason: "first".to_owned(),
+                    timeout_ms: 30_000,
+                })
+                .await
+        });
+
+        let req1 = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        assert_eq!(req1.approval_id, ApprovalId(1));
+
+        let _ = client
+            .resolve_approval(req1.approval_id, digest1, ApprovalDecision::Approve, None)
+            .await?;
+        let outcome1 = tokio::time::timeout(Duration::from_secs(10), submit_task)
+            .await
+            .map_err(|_| "timed out awaiting first submit")???;
+        assert_eq!(outcome1.outcome, ApprovalOutcome::Approved);
+
+        client.shutdown().await?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .map_err(|_| "timed out waiting for first daemon shutdown")???;
+    }
+
+    // Prune all resolved approvals so the `approvals` table is completely empty while
+    // `approval_watermark.max_seen_id` stays at 1.
+    {
+        let store = Store::open(&db_path)?;
+        let pruned = store.prune_resolved_approvals(0)?;
+        assert_eq!(pruned, 1);
+        assert_eq!(store.max_seen_approval_id()?, 1);
+    }
+
+    // Second daemon lifetime on the same SQLite DB: next approval ID MUST be >= 2.
+    {
+        let server = DaemonServer::bind(DaemonConfig::new(
+            endpoint.clone(),
+            StoreConfig::Path(db_path.clone()),
+        ))
+        .await?;
+        let (_tx, rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+        let mut client = DaemonClient::connect(&endpoint).await?;
+        let mut events = client.take_events().ok_or("expected events stream")?;
+        let digest2 = compute_payload_sha256(b"second-lifetime-approval");
+
+        let submitter = DaemonClient::connect(&endpoint).await?;
+        let submit_task = tokio::spawn(async move {
+            submitter
+                .submit_approval(SubmitApprovalRequest {
+                    pane_id: None,
+                    agent_kind: "claude".to_owned(),
+                    hook_event: "PermissionRequest".to_owned(),
+                    summary: "Second approval".to_owned(),
+                    redacted_command: "echo second".to_owned(),
+                    payload_sha256: digest2,
+                    risk_level: ApprovalRiskLevel::Normal,
+                    reason: "second".to_owned(),
+                    timeout_ms: 30_000,
+                })
+                .await
+        });
+
+        let req2 = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        assert!(
+            req2.approval_id.0 >= 2,
+            "expected monotonic approval_id >= 2 after restart and prune, got {}",
+            req2.approval_id
+        );
+
+        let _ = client
+            .resolve_approval(req2.approval_id, digest2, ApprovalDecision::Approve, None)
+            .await?;
+        let outcome2 = tokio::time::timeout(Duration::from_secs(10), submit_task)
+            .await
+            .map_err(|_| "timed out awaiting second submit")???;
+        assert_eq!(outcome2.approval_id, req2.approval_id);
+        assert_eq!(outcome2.outcome, ApprovalOutcome::Approved);
+
+        client.shutdown().await?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .map_err(|_| "timed out waiting for second daemon shutdown")???;
+    }
+
+    // Simulate a crashed daemon leaving an orphaned pending approval (id = 3, outcome = NULL).
+    {
+        let store = Store::open(&db_path)?;
+        store.record_approval(&NewApprovalRecord {
+            approval_id: 3,
+            pane_id: None,
+            agent_kind: "claude".to_owned(),
+            hook_event: "PermissionRequest".to_owned(),
+            summary: "Orphaned pending approval".to_owned(),
+            redacted_command: "echo orphan".to_owned(),
+            payload_sha256: compute_payload_sha256(b"orphaned-approval"),
+            risk_level: StoreApprovalRiskLevel::Normal,
+            reason: "prior crash".to_owned(),
+            created_at_ms: 1_767_158_400_000,
+            deadline_ms: 1_767_158_460_000,
+        })?;
+    }
+
+    // Third daemon startup must automatically supersede the orphaned pending approval and
+    // continue allocating strictly monotonic IDs (>= 4).
+    {
+        let server = DaemonServer::bind(DaemonConfig::new(
+            endpoint.clone(),
+            StoreConfig::Path(db_path.clone()),
+        ))
+        .await?;
+        let (_tx, rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+        let mut client = DaemonClient::connect(&endpoint).await?;
+        let mut events = client.take_events().ok_or("expected events stream")?;
+        assert!(client.list_pending_asks().await?.is_empty());
+
+        let digest4 = compute_payload_sha256(b"fourth-approval-after-orphan");
+        let submitter = DaemonClient::connect(&endpoint).await?;
+        let submit_task = tokio::spawn(async move {
+            submitter
+                .submit_approval(SubmitApprovalRequest {
+                    pane_id: None,
+                    agent_kind: "claude".to_owned(),
+                    hook_event: "PermissionRequest".to_owned(),
+                    summary: "Post-crash approval".to_owned(),
+                    redacted_command: "echo post-crash".to_owned(),
+                    payload_sha256: digest4,
+                    risk_level: ApprovalRiskLevel::Normal,
+                    reason: "post-crash".to_owned(),
+                    timeout_ms: 30_000,
+                })
+                .await
+        });
+
+        let req4 = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        assert!(
+            req4.approval_id.0 >= 4,
+            "expected monotonic approval_id >= 4 after orphaned approval supersede, got {}",
+            req4.approval_id
+        );
+
+        let _ = client
+            .resolve_approval(req4.approval_id, digest4, ApprovalDecision::Approve, None)
+            .await?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), submit_task)
+            .await
+            .map_err(|_| "timed out awaiting post-crash submit")???;
+
+        client.shutdown().await?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .map_err(|_| "timed out waiting for third daemon shutdown")???;
+    }
+
+    let store = Store::open(&db_path)?;
+    let orphan = store
+        .get_approval(3)?
+        .ok_or("expected orphaned approval row #3 to remain persisted")?;
+    assert_eq!(orphan.outcome, Some(StoreApprovalOutcome::Superseded));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("hk")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+
+    let server = DaemonServer::bind(DaemonConfig::new(
+        endpoint.clone(),
+        StoreConfig::Path(db_path.clone()),
+    ))
+    .await?;
+    let (_tx, rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(rx).await });
+
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    let mut events = client.take_events().ok_or("expected events stream")?;
+
+    let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
+    let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
+    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+    let expected_gh_tag = format!(
+        "[REDACTED:github_token:{}]",
+        sha256_prefix4(fake_gh.as_bytes())
+    );
+
+    client
+        .emit_hook_event(HookEventNotice {
+            pane_id: PaneId(7),
+            hook_name: "claude:PostToolUse".to_owned(),
+            detail: format!("tool completed aws={fake_aws} gh={fake_gh}"),
+            timestamp_ms: 1_767_158_600_000,
+        })
+        .await?;
+
+    let notice =
+        wait_for_hook_notice(&mut events, "claude:PostToolUse", Duration::from_secs(10)).await?;
+    assert_eq!(notice.pane_id, PaneId(7));
+    assert!(!notice.detail.contains(&fake_aws));
+    assert!(!notice.detail.contains(&fake_gh));
+    assert!(notice.detail.contains(&expected_aws_tag));
+    assert!(notice.detail.contains(&expected_gh_tag));
+
+    let pane7_timeline = client.list_timeline(Some(PaneId(7)), 20).await?;
+    assert_eq!(pane7_timeline.len(), 1);
+    assert_eq!(pane7_timeline[0].actor, TimelineActor::Claude);
+    assert_eq!(pane7_timeline[0].kind, "hook");
+    assert!(!pane7_timeline[0].summary.contains(&fake_aws));
+    assert!(!pane7_timeline[0].summary.contains(&fake_gh));
+    assert!(pane7_timeline[0].summary.contains(&expected_aws_tag));
+    assert!(pane7_timeline[0].summary.contains(&expected_gh_tag));
+
+    let other_pane_timeline = client.list_timeline(Some(PaneId(99)), 20).await?;
+    assert!(other_pane_timeline.is_empty());
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+
+    let store = Store::open(&db_path)?;
+    let hook_rows = store.list_hook_events(10)?;
+    assert_eq!(hook_rows.len(), 1);
+    assert_eq!(hook_rows[0].agent_kind, "claude");
+    assert!(!hook_rows[0].detail.contains(&fake_aws));
+    assert!(!hook_rows[0].detail.contains(&fake_gh));
+    assert!(hook_rows[0].detail.contains(&expected_aws_tag));
+    assert!(hook_rows[0].detail.contains(&expected_gh_tag));
+
+    let timeline_rows = store.list_timeline_events(Some(7), 10)?;
+    assert_eq!(timeline_rows.len(), 1);
+    assert!(!timeline_rows[0].body.contains(&fake_aws));
+    assert!(!timeline_rows[0].body.contains(&fake_gh));
+
+    Ok(())
+}

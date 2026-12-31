@@ -3,8 +3,10 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
-    NewCommandBlock, NewNotification, Pane, PaneStatus as StorePaneStatus, Project, Store,
-    Workspace, default_db_path,
+    ApprovalOutcome as StoreApprovalOutcome, NewApprovalRecord, NewCommandBlock,
+    NewHookEventRecord, NewNotification, NewTimelineEventRecord, Pane,
+    PaneStatus as StorePaneStatus, Project, Store, StoreError, TimelineEventRecord, Workspace,
+    default_db_path,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -40,6 +42,31 @@ enum StoreOp {
         finished_at_ms: i64,
     },
     InsertNotification(NewNotification),
+    RecordApproval {
+        record: NewApprovalRecord,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ResolveApprovalCas {
+        approval_id: u64,
+        expected_payload_sha256: [u8; 32],
+        outcome: StoreApprovalOutcome,
+        resolution_reason: Option<String>,
+        resolved_at_ms: u64,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    InsertTimelineEvent {
+        record: NewTimelineEventRecord,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    ListTimelineEvents {
+        pane_id: Option<u64>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<TimelineEventRecord>, StoreError>>,
+    },
+    RecordHookEvent {
+        record: NewHookEventRecord,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     Flush(oneshot::Sender<()>),
 }
 
@@ -50,19 +77,22 @@ enum StoreOp {
 #[derive(Clone)]
 pub struct StoreHandle {
     tx: mpsc::Sender<StoreOp>,
+    initial_max_approval_id: u64,
 }
 
 impl fmt::Debug for StoreHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreHandle")
             .field("closed", &self.tx.is_closed())
+            .field("initial_max_approval_id", &self.initial_max_approval_id)
             .finish()
     }
 }
 
 impl StoreHandle {
     /// Opens the configured [`Store`], initializes the default project/workspace rows if absent,
-    /// and starts the dedicated background writer worker.
+    /// supersedes orphaned pending approvals from prior crashed processes, and starts the
+    /// dedicated background writer worker.
     pub fn open(config: &StoreConfig) -> Result<Self, DaemonError> {
         let store = match config {
             StoreConfig::Default => {
@@ -78,6 +108,14 @@ impl StoreHandle {
     /// Wraps an already-opened [`Store`] inside a dedicated background writer worker.
     pub fn from_store(store: Store) -> Result<Self, DaemonError> {
         ensure_default_hierarchy(&store)?;
+        let superseded = store.supersede_stale_pending_approvals(now_unix_ms())?;
+        if superseded > 0 {
+            tracing::info!(
+                superseded_count = superseded,
+                "superseded orphaned pending approvals from prior daemon process on startup"
+            );
+        }
+        let initial_max_approval_id = store.max_seen_approval_id()?;
 
         let (tx, mut rx) = mpsc::channel::<StoreOp>(STORE_QUEUE_CAPACITY);
         std::thread::Builder::new()
@@ -90,7 +128,15 @@ impl StoreHandle {
             })
             .map_err(DaemonError::Io)?;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            initial_max_approval_id,
+        })
+    }
+
+    /// Returns the persisted maximum approval ID watermark observed when this store opened.
+    pub(crate) const fn initial_max_approval_id(&self) -> u64 {
+        self.initial_max_approval_id
     }
 
     /// Enqueues a pane upsert (titles and cwds are redacted unconditionally inside [`Store`]).
@@ -168,6 +214,101 @@ impl StoreHandle {
         {
             tracing::warn!("store queue full or closed; dropping notification persistence");
         }
+    }
+
+    /// Persists a new pending CAS approval record durably (fail-closed on SQLite error).
+    pub(crate) async fn record_approval(
+        &self,
+        record: NewApprovalRecord,
+    ) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::RecordApproval {
+                record,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
+    /// Atomically resolves a pending approval using SQL CAS on `expected_payload_sha256`.
+    pub(crate) async fn resolve_approval_cas(
+        &self,
+        approval_id: u64,
+        expected_payload_sha256: [u8; 32],
+        outcome: StoreApprovalOutcome,
+        resolution_reason: Option<String>,
+        resolved_at_ms: u64,
+    ) -> Result<bool, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::ResolveApprovalCas {
+                approval_id,
+                expected_payload_sha256,
+                outcome,
+                resolution_reason,
+                resolved_at_ms,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
+    /// Persists a deduplicated redacted timeline event.
+    pub(crate) async fn insert_timeline_event(
+        &self,
+        record: NewTimelineEventRecord,
+    ) -> Result<bool, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::InsertTimelineEvent {
+                record,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
+    /// Lists up to `limit` most recent persisted timeline events in chronological order.
+    pub(crate) async fn list_timeline_events(
+        &self,
+        pane_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<TimelineEventRecord>, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::ListTimelineEvents {
+                pane_id,
+                limit,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
+    /// Persists a redacted hook execution event.
+    pub(crate) async fn record_hook_event(
+        &self,
+        record: NewHookEventRecord,
+    ) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::RecordHookEvent {
+                record,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
     }
 
     /// Waits until all previously enqueued store writes have committed to SQLite.
@@ -284,6 +425,43 @@ fn execute_store_op(store: &Store, active_blocks: &mut HashMap<String, i64>, op:
                 tracing::warn!(?pane_id, error = %err, "failed to persist notification");
             }
         }
+        StoreOp::RecordApproval { record, reply } => {
+            let res = store.record_approval(&record);
+            let _ = reply.send(res);
+        }
+        StoreOp::ResolveApprovalCas {
+            approval_id,
+            expected_payload_sha256,
+            outcome,
+            resolution_reason,
+            resolved_at_ms,
+            reply,
+        } => {
+            let res = store.resolve_approval_cas(
+                approval_id,
+                &expected_payload_sha256,
+                outcome,
+                resolution_reason.as_deref(),
+                resolved_at_ms,
+            );
+            let _ = reply.send(res);
+        }
+        StoreOp::InsertTimelineEvent { record, reply } => {
+            let res = store.insert_timeline_event(&record);
+            let _ = reply.send(res);
+        }
+        StoreOp::ListTimelineEvents {
+            pane_id,
+            limit,
+            reply,
+        } => {
+            let res = store.list_timeline_events(pane_id, limit);
+            let _ = reply.send(res);
+        }
+        StoreOp::RecordHookEvent { record, reply } => {
+            let res = store.record_hook_event(&record);
+            let _ = reply.send(res);
+        }
         StoreOp::Flush(reply) => {
             let _ = reply.send(());
         }
@@ -296,4 +474,12 @@ pub(crate) fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0u128, |d| d.as_millis());
     i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+/// Returns the current wall-clock timestamp in milliseconds since Unix epoch as `u64`.
+pub(crate) fn now_unix_u64() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_millis());
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
