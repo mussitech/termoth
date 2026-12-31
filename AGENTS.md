@@ -23,7 +23,7 @@ Public contracts are additive: add optional fields or new variants rather than b
 
 ## 3. Rust & Safety Standards
 
-- **Toolchain:** Pinned via `rust-toolchain.toml` (`1.101.0`, `rustfmt`, `clippy`), Rust Edition `2024`, MSRV `1.91`.
+- **Toolchain:** Pinned via `rust-toolchain.toml` (`1.101.0`, `rustfmt`, `clippy`), Rust Edition `2024`, MSRV `1.95`.
 - **Workspace lints (mandatory in every crate via `[lints] workspace = true`):**
   - `rust.unsafe_op_in_unsafe_fn = "deny"`
   - `rust.missing_debug_implementations = "warn"`

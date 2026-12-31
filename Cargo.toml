@@ -6,6 +6,7 @@ members = [
     "crates/termoth-protocol",
     "crates/termoth-vt-sys",
     "crates/termoth-vt",
+    "crates/termoth-store",
     "crates/termoth-git",
 ]
 resolver = "3"
@@ -13,7 +14,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/mussitech/termoth"
 
@@ -37,5 +38,6 @@ regex-automata = "0.4.19"
 aho-corasick = "1.1.5"
 sha2 = "0.10"
 hex = "0.4"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "status", "blob-diff"] }
 notify = "9.0.1"
