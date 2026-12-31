@@ -16,7 +16,7 @@ use termoth_protocol::{
     PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
-use termoth_theme::{CursorState, WorkspaceColor};
+use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{
     ProjectId, ProjectState, SplitAxis, SplitDirection, TabId, TabState, WorkspaceTree,
 };
