@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::IpcEndpoint;
 use termoth_hook::{
     DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
@@ -37,13 +37,26 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
+            return ExitCode::SUCCESS;
+        }
+    };
 
     // Fail closed immediately if stdin exceeds MAX_HOOK_STDIN_BYTES or fails to read.
     let raw_stdin = match read_bounded_stdin(io::stdin(), MAX_HOOK_STDIN_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => {
-            println!("{FAIL_CLOSED_PASSTHROUGH_JSON}");
+            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
             return ExitCode::SUCCESS;
         }
     };
@@ -54,7 +67,7 @@ fn main() -> ExitCode {
         Some(raw) => match IpcEndpoint::from_arg(raw) {
             Ok(ep) => Some(ep),
             Err(_) => {
-                println!("{FAIL_CLOSED_PASSTHROUGH_JSON}");
+                write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
                 return ExitCode::SUCCESS;
             }
         },
@@ -76,7 +89,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(_) => {
-            println!("{FAIL_CLOSED_PASSTHROUGH_JSON}");
+            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
             return ExitCode::SUCCESS;
         }
     };
@@ -90,8 +103,16 @@ fn main() -> ExitCode {
     };
 
     let output = runtime.block_on(execute_hook_bytes(&raw_stdin, &options));
-    println!("{output}");
+    write_stdout_line(&output);
     ExitCode::SUCCESS
+}
+
+fn write_stdout_line(output: &str) {
+    if let Err(err) = writeln!(io::stdout().lock(), "{output}")
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        tracing::debug!(error_kind = ?err.kind(), "failed writing hook output to stdout");
+    }
 }
 
 fn resolve_pane_id(cli_pane_id: Option<u64>) -> Option<PaneId> {

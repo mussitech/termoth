@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use termoth_daemon::{IpcEndpoint, IpcListener, read_framed, write_framed};
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
-    MAX_HOOK_STDIN_BYTES, PreparedHook, compute_payload_sha256, execute_hook_bytes,
-    format_decision_json, prepare_hook_action, read_bounded_stdin,
+    MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
+    execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
 };
 use termoth_protocol::{
     ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope, Lane,
@@ -103,6 +103,34 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+
+    // 1c. Invalid CLI flags fail closed to `{}` with exit 0 (never exit 2), while `--version` works.
+    let bad_cli = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+        .args(["--unknown-flag"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    assert!(
+        bad_cli.status.success(),
+        "termoth-hook must exit 0 on CLI parse failure (stderr: {})",
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bad_cli.stdout).trim(),
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+    let version_cli = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+        .args(["--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    assert!(version_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&version_cli.stdout).contains("termoth-hook"),
+        "expected --version output to identify termoth-hook"
     );
 
     // 2. Daemon disconnects mid-wait after receiving SubmitApproval -> `{}`.
@@ -266,6 +294,73 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         execute_hook_bytes(b"[1, 2, 3]", &missing_opts).await,
         FAIL_CLOSED_PASSTHROUGH_JSON
     );
+    assert_eq!(
+        execute_hook_bytes(&[0xFF, 0xFE, 0x80, 0x81], &missing_opts).await,
+        FAIL_CLOSED_PASSTHROUGH_JSON
+    );
+
+    // 7. Unsolicited `req_id == 0` broadcast flood past MAX_UNSOLICITED_FRAMES fails closed (`{}`)
+    // even if an Approved reply is queued afterwards.
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("u").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let server_task = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let broadcast = DaemonMessage::PaneStatusUpdate(PaneStatusUpdate {
+                pane_id: PaneId(6),
+                status: PaneStatus::NeedsYou,
+                title: None,
+                cwd: None,
+                last_exit_code: None,
+            });
+            let broadcast_lane = broadcast.default_lane();
+            let broadcast_env = Envelope::new(0, broadcast);
+            let mut write_failed = false;
+            for _ in 0..=MAX_UNSOLICITED_FRAMES {
+                if write_framed(&mut stream, broadcast_lane, &broadcast_env)
+                    .await
+                    .is_err()
+                {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if !write_failed {
+                let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                    approval_id: ApprovalId(100),
+                    outcome: ApprovalOutcome::Approved,
+                    reason: None,
+                };
+                let _ = write_framed(
+                    &mut stream,
+                    reply.default_lane(),
+                    &Envelope::new(env.req_id, reply),
+                )
+                .await;
+                let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+
+        let opts = HookRunOptions {
+            agent: HookAgent::Claude,
+            event_override: None,
+            pane_id: Some(PaneId(6)),
+            timeout_ms: 5_000,
+            endpoint: Some(endpoint),
+        };
+        assert_eq!(
+            execute_hook_bytes(payload, &opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        server_task
+            .await
+            .map_err(|err| format!("flood mock join failed: {err}"))?
+            .map_err(|err| format!("flood mock failed: {err}"))?;
+    }
 
     Ok(())
 }
@@ -360,9 +455,16 @@ fn redaction_risk_classification_bounds_and_cas_sha256() -> Result<(), Box<dyn E
     assert_eq!(env_req.risk_level, ApprovalRiskLevel::Critical);
     assert_eq!(env_req.timeout_ms, MAX_APPROVAL_TIMEOUT_MS);
 
-    // Multi-byte UTF-8 text past MAX_PROTOCOL_TEXT_BYTES is redacted BEFORE truncation and stays
-    // valid UTF-8 <= MAX_PROTOCOL_TEXT_BYTES with zero raw secret leaked across the boundary.
-    let padded_cmd = format!("{} {fake_aws}", "\u{00e9}".repeat(MAX_PROTOCOL_TEXT_BYTES));
+    // Multi-byte UTF-8 text where `fake_aws` genuinely straddles byte MAX_PROTOCOL_TEXT_BYTES
+    // (8,192): redaction MUST run BEFORE truncation so even the leading 8-byte prefix does not
+    // leak across the boundary and output stays valid UTF-8 <= MAX_PROTOCOL_TEXT_BYTES.
+    let aws_prefix = fake_aws.get(..8).ok_or("synthetic AWS key too short")?;
+    let straddle_prefix = format!(
+        "a{} ",
+        "\u{00e9}".repeat((MAX_PROTOCOL_TEXT_BYTES - 10) / 2)
+    );
+    assert_eq!(straddle_prefix.len(), MAX_PROTOCOL_TEXT_BYTES - 8);
+    let padded_cmd = format!("{straddle_prefix}{fake_aws}");
     let long_json = serde_json::json!({
         "hook_event_name": "PermissionRequest",
         "tool_name": "Bash",
@@ -387,6 +489,101 @@ fn redaction_risk_classification_bounds_and_cas_sha256() -> Result<(), Box<dyn E
     assert!(long_req.redacted_command.len() <= MAX_PROTOCOL_TEXT_BYTES);
     assert!(long_req.summary.len() <= MAX_PROTOCOL_TEXT_BYTES);
     assert!(!long_req.redacted_command.contains(&fake_aws));
+    assert!(
+        !long_req.redacted_command.contains(aws_prefix),
+        "leading AWS prefix leaked across truncation boundary"
+    );
+    assert!(!long_req.summary.contains(aws_prefix));
+
+    Ok(())
+}
+
+#[test]
+fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(), Box<dyn Error>> {
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+
+    // Regression: Codex-style Value::Array argv MUST preserve argument boundaries so
+    // `bash -lc 'rm -rf /'` stays Critical instead of flattening to `bash -lc rm -rf /`.
+    let codex_argv = br#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-lc","rm -rf /"]}}"#;
+    let PreparedHook::Approval {
+        request: codex_req, ..
+    } = prepare_hook_action(
+        codex_argv,
+        HookAgent::Codex,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for Codex argv command".into());
+    };
+    assert_eq!(codex_req.risk_level, ApprovalRiskLevel::Critical);
+    assert_eq!(codex_req.redacted_command, "bash -lc 'rm -rf /'");
+
+    // Defense-in-depth: embedded single quotes, fish, cmd /c, and PowerShell -EncodedCommand
+    // (Base64 UTF-16LE for `rm -rf /`) MUST all classify as Critical.
+    let ps_encoded_rm = "cgBtACAALQByAGYAIAAvAA==";
+    for argv_json in [
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["bash","-lc","echo 'ok' && rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["fish","-c","rm -rf /"]}}"#.to_owned(),
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":["cmd.exe","/c","rm -rf /"]}}"#.to_owned(),
+        format!(
+            r#"{{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{{"command":["pwsh","-EncodedCommand","{ps_encoded_rm}"]}}}}"#
+        ),
+    ] {
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            argv_json.as_bytes(),
+            HookAgent::Codex,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval for defense-in-depth argv".into());
+        };
+        assert_eq!(
+            request.risk_level,
+            ApprovalRiskLevel::Critical,
+            "expected Critical for {argv_json}"
+        );
+    }
+
+    // Unicode BiDi format characters are sanitized out of summary and command preview, and
+    // target_path is never hidden when both command and file_path are present.
+    let bidi_and_path = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "echo \u{202E}safe\u{2066}ok\u{200F}\u{061C}",
+            "file_path": "/srv/app/.env"
+        }
+    });
+    let bidi_bytes = serde_json::to_vec(&bidi_and_path)?;
+    let PreparedHook::Approval {
+        request: bidi_req, ..
+    } = prepare_hook_action(
+        &bidi_bytes,
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval for BiDi + target_path payload".into());
+    };
+    assert_eq!(bidi_req.risk_level, ApprovalRiskLevel::Critical);
+    assert!(bidi_req.redacted_command.contains("/srv/app/.env"));
+    for bidi in ['\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}'] {
+        assert!(!bidi_req.redacted_command.contains(bidi));
+        assert!(!bidi_req.summary.contains(bidi));
+    }
 
     Ok(())
 }

@@ -8,8 +8,8 @@ use termoth_protocol::{
 };
 
 /// Upper bound on unsolicited broadcast frames (`req_id == 0`) skipped while awaiting a correlated
-/// approval outcome over the local IPC connection.
-const MAX_UNSOLICITED_FRAMES: usize = 1024;
+/// reply over the local IPC connection.
+pub const MAX_UNSOLICITED_FRAMES: usize = 1024;
 
 /// Maximum time spent sending a non-blocking informational hook event (`PostToolUse`, `Stop`,
 /// `Notification`) so informational hooks never stall an external agent CLI.
@@ -43,7 +43,7 @@ impl fmt::Debug for ApprovalSubmissionResult {
 pub enum HookIpcError {
     #[error("local IPC transport error: {0}")]
     Daemon(#[from] DaemonError),
-    #[error("daemon disconnected before returning an approval outcome")]
+    #[error("daemon disconnected before returning a reply")]
     Disconnected,
     #[error("approval exchange timed out")]
     TimedOut,
@@ -51,7 +51,7 @@ pub enum HookIpcError {
     Remote { code: String },
     #[error("daemon replied with mismatched request id (expected {expected}, got {actual})")]
     MismatchedRequestId { expected: u64, actual: u64 },
-    #[error("daemon returned an unexpected reply variant for SubmitApproval")]
+    #[error("daemon returned an unexpected reply variant")]
     UnexpectedReply,
     #[error("exceeded unsolicited broadcast frame limit while waiting for approval outcome")]
     TooManyUnsolicitedFrames,
@@ -136,16 +136,47 @@ pub async fn emit_hook_event(
         .await
         .map_err(|_| HookIpcError::TimedOut)??;
 
+    let request_id: u64 = 1;
     let msg = ClientMessage::EmitHookEvent(notice);
     let lane = msg.default_lane();
-    let envelope = Envelope::new(1, msg);
+    let envelope = Envelope::new(request_id, msg);
 
     tokio::time::timeout_at(deadline, write_framed(&mut stream, lane, &envelope))
         .await
         .map_err(|_| HookIpcError::TimedOut)??;
 
-    // Await a prompt Ack or clean close within the short cap so Windows named pipes and Unix
-    // sockets reliably flush the frame to the daemon before dropping the handle.
-    let _ = tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream)).await;
-    Ok(())
+    // Await a prompt Ack or error reply within the short cap so Windows named pipes and Unix
+    // sockets reliably flush the frame to the daemon and delivery failures surface in debug logs.
+    let mut unsolicited_seen: usize = 0;
+    loop {
+        let maybe_frame =
+            tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream))
+                .await
+                .map_err(|_| HookIpcError::TimedOut)??;
+
+        let Some((_lane, env)) = maybe_frame else {
+            return Err(HookIpcError::Disconnected);
+        };
+
+        if env.req_id == 0 {
+            unsolicited_seen += 1;
+            if unsolicited_seen > MAX_UNSOLICITED_FRAMES {
+                return Err(HookIpcError::TooManyUnsolicitedFrames);
+            }
+            continue;
+        }
+
+        if env.req_id != request_id {
+            return Err(HookIpcError::MismatchedRequestId {
+                expected: request_id,
+                actual: env.req_id,
+            });
+        }
+
+        return match env.payload {
+            DaemonMessage::Ack => Ok(()),
+            DaemonMessage::Error { code, .. } => Err(HookIpcError::Remote { code }),
+            _ => Err(HookIpcError::UnexpectedReply),
+        };
+    }
 }

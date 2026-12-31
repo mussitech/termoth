@@ -26,7 +26,10 @@ pub use decision::{
     FAIL_CLOSED_PASSTHROUGH_JSON, MAX_DECISION_REASON_BYTES, format_decision_json,
     format_decision_json_with_redactor,
 };
-pub use ipc::{ApprovalSubmissionResult, HookIpcError, emit_hook_event, submit_approval};
+pub use ipc::{
+    ApprovalSubmissionResult, HookIpcError, MAX_UNSOLICITED_FRAMES, emit_hook_event,
+    submit_approval,
+};
 pub use payload::{
     DEFAULT_HOOK_TIMEOUT_MS, HookAgent, HookEventKind, HookPayloadError, MAX_HOOK_STDIN_BYTES,
     PreparedHook, compute_payload_sha256, map_risk_level, prepare_hook_action, read_bounded_stdin,
