@@ -11,6 +11,7 @@ members = [
     "crates/termoth-git",
     "crates/termoth-daemon",
     "crates/termoth-cli",
+    "crates/termoth-ui",
 ]
 resolver = "3"
 
@@ -72,3 +73,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "env-filter",
 ] }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+harfrust = "0.16.2"

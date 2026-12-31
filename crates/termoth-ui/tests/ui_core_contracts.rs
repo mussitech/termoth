@@ -1,0 +1,532 @@
+use std::error::Error;
+
+use termoth_protocol::PaneId;
+use termoth_ui::{
+    ClosePaneOutcome, FontLoadError, LayoutError, LayoutRect, MAX_SHAPED_RUN_BYTES,
+    MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
+    MAX_VIEWPORT_TEXT_BYTES, MIN_SPLIT_RATIO, ProjectId, SplitAxis, SplitBranch, SplitDirection,
+    SplitNode, TabId, TerminalViewport, ViewportError, WorkspaceTree, shape_mono_run,
+};
+use termoth_vt::{
+    CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
+    ImageLayer, KeyCode, KeyEventInput, KeyMods, KittyDelta, KittyImageData, KittyImageFormat,
+    KittyPlacement, KittyPlacementKind, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor,
+    SemanticKind, SemanticPromptKind, VtEngine,
+};
+
+#[test]
+fn split_tree_layout_focus_and_promotion_invariants() -> Result<(), Box<dyn Error>> {
+    let mut tree = WorkspaceTree::new();
+    assert_eq!(
+        tree.set_split_ratio(&[], 0.5),
+        Err(LayoutError::NoActiveTab)
+    );
+    assert_eq!(
+        tree.compute_pane_rects(LayoutRect::UNIT),
+        Err(LayoutError::NoActiveTab)
+    );
+    tree.add_project(
+        ProjectId(1),
+        "termoth",
+        "/tmp/termoth-workspace",
+        TabId(1),
+        "main",
+        PaneId(1),
+    )?;
+    assert_eq!(tree.active_pane(), Some(PaneId(1)));
+    assert!(tree.invariants_hold());
+
+    // Split horizontally (Pane 1 left | Pane 2 right) then vertically on the right (Pane 2 top / Pane 3 bottom).
+    tree.split_pane(PaneId(1), SplitAxis::Horizontal, PaneId(2))?;
+    assert_eq!(tree.active_pane(), Some(PaneId(2)));
+    tree.split_pane(PaneId(2), SplitAxis::Vertical, PaneId(3))?;
+    assert_eq!(tree.active_pane(), Some(PaneId(3)));
+    assert!(tree.invariants_hold());
+
+    // Duplicate pane IDs must be rejected without mutating state.
+    assert_eq!(
+        tree.split_pane(PaneId(1), SplitAxis::Horizontal, PaneId(2)),
+        Err(LayoutError::DuplicatePane(PaneId(2)))
+    );
+
+    // Ratio validation: reject NaN and infinities, clamp strictly to 0.15..=0.85, reject leaf paths.
+    assert!(matches!(
+        tree.set_split_ratio(&[], f32::NAN),
+        Err(LayoutError::InvalidRatio(_))
+    ));
+    assert!(matches!(
+        tree.set_split_ratio(&[], f32::INFINITY),
+        Err(LayoutError::InvalidRatio(_))
+    ));
+    assert!(matches!(
+        tree.set_split_ratio(&[], f32::NEG_INFINITY),
+        Err(LayoutError::InvalidRatio(_))
+    ));
+    assert_eq!(
+        tree.set_split_ratio(&[SplitBranch::First], 0.5),
+        Err(LayoutError::InvalidSplitPath)
+    );
+    assert!((tree.set_split_ratio(&[], 0.02)? - MIN_SPLIT_RATIO).abs() < 1e-6);
+    assert!((tree.set_split_ratio(&[], 0.99)? - MAX_SPLIT_RATIO).abs() < 1e-6);
+    assert!((tree.set_split_ratio(&[], 0.40)? - 0.40).abs() < 1e-6);
+    assert!((tree.set_split_ratio(&[SplitBranch::Second], 0.60)? - 0.60).abs() < 1e-6);
+
+    // Geometric tiling contract: 100% area coverage with zero interior overlap.
+    let viewport = LayoutRect::new(0.0, 0.0, 1000.0, 500.0);
+    let rects = tree.compute_pane_rects(viewport)?;
+    assert_eq!(rects.len(), 3);
+
+    let total_area: f32 = rects.iter().map(|p| p.rect.area()).sum();
+    assert!((total_area - viewport.area()).abs() < 1e-2);
+    for (idx, lhs) in rects.iter().enumerate() {
+        for rhs in rects.iter().skip(idx + 1) {
+            assert!(
+                !lhs.rect.overlaps_interior(rhs.rect, 1e-4),
+                "panes {} and {} overlapped: {:?} vs {:?}",
+                lhs.pane_id,
+                rhs.pane_id,
+                lhs.rect,
+                rhs.rect
+            );
+        }
+    }
+
+    let rect_for = |id: PaneId| -> Result<LayoutRect, Box<dyn Error>> {
+        rects
+            .iter()
+            .find(|p| p.pane_id == id)
+            .map(|p| p.rect)
+            .ok_or_else(|| format!("missing rect for {id}").into())
+    };
+    let r1 = rect_for(PaneId(1))?;
+    let r2 = rect_for(PaneId(2))?;
+    let r3 = rect_for(PaneId(3))?;
+    assert!((r1.width - 400.0).abs() < 1e-2 && (r1.height - 500.0).abs() < 1e-2);
+    assert!((r2.x - 400.0).abs() < 1e-2 && (r2.height - 300.0).abs() < 1e-2);
+    assert!((r3.y - 300.0).abs() < 1e-2 && (r3.height - 200.0).abs() < 1e-2);
+
+    // Directional focus navigation starting from bottom-right Pane 3.
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Up, viewport),
+        Some(PaneId(2))
+    );
+    assert_eq!(tree.active_pane(), Some(PaneId(2)));
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Left, viewport),
+        Some(PaneId(1))
+    );
+    assert_eq!(tree.active_pane(), Some(PaneId(1)));
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Left, viewport),
+        None
+    );
+    assert_eq!(tree.active_pane(), Some(PaneId(1)));
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Right, viewport),
+        Some(PaneId(2))
+    );
+    assert_eq!(
+        tree.focus_direction_in(SplitDirection::Down, viewport),
+        Some(PaneId(3))
+    );
+
+    // Close active leaf Pane 3 -> sibling Pane 2 is promoted automatically with zero degenerate splits.
+    assert_eq!(
+        tree.close_pane(PaneId(3))?,
+        ClosePaneOutcome::Promoted {
+            project_id: ProjectId(1),
+            tab_id: TabId(1),
+            new_active_pane: PaneId(2),
+        }
+    );
+    assert!(!tree.contains_pane(PaneId(3)));
+    assert_eq!(tree.active_pane(), Some(PaneId(2)));
+    assert!(tree.invariants_hold());
+    let active_tab = tree.active_tab().ok_or("active tab missing after close")?;
+    assert_eq!(
+        active_tab.root,
+        SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.40,
+            first: Box::new(SplitNode::Leaf(PaneId(1))),
+            second: Box::new(SplitNode::Leaf(PaneId(2))),
+        }
+    );
+
+    // Close Pane 2 -> promotes Pane 1 to root leaf.
+    assert_eq!(
+        tree.close_pane(PaneId(2))?,
+        ClosePaneOutcome::Promoted {
+            project_id: ProjectId(1),
+            tab_id: TabId(1),
+            new_active_pane: PaneId(1),
+        }
+    );
+    assert_eq!(
+        tree.active_tab().ok_or("active tab missing")?.root,
+        SplitNode::Leaf(PaneId(1))
+    );
+    assert!(tree.invariants_hold());
+
+    // Close final leaf Pane 1 -> removes empty tab cleanly with zero dangling pointers.
+    assert_eq!(
+        tree.close_pane(PaneId(1))?,
+        ClosePaneOutcome::TabClosed {
+            project_id: ProjectId(1),
+            closed_tab: TabId(1),
+            new_active_tab: None,
+            new_active_pane: None,
+        }
+    );
+    assert_eq!(tree.active_pane(), None);
+    assert!(tree.projects().is_empty());
+    assert!(tree.invariants_hold());
+
+    // Malformed deserialized trees (non-finite ratio, overflow viewport, excessive nesting) must fail safely.
+    let nan_node = SplitNode::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: f32::NAN,
+        first: Box::new(SplitNode::Leaf(PaneId(1))),
+        second: Box::new(SplitNode::Leaf(PaneId(2))),
+    };
+    assert!(matches!(
+        nan_node.compute_pane_rects(LayoutRect::UNIT),
+        Err(LayoutError::InvalidRatio(_))
+    ));
+    assert_eq!(
+        SplitNode::Leaf(PaneId(1)).compute_pane_rects(LayoutRect::new(
+            f32::MAX,
+            0.0,
+            f32::MAX,
+            100.0
+        )),
+        Err(LayoutError::InvalidViewportRect)
+    );
+    let mut deep_node = SplitNode::Leaf(PaneId(10_000));
+    for idx in 0..=(MAX_SPLIT_DEPTH + 1) {
+        deep_node = SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf(PaneId(idx as u64 + 1))),
+            second: Box::new(deep_node),
+        };
+    }
+    assert!(!deep_node.invariants_hold());
+    assert_eq!(
+        deep_node.compute_pane_rects(LayoutRect::UNIT),
+        Err(LayoutError::MaxSplitDepthExceeded)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ghostty_pane_to_viewport_delta_and_kitty_lru_eviction_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(40, 12, 10, 20))?;
+    // 32-byte Kitty cache budget holds exactly two 2x2 RGBA8 images (16 bytes each).
+    let mut viewport = TerminalViewport::with_kitty_budget(40, 12, 32)?;
+
+    let expected_rgba: [u8; 16] = [
+        0xFF, 0x00, 0x00, 0xFF, // red
+        0x00, 0xFF, 0x00, 0xFF, // green
+        0x00, 0x00, 0xFF, 0xFF, // blue
+        0xFF, 0xFF, 0x00, 0xFF, // yellow
+    ];
+
+    let initial_stream = concat!(
+        "\x1b]133;A\x07$ ",
+        "\x1b]133;B\x07echo ok\r\n",
+        "\x1b]133;C\x07Hello, \x1b[1;38;2;143;207;125mTermoth\x1b[0m — caf\u{00e9}\r\n",
+        "\x1b]133;D;0\x07",
+        "\x1b_Ga=T,f=32,s=2,v=2,i=42,c=2,r=1;/wAA/wD/AP8AAP////8A/w==\x1b\\",
+        "\x1b[>1u",
+    );
+    pane.feed(initial_stream.as_bytes())?;
+
+    let delta = pane.render_delta()?;
+    let modes = pane.key_mode_state()?;
+    viewport.apply_delta_with_modes(&delta, modes)?;
+
+    let row0 = viewport.row(0).ok_or("row 0 missing from viewport")?;
+    assert!(row0.trimmed_text().contains("$ echo ok"));
+
+    let row1 = viewport.row(1).ok_or("row 1 missing from viewport")?;
+    assert!(row1.trimmed_text().contains("caf\u{00e9}"));
+    let styled_run = row1
+        .runs
+        .iter()
+        .find(|r| r.text.contains("Termoth"))
+        .ok_or("styled Termoth run missing in viewport row 1")?;
+    assert!(styled_run.style.bold);
+    assert_eq!(
+        styled_run.style.fg,
+        Some(RgbColor {
+            r: 143,
+            g: 207,
+            b: 125
+        })
+    );
+    assert!(
+        !viewport.command_blocks().is_empty(),
+        "expected visible OSC 133 command block marker"
+    );
+    viewport.set_latest_command_exit_code(Some(0));
+
+    // Verify 0-RTT local KeyEncoder syncs Kitty disambiguate mode (`CSI > 1 u`).
+    let mut ctrl_c = KeyEventInput::press(KeyCode::C, KeyMods::CTRL);
+    ctrl_c.unshifted_codepoint = Some('c');
+    assert_eq!(viewport.encode_key(&ctrl_c)?, b"\x1b[99;5u");
+
+    // Verify Kitty 2x2 RGBA image caching and byte accounting.
+    assert_eq!(viewport.cached_kitty_image_count(), 1);
+    assert_eq!(viewport.cached_kitty_bytes(), 16);
+    assert_eq!(viewport.kitty_placements().len(), 1);
+    let cached = viewport
+        .cached_kitty_image(42)
+        .ok_or("expected Kitty image 42 in viewport cache")?;
+    assert_eq!(cached.width, 2);
+    assert_eq!(cached.height, 2);
+    assert_eq!(cached.rgba_pixels.as_slice(), &expected_rgba);
+
+    // Feed two more 2x2 RGBA images (43 & 44) to exceed the 32-byte budget and trigger LRU eviction.
+    let more_images = concat!(
+        "\r\n\x1b_Ga=T,f=32,s=2,v=2,i=43,c=2,r=1;/wAA/wD/AP8AAP////8A/w==\x1b\\",
+        "\r\n\x1b_Ga=T,f=32,s=2,v=2,i=44,c=2,r=1;/wAA/wD/AP8AAP////8A/w==\x1b\\",
+    );
+    pane.feed(more_images.as_bytes())?;
+    let delta2 = pane.render_delta()?;
+    viewport.apply_delta(&delta2)?;
+    assert_eq!(viewport.cached_kitty_bytes(), 32);
+    assert_eq!(viewport.cached_kitty_image_count(), 2);
+    assert!(
+        viewport.cached_kitty_image(42).is_none(),
+        "oldest Kitty image 42 must be evicted under 32-byte LRU budget"
+    );
+    assert!(viewport.cached_kitty_image(43).is_some());
+    assert!(viewport.cached_kitty_image(44).is_some());
+    assert_eq!(
+        viewport.command_blocks().last().and_then(|b| b.exit_code),
+        Some(0),
+        "recorded OSC 133;D exit code must survive subsequent Partial deltas"
+    );
+
+    // Resize GhosttyPane and verify TerminalViewport resizes and mirrors updated cells cleanly.
+    pane.resize(GridSizePx::new(60, 16, 10, 20))?;
+    pane.feed(b"\r\nResized ok")?;
+    let resize_delta = pane.render_delta()?;
+    viewport.apply_delta(&resize_delta)?;
+    assert_eq!(viewport.cols(), 60);
+    assert_eq!(viewport.rows(), 16);
+    assert_eq!(viewport.grid_rows().len(), 16);
+    assert!(
+        viewport
+            .grid_rows()
+            .iter()
+            .any(|row| row.trimmed_text().contains("Resized ok")),
+        "resized viewport must mirror new terminal output"
+    );
+
+    // Resize clears stale exit codes from pre-resize command blocks.
+    assert_eq!(
+        viewport.command_blocks().last().and_then(|b| b.exit_code),
+        None
+    );
+
+    // Hidden-pane zero-GPU contract: evict_all_images() releases 100% of cached Kitty bytes
+    // and flags resync until a full resync snapshot is applied.
+    viewport.evict_all_images();
+    assert_eq!(viewport.cached_kitty_bytes(), 0);
+    assert_eq!(viewport.cached_kitty_image_count(), 0);
+    assert!(viewport.kitty_placements().is_empty());
+    assert!(viewport.needs_kitty_resync());
+    viewport.apply_kitty_resync(&delta2.kitty);
+    assert!(!viewport.needs_kitty_resync());
+    assert_eq!(viewport.cached_kitty_bytes(), 32);
+
+    Ok(())
+}
+
+fn synthetic_placement(image_id: u32) -> KittyPlacement {
+    KittyPlacement {
+        image_id,
+        placement_id: 1,
+        image_generation: 1,
+        layer: ImageLayer::AboveText,
+        z_index: 0,
+        viewport_col: 0,
+        viewport_row: 0,
+        grid_cols: 1,
+        grid_rows: 1,
+        cell_offset_x: 0,
+        cell_offset_y: 0,
+        pixel_width: 2,
+        pixel_height: 2,
+        source_x: 0,
+        source_y: 0,
+        source_width: 2,
+        source_height: 2,
+        kind: KittyPlacementKind::Relative,
+    }
+}
+
+fn synthetic_image(image_id: u32, width: u32, height: u32, byte_len: usize) -> KittyImageData {
+    KittyImageData {
+        image_id,
+        image_number: 1,
+        generation: 1,
+        width,
+        height,
+        source_format: KittyImageFormat::Rgba,
+        rgba_pixels: vec![0xAA; byte_len],
+    }
+}
+
+fn synthetic_row(
+    viewport_y: i32,
+    semantic_prompt: Option<SemanticPromptKind>,
+    text: String,
+    hyperlink: Option<String>,
+) -> DirtyRow {
+    DirtyRow {
+        viewport_y,
+        row_id: [viewport_y as u64 + 1, 1],
+        soft_wrapped: false,
+        wrap_continuation: false,
+        semantic_prompt,
+        runs: vec![CellRun {
+            start_col: 0,
+            cell_span: 1,
+            text,
+            style: CellStyle::default(),
+            hyperlink,
+            semantic: if semantic_prompt.is_some() {
+                SemanticKind::Prompt
+            } else {
+                SemanticKind::Output
+            },
+            selected: false,
+        }],
+    }
+}
+
+#[test]
+fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> {
+    // 1. Viewport dimension caps enforced on construction and atomically on delta.
+    assert!(matches!(
+        TerminalViewport::new(0, 12),
+        Err(ViewportError::InvalidDimensions { cols: 0, rows: 12 })
+    ));
+    assert!(matches!(
+        TerminalViewport::new(MAX_VIEWPORT_COLS + 1, 12),
+        Err(ViewportError::InvalidDimensions { .. })
+    ));
+
+    let mut viewport = TerminalViewport::with_kitty_budget(40, 20, 32)?;
+    let seed = RenderFrameDelta {
+        cols: 40,
+        rows: 20,
+        dirty: RenderDirtyKind::Full,
+        synchronized_output: false,
+        active_screen_alt: false,
+        cursor: CursorSnapshot {
+            pos: Some(GridPos { col: 40, row: 20 }),
+            wide_tail: false,
+            visible: true,
+            blinking: false,
+            password_input: false,
+            style: CursorStyle::Block,
+        },
+        colors: RenderColors::default(),
+        dirty_rows: vec![
+            synthetic_row(0, Some(SemanticPromptKind::Primary), "stale".into(), None),
+            synthetic_row(0, Some(SemanticPromptKind::Primary), "$ ok ".into(), None),
+            synthetic_row(1, Some(SemanticPromptKind::Right), "rprm".into(), None),
+        ],
+        kitty: KittyDelta {
+            storage_generation: 1,
+            placements_generation: 1,
+            changed: true,
+            images: vec![synthetic_image(7, 2, 2, 16)],
+            placements: vec![synthetic_placement(7)],
+        },
+    };
+    viewport.apply_delta(&seed)?;
+
+    // Out-of-bounds cursor is clamped out of viewport; duplicate row keeps last; Right prompt does not split blocks.
+    assert!(!viewport.cursor().in_viewport && !viewport.cursor().visible);
+    assert_eq!(
+        viewport.row(0).map(termoth_ui::ViewportRow::trimmed_text),
+        Some("$ ok".to_owned())
+    );
+    assert_eq!(viewport.command_blocks().len(), 1);
+    assert_eq!(viewport.cached_kitty_bytes(), 16);
+
+    // Oversized delta dimensions fail atomically without mutating prior viewport state.
+    let mut bad_dims = seed.clone();
+    bad_dims.rows = MAX_VIEWPORT_ROWS + 1;
+    assert!(matches!(
+        viewport.apply_delta(&bad_dims),
+        Err(ViewportError::InvalidDimensions { .. })
+    ));
+    assert_eq!(viewport.rows(), 20);
+    assert_eq!(viewport.cached_kitty_bytes(), 16);
+
+    // Malformed & oversized Kitty replacements must NOT destroy the existing valid cached image (id=7).
+    let hostile_kitty = RenderFrameDelta {
+        cols: 40,
+        rows: 20,
+        dirty: RenderDirtyKind::Clean,
+        synchronized_output: false,
+        active_screen_alt: true,
+        cursor: CursorSnapshot::default(),
+        colors: RenderColors::default(),
+        dirty_rows: Vec::new(),
+        kitty: KittyDelta {
+            storage_generation: 2,
+            placements_generation: 2,
+            changed: true,
+            images: vec![
+                synthetic_image(7, 0, 0, 0),
+                synthetic_image(7, MAX_UI_KITTY_DIM + 1, 1, 4),
+                synthetic_image(7, 2, 2, 8),
+                synthetic_image(7, 4, 4, 64),
+            ],
+            placements: vec![synthetic_placement(7)],
+        },
+    };
+    viewport.apply_delta(&hostile_kitty)?;
+    assert_eq!(viewport.cached_kitty_bytes(), 16);
+    assert!(viewport.cached_kitty_image(7).is_some());
+    assert!(viewport.alt_screen() && viewport.command_blocks().is_empty());
+
+    // Retained text+hyperlink bytes across grid_rows stay strictly <= MAX_VIEWPORT_TEXT_BYTES.
+    let big_chunk = "x".repeat(1024 * 1024);
+    let oversized_rows: Vec<DirtyRow> = (0..20)
+        .map(|y| synthetic_row(y, None, big_chunk.clone(), Some(big_chunk.clone())))
+        .collect();
+    viewport.apply_delta(&RenderFrameDelta {
+        cols: 40,
+        rows: 20,
+        dirty: RenderDirtyKind::Full,
+        synchronized_output: false,
+        active_screen_alt: false,
+        cursor: CursorSnapshot::default(),
+        colors: RenderColors::default(),
+        dirty_rows: oversized_rows,
+        kitty: KittyDelta::default(),
+    })?;
+    assert!(viewport.retained_text_bytes() <= MAX_VIEWPORT_TEXT_BYTES);
+
+    // 2. HarfRust shaper enforces MAX_SHAPED_RUN_BYTES and exposes units_per_em.
+    let shaped = shape_mono_run("termoth", false)?;
+    assert!(shaped.units_per_em > 0 && shaped.glyphs.len() == 7);
+    let oversized_text = "a".repeat(MAX_SHAPED_RUN_BYTES + 1);
+    assert_eq!(
+        shape_mono_run(&oversized_text, false),
+        Err(FontLoadError::RunTooLong {
+            len: MAX_SHAPED_RUN_BYTES + 1,
+        })
+    );
+
+    Ok(())
+}
