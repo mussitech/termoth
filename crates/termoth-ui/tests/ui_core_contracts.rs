@@ -681,7 +681,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
     assert!(!inner_bomb.contains(&0x1b) && !inner_bomb.contains(&0x00));
 
     // 2. Selection normalization, word/line expansion, emoji/ZWJ columns, and combining cap.
-    let mut viewport = TerminalViewport::new(40, 4)?;
+    let mut viewport = TerminalViewport::new(40, 6)?;
     let emoji_row = DirtyRow {
         viewport_y: 2,
         row_id: [3, 1],
@@ -714,9 +714,25 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             selected: false,
         }],
     };
+    let bmp_emoji_row = DirtyRow {
+        viewport_y: 5,
+        row_id: [6, 1],
+        soft_wrapped: false,
+        wrap_continuation: false,
+        semantic_prompt: None,
+        runs: vec![CellRun {
+            start_col: 0,
+            cell_span: 7,
+            text: "✅ done".into(),
+            style: CellStyle::default(),
+            hyperlink: None,
+            semantic: SemanticKind::Output,
+            selected: false,
+        }],
+    };
     viewport.apply_delta(&RenderFrameDelta {
         cols: 40,
-        rows: 4,
+        rows: 6,
         dirty: RenderDirtyKind::Full,
         synchronized_output: false,
         active_screen_alt: false,
@@ -727,6 +743,8 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             synthetic_row(1, None, "gamma Alpha delta   ".into(), None),
             emoji_row,
             combining_row,
+            synthetic_row(4, None, "✓ passed".into(), None),
+            bmp_emoji_row,
         ],
         kitty: KittyDelta::default(),
     })?;
@@ -765,6 +783,15 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         capped_line.len(),
         1 + MAX_COMBINING_MARKS_PER_CELL * '\u{0301}'.len_utf8() + 1
     );
+    // Narrow CLI symbols (✓) remain width 1 while Emoji_Presentation=Yes (✅) stay width 2.
+    assert_eq!(
+        TerminalSelection::word_at(&viewport, GridPoint::new(4, 2)).extract_text(&viewport),
+        "passed"
+    );
+    assert_eq!(
+        TerminalSelection::word_at(&viewport, GridPoint::new(5, 3)).extract_text(&viewport),
+        "done"
+    );
 
     // 3. In-viewport search: case-sensitivity, query cap, combining alignment, and match cap.
     let mut search = ViewportSearch::new();
@@ -780,6 +807,22 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             .matches()
             .iter()
             .any(|m| m.row == 3 && m.col_start == 1 && m.col_end == 2)
+    );
+    search.set_query("passed", true);
+    search.recompute(&viewport);
+    assert_eq!(
+        search
+            .active_match()
+            .map(|m| (m.row, m.col_start, m.col_end)),
+        Some((4, 2, 8))
+    );
+    search.set_query("done", true);
+    search.recompute(&viewport);
+    assert_eq!(
+        search
+            .active_match()
+            .map(|m| (m.row, m.col_start, m.col_end)),
+        Some((5, 3, 7))
     );
     search.clear();
 
