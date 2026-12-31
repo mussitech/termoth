@@ -39,12 +39,16 @@ pub enum PaletteCommand {
     FocusDown,
     ToggleSidebar,
     ToggleSystemMonitor,
+    PendingAsksHub,
+    ToggleAgentView,
+    SettingsAndTools,
+    RefreshControlPlane,
     FindInTerminal,
     RestartShell,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 20] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 24] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -63,6 +67,10 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 20] = [
     PaletteCommand::FocusDown,
     PaletteCommand::ToggleSidebar,
     PaletteCommand::ToggleSystemMonitor,
+    PaletteCommand::PendingAsksHub,
+    PaletteCommand::ToggleAgentView,
+    PaletteCommand::SettingsAndTools,
+    PaletteCommand::RefreshControlPlane,
     PaletteCommand::FindInTerminal,
     PaletteCommand::RestartShell,
 ];
@@ -90,6 +98,10 @@ impl PaletteCommand {
             Self::FocusDown => "Focus Down",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleSystemMonitor => "Toggle System Monitor",
+            Self::PendingAsksHub => "Pending Asks Hub",
+            Self::ToggleAgentView => "Toggle Agent View",
+            Self::SettingsAndTools => "Settings & Tools",
+            Self::RefreshControlPlane => "Refresh Control Plane",
             Self::FindInTerminal => "Find in Terminal",
             Self::RestartShell => "Restart Shell",
         }
@@ -115,7 +127,10 @@ impl PaletteCommand {
             | Self::FocusRight
             | Self::FocusUp
             | Self::FocusDown => "Panes",
-            Self::ToggleSidebar | Self::ToggleSystemMonitor => "View",
+            Self::ToggleSidebar | Self::ToggleSystemMonitor | Self::SettingsAndTools => "View",
+            Self::PendingAsksHub | Self::ToggleAgentView | Self::RefreshControlPlane => {
+                "Control Plane"
+            }
             Self::FindInTerminal | Self::RestartShell => "Terminal",
         }
     }
@@ -137,25 +152,43 @@ impl PaletteCommand {
             Self::FocusDown => Some(format_primary_alt_shortcut("↓")),
             Self::ToggleSidebar => Some(format_primary_shortcut("B")),
             Self::ToggleSystemMonitor => Some(format_secondary_shift_shortcut("M")),
+            Self::PendingAsksHub => Some(format_primary_shortcut("J")),
+            Self::ToggleAgentView => Some(format_secondary_shift_shortcut("V")),
+            Self::SettingsAndTools => Some(format_primary_shortcut(",")),
             Self::FindInTerminal => Some(format_primary_shortcut("F")),
             Self::RestartShell => Some(format_secondary_shift_shortcut("R")),
             Self::RenameWorkspace
             | Self::RenameTab
             | Self::RenamePane
             | Self::TogglePinTab
-            | Self::CycleWorkspaceColor => None,
+            | Self::CycleWorkspaceColor
+            | Self::RefreshControlPlane => None,
         }
     }
 }
 
 /// Interactive state for the Command Palette modal.
-#[derive(Debug, Clone, Default)]
+///
+/// The raw search `query` text is omitted from [`std::fmt::Debug`] (printing byte length only)
+/// so structured logs never leak typed commands or pasted snippets.
+#[derive(Clone, Default)]
 pub struct PaletteState {
     pub open: bool,
     pub open_generation: u64,
     pub query: String,
     pub selected_index: usize,
     pub scroll_handle: ScrollHandle,
+}
+
+impl std::fmt::Debug for PaletteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteState")
+            .field("open", &self.open)
+            .field("open_generation", &self.open_generation)
+            .field("query_len", &self.query.len())
+            .field("selected_index", &self.selected_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PaletteState {
@@ -539,4 +572,24 @@ pub fn render_palette(
         })
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_state_debug_redacts_query() {
+        let query_canary = "canary-palette-secret-4d8a";
+        let mut state = PaletteState::default();
+        state.open_fresh();
+        state.push_str(query_canary);
+
+        let dbg = format!("{state:?}");
+        assert!(
+            !dbg.contains(query_canary),
+            "PaletteState Debug leaked query: {dbg}"
+        );
+        assert!(dbg.contains(&format!("query_len: {}", query_canary.len())));
+    }
 }

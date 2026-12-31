@@ -534,7 +534,10 @@ impl ControlPlaneState {
         }
 
         let reason = match decision {
-            ApprovalDecision::Approve => None,
+            ApprovalDecision::Approve => {
+                self.asks_hub.deny_reason_draft.clear();
+                None
+            }
             ApprovalDecision::Deny => {
                 let trimmed = self.asks_hub.deny_reason_draft.trim();
                 let extracted = (!trimmed.is_empty())
@@ -780,6 +783,7 @@ impl ControlPlaneState {
         let len = self.pending_asks.len();
         if len == 0 {
             self.asks_hub.selected_ask_id = None;
+            self.asks_hub.deny_reason_draft.clear();
             return;
         }
         let next_idx = self
@@ -801,6 +805,7 @@ impl ControlPlaneState {
         let len = self.pending_asks.len();
         if len == 0 {
             self.asks_hub.selected_ask_id = None;
+            self.asks_hub.deny_reason_draft.clear();
             return;
         }
         let prev_idx = self
@@ -817,9 +822,22 @@ impl ControlPlaneState {
         }
     }
 
-    /// Opens the Pending Asks Hub and ensures selection points at a valid ask when non-empty.
+    /// Opens the Pending Asks Hub and explicitly initializes selection to the first ask when no
+    /// valid ask is currently selected.
     pub fn open_asks_hub(&mut self) {
         self.asks_hub.open = true;
+        let selected_still_present = self
+            .asks_hub
+            .selected_ask_id
+            .as_deref()
+            .is_some_and(|id| self.pending_asks.iter().any(|ask| ask.ask_id == id));
+        if !selected_still_present {
+            let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
+            if self.asks_hub.selected_ask_id != next_selection {
+                self.asks_hub.selected_ask_id = next_selection;
+                self.asks_hub.deny_reason_draft.clear();
+            }
+        }
         self.reconcile_selection_only();
     }
 
@@ -997,10 +1015,18 @@ impl ControlPlaneState {
             .as_deref()
             .is_some_and(|id| self.pending_asks.iter().any(|ask| ask.ask_id == id));
         if !selected_still_present {
-            let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
-            if self.asks_hub.selected_ask_id != next_selection {
-                self.asks_hub.selected_ask_id = next_selection;
+            if self.asks_hub.open {
+                // CAS anti-trap invariant: while the hub is already open, never silently
+                // auto-promote another ask under the user's cursor when the selected ask
+                // disappears or while selection is empty and new asks arrive.
+                self.asks_hub.selected_ask_id = None;
                 self.asks_hub.deny_reason_draft.clear();
+            } else {
+                let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
+                if self.asks_hub.selected_ask_id != next_selection {
+                    self.asks_hub.selected_ask_id = next_selection;
+                    self.asks_hub.deny_reason_draft.clear();
+                }
             }
         }
 
@@ -2037,6 +2063,90 @@ mod tests {
         assert_eq!(
             hook.outcome.as_deref().map(str::len),
             Some(MAX_PROTOCOL_TAG_BYTES)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_asks_hub_blocks_silent_auto_promotion_and_approve_clears_deny_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = ControlPlaneState::default();
+        let ask_a = make_ask(
+            "approval-101",
+            PendingAskPriority::P0Critical,
+            PendingAskSource::HookApproval,
+            Some(PaneId(1)),
+            Some(ApprovalId(101)),
+            Some(sample_digest(0x11)),
+            100,
+        );
+        let ask_b = make_ask(
+            "approval-102",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(PaneId(1)),
+            Some(ApprovalId(102)),
+            Some(sample_digest(0x22)),
+            200,
+        );
+        let ask_c = make_ask(
+            "approval-103",
+            PendingAskPriority::P0Critical,
+            PendingAskSource::HookApproval,
+            Some(PaneId(2)),
+            Some(ApprovalId(103)),
+            Some(sample_digest(0x33)),
+            300,
+        );
+
+        state.apply_pending_asks(vec![ask_a, ask_b.clone()], 1);
+        state.open_asks_hub();
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-101")
+        );
+
+        // When the selected ask disappears while the hub is open, selection clears to `None`
+        // (no silent auto-promotion to `approval-102`) and the deny-reason draft is wiped.
+        state.asks_hub.set_deny_reason_draft("do not run");
+        state.apply_pending_asks(vec![ask_b.clone()], 2);
+        assert_eq!(state.asks_hub.selected_ask_id, None);
+        assert!(state.asks_hub.deny_reason_draft.is_empty());
+
+        // New asks arriving while open with `selected_ask_id == None` must stay unselected until
+        // explicit user navigation.
+        state.apply_pending_asks(vec![ask_b.clone(), ask_c], 3);
+        assert_eq!(state.asks_hub.selected_ask_id, None);
+
+        // Explicit keyboard navigation from `None` picks first (`next`) or last (`prev`).
+        state.select_next_ask();
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-103")
+        );
+        state.asks_hub.selected_ask_id = None;
+        state.select_prev_ask();
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-102")
+        );
+
+        // `begin_resolution(..., Approve)` unconditionally clears any leftover deny-reason draft.
+        state.asks_hub.set_deny_reason_draft("stale deny text");
+        let req = state
+            .begin_resolution("approval-102", ApprovalDecision::Approve)
+            .ok_or("expected valid CAS approve request")?;
+        assert_eq!(req.reason, None);
+        assert!(state.asks_hub.deny_reason_draft.is_empty());
+
+        // Re-opening after closing with `None` selection explicitly selects the first ask.
+        state.close_asks_hub();
+        state.asks_hub.selected_ask_id = None;
+        state.open_asks_hub();
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-103")
         );
 
         Ok(())

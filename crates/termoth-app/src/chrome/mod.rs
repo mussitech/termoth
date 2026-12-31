@@ -1,9 +1,11 @@
+pub mod asks_hub;
 pub mod context_menu;
 pub mod drag_preview;
 pub mod find_bar;
 pub mod footer;
 pub mod monitor_modal;
 pub mod palette;
+pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
 pub mod titlebar;
@@ -618,7 +620,7 @@ pub fn resolve_inline_rename_seed(
     (initial, placeholder)
 }
 
-fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+pub(crate) fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
