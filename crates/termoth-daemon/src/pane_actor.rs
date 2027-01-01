@@ -37,7 +37,7 @@ const CMD_QUEUE_CAPACITY: usize = 256;
 const INPUT_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
-const FORCE_CLOSE_GRACE_MS: u64 = 50;
+pub(crate) const FORCE_CLOSE_GRACE_MS: u64 = 50;
 /// Brief anti-flash hold after a grid resize so an interactive shell's `SIGWINCH` prompt
 /// redraw lands inside the resized `Full` frame instead of flashing a blanked prompt.
 const POST_RESIZE_RENDER_HOLD: Duration = Duration::from_millis(24);

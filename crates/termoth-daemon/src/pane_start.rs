@@ -6,47 +6,49 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use termoth_pty::{PtyConfig, PtyError, PtySession, default_working_dir};
+use tokio::runtime::Handle;
 
 use crate::DaemonError;
 use crate::offload::{Failed, Offload, Slot};
+use crate::pane_actor::FORCE_CLOSE_GRACE_MS;
 
 /// Room for a slow but healthy start (a cold disk, a virus scanner), and with the directory lookup
 /// before it still well inside a client's request timeout.
 const PANE_START_WAIT: Duration = Duration::from_secs(5);
-/// A stuck start holds a thread, a PTY's descriptors and possibly a forked child, so few may.
-/// A client connection starts one at a time, so healthy starts alone do not reach this.
+/// A stuck start holds a thread, a PTY's descriptors and possibly a forked child. No start begins
+/// while this many are late; those on time are one to a connection, and are never refused.
 const MAX_PANE_STARTS: usize = 16;
 
 type Start = dyn Fn(PtyConfig) -> Result<PtySession, PtyError> + Send + Sync;
 
-/// A started session until its caller takes it. Dropped before that, it is closed.
-struct Unclaimed {
-    pty: Option<PtySession>,
-    slot: Option<Slot>,
-}
+/// A started session until its caller takes it. Dropped before that, it is forced closed.
+struct Unclaimed(Option<(PtySession, Slot)>);
 
 impl Drop for Unclaimed {
     fn drop(&mut self) {
-        let Some(pty) = self.pty.take() else {
+        let Some((pty, slot)) = self.0.take() else {
             return;
         };
-        let slot = self.slot.take();
-        if let Some(slot) = &slot {
-            // A stopping daemon waits for the close.
-            slot.renew(PANE_START_WAIT);
+        tracing::warn!(
+            after = ?slot.age(),
+            "closing a pane process that started after its caller stopped waiting"
+        );
+        let grace = Duration::from_millis(FORCE_CLOSE_GRACE_MS);
+        // A stopping daemon waits for the close.
+        slot.renew(grace + PANE_START_WAIT);
+        let close = move || {
+            let _ = pty.close_with_grace(grace);
+            drop(slot);
+        };
+        // Closing blocks. This is the start's own thread, unless the answer was already on its
+        // way when the caller gave up.
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(close)),
+            Err(_) => close(),
         }
-        // Closing blocks, and this may run on a runtime worker. If the thread cannot start, the
-        // closure is dropped right here, which closes the session all the same.
-        let _ = thread::Builder::new()
-            .name("termoth-pane-reap".to_owned())
-            .spawn(move || {
-                drop(pty);
-                drop(slot);
-            });
     }
 }
 
@@ -77,41 +79,40 @@ impl PaneStarts {
         config: PtyConfig,
         report_default_dir: bool,
     ) -> Result<(PtySession, Option<PathBuf>), DaemonError> {
-        let program = config.program.clone();
-        let failed = |reason: &str| {
-            DaemonError::Pty(PtyError::SpawnFailed {
-                program: program
-                    .clone()
-                    .unwrap_or_else(|| "default shell".to_owned()),
-                reason: reason.to_owned(),
-            })
-        };
+        // Only the same start in the same directory is taken to stall the same way.
+        let key = (
+            config.cwd.clone().unwrap_or_default(),
+            format!("{:?}", (&config.program, &config.env)),
+        );
         let start = Arc::clone(&self.start);
         let (started, dir) = self
             .offload
-            .run(None, move |slot| {
+            .run(key, move |slot| {
                 let dir = match &config.cwd {
                     Some(dir) => Some(dir.clone()),
                     None if report_default_dir => default_working_dir(&config.env),
                     None => None,
                 };
-                let started = start(config).map(|pty| Unclaimed {
-                    pty: Some(pty),
-                    slot: Some(slot),
-                });
+                let started = start(config).map(|pty| Unclaimed(Some((pty, slot))));
                 (started, dir)
             })
             .await
+            // Not a PTY error: the client is told nothing more about those.
             .map_err(|cause| match cause {
-                Failed::Late => failed("the process did not start in time"),
-                Failed::Limit => {
-                    DaemonError::LimitExceeded("too many pane starts have not finished")
-                }
-                Failed::NotStarted => failed("the start thread failed"),
+                Failed::Late => DaemonError::LimitExceeded(
+                    "the pane start ran out of time; it may still run briefly before it is closed",
+                ),
+                Failed::Stuck => DaemonError::LimitExceeded(
+                    "the same pane start has not finished; this one was not run",
+                ),
+                Failed::Limit => DaemonError::LimitExceeded(
+                    "too many pane starts have not finished; this one was not run",
+                ),
+                Failed::NotStarted => DaemonError::InternalClosed,
             })?;
-        match started?.pty.take() {
-            Some(pty) => Ok((pty, dir)),
-            None => Err(failed("the started session was lost")),
+        match started?.0.take() {
+            Some((pty, _slot)) => Ok((pty, dir)),
+            None => Err(DaemonError::InternalClosed),
         }
     }
 }
@@ -152,12 +153,22 @@ mod tests {
             ..PtyConfig::default()
         };
 
+        // A start still on time takes up none of the limit.
+        starts.offload.wait = LIMIT;
+        starts.offload.max = 1;
+        {
+            let mut on_time = std::pin::pin!(starts.start(config(Some("stalled")), false));
+            tokio::select! {
+                biased;
+                _ = &mut on_time => {}
+                other = starts.start(config(None), false) => assert!(other.is_ok()),
+            }
+        }
+        starts.offload.max = MAX_PANE_STARTS;
+
         starts.offload.wait = Duration::ZERO;
         let stalled = starts.start(config(Some("stalled")), false).await;
-        assert!(matches!(
-            stalled,
-            Err(DaemonError::Pty(PtyError::SpawnFailed { .. }))
-        ));
+        assert!(matches!(stalled, Err(DaemonError::LimitExceeded(_))));
 
         starts.offload.wait = LIMIT;
         assert!(starts.start(config(None), false).await.is_ok());
@@ -166,6 +177,8 @@ mod tests {
         let mut running = starts.offload.running.subscribe();
         let closed = running.wait_for(|running| running.jobs.is_empty());
         assert!(tokio::time::timeout(LIMIT, closed).await.is_ok());
-        assert!(late_rx.try_recv().is_ok_and(|writer| writer.is_closed()));
+        let late: Vec<_> = late_rx.try_iter().collect();
+        assert_eq!(late.len(), 2);
+        assert!(late.iter().all(|writer| writer.is_closed()));
     }
 }

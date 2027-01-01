@@ -1,8 +1,8 @@
 //! Looks up a requested pane directory off the async runtime.
 //!
 //! A lookup on a stalled network mount may never return, so each request runs through [`Offload`],
-//! keyed by its directory: a directory with a late lookup gets no further thread, and at most
-//! [`MAX_CWD_PROBES`] run at once.
+//! keyed by its directory: a directory with a late lookup gets no further thread, and no lookup
+//! starts while [`MAX_CWD_PROBES`] are late.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use crate::offload::{Failed, Offload};
 
 /// Well inside a client's request timeout.
 const CWD_PROBE_WAIT: Duration = Duration::from_secs(1);
-/// Far more than the panes opened within one wait, so only lookups that do not return can use it
-/// up, and those cost no more than this many parked threads.
+/// Only late lookups count, so healthy ones are never refused. Each connection has one lookup at a
+/// time, so the parked threads stay under this plus the connection limit.
 const MAX_CWD_PROBES: usize = 32;
 
 type IsDir = dyn Fn(&Path) -> bool + Send + Sync;
@@ -26,7 +26,7 @@ pub(crate) enum Unused {
     Missing,
     /// No answer in time, now or from an earlier lookup that is still running.
     Late,
-    /// [`MAX_CWD_PROBES`] lookups are running.
+    /// [`MAX_CWD_PROBES`] lookups are late.
     Limit,
     /// The lookup thread could not start or died.
     NotStarted,
@@ -35,7 +35,7 @@ pub(crate) enum Unused {
 impl From<Failed> for Unused {
     fn from(failed: Failed) -> Self {
         match failed {
-            Failed::Late => Self::Late,
+            Failed::Late | Failed::Stuck => Self::Late,
             Failed::Limit => Self::Limit,
             Failed::NotStarted => Self::NotStarted,
         }
@@ -63,7 +63,7 @@ impl CwdProbes {
         let looked_up = dir.clone();
         let found = self
             .offload
-            .run(Some(&dir), move |slot| {
+            .run((dir.clone(), String::new()), move |slot| {
                 let found = is_dir(&looked_up);
                 // Freed first, so the caller never finds its own answered lookup still running.
                 drop(slot);
