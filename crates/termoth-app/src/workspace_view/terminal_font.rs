@@ -147,6 +147,22 @@ impl WorkspaceView {
         }));
     }
 
+    /// Records the font the arrows are on before the keys have rested, for a window about to go:
+    /// nothing is drawn with it.
+    pub(super) fn record_highlighted_font(&mut self) {
+        let Some(family) = self.terminal_font.highlight.take() else {
+            return;
+        };
+        if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
+            return;
+        }
+        let unsaved = self.layout_pending();
+        self.terminal_font
+            .saved
+            .choose(|choice| choice.font_family = Some(family.into()), unsaved);
+        self.schedule_ui_state_save();
+    }
+
     /// Resolves the saved choice again and hands it to every terminal. The runtime debounces the
     /// resizes that follow.
     pub(super) fn apply_terminal_font(&mut self, cx: &mut Context<Self>) {
