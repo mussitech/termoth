@@ -105,6 +105,18 @@ const MOUSE_TRACKING_OFF: &[u8] = b"\x1b[?9;1000;1002;1003l";
 const MAX_CELL_UTF8_BYTES: usize = 4096;
 const MAX_CELL_GRAPHEME_CODEPOINTS: usize = 1024;
 const MAX_HYPERLINK_URI_BYTES: usize = 16 * 1024;
+/// What the rows of one frame may weigh once encoded: the 16 MiB IPC frame limit less 32 KiB for
+/// everything else in it. Each row gets an equal share, so rows coalesced from several frames
+/// still add up to less. The largest screen (1024x512, one run of one 4-byte character per cell,
+/// every colour set) takes 16,726,016 bytes of it.
+const FRAME_ROWS_BYTES: usize = 16 * 1024 * 1024 - 32 * 1024;
+/// What combining marks and link addresses may add to one frame, within `FRAME_ROWS_BYTES`. It
+/// leaves room beside them for the 12 MiB of images a frame may also carry.
+const FRAME_EXTRA_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bounds of the encoded size of a run without its text and link, and of what a run of one
+/// cluster or wide character adds after the frame.
+const RUN_WIRE_BYTES: usize = 30;
+const MARK_WIRE_BYTES: usize = 6;
 const SCRATCH_SHRINK_THRESHOLD: usize = 1024;
 const SCRATCH_BASE_CAPACITY: usize = 256;
 const CP_SCRATCH_SHRINK_THRESHOLD: usize = 256;
@@ -916,6 +928,7 @@ impl GhosttyPane {
 
         shrink_scratch_if_oversized(&mut self.utf8_scratch);
         shrink_scratch_if_oversized(&mut self.hyperlink_scratch);
+        fit_row(&mut runs, self.grid_size.rows);
 
         Ok(DirtyRow {
             viewport_y,
@@ -1775,6 +1788,57 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         selected: cell.selected,
         cells,
     });
+}
+
+/// Keeps a row within its share of the frame limit. Text, colours and styles always stay; past the
+/// share, a cell loses its combining marks, then a run its link address.
+fn fit_row(runs: &mut [CellRun], rows: u16) {
+    let rows = usize::from(rows.max(1));
+    let base: usize = runs
+        .iter()
+        .map(|run| {
+            let text = match (run.cells, run.text.chars().next()) {
+                (RunCells::Cluster, Some(first)) => first.len_utf8() + MARK_WIRE_BYTES,
+                (RunCells::Wide, _) => run.text.len() + MARK_WIRE_BYTES,
+                _ => run.text.len(),
+            };
+            RUN_WIRE_BYTES + text
+        })
+        .sum();
+    let mut spare = (FRAME_ROWS_BYTES / rows)
+        .saturating_sub(base)
+        .min(FRAME_EXTRA_BYTES / rows);
+
+    for run in runs.iter_mut() {
+        if run.cells != RunCells::Cluster {
+            continue;
+        }
+        let Some(first) = run.text.chars().next() else {
+            continue;
+        };
+        let marks = run.text.len() - first.len_utf8();
+        if let Some(left) = spare.checked_sub(marks) {
+            spare = left;
+        } else {
+            run.text.truncate(first.len_utf8());
+            run.cells = if run.cell_span == 1 {
+                RunCells::Narrow
+            } else {
+                RunCells::Wide
+            };
+        }
+    }
+    for run in runs.iter_mut() {
+        let Some(link) = &run.hyperlink else {
+            continue;
+        };
+        // Two bytes tell the length of an address.
+        if let Some(left) = spare.checked_sub(link.len() + 2) {
+            spare = left;
+        } else {
+            run.hyperlink = None;
+        }
+    }
 }
 
 unsafe fn read_optional_cell_rgb(
