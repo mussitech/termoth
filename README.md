@@ -10,10 +10,11 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down.
 - **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
-  - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window. A daemon you run yourself in a terminal stops with that terminal.
+  - A daemon that is already running keeps running after you rebuild without a version change. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again.
+  - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
   - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
   - Terminals do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
-- **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
+- **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`: `asks approve` and `asks deny` need the ID and the `--sha256` value shown by `termoth asks list`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
 
   ```sh
   /path/to/termoth/target/release/termoth-hook --agent claude --event PermissionRequest
@@ -26,7 +27,7 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 
 - The title can be the description the agent wrote, not the command.
 - A request with a file path and no command shows the tool name and the path, never the file content.
-- Secrets are redacted, some characters are removed, long text is cut and other fields are not shown.
+- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name marks a secret, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed, long text is cut and other fields are not shown.
 
 The risk level is only a hint. If anything is unclear, deny the request.
 
@@ -58,7 +59,7 @@ You need:
 - [rustup](https://rustup.rs/). The toolchain (1.101.0) is pinned in `rust-toolchain.toml`.
 - `git`, `curl` and network access. The build downloads `libghostty-vt` and checks its SHA-256.
 - A C toolchain: Xcode Command Line Tools on macOS, the MSVC build tools on Windows.
-- On Linux, [Zig](https://ziglang.org/download/) 0.17.1 and these packages (Debian and Ubuntu names). The build accepts Zig 0.17.0 or later, but the source build is tested only with 0.17.1.
+- On Linux, [Zig](https://ziglang.org/download/) 0.17.1 and these packages (Debian and Ubuntu names). The build accepts Zig 0.17.0 or later, but the source build is tested only with 0.17.1. Put `zig` on your `PATH`, or set `TERMOTH_VT_ZIG` to its full path (`ZIG` also works).
 
   ```sh
   sudo apt-get install build-essential pkg-config libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
@@ -145,6 +146,8 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Workflow packs | `$XDG_CONFIG_HOME/termoth/packs/`, else `~/.config/termoth/packs/` | `%APPDATA%\termoth\packs\` |
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
+
+`state.db` also keeps recent agent requests (up to 5,000 resolved ones), including their commands. Only secrets that match the known patterns are redacted there.
 
 ## More
 
