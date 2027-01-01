@@ -15,6 +15,7 @@ pub mod monitor_modal;
 pub mod palette;
 pub mod panel_resize;
 pub mod peer_actions;
+pub mod resume_header;
 pub mod scroll_hint;
 pub mod segmented;
 pub mod settings_sheet;

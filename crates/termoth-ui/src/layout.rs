@@ -366,6 +366,21 @@ impl SplitNode {
         }
     }
 
+    fn rename_leaf(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        if self.exceeds_max_depth() {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
+        match self {
+            Self::Leaf(id) if *id == old => *id = new_pane,
+            Self::Leaf(_) => {}
+            Self::Split { first, second, .. } => {
+                first.rename_leaf(old, new_pane)?;
+                second.rename_leaf(old, new_pane)?;
+            }
+        }
+        Ok(())
+    }
+
     fn exceeds_max_depth(&self) -> bool {
         self.exceeds_max_depth_at(0)
     }
@@ -679,6 +694,20 @@ impl TabState {
         Ok(())
     }
 
+    fn take_leaf_over(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        self.root.rename_leaf(old, new_pane)?;
+        if self.active_pane == old {
+            self.active_pane = new_pane;
+        }
+        if self.zoomed_pane == Some(old) {
+            self.zoomed_pane = Some(new_pane);
+        }
+        if let Some(title) = self.pane_titles.remove(&old) {
+            self.pane_titles.insert(new_pane, title);
+        }
+        Ok(())
+    }
+
     /// Swaps two leaf panes in place, clearing `zoomed_pane` if either swapped pane was zoomed.
     pub fn swap_panes(&mut self, pane_a: PaneId, pane_b: PaneId) -> Result<(), LayoutError> {
         self.root.swap_panes(pane_a, pane_b)?;
@@ -860,6 +889,8 @@ pub struct ProjectState {
     pub collapsed: bool,
     pub tabs: Vec<TabState>,
     pub active_tab: TabId,
+    /// Stays when its last tab closes, because other tabs of it are still to appear.
+    pub kept_when_empty: bool,
 }
 
 impl ProjectState {
@@ -881,6 +912,7 @@ impl ProjectState {
             collapsed: false,
             tabs: vec![initial_tab],
             active_tab,
+            kept_when_empty: false,
         }
     }
 
@@ -1023,6 +1055,13 @@ impl WorkspaceTree {
         Ok(())
     }
 
+    /// Says which workspaces stay when their last tab closes.
+    pub fn keep_when_empty(&mut self, kept: impl Fn(ProjectId) -> bool) {
+        for project in &mut self.projects {
+            project.kept_when_empty = kept(project.id);
+        }
+    }
+
     /// Adds a new single-pane tab to `project_id` and makes it active.
     pub fn add_tab(
         &mut self,
@@ -1117,9 +1156,24 @@ impl WorkspaceTree {
         Err(LayoutError::PaneNotFound(target))
     }
 
+    /// Puts `new_pane` exactly where `old` is: same tab, split and focus.
+    pub fn replace_pane(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        if self.contains_pane(new_pane) {
+            return Err(LayoutError::DuplicatePane(new_pane));
+        }
+        let tab = self
+            .projects
+            .iter_mut()
+            .flat_map(|project| &mut project.tabs)
+            .find(|tab| tab.root.contains_pane(old))
+            .ok_or(LayoutError::PaneNotFound(old))?;
+        tab.take_leaf_over(old, new_pane)
+    }
+
     /// Removes `target` from its split tree, promotes its sibling automatically (zero
     /// degenerate empty splits), updates `active_pane` to a surviving neighbor, or removes
-    /// the empty tab cleanly if `target` was the last pane in that tab.
+    /// the empty tab cleanly if `target` was the last pane in that tab. A project left without tabs
+    /// goes too, unless it is [`ProjectState::kept_when_empty`].
     pub fn close_pane(&mut self, target: PaneId) -> Result<ClosePaneOutcome, LayoutError> {
         let mut location: Option<(usize, usize)> = None;
         'outer: for (p_idx, project) in self.projects.iter().enumerate() {
@@ -1194,6 +1248,9 @@ impl WorkspaceTree {
                                 project.active_tab = fallback_tab.id;
                             }
                         }
+                        project_has_remaining_tabs = true;
+                    } else if project.kept_when_empty {
+                        project.active_tab = TabId(0);
                         project_has_remaining_tabs = true;
                     }
                 }
