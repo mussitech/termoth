@@ -250,6 +250,10 @@ impl TerminalCanvas {
         Some((track, thumb, position))
     }
 
+    pub(super) fn on_scroll_bar(&self, position: Point<Pixels>) -> bool {
+        self.in_bar_strip(position) && self.bar().is_some()
+    }
+
     /// Takes a press on the scroll bar: on the thumb to drag it, on the track to go there.
     pub(super) fn press_scroll_bar(
         &mut self,

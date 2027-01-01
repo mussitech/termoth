@@ -2336,6 +2336,10 @@ pub const GHOSTTY_MOUSE_BUTTON_UNKNOWN: GhosttyMouseButton = 0;
 pub const GHOSTTY_MOUSE_BUTTON_LEFT: GhosttyMouseButton = 1;
 pub const GHOSTTY_MOUSE_BUTTON_RIGHT: GhosttyMouseButton = 2;
 pub const GHOSTTY_MOUSE_BUTTON_MIDDLE: GhosttyMouseButton = 3;
+/// Wheel up in the button numbering of X11.
+pub const GHOSTTY_MOUSE_BUTTON_FOUR: GhosttyMouseButton = 4;
+/// Wheel down in the button numbering of X11.
+pub const GHOSTTY_MOUSE_BUTTON_FIVE: GhosttyMouseButton = 5;
 pub const GHOSTTY_MOUSE_BUTTON_MAX_VALUE: GhosttyMouseButton = GHOSTTY_ENUM_MAX_VALUE;
 
 #[repr(C)]

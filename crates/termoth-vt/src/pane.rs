@@ -30,13 +30,14 @@ use termoth_vt_sys::{
     GHOSTTY_MODE_BACKARROW_KEY_MODE, GHOSTTY_MODE_BRACKETED_PASTE, GHOSTTY_MODE_CURSOR_KEYS,
     GHOSTTY_MODE_FOCUS_EVENT, GHOSTTY_MODE_GRAPHEME_CLUSTER,
     GHOSTTY_MODE_IGNORE_KEYPAD_WITH_NUMLOCK, GHOSTTY_MODE_KEYPAD_KEYS,
-    GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, GHOSTTY_NO_VALUE, GHOSTTY_OUT_OF_SPACE,
-    GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT, GHOSTTY_RENDER_STATE_DATA_COLORS,
-    GHOSTTY_RENDER_STATE_DATA_COLS, GHOSTTY_RENDER_STATE_DATA_CURSOR,
-    GHOSTTY_RENDER_STATE_DATA_DIRTY, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-    GHOSTTY_RENDER_STATE_DATA_ROWS, GHOSTTY_RENDER_STATE_DIRTY_FALSE,
-    GHOSTTY_RENDER_STATE_DIRTY_FULL, GHOSTTY_RENDER_STATE_DIRTY_PARTIAL,
-    GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+    GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, GHOSTTY_NO_VALUE,
+    GHOSTTY_OUT_OF_SPACE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
+    GHOSTTY_RENDER_STATE_DATA_COLORS, GHOSTTY_RENDER_STATE_DATA_COLS,
+    GHOSTTY_RENDER_STATE_DATA_CURSOR, GHOSTTY_RENDER_STATE_DATA_DIRTY,
+    GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, GHOSTTY_RENDER_STATE_DATA_ROWS,
+    GHOSTTY_RENDER_STATE_DIRTY_FALSE, GHOSTTY_RENDER_STATE_DIRTY_FULL,
+    GHOSTTY_RENDER_STATE_DIRTY_PARTIAL, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+    GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
     GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
     GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
     GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
@@ -50,7 +51,8 @@ use termoth_vt_sys::{
     GHOSTTY_STYLE_COLOR_PALETTE, GHOSTTY_STYLE_COLOR_RGB, GHOSTTY_STYLE_FLAG_BLINK,
     GHOSTTY_STYLE_FLAG_BOLD, GHOSTTY_STYLE_FLAG_FAINT, GHOSTTY_STYLE_FLAG_INVERSE,
     GHOSTTY_STYLE_FLAG_INVISIBLE, GHOSTTY_STYLE_FLAG_ITALIC, GHOSTTY_STYLE_FLAG_OVERLINE,
-    GHOSTTY_STYLE_FLAG_STRIKETHROUGH, GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_COMPRESSION_MODE_FULL,
+    GHOSTTY_STYLE_FLAG_STRIKETHROUGH, GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_BOUNDARY_GROUND,
+    GHOSTTY_TERMINAL_BOUNDARY_OSC_END, GHOSTTY_TERMINAL_COMPRESSION_MODE_FULL,
     GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE,
     GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING, GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED,
     GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
@@ -80,8 +82,8 @@ use termoth_vt_sys::{
     GhosttySizedStruct, GhosttyStyle, GhosttyStyleColor, GhosttyTerminal,
     GhosttyTerminalCompressionMode, GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage,
     GhosttyTerminalModeConfig, GhosttyTerminalScreen, GhosttyTerminalScrollViewport,
-    GhosttyTerminalScrollViewportValue, GhosttyTerminalScrollbar, ghostty_cell_get,
-    ghostty_formatter_format_buf, ghostty_formatter_free, ghostty_formatter_set,
+    GhosttyTerminalScrollViewportValue, GhosttyTerminalScrollbar, GhosttyTerminalWriteStop,
+    ghostty_cell_get, ghostty_formatter_format_buf, ghostty_formatter_free, ghostty_formatter_set,
     ghostty_formatter_terminal_new, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes,
     ghostty_grid_ref_hyperlink_uri, ghostty_grid_ref_row, ghostty_grid_ref_style,
     ghostty_render_state_begin_update, ghostty_render_state_clean, ghostty_render_state_end_update,
@@ -95,9 +97,11 @@ use termoth_vt_sys::{
     ghostty_terminal_compress, ghostty_terminal_free, ghostty_terminal_get,
     ghostty_terminal_grid_ref, ghostty_terminal_new, ghostty_terminal_reset,
     ghostty_terminal_resize, ghostty_terminal_scroll_viewport, ghostty_terminal_set,
-    ghostty_terminal_vt_write,
+    ghostty_terminal_vt_write, ghostty_terminal_vt_write_until,
 };
 
+/// Every way to ask for the mouse (X10, normal, button and any-event tracking).
+const MOUSE_TRACKING_OFF: &[u8] = b"\x1b[?9;1000;1002;1003l";
 const MAX_CELL_UTF8_BYTES: usize = 4096;
 const MAX_CELL_GRAPHEME_CODEPOINTS: usize = 1024;
 const MAX_HYPERLINK_URI_BYTES: usize = 16 * 1024;
@@ -420,6 +424,19 @@ impl GhosttyPane {
     /// Returns the raw terminal handle for crate-internal helpers like [`crate::KeyEncoder::sync_from_pane`].
     pub(crate) fn raw_terminal(&self) -> GhosttyTerminal {
         self.terminal.0
+    }
+
+    /// Whether the program asked for the mouse (DEC modes 9, 1000, 1002 or 1003).
+    pub fn mouse_tracking(&self) -> Result<bool, VtError> {
+        self.query_bool_data(
+            GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+            "terminal_get(MOUSE_TRACKING)",
+        )
+    }
+
+    /// Whether the wheel sends arrow keys on the alternate screen (DEC mode 1007, on by default).
+    pub fn alternate_scroll(&self) -> Result<bool, VtError> {
+        self.query_mode(GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL)
     }
 
     /// Looks up a Kitty graphics image by ID and returns its decoded RGBA8 payload if present.
@@ -911,6 +928,62 @@ impl GhosttyPane {
     }
 }
 
+impl GhosttyPane {
+    fn write(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            // SAFETY: `self.terminal.0` is live; callbacks access `self.effect_sink`
+            // synchronously while no other reference to `effect_sink` exists.
+            unsafe { ghostty_terminal_vt_write(self.terminal.0, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    /// Writes `bytes`, and turns mouse tracking off where the shell's prompt returns with it still
+    /// on: the program that asked is gone, and the shell would read its reports as typed text.
+    ///
+    /// shortcut: tracking turned on and left on within one call waits for the prompt after the
+    /// next command; look for it from the start of the call if that is ever seen.
+    fn write_and_settle_mouse(&mut self, bytes: &[u8]) -> Result<(), VtError> {
+        let mut rest = bytes;
+        while self.mouse_tracking()? {
+            let returned = self.effect_sink.prompt_returned();
+            if returned
+                && self
+                    .query_bool_data(GHOSTTY_TERMINAL_DATA_VT_GROUND, "terminal_get(VT_GROUND)")?
+            {
+                self.write(MOUSE_TRACKING_OFF);
+                break;
+            }
+            if rest.is_empty() {
+                // Inside a sequence still: the prompt is remembered for the next call.
+                return Ok(());
+            }
+            let boundary = if returned {
+                GHOSTTY_TERMINAL_BOUNDARY_GROUND
+            } else {
+                GHOSTTY_TERMINAL_BOUNDARY_OSC_END
+            };
+            let mut stop = GhosttyTerminalWriteStop::init_sized();
+            // SAFETY: as in `write`; `stop` is sized and outlives the call.
+            let res = unsafe {
+                ghostty_terminal_vt_write_until(
+                    self.terminal.0,
+                    rest.as_ptr(),
+                    rest.len(),
+                    boundary.cast_unsigned(),
+                    &raw mut stop,
+                )
+            };
+            if res != GHOSTTY_NO_VALUE {
+                check_result(res, "terminal_vt_write_until")?;
+            }
+            rest = rest.get(stop.consumed..).unwrap_or_default();
+        }
+        self.write(rest);
+        self.effect_sink.forget_prompt();
+        Ok(())
+    }
+}
+
 impl VtEngine for GhosttyPane {
     fn capabilities(&self) -> &VtCapabilities {
         &self.capabilities
@@ -921,11 +994,7 @@ impl VtEngine for GhosttyPane {
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Result<FeedReport, VtError> {
-        if !bytes.is_empty() {
-            // SAFETY: `self.terminal.0` is live; callbacks access `self.effect_sink`
-            // synchronously while no other reference to `effect_sink` exists.
-            unsafe { ghostty_terminal_vt_write(self.terminal.0, bytes.as_ptr(), bytes.len()) };
-        }
+        self.write_and_settle_mouse(bytes)?;
 
         if self.effect_sink.take_kitty_reset_pending() {
             self.kitty_bridge.reset();

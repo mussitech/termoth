@@ -68,6 +68,9 @@ pub(crate) struct EffectSink {
     semantic_zones: Vec<SemanticZone>,
     semantic_zones_bytes: usize,
     prompt_marks: PromptMarks,
+    /// The last mark is the end of a command.
+    command_ended: bool,
+    prompt_returned: bool,
     grid_size: GridSizePx,
     render_hold: bool,
     kitty_reset_pending: bool,
@@ -83,6 +86,8 @@ impl EffectSink {
             semantic_zones: Vec::new(),
             semantic_zones_bytes: 0,
             prompt_marks: PromptMarks::default(),
+            command_ended: false,
+            prompt_returned: false,
             grid_size,
             render_hold: false,
             kitty_reset_pending: false,
@@ -332,6 +337,17 @@ impl OwnedEffectSink {
         }
     }
 
+    /// Whether the shell drew its prompt after a command ended, since [`Self::forget_prompt`].
+    pub(crate) fn prompt_returned(&self) -> bool {
+        // SAFETY: Shared `&self` guarantees no terminal mutation or callback is executing.
+        unsafe { (*self.raw).prompt_returned }
+    }
+
+    pub(crate) fn forget_prompt(&mut self) {
+        // SAFETY: Exclusive `&mut self` guarantees no terminal callback is executing.
+        unsafe { (*self.raw).prompt_returned = false };
+    }
+
     pub(crate) fn semantic_zones(&self) -> &[SemanticZone] {
         // SAFETY: Shared `&self` guarantees no terminal mutation or callback is executing.
         unsafe { &(*self.raw).semantic_zones }
@@ -348,6 +364,8 @@ impl OwnedEffectSink {
             let sink = &mut *self.raw;
             sink.semantic_zones.clear();
             sink.semantic_zones_bytes = 0;
+            sink.command_ended = false;
+            sink.prompt_returned = false;
             sink.render_hold = false;
             sink.kitty_reset_pending = false;
         }
@@ -863,6 +881,11 @@ unsafe extern "C" fn on_semantic_prompt(
         unsafe {
             with_sink_mut(userdata, |sink| {
                 sink.prompt_marks = marks;
+                // A program may mark prompts of its own, which end no command of the shell.
+                sink.prompt_returned |= sink.command_ended
+                    && kind == SemanticEventKind::PromptStart
+                    && prompt_kind == SemanticPromptKind::Primary;
+                sink.command_ended = kind == SemanticEventKind::CommandEnd;
                 sink.record_semantic_zone(
                     row,
                     kind,

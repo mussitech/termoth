@@ -31,6 +31,8 @@ mod mthop_quota;
 mod mthop_resume;
 mod offload;
 mod pane_actor;
+mod pane_input;
+mod pane_mouse;
 mod pane_scroll;
 mod pane_start;
 mod peer_pane;

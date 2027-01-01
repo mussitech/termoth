@@ -17,7 +17,7 @@ use gpui::{
     size, transparent_black,
 };
 use smallvec::smallvec;
-use termoth_protocol::{PaneId, PaneStatus, ScrollTo, TerminalSize};
+use termoth_protocol::{MouseInput, PaneId, PaneStatus, ScrollTo, TerminalSize};
 use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
@@ -25,8 +25,10 @@ use termoth_vt::{
     UnderlineStyle as VtUnderlineStyle,
 };
 
+mod mouse;
 mod scrolling;
 
+use self::mouse::ProgramMouse;
 use self::scrolling::Scrolling;
 use crate::fonts::{mono_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
@@ -104,12 +106,13 @@ fn pointer_in_window(window: &Window, cx: &App) -> bool {
         && (cfg!(target_os = "macos") || window.is_window_hovered())
 }
 
-/// Follows the pointer out of and into the window, also while no terminal is drawn. The root view
-/// holds one.
+/// Follows the pointer out of and into the window, and a button held for a program to its release,
+/// also while no terminal is drawn. The root view holds one.
 pub fn pointer_tracker() -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
-        |_, (), window, _| {
+        |_, (), window, cx| {
+            mouse::follow_held_button(window, cx);
             window.on_mouse_event(|_: &MouseExitEvent, phase, _, cx| {
                 if phase.capture() {
                     set_pointer_outside(true, cx);
@@ -175,6 +178,8 @@ pub enum TerminalCanvasEvent {
     ScrollLines(i32),
     /// Move this pane's view over its history.
     Scroll(ScrollTo),
+    /// The mouse, while the program owns it. A release always follows its press.
+    Mouse(MouseInput),
 }
 
 impl fmt::Debug for TerminalCanvasEvent {
@@ -192,6 +197,7 @@ impl fmt::Debug for TerminalCanvasEvent {
             Self::Focused(pane_id) => f.debug_tuple("Focused").field(pane_id).finish(),
             Self::ScrollLines(lines) => f.debug_tuple("ScrollLines").field(lines).finish(),
             Self::Scroll(to) => f.debug_tuple("Scroll").field(to).finish(),
+            Self::Mouse(input) => f.debug_tuple("Mouse").field(input).finish(),
         }
     }
 }
@@ -211,6 +217,8 @@ pub struct TerminalCanvas {
     selection: Option<HeldSelection>,
     selection_dragging: bool,
     scrolling: Scrolling,
+    program_mouse: ProgramMouse,
+    _activation: Option<Subscription>,
     search: ViewportSearch,
     link_hover: Option<LinkHover>,
     /// The link a modified press landed on; it opens if the release lands on it too.
@@ -309,6 +317,8 @@ impl TerminalCanvas {
             selection: None,
             selection_dragging: false,
             scrolling: Scrolling::default(),
+            program_mouse: ProgramMouse::default(),
+            _activation: None,
             search: ViewportSearch::new(),
             link_hover: None,
             link_press: None,
@@ -351,7 +361,8 @@ impl TerminalCanvas {
             let pointed = self.point_in_grid(pointer);
             self.hover_link(pointed, cx);
         }
-        if self.link_hover.is_some() {
+        // Shift takes the mouse from the program and gives it back: the pointer's shape says so.
+        if self.link_hover.is_some() || self.tracks_mouse() {
             cx.notify();
         }
     }
@@ -987,17 +998,32 @@ impl TerminalCanvas {
         }
     }
 
+    /// Returns whether a press now is for the program: this pane was in use already, and the
+    /// press did not bring the window to the front.
+    fn take_focus(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let in_use = self.in_use(window);
+        let activates = self.activated_by(event, window);
+        let had_focus = self.focus_handle.is_focused(window);
+        if !had_focus {
+            window.focus(&self.focus_handle, cx);
+            self.was_focused = true;
+            cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
+        }
+        in_use && !activates
+    }
+
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_handle.is_focused(window) {
-            window.focus(&self.focus_handle, cx);
-            self.was_focused = true;
-            cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
-        }
+        let for_program = self.take_focus(event, window, cx);
 
         self.dismiss_link_hover(cx);
         self.link_press = None;
@@ -1029,6 +1055,11 @@ impl TerminalCanvas {
                 cx.notify();
             }
             cx.stop_propagation();
+            return;
+        }
+
+        if self.program_owns_mouse(event.modifiers) {
+            self.press_program(event, for_program, cx);
             return;
         }
 
@@ -1139,10 +1170,11 @@ impl TerminalCanvas {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut dirty = false;
+        self.hover_program(event, window, cx);
 
         let pointed = self
             .point_in_grid(event.position)
@@ -1181,9 +1213,15 @@ impl TerminalCanvas {
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // macOS turns a wheel sideways while Shift is held. There it still means the history.
+        let sideways = event.modifiers.shift && self.tracks_mouse();
         let rows = match event.delta {
+            ScrollDelta::Lines(delta) if sideways && delta.y == 0.0 => delta.x,
             ScrollDelta::Lines(delta) => delta.y,
-            ScrollDelta::Pixels(delta) => {
+            ScrollDelta::Pixels(mut delta) => {
+                if sideways && delta.y == px(0.0) {
+                    delta.y = delta.x;
+                }
                 let line_h = self.last_cell_size.height.as_f32();
                 if !line_h.is_finite() || line_h < 1.0 {
                     return;
@@ -1198,7 +1236,11 @@ impl TerminalCanvas {
         let lines = self.scrolling.wheel.add(rows);
         if lines != 0 {
             self.dismiss_link_hover(cx);
-            cx.emit(TerminalCanvasEvent::ScrollLines(lines));
+            if self.program_owns_mouse(event.modifiers) {
+                self.report_wheel(lines, event.position, event.modifiers, cx);
+            } else {
+                cx.emit(TerminalCanvasEvent::ScrollLines(lines));
+            }
             cx.stop_propagation();
         }
     }
@@ -1377,6 +1419,9 @@ impl EntityInputHandler for TerminalCanvas {
 impl Render for TerminalCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        if self._activation.is_none() {
+            self._activation = Some(cx.observe_window_activation(window, Self::window_activated));
+        }
         if opens_links(window.modifiers())
             && let Some(hover) = self.link_hover.as_mut()
         {
@@ -1398,6 +1443,14 @@ impl Render for TerminalCanvas {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(Self::handle_other_button_down),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::handle_other_button_down),
+            )
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up_out(
@@ -1576,7 +1629,7 @@ impl Element for TerminalGridElement {
             prepaint.hitbox.should_handle_scroll(window) && pointer_in_window(window, cx);
         let hitbox = prepaint.hitbox.clone();
         let modifiers = window.modifiers();
-        let (hovering, openable) = self.canvas.update(cx, |canvas, cx| {
+        let (hovering, openable, program_owns) = self.canvas.update(cx, |canvas, cx| {
             canvas.hitbox = Some(hitbox);
             let stays = over_canvas
                 && canvas.link_hover.as_ref().is_some_and(|hover| {
@@ -1593,10 +1646,13 @@ impl Element for TerminalGridElement {
                 .link_hover
                 .as_ref()
                 .is_some_and(|hover| matches!(hover.link.target, LinkTarget::Open(_)));
-            (canvas.link_hover.is_some(), openable)
+            let program_owns = canvas.holds_button() || canvas.program_owns_mouse(modifiers);
+            (canvas.link_hover.is_some(), openable, program_owns)
         });
         let pointer_style = if openable && opens_links(modifiers) {
             GpuiCursorStyle::PointingHand
+        } else if program_owns {
+            GpuiCursorStyle::Arrow
         } else {
             GpuiCursorStyle::IBeam
         };

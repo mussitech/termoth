@@ -17,10 +17,11 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
-    MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
+    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
+    MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
+    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
+    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -729,6 +730,7 @@ struct InputCommand {
 enum InputAction {
     Bytes(Vec<u8>),
     Scroll(ScrollTo),
+    Mouse(MouseInput),
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1221,6 +1223,8 @@ struct ConnectionState {
     daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
+    /// The place in the lane of each release still to come, taken with its press.
+    releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
     pending_resizes: Option<Arc<PendingResizes>>,
     control_plane_event_seq: Option<Arc<AtomicU64>>,
@@ -1238,6 +1242,7 @@ struct ConnectionState {
 fn clear_active_connection(guard: &mut ConnectionState) {
     guard.client = None;
     guard.input_tx = None;
+    guard.releases.clear();
     guard.pending_acks = None;
     guard.pending_resizes = None;
     guard.control_plane_event_seq = None;
@@ -1484,6 +1489,11 @@ impl DaemonBridge {
                                         .await
                                         .map(|_| ())
                                 }
+                                InputAction::Mouse(input) => {
+                                    run_rpc(input_client.mouse_input(cmd.pane_id, input))
+                                        .await
+                                        .map(|_| ())
+                                }
                             };
                             if let Err(err) = sent {
                                 tracing::debug!(
@@ -1668,7 +1678,10 @@ impl DaemonBridge {
             }
 
             if let Some(mut stream) = event_stream {
-                while let Some(ev) = stream.recv().await {
+                while let Some(mut ev) = stream.recv().await {
+                    if let DaemonEvent::KeyModeChanged { key_mode, .. } = &mut ev {
+                        key_mode.mouse_tracking &= client.takes_mouse();
+                    }
                     let (ui_event, trigger) = map_daemon_event(
                         ev,
                         &control_plane_event_seq,
@@ -1906,7 +1919,9 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match run_rpc(client.attach_pane(pane_id, size)).await {
-                Ok(attached) => {
+                Ok(mut attached) => {
+                    // With a daemon too old to take the mouse it stays the person's.
+                    attached.key_mode.mouse_tracking &= client.takes_mouse();
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneAttached {
                             attached: Box::new(attached),
@@ -1975,6 +1990,56 @@ impl DaemonBridge {
                 "dropping terminal input because fast-lane queue is full or closed"
             );
             false
+        }
+    }
+
+    /// Whether the daemon takes [`Self::mouse_input`].
+    pub fn takes_mouse(&self) -> bool {
+        self.pane_connection()
+            .and_then(|guard| guard.client.clone())
+            .is_some_and(|client| client.takes_mouse())
+    }
+
+    /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
+    pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
+        let Some(mut guard) = self.pane_connection() else {
+            return;
+        };
+        let Some(tx) = guard.input_tx.clone() else {
+            return;
+        };
+        // Motion leaves room in the lane for what is typed.
+        if matches!(input, MouseInput::Move { .. }) && tx.capacity() < FAST_INPUT_QUEUE_CAPACITY / 2
+        {
+            return;
+        }
+        let command = InputCommand {
+            pane_id,
+            action: InputAction::Mouse(input),
+        };
+        let sent = match input {
+            MouseInput::Press { button, .. } => {
+                // Both or none, so that the release neither waits for room nor passes a later press.
+                let places = tx
+                    .try_reserve()
+                    .ok()
+                    .zip(tx.clone().try_reserve_owned().ok());
+                places.map(|(press, release)| {
+                    press.send(command);
+                    guard.releases.retain(|(held, _)| *held != button);
+                    guard.releases.push((button, release));
+                })
+            }
+            MouseInput::Release { button, .. } => {
+                let held = guard.releases.iter().position(|(held, _)| *held == button);
+                held.map(|index| {
+                    guard.releases.swap_remove(index).1.send(command);
+                })
+            }
+            MouseInput::Move { .. } | MouseInput::Wheel { .. } => tx.try_send(command).ok(),
+        };
+        if sent.is_none() {
+            tracing::debug!(%pane_id, "dropping a mouse event: no room in the fast lane, or its press had none");
         }
     }
 

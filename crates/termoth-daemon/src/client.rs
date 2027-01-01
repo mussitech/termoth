@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
-    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
+    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR,
     MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
-    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseInput,
+    MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
     PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
@@ -485,18 +485,42 @@ impl DaemonClient {
         }
     }
 
+    /// Known already to a client that asked who the daemon is when it connected.
+    async fn daemon_minor(&self) -> Result<u16, DaemonError> {
+        if let Some(minor) = self.daemon_minor.get() {
+            return Ok(*minor);
+        }
+        let (_, minor) = self.ping().await?;
+        Ok(minor)
+    }
+
+    /// Whether the daemon is known to take [`Self::mouse_input`].
+    #[must_use]
+    pub fn takes_mouse(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= MOUSE_MIN_MINOR)
+    }
+
+    /// Tells an attached pane what the person did with the mouse, without waiting for a reply.
+    /// `false` from a daemon too old to take it.
+    pub async fn mouse_input(
+        &self,
+        pane_id: PaneId,
+        input: MouseInput,
+    ) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < MOUSE_MIN_MINOR {
+            return Ok(false);
+        }
+        self.send_fire_and_forget(ClientMessage::MouseInput { pane_id, input })
+            .await?;
+        Ok(true)
+    }
+
     /// Moves the viewport of `pane_id` without waiting for a reply; the frames that follow carry
     /// the position in [`RenderFrameDelta::scroll`]. `false` from a daemon too old to scroll.
     pub async fn scroll_pane(&self, pane_id: PaneId, to: ScrollTo) -> Result<bool, DaemonError> {
-        let proto_minor = match self.daemon_minor.get() {
-            Some(minor) => *minor,
-            None => {
-                // Known already to a client that asked who the daemon is when it connected.
-                let (_, minor) = self.ping().await?;
-                minor
-            }
-        };
-        if proto_minor < SCROLL_MIN_MINOR {
+        if self.daemon_minor().await? < SCROLL_MIN_MINOR {
             return Ok(false);
         }
         self.send_fire_and_forget(ClientMessage::ScrollPane { pane_id, to })

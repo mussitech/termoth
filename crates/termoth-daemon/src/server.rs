@@ -156,6 +156,7 @@ impl DaemonState {
             max_subscribers: self.config.max_subscribers_per_pane,
             pane_slot_permit,
             store: self.store.clone(),
+            control_plane: Arc::clone(&self.control_plane),
             redactor: Arc::clone(&self.redactor),
             exited_tx: self.exited_tx.clone(),
         };
@@ -1011,6 +1012,19 @@ async fn dispatch_client_message(
             match handle.scroll(client_id, to) {
                 Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
+            }
+        }
+        ClientMessage::MouseInput { pane_id, input } => {
+            // Only who sees the pane has a pointer on it.
+            if !attached_panes.contains(&pane_id) {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            }
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.mouse(client_id, input).await {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("mouse_failed", &err)),
             }
         }
         ClientMessage::ClosePane { pane_id, force } => {

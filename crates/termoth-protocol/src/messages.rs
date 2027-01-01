@@ -80,6 +80,57 @@ pub enum ScrollTo {
     Row(u32),
 }
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that takes
+/// [`ClientMessage::MouseInput`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MOUSE_MIN_MINOR: u16 = 15;
+
+/// A place on a pane's grid, in whole numbers so that none of it can be malformed. The daemon
+/// clamps the cell to the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MousePosition {
+    pub col: u16,
+    pub row: u16,
+    /// How far into the cell, in 256ths of its width.
+    pub x: u8,
+    /// The same of its height.
+    pub y: u8,
+}
+
+/// A button with a press and a release. The wheel is [`MouseInput::Wheel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// What the person did with the mouse over a pane. It names no bytes: the daemon decides from the
+/// pane's own state whether the program gets it, and in which format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseInput {
+    Press {
+        button: MouseButton,
+        at: MousePosition,
+        mods: KeyModifiers,
+    },
+    Release {
+        button: MouseButton,
+        at: MousePosition,
+        mods: KeyModifiers,
+    },
+    /// The pointer moved, with or without a button held. Only the latest one counts.
+    Move {
+        at: MousePosition,
+        mods: KeyModifiers,
+    },
+    /// Whole steps of the wheel, positive up.
+    Wheel {
+        rows: i32,
+        at: MousePosition,
+        mods: KeyModifiers,
+    },
+}
+
 /// Whether the daemon can have `mthop` close questions.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopDismissSupport {
@@ -1120,6 +1171,12 @@ pub enum ClientMessage {
         pane_id: PaneId,
         to: ScrollTo,
     },
+    /// The mouse over a pane this client is attached to. Dropped when the pane's program did not
+    /// ask for it. Send only when the daemon's `Pong` reports at least [`MOUSE_MIN_MINOR`].
+    MouseInput {
+        pane_id: PaneId,
+        input: MouseInput,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1139,6 +1196,11 @@ impl fmt::Debug for ClientMessage {
                 .debug_struct("ResizePane")
                 .field("pane_id", pane_id)
                 .field("size", size)
+                .finish(),
+            Self::MouseInput { pane_id, input } => f
+                .debug_struct("MouseInput")
+                .field("pane_id", pane_id)
+                .field("input", input)
                 .finish(),
             Self::ScrollPane { pane_id, to } => f
                 .debug_struct("ScrollPane")
@@ -1279,6 +1341,7 @@ impl ClientMessage {
             | Self::DetachPane { .. }
             | Self::ResizePane { .. }
             | Self::ScrollPane { .. }
+            | Self::MouseInput { .. }
             | Self::ClosePane { .. }
             | Self::InputBytes { .. }
             | Self::KeyEvent { .. }
