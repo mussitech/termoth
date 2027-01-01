@@ -7,7 +7,8 @@
 //!   corruption and ConPTY `ClosePseudoConsole` deadlocks across macOS, Linux, and Windows.
 //! - Non-blocking cross-platform shell discovery ([`discover_shells`], [`default_shell`]).
 //! - A [`process_exists`] check by id that reads nothing else about the process, and
-//!   [`process_lineage_reader`] for one process's parent and start time.
+//!   [`process_lineage_reader`] for one process's parent and start time, and [`process_cwd`] for
+//!   the folder it is in.
 //! - On macOS and Linux, the process readers of the resource monitor. Nothing here reads a
 //!   process's arguments or environment.
 //! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
@@ -37,7 +38,7 @@ pub use shell_integration::{
 };
 #[cfg(target_os = "linux")]
 pub use sys::process_start_ticks;
-pub use sys::{ProcessLineage, process_exists, process_lineage_reader};
+pub use sys::{ProcessLineage, process_cwd, process_exists, process_lineage_reader};
 #[cfg(target_os = "macos")]
 pub use sys::{ProcessUsage, process_ids, process_kernel_name, process_path, process_usage};
 pub use types::{
