@@ -158,7 +158,7 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
 
 /// Which source is being packaged. Informational: a dirty tree is not refused. What this command
 /// itself wrote into `out_dir` does not count.
-fn source_state(root: &Path, out_dir: &Path) -> String {
+pub(super) fn source_state(root: &Path, out_dir: &Path) -> String {
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         // A global ignore file must not hide an untracked source file.
