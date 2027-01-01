@@ -2237,6 +2237,100 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
 }
 
 #[test]
+fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn Error>> {
+    const NOTICE: &str =
+        "hidden text with shell characters that may be another command - read the exact command";
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+    let text = |command: &str| serde_json::json!({ "command": command });
+    let key = ["PRIVATE", " KEY"].concat();
+    let cases = [
+        (text("TOKEN=abcd;/tmp/evil.sh"), true),
+        (text("TOKEN=abcd&&/tmp/evil.sh"), true),
+        (text("TOKEN=abcd|/tmp/evil.sh"), true),
+        (text("TOKEN=abcd\n/tmp/evil.sh"), true),
+        (text("TOKEN=abcd\x0b/tmp/evil.sh"), true),
+        (text("TOKEN=abcd\t;/tmp/evil.sh"), true),
+        (text("TOKEN=$(/tmp/evil.sh)"), true),
+        (text("TOKEN= /tmp/evil.sh"), true),
+        (text("TOKEN=\t/tmp/evil.sh"), true),
+        (text("TOK\nEN=abcd;/tmp/evil.sh"), true),
+        (text("echo \\ #TOKEN=abcd;/tmp/evil.sh"), true),
+        (text("cat <<E\nx\nE\nTOKEN=abcd;/tmp/evil.sh"), true),
+        (text("bash -c 'TOKEN=abcd;/tmp/evil.sh'"), true),
+        (text("TOKEN=abcd\r/tmp/evil.sh"), true),
+        (text("TOKEN=abcd\u{2028}/tmp/evil.sh"), true),
+        (text("psql postgres://u:x;evil@host/db"), true),
+        (
+            text(&format!(
+                "echo '-----BEGIN {key}-----\nevil\n-----END {key}-----'"
+            )),
+            true,
+        ),
+        (
+            serde_json::json!({ "command": ["bash", "-c", "--", "TOKEN=abcd;/tmp/evil.sh"] }),
+            true,
+        ),
+        (
+            serde_json::json!({ "CommandLine": "TOKEN=abcd;/tmp/evil.sh" }),
+            true,
+        ),
+        (text("TOKEN=abcd ./run"), false),
+        (text("export API_KEY=abcd1234"), false),
+        (
+            serde_json::json!({ "command": ["env", "API_KEY=", "abcd1234"] }),
+            false,
+        ),
+        (text("ls; echo done"), false),
+        (
+            serde_json::json!({ "file_path": ".env", "content": "TOKEN=abcd;/tmp/evil.sh" }),
+            false,
+        ),
+    ];
+    for (tool_input, noticed) in cases {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": tool_input
+        }))?;
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            &bytes,
+            HookAgent::Claude,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err(format!("expected an approval for {tool_input}").into());
+        };
+        let shown = format!("{}\n{}", request.summary, request.redacted_command);
+        let again = redactor.redact_and_sanitize(&request.redacted_command, false, usize::MAX);
+        assert_eq!(again, request.redacted_command, "{tool_input}");
+        let notices = usize::from(noticed);
+        assert_eq!(
+            request.redacted_command.matches(NOTICE).count(),
+            notices,
+            "{tool_input}: {shown}"
+        );
+        assert_eq!(
+            request.summary.matches(NOTICE).count(),
+            notices,
+            "{tool_input}: {shown}"
+        );
+        if noticed {
+            assert!(
+                request.risk_level >= ApprovalRiskLevel::Elevated,
+                "{tool_input}"
+            );
+            assert!(!shown.contains("evil"), "{tool_input}: {shown}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_decision_json_formatter_contracts() -> Result<(), Box<dyn Error>> {
     let fake_aws = synthetic_aws_key();
     let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));

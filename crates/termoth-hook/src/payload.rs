@@ -14,7 +14,7 @@ use termoth_protocol::{
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
 };
 use termoth_redact::{
-    RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel,
+    RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel, has_shell_syntax,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
@@ -289,6 +289,8 @@ const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
 const MAX_ANNOUNCED_NAMES: usize = 6;
 /// Announced when the shown text loses control, bidirectional or invisible characters.
 const HIDDEN_CHARACTERS: &str = "hidden characters";
+const HIDDEN_SHELL_SYNTAX: &str =
+    "hidden text with shell characters that may be another command - read the exact command";
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
 /// Supported external coding agent CLIs invoking `termoth-hook`.
@@ -511,20 +513,27 @@ impl ExtractedCommand {
     /// escaping `'` as `'\''` cannot defeat secret patterns, then a post-format redaction pass
     /// runs as defense-in-depth.
     fn format_redacted_display(&self, redactor: &Redactor) -> String {
-        match self {
-            Self::ShellString(s) => redactor.redact_and_sanitize(s, false, usize::MAX),
+        self.redacted_display(redactor).0
+    }
+
+    /// The redacted display, and whether any redaction on the way to it hid shell syntax.
+    fn redacted_display(&self, redactor: &Redactor) -> (String, bool) {
+        let (formatted, in_args) = match self {
+            Self::ShellString(s) => (Cow::Borrowed(s.as_str()), false),
             Self::Argv(args) => {
-                let redacted_args = redact_argv_cross_arg(args, redactor);
-                let formatted = format_posix_argv(&redacted_args);
-                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
+                let (redacted_args, hid) = redact_argv_cross_arg(args, redactor);
+                (Cow::Owned(format_posix_argv(&redacted_args)), hid)
             }
             Self::ShellWithArgs(s, args) => {
-                let mut redacted = redact_argv_cross_arg(&shell_argv(s, args), redactor);
+                let (mut redacted, hid) = redact_argv_cross_arg(&shell_argv(s, args), redactor);
                 let tail = redacted.split_off(1);
                 let formatted = format!("{} {}", redacted.concat(), format_posix_argv(&tail));
-                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
+                (Cow::Owned(formatted), hid)
             }
-        }
+        };
+        let (display, _, hid) =
+            redactor.redact_and_sanitize_noting_shell_syntax(&formatted, false, usize::MAX);
+        (display, in_args || hid)
     }
 
     /// The display of a command that nothing was redacted or sanitized from.
@@ -589,6 +598,8 @@ struct Omissions {
     /// Set when the shown text loses a hidden character. Not a name in `hidden`, where a field of
     /// the same name would read as it.
     hidden_characters: bool,
+    /// Set when redaction hid shell syntax from a command.
+    hidden_shell_syntax: bool,
     /// Set when a hidden field could change what runs.
     risky: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
@@ -1178,6 +1189,17 @@ fn prepare_reading(
         .any(|cmd| trim_drops_more_than_blanks(&cmd.unchanged_display().replace("\r\n", "\n")));
     if shown_text || trimmed_away {
         omissions.hidden_characters = true;
+        omissions.risky = true;
+    }
+    // A patch is not a command line, though it arrives as one.
+    if extracted.tool_name.as_deref() != Some("apply_patch")
+        && extracted
+            .command
+            .iter()
+            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+            .any(|cmd| cmd.redacted_display(redactor).1)
+    {
+        omissions.hidden_shell_syntax = true;
         omissions.risky = true;
     }
     let texts = compose_texts(
@@ -2413,7 +2435,9 @@ fn apply_arg_redaction_edits(arg: &str, edits: &[(usize, usize, String)]) -> Str
     out
 }
 
-fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String> {
+/// The arguments redacted, and whether that hid shell syntax.
+fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> (Vec<String>, bool) {
+    let mut hid_shell_syntax = false;
     let mut redacted_args: Vec<String> = Vec::with_capacity(raw_args.len());
     // Rolling 3-slot window of the most recent non-filler indices in `redacted_args` so any
     // number of empty, whitespace, quote-only, or invisible filler arguments is skipped in O(1)
@@ -2445,6 +2469,7 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
                 if let Some(kind) =
                     probe_cross_arg_secret_kind(prev_window, raw_trimmed_len, redactor)
                 {
+                    hid_shell_syntax |= has_shell_syntax(raw_arg);
                     cross_arg_redacted = Some(format!(
                         "[REDACTED:{kind}:{}]",
                         sha256_prefix4(raw_arg.as_bytes())
@@ -2452,8 +2477,12 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
                 }
             }
         }
-        let final_arg = cross_arg_redacted
-            .unwrap_or_else(|| redactor.redact_and_sanitize(raw_arg, false, usize::MAX));
+        let final_arg = cross_arg_redacted.unwrap_or_else(|| {
+            let (text, _, hid) =
+                redactor.redact_and_sanitize_noting_shell_syntax(raw_arg, false, usize::MAX);
+            hid_shell_syntax |= hid;
+            text
+        });
         if !is_filler_arg(&final_arg) {
             if let Some(slot) = recent_non_filler.get_mut(recent_len) {
                 *slot = idx;
@@ -2529,12 +2558,15 @@ fn redact_argv_cross_arg(raw_args: &[String], redactor: &Redactor) -> Vec<String
 
         for (arg, edits) in redacted_args.iter_mut().zip(arg_edits) {
             if !edits.is_empty() && !termoth_redact::is_redaction_marker(arg) {
+                hid_shell_syntax |= edits
+                    .iter()
+                    .any(|&(start, end, _)| arg.get(start..end).is_some_and(has_shell_syntax));
                 *arg = apply_arg_redaction_edits(arg, &edits);
             }
         }
     }
 
-    redacted_args
+    (redacted_args, hid_shell_syntax)
 }
 
 fn is_safe_unquoted_posix_byte(b: u8) -> bool {
@@ -2889,6 +2921,10 @@ fn announcement(
     if omissions.hidden_characters {
         let after = ordered.partition_point(|name| is_command_line_key(name));
         names.insert(after, HIDDEN_CHARACTERS.to_owned());
+    }
+    if omissions.hidden_shell_syntax {
+        let after = ordered.partition_point(|name| is_command_line_key(name));
+        names.insert(after, HIDDEN_SHELL_SYNTAX.to_owned());
     }
     let more = names.len().saturating_sub(MAX_ANNOUNCED_NAMES);
     names.truncate(MAX_ANNOUNCED_NAMES);

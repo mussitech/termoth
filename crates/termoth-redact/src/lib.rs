@@ -11,7 +11,7 @@ mod risk;
 
 pub use pieces::{MarkedKind, TextPiece, display_pieces};
 pub use redactor::{
-    CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker,
+    CustomRule, RedactionFinding, RedactionReport, Redactor, has_shell_syntax, is_redaction_marker,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 pub use risk::{RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel};
