@@ -120,7 +120,12 @@ const BULK_KEYS: [&str; 6] = [
     "edits",
 ];
 /// Parts of a key, folded, whose value is never shown as an option.
-const SECRET_KEY_PARTS: [&str; 12] = [
+const SECRET_KEY_PARTS: [&str; 17] = [
+    "passcode",
+    "cookie",
+    "signingkey",
+    "encryptionkey",
+    "sshkey",
     "passphrase",
     "password",
     "passwd",
@@ -134,6 +139,23 @@ const SECRET_KEY_PARTS: [&str; 12] = [
     "authorization",
     "bearer",
 ];
+/// Names of a secret that count only as a whole word of a key, unlike in `mapping` or `author`.
+const SECRET_KEY_WORDS: [&str; 12] = [
+    "pin",
+    "pincode",
+    "otp",
+    "totp",
+    "mfa",
+    "cvv",
+    "cvc",
+    "auth",
+    "oauth",
+    "jwt",
+    "session",
+    "sessionid",
+];
+/// Keys, folded, whose string with a `*` selects the files read.
+const FILTER_KEYS: [&str; 4] = ["include", "includepattern", "filepattern", "fileglob"];
 /// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
 const TEXT_KEYS: [&str; 7] = [
     "description",
@@ -529,8 +551,11 @@ struct Omissions {
     rated: Vec<ExtractedCommand>,
     /// `key=value` options displayed after the target of a call without a command.
     shown: Vec<String>,
-    /// Values of those options other than search terms, each rated as a path.
+    /// Values rated as a path: those options other than search terms and file filters, and what a
+    /// read-only tool only announces under a path-like key.
     shown_values: Vec<String>,
+    /// Shown file filters, rated like `glob`.
+    filters: Vec<String>,
 }
 
 impl Omissions {
@@ -855,13 +880,15 @@ pub fn prepare_hook_action(
         .command
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
-    let (mut summary, summary_dropped) = build_summary(
+    let (summary, summary_dropped) = build_summary(
         agent,
         &event,
         &extracted,
         redacted_cmd_display.as_deref(),
         redactor,
     );
+    // The summary never carries Termoth's own target prefix.
+    let mut summary = escape_target_imitation(summary, redactor);
     let (mut redacted_command, command_dropped) =
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
     if !extracted.omissions.shown.is_empty() {
@@ -958,9 +985,11 @@ pub fn prepare_hook_action(
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
     let filtered: Vec<String> = extracted
         .path_filter
-        .as_deref()
-        .unwrap_or_default()
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+        .iter()
+        .chain(&omissions.filters)
+        .flat_map(|filter| {
+            filter.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+        })
         .filter(|glob| !glob.starts_with('!'))
         .map(|glob| glob.replace('*', ""))
         .collect();
@@ -993,10 +1022,11 @@ pub fn prepare_hook_action(
         highest_level = RiskLevel::Elevated;
         "terminal control sequences remove text from the request shown".clone_into(&mut raw_reason);
     }
-    // A cut patch, file or whole input is only announced.
+    // A cut patch, file or whole input is only announced. A cut command or option is also raised.
     let command_cut = texts.command_cut
-        && extracted.command.is_some()
-        && extracted.tool_name.as_deref() != Some("apply_patch");
+        && (!omissions.shown.is_empty()
+            || extracted.command.is_some()
+                && extracted.tool_name.as_deref() != Some("apply_patch"));
     if highest_level < RiskLevel::Elevated
         && (omissions.risky || command_cut || !omissions.conflicting.is_empty())
     {
@@ -1258,13 +1288,32 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
             scalar && !runs && !escalates
         }
         Some(_) => false,
-        None => ADDRESS_KEYS.contains(&key) && scalar && !has_command,
+        None => (ADDRESS_KEYS.contains(&key) && scalar || is_object_id(key, value)) && !has_command,
     };
     if harmless {
         FieldEffect::Announce
     } else {
         FieldEffect::Raise
     }
+}
+
+/// A git object id: 40 or 64 hex digits under `sha`.
+fn is_object_id(key: &str, value: &Value) -> bool {
+    key == "sha"
+        && value.as_str().is_some_and(|id| {
+            matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+fn is_file_filter(key: &str, text: &str) -> bool {
+    text.contains('*') && FILTER_KEYS.contains(&fold_key(key).as_str())
+}
+
+fn names_path(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    ["path", "file", "dir", "dest"]
+        .iter()
+        .any(|part| folded.contains(part))
 }
 
 fn names_command(key: &str) -> bool {
@@ -1282,7 +1331,8 @@ fn names_something_to_run(input: &Value) -> bool {
 }
 
 /// Whether a scalar field of a call without a command is shown as `key=value`: a search term, a
-/// number or flag, or a short plain string whose key does not name anything guarded.
+/// number or flag, a short file filter, or a short plain string whose key does not name anything
+/// guarded.
 fn is_shown_option(key: &str, value: &Value) -> bool {
     if SEARCH_KEYS.contains(&key) {
         return true;
@@ -1297,8 +1347,12 @@ fn is_shown_option(key: &str, value: &Value) -> bool {
         || names_command(key)
         || GUARDED_KEY_PARTS.iter().any(|part| folded.contains(part));
     let number = text.bytes().all(|b| b.is_ascii_digit());
-    let plain = || text.chars().all(is_plain);
-    short(key) && short(text) && (number || !guarded && plain())
+    let filter = is_file_filter(key, text);
+    let plain = || {
+        text.chars()
+            .all(|c| is_plain(c) || filter && "*{},".contains(c))
+    };
+    short(key) && short(text) && (number || (filter || !guarded) && plain())
 }
 
 /// Appends argument fields to the command and records every tool input field left undisplayed.
@@ -1416,11 +1470,22 @@ fn note_omissions(
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned);
                 omissions.shown.push(format!("{key}={value}"));
-                if !search {
+                if is_file_filter(key, &value) {
+                    omissions.filters.push(value);
+                } else if !search {
                     omissions.shown_values.push(value);
                 }
             }
-            FieldEffect::Announce => omissions.hidden.push(key.to_owned()),
+            FieldEffect::Announce => {
+                let read_only = !has_command && call.tool.is_some_and(|tool| tool.read_only);
+                if read_only
+                    && names_path(key)
+                    && let Some(path) = value.as_str()
+                {
+                    omissions.shown_values.push(path.to_owned());
+                }
+                omissions.hidden.push(key.to_owned());
+            }
             FieldEffect::Raise => omissions.hide(key),
         }
     }
@@ -1474,7 +1539,8 @@ fn is_dir_key(key: &str) -> bool {
     DIR_KEYS.contains(&fold_key(key).as_str())
 }
 
-/// Whether a key names a secret. `pin` counts only as a word of the key, unlike in `mapping`.
+/// Whether a key names a secret. A last word `key` counts after another word: `key` alone is mostly
+/// an ordinary option, such as a key press or an issue key.
 fn is_secret_key(key: &str) -> bool {
     let folded = fold_key(key);
     let mut words = String::with_capacity(key.len());
@@ -1486,10 +1552,13 @@ fn is_secret_key(key: &str) -> bool {
         after_lower = c.is_ascii_lowercase();
         words.push(c.to_ascii_lowercase());
     }
+    let words: Vec<&str> = words
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
     SECRET_KEY_PARTS.iter().any(|part| folded.contains(part))
-        || words
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| matches!(word, "pin" | "pincode"))
+        || words.iter().any(|word| SECRET_KEY_WORDS.contains(word))
+        || words.len() > 1 && words.last() == Some(&"key")
 }
 
 /// Queues a working folder for display, or hides one that is not a string or is too long.

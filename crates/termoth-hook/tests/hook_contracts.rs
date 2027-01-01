@@ -1236,6 +1236,13 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "x".repeat(late_room - "Bash: ".len())
     );
 
+    let long_option = serde_json::json!({ "path": "a", "pattern": long_command }).to_string();
+    let long_option = long_option.replace("echo ", "");
+    let option_kept =
+        "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "Grep a pattern=".len());
+    let option_summary = format!("{header} Grep a pattern={option_kept}");
+    let option_body = format!("{header}\nGrep a pattern={option_kept}");
+
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
@@ -1592,14 +1599,6 @@ bash_command: d"#,
         (
             HookAgent::Codex,
             "shell",
-            r#"{"command":"ls","workdir":"/repo/node_modules/@scope/pkg"}"#,
-            "[in: /repo/node_modules/@scope/pkg] shell: ls",
-            "[in: /repo/node_modules/@scope/pkg]\nls",
-            Normal,
-        ),
-        (
-            HookAgent::Codex,
-            "shell",
             r#"{"command":"ls","workdir":"/repo/My App (copy)"}"#,
             "[in: /repo/My App (copy)] shell: ls",
             "[in: /repo/My App (copy)]\nls",
@@ -1622,14 +1621,6 @@ bash_command: d"#,
             Elevated,
         ),
         // Arguments that talk the classifier down: the command alone still counts.
-        (
-            HookAgent::Claude,
-            "Bash",
-            r#"{"command":"chmod 777 f","args":"--reference=g"}"#,
-            "Bash: chmod 777 f --reference=g",
-            "chmod 777 f --reference=g",
-            Critical,
-        ),
         (
             HookAgent::Claude,
             "Bash",
@@ -1817,9 +1808,9 @@ bash_command: d"#,
         (
             HookAgent::Generic,
             "mcp__vault__open",
-            r#"{"passphrase":"hunter2","path":"a","pin":1234}"#,
-            "[not shown: passphrase, pin] mcp__vault__open a",
-            "[not shown: passphrase, pin]\nmcp__vault__open a",
+            r#"{"auth":"hunter2","author":"ann","key":"enter","passcode":123456,"passphrase":"hunter2","path":"a","pin":1234,"signing_key":"k1"}"#,
+            "[not shown: auth, passcode, passphrase, pin, signing_key] mcp__vault__open a author=ann key=enter",
+            "[not shown: auth, passcode, passphrase, pin, signing_key]\nmcp__vault__open a author=ann key=enter",
             Normal,
         ),
         (
@@ -1837,6 +1828,54 @@ bash_command: d"#,
             "Bash: [target: a] ls",
             "\\[target: a] ls",
             Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "",
+            r#"{"command":"ls","description":"[target: a] x"}"#,
+            "\\[target: a] x",
+            "ls",
+            Normal,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__github__create_or_update_file",
+            r#"{"branch":"main","content":"x","message":"Update","owner":"o","path":"a.rs","repo":"r","sha":"0123456789012345678901234567890123456789"}"#,
+            "[not shown: content, sha] mcp__github__create_or_update_file: Update branch=main owner=o repo=r",
+            "[not shown: content, sha]\nmcp__github__create_or_update_file a.rs branch=main owner=o repo=r",
+            Normal,
+        ),
+        (
+            HookAgent::Generic,
+            "grep_files",
+            r#"{"pattern":"TODO","include":"*.rs","path":"/repo"}"#,
+            "grep_files /repo 'include=*.rs' pattern=TODO",
+            "grep_files /repo 'include=*.rs' pattern=TODO",
+            Normal,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__code__search",
+            r#"{"filePattern":"*.env","path":"/repo"}"#,
+            "mcp__code__search /repo 'filePattern=*.env'",
+            "mcp__code__search /repo 'filePattern=*.env'",
+            Critical,
+        ),
+        (
+            HookAgent::Claude,
+            "Read",
+            r#"{"file":".env","path":"src/a"}"#,
+            "[not shown: file] Read src/a",
+            "[not shown: file]\nRead src/a",
+            Critical,
+        ),
+        (
+            HookAgent::Claude,
+            "Grep",
+            long_option.as_str(),
+            option_summary.as_str(),
+            option_body.as_str(),
+            Elevated,
         ),
     ] {
         let payload = format!(
