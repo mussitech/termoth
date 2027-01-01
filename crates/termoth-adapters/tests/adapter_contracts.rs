@@ -1631,6 +1631,9 @@ path = 'docs\..\outside.md'
         r#""docs/.. /state.md""#,
         r#""docs/.. ./state.md""#,
         r#""docs/.../state.md""#,
+        r#""docs./state.md""#,
+        r#""docs /state.md""#,
+        r#""1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17.md""#,
         r#"".ssh/state.md""#,
         r#""docs/.hidden.md""#,
         r#""docs/state.txt""#,
@@ -1871,7 +1874,6 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
         ("b", "soft.md"),
         ("c", "hard.md"),
         ("d", "own.md"),
-        ("e", "1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17.md"),
     ] {
         fs::write(
             packs.join(format!("{id}.toml")),
@@ -1895,13 +1897,13 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
         listed,
         [
             (
-                "Workflow packs: 4 watched files not read in 4 packs",
+                "Workflow packs: 3 watched files not read in 3 packs",
                 Vec::new()
             ),
             ("[pack d] Own question", vec![alias, root]),
         ]
     );
-    assert_eq!(scan.packs.len(), 5);
+    assert_eq!(scan.packs.len(), 4);
     assert!(
         scan.packs
             .iter()

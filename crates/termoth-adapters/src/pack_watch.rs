@@ -38,7 +38,6 @@ pub const MAX_PACK_ASKS: usize = 64;
 const MAX_ASK_TITLE_BYTES: usize = 512;
 const MAX_ASK_DETAIL_BYTES: usize = 2 * 1024;
 const MAX_SUMMARY_TEXT_BYTES: usize = 512;
-const MAX_WATCH_PATH_COMPONENTS: usize = 16;
 
 /// Outcome of one pass over the packs directory and the watch files it names.
 #[derive(Debug, Clone, Default)]
@@ -524,10 +523,6 @@ impl Parser<'_> {
                 .components()
                 .filter(|part| !matches!(part, Component::CurDir))
                 .collect();
-            if relative.components().count() > MAX_WATCH_PATH_COMPONENTS {
-                share.skip(at.watch, "the path has too many components");
-                continue;
-            }
             match stat_file_under(&root.directory, &relative) {
                 Ok((key, len)) => {
                     let path = root.directory.join(&relative);
@@ -556,14 +551,8 @@ impl Parser<'_> {
             }
         }
 
-        let files = fair(queues.into_iter().map(fair).collect());
-        // What the sizes at lookup leave unclaimed is all that files may grow into, so that a
-        // growing file takes no one's turn.
-        let mut spare = files.iter().fold(MAX_PACK_SCAN_BYTES, |left, &(len, _)| {
-            left.checked_sub(len).unwrap_or(left)
-        });
         let mut bytes_left = MAX_PACK_SCAN_BYTES;
-        for (_, file) in files {
+        for (_, file) in fair(queues.into_iter().map(fair).collect()) {
             let at = file.at;
             let (Some(id), Some(root), Some(share), Some(asks)) = (
                 ids.get(at.pack),
@@ -581,18 +570,13 @@ impl Parser<'_> {
             }
             let path = root.directory.join(&file.relative);
             let mut spent = 0;
-            let limit = file
-                .len
-                .saturating_add(spare)
-                .min(MAX_MARKDOWN_BYTES)
-                .min(bytes_left);
+            // Bounded by the size at lookup: a file that grew is refused until the next scan.
             let read = if file.builtin {
                 spent = file.len;
                 read_bounded_utf8_file(&path, MAX_MARKDOWN_BYTES)
             } else {
-                read_bounded_utf8_file_under(&root.directory, &file.relative, limit, &mut spent)
+                read_bounded_utf8_file_under(&root.directory, &file.relative, file.len, &mut spent)
             };
-            spare = spare.saturating_sub(spent.saturating_sub(file.len));
             bytes_left = bytes_left.saturating_sub(spent);
             match read {
                 Ok(_) if file.builtin => {}

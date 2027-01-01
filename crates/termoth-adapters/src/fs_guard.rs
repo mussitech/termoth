@@ -194,7 +194,7 @@ pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
 
 /// Whether a component ends in a dot or a space. Win32 drops them, so without the `\\?\` prefix
 /// such a path would open a different directory.
-fn has_trailing_dot_or_space(path: &Path) -> bool {
+pub(crate) fn has_trailing_dot_or_space(path: &Path) -> bool {
     path.components().any(|part| {
         matches!(part, Component::Normal(name)
             if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
