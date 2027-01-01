@@ -389,6 +389,36 @@ mod tests {
 
     use super::*;
 
+    /// Its memory and CPU time are already those of its process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_is_not_listed_as_a_process() -> Result<(), Box<dyn std::error::Error>> {
+        let (id_sender, id) = mpsc::channel();
+        let (done, wait) = mpsc::channel::<()>();
+        let thread = thread::spawn(move || {
+            let _ = id_sender.send(std::fs::read_link("/proc/thread-self"));
+            let _ = wait.recv();
+        });
+        let link = id.recv()??;
+        let tid: u32 = link
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("no thread id")?
+            .parse()?;
+        let mut sampler = ResourceSampler::new();
+        let records = sampler.processes.records(&mut sampler.system);
+        drop(done);
+        thread.join().map_err(|_| "thread panicked")?;
+
+        assert!(
+            records
+                .iter()
+                .any(|record| record.pid == std::process::id())
+        );
+        assert!(records.iter().all(|record| record.pid != tid));
+        Ok(())
+    }
+
     /// A child shell that execs must be renamed, and its parent, memory and CPU read.
     #[test]
     fn sampler_reads_a_child_under_load_and_renames_it_after_exec()
