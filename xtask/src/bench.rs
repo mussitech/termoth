@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use termoth_protocol::PaneId;
 
 use self::client::Client;
@@ -29,6 +30,8 @@ use super::{
 const USAGE: &str = "usage: cargo xtask bench [--target-dir <dir>] [--json]";
 const PANE_CHILD_FLAG: &str = "--pane-child";
 const CONPTY_CHILD_FLAG: &str = "--conpty-child";
+/// Start of the name of the build directory a checkout gets inside the target directory.
+const BUILD_DIR_PREFIX: &str = "bench-build-";
 
 const START_SAMPLES: usize = 20;
 const ECHO_SAMPLES: usize = 200;
@@ -77,14 +80,14 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<(), Box<dyn Error>> {
             .or_else(|| non_empty_env("CARGO_TARGET_DIR").map(PathBuf::from))
             .unwrap_or_else(|| root.join("target")),
     )?;
-    let triple = default_host_target()?;
-    let read_source = || {
-        source_state_skipping(&root, |path| {
-            is_bench_output(path, &root, &target_dir, triple)
-        })
-    };
+    let read_source =
+        || source_state_skipping(&root, |path| is_bench_output(path, &root, &target_dir));
     let source = read_source();
-    let binaries = build(&root, &target_dir, triple)?;
+    // One per checkout: in a shared one, cargo can take another worktree's output for fresh.
+    let id = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let id = id.get(..16).unwrap_or(&id);
+    let build_dir = target_dir.join(format!("{BUILD_DIR_PREFIX}{id}"));
+    let binaries = build(&root, &build_dir)?;
     // The build takes long enough for the checkout to move under it.
     let now = read_source();
     if now != source {
@@ -105,27 +108,40 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Whether an untracked file is what building into `target_dir` leaves there.
-fn is_bench_output(path: &Path, root: &Path, target_dir: &Path, triple: &str) -> bool {
+/// Whether an untracked file is what building into `target_dir` leaves there. Only a target
+/// directory strictly inside the checkout gets the exception: one that is the checkout, or holds
+/// it, would cover source files.
+fn is_bench_output(path: &Path, root: &Path, target_dir: &Path) -> bool {
     let (Ok(root), Ok(target)) = (fs::canonicalize(root), fs::canonicalize(target_dir)) else {
         return false;
     };
-    // The checkout itself as target directory gets no exception.
+    if target == root || !target.starts_with(&root) {
+        return false;
+    }
     let Ok(inside) = path.strip_prefix(&target) else {
         return false;
     };
-    let Some(first) = inside.components().next().map(|part| part.as_os_str()) else {
+    let mut parts = inside.components().map(|part| part.as_os_str());
+    let Some(first) = parts.next() else {
         return false;
     };
+    if parts.next().is_none() {
+        // What cargo writes beside the build directories.
+        return [
+            "CACHEDIR.TAG",
+            ".rustc_info.json",
+            ".future-incompat-report.json",
+        ]
+        .iter()
+        .any(|name| first == *name);
+    }
     // `cargo xtask` builds this program there too when `CARGO_TARGET_DIR` names the directory.
-    let holds_this_program = env::current_exe()
-        .and_then(fs::canonicalize)
-        .is_ok_and(|exe| exe.starts_with(target.join(first)));
-    target != root
-        && (holds_this_program
-            || [triple, "release", "CACHEDIR.TAG", ".rustc_info.json"]
-                .iter()
-                .any(|name| first == *name))
+    first
+        .to_str()
+        .is_some_and(|name| name.starts_with(BUILD_DIR_PREFIX))
+        || env::current_exe()
+            .and_then(fs::canonicalize)
+            .is_ok_and(|exe| exe.starts_with(target.join(first)))
 }
 
 /// Stages ConPTY into `work/staged`. A process of its own, so that nothing the extractors print
@@ -190,11 +206,45 @@ struct Binaries {
     cli: PathBuf,
     hook: PathBuf,
     pane: PathBuf,
+    /// Holds the copies the paths above point to.
+    _copies: Sandbox,
 }
 
-fn build(root: &Path, target_dir: &Path, triple: &str) -> Result<Binaries, Box<dyn Error>> {
+/// Copies what gets measured out of the build directory, so that a later build cannot change a run
+/// under way.
+fn copy_binaries(profile_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
+    let copies = Sandbox::create()?;
+    let copy = |from: &Path, name: &str| -> Result<PathBuf, Box<dyn Error>> {
+        let to = copies.dir.join(name);
+        fs::copy(from, &to).map_err(|err| format!("could not copy {name} ({:?})", err.kind()))?;
+        Ok(to)
+    };
+    let binary = |name: &str| {
+        let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+        copy(&profile_dir.join(&file), &file)
+    };
+    // Elsewhere `libghostty-vt` is linked statically and the system provides the PTY.
+    if cfg!(windows) {
+        for name in ["ghostty-vt.dll", "conpty.dll", "OpenConsole.exe"] {
+            copy(&profile_dir.join(name), name)?;
+        }
+    }
+    Ok(Binaries {
+        daemon: binary("termothd")?,
+        cli: binary("termoth")?,
+        hook: binary("termoth-hook")?,
+        pane: copy(
+            &env::current_exe()?,
+            &format!("pane{}", env::consts::EXE_SUFFIX),
+        )?,
+        _copies: copies,
+    })
+}
+
+fn build(root: &Path, target_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
     eprintln!("bench: building release binaries...");
-    // The target is explicit, so a configured one cannot leave older binaries to be measured.
+    // Explicit, so a configured build target cannot leave older binaries to be measured.
+    let triple = default_host_target()?;
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(root)
@@ -229,13 +279,7 @@ fn build(root: &Path, target_dir: &Path, triple: &str) -> Result<Binaries, Box<d
     if cfg!(windows) {
         stage_conpty(&profile_dir)?;
     }
-    let binary = |name: &str| profile_dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
-    Ok(Binaries {
-        daemon: binary("termothd"),
-        cli: binary("termoth"),
-        hook: binary("termoth-hook"),
-        pane: env::current_exe()?,
-    })
+    copy_binaries(&profile_dir)
 }
 
 /// Private temporary directory holding everything one daemon may read or write.
@@ -397,7 +441,13 @@ impl Daemon {
                 // exited.
                 let _ = lock(&watched).kill();
             })
-            .map_err(|err| format!("could not start a thread ({:?})", err.kind()))?;
+            .map_err(|err| {
+                // Killed outright: asking it to stop could wait with nothing to end the wait.
+                let mut child = lock(&daemon.child);
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("could not start a thread ({:?})", err.kind())
+            })?;
 
         let mut client = loop {
             match Client::connect(&daemon.sandbox.endpoint) {
@@ -878,6 +928,34 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_build_output_inside_the_checkout_is_left_out_of_the_tree_state()
+    -> Result<(), Box<dyn Error>> {
+        let dir = env::temp_dir().join(format!("tb-test-{}", unpredictable_suffix()));
+        // Named like a build folder, which a target directory above the checkout must not match.
+        fs::create_dir_all(dir.join("release").join("out"))?;
+        let dir = fs::canonicalize(dir)?;
+        let root = dir.join("release");
+        for target in [&root, &dir] {
+            for file in ["src/new.rs", "bench-build-0/new.rs", "CACHEDIR.TAG"] {
+                assert!(!is_bench_output(&root.join(file), &root, target), "{file}");
+            }
+        }
+        let out = root.join("out");
+        for file in ["bench-build-0/termothd", ".future-incompat-report.json"] {
+            assert!(is_bench_output(&out.join(file), &root, &out), "{file}");
+        }
+        for file in [
+            "new.rs",
+            "release/new.rs",
+            "x86_64-unknown-linux-gnu/new.rs",
+        ] {
+            assert!(!is_bench_output(&out.join(file), &root, &out), "{file}");
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn benchmark_processes_locate_everything_inside_their_sandbox() {

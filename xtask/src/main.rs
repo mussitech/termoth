@@ -384,7 +384,10 @@ fn replace_file_atomically(tmp_src: &Path, dst: &Path) -> Result<(), Box<dyn Err
     #[cfg(windows)]
     {
         if fs::rename(tmp_src, dst).is_err() {
-            remove_path_cleanly(dst)?;
+            if let Err(err) = remove_path_cleanly(dst) {
+                let _ = remove_path_cleanly(tmp_src);
+                return Err(err);
+            }
             if let Err(err) = fs::rename(tmp_src, dst) {
                 let _ = remove_path_cleanly(tmp_src);
                 return Err(err.into());
