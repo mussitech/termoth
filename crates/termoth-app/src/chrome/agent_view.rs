@@ -491,6 +491,7 @@ pub const fn resume_refusal_text(why: MthopResumeRefusal) -> &'static str {
         MthopResumeRefusal::NoConversation => "No saved conversation",
         MthopResumeRefusal::FolderMissing => "Its folder is missing",
         MthopResumeRefusal::AlreadyResuming(_) => "Already opening",
+        MthopResumeRefusal::UnknownAccount => "mthop does not know that account",
     }
 }
 
