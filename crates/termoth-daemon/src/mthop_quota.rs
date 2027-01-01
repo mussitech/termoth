@@ -10,10 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use termoth_protocol::{MthopQuota, MthopQuotaEntry, MthopQuotaWindow};
 use termoth_redact::Redactor;
-use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::mthop_command::{MthopRunner, Output, RunError};
+use crate::mthop_command::{MthopRunner, Output, RunError, SharedRun, Version, answer_of, version};
 
 /// `mthop` asks every account's tool at once and gives each 30 seconds.
 const USAGE_LIMIT: Duration = Duration::from_secs(45);
@@ -23,7 +22,7 @@ const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 /// The least time between two runs, also when a refresh is asked for or a run failed.
 const REFRESH_GAP: Duration = Duration::from_secs(30);
 /// The first `mthop` with `usage --json`.
-const USAGE_SINCE: (u32, u32) = (0, 2);
+const USAGE_SINCE: Version = (0, 2, 0, true);
 const MAX_ENTRIES: usize = 256;
 const MAX_ACCOUNT_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 200;
@@ -32,7 +31,7 @@ const MAX_TEXT_BYTES: usize = 200;
 struct State {
     last: Option<Kept>,
     /// The run going on, which gives its answer to all who wait.
-    running: Option<watch::Receiver<Option<MthopQuota>>>,
+    running: SharedRun<MthopQuota>,
     /// The accounts of the last answer that listed any.
     accounts: Vec<String>,
 }
@@ -104,15 +103,14 @@ impl Inner {
             return read;
         }
         let args = ["--version"];
-        let version = self.runner.read_only(&program, &args, home);
-        let version = tokio::time::timeout(VERSION_LIMIT, version)
+        let asked = self.runner.read_only(&program, &args, home);
+        let found = tokio::time::timeout(VERSION_LIMIT, asked)
             .await
             .ok()
             .and_then(Result::ok)
-            .filter(|output| output.status.success())
-            .and_then(|output| major_minor(&output.stdout));
-        match version {
-            Some(version) if version < USAGE_SINCE => MthopQuota::TooOld,
+            .and_then(|output| version(&output));
+        match found {
+            Some(found) if found < USAGE_SINCE => MthopQuota::TooOld,
             _ => failed("mthop did not report the usage"),
         }
     }
@@ -207,7 +205,7 @@ impl Inner {
             wall: SystemTime::now(),
             quota: quota.clone(),
         });
-        state.running = None;
+        state.running = SharedRun::default();
     }
 }
 
@@ -239,14 +237,9 @@ impl MthopQuotaReader {
 
     /// The kept answer, or that of the run going on, or of a new one.
     pub(crate) async fn read(&self, refresh: bool) -> MthopQuota {
-        let mut answer = {
+        let answer = {
             let mut state = self.inner.state();
-            // A closed channel is a run that ended without an answer.
-            let running = state
-                .running
-                .clone()
-                .filter(|run| run.has_changed().is_ok());
-            if let Some(running) = running {
+            if let Some(running) = state.running.join() {
                 running
             } else {
                 if let Some(last) = &state.last {
@@ -258,30 +251,18 @@ impl MthopQuotaReader {
                         return last.quota.clone();
                     }
                 }
-                let (send, receive) = watch::channel(None);
-                state.running = Some(receive.clone());
                 let inner = Arc::clone(&self.inner);
-                // A task of its own: a client that leaves does not stop what others wait for.
-                tokio::spawn(async move {
+                state.running.start(async move {
                     let quota = inner.ask().await;
                     inner.keep(&quota);
-                    let _ = send.send(Some(quota));
-                });
-                receive
+                    quota
+                })
             }
         };
-        match answer.wait_for(Option::is_some).await {
-            Ok(quota) => quota.clone(),
-            Err(_) => None,
-        }
-        .unwrap_or_else(|| failed("reading the usage stopped"))
+        answer_of(answer)
+            .await
+            .unwrap_or_else(|| failed("reading the usage stopped"))
     }
-}
-
-/// Of `mthop --version`, a plain semver.
-fn major_minor(stdout: &[u8]) -> Option<(u32, u32)> {
-    let mut parts = std::str::from_utf8(stdout).ok()?.trim().split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// A name that cannot be read as an option or as anything but itself.
@@ -302,12 +283,10 @@ fn failed(reason: &str) -> MthopQuota {
 mod tests {
     use std::error::Error;
     use std::fs;
-    use std::io::Write as _;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
 
     use super::*;
     use crate::mthop_command::Limit;
+    use crate::mthop_command::testing::script;
 
     struct Sandbox(PathBuf);
 
@@ -315,23 +294,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    /// Written by a child, so no thread of this process ever holds it open for writing while
-    /// another forks.
-    fn script(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
-        let mut writer = Command::new("/bin/sh")
-            .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let mut input = writer.stdin.take().ok_or("no stdin")?;
-        writeln!(input, "#!/bin/sh\n{body}")?;
-        drop(input);
-        if !writer.wait()?.success() {
-            return Err("could not write a script".into());
-        }
-        Ok(())
     }
 
     #[tokio::test]
