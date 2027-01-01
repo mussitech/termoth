@@ -11,6 +11,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-protocol`: Binary IPC frame headers, lane routing, versioned `Envelope<T>`, and message schemas (`ClientMessage`, `DaemonMessage`, `CtlRequest`, `CtlResponse`). `#![forbid(unsafe_code)]`. Enforce `MAGIC`, `PROTOCOL_MAJOR`, and `MAX_FRAME_BYTES` (16 MiB) before allocating payload buffers.
 - `crates/termoth-vt-sys`: Low-level FFI bindings to `libghostty-vt` with SHA-256 verified artifacts.
 - `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
+- `crates/termoth-store`: SQLite persistence with schema migrations and redaction of stored text through `termoth-redact`. Database files are `0600` in a `0700` directory on Unix; on Windows they inherit the user profile's ACLs. `#![forbid(unsafe_code)]`.
 - `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-git`: Pure-Rust git status, worktree health, bounded redacted unified diff, and coalesced filesystem watcher. `#![forbid(unsafe_code)]`.
 - `crates/termoth-monitor`: Cross-platform real-time host CPU/RAM, Termoth core (`app` + `daemon`), and per-pane process-tree telemetry without reading process `argv` or `environ`. `#![forbid(unsafe_code)]`.

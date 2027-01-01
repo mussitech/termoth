@@ -242,19 +242,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-macos
-
-      - name: Cache libghostty-vt (macOS prebuilt)
+      # Later runs restore this entry without hashing it again. It is saved here,
+      # before any Cargo cache or build script can change the library.
+      - name: Restore libghostty-vt (macOS prebuilt)
         id: vt-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/termoth/vt/1.1.0-macos-arm64
           key: vt-1.1.0-macos-b5f38b438b15
@@ -277,6 +269,23 @@ jobs:
           test -f "$vt_dir/lib/libghostty-vt.a"
           test -f "$vt_dir/include/ghostty/vt.h"
 
+      - name: Save verified libghostty-vt (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-macos-arm64
+          key: vt-1.1.0-macos-b5f38b438b15
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-macos
+
       - name: Export TERMOTH_VT_PREBUILT_DIR
         shell: bash
         run: |
@@ -294,19 +303,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-windows
-
-      - name: Cache libghostty-vt (Windows x86_64 prebuilt)
+      # Later runs restore this entry without hashing it again. It is saved here,
+      # before any Cargo cache or build script can change the library.
+      - name: Restore libghostty-vt (Windows x86_64 prebuilt)
         id: vt-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/termoth/vt/1.1.0-x86_64-windows-gnu
           key: vt-1.1.0-windows-x64-60682358c929
@@ -331,6 +332,23 @@ jobs:
           test -f "$vt_dir/lib/ghostty-vt.lib"
           test -f "$vt_dir/bin/ghostty-vt.dll"
           test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Save verified libghostty-vt (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-x86_64-windows-gnu
+          key: vt-1.1.0-windows-x64-60682358c929
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-windows
 
       - name: Export TERMOTH_VT_PREBUILT_DIR
         shell: bash
