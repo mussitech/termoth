@@ -1215,6 +1215,15 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "apply_patch: echo ".len());
     let patch_summary = format!("{header} apply_patch: echo {patch_kept}");
 
+    let long_command_line = serde_json::json!({ "CommandLine": long_command }).to_string();
+
+    let token = format!(
+        "TOKEN=[REDACTED:env_secret:{}]",
+        sha256_prefix4(b"abcd1234")
+    );
+    let token_summary = format!("[not shown: CommandLine] run_command: {token}");
+    let token_body = format!("[not shown: CommandLine]\n{token}");
+
     let deep_dir = format!("/{}", "a".repeat(100));
     let deep_dir_input = serde_json::json!({ "command": "ls", "workdir": deep_dir }).to_string();
     let deep_dir_summary = format!("[in: ...{}] Bash: ls", "a".repeat(40));
@@ -1499,10 +1508,45 @@ cargo build"#,
         (
             HookAgent::Agy,
             "run_command",
-            r#"{"CommandLine":["rm","-rf","/"]}"#,
-            "PermissionRequest run_command",
-            r#"{"CommandLine":["rm","-rf","/"]}"#,
+            r#"{"CommandLine":["rm"],"args":["-rf","/"]}"#,
+            "run_command: rm -rf /",
+            "rm -rf /",
             Critical,
+        ),
+        // Cut, even under the patch tool.
+        (
+            HookAgent::Codex,
+            "apply_patch",
+            long_command_line.as_str(),
+            patch_summary.as_str(),
+            long_body.as_str(),
+            Elevated,
+        ),
+        // A level the request has with `CommandLine` read as any other field.
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"\u009b2Kx":"","CommandLine":"ls"}"#,
+            "run_command: ls",
+            "ls",
+            Elevated,
+        ),
+        // Redacted or sanitized, it is not shown as it will run.
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"CommandLine":"TOKEN=abcd1234"}"#,
+            token_summary.as_str(),
+            token_body.as_str(),
+            Elevated,
+        ),
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"CommandLine":"./bui\u0001ld"}"#,
+            "[not shown: CommandLine] run_command: ./build",
+            "[not shown: CommandLine]\n./build",
+            Elevated,
         ),
         (
             HookAgent::Generic,

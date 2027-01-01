@@ -280,6 +280,8 @@ const MAX_SHOWN_DIR_BYTES: usize = 200;
 /// Folder bytes kept in the one-line summary, from the end, so the command stays in view.
 const MAX_SUMMARY_DIR_BYTES: usize = 40;
 const MAX_SHOWN_CONFLICTS: usize = 3;
+/// `CommandLine` values rated one by one. Past it the request is only raised, to keep cost linear.
+const MAX_RATED_COMMAND_LINES: usize = 32;
 /// Openers of the notice line after `[`, without whitespace. Untrusted text has them escaped, so an
 /// unescaped one is Termoth's.
 const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
@@ -522,6 +524,16 @@ impl ExtractedCommand {
         }
     }
 
+    /// The display of a command that nothing was redacted or sanitized from.
+    fn unchanged_display(&self) -> String {
+        let text = match self {
+            Self::ShellString(s) => s.clone(),
+            Self::Argv(args) => format_posix_argv(args),
+            Self::ShellWithArgs(s, args) => format!("{s} {}", format_posix_argv(args)),
+        };
+        text.replace("\r\n", "\n")
+    }
+
     /// The argv joined with spaces, as a shell would read it.
     fn spaced(&self) -> Option<Self> {
         match self {
@@ -583,10 +595,6 @@ struct Omissions {
     shown_values: Vec<String>,
     /// File filters of the tool input, which select the files read: rated as paths.
     filters: Vec<String>,
-    /// A `CommandLine` field is shown only inside the printed tool input.
-    command_line_printed: bool,
-    /// Name of a `CommandLine` field whose value is not shown.
-    command_line_unshown: Option<String>,
 }
 
 impl Omissions {
@@ -613,6 +621,10 @@ struct ExtractedPayload {
     /// The whole tool input, displayed when it holds neither a command nor a path.
     fallback_input: Option<Value>,
     omissions: Omissions,
+    /// The request has a `CommandLine` field, in any place.
+    has_command_line: bool,
+    /// The command is the value of a `CommandLine` field.
+    command_line_promoted: bool,
 }
 
 impl fmt::Debug for ExtractedPayload {
@@ -872,6 +884,41 @@ pub(crate) fn prepare_with_detail(
     redactor: &Redactor,
     classifier: &RiskClassifier,
 ) -> Result<(PreparedHook, HookDetail), HookPayloadError> {
+    let prepare = |read_command_line| {
+        prepare_reading(
+            raw_stdin,
+            agent,
+            event_override,
+            pane_id,
+            timeout_ms,
+            (redactor, classifier),
+            read_command_line,
+        )
+    };
+    let (mut prepared, detail, has_command_line) = prepare(true)?;
+    // Reading `CommandLine` as a command lowers no level: the request is also rated with it read as
+    // any other field.
+    if has_command_line
+        && let PreparedHook::Approval { request, .. } = &mut prepared
+        && let (PreparedHook::Approval { request: other, .. }, ..) = prepare(false)?
+        && other.risk_level > request.risk_level
+    {
+        request.risk_level = other.risk_level;
+        request.reason = other.reason;
+    }
+    Ok((prepared, detail))
+}
+
+/// One reading of the request, and whether it has a `CommandLine` field.
+fn prepare_reading(
+    raw_stdin: &[u8],
+    agent: HookAgent,
+    event_override: Option<&HookEventKind>,
+    pane_id: Option<PaneId>,
+    timeout_ms: u64,
+    (redactor, classifier): (&Redactor, &RiskClassifier),
+    read_command_line: bool,
+) -> Result<(PreparedHook, HookDetail, bool), HookPayloadError> {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         return Err(HookPayloadError::StdinTooLarge {
             max_bytes: MAX_HOOK_STDIN_BYTES,
@@ -885,7 +932,16 @@ pub(crate) fn prepare_with_detail(
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
 
-    let mut extracted = extract_fields(root);
+    let mut extracted = extract_fields(root, read_command_line);
+    let has_command_line = extracted.has_command_line;
+    // A `CommandLine` shown with anything redacted or removed is not shown as it will run.
+    if extracted.command_line_promoted
+        && let Some(cmd) = &extracted.command
+        && escape_untrusted(&cmd.format_redacted_display(redactor), redactor)
+            != escape_notice_openers(&cmd.unchanged_display())
+    {
+        extracted.omissions.hide("CommandLine");
+    }
     if serde_json::from_slice::<RepeatedKeys>(raw_stdin).is_ok_and(|found| found.0) {
         extracted.omissions.hide("duplicate keys");
     }
@@ -981,7 +1037,7 @@ pub(crate) fn prepare_with_detail(
             event,
             notice,
         };
-        return Ok((prepared, detail));
+        return Ok((prepared, detail, has_command_line));
     }
 
     let mut omissions = std::mem::take(&mut extracted.omissions);
@@ -1093,11 +1149,13 @@ pub(crate) fn prepare_with_detail(
         highest_level = RiskLevel::Elevated;
         "terminal control sequences remove text from the request shown".clone_into(&mut raw_reason);
     }
-    // A cut patch, file or whole input is only announced. A cut command or option is also raised.
+    // A cut patch, file or whole input is only announced. A cut command, option or `CommandLine` is
+    // also raised.
     let command_cut = texts.command_cut
         && (!omissions.shown.is_empty()
             || extracted.command.is_some()
-                && extracted.tool_name.as_deref() != Some("apply_patch"));
+                && (extracted.command_line_promoted
+                    || extracted.tool_name.as_deref() != Some("apply_patch")));
     if highest_level < RiskLevel::Elevated
         && (omissions.risky || command_cut || !omissions.conflicting.is_empty())
     {
@@ -1124,10 +1182,17 @@ pub(crate) fn prepare_with_detail(
         event,
         request,
     };
-    Ok((prepared, detail))
+    Ok((prepared, detail, has_command_line))
 }
 
-fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
+fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> ExtractedPayload {
+    let promoted = read_command_line
+        .then(|| promote_command_line(original))
+        .flatten();
+    let (root, command_line) = match &promoted {
+        Some((renamed, value)) => (renamed, Some(*value)),
+        None => (original, None),
+    };
     let json_event_name = first_non_empty_str(root, &["hook_event_name", "hookEventName", "event"]);
     let tool_name = first_non_empty_str(root, &["tool_name", "toolName", "tool"]);
 
@@ -1160,7 +1225,7 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
-    let mut command_from_root = command.is_none();
+    let command_from_root = command.is_none();
     if command_from_root {
         command = first_command_value(root, &COMMAND_KEYS);
     }
@@ -1182,22 +1247,6 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         );
     }
 
-    // A lone `CommandLine` string is the command when there is no other command and no path.
-    let mut command_line = None;
-    let mut input_rating = None;
-    if command.is_none() && target_path.is_none() {
-        let source = tool_input_val.map_or(Some(root), Value::as_object);
-        if let Some((value, found)) = source.and_then(lone_command_line) {
-            command = Some(found);
-            command_line = Some(value);
-            command_from_root = input_key.is_none();
-            // The whole input stays rated, so that naming its command lowers no level.
-            input_rating = fallback_input
-                .take()
-                .map(|input| ExtractedCommand::ShellString(input.to_string()));
-        }
-    }
-
     let command_unconfirmed = !command_from_root
         && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
         && !tool_name.as_deref().is_some_and(is_shell_tool);
@@ -1206,15 +1255,19 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     let input_shown_whole = command.is_none() && target_path.is_none() && fallback_input.is_some();
     let bare_command = command.clone();
     let mut omissions = Omissions::default();
-    omissions.rated.extend(input_rating);
     note_other_inputs(root, input_key, &mut omissions);
-    let command_lines = CommandLines {
-        command: command_line,
-        printed: tool_input_val.filter(|_| input_shown_whole),
+    let mut command_lines = CommandLines {
+        root: original,
+        input: input_key
+            .and_then(|key| original.get(key))
+            .and_then(Value::as_object),
+        promoted: command_line,
+        found: false,
+        announced: false,
+        rated: 0,
     };
-    command_lines.walk_map(root, false, false, &mut omissions);
-    if let Some(name) = omissions.command_line_unshown.take() {
-        omissions.hide(name);
+    if read_command_line {
+        command_lines.walk_map(original, None, &mut omissions);
     }
     if !input_shown_whole {
         let input_map = tool_input_val.and_then(Value::as_object);
@@ -1224,6 +1277,7 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
                 .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
             target_path: target_path.as_deref(),
             summary: explicit_summary.as_deref(),
+            read_command_line,
         };
         command = note_omissions(
             root,
@@ -1260,6 +1314,8 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         explicit_summary,
         fallback_input,
         omissions,
+        has_command_line: command_lines.found,
+        command_line_promoted: command_line.is_some(),
     }
 }
 
@@ -1268,71 +1324,147 @@ fn is_command_line_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("CommandLine")
 }
 
-/// The value and command of the only `CommandLine` field of `map`, if it is a non-blank string.
-fn lone_command_line(map: &Map<String, Value>) -> Option<(&Value, ExtractedCommand)> {
-    let mut fields = map.iter().filter(|(key, _)| is_command_line_key(key));
-    let (_, value) = fields.next()?;
-    if fields.next().is_some() || !value.is_string() {
+/// The request with its `CommandLine` renamed to `command`, and the value that was renamed, so that
+/// it is read as `command` would be. Only the one `CommandLine` of the tool input and the root is
+/// renamed, and only when they hold no other command.
+fn promote_command_line(root: &Map<String, Value>) -> Option<(Map<String, Value>, &Value)> {
+    let input_key = INPUT_KEYS.into_iter().find(|key| root.contains_key(*key));
+    let input = input_key.and_then(|key| root.get(key));
+    // A text or list input is itself the command.
+    if matches!(input, Some(Value::String(_) | Value::Array(_)))
+        && input.and_then(command_value).is_some()
+    {
         return None;
     }
-    command_value(value).map(|command| (value, command))
+    let maps = input.and_then(Value::as_object).into_iter().chain([root]);
+    if maps
+        .clone()
+        .any(|map| first_command_value(map, &COMMAND_KEYS).is_some())
+    {
+        return None;
+    }
+    let mut fields = maps.flat_map(|map| {
+        map.iter()
+            .filter(|(key, _)| is_command_line_key(key))
+            .map(move |(key, value)| (map, key, value))
+    });
+    let (map, key, value) = fields.next()?;
+    if fields.next().is_some() || map.contains_key("command") || command_value(value).is_none() {
+        return None;
+    }
+    let mut renamed = root.clone();
+    let target = if ptr::eq(map, root) {
+        &mut renamed
+    } else {
+        renamed.get_mut(input_key?)?.as_object_mut()?
+    };
+    let moved = target.remove(key)?;
+    target.insert("command".to_owned(), moved);
+    Some((renamed, value))
 }
 
-/// Walks the whole request once: every `CommandLine` value is rated as a command, and is shown only
-/// if it is the command of the request or part of the printed tool input. It is never compared with
-/// what is shown, which can read the same for different values.
+/// Walks the whole request once. Every value under a `CommandLine` is rated as a command, alone and
+/// with the arguments beside it. Any `CommandLine` other than the command of the request is
+/// announced as not shown.
 struct CommandLines<'a> {
+    root: &'a Map<String, Value>,
+    input: Option<&'a Map<String, Value>>,
     /// The value that became the command of the request.
-    command: Option<&'a Value>,
-    /// The tool input, when it is printed whole.
-    printed: Option<&'a Value>,
+    promoted: Option<&'a Value>,
+    found: bool,
+    announced: bool,
+    /// Values rated so far, at most [`MAX_RATED_COMMAND_LINES`].
+    rated: usize,
 }
 
-impl CommandLines<'_> {
-    /// `under` is set inside a `CommandLine` value, `printed` inside the printed tool input.
+impl<'a> CommandLines<'a> {
+    /// `beside` is the object that holds the enclosing `CommandLine`, if there is one.
     fn walk_map(
-        &self,
-        map: &Map<String, Value>,
-        under: bool,
-        printed: bool,
+        &mut self,
+        map: &'a Map<String, Value>,
+        beside: Option<&'a Map<String, Value>>,
         omissions: &mut Omissions,
     ) {
         for (key, value) in map {
             let named = is_command_line_key(key);
-            if named && printed {
-                omissions.command_line_printed = true;
-            } else if named
-                && omissions.command_line_unshown.is_none()
-                && self.command.is_none_or(|command| !ptr::eq(command, value))
-            {
-                omissions.command_line_unshown = Some(key.clone());
+            if named {
+                self.found = true;
+                if !self.announced
+                    && self
+                        .promoted
+                        .is_none_or(|promoted| !ptr::eq(promoted, value))
+                {
+                    self.announced = true;
+                    omissions.hide(key.clone());
+                }
             }
-            self.walk(value, under || named, printed, false, omissions);
+            self.walk(value, if named { Some(map) } else { beside }, omissions);
         }
     }
 
     fn walk(
-        &self,
-        value: &Value,
-        under: bool,
-        printed: bool,
-        listed: bool,
+        &mut self,
+        value: &'a Value,
+        beside: Option<&'a Map<String, Value>>,
         omissions: &mut Omissions,
     ) {
-        let printed = printed || self.printed.is_some_and(|input| ptr::eq(input, value));
-        // A string in a list is rated with its list.
-        if under && !(listed && value.is_string()) {
-            omissions.rated.extend(command_value(value));
+        if let Some(map) = beside {
+            self.rate(value, map, omissions);
         }
         match value {
-            Value::Object(map) => self.walk_map(map, under, printed, omissions),
+            Value::Object(map) => self.walk_map(map, beside, omissions),
             Value::Array(items) => {
                 for item in items {
-                    self.walk(item, under, printed, true, omissions);
+                    self.walk(item, beside, omissions);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
+    }
+
+    fn rate(&mut self, value: &Value, beside: &Map<String, Value>, omissions: &mut Omissions) {
+        let Some(command) = command_value(value) else {
+            return;
+        };
+        if self.rated == MAX_RATED_COMMAND_LINES {
+            omissions.risky = true;
+            return;
+        }
+        self.rated += 1;
+        let mut tails: Vec<ArgTail> = Vec::new();
+        for map in [Some(beside), self.input, Some(self.root)]
+            .into_iter()
+            .flatten()
+        {
+            for tail in ARG_KEYS
+                .iter()
+                .filter_map(|key| map.get(*key))
+                .filter(|value| !is_blank(value))
+                .filter_map(arg_tail)
+            {
+                if !tails.contains(&tail) {
+                    tails.push(tail);
+                }
+            }
+        }
+        if !tails.is_empty() {
+            let joined = tails
+                .iter()
+                .fold(command.clone(), ExtractedCommand::with_tail);
+            omissions.rated.extend(joined.spaced());
+            omissions.rated.push(joined);
+        }
+        omissions.rated.push(command);
+    }
+}
+
+/// The value of an argument field. `None` for a shape that cannot be appended.
+fn arg_tail(value: &Value) -> Option<ArgTail> {
+    match value {
+        Value::String(s) => Some(ArgTail::Text(s.clone())),
+        Value::Array(items) => Some(ArgTail::List(items.iter().map(argv_item).collect())),
+        Value::Bool(_) | Value::Number(_) => Some(ArgTail::List(vec![value.to_string()])),
+        Value::Null | Value::Object(_) => None,
     }
 }
 
@@ -1396,6 +1528,8 @@ struct Call<'a> {
     tool: Option<&'static KnownTool>,
     target_path: Option<&'a str>,
     summary: Option<&'a str>,
+    /// [`CommandLines`] reads the `CommandLine` fields.
+    read_command_line: bool,
 }
 
 /// How an undisplayed field is reported.
@@ -1635,16 +1769,11 @@ fn note_omissions(
                 let Some(value) = map.get(key).filter(|value| !is_blank(value)) else {
                     continue;
                 };
-                let tail = match value {
-                    Value::String(s) => ArgTail::Text(s.clone()),
-                    Value::Array(items) => ArgTail::List(items.iter().map(argv_item).collect()),
-                    Value::Bool(_) | Value::Number(_) => ArgTail::List(vec![value.to_string()]),
-                    Value::Null | Value::Object(_) => {
-                        if is_root {
-                            omissions.hide(key);
-                        }
-                        continue;
+                let Some(tail) = arg_tail(value) else {
+                    if is_root {
+                        omissions.hide(key);
                     }
+                    continue;
                 };
                 // Before the duplicate check: a nested item reads like its literal placeholder.
                 if has_nested_items(value) {
@@ -1691,7 +1820,7 @@ fn note_omissions(
     for (key, value) in fields {
         let key = key.as_str();
         // `CommandLines` rates it as a command and announces it if not shown.
-        if is_command_line_key(key) {
+        if call.read_command_line && is_command_line_key(key) {
             if !has_command && let Some(text) = value.as_str() {
                 rate_as_path(key, text, omissions);
             }
@@ -2719,12 +2848,6 @@ fn compose_texts(
     }
     for key in unshown {
         omissions.hide(key);
-    }
-
-    // A `CommandLine` inside a printed input is not shown in full once that text is cut.
-    if omissions.command_line_printed && fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor).cut
-    {
-        omissions.hide("CommandLine");
     }
 
     let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
