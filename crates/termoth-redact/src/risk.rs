@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fmt;
 
+use regex_automata::MatchKind as RegexMatchKind;
 use regex_automata::meta::{Builder as MetaBuilder, Config as MetaConfig, Regex as MetaRegex};
-use regex_automata::{Input, MatchKind as RegexMatchKind};
 use serde::{Deserialize, Serialize};
 
 use crate::RedactError;
@@ -377,18 +377,18 @@ impl RiskClassifier {
     /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
     ///
     /// A line reading rates the line as if it were a command and matches SQL on the whole of it,
-    /// whatever its first word is, and on its segments and words. It may as well be prose or an
-    /// argument, so what only these readings find is at most `Elevated` and its reason names the
-    /// line, numbered as shown: leading blank lines dropped and a lone CR ending a line. Redaction
-    /// that folds several lines into one is not known here. Findings only accumulate, so the level
-    /// never drops.
+    /// whatever its first word is, and on its segments and words, with no exception for SQL. It may
+    /// as well be prose or an argument, so what only these readings find is at most `Elevated` and
+    /// its reason names the line, numbered as shown: leading blank lines dropped and a lone CR
+    /// ending a line. Redaction that folds several lines into one is not known here. Findings only
+    /// accumulate, so the level never drops.
     ///
     /// Accepted false alarms: text that looks like a dangerous command on a line of a multi-line
-    /// request, such as a commit message, a description, a YAML entry or a heredoc, including a
-    /// `DELETE FROM` whose `WHERE` is on a later line. The only exceptions: outside a single word,
-    /// such as a quoted statement, `TRUNCATE` counts only before `TABLE` or with a `;`, and a line
-    /// that is just a quoted JSON key and value is no deploy command. A continued command that cannot be joined whole counts as not fully
-    /// read, see [`continued_lines`].
+    /// request, such as a commit message, a description, a YAML entry or a heredoc. That includes
+    /// prose with "truncate" or "drop table", such as "truncate long titles", and a `DELETE FROM`
+    /// whose `WHERE` is on a later line. The only exception: a line that is just a quoted JSON key
+    /// and value is no deploy command. A continued command that cannot be joined whole counts as
+    /// not fully read, see [`continued_lines`].
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
     /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
@@ -487,7 +487,7 @@ impl RiskClassifier {
         }
 
         if budget.extra {
-            self.match_line_sql(&preprocessed, findings, highest);
+            self.match_sql(&preprocessed, findings, highest);
         }
 
         let (segments, open_quote) =
@@ -516,35 +516,6 @@ impl RiskClassifier {
     fn match_sql(&self, text: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
         for matched in self.sql_regex.find_iter(text) {
             if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                push_finding(findings, highest, rule.level, rule.category, rule.reason);
-            }
-        }
-    }
-
-    /// Matches SQL on a line, or a segment of it, in a line reading. Without a `;`, `TRUNCATE`
-    /// counts only before `TABLE`, as it is also an everyday English verb.
-    fn match_line_sql(&self, line: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
-        let terminated = line.contains(';');
-        let mut from = 0usize;
-        while let Some(found) = self.sql_regex.find(Input::new(line).range(from..)) {
-            let mut words = line
-                .get(found.range())
-                .unwrap_or_default()
-                .split_whitespace();
-            let prose = !terminated
-                && words
-                    .next()
-                    .is_some_and(|verb| verb.eq_ignore_ascii_case("truncate"))
-                && !words
-                    .next()
-                    .is_some_and(|word| word.eq_ignore_ascii_case("table"));
-            // A match that is skipped may overlap the start of another statement.
-            from = if prose {
-                found.start() + 1
-            } else {
-                found.end()
-            };
-            if !prose && let Some(rule) = SQL_RISK_RULES.get(found.pattern().as_usize()) {
                 push_finding(findings, highest, rule.level, rule.category, rule.reason);
             }
         }
@@ -682,12 +653,7 @@ impl RiskClassifier {
             });
         if !is_git_metadata_cmd {
             if let Some(segment) = raw_segment {
-                // A segment of a line reading may be prose, like the line.
-                if budget.extra {
-                    self.match_line_sql(segment, findings, highest);
-                } else {
-                    self.match_sql(segment, findings, highest);
-                }
+                self.match_sql(segment, findings, highest);
             }
             for tok in cmd_tokens {
                 self.match_sql(tok.text.as_ref(), findings, highest);

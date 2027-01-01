@@ -582,7 +582,6 @@ mod tests {
             ("# don't\ncat disk.img ->/dev/sda", "Line 2: "),
             ("# don't\nLC_ALL=C sort key ->.env", "Line 2: "),
             ("# don't\nX=>.env", "Line 2: "),
-            ("git log # don't\necho DROP TABLE users | psql", "Line 2: "),
             (
                 "git log # don't\ndb <<SQL\ndrop table users;\nSQL",
                 "Line 3: ",
@@ -596,7 +595,10 @@ mod tests {
                 "git log # don't\ndb DELETE FROM users && echo ok",
                 "Line 2: ",
             ),
-            ("git log # don't\npsql -c \"TRUNCATE users\"", "Line 2: "),
+            (
+                "git log # don't\nmysql -e\"TRUNCATE users\" mydb",
+                "Line 2: ",
+            ),
             // Text that looks like a command is rated as one.
             (
                 "gh workflow run \\\n  .github/workflows/deploy-production.yml",
@@ -684,7 +686,6 @@ mod tests {
             after_expansions.as_str(),
             long.as_str(),
             "curl -d '{\n  \"deploy\": \"production\"\n}' https://example.com",
-            "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
             arrows.as_str(),
         ] {
             let verdict = classifier.classify_command(command);
