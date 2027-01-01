@@ -141,6 +141,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         panels: Default::default(),
         forget_age: Default::default(),
         reduced_motion: None,
+        check_updates: None,
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,
@@ -745,4 +746,58 @@ fn post_drop_click_suppression_window_and_center_drop_band_invariants() {
     assert!(!is_in_center_drop_band(176.0, 100.0, 100.0));
     assert!(!is_in_center_drop_band(f32::NAN, 100.0, 100.0));
     assert!(!is_in_center_drop_band(150.0, 100.0, 0.0));
+}
+
+#[test]
+fn update_notice_reads_releases_strictly_and_stays_quiet_when_off() {
+    use termoth_app::updates::{
+        CheckFailed, Notice, Release, Tag, Updates, parse_bundle_build, parse_tag, read_latest,
+    };
+
+    for tag in [
+        "1.2",
+        "v01.2.3",
+        "v1.2.3/../x",
+        "v1.2.3+meta",
+        "V1.2.3",
+        " 1.2.3",
+    ] {
+        assert_eq!(parse_tag(tag), Tag::Unreadable, "{tag}");
+    }
+    assert_eq!(parse_tag("v9.0.0-rc.1"), Tag::Prerelease);
+    let pre = br#"{"tag_name":"v9.0.0","prerelease":true}"#;
+    assert_eq!(read_latest(200, pre), Ok(None));
+    assert_eq!(read_latest(404, b""), Ok(None));
+    assert_eq!(read_latest(403, b""), Err(CheckFailed));
+
+    let body = br#"{"tag_name":"v0.2.0","html_url":"https://example.invalid/"}"#;
+    let latest: Option<Release> = read_latest(200, body).unwrap_or_default();
+    let newer = latest.filter(|release| release.is_newer_than("0.1.9"));
+    assert_eq!(
+        newer.map(|release| release.page_url()).as_deref(),
+        Some("https://github.com/mussitech/termoth/releases/tag/v0.2.0")
+    );
+    assert!(latest.is_some_and(|release| {
+        release.is_newer_than("0.2.0-rc.1")
+            && !release.is_newer_than("0.2.0")
+            && !release.is_newer_than("0.10.0")
+    }));
+
+    // Switched off, only the person's own check sends a request.
+    let mut updates = Updates::default();
+    assert!(!updates.begin(false, false));
+    assert!(updates.begin(false, true));
+    updates.finish(Ok(latest), "0.1.0", false);
+    assert_eq!(updates.notice(), latest.map(Notice::Update));
+
+    // A newer build installed over the app wins over a release.
+    updates.installed_newer = true;
+    assert_eq!(updates.notice(), Some(Notice::Restart));
+    let plist = |built: u64| {
+        parse_bundle_build(&format!(
+            "<key>CFBundleShortVersionString</key><string>0.1.0</string>\
+             <key>TermothBuildTime</key><string>{built}</string>"
+        ))
+    };
+    assert!(plist(2) > plist(1));
 }

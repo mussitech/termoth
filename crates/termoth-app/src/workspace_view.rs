@@ -34,6 +34,9 @@ use termoth_ui::{
     smart_session_title,
 };
 
+mod update_flow;
+
+use self::update_flow::UpdateFlow;
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -120,7 +123,7 @@ use crate::runtime::{
     TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    LatestLayout, PersistedUiState, SavedMotion, StatePersistError, UiStateSaver,
+    LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
     default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
 
@@ -536,7 +539,9 @@ pub struct WorkspaceView {
     persisted_hydrated: bool,
     panels: PanelResize,
     forget_age: SavedForgetAge,
-    reduced_motion: SavedMotion,
+    reduced_motion: SavedSwitch,
+    check_updates: SavedSwitch,
+    update: UpdateFlow,
     settings_scroll: ScrollHandle,
     /// Deny reason set aside by About, as `(ask id, draft)`, for the next time the hub opens.
     parked_deny_reason: Option<(String, String)>,
@@ -643,6 +648,7 @@ impl WorkspaceView {
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_focus(window, cx);
+                this.check_installed_build(cx);
             } else {
                 this.end_panel_drag(window, cx);
             }
@@ -855,7 +861,9 @@ impl WorkspaceView {
             ui_state_saver,
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
-            reduced_motion: SavedMotion::new(persisted_ui.reduced_motion),
+            reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
+            check_updates: SavedSwitch::new(persisted_ui.check_updates),
+            update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             parked_deny_reason: None,
             persisted_ui,
@@ -911,6 +919,7 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
+        snapshot.check_updates = self.check_updates.choice;
         Some(snapshot)
     }
 
@@ -1140,6 +1149,7 @@ impl WorkspaceView {
             || self.control_plane.inspector_open
             || self.daemon_restart_dialog.is_some()
             || self.peer_forget.dialog.is_some()
+            || self.update.dialog_open()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1168,6 +1178,7 @@ impl WorkspaceView {
         self.palette.close();
         self.daemon_restart_dialog = None;
         self.peer_forget.dialog = None;
+        self.update.close_dialog();
         self.monitor_modal_open = false;
         self.inline_rename = None;
         self.blur_agent_composer();
@@ -3460,6 +3471,7 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
+        mine.check_updates = self.check_updates.choice;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3474,6 +3486,7 @@ impl WorkspaceView {
         self.persisted_ui.reduced_motion =
             self.reduced_motion.load(self.persisted_ui.reduced_motion);
         apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
+        self.persisted_ui.check_updates = self.check_updates.load(self.persisted_ui.check_updates);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -3603,6 +3616,7 @@ impl WorkspaceView {
                     || self.context_menu.is_some()
                     || self.daemon_restart_dialog.is_some()
                     || self.peer_forget.dialog.is_some()
+                    || self.update.dialog_open()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -5705,7 +5719,9 @@ impl WorkspaceView {
             return;
         }
 
-        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
+        if self.handle_app_restart_key(key, event.is_held, window, cx)
+            || self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx)
+        {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -6690,6 +6706,7 @@ impl WorkspaceView {
             highest_ask_priority: self.control_plane.highest_priority(),
             asks_hub_open: self.control_plane.asks_hub.open,
             settings_open: self.control_plane.settings_open,
+            update: self.update.updates.notice(),
         }
     }
 
@@ -6995,7 +7012,9 @@ impl WorkspaceView {
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
             report_scroll: self.peer_report_scroll.clone(),
-            dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
+            dialog_open: self.daemon_restart_dialog.is_some()
+                || self.peer_forget.dialog.is_some()
+                || self.update.dialog_open(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
@@ -7076,6 +7095,14 @@ impl WorkspaceView {
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             forget_age: self.forget_age.age,
+            check_updates: self.update_checks_enabled(),
+            update_line: self
+                .update
+                .updates
+                .status_line(self.update_checks_enabled())
+                .into(),
+            update_found: self.update.updates.notice().is_some(),
+            update_checking: self.update.updates.is_checking(),
             scroll: self.settings_scroll.clone(),
             hook_events,
         }
@@ -7214,7 +7241,9 @@ impl WorkspaceView {
             },
             daemon_restart_offered: self.daemon_build.offers_restart(),
             resumed_behind: self.resumed_behind.is_some(),
-            dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
+            dialog_open: self.daemon_restart_dialog.is_some()
+                || self.peer_forget.dialog.is_some()
+                || self.update.dialog_open(),
             error_notice: self
                 .daemon_notice
                 .as_ref()
@@ -8011,6 +8040,15 @@ impl Render for WorkspaceView {
                 Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.toggle_settings(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_update: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_update_notice(window, cx);
                         cx.notify();
                     });
                 })
@@ -9266,6 +9304,24 @@ impl Render for WorkspaceView {
                     })
                 },
                 on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
+                on_toggle_update_checks: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_update_checks(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_check_updates: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.check_for_updates(true, cx);
+                            cx.notify();
+                        });
+                    })
+                },
             };
             root = root.child(render_settings_sheet(
                 &theme,
@@ -9381,6 +9437,8 @@ impl Render for WorkspaceView {
                 choice,
             ));
         }
+
+        root = root.children(self.render_app_restart(&theme, view.clone()));
 
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {

@@ -189,6 +189,13 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub reduced_motion: Option<bool>,
+    /// The "Check for updates" switch as the person set it; absent means on.
+    #[serde(
+        default,
+        deserialize_with = "bool_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub check_updates: Option<bool>,
 }
 
 /// A value that is not a boolean counts as never chosen instead of failing the file.
@@ -196,14 +203,14 @@ fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<boo
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
-/// The Reduced Motion choice of one window. While `None` the theme's own value stands.
+/// A saved on/off choice of one window. While `None` the default stands.
 #[derive(Debug, Default)]
-pub struct SavedMotion {
+pub struct SavedSwitch {
     pub choice: Option<bool>,
     keep_over_load: bool,
 }
 
-impl SavedMotion {
+impl SavedSwitch {
     #[must_use]
     pub fn new(choice: Option<bool>) -> Self {
         Self {
@@ -242,6 +249,7 @@ impl Default for PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            check_updates: None,
         }
     }
 }
@@ -317,6 +325,7 @@ impl PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            check_updates: None,
         }
     }
 

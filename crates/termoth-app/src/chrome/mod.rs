@@ -22,6 +22,7 @@ pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;
 pub mod titlebar;
+pub mod update_pill;
 
 use std::cmp::Reverse;
 use std::fmt;

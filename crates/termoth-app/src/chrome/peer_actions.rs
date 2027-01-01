@@ -262,6 +262,7 @@ impl ForgetPlan {
             ),
             confirm: confirm.into(),
             confirm_enabled: true,
+            destructive: true,
         }
     }
 
@@ -531,6 +532,7 @@ impl ForgetDialog {
             after: None,
             confirm: "Forget".into(),
             confirm_enabled: false,
+            destructive: true,
         }
     }
 }

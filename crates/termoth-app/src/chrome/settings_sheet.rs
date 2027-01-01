@@ -13,7 +13,7 @@ use crate::chrome::about::render_about_tab;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::peer_actions::ForgetAge;
-use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
+use crate::chrome::scroll_hint::scroll_fade;
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
@@ -76,6 +76,13 @@ pub struct SettingsSheetModel {
     pub hook_cmd_copied: bool,
     /// The saved age the list starts forgetting closed sessions at.
     pub forget_age: ForgetAge,
+    /// The "Check for updates" switch.
+    pub check_updates: bool,
+    /// What About says about newer versions.
+    pub update_line: SharedString,
+    /// A newer version is known.
+    pub update_found: bool,
+    pub update_checking: bool,
     pub hook_events: Vec<SettingsHookEventItem>,
     /// Scroll position of the open tab.
     pub scroll: ScrollHandle,
@@ -95,6 +102,8 @@ pub struct SettingsSheetActions {
     pub on_open_inspector: UiAction,
     pub on_copy_details: UiAction,
     pub on_open_link: UiCallback<&'static str>,
+    pub on_toggle_update_checks: UiAction,
+    pub on_check_updates: UiAction,
 }
 
 impl fmt::Debug for SettingsSheetActions {
@@ -300,26 +309,16 @@ pub fn render_settings_sheet(
         520.0
     };
 
-    let shown_hint = scroll_hint(&model.scroll);
-    let hint = shown_hint.map(|hint| {
-        let (text, color) = match hint {
-            ScrollHint::Below => ("More below, scroll to read", theme.colors.cursor),
-            ScrollHint::Above => ("More above", theme.colors.apagado),
-        };
-        let (cap_font, cap_size, cap_lh) = caption_font(theme);
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(theme.geometry.spacing_md)
-            .py(px(4.0))
-            .border_t_1()
-            .border_color(chrome_hairline(theme))
-            .font(cap_font)
-            .text_size(cap_size)
-            .line_height(cap_lh)
-            .text_color(color)
-            .child(text)
-    });
+    // Painted over the body after it is laid out, so a tab switch shows it in the same frame.
+    let body = div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .child(body)
+        .child(scroll_fade(&model.scroll, theme.colors.grafite));
 
     let modal_card = div()
         .id("termoth-settings-sheet-card")
@@ -343,9 +342,7 @@ pub fn render_settings_sheet(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body)
-        .children(hint)
-        .child(watch_scroll_hint(&model.scroll, shown_hint));
+        .child(body);
 
     let modal_card: AnyElement = if theme.source.reduced_motion || !model.animate_enter {
         modal_card.into_any_element()
@@ -597,7 +594,7 @@ fn render_general_tab(
             )),
             settings_row(theme, "Shell Integration", None).child(env_value(
                 "settings-shell-integration",
-                "Follows prompts, commands and the current folder (OSC 133 and OSC 7)",
+                "Follows prompts, commands and the current folder (OSC\u{a0}133 and OSC\u{a0}7)",
             )),
             settings_row(theme, "Clean Agent Env", None).child(env_value(
                 "settings-agent-env",
@@ -624,6 +621,21 @@ fn render_general_tab(
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         on_toggle_motion(window, cx);
+    });
+
+    let on_toggle_updates = Rc::clone(&actions.on_toggle_update_checks);
+    let updates_toggle = row_button(
+        theme,
+        "settings-toggle-updates",
+        if model.check_updates { "On" } else { "Off" },
+        model.check_updates,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        on_toggle_updates(window, cx);
     });
 
     let age_track = ForgetAge::ALL.into_iter().enumerate().fold(
@@ -656,6 +668,17 @@ fn render_general_tab(
                 )),
             )
             .child(motion_toggle),
+            settings_row(
+                theme,
+                "Check for updates",
+                Some((
+                    "Asks GitHub for the latest release after launch and every 6 hours. \
+                     Nothing is downloaded."
+                        .into(),
+                    theme.colors.apagado,
+                )),
+            )
+            .child(updates_toggle),
             settings_row(
                 theme,
                 "Forget Closed Sessions",
