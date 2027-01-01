@@ -1,4 +1,5 @@
 mod agent_bar;
+mod deny_field;
 mod dismiss;
 mod local_files;
 mod quota;
@@ -45,6 +46,7 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
+use self::deny_field::{DenyField, HubShortcut};
 use self::resume::ResumeState;
 use self::update_flow::UpdateFlow;
 use crate::agent_panes::{PaneBar, pane_bar};
@@ -200,19 +202,25 @@ enum JumpTrigger {
 struct EnterRepeatGuard {
     /// The last press it counts from; `None` when it is off.
     last_press: Option<Instant>,
-    /// It counts `Space`, not `Enter`.
-    space: bool,
+    /// The key it counts.
+    key: &'static str,
 }
 
 impl EnterRepeatGuard {
     fn arm(&mut self, now: Instant) {
         self.last_press = Some(now);
-        self.space = false;
+        self.key = "enter";
     }
 
     fn arm_space(&mut self, now: Instant) {
         self.last_press = Some(now);
-        self.space = true;
+        self.key = "space";
+    }
+
+    /// So that a held `Escape` closes only what it closed first.
+    fn arm_escape(&mut self, now: Instant) {
+        self.last_press = Some(now);
+        self.key = "escape";
     }
 
     fn disarm(&mut self) {
@@ -224,11 +232,25 @@ impl EnterRepeatGuard {
         let Some(last) = self.last_press else {
             return false;
         };
-        let armed = if self.space { "space" } else { "enter" };
-        let repeat = key == armed
+        let repeat = key == self.key
             && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
         self.last_press = repeat.then_some(now);
         repeat
+    }
+}
+
+/// A deny reason set aside while the asks list is closed. Its text is never logged.
+struct ParkedDenyReason {
+    ask_id: String,
+    payload_sha256: Option<[u8; 32]>,
+    draft: String,
+}
+
+impl std::fmt::Debug for ParkedDenyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParkedDenyReason")
+            .field("draft_len", &self.draft.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -575,7 +597,7 @@ pub struct WorkspaceView {
     /// Hash of the raw pane titles behind the inspector's pane labels.
     hook_labels_key: u64,
     asks_hub_generation: u64,
-    asks_hub_deny_reason_editing: Option<String>,
+    asks_hub_deny: DenyField,
     asks_hub_scroll_handle: ScrollHandle,
     asks_hub_action_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
@@ -652,8 +674,8 @@ pub struct WorkspaceView {
     reduced_motion: SavedSwitch,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
-    /// Deny reason set aside by About, as `(ask id, draft)`, for the next time the hub opens.
-    parked_deny_reason: Option<(String, String)>,
+    /// Deny reason set aside when the asks list closed, for the next time it opens.
+    parked_deny_reason: Option<ParkedDenyReason>,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -941,7 +963,7 @@ impl WorkspaceView {
             hook_inspector: HookInspectorState::default(),
             hook_labels_key: 0,
             asks_hub_generation: 0,
-            asks_hub_deny_reason_editing: None,
+            asks_hub_deny: DenyField::default(),
             asks_hub_scroll_handle: ScrollHandle::default(),
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
@@ -1339,7 +1361,9 @@ impl WorkspaceView {
             self.clear_all_canvas_searches(cx);
             self.find_bar.close();
         }
+        self.question_dismiss.close_dialog();
         if self.control_plane.asks_hub.open {
+            self.park_deny_reason();
             self.control_plane.close_asks_hub();
             self.cancel_asks_hub_deny_reason_editing();
             if !self.is_approval_surface_visible() {
@@ -2620,13 +2644,47 @@ impl WorkspaceView {
             })
     }
 
+    /// Closes the deny field for anything but the person ending it.
     fn cancel_asks_hub_deny_reason_editing(&mut self) {
-        self.asks_hub_deny_reason_editing = None;
+        self.asks_hub_deny.close();
         self.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
+    fn end_asks_hub_deny_reason_editing(&mut self) {
+        self.asks_hub_deny.end();
+        self.control_plane.asks_hub.clear_deny_reason_draft();
+    }
+
+    fn payload_of(&self, ask_id: &str) -> Option<[u8; 32]> {
+        self.control_plane
+            .pending_asks
+            .iter()
+            .find(|ask| ask.ask_id == ask_id)
+            .and_then(|ask| ask.payload_sha256)
+    }
+
+    /// Keeps the text while its approval is still there, for the next opening of the list.
+    fn park_deny_reason(&mut self) {
+        if let Some(ask_id) = self.sync_asks_hub_deny_reason_editing() {
+            self.parked_deny_reason = Some(ParkedDenyReason {
+                payload_sha256: self.payload_of(&ask_id),
+                draft: self.control_plane.asks_hub.deny_reason_draft.clone(),
+                ask_id,
+            });
+        }
+    }
+
+    /// A click on an ask. On another one it closes the field, and the shortcuts then wait for
+    /// one more act.
+    fn act_on_ask(&mut self, ask_id: &str) {
+        match self.asks_hub_deny.editing() {
+            Some(editing) if editing != ask_id => self.cancel_asks_hub_deny_reason_editing(),
+            _ => self.asks_hub_deny.act(),
+        }
+    }
+
     fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
-        let editing_id = self.asks_hub_deny_reason_editing.as_deref()?;
+        let editing_id = self.asks_hub_deny.editing()?;
         let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
             == Some(editing_id)
             && self.ask_is_actionable(editing_id);
@@ -2643,12 +2701,24 @@ impl WorkspaceView {
         self.control_plane.open_asks_hub();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
         self.cancel_asks_hub_deny_reason_editing();
-        if let Some((ask_id, draft)) = self.parked_deny_reason.take()
-            && self.ask_is_actionable(&ask_id)
-            && self.control_plane.select_ask(&ask_id)
-        {
-            self.control_plane.asks_hub.set_deny_reason_draft(&draft);
-            self.asks_hub_deny_reason_editing = Some(ask_id);
+        let mut lost = false;
+        if let Some(parked) = self.parked_deny_reason.take() {
+            // Another daemon numbers its approvals again: the command must be the same too.
+            if self.payload_of(&parked.ask_id) == parked.payload_sha256
+                && self.ask_is_actionable(&parked.ask_id)
+                && self.control_plane.select_ask(&parked.ask_id)
+            {
+                self.control_plane
+                    .asks_hub
+                    .set_deny_reason_draft(&parked.draft);
+                self.asks_hub_deny.open(parked.ask_id);
+            } else {
+                lost = true;
+            }
+        }
+        if self.asks_hub_deny.editing().is_none() {
+            // Opening the list is a new act, unless the text it should show is gone.
+            self.asks_hub_deny.hold_keys(lost);
         }
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
@@ -2660,6 +2730,7 @@ impl WorkspaceView {
     }
 
     fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.park_deny_reason();
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
         if !self.is_approval_surface_visible() {
@@ -2701,10 +2772,6 @@ impl WorkspaceView {
     pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Settings closes what is open: a rename is committed, a deny reason is set aside.
         self.dismiss_inline_rename_if_active(window, cx);
-        if let Some(ask_id) = self.sync_asks_hub_deny_reason_editing() {
-            let draft = self.control_plane.asks_hub.deny_reason_draft.clone();
-            self.parked_deny_reason = Some((ask_id, draft));
-        }
         self.open_settings(SettingsSection::About, window, cx);
         cx.notify();
     }
@@ -2790,14 +2857,17 @@ impl WorkspaceView {
             return;
         }
         // Only preserve the deny-reason draft when actively editing the exact target ask.
-        if self.asks_hub_deny_reason_editing.as_deref() != Some(ask_id) {
+        if self.asks_hub_deny.editing() != Some(ask_id) {
             self.cancel_asks_hub_deny_reason_editing();
         }
         let _ = self.control_plane.select_ask(ask_id);
         let Some(req) = self.control_plane.begin_resolution(ask_id, decision) else {
             return;
         };
-        self.asks_hub_deny_reason_editing = None;
+        // Sent from its own field.
+        if self.asks_hub_deny.editing().is_some() {
+            self.asks_hub_deny.end();
+        }
         let reason = match req.decision {
             ApprovalDecision::Approve => None,
             ApprovalDecision::Deny => req.reason.and_then(|raw| {
@@ -2835,6 +2905,7 @@ impl WorkspaceView {
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
+        self.park_deny_reason();
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
@@ -3575,6 +3646,9 @@ impl WorkspaceView {
             }
             _ => return true,
         };
+        if key == "escape" && matches!(open, Confirmation::ForgetPeers) {
+            self.enter_repeat_guard.arm_escape(Instant::now());
+        }
         match (open, confirm) {
             (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
             (Confirmation::AppRestart, false) => self.cancel_app_restart(window, cx),
@@ -6415,7 +6489,7 @@ impl WorkspaceView {
 
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.control_plane.asks_hub.open {
-            if self.asks_hub_deny_reason_editing.is_some() {
+            if self.asks_hub_deny.editing().is_some() {
                 let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing() else {
                     // Target ask disappeared, changed, or became non-actionable while editing:
                     // cancel editing + clear draft and swallow this keystroke so text input never
@@ -6428,7 +6502,7 @@ impl WorkspaceView {
                 };
                 match key {
                     "escape" => {
-                        self.cancel_asks_hub_deny_reason_editing();
+                        self.end_asks_hub_deny_reason_editing();
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -6501,26 +6575,27 @@ impl WorkspaceView {
                 return;
             }
             match key {
-                "up" => {
-                    self.control_plane.select_prev_ask();
-                    self.scroll_asks_hub_to_selected();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    self.control_plane.select_next_ask();
+                "up" | "down" => {
+                    if !event.is_held {
+                        self.asks_hub_deny.act();
+                    }
+                    if key == "up" {
+                        self.control_plane.select_prev_ask();
+                    } else {
+                        self.control_plane.select_next_ask();
+                    }
                     self.scroll_asks_hub_to_selected();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "enter" => {
-                    if let Some(pane_id) = self
-                        .control_plane
-                        .selected_ask()
-                        .and_then(|ask| ask.pane_id)
-                        .filter(|pid| self.workspace.contains_pane(*pid))
+                    if self.asks_hub_deny.shortcut(key) == Some(HubShortcut::Jump)
+                        && let Some(pane_id) = self
+                            .control_plane
+                            .selected_ask()
+                            .and_then(|ask| ask.pane_id)
+                            .filter(|pid| self.workspace.contains_pane(*pid))
                     {
                         self.jump_to_pane(pane_id, JumpTrigger::Enter, window, cx);
                         cx.notify();
@@ -6535,56 +6610,27 @@ impl WorkspaceView {
                         && !mods.platform
                         && !mods.alt
                         && !mods.shift
+                        && let Some(shortcut) =
+                            self.asks_hub_deny.shortcut(&key.to_ascii_lowercase())
                     {
-                        match key.to_ascii_lowercase().as_str() {
-                            "s" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                        let selected = self.control_plane.selected_ask().map(|a| a.ask_id.clone());
+                        match (shortcut, selected) {
+                            (HubShortcut::Approve, Some(ask_id)) => {
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
                             }
-                            "v" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.control_plane.toggle_inspect_ask(&ask_id);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                            (HubShortcut::Deny, Some(ask_id)) => {
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                             }
-                            "n" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                            (HubShortcut::Inspect, Some(ask_id)) => {
+                                self.control_plane.toggle_inspect_ask(&ask_id);
                             }
-                            "x" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.ask_dismiss_questions(Some(&ask_id));
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                            (HubShortcut::Dismiss, Some(ask_id)) => {
+                                self.ask_dismiss_questions(Some(&ask_id));
                             }
-                            "o" => {
-                                self.ask_dismiss_questions(None);
-                                cx.notify();
-                                cx.stop_propagation();
-                                return;
-                            }
+                            (HubShortcut::DismissOld, _) => self.ask_dismiss_questions(None),
                             _ => {}
                         }
+                        cx.notify();
                     }
                     if !ks.is_modifier_key() {
                         cx.stop_propagation();
@@ -7374,12 +7420,9 @@ impl WorkspaceView {
 
         let feedback = self.build_asks_hub_feedback();
 
-        let deny_reason_editing =
-            self.asks_hub_deny_reason_editing
-                .as_deref()
-                .is_some_and(|editing_id| {
-                    selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
-                });
+        let deny_reason_editing = self.asks_hub_deny.editing().is_some_and(|editing_id| {
+            selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
+        });
         let deny_reason_draft = if deny_reason_editing {
             SharedString::from(self.sanitize_control_plane_text(
                 &self.control_plane.asks_hub.deny_reason_draft,
@@ -7397,6 +7440,7 @@ impl WorkspaceView {
             feedback,
             deny_reason_editing,
             deny_reason_draft,
+            keys_held: self.asks_hub_deny.keys_held(),
             dismiss: self.dismiss_view(),
         }
     }
@@ -9796,11 +9840,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
-                                != Some(ask_id.as_str())
-                            {
-                                this.cancel_asks_hub_deny_reason_editing();
-                            }
+                            this.act_on_ask(&ask_id);
                             if this.control_plane.select_ask(&ask_id) {
                                 cx.notify();
                             }
@@ -9829,11 +9869,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
-                                != Some(ask_id.as_str())
-                            {
-                                this.cancel_asks_hub_deny_reason_editing();
-                            }
+                            this.act_on_ask(&ask_id);
                             this.control_plane.toggle_inspect_ask(&ask_id);
                             cx.notify();
                         });
@@ -9855,12 +9891,10 @@ impl Render for WorkspaceView {
                             if this.control_plane.select_ask(&ask_id)
                                 && this.ask_is_actionable(&ask_id)
                             {
-                                if this.asks_hub_deny_reason_editing.as_deref()
-                                    != Some(ask_id.as_str())
-                                {
+                                if this.asks_hub_deny.editing() != Some(ask_id.as_str()) {
                                     this.control_plane.asks_hub.clear_deny_reason_draft();
                                 }
-                                this.asks_hub_deny_reason_editing = Some(ask_id);
+                                this.asks_hub_deny.open(ask_id);
                                 cx.notify();
                             }
                         });
@@ -9870,7 +9904,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.cancel_asks_hub_deny_reason_editing();
+                            this.end_asks_hub_deny_reason_editing();
                             cx.notify();
                         });
                     })

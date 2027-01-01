@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use termoth_daemon::MTHOP_DISMISS_UNCONFIRMED;
 use termoth_protocol::{
     MthopDismissOutcome, MthopDismissRefusal, MthopDismissRequest, PendingAskSource,
     PendingAskSummary,
@@ -20,11 +21,44 @@ const DISMISS_DIALOG_ID: &str = "dismiss-questions";
 /// The ages the action for old questions offers, in the order shown.
 const AGES: [ForgetAge; 3] = [ForgetAge::Day, ForgetAge::Week, ForgetAge::Month];
 
-/// A question as the person saw it. `name` is already sanitised.
+/// How much of a question tells it from another of the same two.
+const EXCERPT_CHARS: usize = 90;
+
+/// A question as the person saw it. Every text is already sanitised.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DismissTarget {
+    /// Who asks, or the whole title when it does not name two.
     pub name: String,
+    pub asked: Option<String>,
+    /// The start of the question, on one line.
+    pub excerpt: String,
     pub request: MthopDismissRequest,
+}
+
+impl DismissTarget {
+    #[must_use]
+    pub fn new(
+        ask: &PendingAskSummary,
+        name: String,
+        asked: Option<String>,
+        question: &str,
+    ) -> Self {
+        let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut excerpt: String = line.chars().take(EXCERPT_CHARS).collect();
+        if excerpt.len() < line.len() {
+            excerpt.push('…');
+        }
+        Self {
+            name,
+            asked,
+            excerpt,
+            request: MthopDismissRequest {
+                ask_id: ask.ask_id.clone(),
+                title: ask.title.clone(),
+                created_at_ms: ask.created_at_ms,
+            },
+        }
+    }
 }
 
 impl fmt::Debug for DismissTarget {
@@ -40,18 +74,11 @@ impl fmt::Debug for DismissTarget {
 #[must_use]
 pub fn dismiss_targets(
     asks: &[PendingAskSummary],
-    name: impl Fn(&PendingAskSummary) -> String,
+    target: impl Fn(&PendingAskSummary) -> DismissTarget,
 ) -> Vec<DismissTarget> {
     asks.iter()
         .filter(|ask| ask.source == PendingAskSource::MthopMessage)
-        .map(|ask| DismissTarget {
-            name: name(ask),
-            request: MthopDismissRequest {
-                ask_id: ask.ask_id.clone(),
-                title: ask.title.clone(),
-                created_at_ms: ask.created_at_ms,
-            },
-        })
+        .map(target)
         .collect()
 }
 
@@ -185,6 +212,8 @@ impl DismissDialog {
                 format!("Dismiss {total}"),
             )
         };
+        // One question is told from another of the same two by what it says.
+        let one = self.age.is_none();
         let names = picked
             .into_iter()
             .map(|target| ListedName {
@@ -196,6 +225,8 @@ impl DismissDialog {
                     }
                 }),
                 name: target.name.into(),
+                asked: target.asked.map(|asked| ("asks".into(), asked.into())),
+                quote: (one && !target.excerpt.is_empty()).then(|| target.excerpt.into()),
             })
             .collect();
         ConfirmationText {
@@ -253,6 +284,8 @@ pub fn dismiss_report(
     let mut closed = Vec::new();
     let mut notes = BTreeMap::new();
     let mut unconfirmed = false;
+    // Rows that no longer exist take their note with them, so the summary counts the reasons.
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     for target in sent {
         let id = &target.request.ask_id;
         let outcome = run
@@ -274,7 +307,10 @@ pub fn dismiss_report(
                 };
                 (false, why.to_owned())
             }
-            Some(MthopDismissOutcome::Failed(raw)) => (true, reason(raw)),
+            // The bus was read again unless it says so: what is still open there was not closed.
+            Some(MthopDismissOutcome::Failed(raw)) => {
+                (raw == MTHOP_DISMISS_UNCONFIRMED, reason(raw))
+            }
             None => stopped
                 .clone()
                 .unwrap_or_else(|| (true, "the daemon gave no answer".to_owned())),
@@ -286,6 +322,7 @@ pub fn dismiss_report(
             "Not dismissed"
         };
         notes.insert(id.clone(), format!("{not}: {why}"));
+        *reasons.entry(why).or_default() += 1;
     }
     let done = match closed.len() {
         1 => "Dismissed 1 question".to_owned(),
@@ -303,8 +340,13 @@ pub fn dismiss_report(
         let line = match (&stopped, closed.is_empty()) {
             (Some((false, why)), true) => format!("Nothing was dismissed: {why}"),
             (Some((true, _)), true) => "Result unknown: check the list".to_owned(),
-            (None, true) if !unconfirmed => "Nothing was dismissed: each row says why".to_owned(),
-            (None, true) => "Nothing confirmed as dismissed: each row says why".to_owned(),
+            (None, true) if !unconfirmed => {
+                format!("Nothing was dismissed: {}", counted(&reasons, left))
+            }
+            (None, true) => format!(
+                "Nothing confirmed as dismissed: {}",
+                counted(&reasons, left)
+            ),
             (_, false) if unconfirmed => format!("{done}, {left} not confirmed"),
             (_, false) => format!("{done}, {left} not dismissed"),
         };
@@ -316,6 +358,18 @@ pub fn dismiss_report(
         kind,
         line,
     }
+}
+
+/// The reasons of `left` questions, each with how many when there is more than one.
+fn counted(reasons: &BTreeMap<String, usize>, left: usize) -> String {
+    if left == 1 {
+        return reasons.keys().cloned().collect();
+    }
+    let each: Vec<String> = reasons
+        .iter()
+        .map(|(why, count)| format!("{why} ({count})"))
+        .collect();
+    each.join(", ")
 }
 
 #[cfg(test)]
@@ -350,7 +404,9 @@ mod tests {
             ask("decision", DecisionFile, 90),
             ask("system", SystemAlert, 90),
         ];
-        let targets = dismiss_targets(&asks, |ask| ask.ask_id.clone());
+        let targets = dismiss_targets(&asks, |ask| {
+            DismissTarget::new(ask, ask.ask_id.clone(), None, "")
+        });
         let presses = PressGuard::new(Instant::now());
         let ids = |dialog: Option<DismissDialog>| -> Vec<String> {
             let picked = dialog.map(|dialog| dialog.picked()).unwrap_or_default();

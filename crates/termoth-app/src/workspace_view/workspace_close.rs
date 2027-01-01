@@ -374,6 +374,8 @@ impl WorkspaceView {
             title: "Close workspace?".into(),
             body: dialog.body.clone().into(),
             names: vec![ListedName {
+                asked: None,
+                quote: None,
                 name: self.sanitize(&project.name).into(),
                 note: None,
             }],

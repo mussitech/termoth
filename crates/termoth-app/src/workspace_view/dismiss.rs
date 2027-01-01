@@ -37,6 +37,13 @@ pub(super) struct QuestionDismiss {
     report_seen: bool,
 }
 
+impl QuestionDismiss {
+    /// Only one confirmation or sheet is open at a time.
+    pub(super) fn close_dialog(&mut self) {
+        self.dialog = None;
+    }
+}
+
 impl WorkspaceView {
     /// Asks, off the UI thread, whether questions can be dismissed.
     pub(super) fn check_dismiss_support(&mut self, cx: &mut Context<Self>) {
@@ -101,13 +108,13 @@ impl WorkspaceView {
             )
     }
 
-    fn question_name(&self, ask: &PendingAskSummary) -> String {
-        match agent_question_parties(ask, &self.control_plane.mthop_peers) {
-            Some((asker, asked)) => {
-                format!("{} asks {}", self.sanitize(asker), self.sanitize(asked))
-            }
-            None => self.sanitize(&ask.title),
-        }
+    /// A question as the confirmation shows it, cleaned.
+    fn question_target(&self, ask: &PendingAskSummary) -> DismissTarget {
+        let (name, asked) = match agent_question_parties(ask, &self.control_plane.mthop_peers) {
+            Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
+            None => (self.sanitize(&ask.title), None),
+        };
+        DismissTarget::new(ask, name, asked, &self.sanitize(&ask.detail))
     }
 
     /// Opens the confirmation about one question, or, without an id, about the old ones.
@@ -116,7 +123,7 @@ impl WorkspaceView {
             return;
         }
         let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
-            self.question_name(ask)
+            self.question_target(ask)
         });
         let presses = PressGuard::new(Instant::now());
         let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
@@ -125,7 +132,6 @@ impl WorkspaceView {
             None => DismissDialog::old(targets, now, opened_in, presses),
         };
         if dialog.is_some() {
-            self.cancel_asks_hub_deny_reason_editing();
             self.confirmation_scroll = ScrollHandle::new();
             self.question_dismiss.dialog = dialog;
         }
@@ -208,7 +214,10 @@ impl WorkspaceView {
         };
         let (focus, has_age) = (dialog.focus, dialog.age.is_some());
         let confirm = match key {
-            "escape" => false,
+            "escape" => {
+                self.enter_repeat_guard.arm_escape(Instant::now());
+                false
+            }
             "enter" | "space" if !held => {
                 // On the age they answer nothing.
                 if focus == DialogFocus::Age {

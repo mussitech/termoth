@@ -215,6 +215,10 @@ fn footer_legend_text(model: &AsksHubModel) -> String {
     if model.deny_reason_editing {
         return "↵ send deny · Esc cancel".to_owned();
     }
+    if model.keys_held {
+        return "The deny reason closed. Press ↑↓ or click an ask to use the keys · Esc close"
+            .to_owned();
+    }
     let mut keys = Vec::new();
     if !model.items.is_empty() {
         keys.push("↑↓ navigate");
@@ -306,6 +310,8 @@ pub struct AsksHubModel {
     pub feedback: Option<AsksHubFeedback>,
     pub deny_reason_editing: bool,
     pub deny_reason_draft: SharedString,
+    /// The deny field closed under the person, and the one-letter shortcuts wait.
+    pub keys_held: bool,
     pub dismiss: DismissView,
 }
 
@@ -1142,6 +1148,7 @@ fn dismiss_button(
         .text_color(theme.colors.texto)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .child(steady_press())
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             if event.click_count() <= 1 {
@@ -2113,6 +2120,7 @@ mod tests {
                 message: SharedString::from(secret),
             }),
             deny_reason_editing: true,
+            keys_held: false,
             deny_reason_draft: SharedString::from(secret),
             dismiss: DismissView::default(),
         };

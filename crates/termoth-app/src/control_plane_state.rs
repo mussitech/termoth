@@ -522,11 +522,48 @@ impl ControlPlaneState {
     /// Takes the questions the daemon reported closed, by id and time, off the list.
     pub fn drop_dismissed_questions(&mut self, closed: &[(String, u64)]) {
         self.dismissed_questions.extend(closed.iter().cloned());
+        while self.dismissed_questions.len() > MAX_PENDING_ASKS {
+            let oldest = self
+                .dismissed_questions
+                .iter()
+                .min_by_key(|(id, at)| (*at, id))
+                .cloned();
+            let Some(oldest) = oldest else { break };
+            self.dismissed_questions.remove(&oldest);
+        }
+        let next = self.question_nearest_a_leaving_selection();
         let mut asks = std::mem::take(&mut self.pending_asks);
         asks.retain(|ask| !self.is_dismissed_question(ask));
         self.pending_asks = asks;
         self.bump_generation();
         self.reconcile_selection_only();
+        if let Some(next) = next {
+            self.asks_hub.selected_ask_id = next;
+            self.collapse_inspect_off_selection();
+        }
+    }
+
+    /// `Some` when the selected ask is one that is leaving: the question nearest to it, or
+    /// nothing. Never an approval, which the approve key would then act on.
+    fn question_nearest_a_leaving_selection(&self) -> Option<Option<String>> {
+        let selected = self.asks_hub.selected_ask_id.as_deref()?;
+        let from = self
+            .pending_asks
+            .iter()
+            .position(|ask| ask.ask_id == selected)?;
+        if !self.is_dismissed_question(self.pending_asks.get(from)?) {
+            return None;
+        }
+        let nearest = self
+            .pending_asks
+            .iter()
+            .enumerate()
+            .filter(|(_, ask)| {
+                ask.source == PendingAskSource::MthopMessage && !self.is_dismissed_question(ask)
+            })
+            // The one after, when two are as near.
+            .min_by_key(|&(at, _)| (at.abs_diff(from), at < from));
+        Some(nearest.map(|(_, ask)| ask.ask_id.clone()))
     }
 
     /// Replaces the discovered `mthop` peer list from an authoritative daemon snapshot,
