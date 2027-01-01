@@ -161,15 +161,16 @@ Termoth ships a unified vector brand mark (`assets/icons/termoth-icon.svg`) and 
 
 The history of the agents' hook events, in its own panel rather than inside Settings.
 
-- **Opening:** command palette, `⌘⇧H` (`Ctrl+Alt+Shift+H` on Windows and Linux), or `Open Hook Inspector` in Settings → Hooks, which keeps its short summary. `Esc` closes and focus returns to where it was.
+- **Opening:** command palette, `⌘⇧H` (`Ctrl+Alt+Shift+H` on Windows and Linux), or `Open Hook Inspector` in Settings → Hooks, which keeps its short summary. Opening closes any other overlay; `Esc` closes the panel and focus goes to the surface under it.
 - **Surface:** opaque `grafite`, hairline border, overlay shadow, at most `1120px` wide, fixed height. No blur or gradient. A `140ms` entry, skipped with reduced motion.
-- **Columns:** time (UTC), agent, event, tool, pane, risk, decision, wait. In narrow windows risk, tool, pane and wait drop in that order. The row detail opens inline.
-- **Data not recorded:** risk is not part of the hook history and shows as `—`. The tool is read from the event summary only when it names a known tool. An event without text shows `Command not kept`.
+- **Columns:** time (UTC), agent, event, tool, pane, risk, decision, wait. In narrow windows risk, tool, pane and wait drop in that order. The row detail opens inline, no taller than the list, and scrolls.
+- **Data:** the daemon says the tool, the risk level and whether the stored text is the command or the agent's description. A description is labelled as one and never shown as the command. What the daemon does not say (events from before a daemon restart, or an older daemon) is `—` or `not known`, never guessed. An event without text shows `Command not kept`. Control and invisible characters in agent text are shown, never interpreted.
 - **Decision wording:** it is what Termoth recorded, not proof that the agent received it.
-- **Filters:** text, agent, event, decision and `Approvals only`. They work on the loaded rows (the newest 5,000); when the history is cut, the footer says that older approvals are not shown.
+- **Loading:** it opens on the latest events already held and says that the full history is loading. After that only new events are read.
+- **Filters:** text, agent, event, decision and `Approvals only`. They work on the loaded rows (the newest 5,000 approvals and 5,000 other events); the footer says when older events are left out, and whether approvals are among them.
 - **Sorting:** newest, oldest or longest wait.
-- **Keys:** typing filters; `Tab` / `Shift+Tab` move between the filters and the list; `Enter`, `Space` or the side arrows change the focused filter; `↑` `↓` `PageUp` `PageDown` `Home` `End` select; `Enter` opens the detail; `⌘Enter` / `Ctrl+Enter` goes to the pane.
-- **Go to pane:** disabled when the pane is gone. Pane numbers restart with the daemon, and the detail says so.
-- **Stability:** rows are virtualised; the selection follows its event; new rows move the list only when it is at the top with nothing selected or open.
-- **States:** loading, load failed, empty, no match, disconnected, cut history.
+- **Keys:** typing filters; `Tab` / `Shift+Tab` move between the filters and the list; `Enter`, `Space` or the side arrows change the focused filter; `↑` `↓` `PageUp` `PageDown` `Home` `End` select; `Enter` opens the detail; with it open, `Shift` plus those same keys scrolls it; `⌘Enter` / `Ctrl+Enter` goes to the selected row's pane. Keys never act on a row the filters hide.
+- **Go to pane:** disabled when the pane is gone, and for events not known to be from the current daemon run, because pane numbers restart with the daemon. With an older daemon the detail warns about it instead.
+- **Stability:** rows are virtualised; the selection follows its event; new or pruned rows move the list only when it is at the top with nothing selected or open, and otherwise the first visible row stays.
+- **States:** loading, loading the rest, load failed, empty, no match, disconnected, older daemon, cut history.
 

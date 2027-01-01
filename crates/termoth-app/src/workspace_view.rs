@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -15,10 +16,10 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, HookEventSummary, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    TerminalSize,
+    ApprovalDecision, ApprovalRequest, HookDetailKind, HookHistoryEntry, MAX_HOOK_EVENTS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -88,7 +89,7 @@ use crate::chrome::{
     ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
+    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HookHistoryUpdate,
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     is_ask_resolvable,
 };
@@ -359,6 +360,8 @@ pub struct WorkspaceView {
     hold_spawn_save: bool,
     control_plane: ControlPlaneState,
     hook_inspector: HookInspectorState,
+    /// Hash of the raw pane titles behind the inspector's pane labels.
+    hook_labels_key: u64,
     asks_hub_generation: u64,
     asks_hub_deny_reason_editing: Option<String>,
     asks_hub_scroll_handle: ScrollHandle,
@@ -647,6 +650,7 @@ impl WorkspaceView {
             hold_spawn_save: false,
             control_plane: ControlPlaneState::default(),
             hook_inspector: HookInspectorState::default(),
+            hook_labels_key: 0,
             asks_hub_generation: 0,
             asks_hub_deny_reason_editing: None,
             asks_hub_scroll_handle: ScrollHandle::default(),
@@ -757,6 +761,42 @@ impl WorkspaceView {
         match self.redactor.as_ref() {
             Some(redactor) => redactor.redact_and_sanitize(raw, false, MAX_PROTOCOL_TEXT_BYTES),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
+        }
+    }
+
+    /// Redacts the events of a hook history reply. Rows never change once stored, so only
+    /// ones not already held pay for it.
+    fn sanitize_hook_update(&self, update: &mut HookHistoryUpdate) {
+        let seen: HashMap<u64, &HookHistoryEntry> = match update {
+            HookHistoryUpdate::Full { .. } => self
+                .control_plane
+                .hook_events
+                .iter()
+                .map(|held| (held.event.hook_event_id, held))
+                .collect(),
+            HookHistoryUpdate::New { .. } => HashMap::new(),
+        };
+        for entry in update.events_mut() {
+            if let Some(known) = seen.get(&entry.event.hook_event_id)
+                && known.event.created_at_ms == entry.event.created_at_ms
+                && known.instance_id == entry.instance_id
+            {
+                entry.event = known.event.clone();
+                entry.tool.clone_from(&known.tool);
+                continue;
+            }
+            let ev = &mut entry.event;
+            ev.hook_name = self.sanitize_control_plane_text(&ev.hook_name, MAX_PROTOCOL_TAG_BYTES);
+            ev.agent_kind =
+                self.sanitize_control_plane_text(&ev.agent_kind, MAX_PROTOCOL_TAG_BYTES);
+            ev.detail = self.sanitize_control_plane_multiline(&ev.detail);
+            ev.outcome = ev
+                .outcome
+                .as_deref()
+                .map(|o| self.sanitize_control_plane_text(o, MAX_PROTOCOL_TAG_BYTES));
+            if let Some(tool) = entry.tool.as_mut() {
+                tool.0 = self.sanitize_control_plane_text(&tool.0, MAX_PROTOCOL_TAG_BYTES);
+            }
         }
     }
 
@@ -2299,12 +2339,12 @@ impl WorkspaceView {
         self.control_plane.inspector_open = true;
         self.hook_inspector
             .reset(!cx.global::<TermothTheme>().source.reduced_motion);
+        self.hook_labels_key = 0;
+        self.control_plane.open_hook_history();
         self.refresh_hook_inspector_rows();
         self.sync_control_plane_active();
-        // shortcut: refetches the whole history on every poll while the panel is open;
-        // page it once the protocol can list events after an id.
         self.daemon
-            .list_hook_events(Some(u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)));
+            .reload_hook_events(Some(u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)));
         self.sync_focus(window, cx);
     }
 
@@ -2314,6 +2354,7 @@ impl WorkspaceView {
             return;
         }
         self.control_plane.inspector_open = false;
+        self.control_plane.release_hook_history();
         self.daemon
             .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
     }
@@ -2324,37 +2365,64 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
-    /// Titles of the open panes that the loaded hook events name.
-    fn hook_pane_labels(&self) -> HashMap<PaneId, SharedString> {
-        let named: HashSet<PaneId> = self
-            .control_plane
-            .hook_events
+    /// Redacts the titles of the named panes again only when a raw title changed.
+    fn sync_hook_pane_labels(&mut self) {
+        if !self.control_plane.inspector_open {
+            return;
+        }
+        let open: Vec<PaneId> = self
+            .hook_inspector
+            .named_panes()
             .iter()
-            .filter_map(|event| event.pane_id)
-            .collect();
-        named
-            .into_iter()
+            .copied()
             .filter(|pane_id| self.workspace.contains_pane(*pane_id))
+            .collect();
+        let mut hasher = DefaultHasher::new();
+        for pane_id in &open {
+            let entry = self.panes.get(pane_id);
+            (
+                pane_id.0,
+                self.workspace.pane_custom_title(*pane_id),
+                entry.and_then(|e| e.title.as_deref()),
+                entry.and_then(|e| e.cwd.as_deref()),
+                // The fallback title comes from the project holding the pane.
+                self.workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(*pane_id)))
+                    .map(|p| &p.root_path),
+            )
+                .hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if key == self.hook_labels_key {
+            return;
+        }
+        self.hook_labels_key = key;
+        let labels = open
+            .into_iter()
             .map(|pane_id| {
                 (
                     pane_id,
                     SharedString::from(self.pane_display_title(pane_id)),
                 )
             })
-            .collect()
+            .collect();
+        self.hook_inspector.set_pane_labels(labels);
     }
 
     fn refresh_hook_inspector_rows(&mut self) {
         if self.control_plane.inspector_open {
-            let labels = self.hook_pane_labels();
-            self.hook_inspector
-                .set_events(&self.control_plane.hook_events, &labels);
+            self.hook_inspector.set_events(
+                &self.control_plane.hook_events,
+                self.control_plane.hook_instance,
+            );
+            self.sync_hook_pane_labels();
         }
     }
 
     fn apply_hook_inspector_filters(&mut self) {
-        let labels = self.hook_pane_labels();
-        self.hook_inspector.apply_filters(&labels);
+        self.hook_inspector.apply_filters();
     }
 
     fn clear_hook_inspector_filters(&mut self) {
@@ -2378,6 +2446,19 @@ impl WorkspaceView {
             "escape" => self.close_hook_inspector(window, cx),
             _ if is_hook_inspector_shortcut(mods, key) => self.close_hook_inspector(window, cx),
             "tab" => self.hook_inspector.focus_step(!mods.shift),
+            // With a row open, `Shift` reads its detail instead of moving the selection.
+            "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                if mods.shift && self.hook_inspector.has_open_detail() =>
+            {
+                self.hook_inspector.scroll_detail(match key {
+                    "up" => SelectionMove::Up(1),
+                    "down" => SelectionMove::Down(1),
+                    "pageup" => SelectionMove::Up(0),
+                    "pagedown" => SelectionMove::Down(0),
+                    "home" => SelectionMove::First,
+                    _ => SelectionMove::Last,
+                });
+            }
             "up" => self.hook_inspector.move_selection(SelectionMove::Up(1)),
             "down" => self.hook_inspector.move_selection(SelectionMove::Down(1)),
             // A step of zero is one page.
@@ -2387,7 +2468,7 @@ impl WorkspaceView {
             "end" => self.hook_inspector.move_selection(SelectionMove::Last),
             "enter" if event.is_held => {}
             "enter" if command => {
-                if let Some(pane_id) = self.hook_inspector.selected_row().and_then(|r| r.pane_id) {
+                if let Some(pane_id) = self.hook_inspector.selected_pane() {
                     self.jump_to_pane(pane_id, window, cx);
                 }
             }
@@ -3341,42 +3422,29 @@ impl WorkspaceView {
                 self.control_plane.apply_timeline(pane_id, events);
                 self.prune_expanded_timeline_events();
             }
-            DaemonUiEvent::HookEventsSnapshot {
-                mut events,
+            DaemonUiEvent::HookHistorySnapshot {
+                mut update,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
-                // Rows never change once stored, so only new ones pay for redaction.
-                let seen: HashMap<u64, &HookEventSummary> = self
-                    .control_plane
-                    .hook_events
-                    .iter()
-                    .map(|ev| (ev.hook_event_id, ev))
-                    .collect();
-                for ev in &mut events {
-                    if let Some(known) = seen.get(&ev.hook_event_id)
-                        && known.created_at_ms == ev.created_at_ms
-                    {
-                        *ev = (*known).clone();
-                        continue;
-                    }
-                    ev.hook_name =
-                        self.sanitize_control_plane_text(&ev.hook_name, MAX_PROTOCOL_TAG_BYTES);
-                    ev.agent_kind =
-                        self.sanitize_control_plane_text(&ev.agent_kind, MAX_PROTOCOL_TAG_BYTES);
-                    ev.detail =
-                        self.sanitize_control_plane_text(&ev.detail, MAX_PROTOCOL_TEXT_BYTES);
-                    ev.outcome = ev
-                        .outcome
-                        .as_deref()
-                        .map(|o| self.sanitize_control_plane_text(o, MAX_PROTOCOL_TAG_BYTES));
+                // New events alone cannot refill a history that was cleared.
+                if matches!(update, HookHistoryUpdate::New { .. })
+                    && !self.control_plane.hook_events_loaded
+                {
+                    let limit = if self.control_plane.inspector_open {
+                        u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)
+                    } else {
+                        DEFAULT_HOOK_EVENTS_LIMIT
+                    };
+                    self.daemon.reload_hook_events(Some(limit));
+                    return;
                 }
-                self.control_plane.apply_hook_events(events);
-                self.control_plane.hook_events_loaded = true;
-                self.control_plane.hook_events_failed = false;
-                self.refresh_hook_inspector_rows();
+                self.sanitize_hook_update(&mut update);
+                if self.control_plane.apply_hook_history(update) {
+                    self.refresh_hook_inspector_rows();
+                }
             }
             DaemonUiEvent::HookEventsFailed {
                 connection_generation,
@@ -5708,7 +5776,7 @@ impl WorkspaceView {
         self.control_plane
             .hook_events
             .iter()
-            .any(|ev| ev.pane_id == Some(pane_id))
+            .any(|ev| ev.event.pane_id == Some(pane_id))
             || self.control_plane.pending_asks.iter().any(|ask| {
                 ask.source == PendingAskSource::HookApproval && ask.pane_id == Some(pane_id)
             })
@@ -5900,7 +5968,8 @@ impl WorkspaceView {
             .hook_events
             .iter()
             .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
-            .map(|ev| {
+            .map(|entry| {
+                let ev = &entry.event;
                 let agent = self.sanitize(&ev.agent_kind);
                 let agent_kind = if agent.trim().is_empty() {
                     SharedString::from("agent")
@@ -5913,7 +5982,11 @@ impl WorkspaceView {
                 } else {
                     SharedString::from(name)
                 };
-                let detail = SharedString::from(self.sanitize(&ev.detail));
+                let mut detail = self.sanitize(&ev.detail);
+                if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
+                    detail.insert_str(0, "Agent's description: ");
+                }
+                let detail = SharedString::from(detail);
                 let outcome = ev
                     .outcome
                     .as_deref()
@@ -6639,6 +6712,7 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_hook_pane_labels();
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.live_drag.is_some() && !cx.has_active_drag() {
@@ -7928,9 +8002,11 @@ impl Render for WorkspaceView {
                     connected: self.control_plane.active_connection_generation().is_some(),
                     loaded: self.control_plane.hook_events_loaded,
                     load_failed: self.control_plane.hook_events_failed,
-                    truncated: self.control_plane.hook_events.len() >= MAX_HOOK_EVENTS,
+                    full_pending: self.control_plane.hook_full_pending,
+                    cut: self.control_plane.hook_cut,
+                    older_daemon: self.control_plane.hook_events_loaded
+                        && self.control_plane.hook_instance.is_none(),
                 },
-                pane_labels: self.hook_pane_labels(),
             };
             let actions = self.build_hook_inspector_actions(view.clone());
             root = root.child(render_hook_inspector(

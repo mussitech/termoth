@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as BTreeEntry;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -15,9 +15,9 @@ use termoth_daemon::{
     sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, HookEventNotice, HookEventSummary,
-    MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary, PendingAskSummary,
-    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
+    HookHistoryQuery, MAX_HOOK_EVENTS, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate,
+    PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -29,7 +29,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::control_plane_state::{
-    DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, ResolutionFeedbackKind,
+    DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate,
+    ResolutionFeedbackKind,
 };
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -384,9 +385,9 @@ pub enum DaemonUiEvent {
         events: Vec<TimelineEventSummary>,
         connection_generation: u64,
     },
-    /// Authoritative persisted hook-events snapshot returned by `termothd`.
-    HookEventsSnapshot {
-        events: Vec<HookEventSummary>,
+    /// Persisted hook history returned by `termothd`: all of it, or what is new.
+    HookHistorySnapshot {
+        update: HookHistoryUpdate,
         connection_generation: u64,
     },
     /// The hook history could not be listed. The next poll tries again.
@@ -553,12 +554,12 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("count", &events.len())
                 .field("connection_generation", connection_generation)
                 .finish(),
-            Self::HookEventsSnapshot {
-                events,
+            Self::HookHistorySnapshot {
+                update,
                 connection_generation,
             } => f
-                .debug_struct("HookEventsSnapshot")
-                .field("count", &events.len())
+                .debug_struct("HookHistorySnapshot")
+                .field("update", update)
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::HookEventsFailed {
@@ -805,6 +806,8 @@ struct ControlPlaneRefreshMask {
     peers: bool,
     timeline: bool,
     hooks: bool,
+    /// List the whole hook history again instead of what is new.
+    hooks_reload: bool,
 }
 
 impl ControlPlaneRefreshMask {
@@ -813,6 +816,7 @@ impl ControlPlaneRefreshMask {
         peers: true,
         timeline: true,
         hooks: true,
+        hooks_reload: false,
     };
 
     const INITIAL_IDLE: Self = Self {
@@ -820,6 +824,7 @@ impl ControlPlaneRefreshMask {
         peers: true,
         timeline: true,
         hooks: false,
+        hooks_reload: false,
     };
 
     const ASKS_ONLY: Self = Self {
@@ -827,6 +832,7 @@ impl ControlPlaneRefreshMask {
         peers: false,
         timeline: false,
         hooks: false,
+        hooks_reload: false,
     };
 
     const PEERS_ONLY: Self = Self {
@@ -834,6 +840,7 @@ impl ControlPlaneRefreshMask {
         peers: true,
         timeline: false,
         hooks: false,
+        hooks_reload: false,
     };
 
     const TIMELINE_ONLY: Self = Self {
@@ -841,6 +848,7 @@ impl ControlPlaneRefreshMask {
         peers: false,
         timeline: true,
         hooks: false,
+        hooks_reload: false,
     };
 
     const TIMELINE_AND_HOOKS: Self = Self {
@@ -848,6 +856,7 @@ impl ControlPlaneRefreshMask {
         peers: false,
         timeline: true,
         hooks: true,
+        hooks_reload: false,
     };
 
     const ASKS_AND_PEERS: Self = Self {
@@ -855,6 +864,15 @@ impl ControlPlaneRefreshMask {
         peers: true,
         timeline: false,
         hooks: false,
+        hooks_reload: false,
+    };
+
+    const ASKS_TIMELINE_AND_HOOKS: Self = Self {
+        asks: true,
+        peers: false,
+        timeline: true,
+        hooks: true,
+        hooks_reload: false,
     };
 
     const ASKS_AND_TIMELINE: Self = Self {
@@ -862,6 +880,7 @@ impl ControlPlaneRefreshMask {
         peers: false,
         timeline: true,
         hooks: false,
+        hooks_reload: false,
     };
 
     const fn is_empty(self) -> bool {
@@ -873,6 +892,7 @@ impl ControlPlaneRefreshMask {
         self.peers |= other.peers;
         self.timeline |= other.timeline;
         self.hooks |= other.hooks;
+        self.hooks_reload |= other.hooks_reload;
     }
 }
 
@@ -1001,7 +1021,7 @@ impl ControlPlaneRefreshState {
         self.notify.notify_one();
     }
 
-    fn request_hook_events(&self, limit: Option<u32>) {
+    fn request_hook_events(&self, limit: Option<u32>, reload: bool) {
         {
             let mut inner = self
                 .inner
@@ -1009,6 +1029,7 @@ impl ControlPlaneRefreshState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.hook_events_limit = limit;
             inner.pending.hooks = true;
+            inner.pending.hooks_reload |= reload;
         }
         self.notify.notify_one();
     }
@@ -1879,9 +1900,15 @@ impl DaemonBridge {
         self.control_plane_refresh.request_timeline(pane_id, limit);
     }
 
-    /// Triggers a coalesced `list_hook_events` refresh capped to `limit`.
+    /// Triggers a coalesced read of the hook events recorded since the last one, keeping
+    /// `limit` for the next full listing.
     pub fn list_hook_events(&self, limit: Option<u32>) {
-        self.control_plane_refresh.request_hook_events(limit);
+        self.control_plane_refresh.request_hook_events(limit, false);
+    }
+
+    /// Triggers a coalesced full listing of the hook history, capped to `limit`.
+    pub fn reload_hook_events(&self, limit: Option<u32>) {
+        self.control_plane_refresh.request_hook_events(limit, true);
     }
 
     /// Switches background control-plane polling cadence between active (`5s`, when Agent View,
@@ -2404,20 +2431,22 @@ async fn fetch_and_emit_hooks(
     connection_generation: u64,
     enabled: bool,
     limit: Option<u32>,
+    cursor: &mut Option<HookEventCursor>,
 ) -> bool {
     if !enabled {
         return true;
     }
-    match run_rpc(client.list_hook_events(limit)).await {
-        Ok(events) => event_tx
-            .send(DaemonUiEvent::HookEventsSnapshot {
-                events,
+    let max = u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX);
+    match read_hook_history(client, limit.unwrap_or(max), cursor).await {
+        Ok(update) => event_tx
+            .send(DaemonUiEvent::HookHistorySnapshot {
+                update,
                 connection_generation,
             })
             .await
             .is_ok(),
         Err(err) => {
-            log_control_plane_rpc_error("list_hook_events", &err);
+            log_control_plane_rpc_error("list_hook_history", &err);
             !is_disconnect_error(&err)
                 && event_tx
                     .send(DaemonUiEvent::HookEventsFailed {
@@ -2429,13 +2458,102 @@ async fn fetch_and_emit_hooks(
     }
 }
 
+fn newest_hook_cursor(history: &HookHistory) -> Option<HookEventCursor> {
+    history
+        .events
+        .iter()
+        .map(|entry| entry.event.hook_event_id)
+        .max()
+        .map(|hook_event_id| HookEventCursor {
+            instance_id: history.instance_id,
+            hook_event_id,
+        })
+}
+
+/// Reads what is new after `cursor`, or the whole history when there is no cursor or the
+/// daemon cannot continue from it.
+async fn read_hook_history(
+    client: &DaemonClient,
+    limit: u32,
+    cursor: &mut Option<HookEventCursor>,
+) -> Result<HookHistoryUpdate, DaemonError> {
+    let query = HookHistoryQuery {
+        limit: Some(limit),
+        approvals_only: false,
+        after: None,
+    };
+    if let Some(after) = *cursor {
+        let newer = run_rpc(client.list_hook_history(HookHistoryQuery {
+            after: Some(after),
+            ..query
+        }))
+        .await?;
+        match newer {
+            Some(history) if !history.reset && !history.truncated => {
+                *cursor = newest_hook_cursor(&history).or(Some(after));
+                return Ok(HookHistoryUpdate::New {
+                    events: history.events,
+                });
+            }
+            _ => *cursor = None,
+        }
+    }
+    let Some(history) = run_rpc(client.list_hook_history(query)).await? else {
+        let events = run_rpc(client.list_hook_events(Some(limit))).await?;
+        return Ok(HookHistoryUpdate::legacy(events, limit));
+    };
+    *cursor = newest_hook_cursor(&history);
+    let instance_id = history.instance_id;
+    let mut events = history.events;
+    let mut cut = HistoryCut::None;
+    if history.truncated {
+        cut = HistoryCut::Approvals;
+        // The whole history also wants the approvals that newer notices pushed out.
+        if usize::try_from(limit).is_ok_and(|limit| limit >= MAX_HOOK_EVENTS) {
+            let approvals = run_rpc(client.list_hook_history(HookHistoryQuery {
+                approvals_only: true,
+                ..query
+            }))
+            .await?;
+            if let Some(approvals) = approvals {
+                if !approvals.truncated {
+                    cut = HistoryCut::Events;
+                }
+                let held: HashSet<u64> = events
+                    .iter()
+                    .map(|entry| entry.event.hook_event_id)
+                    .collect();
+                // Anything newer than the cursor arrives with the next read.
+                let newest = cursor.map_or(0, |cursor| cursor.hook_event_id);
+                events.extend(approvals.events.into_iter().filter(|entry| {
+                    let id = entry.event.hook_event_id;
+                    id <= newest && !held.contains(&id)
+                }));
+                events.sort_by_key(|entry| {
+                    std::cmp::Reverse((entry.event.created_at_ms, entry.event.hook_event_id))
+                });
+            }
+        }
+    }
+    Ok(HookHistoryUpdate::Full {
+        instance_id: Some(instance_id),
+        events,
+        cut,
+        limit,
+    })
+}
+
 async fn execute_control_plane_refresh(
     client: &DaemonClient,
     event_tx: &async_channel::Sender<DaemonUiEvent>,
     event_seq: &AtomicU64,
     connection_generation: u64,
     req: ControlPlaneRefreshRequest,
+    hook_cursor: &mut Option<HookEventCursor>,
 ) -> bool {
+    if req.mask.hooks_reload {
+        *hook_cursor = None;
+    }
     let (asks_ok, peers_ok, timeline_ok, hooks_ok) = tokio::join!(
         fetch_and_emit_asks(
             client,
@@ -2459,6 +2577,7 @@ async fn execute_control_plane_refresh(
             connection_generation,
             req.mask.hooks,
             req.hook_events_limit,
+            hook_cursor,
         ),
     );
 
@@ -2475,6 +2594,7 @@ async fn run_control_plane_worker(
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
+    let mut hook_cursor: Option<HookEventCursor> = None;
 
     loop {
         let mut req = refresh_state.take_pending();
@@ -2503,6 +2623,7 @@ async fn run_control_plane_worker(
                 &event_seq,
                 connection_generation,
                 req,
+                &mut hook_cursor,
             )
             .await
             {
@@ -2656,7 +2777,7 @@ fn map_daemon_event(
                     event_seq,
                     connection_generation,
                 },
-                ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_AND_TIMELINE),
+                ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_TIMELINE_AND_HOOKS),
             )
         }
         DaemonEvent::HookEventNotice(notice) => (
@@ -3455,7 +3576,7 @@ mod tests {
         // Initial hydration merges pending explicit requests instead of wiping them, and idle
         // periodic poll avoids concurrent double mthop refreshes.
         let refresh = ControlPlaneRefreshState::default();
-        refresh.request_hook_events(Some(50));
+        refresh.request_hook_events(Some(50), false);
         refresh.request_initial_hydration();
         let hydrated = refresh.take_pending();
         assert!(hydrated.mask.asks);

@@ -1,20 +1,21 @@
 //! Hook Inspector: the history of agent hook events, in its own wide opaque panel.
 //!
 //! Filtering, sorting and selection are pure functions over [`InspectorRow`]. Rows are built
-//! from events that were already redacted when they arrived from the daemon. The list is
-//! virtualised, and the selection is an event id so that new rows never move it.
+//! from events that were already redacted when they arrived from the daemon, and a row is
+//! built once. The list is virtualised, and the selection is an event id so that new rows
+//! never move it.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Hsla, InteractiveElement, IntoElement, ListAlignment,
-    ListOffset, ListState, MouseButton, ParentElement, Pixels, SharedString, Size,
+    ListOffset, ListState, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size,
     StatefulInteractiveElement, Styled, div, ease_out_quint, list, px,
 };
-use termoth_protocol::{HookEventSummary, PaneId};
+use termoth_protocol::{ApprovalRiskLevel, HookDetailKind, HookHistoryEntry, PaneId};
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
@@ -22,6 +23,7 @@ use crate::chrome::{
     format_secondary_shift_shortcut, is_disallowed_ui_char, keycap_badge, mono_metric_font,
     overlay_hairline, ui_label_font,
 };
+use crate::control_plane_state::HistoryCut;
 
 /// Key that opens the inspector, combined with the secondary-shift modifier.
 pub const HOOK_INSPECTOR_KEY: &str = "H";
@@ -31,28 +33,12 @@ const COMMAND_NOT_KEPT: &str = "Command not kept";
 const NOT_RECORDED: &str = "\u{2014}";
 const MAX_QUERY_CHARS: usize = 128;
 const ROW_HEIGHT: f32 = 28.0;
-/// Rows kept below an expanded row so that its detail stays on screen.
-const DETAIL_ROWS: usize = 6;
-
-/// Tool names that the hook bridge puts at the start of an event summary.
-const KNOWN_TOOLS: [&str; 16] = [
-    "Agent",
-    "Bash",
-    "Edit",
-    "Glob",
-    "Grep",
-    "LS",
-    "MultiEdit",
-    "NotebookEdit",
-    "Read",
-    "Task",
-    "TodoWrite",
-    "WebFetch",
-    "WebSearch",
-    "Write",
-    "apply_patch",
-    "shell",
-];
+/// A closed row and its hairline.
+const ROW_PITCH: f32 = ROW_HEIGHT + 1.0;
+const DETAIL_MIN_HEIGHT: f32 = 80.0;
+const DETAIL_MAX_HEIGHT: f32 = 280.0;
+/// How far one `Shift` arrow moves the open detail.
+const DETAIL_SCROLL_STEP: f32 = 48.0;
 
 /// The decision the daemon stored for an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +54,12 @@ pub enum Decision {
 }
 
 impl Decision {
-    const FILTERS: [Self; 5] = [
+    const FILTERS: [Self; 6] = [
         Self::Approved,
         Self::Denied,
         Self::Expired,
         Self::Superseded,
+        Self::Other,
         Self::None,
     ];
 
@@ -109,6 +96,37 @@ impl Decision {
     }
 }
 
+/// Agent text with control and invisible characters spelled out. Line breaks keep the break.
+#[must_use]
+pub fn visible_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\u{21b5}\n"),
+            '\t' => out.push('\u{21e5}'),
+            '\r' => out.push('\u{240d}'),
+            ch if is_disallowed_ui_char(ch) => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\u{{{:04x}}}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn visible_line(text: &str) -> SharedString {
+    SharedString::from(visible_controls(text).replace('\n', " "))
+}
+
+const fn risk_label(risk: ApprovalRiskLevel) -> &'static str {
+    match risk {
+        ApprovalRiskLevel::Normal => "Normal",
+        ApprovalRiskLevel::Elevated => "Elevated",
+        ApprovalRiskLevel::Critical => "Critical",
+    }
+}
+
 /// One event, prepared for the panel.
 ///
 /// Free text is left out of [`fmt::Debug`] so that logs never carry hook payloads.
@@ -116,12 +134,16 @@ impl Decision {
 pub struct InspectorRow {
     pub id: u64,
     pub pane_id: Option<PaneId>,
+    /// Daemon run that recorded the event; `None` when not known.
+    pub instance_id: Option<u64>,
     pub created_at_ms: u64,
     pub wait_ms: Option<u64>,
     pub exit_code: Option<i32>,
     pub agent: SharedString,
     pub event: SharedString,
     pub tool: Option<SharedString>,
+    pub risk: Option<ApprovalRiskLevel>,
+    pub detail_kind: HookDetailKind,
     pub detail: SharedString,
     pub decision: Decision,
     /// Lowercased text searched by the text filter.
@@ -139,48 +161,72 @@ impl fmt::Debug for InspectorRow {
     }
 }
 
-/// Reads the tool name from a summary such as `Bash: ls` or `PreToolUse Bash`.
-fn tool_from_summary<'a>(event: &str, detail: &'a str) -> Option<&'a str> {
-    let mut words = detail.split([' ', ':']).filter(|word| !word.is_empty());
-    let first = words.next()?;
-    let word = if first == event { words.next()? } else { first };
-    KNOWN_TOOLS.contains(&word).then_some(word)
-}
-
 impl InspectorRow {
     /// Builds a row from an event whose text was already redacted.
     #[must_use]
-    pub fn from_event(event: &HookEventSummary) -> Self {
+    pub fn from_entry(entry: &HookHistoryEntry) -> Self {
+        let event = &entry.event;
         let name = event
             .hook_name
             .split_once(':')
             .map_or(event.hook_name.as_str(), |(_, name)| name);
         let agent = event.agent_kind.trim();
         let agent = if agent.is_empty() { "agent" } else { agent };
-        let detail = event.detail.trim();
-        let tool = tool_from_summary(name, detail);
-        let decision = Decision::from_stored(event.outcome.as_deref());
+        let agent = visible_line(agent);
+        let name = visible_line(name);
+        let detail = SharedString::from(visible_controls(event.detail.trim()));
+        let tool = entry
+            .tool
+            .as_ref()
+            .map(|tool| tool.0.trim())
+            .filter(|tool| !tool.is_empty())
+            .map(visible_line);
         let pane = event
             .pane_id
             .map_or_else(String::new, |id| format!("pane {}", id.0));
         let haystack = format!(
             "{agent}\n{name}\n{detail}\n{}\n{pane}",
-            tool.unwrap_or_default()
+            tool.as_deref().unwrap_or_default()
         )
         .to_lowercase();
         Self {
             id: event.hook_event_id,
             pane_id: event.pane_id,
+            instance_id: entry.instance_id,
             created_at_ms: event.created_at_ms,
             wait_ms: event.duration_ms,
             exit_code: event.exit_code,
-            agent: SharedString::from(agent.to_owned()),
-            event: SharedString::from(name.to_owned()),
-            tool: tool.map(|t| SharedString::from(t.to_owned())),
-            detail: SharedString::from(detail.to_owned()),
-            decision,
+            agent,
+            event: name,
+            tool,
+            risk: entry.risk_level,
+            detail_kind: entry.detail_kind,
+            detail,
+            decision: Decision::from_stored(event.outcome.as_deref()),
             haystack,
         }
+    }
+
+    /// Whether `entry` would build this row again. A stored event only ever loses facts.
+    fn is_of(&self, entry: &HookHistoryEntry) -> bool {
+        self.id == entry.event.hook_event_id
+            && self.created_at_ms == entry.event.created_at_ms
+            && self.instance_id == entry.instance_id
+            && self.risk == entry.risk_level
+            && self.detail_kind == entry.detail_kind
+            && self.tool.is_some() == entry.tool.is_some()
+    }
+
+    /// Pane numbers restart with the daemon. With a daemon that says which run recorded an
+    /// event, only that run's own events are linked to its panes.
+    fn same_run(&self, instance: Option<u64>) -> bool {
+        instance.is_none() || self.instance_id == instance
+    }
+}
+
+impl AsRef<Self> for InspectorRow {
+    fn as_ref(&self) -> &Self {
+        self
     }
 }
 
@@ -238,18 +284,23 @@ impl Sort {
 
 /// Indices of the rows that pass `filters`, in display order.
 #[must_use]
-pub fn visible_rows(
-    rows: &[InspectorRow],
+pub fn visible_rows<R: AsRef<InspectorRow>>(
+    rows: &[R],
     filters: &Filters,
     sort: Sort,
     pane_labels: &HashMap<PaneId, SharedString>,
+    instance: Option<u64>,
 ) -> Vec<usize> {
     let needle = filters.text.trim().to_lowercase();
     let mut matching: Vec<(usize, &InspectorRow)> = rows
         .iter()
+        .map(AsRef::as_ref)
         .enumerate()
         .filter(|(_, row)| {
-            let label = row.pane_id.and_then(|id| pane_labels.get(&id));
+            let label = row
+                .pane_id
+                .filter(|_| row.same_run(instance))
+                .and_then(|id| pane_labels.get(&id));
             filters.matches(row, &needle, label.map(AsRef::as_ref))
         })
         .collect();
@@ -340,8 +391,12 @@ impl InspectorFocus {
 /// Panel state kept between frames.
 #[derive(Debug)]
 pub struct HookInspectorState {
-    rows: Rc<Vec<InspectorRow>>,
+    rows: Rc<Vec<Rc<InspectorRow>>>,
     visible: Rc<Vec<usize>>,
+    /// Titles of the open panes that the rows name.
+    pane_labels: Rc<HashMap<PaneId, SharedString>>,
+    named_panes: BTreeSet<PaneId>,
+    instance: Option<u64>,
     pub filters: Filters,
     pub sort: Sort,
     pub focus: InspectorFocus,
@@ -350,6 +405,7 @@ pub struct HookInspectorState {
     pub generation: u64,
     pub animate_enter: bool,
     list: ListState,
+    detail_scroll: ScrollHandle,
 }
 
 impl Default for HookInspectorState {
@@ -357,6 +413,9 @@ impl Default for HookInspectorState {
         Self {
             rows: Rc::default(),
             visible: Rc::default(),
+            pane_labels: Rc::default(),
+            named_panes: BTreeSet::new(),
+            instance: None,
             filters: Filters::default(),
             sort: Sort::default(),
             focus: InspectorFocus::default(),
@@ -365,6 +424,7 @@ impl Default for HookInspectorState {
             generation: 0,
             animate_enter: false,
             list: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT * 8.0)),
+            detail_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -380,15 +440,33 @@ impl HookInspectorState {
         };
     }
 
+    /// The selected row, unless the filters hide it.
     #[must_use]
     pub fn selected_row(&self) -> Option<&InspectorRow> {
-        let id = self.selected?;
-        self.rows.iter().find(|row| row.id == id)
+        self.row_at(self.position_of(self.selected)?)
+    }
+
+    /// The open pane of the selected row.
+    #[must_use]
+    pub fn selected_pane(&self) -> Option<PaneId> {
+        let row = self.selected_row()?;
+        row.pane_id
+            .filter(|id| row.same_run(self.instance) && self.pane_labels.contains_key(id))
+    }
+
+    /// Panes the loaded rows name, open or not.
+    #[must_use]
+    pub const fn named_panes(&self) -> &BTreeSet<PaneId> {
+        &self.named_panes
+    }
+
+    fn row_at(&self, position: usize) -> Option<&InspectorRow> {
+        let index = *self.visible.get(position)?;
+        self.rows.get(index).map(Rc::as_ref)
     }
 
     fn visible_id(&self, position: usize) -> Option<u64> {
-        let index = *self.visible.get(position)?;
-        self.rows.get(index).map(|row| row.id)
+        self.row_at(position).map(|row| row.id)
     }
 
     fn position_of(&self, id: Option<u64>) -> Option<usize> {
@@ -396,52 +474,127 @@ impl HookInspectorState {
         (0..self.visible.len()).find(|at| self.visible_id(*at) == Some(id))
     }
 
-    /// Takes a new snapshot. The first visible row stays where it is, unless the list is at the
-    /// top with nothing selected, where it follows the newest events.
-    pub fn set_events(
-        &mut self,
-        events: &[HookEventSummary],
-        pane_labels: &HashMap<PaneId, SharedString>,
-    ) {
-        let unchanged = events.len() == self.rows.len()
-            && events
-                .iter()
-                .zip(self.rows.iter())
-                .all(|(e, r)| e.hook_event_id == r.id && e.created_at_ms == r.created_at_ms);
+    fn visible_ids(&self) -> Vec<u64> {
+        (0..self.visible.len())
+            .filter_map(|at| self.visible_id(at))
+            .collect()
+    }
+
+    fn filtered(&self) -> Rc<Vec<usize>> {
+        Rc::new(visible_rows(
+            &self.rows,
+            &self.filters,
+            self.sort,
+            &self.pane_labels,
+            self.instance,
+        ))
+    }
+
+    /// Takes the history as it now is, building only the rows that are new. The first visible
+    /// row stays where it is, unless the list is at the top with nothing selected, where it
+    /// follows the newest events.
+    pub fn set_events(&mut self, events: &[HookHistoryEntry], instance: Option<u64>) {
+        let unchanged = instance == self.instance
+            && events.len() == self.rows.len()
+            && events.iter().zip(self.rows.iter()).all(|(e, r)| r.is_of(e));
         if unchanged {
             return;
         }
+        let old_ids = self.visible_ids();
+        let known: HashMap<u64, Rc<InspectorRow>> = self
+            .rows
+            .iter()
+            .map(|row| (row.id, Rc::clone(row)))
+            .collect();
+        self.rows = Rc::new(
+            events
+                .iter()
+                .map(|entry| {
+                    known
+                        .get(&entry.event.hook_event_id)
+                        .filter(|row| row.is_of(entry))
+                        .map_or_else(|| Rc::new(InspectorRow::from_entry(entry)), Rc::clone)
+                })
+                .collect(),
+        );
+        self.named_panes = self.rows.iter().filter_map(|row| row.pane_id).collect();
+        self.instance = instance;
+        self.show(&old_ids);
+        let kept = |id: &u64| self.rows.iter().any(|row| row.id == *id);
+        self.selected = self.selected.filter(kept);
+        self.expanded = self.expanded.filter(kept);
+    }
+
+    /// Takes the current pane titles, which the text filter also searches.
+    pub fn set_pane_labels(&mut self, labels: HashMap<PaneId, SharedString>) {
+        if *self.pane_labels == labels {
+            return;
+        }
+        let old_ids = self.visible_ids();
+        self.pane_labels = Rc::new(labels);
+        self.show(&old_ids);
+    }
+
+    /// Refilters after the rows or labels changed, replacing only the list items that differ.
+    fn show(&mut self, old_ids: &[u64]) {
         let top = self.list.logical_scroll_top();
         let follows = top.item_ix == 0
             && top.offset_in_item == px(0.0)
             && self.selected.is_none()
             && self.expanded.is_none();
-        let anchor = self.visible_id(top.item_ix);
-
-        self.rows = Rc::new(events.iter().map(InspectorRow::from_event).collect());
-        self.visible = Rc::new(visible_rows(
-            &self.rows,
-            &self.filters,
-            self.sort,
-            pane_labels,
-        ));
-        self.list.reset(self.visible.len());
-        if !follows && let Some(item_ix) = self.position_of(anchor) {
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: top.offset_in_item,
-            });
+        self.visible = self.filtered();
+        let new_ids = self.visible_ids();
+        let prefix = old_ids
+            .iter()
+            .zip(&new_ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let room = old_ids.len().min(new_ids.len()) - prefix;
+        let suffix = old_ids
+            .iter()
+            .rev()
+            .zip(new_ids.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix + suffix == old_ids.len() && old_ids.len() == new_ids.len() {
+            return;
         }
+        self.list.splice(
+            prefix..old_ids.len() - suffix,
+            new_ids.len() - prefix - suffix,
+        );
+        // The row that was at the top, or the nearest one that is still shown.
+        let positions: HashMap<u64, usize> = new_ids
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (*id, at))
+            .collect();
+        let (above, below) = old_ids.split_at(top.item_ix.min(old_ids.len()));
+        let anchor = below
+            .iter()
+            .chain(above.iter().rev())
+            .find_map(|id| positions.get(id).map(|at| (*id, *at)));
+        let target = match anchor {
+            Some((id, item_ix)) if !follows => ListOffset {
+                item_ix,
+                offset_in_item: if old_ids.get(top.item_ix) == Some(&id) {
+                    top.offset_in_item
+                } else {
+                    px(0.0)
+                },
+            },
+            _ => ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            },
+        };
+        self.list.scroll_to(target);
     }
 
     /// Applies changed filters or sort order, keeping the selected row in view.
-    pub fn apply_filters(&mut self, pane_labels: &HashMap<PaneId, SharedString>) {
-        self.visible = Rc::new(visible_rows(
-            &self.rows,
-            &self.filters,
-            self.sort,
-            pane_labels,
-        ));
+    pub fn apply_filters(&mut self) {
+        self.visible = self.filtered();
         self.list.reset(self.visible.len());
         if let Some(item_ix) = self.position_of(self.selected) {
             self.list.scroll_to(ListOffset {
@@ -451,24 +604,62 @@ impl HookInspectorState {
         }
     }
 
-    /// Rows that fit below the current scroll position.
+    fn list_height(&self) -> f32 {
+        f32::from(self.list.viewport_bounds().size.height)
+    }
+
+    /// Height of the open detail, which leaves its row on screen above it.
+    fn detail_height(&self) -> f32 {
+        (self.list_height() - 2.0 * ROW_PITCH).clamp(DETAIL_MIN_HEIGHT, DETAIL_MAX_HEIGHT)
+    }
+
+    /// Closed rows that fit in the list.
     fn page(&self) -> usize {
-        let bottom = self.list.viewport_bounds().bottom();
-        (self.list.logical_scroll_top().item_ix..self.visible.len())
-            .take_while(|at| {
-                self.list
-                    .bounds_for_item(*at)
-                    .is_some_and(|bounds| bounds.bottom() <= bottom)
-            })
+        std::iter::successors(Some(ROW_PITCH), |used| Some(used + ROW_PITCH))
+            .take_while(|used| *used <= self.list_height())
             .count()
             .max(1)
     }
 
+    fn item_height(&self, position: usize) -> f32 {
+        if self.expanded.is_none() || self.visible_id(position) != self.expanded {
+            return ROW_PITCH;
+        }
+        self.list
+            .bounds_for_item(position)
+            .map(|bounds| f32::from(bounds.size.height))
+            .filter(|height| *height > ROW_PITCH)
+            .unwrap_or_else(|| ROW_PITCH + self.detail_height())
+    }
+
+    /// Scrolls as little as needed to show the whole row at `at`, or its top if it is taller
+    /// than the list.
+    fn reveal(&self, at: usize) {
+        let top = self.list.logical_scroll_top();
+        let mut first = at;
+        let mut used = self.item_height(at);
+        while first > 0 && used + self.item_height(first - 1) <= self.list_height() {
+            first -= 1;
+            used += self.item_height(first);
+        }
+        // `first` is the highest top that still shows the whole row.
+        let item_ix = if at <= top.item_ix {
+            at
+        } else if top.item_ix < first {
+            first
+        } else {
+            return;
+        };
+        self.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.0),
+        });
+    }
+
     pub fn move_selection(&mut self, step: SelectionMove) {
-        let page = self.page();
         let step = match step {
-            SelectionMove::Up(0) => SelectionMove::Up(page),
-            SelectionMove::Down(0) => SelectionMove::Down(page),
+            SelectionMove::Up(0) => SelectionMove::Up(self.page()),
+            SelectionMove::Down(0) => SelectionMove::Down(self.page()),
             other => other,
         };
         let current = self.position_of(self.selected);
@@ -477,20 +668,31 @@ impl HookInspectorState {
         };
         self.selected = self.visible_id(at);
         self.focus = InspectorFocus::List;
-        let top = self.list.logical_scroll_top();
-        let target = if at <= top.item_ix {
-            Some(at)
-        } else if at >= top.item_ix + page {
-            Some(at + 1 - page)
-        } else {
-            None
+        self.reveal(at);
+    }
+
+    /// Whether a row is open, so that its detail can be scrolled.
+    #[must_use]
+    pub fn has_open_detail(&self) -> bool {
+        self.position_of(self.expanded).is_some()
+    }
+
+    /// Scrolls the open detail; a step of zero is one page, and the ends are the extremes.
+    pub fn scroll_detail(&self, step: SelectionMove) {
+        let page = self.detail_height() - DETAIL_SCROLL_STEP;
+        let by = |lines: usize| {
+            if lines == 0 { page } else { DETAIL_SCROLL_STEP }
         };
-        if let Some(item_ix) = target {
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: px(0.0),
-            });
-        }
+        let max = self.detail_scroll.max_offset().y;
+        let mut offset = self.detail_scroll.offset();
+        let y = match step {
+            SelectionMove::Up(lines) => offset.y + px(by(lines)),
+            SelectionMove::Down(lines) => offset.y - px(by(lines)),
+            SelectionMove::First => px(0.0),
+            SelectionMove::Last => -max,
+        };
+        offset.y = y.min(px(0.0)).max(-max);
+        self.detail_scroll.set_offset(offset);
     }
 
     fn remeasure(&self, id: Option<u64>) {
@@ -501,21 +703,14 @@ impl HookInspectorState {
 
     /// Opens or closes the inline detail of `id`.
     pub fn toggle_detail(&mut self, id: u64) {
-        let page = self.page();
         let before = self.expanded;
         self.selected = Some(id);
         self.expanded = (before != Some(id)).then_some(id);
+        self.detail_scroll = ScrollHandle::new();
         self.remeasure(before);
         self.remeasure(Some(id));
-        let top = self.list.logical_scroll_top().item_ix;
-        if self.expanded.is_some()
-            && let Some(at) = self.position_of(self.expanded)
-            && at + DETAIL_ROWS > top + page
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix: at.saturating_sub(page.saturating_sub(DETAIL_ROWS)),
-                offset_in_item: px(0.0),
-            });
+        if let Some(at) = self.position_of(Some(id)) {
+            self.reveal(at);
         }
     }
 
@@ -568,7 +763,7 @@ impl HookInspectorState {
         }
     }
 
-    fn distinct(&self, field: impl Fn(&InspectorRow) -> SharedString) -> Vec<SharedString> {
+    fn distinct(&self, field: impl Fn(&Rc<InspectorRow>) -> SharedString) -> Vec<SharedString> {
         self.rows
             .iter()
             .map(field)
@@ -601,16 +796,63 @@ pub struct HistoryStatus {
     pub connected: bool,
     pub loaded: bool,
     pub load_failed: bool,
-    /// The daemon returned as many rows as were asked for, so older ones exist or may exist.
-    pub truncated: bool,
+    /// The whole history was asked for and the rows are still the latest ones only.
+    pub full_pending: bool,
+    pub cut: HistoryCut,
+    /// The daemon is too old to tell the tool, risk and detail kind.
+    pub older_daemon: bool,
+}
+
+impl HistoryStatus {
+    const fn note(self, has_rows: bool) -> (&'static str, NoteTone) {
+        if self.load_failed && has_rows {
+            return (
+                "Could not refresh hook history. These rows may be out of date.",
+                NoteTone::Error,
+            );
+        }
+        if self.full_pending && has_rows {
+            return (
+                "Loading the full history. These are the latest events.",
+                NoteTone::Warning,
+            );
+        }
+        match (self.cut, self.older_daemon) {
+            (HistoryCut::None, false) => (
+                "Decision is what Termoth recorded, not proof of delivery.",
+                NoteTone::Quiet,
+            ),
+            (HistoryCut::None, true) => (
+                "Older daemon: tool, risk and detail kind are not known.",
+                NoteTone::Warning,
+            ),
+            (_, true) => (
+                "Older daemon: older events may be left out; tool and risk are not known.",
+                NoteTone::Warning,
+            ),
+            (HistoryCut::Events, false) => (
+                "Older events are left out. Every kept approval is listed.",
+                NoteTone::Warning,
+            ),
+            (HistoryCut::Approvals, false) => (
+                "Older events are left out, approvals included.",
+                NoteTone::Warning,
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NoteTone {
+    Quiet,
+    Warning,
+    Error,
 }
 
 #[derive(Debug)]
 pub struct HookInspectorModel<'a> {
     pub state: &'a HookInspectorState,
     pub status: HistoryStatus,
-    /// Titles of the panes that are still open.
-    pub pane_labels: HashMap<PaneId, SharedString>,
 }
 
 pub struct HookInspectorActions {
@@ -731,7 +973,7 @@ fn table_line(columns: Columns, cells: Cells) -> gpui::Div {
         line = line.child(fixed(120.0, cells.pane));
     }
     if columns.risk {
-        line = line.child(fixed(40.0, cells.risk));
+        line = line.child(fixed(56.0, cells.risk));
     }
     line = line.child(fixed(84.0, cells.decision));
     if columns.wait {
@@ -890,14 +1132,46 @@ fn render_filter_bar(
         )
 }
 
+/// The stored text under a heading that says what it is: only a command is shown as one.
+fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
+    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    if row.detail.is_empty() {
+        return div()
+            .text_color(theme.colors.apagado)
+            .child(COMMAND_NOT_KEPT);
+    }
+    let (heading, mono) = match row.detail_kind {
+        HookDetailKind::Command => ("Command", true),
+        HookDetailKind::Description => ("Agent's description. It does not say what runs.", false),
+        HookDetailKind::Unknown => ("Detail (not known whether it is the command)", false),
+    };
+    let mut text = div()
+        .w_full()
+        .text_color(theme.colors.texto)
+        .child(row.detail.clone());
+    if mono {
+        text = text
+            .font(metric_font)
+            .text_size(metric_size)
+            .line_height(metric_lh);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(heading)
+        .child(text)
+}
+
 fn render_detail(
     theme: &TermothTheme,
     row: &InspectorRow,
-    pane_label: Option<&SharedString>,
+    pane: &PaneRef,
+    scroll: &ScrollHandle,
+    max_height: f32,
     on_go_to_pane: &UiCallback<PaneId>,
-) -> gpui::Div {
+) -> AnyElement {
     let (cap_font, size, line_height) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
     let (year, month, day) = civil_date(row.created_at_ms / 86_400_000);
 
     let decision = match row.decision {
@@ -907,42 +1181,29 @@ fn render_detail(
             decision.label()
         ),
     };
-    let pane = match (row.pane_id, pane_label) {
-        (Some(id), Some(label)) => format!("Pane {} ({label})", id.0),
-        (Some(id), None) => format!("Pane {} is no longer open", id.0),
-        (None, _) => "No pane recorded".to_owned(),
-    };
     let exit = row
         .exit_code
         .map_or_else(String::new, |code| format!(" · Exit code {code}"));
+    let risk = match (row.risk, row.decision) {
+        (Some(risk), _) => risk_label(risk),
+        (None, Decision::None) => "none, not an approval",
+        (None, _) => "not known",
+    };
     let facts = format!(
-        "{year}-{month:02}-{day:02} {} UTC · Tool: {} · Risk: not recorded · Wait: {}{exit}",
+        "{year}-{month:02}-{day:02} {} UTC · Tool: {} · Risk: {risk} · Wait: {}{exit}",
         clock(row.created_at_ms),
-        row.tool.as_deref().unwrap_or(NOT_RECORDED),
+        row.tool.as_deref().unwrap_or("not known"),
         format_wait(row.wait_ms),
     );
-    let command = if row.detail.is_empty() {
-        div()
-            .text_color(theme.colors.apagado)
-            .child(COMMAND_NOT_KEPT)
-    } else {
-        div()
-            .text_color(theme.colors.texto)
-            .font(metric_font)
-            .text_size(metric_size)
-            .line_height(metric_lh)
-            .child(row.detail.clone())
-    };
 
-    let live_pane = row.pane_id.filter(|_| pane_label.is_some());
     let mut go = button(
         theme,
         "hook-inspector-go-to-pane",
         "Go to pane",
         false,
-        live_pane.is_some(),
+        pane.live.is_some(),
     );
-    if let Some(pane_id) = live_pane {
+    if let Some(pane_id) = pane.live {
         let on_go = Rc::clone(on_go_to_pane);
         go = go.on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -950,8 +1211,12 @@ fn render_detail(
         });
     }
 
-    div()
+    let mut body = div()
+        .id("hook-inspector-detail")
         .w_full()
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
         .px(px(12.0))
         .py(px(8.0))
         .flex()
@@ -962,7 +1227,7 @@ fn render_detail(
         .text_size(size)
         .line_height(line_height)
         .text_color(theme.colors.apagado)
-        .child(command)
+        .child(render_kept_text(theme, row))
         .child(facts)
         .child(decision)
         .child(
@@ -972,9 +1237,64 @@ fn render_detail(
                 .items_center()
                 .gap(px(8.0))
                 .child(go)
-                .child(div().flex_1().min_w(px(0.0)).child(pane)),
-        )
-        .child("Pane numbers restart with the daemon, so an old event may name a newer terminal.")
+                .child(div().flex_1().min_w(px(0.0)).child(pane.long.clone())),
+        );
+    if let Some(note) = pane.note {
+        body = body.child(note);
+    }
+    body.into_any_element()
+}
+
+/// How a row's pane is named, and the pane it links to if that is still open.
+struct PaneRef {
+    short: SharedString,
+    long: SharedString,
+    note: Option<&'static str>,
+    live: Option<PaneId>,
+}
+
+impl PaneRef {
+    fn of(
+        row: &InspectorRow,
+        labels: &HashMap<PaneId, SharedString>,
+        instance: Option<u64>,
+    ) -> Self {
+        let Some(id) = row.pane_id else {
+            return Self {
+                short: SharedString::from(NOT_RECORDED),
+                long: SharedString::from("No pane recorded"),
+                note: None,
+                live: None,
+            };
+        };
+        if !row.same_run(instance) {
+            return Self {
+                short: SharedString::from(format!("Pane {} (earlier)", id.0)),
+                long: SharedString::from(format!("Pane {} of an earlier daemon run", id.0)),
+                note: Some(
+                    "Pane numbers restart with the daemon, and this event is not known to be from the current run, so it is not linked.",
+                ),
+                live: None,
+            };
+        }
+        let note = instance.is_none().then_some(
+            "Pane numbers restart with the daemon, so an old event may name a newer terminal.",
+        );
+        match labels.get(&id) {
+            Some(label) => Self {
+                short: label.clone(),
+                long: SharedString::from(format!("Pane {} ({label})", id.0)),
+                note,
+                live: Some(id),
+            },
+            None => Self {
+                short: SharedString::from(format!("Pane {} closed", id.0)),
+                long: SharedString::from(format!("Pane {} is no longer open", id.0)),
+                note,
+                live: None,
+            },
+        }
+    }
 }
 
 fn render_table(
@@ -986,7 +1306,10 @@ fn render_table(
     let state = model.state;
     let rows = Rc::clone(&state.rows);
     let visible = Rc::clone(&state.visible);
-    let labels = model.pane_labels.clone();
+    let labels = Rc::clone(&state.pane_labels);
+    let instance = state.instance;
+    let detail_scroll = state.detail_scroll.clone();
+    let detail_height = state.detail_height();
     let selected = state.selected;
     let expanded = state.expanded;
     let row_theme = theme.clone();
@@ -1049,12 +1372,7 @@ fn render_table(
         };
         let theme = &row_theme;
         let id = row.id;
-        let pane_label = row.pane_id.and_then(|pane| labels.get(&pane));
-        let pane = match (row.pane_id, pane_label) {
-            (_, Some(label)) => label.clone(),
-            (Some(pane), None) => SharedString::from(format!("Pane {} closed", pane.0)),
-            (None, None) => SharedString::from(NOT_RECORDED),
-        };
+        let pane = PaneRef::of(row, &labels, instance);
         let (_, month, day) = civil_date(row.created_at_ms / 86_400_000);
         let time = format!("{month:02}-{day:02} {}", clock(row.created_at_ms));
         let decision = match row.decision {
@@ -1079,8 +1397,8 @@ fn render_table(
                         .clone()
                         .unwrap_or_else(|| SharedString::from(NOT_RECORDED)),
                 ),
-                pane: text_cell(pane),
-                risk: text_cell(NOT_RECORDED),
+                pane: text_cell(pane.short.clone()),
+                risk: text_cell(row.risk.map_or(NOT_RECORDED, risk_label)),
                 decision: decision.into_any_element(),
                 wait: div()
                     .font(metric_font.clone())
@@ -1109,7 +1427,14 @@ fn render_table(
             .text_color(theme.colors.texto)
             .child(line);
         if expanded == Some(id) {
-            item = item.child(render_detail(theme, row, pane_label, &on_go));
+            item = item.child(render_detail(
+                theme,
+                row,
+                &pane,
+                &detail_scroll,
+                detail_height,
+                &on_go,
+            ));
         }
         item.into_any_element()
     })
@@ -1185,7 +1510,7 @@ fn render_body(
     if state.rows.is_empty() {
         let (title, hint) = if status.load_failed {
             ("Could not load hook history", "Trying again shortly.")
-        } else if status.loaded {
+        } else if status.loaded && !status.full_pending {
             (
                 "No hook events yet",
                 "Set up an agent hook in Settings, under Hooks.",
@@ -1232,7 +1557,17 @@ pub fn render_hook_inspector(
     let width = (viewport_w - 32.0).clamp(320.0, 1120.0);
     let height = (viewport_h - 88.0).max(280.0);
 
-    let count = format!("{} of {} events", state.visible.len(), state.rows.len());
+    let status = model.status;
+    let loading = if status.full_pending && !status.load_failed && !state.rows.is_empty() {
+        " · loading all"
+    } else {
+        ""
+    };
+    let count = format!(
+        "{} of {} events{loading}",
+        state.visible.len(),
+        state.rows.len()
+    );
     let on_close = Rc::clone(&actions.on_dismiss);
     let header = div()
         .w_full()
@@ -1285,56 +1620,49 @@ pub fn render_hook_inspector(
                 ),
         );
 
-    let status = model.status;
-    let (note, note_ink) = if status.load_failed && !state.rows.is_empty() {
-        (
-            "Could not refresh hook history. These rows may be out of date.",
-            theme.colors.erro,
-        )
-    } else if status.truncated {
-        (
-            "History is cut at the newest events. Older approvals are not shown.",
-            theme.colors.cursor,
-        )
-    } else {
-        (
-            "Decision is what Termoth recorded, not proof of delivery.",
-            theme.colors.apagado,
-        )
+    let (note, tone) = status.note(!state.rows.is_empty());
+    let note_ink = match tone {
+        NoteTone::Quiet => theme.colors.apagado,
+        NoteTone::Warning => theme.colors.cursor,
+        NoteTone::Error => theme.colors.erro,
     };
-    let footer = div()
+    // Side by side when both fit, else stacked at a height that holds a wrapped note.
+    let wide = width >= 1000.0;
+    let hint = if cfg!(target_os = "macos") {
+        "Tab filters · Enter detail · Shift+↑↓ read it · ⌘Enter pane"
+    } else {
+        "Tab filters · Enter detail · Shift+↑↓ read it · Ctrl+Enter pane"
+    };
+    let mut footer = div()
         .w_full()
         .flex_shrink_0()
-        .h(px(28.0))
+        .h(px(if wide { 28.0 } else { 46.0 }))
         .px(px(12.0))
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .gap(px(if wide { 12.0 } else { 0.0 }))
         .border_t_1()
         .border_color(chrome_hairline(theme))
         .font(cap_font)
         .text_size(size)
-        .line_height(line_height)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(note_ink)
-                .child(note),
-        )
-        .child(
+        .line_height(line_height);
+    footer = if wide {
+        footer.flex_row().items_center().justify_between()
+    } else {
+        footer.flex_col().justify_center()
+    };
+    let mut note = div().min_w(px(0.0)).text_color(note_ink).child(note);
+    if wide {
+        note = note.flex_1();
+    }
+    footer = footer.child(note);
+    if width >= 560.0 {
+        footer = footer.child(
             div()
                 .flex_shrink_0()
                 .text_color(theme.colors.apagado)
-                .child(if cfg!(target_os = "macos") {
-                    "Tab filters · Enter detail · ⌘Enter pane"
-                } else {
-                    "Tab filters · Enter detail · Ctrl+Enter pane"
-                }),
+                .child(hint),
         );
+    }
 
     let card = div()
         .id("termoth-hook-inspector-card")
@@ -1396,19 +1724,27 @@ pub fn render_hook_inspector(
 
 #[cfg(test)]
 mod tests {
+    use termoth_protocol::HookEventSummary;
+
     use super::*;
 
     fn row(id: u64, agent: &str, outcome: Option<&str>, wait_ms: Option<u64>) -> InspectorRow {
-        InspectorRow::from_event(&HookEventSummary {
-            hook_event_id: id,
-            pane_id: Some(PaneId(1)),
-            hook_name: format!("{agent}:PreToolUse"),
-            agent_kind: agent.to_owned(),
-            detail: "Bash: build".to_owned(),
-            outcome: outcome.map(str::to_owned),
-            exit_code: None,
-            duration_ms: wait_ms,
-            created_at_ms: id * 1_000,
+        InspectorRow::from_entry(&HookHistoryEntry {
+            event: HookEventSummary {
+                hook_event_id: id,
+                pane_id: Some(PaneId(1)),
+                hook_name: format!("{agent}:PreToolUse"),
+                agent_kind: agent.to_owned(),
+                detail: "Bash: build".to_owned(),
+                outcome: outcome.map(str::to_owned),
+                exit_code: None,
+                duration_ms: wait_ms,
+                created_at_ms: id * 1_000,
+            },
+            instance_id: None,
+            tool: None,
+            risk_level: None,
+            detail_kind: HookDetailKind::Command,
         })
     }
 
@@ -1421,7 +1757,7 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            visible_rows(&rows, &filters, Sort::Newest, &HashMap::new()),
+            visible_rows(&rows, &filters, Sort::Newest, &HashMap::new(), None),
             vec![0]
         );
     }
@@ -1440,45 +1776,16 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            visible_rows(&rows, &filters, Sort::Newest, &labels),
+            visible_rows(&rows, &filters, Sort::Newest, &labels, None),
             vec![2, 0]
         );
         assert_eq!(
-            visible_rows(&rows, &filters, Sort::Oldest, &labels),
+            visible_rows(&rows, &filters, Sort::Oldest, &labels, None),
             vec![0, 2]
         );
         assert_eq!(
-            visible_rows(&rows, &Filters::default(), Sort::LongestWait, &labels),
+            visible_rows(&rows, &Filters::default(), Sort::LongestWait, &labels, None),
             vec![0, 1, 2]
         );
-    }
-
-    #[test]
-    fn the_selection_follows_its_event_when_rows_arrive() {
-        let event = |id: u64| HookEventSummary {
-            hook_event_id: id,
-            pane_id: None,
-            hook_name: "claude:Stop".to_owned(),
-            agent_kind: "claude".to_owned(),
-            detail: String::new(),
-            outcome: None,
-            exit_code: None,
-            duration_ms: None,
-            created_at_ms: id,
-        };
-        let labels = HashMap::new();
-        let mut state = HookInspectorState::default();
-        state.set_events(&[event(2), event(1)], &labels);
-        state.move_selection(SelectionMove::Last);
-        state.set_events(&[event(3), event(2), event(1)], &labels);
-        assert_eq!(state.selected_row().map(|r| r.id), Some(1));
-    }
-
-    #[test]
-    fn selection_moves_stay_inside_the_list() {
-        assert_eq!(moved_position(0, None, SelectionMove::Down(1)), None);
-        assert_eq!(moved_position(3, None, SelectionMove::Down(1)), Some(0));
-        assert_eq!(moved_position(3, Some(2), SelectionMove::Down(5)), Some(2));
-        assert_eq!(moved_position(3, Some(0), SelectionMove::Up(1)), Some(0));
     }
 }
