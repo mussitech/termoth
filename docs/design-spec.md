@@ -173,7 +173,7 @@ Each workspace picks one of 8 curated muted colors harmonized with `noite` (`#12
 
 Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the row surface for crisp contrast. Sidebar badges are `22px` with a soft fill lifted from the row surface and no outline; where that fill would merge with the row it is lifted once more, and a glyph under 3:1 on it is lifted too:
 
-- **Detection priority:** Agent tools take precedence over host runtimes (`Claude` > `Antigravity` > `Codex` > `mthop`), followed by dev tools (`Rust`, `Node`, `Python`, `Docker`, `Git`, `Editor`, `SSH`), falling back to `Shell`. Matching is linear-time, word-boundary-aware, and bounded to 512 bytes per input.
+- **Detection priority:** The process name decides. A pane is named after the agent process (`claude`, `agy` / `antigravity`, `codex`, also with a platform suffix such as `codex-aarch64-apple-darwin`) nearest its shell, the one started last among equals, whatever that agent spawns, and an agent or `mthop` process wins over the title. An agent suspended at the prompt is still in the pane's process tree, so the pane keeps its icon. With no agent process, a shell in the foreground is always `Shell`. Otherwise the terminal title is a weak hint, matched on whole words (`notes-claude` is not Claude): agents (`Claude` > `Antigravity` > `Codex` > `mthop`) before dev tools (`Rust`, `Node`, `Python`, `Docker`, `Git`, `Editor`, `SSH`), falling back to `Shell`. Matching is linear-time and bounded to 512 bytes per input.
 - **Smart session titles:** Display priority is trimmed `custom_title` -> trimmed `osc_title` (collapsing raw `user@host:path` prompts to their trailing directory basename or `~`) -> `cwd` basename (Unix `/` and Windows `\`) -> fallback label.
 
 ## 10. Split Pane Header Bar (`26px`)
@@ -231,4 +231,21 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Go to pane:** disabled when the pane is gone, and for events not known to be from the current daemon run, because pane numbers restart with the daemon. The row and the detail say whether the run is an earlier one or unknown; with an older daemon it is always unknown.
 - **Stability:** rows are virtualised; the selection follows its event; new or pruned rows move the list only when it is at the top with nothing selected or open, and otherwise the first visible row stays.
 - **States:** loading, loading the rest, load failed, empty, no match, disconnected, older daemon, cut history.
+
+---
+
+## 15. Settings & About
+
+- **Surface:** opaque sheet at most `600px` wide with one height for every tab (the window height less `88px`, at most `520px`), so nothing moves on a tab switch. Each tab scrolls inside, from the top, and a line under it says `More below` or `More above`.
+- **Tabs:** `General`, `Hooks`, `Shortcuts`, `About`.
+- **Rows:** `General`, `Shortcuts` and `About` group rows on a `carvao` card under a caption; `Hooks` keeps its own layout. A row is a title, an optional note under it, and one value or control on the right.
+- **Reduced Motion:** saved with the layout once the person chooses.
+- **General:** `SETTINGS` (what can be changed), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
+- **About:** icon, name and one line on what Termoth is; `THIS BUILD` (version with the short commit, the daemon's version, `Copy details`); `CREDITS`; `LINKS`.
+- **Build:** the commit is set when the app is compiled. A build outside a git checkout shows the version alone. A commit does not say whether the tree had uncommitted changes.
+- **Daemon version:** only version numbers are compared. A difference is said in words, in the accent color.
+- **Copy details:** version, commit, daemon version, operating system and architecture, nothing else.
+- **Credits:** read from `THIRD_PARTY_NOTICES.md` at compile time; there is no second list. An entry's `Also includes` line is shown under its name.
+- **Links:** only pages of the public repository, opened in the browser. There is no update check.
+- **Opening:** `About Termoth` in the macOS application menu and in the command palette; both open this tab.
 

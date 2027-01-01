@@ -1227,21 +1227,35 @@ fn workspace_dnd_pinning_swap_zoom_and_close_contract() -> Result<(), Box<dyn Er
 fn session_badge_detection_and_smart_title_contract() {
     // Agent priority over host runtime + env-assignment skip across agent & dev passes.
     assert_eq!(
-        detect_session_badge(
-            Some("✳ Claude — termoth"),
-            Some("node /opt/claude/cli.js"),
-            Some("node"),
-        ),
+        detect_session_badge(Some("✳ Claude — termoth"), Some("node")),
         SessionBadgeKind::Claude
     );
     assert_eq!(
-        detect_session_badge(None, Some("CLAUDE_CONFIG_DIR=/tmp cargo check"), None),
+        detect_session_badge(Some("✳ Claude"), Some("cargo")),
+        SessionBadgeKind::Claude
+    );
+    assert_eq!(
+        detect_session_badge(Some("CLAUDE_CONFIG_DIR=/tmp cargo check"), None),
         SessionBadgeKind::Rust
+    );
+
+    // An agent process beats the title; a shell takes no icon from it; words match whole.
+    assert_eq!(
+        detect_session_badge(Some("claude helper"), Some("agy")),
+        SessionBadgeKind::Antigravity
+    );
+    assert_eq!(
+        detect_session_badge(Some("notes-claude"), Some("zsh")),
+        SessionBadgeKind::Shell
+    );
+    assert_eq!(
+        detect_session_badge(Some("notes-claude"), None),
+        SessionBadgeKind::Shell
     );
 
     // Hidden dotfiles, file path arguments, and shell prompts must not misfire.
     assert_eq!(
-        detect_session_badge(Some("vim Cargo.toml"), None, None),
+        detect_session_badge(Some("vim Cargo.toml"), None),
         SessionBadgeKind::Editor
     );
     for cmd in [
@@ -1250,24 +1264,24 @@ fn session_badge_detection_and_smart_title_contract() {
         "ls -la .git",
     ] {
         assert_eq!(
-            detect_session_badge(Some(cmd), Some(cmd), Some("zsh")),
+            detect_session_badge(Some(cmd), Some("zsh")),
             SessionBadgeKind::Shell
         );
     }
     assert_eq!(
-        detect_session_badge(Some("dev@box:~/projects/docker"), None, Some("zsh")),
+        detect_session_badge(Some("dev@box:~/projects/docker"), Some("zsh")),
         SessionBadgeKind::Shell
     );
 
     // MAX_BADGE_SCAN_BYTES: UTF-8 boundary safe and backs up on mid-word truncation ("github" != "git").
     let mid_word = format!("{} github", "a".repeat(MAX_BADGE_SCAN_BYTES - 4));
     assert_eq!(
-        detect_session_badge(Some(&mid_word), None, None),
+        detect_session_badge(Some(&mid_word), None),
         SessionBadgeKind::Shell
     );
     let oversized_utf8 = format!("{} claude", "é".repeat(MAX_BADGE_SCAN_BYTES));
     assert_eq!(
-        detect_session_badge(Some(&oversized_utf8), None, None),
+        detect_session_badge(Some(&oversized_utf8), None),
         SessionBadgeKind::Shell
     );
 

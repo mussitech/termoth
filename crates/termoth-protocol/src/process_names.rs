@@ -1,0 +1,66 @@
+//! Process names that the monitor and the session badges must read the same way.
+
+/// A coding agent recognised by the name of its process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodingAgent {
+    Claude,
+    Antigravity,
+    Codex,
+}
+
+fn base_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stem) => stem.to_owned(),
+        None => lower,
+    }
+}
+
+impl CodingAgent {
+    /// Matches a whole executable name, with or without `.exe`, ignoring ASCII case. The name may
+    /// carry a platform suffix that starts with a known architecture
+    /// (`codex-aarch64-apple-darwin`, possibly cut short by the OS).
+    #[must_use]
+    pub fn from_process_name(name: &str) -> Option<Self> {
+        let base = base_name(name);
+        let agent = match base.split_once('-') {
+            Some((agent, platform))
+                if matches!(
+                    platform.split('-').next(),
+                    Some("aarch64" | "arm64" | "x86_64" | "x64")
+                ) =>
+            {
+                agent
+            }
+            _ => base.as_str(),
+        };
+        match agent {
+            "claude" => Some(Self::Claude),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` if `name` identifies a generic shell or terminal wrapper rather than a
+/// user-facing foreground command.
+#[must_use]
+pub fn is_shell_or_wrapper(name: &str) -> bool {
+    matches!(
+        base_name(name).as_str(),
+        "zsh"
+            | "bash"
+            | "sh"
+            | "dash"
+            | "fish"
+            | "nu"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "login"
+            | "conhost"
+            | "openconsole"
+            | "script"
+    )
+}

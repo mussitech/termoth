@@ -1,5 +1,6 @@
 use gpui::Hsla;
 use serde::{Deserialize, Serialize};
+use termoth_protocol::{CodingAgent, is_shell_or_wrapper};
 use termoth_vt::RgbColor;
 
 use crate::layout::{MAX_WORKSPACE_NAME_CHARS, is_disallowed_label_char, sanitize_label_text};
@@ -172,71 +173,39 @@ impl SessionBadgeKind {
 
 /// Detects the active tool or agent [`SessionBadgeKind`] in bounded linear time.
 ///
-/// Each input is truncated to [`MAX_BADGE_SCAN_BYTES`] on a UTF-8 word boundary before
-/// trimming or prompt classification. Agent identities (`Claude`, `Antigravity`, `Codex`,
-/// `Mthop`) always take priority over host runtimes (`node`, `python`, shell), while
-/// environment assignments (`KEY=VALUE`), hidden dotfiles (`.git`, `.claude`), and file
-/// path arguments (`ls ~/.claude/settings.json`, `cat /tmp/docker-compose.yml`) never
-/// trigger false badges.
+/// The process name decides: an agent found as a process wins outright, and a shell in the
+/// foreground is a shell whatever its title says. The OSC title is a weak hint for the rest
+/// (`ssh`, a runtime hosting an agent, or a pane not sampled yet): its words match whole, and
+/// environment assignments (`KEY=VALUE`), hidden dotfiles and file path arguments never match.
+///
+/// Each input is truncated to [`MAX_BADGE_SCAN_BYTES`] on a UTF-8 word boundary.
 #[must_use]
 pub fn detect_session_badge(
     osc_title: Option<&str>,
-    command: Option<&str>,
     process_name: Option<&str>,
 ) -> SessionBadgeKind {
     // Bound inputs before trim() and prompt detection so pathological whitespace/strings stay O(1).
-    let effective_osc = osc_title
+    let title = osc_title
         .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
         .filter(|title| !title.is_empty() && extract_user_host_path(title).is_none());
-    let bounded_cmd = command
+    let process = process_name
         .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
-        .filter(|s| !s.is_empty());
-    let bounded_proc = process_name
-        .map(|s| bounded_prefix(s, MAX_BADGE_SCAN_BYTES).trim())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| path_basename(s).unwrap_or(s).trim_start_matches('-'));
 
-    // Pass 1: Agent tools win across process, command executable (or runtime launcher script),
-    // and clean OSC title tokens in deterministic priority order.
-    let mut best_agent: Option<(u8, SessionBadgeKind)> = None;
-    let mut consider_agent = |candidate: Option<(u8, SessionBadgeKind)>| {
-        if let Some(c) = candidate
-            && best_agent.is_none_or(|current| c.0 < current.0)
-        {
-            best_agent = Some(c);
-        }
-    };
-
-    if let Some(proc_name) = bounded_proc {
-        consider_agent(detect_agent_in_executable(proc_name));
-    }
-    if let Some(cmd) = bounded_cmd {
-        consider_agent(detect_agent_in_command(cmd));
-    }
-    if let Some(title) = effective_osc {
-        consider_agent(detect_agent_in_osc_title(title));
-    }
-    if let Some((_, kind)) = best_agent {
+    if let Some((_, kind)) = process.and_then(match_agent_token) {
         return kind;
     }
-
-    // Pass 2: Dev tools in command-authoritative order: process -> command executable -> OSC title.
-    if let Some(proc_name) = bounded_proc
-        && let Some(kind) = detect_dev_in_executable(proc_name)
-    {
-        return kind;
-    }
-    if let Some(cmd) = bounded_cmd
-        && let Some(kind) = detect_dev_in_command(cmd)
-    {
-        return kind;
-    }
-    if let Some(title) = effective_osc
-        && let Some(kind) = detect_dev_in_osc_title(title)
-    {
-        return kind;
+    if process.is_some_and(is_shell_or_wrapper) {
+        return SessionBadgeKind::Shell;
     }
 
-    SessionBadgeKind::Shell
+    // Agents come before dev tools: a title may name the agent that a `node` process hosts.
+    title
+        .and_then(detect_agent_in_osc_title)
+        .or_else(|| process.and_then(match_dev_process))
+        .or_else(|| title.and_then(detect_dev_in_osc_title))
+        .unwrap_or(SessionBadgeKind::Shell)
 }
 
 /// Computes a clean, readable, sanitized session display title capped to
@@ -367,58 +336,28 @@ fn normalize_exec_token(token: &str) -> &str {
     trimmed
 }
 
-fn strip_script_extension(token: &str) -> &str {
-    for ext in [".mjs", ".cjs", ".jsx", ".tsx", ".js", ".ts", ".py"] {
-        if token.len() > ext.len()
-            && let Some(prefix_len) = token.len().checked_sub(ext.len())
-            && let Some(tail) = token.get(prefix_len..)
-            && tail.eq_ignore_ascii_case(ext)
-            && let Some(stem) = token.get(..prefix_len)
-        {
-            return stem;
-        }
-    }
-    token
-}
-
 fn match_agent_exact(token: &str) -> Option<(u8, SessionBadgeKind)> {
-    if token.eq_ignore_ascii_case("claude") || token.eq_ignore_ascii_case("anthropic") {
-        Some((0, SessionBadgeKind::Claude))
-    } else if token.eq_ignore_ascii_case("antigravity") || token.eq_ignore_ascii_case("agy") {
-        Some((1, SessionBadgeKind::Antigravity))
-    } else if token.eq_ignore_ascii_case("codex") {
-        Some((2, SessionBadgeKind::Codex))
-    } else if token.eq_ignore_ascii_case("mthop") {
-        Some((3, SessionBadgeKind::Mthop))
-    } else {
-        None
+    match CodingAgent::from_process_name(token) {
+        Some(CodingAgent::Claude) => Some((0, SessionBadgeKind::Claude)),
+        Some(CodingAgent::Antigravity) => Some((1, SessionBadgeKind::Antigravity)),
+        Some(CodingAgent::Codex) => Some((2, SessionBadgeKind::Codex)),
+        None if token.eq_ignore_ascii_case("anthropic") => Some((0, SessionBadgeKind::Claude)),
+        None if token.eq_ignore_ascii_case("mthop") => Some((3, SessionBadgeKind::Mthop)),
+        None => None,
     }
 }
 
-fn match_agent_token(token: &str) -> Option<(u8, SessionBadgeKind)> {
-    if token.is_empty() || token.starts_with('.') {
+/// Returns `token` as an executable name, or `None` for dotfiles and empty tokens.
+fn executable_word(token: &str) -> Option<&str> {
+    if token.starts_with('.') {
         return None;
     }
     let normalized = normalize_exec_token(token);
-    if normalized.is_empty() || normalized.starts_with('.') {
-        return None;
-    }
-    if let Some(found) = match_agent_exact(normalized) {
-        return Some(found);
-    }
-    // Only split hyphen/underscore compounds without file extensions (e.g. "claude-code", not "claude-config.json").
-    if !normalized.contains('.') {
-        let mut best: Option<(u8, SessionBadgeKind)> = None;
-        for part in normalized.split(['-', '_']) {
-            if let Some(candidate) = match_agent_exact(part)
-                && best.is_none_or(|current| candidate.0 < current.0)
-            {
-                best = Some(candidate);
-            }
-        }
-        return best;
-    }
-    None
+    (!normalized.is_empty() && !normalized.starts_with('.')).then_some(normalized)
+}
+
+fn match_agent_token(token: &str) -> Option<(u8, SessionBadgeKind)> {
+    executable_word(token).and_then(match_agent_exact)
 }
 
 fn is_python_token(token: &str) -> bool {
@@ -492,25 +431,15 @@ fn match_dev_exact(token: &str) -> Option<SessionBadgeKind> {
     }
 }
 
-fn match_dev_token(token: &str) -> Option<SessionBadgeKind> {
-    if token.is_empty() || token.starts_with('.') {
-        return None;
-    }
-    let normalized = normalize_exec_token(token);
-    if normalized.is_empty() || normalized.starts_with('.') {
-        return None;
-    }
-    if let Some(found) = match_dev_exact(normalized) {
-        return Some(found);
-    }
-    if !normalized.contains('.') {
-        for part in normalized.split(['-', '_']) {
-            if let Some(found) = match_dev_exact(part) {
-                return Some(found);
-            }
+/// Process names may be compounds of a tool (`cargo-nextest`, `docker-compose`).
+fn match_dev_process(process: &str) -> Option<SessionBadgeKind> {
+    let word = executable_word(process)?;
+    match_dev_exact(word).or_else(|| {
+        if word.contains('.') {
+            return None;
         }
-    }
-    None
+        word.split(['-', '_']).find_map(match_dev_exact)
+    })
 }
 
 fn is_env_assignment(arg: &str) -> bool {
@@ -523,95 +452,7 @@ fn is_env_assignment(arg: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_command_wrapper(exec: &str) -> bool {
-    exec.eq_ignore_ascii_case("env")
-        || exec.eq_ignore_ascii_case("sudo")
-        || exec.eq_ignore_ascii_case("doas")
-        || exec.eq_ignore_ascii_case("time")
-        || exec.eq_ignore_ascii_case("exec")
-        || exec.eq_ignore_ascii_case("command")
-        || exec.eq_ignore_ascii_case("nohup")
-        || exec.eq_ignore_ascii_case("nice")
-        || exec.eq_ignore_ascii_case("npx")
-        || exec.eq_ignore_ascii_case("pnpx")
-        || exec.eq_ignore_ascii_case("bunx")
-}
-
-fn is_runtime_launcher(exec: &str) -> bool {
-    exec.eq_ignore_ascii_case("node")
-        || exec.eq_ignore_ascii_case("bun")
-        || exec.eq_ignore_ascii_case("deno")
-        || is_python_token(exec)
-}
-
-/// Resolves the primary executable token and the iterator of remaining command arguments,
-/// skipping leading `KEY=VALUE` environment assignments and transparent command wrappers.
-fn split_command_executable(cmd: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
-    let mut words = cmd.split_whitespace();
-    for raw in words.by_ref() {
-        let stripped = strip_wrapping_punct(raw);
-        if stripped.is_empty() || stripped.starts_with('-') || is_env_assignment(stripped) {
-            continue;
-        }
-        let exec = if stripped.contains('/') || stripped.contains('\\') {
-            path_basename(stripped).unwrap_or(stripped)
-        } else {
-            stripped
-        };
-        let normalized = normalize_exec_token(exec);
-        if is_command_wrapper(normalized) {
-            continue;
-        }
-        return Some((exec, words));
-    }
-    None
-}
-
-fn detect_agent_in_executable(raw: &str) -> Option<(u8, SessionBadgeKind)> {
-    let base = path_basename(raw).unwrap_or(raw);
-    match_agent_token(base)
-}
-
-fn detect_dev_in_executable(raw: &str) -> Option<SessionBadgeKind> {
-    let base = path_basename(raw).unwrap_or(raw);
-    match_dev_token(base)
-}
-
-fn detect_agent_in_command(cmd: &str) -> Option<(u8, SessionBadgeKind)> {
-    let (exec, args) = split_command_executable(cmd)?;
-    if let Some(agent) = match_agent_token(exec) {
-        return Some(agent);
-    }
-    // Only inspect a script path argument when launched directly through a script runtime
-    // (e.g. `node /opt/claude/cli.js`), ignoring dotfiles (`.claude`) and arbitrary file args.
-    let norm_exec = normalize_exec_token(exec);
-    if !is_runtime_launcher(norm_exec) {
-        return None;
-    }
-    let arg = args
-        .map(strip_wrapping_punct)
-        .find(|arg| !arg.is_empty() && !arg.starts_with('-') && !is_env_assignment(arg))?;
-    let mut best: Option<(u8, SessionBadgeKind)> = None;
-    for segment in arg.split(['/', '\\']) {
-        if segment.is_empty() || segment.starts_with('.') {
-            continue;
-        }
-        let stem = strip_script_extension(segment);
-        if let Some(candidate) = match_agent_token(stem)
-            && best.is_none_or(|current| candidate.0 < current.0)
-        {
-            best = Some(candidate);
-        }
-    }
-    best
-}
-
-fn detect_dev_in_command(cmd: &str) -> Option<SessionBadgeKind> {
-    let (exec, _) = split_command_executable(cmd)?;
-    match_dev_token(exec)
-}
-
-fn detect_agent_in_osc_title(title: &str) -> Option<(u8, SessionBadgeKind)> {
+fn detect_agent_in_osc_title(title: &str) -> Option<SessionBadgeKind> {
     let mut best: Option<(u8, SessionBadgeKind)> = None;
     let mut saw_word = false;
     for raw in title.split_whitespace() {
@@ -638,7 +479,7 @@ fn detect_agent_in_osc_title(title: &str) -> Option<(u8, SessionBadgeKind)> {
             best = Some(candidate);
         }
     }
-    best
+    best.map(|(_, kind)| kind)
 }
 
 fn detect_dev_in_osc_title(title: &str) -> Option<SessionBadgeKind> {
@@ -661,7 +502,7 @@ fn detect_dev_in_osc_title(title: &str) -> Option<SessionBadgeKind> {
             saw_word = true;
             segment
         };
-        if let Some(kind) = match_dev_token(candidate_token) {
+        if let Some(kind) = executable_word(candidate_token).and_then(match_dev_exact) {
             return Some(kind);
         }
     }
