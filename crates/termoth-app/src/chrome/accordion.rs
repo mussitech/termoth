@@ -19,10 +19,53 @@ struct Tween {
 }
 
 impl Tween {
+    /// The one condition that stops the frames and pins the value to its exact target.
+    fn settled(&self, now: Instant) -> bool {
+        (self.from - self.to).abs() <= f32::EPSILON
+            || now.saturating_duration_since(self.started_at) >= ACCORDION_DURATION
+    }
+
     fn value(&self, now: Instant) -> f32 {
+        if self.settled(now) {
+            return self.to;
+        }
         let elapsed = now.saturating_duration_since(self.started_at);
         let delta = (elapsed.as_secs_f32() / ACCORDION_DURATION.as_secs_f32()).min(1.0);
         self.from + (self.to - self.from) * ease_out_quint()(delta)
+    }
+}
+
+/// Owner-side record of one section's open state, so it can tell whether the section is still
+/// moving without reaching into element state.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionMotion {
+    open: bool,
+    changed_at: Option<Instant>,
+}
+
+impl SectionMotion {
+    #[must_use]
+    pub const fn new(open: bool) -> Self {
+        Self {
+            open,
+            changed_at: None,
+        }
+    }
+
+    /// Call once per render with the same `open` and `animate` handed to the [`Accordion`].
+    pub fn observe(&mut self, open: bool, animate: bool, now: Instant) {
+        if !animate {
+            self.changed_at = None;
+        } else if self.open != open {
+            self.changed_at = Some(now);
+        }
+        self.open = open;
+    }
+
+    #[must_use]
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.changed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < ACCORDION_DURATION)
     }
 }
 
@@ -110,7 +153,7 @@ impl Element for Accordion {
                     };
                 }
                 let progress = tween.value(now);
-                if (progress - target).abs() > f32::EPSILON {
+                if !tween.settled(now) {
                     window.request_animation_frame();
                 }
                 (progress, Some(tween))

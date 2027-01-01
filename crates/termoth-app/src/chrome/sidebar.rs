@@ -17,10 +17,10 @@ use crate::chrome::drag_preview::{
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
-    UiCallback2, UiCallback3, caption_font, chrome_hairline, mono_metric_font, overlay_hairline,
-    quiet_session_badge_with_status, render_inline_rename_input, session_glyph_with_status,
-    ui_body_font, ui_label_font, ui_semibold_font, workspace_accent, workspace_active_surface,
-    workspace_hover_surface,
+    UiCallback2, UiCallback3, aggregate_cursor_state, caption_font, chrome_hairline,
+    mono_metric_font, overlay_hairline, quiet_session_badge_with_status,
+    render_inline_rename_input, session_glyph_with_status, ui_body_font, ui_label_font,
+    ui_semibold_font, workspace_accent, workspace_active_surface, workspace_hover_surface,
 };
 
 /// Live vertical drag-move geometry when a dragged workspace hovers over another section.
@@ -77,6 +77,8 @@ pub struct SidebarProjectItem {
     pub name: SharedString,
     pub color: WorkspaceColor,
     pub collapsed: bool,
+    /// `false` once a collapsed section has settled, so its rows are not built.
+    pub body_mounted: bool,
     pub active: bool,
     pub hovered: bool,
     pub git: Option<SanitizedGitSummary>,
@@ -90,8 +92,8 @@ pub struct SidebarActions {
     pub on_start_drag_workspace: UiCallback<ProjectId>,
     pub on_drag_move_workspace: UiCallback<SidebarWorkspaceDragMove>,
     pub on_drag_workspace_to_end: UiCallback<ProjectId>,
-    /// Click on a workspace name, with the click count: toggles once, renames on double.
-    pub on_click_workspace_name: UiCallback2<ProjectId, usize>,
+    /// Second click on a workspace name; the first one bubbles to the header.
+    pub on_double_click_workspace_name: UiCallback<ProjectId>,
     pub on_open_workspace_menu: UiCallback2<ProjectId, Point<Pixels>>,
     pub on_hover_project: UiCallback2<ProjectId, bool>,
     pub on_select_tab: UiCallback2<ProjectId, TabId>,
@@ -164,6 +166,19 @@ const TAB_ROW_HEIGHT: f32 = 46.0;
 const PANE_ROW_HEIGHT: f32 = 26.0;
 const EMPTY_ROW_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 3.0;
+const SECTION_BORDER_WIDTH: f32 = 1.0;
+const RAIL_WIDTH: f32 = 2.0;
+const RAIL_GAP: f32 = 4.0;
+/// Right seam of the sidebar drawer, taken out of the configured sidebar width.
+pub const SIDEBAR_HAIRLINE_WIDTH: f32 = 1.0;
+
+/// Laid-out width of a tab row, shared with its drag preview.
+#[must_use]
+pub fn sidebar_tab_row_width(theme: &TermothTheme) -> Pixels {
+    theme.geometry.sidebar_width
+        - theme.geometry.spacing_sm * 2.0
+        - px(SIDEBAR_HAIRLINE_WIDTH + SECTION_BORDER_WIDTH * 2.0 + RAIL_WIDTH + RAIL_GAP)
+}
 
 /// Laid-out height of a section's tab list, including split sub-pane rows.
 fn tab_list_height(tabs: &[SidebarTabItem]) -> f32 {
@@ -182,16 +197,13 @@ fn tab_list_height(tabs: &[SidebarTabItem]) -> f32 {
     height
 }
 
-/// Most urgent attention state hidden inside a section: `NeedsYou` first, then `Stuck`.
+/// Attention hidden inside a collapsed section, ranked like [`aggregate_cursor_state`].
 fn section_attention(project: &SidebarProjectItem) -> Option<CursorState> {
-    let states = || {
-        project.tabs.iter().flat_map(|tab| {
-            std::iter::once(tab.cursor_state).chain(tab.panes.iter().map(|p| p.cursor_state))
-        })
-    };
-    [CursorState::NeedsYou, CursorState::Stuck]
-        .into_iter()
-        .find(|wanted| states().any(|state| state == *wanted))
+    let states = project.tabs.iter().flat_map(|tab| {
+        std::iter::once(tab.cursor_state).chain(tab.panes.iter().map(|p| p.cursor_state))
+    });
+    Some(aggregate_cursor_state(states))
+        .filter(|state| matches!(state, CursorState::Stuck | CursorState::NeedsYou))
 }
 
 /// Renders the collapsible `244px` Workspaces sidebar with borderless accordion sections, color
@@ -379,7 +391,7 @@ pub fn render_sidebar(
             .flex()
             .flex_col()
             .rounded(theme.geometry.radius_control)
-            .border_1()
+            .border(px(SECTION_BORDER_WIDTH))
             .border_color(if is_dragged_ws {
                 theme.colors.luz.alpha(0.55)
             } else {
@@ -435,7 +447,7 @@ pub fn render_sidebar(
         // Single-row accordion header: chevron, color dot, editable name, tab count, attention dot
         // and the fixed-width `[× ⋮ +]` action cluster. The whole row toggles the section.
         let on_toggle_collapse = Rc::clone(&actions.on_toggle_collapse_project);
-        let on_click_name = Rc::clone(&actions.on_click_workspace_name);
+        let on_double_click_name = Rc::clone(&actions.on_double_click_workspace_name);
         let on_new_tab_ws = Rc::clone(&actions.on_new_tab_in_project);
         let on_open_ws_menu_btn = Rc::clone(&actions.on_open_workspace_menu);
         let on_open_ws_menu_ctx = Rc::clone(&actions.on_open_workspace_menu);
@@ -481,8 +493,10 @@ pub fn render_sidebar(
                 .items_center()
                 .overflow_hidden()
                 .on_click(move |ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click_name(project_id, ev.click_count(), window, cx);
+                    if ev.click_count() >= 2 {
+                        cx.stop_propagation();
+                        on_double_click_name(project_id, window, cx);
+                    }
                 })
                 .child(
                     div()
@@ -520,18 +534,19 @@ pub fn render_sidebar(
                     .text_color(theme.colors.apagado)
                     .child(SharedString::from(tab_count.to_string())),
             );
-            if project.collapsed
-                && let Some(state) = section_attention(project)
-            {
-                title_block = title_block.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .flex_shrink_0()
-                        .rounded(theme.geometry.radius_pill)
-                        .bg(theme.cursor_color(state)),
-                );
-            }
+        }
+        // Stays up during an inline rename, where the input gives up the width.
+        if project.collapsed
+            && let Some(state) = section_attention(project)
+        {
+            title_block = title_block.child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(theme.cursor_color(state)),
+            );
         }
 
         // Fixed-width zero-CLS header action slot (`[× ⋮ +]`):
@@ -715,6 +730,19 @@ pub fn render_sidebar(
             .child(header_actions);
 
         section_content = section_content.child(project_header);
+
+        let body_id = SharedString::from(format!("sidebar-ws-body-{}", project_id.0));
+        if !project.body_mounted {
+            section_content = section_content.child(Accordion::new(
+                body_id,
+                false,
+                animate_accordion,
+                px(0.0),
+                div(),
+            ));
+            project_list = project_list.child(section.child(section_content));
+            continue;
+        }
 
         // Collapsible body. Every row has a fixed height, summed here for the accordion.
         let mut body = div()
@@ -1414,10 +1442,10 @@ pub fn render_sidebar(
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
-                .gap(px(4.0))
+                .gap(px(RAIL_GAP))
                 .child(
                     div()
-                        .w(px(2.0))
+                        .w(px(RAIL_WIDTH))
                         .flex_shrink_0()
                         .rounded(theme.geometry.radius_pill)
                         .bg(accent.alpha(0.55)),
@@ -1425,7 +1453,7 @@ pub fn render_sidebar(
                 .child(tabs_col),
         );
         section_content = section_content.child(Accordion::new(
-            SharedString::from(format!("sidebar-ws-body-{}", project_id.0)),
+            body_id,
             !project.collapsed,
             animate_accordion,
             px(body_height),

@@ -70,12 +70,12 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 
 ## 6. Motion & Reduced Motion
 
-- **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions (crisp deceleration, zero overshoot).
+- **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).
 - **Duration scale:**
   - `140ms` — micro-interactions (hover background, opacity action reveal, active pill state).
   - `180ms` — surface transitions (popover/menu open and close, focus ring settle).
   - `220ms` — structural layout transitions (sidebar collapse/expand, split drawer motion).
-- **Sidebar accordion:** workspace sections open and close over `160ms` with `ease_out_quint`, retargeting from the current height on rapid toggles. It snaps while a sidebar drag is active so drop targets stay put.
+- **Sidebar accordion:** workspace sections open and close over `160ms` with `ease_out_quint`, retargeting from the current height on rapid toggles. It snaps while a sidebar drag is active so drop targets stay put. Sidebar `×` clicks are ignored while a section is moving.
 - **Mandatory reduced-motion support:** When the OS requests reduced motion, all transition durations resolve to `0ms` and the `NeedsYou` cursor switches from blinking to a steady high-contrast gold (`cursor` `#d9b36a`) indicator.
 
 ## 7. Strict Anti-Patterns
@@ -90,10 +90,10 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 
 Sidebar workspace groups are borderless editorial sections directly on `carvao`: no card box, no box-in-box, no blur.
 
-- **Header (`30px`, one row):** collapse chevron, `6px` color dot, name, inline tab count, then the fixed `× ⋮ +` actions (`×` and `⋮` appear on hover in reserved slots). Clicking anywhere on the row toggles the section; right-click opens the workspace menu.
-- **Name:** double-click renames inline. A single click on the name text waits `220ms` before toggling, so a double-click never moves the section.
-- **Collapsed attention:** a `6px` dot (`cursor` for `NeedsYou`, else `erro` for `Stuck`) when any hidden tab needs attention.
-- **Body (expanded only):** an `18px` git subline, then the tab list behind a `2px` rail in the workspace color.
+- **Header (`30px`, one row):** collapse chevron, `6px` color dot, name, inline tab count, then the fixed `× ⋮ +` actions (`×` and `⋮` appear on hover in reserved slots). A single click anywhere on the row, name included, toggles the section at once; on a workspace with no tabs it selects the workspace instead. Right-click opens the workspace menu, whose first item, **Switch to Workspace**, selects it (disabled for the active one).
+- **Name:** double-click renames inline. The first click toggles the section and the second reverses it from the current height, so the section moves briefly and ends as it started.
+- **Collapsed attention:** a `6px` dot (`erro` for `Stuck`, else `cursor` for `NeedsYou`) when any hidden tab needs attention. It stays visible during inline rename.
+- **Body (expanded only):** an `18px` git subline (plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `2px` rail in the workspace color.
 - **Rows:** only the active tab is tinted (`swatch` at 13% over `carvao`, `papel` at 8% for `default`) with a top-rim highlight and no border; hover uses a fainter tint (6% / 4%).
 - **Dragging:** the source section or tab becomes a ghost slot outlined in `luz`; floating previews use the same borderless rows and drop shadow.
 

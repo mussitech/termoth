@@ -25,6 +25,7 @@ pub enum ContextMenuKind {
         project_id: ProjectId,
         current_color: WorkspaceColor,
         collapsed: bool,
+        active: bool,
     },
     Tab {
         project_id: ProjectId,
@@ -51,6 +52,7 @@ pub struct ContextMenuState {
 /// Callbacks wired from floating context menus back into `WorkspaceView`.
 pub struct ContextMenuActions {
     pub on_dismiss: UiAction,
+    pub on_switch_workspace: UiCallback<ProjectId>,
     pub on_rename_workspace: UiCallback<ProjectId>,
     pub on_set_workspace_color: UiCallback2<ProjectId, WorkspaceColor>,
     pub on_new_tab_in_project: UiCallback<ProjectId>,
@@ -88,7 +90,7 @@ pub fn render_context_menu(
     let (label_font, _, label_lh) = ui_label_font(theme);
 
     let estimated_height = match state.kind {
-        ContextMenuKind::Workspace { .. } => 236.0,
+        ContextMenuKind::Workspace { .. } => 266.0,
         ContextMenuKind::Tab { .. } => 196.0,
         ContextMenuKind::Pane { .. } => 196.0,
     };
@@ -199,7 +201,14 @@ pub fn render_context_menu(
             project_id,
             current_color,
             collapsed,
+            active,
         } => {
+            let on_switch = {
+                let cb = Rc::clone(&actions.on_switch_workspace);
+                Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    cb(project_id, window, cx);
+                }) as UiAction
+            };
             let on_rename = {
                 let cb = Rc::clone(&actions.on_rename_workspace);
                 Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -300,7 +309,7 @@ pub fn render_context_menu(
                                 .text_size(cap_size)
                                 .line_height(cap_lh)
                                 .text_color(theme.colors.apagado)
-                                .child("CARD COLOR"),
+                                .child("WORKSPACE COLOR"),
                         )
                         .child(
                             div()
@@ -314,6 +323,14 @@ pub fn render_context_menu(
                 .child(swatch_row);
 
             card = card
+                .child(menu_item(
+                    "ctx-ws-switch",
+                    "\u{f061}",
+                    "Switch to Workspace",
+                    false,
+                    active,
+                    Some(on_switch),
+                ))
                 .child(menu_item(
                     "ctx-ws-rename",
                     "\u{f040}",

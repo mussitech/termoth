@@ -7,6 +7,7 @@ use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
+use crate::chrome::sidebar::sidebar_tab_row_width;
 use crate::chrome::{
     caption_font, mono_metric_font, quiet_session_badge_with_status, session_glyph_with_status,
     ui_body_font, ui_label_font, ui_semibold_font, workspace_accent, workspace_active_surface,
@@ -15,7 +16,7 @@ use crate::chrome::{
 /// Maximum number of inner tab rows shown inside a dragged workspace preview.
 pub const MAX_WORKSPACE_DRAG_PREVIEW_TABS: usize = 3;
 
-/// Compact snapshot of a tab row embedded inside a dragged workspace card preview.
+/// Compact snapshot of a tab row embedded inside a dragged workspace preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedWorkspaceTabPreview {
     pub title: SharedString,
@@ -26,7 +27,7 @@ pub struct DraggedWorkspaceTabPreview {
     pub active: bool,
 }
 
-/// Drag payload for vertical workspace-card live reordering inside the sidebar.
+/// Drag payload for vertical workspace live reordering inside the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedWorkspace {
     pub project_id: ProjectId,
@@ -64,7 +65,7 @@ pub struct DraggedPane {
 /// Computes the post-removal live reorder slot during pointer drag-and-drop with midpoint
 /// hysteresis and monotonic pointer-direction guards so tall-vs-short swaps never oscillate.
 ///
-/// - Pass `current_idx = Some(cur)` when reordering inside the same container (workspace cards,
+/// - Pass `current_idx = Some(cur)` when reordering inside the same container (workspace sections,
 ///   same-workspace sidebar tabs, or titlebar header tabs).
 /// - Pass `current_idx = None` when dragging a tab across into a different workspace container.
 /// - Returns `None` when no reorder should occur for this pointer sample.
@@ -122,7 +123,7 @@ pub fn compute_live_reorder_target(
 
 /// Returns `true` when `pointer` lies inside the central `25%..=75%` hysteresis band of
 /// `[bounds_start, bounds_start + bounds_extent]`, keeping cross-workspace tab entry onto a
-/// workspace card header or empty drop area smooth and oscillation-free.
+/// workspace header or empty drop area smooth and oscillation-free.
 #[must_use]
 pub fn is_in_center_drop_band(pointer: f32, bounds_start: f32, bounds_extent: f32) -> bool {
     if !pointer.is_finite()
@@ -410,7 +411,7 @@ impl Render for DragPreviewView {
                 };
 
                 let mut row = div()
-                    .w(px(214.0))
+                    .w(sidebar_tab_row_width(&theme))
                     .h(px(46.0))
                     .px(px(7.0))
                     .flex()
