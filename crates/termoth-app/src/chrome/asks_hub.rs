@@ -134,6 +134,95 @@ pub struct AsksHubAskItem {
     pub in_flight: bool,
     pub selected: bool,
     pub expanded: bool,
+    /// Set for a question between agents.
+    pub question: Option<AgentQuestion>,
+}
+
+/// Who asks whom in a question between agents, and for how long it has waited.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentQuestion {
+    pub asker: SharedString,
+    pub asked: SharedString,
+    /// `None` when the asked session is not in the peer list.
+    pub asked_open: Option<bool>,
+    /// Short age such as `5m`; `None` when the question has no time.
+    pub age: Option<SharedString>,
+}
+
+impl fmt::Debug for AgentQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentQuestion")
+            .field("asker_len", &self.asker.len())
+            .field("asked_len", &self.asked.len())
+            .field("asked_open", &self.asked_open)
+            .field("age", &self.age)
+            .finish()
+    }
+}
+
+/// Short age of `then_ms` seen from `now_ms` (`now`, `5m`, `3h`, `2d`); `None` when unknown.
+#[must_use]
+pub fn format_age(now_ms: u64, then_ms: u64) -> Option<String> {
+    if then_ms == 0 {
+        return None;
+    }
+    let secs = now_ms.saturating_sub(then_ms) / 1000;
+    Some(match secs {
+        0..60 => "now".to_owned(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    })
+}
+
+/// Heading of the group a source belongs to. The app's ask order keeps each group contiguous.
+const fn ask_group_label(source: PendingAskSource) -> &'static str {
+    match source {
+        PendingAskSource::HookApproval | PendingAskSource::SystemAlert => "APPROVALS",
+        PendingAskSource::MthopMessage => "BETWEEN AGENTS · nothing to approve",
+        PendingAskSource::DecisionFile => "DECISIONS",
+    }
+}
+
+/// Position of the ask at `index` among the hub list children, counting the group headings.
+#[must_use]
+pub fn ask_list_child_index(asks: &[PendingAskSummary], index: usize) -> usize {
+    let mut last = None;
+    let headings = asks
+        .iter()
+        .take(index.saturating_add(1))
+        .filter(|ask| {
+            let label = ask_group_label(ask.source);
+            last.replace(label) != Some(label)
+        })
+        .count();
+    index.saturating_add(headings)
+}
+
+/// The shortcut line, naming only the keys that act on the selected ask.
+fn footer_legend_text(model: &AsksHubModel) -> String {
+    if model.deny_reason_editing {
+        return "↵ send deny · Esc cancel".to_owned();
+    }
+    let mut keys = Vec::new();
+    if !model.items.is_empty() {
+        keys.push("↑↓ navigate");
+    }
+    if let Some(item) = model.items.iter().find(|item| item.selected) {
+        let decidable = item.resolvable && !item.in_flight;
+        if decidable {
+            keys.push("s approve");
+        }
+        keys.push("v inspect");
+        if decidable {
+            keys.push("n deny");
+        }
+        if item.pane_id.is_some() {
+            keys.push("↵ jump to pane");
+        }
+    }
+    keys.push("Esc close");
+    keys.join(" · ")
 }
 
 impl fmt::Debug for AsksHubAskItem {
@@ -276,11 +365,11 @@ pub(crate) fn risk_badge_spec(
     }
 }
 
-const fn read_only_hint(source: PendingAskSource) -> &'static str {
+const fn read_only_hint(source: PendingAskSource) -> Option<&'static str> {
     match source {
-        PendingAskSource::MthopMessage => "Read-only · Reply in terminal",
-        PendingAskSource::DecisionFile => "Read-only · Decision file",
-        PendingAskSource::HookApproval | PendingAskSource::SystemAlert => "Read-only",
+        PendingAskSource::MthopMessage => None,
+        PendingAskSource::DecisionFile => Some("Read-only · Decision file"),
+        PendingAskSource::HookApproval | PendingAskSource::SystemAlert => Some("Read-only"),
     }
 }
 
@@ -384,29 +473,45 @@ pub(crate) fn render_feedback_banner(
         )
 }
 
+/// Secondary text of an ask card. `apagado` is below 4.5:1 on the selected card's fill.
+fn meta_ink(theme: &TermothTheme, selected: bool) -> Hsla {
+    if selected {
+        theme.colors.texto
+    } else {
+        theme.colors.apagado
+    }
+}
+
+/// Small bordered label; callers may override its padding and text size.
+pub(crate) fn badge_chip(
+    theme: &TermothTheme,
+    text: SharedString,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> Div {
+    let (metric_font, _, _) = mono_metric_font(theme);
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(theme.geometry.radius_compact)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font(metric_font)
+        .text_size(px(10.5))
+        .line_height(px(14.0))
+        .text_color(fg)
+        .child(text)
+}
+
 /// Shared ask metadata badge row (priority, source, risk, optional truncation indicator, and pane
 /// label) reused by both Pending Asks Hub and Page 2 Agent View.
 pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem) -> Div {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let (metric_font, _, _) = mono_metric_font(theme);
     let (prio_label, prio_bg, prio_border, prio_fg) = priority_badge_spec(theme, item.priority);
     let (risk_label, risk_bg, risk_border, risk_fg) = risk_badge_spec(theme, item.risk_level);
-
-    let badge_chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
-        div()
-            .flex_shrink_0()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(theme.geometry.radius_compact)
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .font(metric_font.clone())
-            .text_size(px(10.5))
-            .line_height(px(14.0))
-            .text_color(fg)
-            .child(text)
-    };
 
     let mut meta_row = div()
         .w_full()
@@ -416,18 +521,21 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
         .gap(px(6.0))
         .overflow_hidden()
         .child(badge_chip(
+            theme,
             SharedString::from(prio_label),
             prio_bg,
             prio_border,
             prio_fg,
         ))
         .child(badge_chip(
+            theme,
             SharedString::from(source_label(item.source)),
             theme.colors.noite,
             chrome_hairline(theme),
             theme.colors.texto,
         ))
         .child(badge_chip(
+            theme,
             SharedString::from(risk_label),
             risk_bg,
             risk_border,
@@ -442,6 +550,7 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
             theme.colors.cursor
         };
         meta_row = meta_row.child(badge_chip(
+            theme,
             SharedString::from("truncated"),
             warn_accent.alpha(0.14),
             warn_accent.alpha(0.38),
@@ -458,7 +567,7 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
                 .font(cap_font)
                 .text_size(cap_size)
                 .line_height(cap_lh)
-                .text_color(theme.colors.apagado)
+                .text_color(meta_ink(theme, item.selected))
                 .child(SharedString::from(format!("· {pane_label}"))),
         );
     }
@@ -466,10 +575,26 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
     meta_row
 }
 
-/// Shared single-line collapsed redacted command summary box for an ask card.
+/// `5m ago · waiting for X, which is closed`.
+fn question_status_line(question: &AgentQuestion) -> String {
+    let state = match question.asked_open {
+        Some(true) => ", which is open",
+        Some(false) => ", which is closed",
+        None => "",
+    };
+    let waiting = format!("waiting for {}{state}", question.asked);
+    match question.age.as_deref() {
+        Some("now") => format!("just now · {waiting}"),
+        Some(age) => format!("{age} ago · {waiting}"),
+        None => waiting,
+    }
+}
+
+/// Shared collapsed redacted summary box for an ask card, cut after `lines` lines.
 pub(crate) fn render_ask_summary_preview(
     theme: &TermothTheme,
     summary_detail: &SharedString,
+    lines: usize,
 ) -> Div {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
     div()
@@ -480,12 +605,20 @@ pub(crate) fn render_ask_summary_preview(
         .bg(theme.colors.noite)
         .border_1()
         .border_color(chrome_hairline(theme))
-        .truncate()
+        .overflow_hidden()
         .font(metric_font)
         .text_size(metric_size)
         .line_height(metric_lh)
         .text_color(theme.colors.texto)
-        .child(summary_detail.clone())
+        .child(if lines > 1 {
+            div()
+                .w_full()
+                .text_ellipsis()
+                .line_clamp(lines)
+                .child(summary_detail.clone())
+        } else {
+            div().w_full().truncate().child(summary_detail.clone())
+        })
 }
 
 /// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
@@ -822,23 +955,15 @@ pub(crate) fn render_cas_action_buttons(
         // Approve or Deny controls.
         let inspect_id = item.ask_id.clone();
         primary_actions = primary_actions
-            .child(
+            .children(read_only_hint(item.source).map(|hint| {
                 div()
-                    .h(px(24.0))
-                    .px(px(8.0))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .bg(theme.colors.noite)
-                    .border_1()
-                    .border_color(chrome_hairline(theme))
                     .font(cap_font.clone())
                     .text_size(cap_size)
                     .line_height(cap_lh)
-                    .text_color(theme.colors.apagado)
-                    .child(read_only_hint(item.source)),
-            )
+                    .text_color(meta_ink(theme, item.selected))
+                    .child(hint)
+            }))
             .child(
                 div()
                     .id(SharedString::from(format!(
@@ -906,15 +1031,17 @@ pub fn render_asks_hub(
     let ghost_hover_bg = theme.colors.papel.alpha(0.10);
     let ghost_hover_fg = theme.colors.papel;
 
-    let count_text = if model.total_count == 0 {
-        SharedString::from("0 pending")
-    } else if model.blocking_count > 0 {
-        SharedString::from(format!(
-            "{} blocking · {} total",
-            model.blocking_count, model.total_count
-        ))
-    } else {
-        SharedString::from(format!("{} total", model.total_count))
+    let questions = model
+        .items
+        .iter()
+        .filter(|item| item.source == PendingAskSource::MthopMessage)
+        .count();
+    let for_you = model.total_count.saturating_sub(questions);
+    let count_text = match (for_you, questions) {
+        (0, 0) => SharedString::from("0 pending"),
+        (_, 0) => SharedString::from(format!("{for_you} for you")),
+        (0, _) => SharedString::from(format!("{questions} between agents")),
+        _ => SharedString::from(format!("{for_you} for you · {questions} between agents")),
     };
 
     let (count_bg, count_border, count_fg) = if model.blocking_count > 0 {
@@ -1089,7 +1216,21 @@ pub fn render_asks_hub(
         let subtle_btn_hover_bg = theme.colors.papel.alpha(0.10);
         let subtle_btn_hover_fg = theme.colors.papel;
 
+        let mut last_group = None;
         for item in &model.items {
+            let group = ask_group_label(item.source);
+            if last_group.replace(group) != Some(group) {
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .font(cap_font.clone())
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme.colors.apagado)
+                        .child(group),
+                );
+            }
             // Stable element identity keyed strictly on source + ask_id (never list index) so
             // live reorder/insertion can never retarget a GPUI click handler to another ask.
             let item_key = ask_item_key(item);
@@ -1111,24 +1252,47 @@ pub fn render_asks_hub(
                 .p(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(render_ask_meta_badges(theme, item))
-                .child(
+                .gap(px(6.0));
+            let title = match item.question.as_ref() {
+                Some(question) => {
+                    SharedString::from(format!("{} asks {}", question.asker, question.asked))
+                }
+                None => {
+                    card_content = card_content.child(render_ask_meta_badges(theme, item));
+                    item.title.clone()
+                }
+            };
+            card_content = card_content.child(
+                div()
+                    .w_full()
+                    .font(label_font.clone())
+                    .text_size(label_size)
+                    .line_height(label_lh)
+                    .text_color(theme.colors.papel)
+                    .child(title),
+            );
+            if let Some(question) = item.question.as_ref() {
+                card_content = card_content.child(
                     div()
                         .w_full()
-                        .font(label_font.clone())
-                        .text_size(label_size)
-                        .line_height(label_lh)
-                        .text_color(theme.colors.papel)
-                        .child(item.title.clone()),
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(meta_ink(theme, item.selected))
+                        .child(SharedString::from(question_status_line(question))),
                 );
+            }
 
             if item.expanded {
                 card_content =
                     card_content.child(render_cas_inspect_box(theme, item, "asks-hub", 164.0));
             } else if !item.summary_detail.is_empty() {
-                card_content =
-                    card_content.child(render_ask_summary_preview(theme, &item.summary_detail));
+                let lines = if item.question.is_some() { 3 } else { 1 };
+                card_content = card_content.child(render_ask_summary_preview(
+                    theme,
+                    &item.summary_detail,
+                    lines,
+                ));
             }
 
             // Action strip with strictly fixed-width slots for zero CLS across states.
@@ -1169,7 +1333,7 @@ pub fn render_asks_hub(
                         .font(cap_font.clone())
                         .text_size(cap_size)
                         .line_height(cap_lh)
-                        .text_color(theme.colors.apagado)
+                        .text_color(meta_ink(theme, item.selected))
                         .cursor_pointer()
                         .hover(move |s| s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1410,26 +1574,27 @@ pub fn render_asks_hub(
         }
     }
 
-    let footer_legend =
-        div()
-            .w_full()
-            .h(px(28.0))
-            .flex_shrink_0()
-            .px(theme.geometry.spacing_md)
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .bg(theme.colors.carvao)
-            .border_t_1()
-            .border_color(chrome_hairline(theme))
-            .font(metric_font)
-            .text_size(px(10.5))
-            .line_height(px(14.0))
-            .text_color(theme.colors.apagado)
-            .child(div().truncate().child(
-                "↑↓ navigate · s approve · v inspect · n deny · ↵ jump to pane · Esc close",
-            ));
+    let footer_legend = div()
+        .w_full()
+        .h(px(28.0))
+        .flex_shrink_0()
+        .px(theme.geometry.spacing_md)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .bg(theme.colors.carvao)
+        .border_t_1()
+        .border_color(chrome_hairline(theme))
+        .font(metric_font)
+        .text_size(px(10.5))
+        .line_height(px(14.0))
+        .text_color(theme.colors.apagado)
+        .child(
+            div()
+                .truncate()
+                .child(SharedString::from(footer_legend_text(model))),
+        );
 
     let vw = f32::from(viewport_size.width);
     let vh = f32::from(viewport_size.height);
@@ -1647,6 +1812,7 @@ mod tests {
                 in_flight: false,
                 selected: true,
                 expanded: false,
+                question: None,
             }],
             feedback: Some(AsksHubFeedback {
                 kind: ResolutionFeedbackKind::Failed,

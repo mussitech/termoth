@@ -2,14 +2,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
+    Animation, AnimationExt, AnyElement, Div, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
 use crate::chrome::{
-    DEFAULT_MAX_DISPLAY_CHARS, UiAction, bounded_utf8_prefix, is_disallowed_ui_char,
-    mono_metric_font, overlay_hairline, ui_body_font,
+    DEFAULT_MAX_DISPLAY_CHARS, UiAction, bounded_utf8_prefix, chrome_hairline,
+    is_disallowed_ui_char, mono_metric_font, overlay_hairline, ui_body_font,
 };
 
 /// Maximum number of characters allowed in the terminal find query input.
@@ -121,6 +121,54 @@ impl std::fmt::Debug for FindBarActions {
     }
 }
 
+/// The app's single-line filter field; the caller sets its width.
+pub(crate) fn render_query_box(
+    theme: &TermothTheme,
+    query: &str,
+    placeholder: &'static str,
+    focused: bool,
+) -> Div {
+    let (body_font, body_size, body_lh) = ui_body_font(theme);
+    let field = div()
+        .h(px(26.0))
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .overflow_hidden()
+        .rounded(px(5.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(if focused {
+            theme.colors.asa
+        } else {
+            chrome_hairline(theme)
+        })
+        .font(body_font)
+        .text_size(body_size)
+        .line_height(body_lh);
+    if query.is_empty() {
+        return field.text_color(theme.colors.apagado).child(placeholder);
+    }
+    let field = field.text_color(theme.colors.papel).child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .child(SharedString::from(query.to_owned())),
+    );
+    if !focused {
+        return field;
+    }
+    field.child(
+        div()
+            .w(px(1.5))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .bg(theme.colors.cursor),
+    )
+}
+
 /// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `chrome_shadows()`,
 /// ZERO backdrop blur) floating top-right terminal search bar.
 #[must_use]
@@ -130,7 +178,6 @@ pub fn render_find_bar(
     has_pane_header: bool,
     actions: &FindBarActions,
 ) -> AnyElement {
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
 
     let on_focus = Rc::clone(&actions.on_focus);
@@ -142,54 +189,7 @@ pub fn render_find_bar(
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
 
-    let query_box = if state.query.is_empty() {
-        div()
-            .w(px(184.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .rounded(px(5.0))
-            .bg(theme.colors.noite)
-            .border_1()
-            .border_color(theme.colors.asa)
-            .font(body_font)
-            .text_size(body_size)
-            .line_height(body_lh)
-            .text_color(theme.colors.apagado)
-            .child("Find in terminal…")
-    } else {
-        div()
-            .w(px(184.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .rounded(px(5.0))
-            .bg(theme.colors.noite)
-            .border_1()
-            .border_color(theme.colors.asa)
-            .font(body_font)
-            .text_size(body_size)
-            .line_height(body_lh)
-            .text_color(theme.colors.papel)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(SharedString::from(state.query.clone())),
-            )
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(14.0))
-                    .flex_shrink_0()
-                    .bg(theme.colors.cursor),
-            )
-    };
+    let query_box = render_query_box(theme, &state.query, "Find in terminal…", true).w(px(184.0));
 
     let mut case_btn = div()
         .id("find-bar-toggle-case")
