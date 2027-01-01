@@ -27,11 +27,12 @@ use crate::chrome::panel_resize::PanelBorder;
 use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport};
 use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::settings_sheet::format_hook_timing;
+use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
-    UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
-    footer_font, format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
-    mono_metric_font, overlay_hairline, session_badge_with_status, srgb, text_tooltip,
-    ui_body_font, ui_label_font, ui_semibold_font,
+    TooltipLine, UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline,
+    copy_command_button, footer_font, format_primary_shortcut, format_secondary_shift_shortcut,
+    is_disallowed_ui_char, mono_metric_font, overlay_hairline, session_badge_with_status, srgb,
+    text_tooltip, ui_body_font, ui_label_font, ui_semibold_font,
 };
 use crate::control_plane_state::is_ask_resolvable;
 use crate::exact_view::ExactSurface;
@@ -365,26 +366,27 @@ impl AgentPeerItem {
     }
 
     /// The tooltip lines of the questions: to whom and when, then the first line.
-    fn question_lines(&self, now_ms: u64) -> Vec<SharedString> {
+    fn question_lines(&self, now_ms: u64) -> Vec<TooltipLine> {
         let mut lines = Vec::new();
         for question in self.asked.iter().take(PEER_TOOLTIP_QUESTIONS) {
-            let mut head = format!("To {}", question.asked);
+            // The name goes last: the header is one line, and only the name may be cut.
+            let mut head = match format_age(now_ms, question.sent_at_ms).as_deref() {
+                Some("now") => "just now · ".to_owned(),
+                Some(age) => format!("{age} ago · "),
+                None => String::new(),
+            };
             if question.asked_open == Some(false) {
-                head.push_str(" (offline)");
+                head.push_str("offline · ");
             }
-            match format_age(now_ms, question.sent_at_ms).as_deref() {
-                Some("now") => head.push_str(" · just now"),
-                Some(age) => head.push_str(&format!(" · {age} ago")),
-                None => {}
-            }
-            lines.push(SharedString::from(head));
+            head.push_str(&format!("to {}", question.asked));
+            lines.push(TooltipLine::one_line(head));
             if !question.first_line.is_empty() {
-                lines.push(question.first_line.clone());
+                lines.push(question.first_line.clone().into());
             }
         }
         let more = self.asked.len().saturating_sub(PEER_TOOLTIP_QUESTIONS);
         if more > 0 {
-            lines.push(SharedString::from(format!("{more} more asked")));
+            lines.push(SharedString::from(format!("{more} more asked")).into());
         }
         lines
     }
@@ -1665,16 +1667,23 @@ fn render_peer_groups(
         if expanded {
             let closed = forgettable_shown_keys(&groups, expanded);
             if model.can_forget && !closed.is_empty() {
+                // Not the session being opened.
+                let opening = model.resuming;
                 let matching = groups
                     .offline
                     .iter()
                     .filter(|peer| {
                         peer.forgettable
+                            && opening != Some(peer.key)
                             && model.forget_age.takes(peer.last_used_at_ms, model.now_ms)
                     })
                     .count();
                 let label = model.forget_age.button_label(matching);
-                let enabled = model.forgetting.is_none();
+                let closed: Vec<u64> = closed
+                    .into_iter()
+                    .filter(|key| opening != Some(*key))
+                    .collect();
+                let enabled = model.forgetting.is_none() && !closed.is_empty();
                 section =
                     section.child(div().flex().flex_row().justify_end().child(forget_button(
                         theme,
@@ -1819,28 +1828,31 @@ fn render_peer_row(
     let room = roster_width - 55.0;
     let fit = fit_peer_row(room, widths);
 
-    let mut details = vec![peer.name.clone()];
-    details.extend(peer.agent.clone());
+    let mut details: Vec<TooltipLine> = vec![peer.name.clone().into()];
+    details.extend(peer.agent.clone().map(TooltipLine::from));
     for (count, what) in [
         (peer.needs_reply_count, "to reply"),
         (peer.pending_messages, "unread"),
     ] {
         if count > 0 {
-            details.push(SharedString::from(format!("{count} {what}")));
+            details.push(SharedString::from(format!("{count} {what}")).into());
         }
     }
     if let Some(label) = &unanswerable {
-        details.push(SharedString::from(label.clone()));
+        details.push(SharedString::from(label.clone()).into());
     } else if peer.awaiting_reply_count > 0 {
         let count = peer.awaiting_reply_count;
-        details.push(SharedString::from(format!("{count} asked, waiting")));
+        details.push(SharedString::from(format!("{count} asked, waiting")).into());
     }
     details.extend(peer.question_lines(now_ms));
-    details.push(SharedString::from(match age.as_deref() {
-        Some("now") => format!("{word} · used just now"),
-        Some(age) => format!("{word} · used {age} ago"),
-        None => word.to_owned(),
-    }));
+    details.push(
+        SharedString::from(match age.as_deref() {
+            Some("now") => format!("{word} · used just now"),
+            Some(age) => format!("{word} · used {age} ago"),
+            None => word.to_owned(),
+        })
+        .into(),
+    );
 
     // Gold only for what the person can act on.
     let badge = pending_badge.map(|(full, compact)| {
@@ -2025,7 +2037,9 @@ fn render_peer_row(
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 on_click(action, window, cx);
-            });
+            })
+            // Also guards the row's `Forget…`, which has its own only without this one.
+            .child(steady_press());
         if !selected {
             row = row.hover(move |s| s.bg(hover_bg));
         }
@@ -2078,14 +2092,18 @@ fn render_peer_place(
         } else {
             "Forget…"
         };
-        forget_button(
+        // Not the session being opened.
+        let enabled = model.forgetting.is_none() && model.resuming != Some(peer.key);
+        let button = forget_button(
             theme,
             SharedString::from(format!("agent-view-forget-{}", peer.key)),
             label.into(),
-            model.forgetting.is_none().then(|| vec![peer.key]),
+            enabled.then(|| vec![peer.key]),
             &actions.on_ask_forget,
             actions,
-        )
+        );
+        let guarded_by_row = peer_action(peer, model.resuming.is_some()).is_some();
+        button.children((enabled && !guarded_by_row).then(steady_press))
     });
     Some(
         div()

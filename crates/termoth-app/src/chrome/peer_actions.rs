@@ -248,18 +248,17 @@ impl ForgetPlan {
             1 => format!("1 message sent to {to} was never delivered and will be deleted."),
             n => format!("{n} messages sent to {to} were never delivered and will be deleted."),
         };
+        // What is lost comes before the names, which may be many.
         ConfirmationText {
             id: FORGET_DIALOG_ID,
             title: title.into(),
-            body: body.into(),
+            body: format!(
+                "{deleted} An agent waiting for an answer from {to} is told that none will come. \
+                 {body}"
+            )
+            .into(),
             names,
-            after: Some(
-                format!(
-                    "{deleted} An agent waiting for an answer from {to} is told that none will \
-                     come. {history} The conversation files are not touched."
-                )
-                .into(),
-            ),
+            after: Some(format!("{history} The conversation files are not touched.").into()),
             confirm: confirm.into(),
             confirm_enabled: true,
         }
@@ -596,7 +595,7 @@ mod tests {
         assert_eq!(listed[..2], ["peer-9", "peer-10"]);
         assert!(text.names[..2].iter().all(|listed| listed.note.is_some()));
         assert!(text.names[2..].iter().all(|listed| listed.note.is_none()));
-        assert!(text.after.is_some_and(|after| after.contains("40")));
+        assert!(text.body.contains("40"));
     }
 
     #[test]

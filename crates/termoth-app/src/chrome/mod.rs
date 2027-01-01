@@ -39,11 +39,47 @@ use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_
 
 use crate::monitor_bridge::TelemetrySeverity;
 
+/// One entry of a tooltip.
+#[derive(Clone)]
+pub struct TooltipLine {
+    text: SharedString,
+    one_line: bool,
+}
+
+impl TooltipLine {
+    /// An entry cut with "…" instead of wrapping to a second line.
+    #[must_use]
+    pub fn one_line(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            one_line: true,
+        }
+    }
+}
+
+/// Prints no text: an entry may carry a peer name.
+impl fmt::Debug for TooltipLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TooltipLine")
+            .field("one_line", &self.one_line)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<SharedString> for TooltipLine {
+    fn from(text: SharedString) -> Self {
+        Self {
+            text,
+            one_line: false,
+        }
+    }
+}
+
 /// Hover text for what a narrow row has no room for, at most two lines per entry. A lone entry
 /// is a cut text, shown whole.
 struct TextTooltip {
     theme: TermothTheme,
-    lines: Vec<SharedString>,
+    lines: Vec<TooltipLine>,
 }
 
 /// Prints the line count only: the lines carry peer names.
@@ -75,13 +111,15 @@ impl Render for TextTooltip {
             .text_size(cap_size)
             .line_height(cap_lh)
             .text_color(self.theme.colors.texto)
-            // Two lines an entry, so that a long list still fits the smallest window.
+            // Two lines an entry at most. A row's longest list fits the smallest window only
+            // with its question headers on one line; what is beyond the window is cut.
             .children(self.lines.iter().map(|line| {
                 div()
-                    .when(self.lines.len() > 1, |entry| {
+                    .when(line.one_line, |entry| entry.truncate())
+                    .when(!line.one_line && self.lines.len() > 1, |entry| {
                         entry.line_clamp(2).text_ellipsis()
                     })
-                    .child(line.clone())
+                    .child(line.text.clone())
             }))
     }
 }
@@ -89,9 +127,10 @@ impl Render for TextTooltip {
 /// Builder for `.tooltip(..)` showing `lines`.
 pub fn text_tooltip(
     theme: &TermothTheme,
-    lines: Vec<SharedString>,
+    lines: Vec<impl Into<TooltipLine>>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let theme = theme.clone();
+    let lines: Vec<TooltipLine> = lines.into_iter().map(Into::into).collect();
     move |_, cx| {
         let (theme, lines) = (theme.clone(), lines.clone());
         cx.new(|_| TextTooltip { theme, lines }).into()

@@ -45,7 +45,7 @@ pub struct FooterModel {
     pub pane_status: Option<PaneStatus>,
     pub telemetry: Option<FooterTelemetry>,
     pub monitor_open: bool,
-    /// Set when the daemon's version differs from the app's.
+    /// Set when the daemon's version differs from the app's, without the restart action.
     pub daemon_notice: Option<SharedString>,
     /// Whether acting on `daemon_notice` offers a restart.
     pub daemon_restart_offered: bool,
@@ -125,6 +125,12 @@ pub fn render_footer(
     };
 
     let on_reconnect = Rc::clone(&actions.on_reconnect);
+    // No room for all of the notice, the resumed tab and an error: words and the size give way.
+    let crowded = compact_chrome
+        && model.daemon_restart_offered
+        && model.resumed_behind
+        && model.error_notice.is_some();
+
     let mut daemon_chip = div()
         .id("footer-daemon-status")
         .flex()
@@ -139,15 +145,15 @@ pub fn render_footer(
                 .rounded(theme.geometry.radius_pill)
                 .bg(daemon_dot_color),
         )
-        .child(
+        .children((!crowded || can_reconnect).then(|| {
             div()
                 .text_color(if can_reconnect {
                     theme.colors.papel
                 } else {
                     theme.colors.texto
                 })
-                .child(daemon_label),
-        );
+                .child(daemon_label)
+        }));
 
     if can_reconnect {
         daemon_chip = daemon_chip.cursor_pointer().on_click(move |_, window, cx| {
@@ -166,24 +172,39 @@ pub fn render_footer(
         .child(daemon_chip);
 
     if let Some(notice) = model.daemon_notice.as_ref() {
-        let mut segment = div()
-            .id("footer-daemon-version")
-            .min_w(px(0.0))
-            .truncate()
-            .text_color(theme.colors.cursor)
-            .child(notice.clone());
-        if model.daemon_restart_offered {
-            let on_restart = Rc::clone(&actions.on_restart_daemon);
-            let hover_fg = theme.colors.papel;
-            segment = segment
-                .cursor_pointer()
-                .hover(move |s| s.text_color(hover_fg))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_restart(window, cx);
-                });
+        let full = if model.daemon_restart_offered {
+            SharedString::from(format!("{notice} Restart…"))
+        } else {
+            notice.clone()
+        };
+        let segment = |id: &'static str, text: SharedString| {
+            let mut segment = div().id(id).text_color(theme.colors.cursor).child(text);
+            if !model.dialog_open {
+                segment = segment.tooltip(text_tooltip(theme, vec![full.clone()]));
+            }
+            if model.daemon_restart_offered {
+                let on_restart = Rc::clone(&actions.on_restart_daemon);
+                let hover_fg = theme.colors.papel;
+                segment = segment
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(hover_fg))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_restart(window, cx);
+                    });
+            }
+            segment
+        };
+        left = left.child(sep());
+        if !crowded {
+            let said = segment("footer-daemon-version", notice.clone());
+            left = left.child(said.min_w(px(0.0)).truncate());
         }
-        left = left.child(sep()).child(segment);
+        if model.daemon_restart_offered {
+            // The action is its own segment, so that a narrow window never cuts it.
+            let restart = segment("footer-daemon-restart", "Restart…".into());
+            left = left.child(restart.flex_shrink_0().whitespace_nowrap());
+        }
     }
 
     if model.resumed_behind {
@@ -411,9 +432,10 @@ pub fn render_footer(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(telemetry_pill)
-        .child(v_sep())
-        .child(
+        .child(telemetry_pill);
+
+    if !crowded {
+        right = right.child(v_sep()).child(
             div()
                 .font(metric_font)
                 .text_size(metric_size)
@@ -421,6 +443,7 @@ pub fn render_footer(
                 .text_color(theme.colors.apagado)
                 .child(SharedString::from(format!("{}×{}", model.cols, model.rows))),
         );
+    }
 
     if let Some(status) = model.pane_status {
         let cursor_state = pane_status_to_cursor_state(status);
