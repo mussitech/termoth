@@ -7,6 +7,9 @@ use termoth_protocol::{MthopForgetOutcome, MthopForgetRefusal, MthopForgetReques
 use crate::chrome::daemon_restart::ConfirmationText;
 use crate::runtime::MthopForgetReply;
 
+/// The longest name `mthop` takes; a longer one is cut in what the person reads.
+const MAX_NAME_CHARS: usize = 64;
+
 /// Names listed in a confirmation before the rest are only counted.
 const MAX_NAMES_SHOWN: usize = 8;
 
@@ -43,7 +46,13 @@ impl fmt::Debug for ForgetPlan {
 impl ForgetPlan {
     /// `None` when there is nothing to forget.
     #[must_use]
-    pub fn new(targets: Vec<ForgetTarget>) -> Option<Self> {
+    pub fn new(mut targets: Vec<ForgetTarget>) -> Option<Self> {
+        for target in &mut targets {
+            if target.name.chars().count() > MAX_NAME_CHARS {
+                target.name = target.name.chars().take(MAX_NAME_CHARS - 1).collect();
+                target.name.push('…');
+            }
+        }
         (!targets.is_empty()).then_some(Self { targets })
     }
 
@@ -143,53 +152,52 @@ impl ForgetPlan {
             }
             MthopForgetReply::NoAnswer => {
                 return vec![
-                    "Forget sessions failed: the daemon did not answer in time. The list shows \
-                     what is left."
+                    "Forget sessions: the daemon did not answer in time, so the result is \
+                     unknown. Check the list."
                         .to_owned(),
                 ];
             }
             MthopForgetReply::Failed(reason) => {
                 return vec![format!(
-                    "Forget sessions failed: {}. The list shows what is left.",
+                    "Forget sessions: the result is unknown ({}). Check the list.",
                     clean(reason)
                 )];
             }
         };
-        let mut forgotten = Vec::new();
-        let mut lines = Vec::new();
-        for target in &self.targets {
-            let name = &target.name;
-            let outcome = results
-                .iter()
-                .find(|result| result.key == target.request.key)
-                .map(|result| &result.outcome);
-            let line = match outcome {
-                Some(MthopForgetOutcome::Forgotten) => {
-                    forgotten.push(name.as_str());
-                    continue;
-                }
-                Some(MthopForgetOutcome::Refused(why)) => match why {
-                    MthopForgetRefusal::StillOpen => "not forgotten, it is still open.".to_owned(),
-                    MthopForgetRefusal::InvalidName => {
-                        "not forgotten, its name cannot be given to mthop.".to_owned()
+        self.targets
+            .iter()
+            .map(|target| {
+                let outcome = results
+                    .iter()
+                    .find(|result| result.key == target.request.key)
+                    .map(|result| &result.outcome);
+                let line = match outcome {
+                    Some(MthopForgetOutcome::Forgotten) => "forgotten.".to_owned(),
+                    Some(MthopForgetOutcome::Refused(why)) => match why {
+                        MthopForgetRefusal::StillOpen => {
+                            "not forgotten, it is still open.".to_owned()
+                        }
+                        MthopForgetRefusal::InvalidName => {
+                            "not forgotten, its name cannot be given to mthop.".to_owned()
+                        }
+                        MthopForgetRefusal::Gone => "not confirmed, it is no longer listed under \
+                                                     this name (renamed, removed, or the daemon \
+                                                     restarted)."
+                            .to_owned(),
+                        MthopForgetRefusal::Changed => {
+                            "not forgotten, it was used or got more messages since you saw it."
+                                .to_owned()
+                        }
+                    },
+                    // The daemon also fails one it ran `mthop` for and could not read back.
+                    Some(MthopForgetOutcome::Failed(reason)) => {
+                        format!("not confirmed as forgotten: {}.", clean(reason))
                     }
-                    MthopForgetRefusal::Gone => "not confirmed, it is no longer listed under this \
-                                                 name (renamed, removed, or the daemon restarted)."
-                        .to_owned(),
-                    MthopForgetRefusal::Changed => {
-                        "not forgotten, it was used or got more messages since you saw it."
-                            .to_owned()
-                    }
-                },
-                Some(MthopForgetOutcome::Failed(reason)) => format!("failed, {}.", clean(reason)),
-                None => "the daemon gave no answer for it.".to_owned(),
-            };
-            lines.push(format!("{name}: {line}"));
-        }
-        if !forgotten.is_empty() {
-            lines.insert(0, format!("Forgotten: {}.", forgotten.join(", ")));
-        }
-        lines
+                    None => "the daemon gave no answer for it.".to_owned(),
+                };
+                format!("{}: {line}", target.name)
+            })
+            .collect()
     }
 }
 
@@ -198,7 +206,7 @@ impl ForgetPlan {
 pub struct PeerForget {
     pub dialog: Option<ForgetDialog>,
     pub running: Option<ForgetPlan>,
-    /// Also says why a click did not go to a pane.
+    /// How the last request ended, one line each.
     pub report: Vec<String>,
 }
 
@@ -247,6 +255,7 @@ mod tests {
         assert_eq!(plan.requests(), sent);
         let body = plan.confirmation().body;
         assert!(body.contains("peer-1, peer-2") && body.contains("5 messages"));
+        assert!(body.contains("conversation files are not touched"));
     }
 
     #[test]
@@ -272,7 +281,12 @@ mod tests {
             .collect();
         let lines = plan.report(&MthopForgetReply::Answered(results), str::to_owned);
         assert_eq!(lines.len(), 7);
-        assert_eq!(lines[0], "Forgotten: peer-1.");
+        assert_eq!(lines[0], "peer-1: forgotten.");
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| !line.ends_with(": forgotten."))
+        );
         assert!(lines[5].contains("no mthop") && lines[6].starts_with("peer-7:"));
         for reply in [
             MthopForgetReply::Unsupported,
@@ -282,7 +296,12 @@ mod tests {
             MthopForgetReply::Failed("lost".to_owned()),
         ] {
             let lines = plan.report(&reply, str::to_owned);
-            assert!(lines.len() == 1 && !lines[0].starts_with("Forgotten"));
+            assert!(lines.len() == 1 && !lines[0].contains(": forgotten"));
+            let unknown = matches!(
+                reply,
+                MthopForgetReply::NoAnswer | MthopForgetReply::Failed(_)
+            );
+            assert_eq!(lines[0].contains("unknown"), unknown);
         }
     }
 }
