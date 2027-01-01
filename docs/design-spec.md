@@ -141,11 +141,12 @@ The wheel, the trackpad (momentum included) and `Shift+PageUp` / `PageDown` / `H
 A program that asks for the mouse gets its presses, releases, drags, motion and wheel, in the format it chose. Nothing else changes: without that request the selection, the links, the scroll bar and the wheel work as above.
 
 - **The person's first:** with `Shift` held the mouse selects and scrolls the history; modifier click on a link still opens it. The scroll bar, headers, menus and dialogs never pass a click on, and neither does a view scrolled back in the history.
-- **First click:** on a pane or window without focus it only brings the focus. The wheel needs no focus; motion without a button is reported from the focused pane only.
+- **First click:** on a pane or window without focus it only brings the focus, whichever button it is; its drag and its release do not reach the program either. With the find bar open the active pane still takes clicks and motion. The wheel needs no focus; motion without a button is reported from the focused pane only.
 - **Press and release:** once a press reached the program its release follows, also when the pointer leaves the pane, the window loses focus or the client goes away. The one exception is a program that stopped asking in between: it, or the shell after it, would read the release as typed text.
+- **Back at the prompt:** when the shell marks its prompt after a command ended and tracking is still on, as after a crash, Termoth turns it off. The shell would read every motion as typed text.
 - **Motion:** only the latest position waits, one report per cell (per pixel if the program asked for pixels), never in front of typed keys.
 - **Wheel on the alternate screen:** arrow keys, one per row, while the program does not ask for the mouse and leaves mode `1007` on, as it is by default.
-- **Pending approval:** a click that reaches the program withdraws it, as a typed key does, and the agent asks by itself. Motion, the wheel, a release or a click kept by Termoth leave it waiting.
+- **Pending approval:** a press or a release that reaches the program withdraws it, as a typed key does, and the agent asks by itself; a program may act on either. So do the arrow keys the wheel sends. It is withdrawn before the program gets the input, so a request that comes as its result stays. Motion, the wheel reported as such, and a click kept by Termoth leave it waiting.
 - **Pointer:** an arrow while the program owns the mouse, the text beam otherwise, the hand on a link that opens.
 - With a daemon too old to take the mouse, it stays the person's.
 

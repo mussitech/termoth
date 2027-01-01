@@ -23,6 +23,7 @@ use termoth_vt::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::control_plane::ControlPlane;
 use crate::pane_input::{InputRefused, PaneInput};
 use crate::pane_mouse::{MouseReporter, MouseTarget, PendingMouse};
 use crate::pane_scroll::PendingScrolls;
@@ -149,11 +150,11 @@ pub(crate) enum PaneCmd {
         client_id: ClientId,
         seq: u64,
     },
-    /// A press or a release; `true` when the program gets it.
+    /// A press or a release. The reply comes once its bytes, if any, have their place in the queue.
     MouseButton {
         client_id: ClientId,
         input: MouseInput,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<()>,
     },
     SetTitle {
         title: String,
@@ -177,6 +178,7 @@ pub(crate) struct PaneHandle {
     input: PaneInput,
     scrolls: Arc<PendingScrolls>,
     pending_mouse: Arc<PendingMouse>,
+    closing_rx: watch::Receiver<bool>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -203,6 +205,7 @@ pub(crate) struct PaneSpawnParams {
     pub(crate) max_subscribers: usize,
     pub(crate) pane_slot_permit: OwnedSemaphorePermit,
     pub(crate) store: StoreHandle,
+    pub(crate) control_plane: Arc<ControlPlane>,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) exited_tx: mpsc::UnboundedSender<PaneId>,
 }
@@ -300,6 +303,7 @@ impl PaneHandle {
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PaneCmd>(CMD_QUEUE_CAPACITY);
+        let (closing_tx, closing_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         let scrolls = Arc::new(PendingScrolls::default());
         let pending_mouse = Arc::new(PendingMouse::default());
@@ -315,6 +319,8 @@ impl PaneHandle {
             store: params.store,
             redactor: params.redactor,
             exited_tx: params.exited_tx,
+            control_plane: params.control_plane,
+            closing_tx,
             done_tx,
             subscribers: HashMap::new(),
             max_subscribers: params.max_subscribers.max(1),
@@ -352,6 +358,7 @@ impl PaneHandle {
             input,
             scrolls,
             pending_mouse,
+            closing_rx,
             done_rx,
         })
     }
@@ -460,13 +467,14 @@ impl PaneHandle {
         Ok(())
     }
 
-    /// Takes what `client_id` did with the mouse. Resolves to `true` for a press that the program
-    /// gets; motion and the wheel only join those still on the way.
+    /// Takes what `client_id` did with the mouse. Motion and the wheel only join those still on the
+    /// way; a button resolves once it has its place before the keys typed after it, or at once if
+    /// the pane closes.
     pub(crate) async fn mouse(
         &self,
         client_id: ClientId,
         input: MouseInput,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<(), DaemonError> {
         let gone = || DaemonError::PaneNotFound(self.pane_id);
         match input {
             MouseInput::Move { .. } | MouseInput::Wheel { .. } => {
@@ -474,19 +482,28 @@ impl PaneHandle {
                     return Err(gone());
                 }
                 self.pending_mouse.push(client_id, input);
-                Ok(false)
+                Ok(())
             }
             MouseInput::Press { .. } | MouseInput::Release { .. } => {
                 let (reply, delivered) = oneshot::channel();
-                self.cmd_tx
-                    .send(PaneCmd::MouseButton {
-                        client_id,
-                        input,
-                        reply,
-                    })
-                    .await
-                    .map_err(|_| gone())?;
-                delivered.await.map_err(|_| gone())
+                let mut closing = self.closing_rx.clone();
+                let handled = async {
+                    self.cmd_tx
+                        .send(PaneCmd::MouseButton {
+                            client_id,
+                            input,
+                            reply,
+                        })
+                        .await
+                        .map_err(|_| gone())?;
+                    delivered.await.map_err(|_| gone())
+                };
+                // A program can take seconds to end, and the client's other panes wait behind this.
+                tokio::select! {
+                    biased;
+                    _ = closing.wait_for(|closing| *closing) => Err(gone()),
+                    handled = handled => handled,
+                }
             }
         }
     }
@@ -743,6 +760,8 @@ struct PaneActor {
     store: StoreHandle,
     redactor: Arc<Redactor>,
     exited_tx: mpsc::UnboundedSender<PaneId>,
+    control_plane: Arc<ControlPlane>,
+    closing_tx: watch::Sender<bool>,
     done_tx: watch::Sender<bool>,
     subscribers: HashMap<ClientId, SubscriberState>,
     max_subscribers: usize,
@@ -784,6 +803,12 @@ impl Drop for PaneActor {
             tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to close a dropped pane");
         }
     }
+}
+
+/// The program is about to get what may answer the agent's own prompt, as a typed key can, so the
+/// approvals that wait now no longer stand. One that it causes comes after this.
+fn supersede_approvals(control_plane: &Arc<ControlPlane>, pane_id: PaneId) {
+    control_plane.supersede_for_pane_now(pane_id, "superseded by direct terminal input");
 }
 
 impl PaneActor {
@@ -1063,7 +1088,8 @@ impl PaneActor {
                 input,
                 reply,
             } => {
-                let _ = reply.send(self.handle_mouse_button(client_id, input));
+                self.handle_mouse_button(client_id, input);
+                let _ = reply.send(());
                 None
             }
             PaneCmd::SetTitle { title, reply } => {
@@ -1204,6 +1230,7 @@ impl PaneActor {
             pane: &self.vt,
             size: terminal_size_to_grid_px(self.size),
             input,
+            answering: &|| supersede_approvals(&self.control_plane, self.pane_id),
         };
         let mut bytes = Vec::new();
         for (client_id, gesture) in self.pending_mouse.take() {
@@ -1213,37 +1240,34 @@ impl PaneActor {
         }
         if !bytes.is_empty() {
             let turn = self.pending_mouse.begin_turn();
-            // A full queue means the program reads nothing: what it missed is not kept.
-            let _ = input.try_send(bytes, Some(turn));
+            target.send_gesture(bytes, Some(turn));
         }
     }
 
-    fn handle_mouse_button(&mut self, client_id: ClientId, input: MouseInput) -> bool {
+    fn handle_mouse_button(&mut self, client_id: ClientId, input: MouseInput) {
         let waiting = self.pending_mouse.take_from(client_id);
-        let Some(queue) = &self.input else {
-            return false;
+        let Some(input_queue) = &self.input else {
+            return;
         };
         if !self.subscribers.contains_key(&client_id) {
-            return false;
+            return;
         }
         let target = MouseTarget {
             pane: &self.vt,
             size: terminal_size_to_grid_px(self.size),
-            input: queue,
+            input: input_queue,
+            answering: &|| supersede_approvals(&self.control_plane, self.pane_id),
         };
         let before = self.mouse.gesture(&target, client_id, waiting);
-        if !before.is_empty() {
-            let _ = queue.try_send(before, None);
-        }
+        target.send_gesture(before, None);
         match input {
             MouseInput::Press { button, at, mods } => {
-                self.mouse.press(&target, client_id, button, at, mods)
+                self.mouse.press(&target, client_id, button, at, mods);
             }
             MouseInput::Release { button, at, mods } => {
                 self.mouse.release(&target, client_id, button, at, mods);
-                false
             }
-            MouseInput::Move { .. } | MouseInput::Wheel { .. } => false,
+            MouseInput::Move { .. } | MouseInput::Wheel { .. } => {}
         }
     }
 
@@ -1256,6 +1280,7 @@ impl PaneActor {
                 pane: &self.vt,
                 size: terminal_size_to_grid_px(self.size),
                 input,
+                answering: &|| supersede_approvals(&self.control_plane, self.pane_id),
             };
             self.mouse.release_all(&target, client_id);
         }
@@ -1611,6 +1636,7 @@ impl PaneActor {
     }
 
     async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
+        self.closing_tx.send_replace(true);
         self.mouse.forget_held();
         self.input.take();
 

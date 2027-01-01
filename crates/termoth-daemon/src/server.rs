@@ -156,6 +156,7 @@ impl DaemonState {
             max_subscribers: self.config.max_subscribers_per_pane,
             pane_slot_permit,
             store: self.store.clone(),
+            control_plane: Arc::clone(&self.control_plane),
             redactor: Arc::clone(&self.redactor),
             exited_tx: self.exited_tx.clone(),
         };
@@ -1022,18 +1023,7 @@ async fn dispatch_client_message(
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
             match handle.mouse(client_id, input).await {
-                Ok(pressed) => {
-                    // A click can answer the agent's own prompt as a key can, so once the program
-                    // has it the pending approval no longer stands. Motion, the wheel and a click
-                    // that was not for the program answer nothing and leave it as it is.
-                    if pressed {
-                        state
-                            .control_plane
-                            .supersede_for_pane(pane_id, "superseded by direct terminal input")
-                            .await;
-                    }
-                    optional_reply(req_id, DaemonMessage::Ack)
-                }
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("mouse_failed", &err)),
             }
         }

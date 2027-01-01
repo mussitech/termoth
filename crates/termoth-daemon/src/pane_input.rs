@@ -79,11 +79,12 @@ pub(crate) struct ReservedInput {
 }
 
 impl ReservedInput {
-    pub(crate) fn send(self, bytes: Vec<u8>) {
+    /// `turn` ends once the bytes are written or dropped.
+    pub(crate) fn send(self, bytes: Vec<u8>, turn: Option<MouseTurn>) {
         self.slot.send(InputPacket {
             bytes,
             _budget: self.budget,
-            _turn: None,
+            _turn: turn,
         });
     }
 }

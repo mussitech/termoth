@@ -107,9 +107,27 @@ pub(crate) struct MouseTarget<'a> {
     pub(crate) pane: &'a GhosttyPane,
     pub(crate) size: GridSizePx,
     pub(crate) input: &'a PaneInput,
+    /// Called right before bytes are queued that can answer the program as a typed key does.
+    pub(crate) answering: &'a dyn Fn(),
 }
 
 impl MouseTarget<'_> {
+    /// Queues the bytes of a gesture. To a program that did not ask for the mouse they are arrow
+    /// keys, which answer it as typed ones do. With a full queue the program reads nothing, and
+    /// what it missed is not kept.
+    pub(crate) fn send_gesture(&self, bytes: Vec<u8>, turn: Option<MouseTurn>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(place) = self.input.reserve(bytes.len()) else {
+            return;
+        };
+        if !self.tracks() {
+            (self.answering)();
+        }
+        place.send(bytes, turn);
+    }
+
     fn tracks(&self) -> bool {
         self.pane.mouse_tracking().unwrap_or(false)
     }
@@ -156,7 +174,7 @@ impl MouseReporter {
         })
     }
 
-    /// Returns `true` when the press was queued for the program.
+    /// Reports a press, unless it is the person's or the queue is full.
     pub(crate) fn press(
         &mut self,
         target: &MouseTarget<'_>,
@@ -164,14 +182,14 @@ impl MouseReporter {
         button: MouseButton,
         at: MousePosition,
         mods: KeyModifiers,
-    ) -> bool {
+    ) {
         // A second press means the release of the first was lost.
         if let Some(held) = self.take_held(client_id, button) {
             let last_at = held.last_at;
             self.write_release(target, held, last_at, KeyModifiers::default());
         }
         if mods.shift || !target.listens() {
-            return false;
+            return;
         }
         let at = target.clamp(at);
         let bytes = self.encode(
@@ -183,15 +201,17 @@ impl MouseReporter {
             mods,
         );
         if bytes.is_empty() {
-            return false;
+            return;
         }
         // No press without room for its release.
-        let Some(release) = target.input.reserve(RELEASE_BYTES) else {
-            return false;
+        let (Some(place), Some(release)) = (
+            target.input.reserve(bytes.len()),
+            target.input.reserve(RELEASE_BYTES),
+        ) else {
+            return;
         };
-        if target.input.try_send(bytes, None).is_err() {
-            return false;
-        }
+        (target.answering)();
+        place.send(bytes, None);
         self.held.push(HeldButton {
             client_id,
             button,
@@ -199,7 +219,6 @@ impl MouseReporter {
             last_at: at,
             release,
         });
-        true
     }
 
     /// Reports the release of a press the program got, and nothing for any other.
@@ -347,7 +366,9 @@ impl MouseReporter {
             bytes = self.encode(target, MouseAction::Release, button, any_held, at, mods);
         }
         if !bytes.is_empty() {
-            held.release.send(bytes);
+            // A program may act when the button goes up, not down.
+            (target.answering)();
+            held.release.send(bytes, None);
         }
     }
 
@@ -447,8 +468,10 @@ mod tests {
                 pane,
                 size,
                 input: &input,
+                answering: &|| {},
             };
-            let pressed = mouse.press(&target, CLIENT, MouseButton::Left, cell(1, 1), mods);
+            mouse.press(&target, CLIENT, MouseButton::Left, cell(1, 1), mods);
+            let pressed = !mouse.held.is_empty();
             let mut moved = mouse.gesture(
                 &target,
                 CLIENT,
@@ -503,10 +526,11 @@ mod tests {
                 pane: &pane,
                 size,
                 input: &input,
+                answering: &|| {},
             };
 
             // Let go far outside the grid, where the position is clamped.
-            assert!(mouse.press(&target, CLIENT, left, cell(1, 1), NONE));
+            mouse.press(&target, CLIENT, left, cell(1, 1), NONE);
             assert_eq!(
                 mouse.gesture(&target, CLIENT, MOVE_AND_WHEEL),
                 b"\x1b[<32;6;6M\x1b[<64;6;6M\x1b[<64;6;6M"
@@ -515,9 +539,9 @@ mod tests {
             assert_eq!(written(&mut rx), "\x1b[<0;2;2M\x1b[<0;300;24m");
 
             // The client goes away with the button down, and the queue is full by then.
-            assert!(mouse.press(&target, CLIENT, left, cell(1, 1), NONE));
+            mouse.press(&target, CLIENT, left, cell(1, 1), NONE);
             while input.try_send(b"x".to_vec(), None).is_ok() {}
-            assert!(!mouse.press(&target, CLIENT, MouseButton::Right, cell(1, 1), NONE));
+            mouse.press(&target, CLIENT, MouseButton::Right, cell(1, 1), NONE);
             mouse.release_all(&target, CLIENT);
             let all = written(&mut rx);
             assert!(all.starts_with("\x1b[<0;2;2Mx"));
@@ -526,14 +550,32 @@ mod tests {
 
         // The oldest format cannot name the cell of the release.
         pane.feed(b"\x1b[?1006l")?;
+        {
+            let target = MouseTarget {
+                pane: &pane,
+                size,
+                input: &input,
+                answering: &|| {},
+            };
+            mouse.press(&target, CLIENT, left, cell(1, 1), NONE);
+            mouse.release(&target, CLIENT, left, cell(290, 1), NONE);
+            assert_eq!(written(&mut rx), "\x1b[M \"\"\x1b[M#\"\"");
+
+            mouse.press(&target, CLIENT, left, cell(1, 1), NONE);
+            assert_eq!(written(&mut rx), "\x1b[M \"\"");
+        }
+
+        // The program gave the mouse back meanwhile: the shell would read the release as text.
+        pane.feed(b"\x1b[?1002l")?;
         let target = MouseTarget {
             pane: &pane,
             size,
             input: &input,
+            answering: &|| {},
         };
-        assert!(mouse.press(&target, CLIENT, left, cell(1, 1), NONE));
-        mouse.release(&target, CLIENT, left, cell(290, 1), NONE);
-        assert_eq!(written(&mut rx), "\x1b[M \"\"\x1b[M#\"\"");
+        mouse.release(&target, CLIENT, left, cell(1, 1), NONE);
+        assert_eq!(written(&mut rx), "");
+        assert!(mouse.held.is_empty());
         Ok(())
     }
 }

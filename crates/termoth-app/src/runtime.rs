@@ -17,11 +17,11 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseInput,
-    MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary,
-    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize,
-    TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
+    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
+    MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
+    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
+    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -1201,6 +1201,8 @@ struct ConnectionState {
     daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
+    /// The place in the lane of each release still to come, taken with its press.
+    releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
     pending_resizes: Option<Arc<PendingResizes>>,
     control_plane_event_seq: Option<Arc<AtomicU64>>,
@@ -1218,6 +1220,7 @@ struct ConnectionState {
 fn clear_active_connection(guard: &mut ConnectionState) {
     guard.client = None;
     guard.input_tx = None;
+    guard.releases.clear();
     guard.pending_acks = None;
     guard.pending_resizes = None;
     guard.control_plane_event_seq = None;
@@ -1961,10 +1964,10 @@ impl DaemonBridge {
 
     /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
     pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
-        let Some(tx) = self
-            .pane_connection()
-            .and_then(|guard| guard.input_tx.clone())
-        else {
+        let Some(mut guard) = self.pane_connection() else {
+            return;
+        };
+        let Some(tx) = guard.input_tx.clone() else {
             return;
         };
         // Motion leaves room in the lane for what is typed.
@@ -1972,20 +1975,33 @@ impl DaemonBridge {
         {
             return;
         }
-        let action = InputAction::Mouse(input);
-        match tx.try_send(InputCommand { pane_id, action }) {
-            Err(mpsc::error::TrySendError::Full(command))
-                if matches!(input, MouseInput::Release { .. }) =>
-            {
-                self.rt.spawn(async move {
-                    // A closed lane means the daemon is gone, and lets go of the button itself.
-                    let _ = tx.send(command).await;
-                });
+        let command = InputCommand {
+            pane_id,
+            action: InputAction::Mouse(input),
+        };
+        let sent = match input {
+            MouseInput::Press { button, .. } => {
+                // Both or none, so that the release neither waits for room nor passes a later press.
+                let places = tx
+                    .try_reserve()
+                    .ok()
+                    .zip(tx.clone().try_reserve_owned().ok());
+                places.map(|(press, release)| {
+                    press.send(command);
+                    guard.releases.retain(|(held, _)| *held != button);
+                    guard.releases.push((button, release));
+                })
             }
-            Err(_) => {
-                tracing::debug!(%pane_id, "dropping a mouse event because the fast-lane queue is full or closed");
+            MouseInput::Release { button, .. } => {
+                let held = guard.releases.iter().position(|(held, _)| *held == button);
+                held.map(|index| {
+                    guard.releases.swap_remove(index).1.send(command);
+                })
             }
-            Ok(()) => {}
+            MouseInput::Move { .. } | MouseInput::Wheel { .. } => tx.try_send(command).ok(),
+        };
+        if sent.is_none() {
+            tracing::debug!(%pane_id, "dropping a mouse event: no room in the fast lane, or its press had none");
         }
     }
 

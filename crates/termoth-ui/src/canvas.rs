@@ -218,6 +218,7 @@ pub struct TerminalCanvas {
     selection_dragging: bool,
     scrolling: Scrolling,
     program_mouse: ProgramMouse,
+    _activation: Option<Subscription>,
     search: ViewportSearch,
     link_hover: Option<LinkHover>,
     /// The link a modified press landed on; it opens if the release lands on it too.
@@ -317,6 +318,7 @@ impl TerminalCanvas {
             selection_dragging: false,
             scrolling: Scrolling::default(),
             program_mouse: ProgramMouse::default(),
+            _activation: None,
             search: ViewportSearch::new(),
             link_hover: None,
             link_press: None,
@@ -988,15 +990,23 @@ impl TerminalCanvas {
         }
     }
 
-    /// Returns whether this canvas had the focus already.
-    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Returns whether a press now is for the program: this pane was in use already, and the
+    /// press did not bring the window to the front.
+    fn take_focus(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let in_use = self.in_use(window);
+        let activates = self.activated_by(event, window);
         let had_focus = self.focus_handle.is_focused(window);
         if !had_focus {
             window.focus(&self.focus_handle, cx);
             self.was_focused = true;
             cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
         }
-        had_focus
+        in_use && !activates
     }
 
     fn handle_mouse_down(
@@ -1005,7 +1015,7 @@ impl TerminalCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_focus = self.take_focus(window, cx);
+        let for_program = self.take_focus(event, window, cx);
 
         self.dismiss_link_hover(cx);
         self.link_press = None;
@@ -1041,7 +1051,7 @@ impl TerminalCanvas {
         }
 
         if self.program_owns_mouse(event.modifiers) {
-            self.press_program(event, had_focus, cx);
+            self.press_program(event, for_program, cx);
             return;
         }
 
@@ -1401,6 +1411,9 @@ impl EntityInputHandler for TerminalCanvas {
 impl Render for TerminalCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        if self._activation.is_none() {
+            self._activation = Some(cx.observe_window_activation(window, Self::window_activated));
+        }
         if opens_links(window.modifiers())
             && let Some(hover) = self.link_hover.as_mut()
         {

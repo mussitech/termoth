@@ -8975,10 +8975,18 @@ impl Render for WorkspaceView {
             let panes = &self.panes;
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
-                               _is_focused: bool,
+                               is_focused: bool,
                                _window: &mut Window,
-                               _cx: &mut App|
+                               cx: &mut App|
              -> AnyElement {
+                if let Some(entry) = panes.get(&pane_id) {
+                    // The find bar keeps the focus, not the mouse of the active pane.
+                    let active_under_find =
+                        is_focused && self.find_bar.open && self.inline_rename.is_none();
+                    entry.canvas.update(cx, |canvas, _| {
+                        canvas.set_active_under_find(active_under_find);
+                    });
+                }
                 render_pane_canvas(
                     pane_id,
                     panes.get(&pane_id).map(|entry| entry.canvas.clone()),

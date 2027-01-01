@@ -2001,43 +2001,58 @@ impl ControlPlane {
     /// `superseded_during_persist` so `submit_approval` immediately supersedes them right after
     /// SQLite insertion without ever broadcasting a stale card.
     pub(crate) async fn supersede_for_pane(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
-        let now_ms = now_unix_u64();
-        let claims = {
-            let mut inner = self.lock_broker();
-            if !inner.state.has_pending_for_pane(pane_id) {
-                return;
-            }
-            let candidates = inner.state.pending_ids_for_pane(pane_id);
-            let mut out = Vec::with_capacity(candidates.len());
-            for id in candidates {
-                inner.exact.remove(&id);
-                if inner.persisting.contains(&id) {
-                    inner
-                        .superseded_during_persist
-                        .insert(id, reason.to_owned());
-                    continue;
-                }
-                if inner.resolving.contains(&id) {
-                    continue;
-                }
-                let Some(payload_sha256) = inner.state.get(id).map(|e| e.payload_sha256) else {
-                    continue;
-                };
-                inner.resolving.insert(id);
-                out.push(ClaimedTransition {
-                    approval_id: id,
-                    payload_sha256,
-                    resolution: ApprovalResolution {
-                        outcome: ApprovalOutcome::Superseded,
-                        reason: Some(reason.to_owned()),
-                        resolved_at_ms: now_ms,
-                    },
-                });
-            }
-            out
-        };
-
+        let claims = self.claim_for_pane(pane_id, reason);
         self.commit_claimed_transitions(claims).await;
+    }
+
+    /// [`Self::supersede_for_pane`] for a caller that cannot wait: on return none of them can be
+    /// approved any more, and they are saved in the background.
+    pub(crate) fn supersede_for_pane_now(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
+        // Asked first: a claim that nobody commits would never be released.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let claims = self.claim_for_pane(pane_id, reason);
+        if !claims.is_empty() {
+            let cp = Arc::clone(self);
+            handle.spawn(async move { cp.commit_claimed_transitions(claims).await });
+        }
+    }
+
+    fn claim_for_pane(&self, pane_id: PaneId, reason: &str) -> Vec<ClaimedTransition> {
+        let now_ms = now_unix_u64();
+        let mut inner = self.lock_broker();
+        if !inner.state.has_pending_for_pane(pane_id) {
+            return Vec::new();
+        }
+        let candidates = inner.state.pending_ids_for_pane(pane_id);
+        let mut out = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            inner.exact.remove(&id);
+            if inner.persisting.contains(&id) {
+                inner
+                    .superseded_during_persist
+                    .insert(id, reason.to_owned());
+                continue;
+            }
+            if inner.resolving.contains(&id) {
+                continue;
+            }
+            let Some(payload_sha256) = inner.state.get(id).map(|e| e.payload_sha256) else {
+                continue;
+            };
+            inner.resolving.insert(id);
+            out.push(ClaimedTransition {
+                approval_id: id,
+                payload_sha256,
+                resolution: ApprovalResolution {
+                    outcome: ApprovalOutcome::Superseded,
+                    reason: Some(reason.to_owned()),
+                    resolved_at_ms: now_ms,
+                },
+            });
+        }
+        out
     }
 
     /// Returns once a submission that is still unanswered at shutdown must be given up: it is
