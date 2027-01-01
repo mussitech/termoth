@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -1280,6 +1280,8 @@ pub struct DaemonBridge {
     state: Arc<StdMutex<ConnectionState>>,
     control_plane_refresh: Arc<ControlPlaneRefreshState>,
     redactor: Option<Arc<Redactor>>,
+    /// A [`Self::read_agent_reports`] has not answered yet.
+    reading_agent_reports: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1317,6 +1319,7 @@ impl DaemonBridge {
             state: Arc::new(StdMutex::new(ConnectionState::default())),
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
+            reading_agent_reports: Arc::default(),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1865,9 +1868,15 @@ impl DaemonBridge {
         let Some((client, connection_generation)) = self.unaddressed_client() else {
             return;
         };
+        if self.reading_agent_reports.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let reading = Arc::clone(&self.reading_agent_reports);
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            match run_rpc(client.agent_reports()).await {
+            let answer = run_rpc(client.agent_reports()).await;
+            reading.store(false, Ordering::Release);
+            match answer {
                 Ok(Some(reports)) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::AgentReports {
@@ -3955,6 +3964,7 @@ mod tests {
             })),
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor: None,
+            reading_agent_reports: Arc::default(),
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 

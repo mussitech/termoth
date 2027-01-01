@@ -213,20 +213,17 @@ impl DaemonState {
         summaries
     }
 
-    async fn agent_reports(&self) -> Vec<AgentReport> {
-        let handles: Vec<(PaneId, PaneHandle)> = self
-            .lock_panes()
+    /// Asks no pane actor, so that a closing one holds up nothing.
+    fn agent_reports(&self) -> Vec<AgentReport> {
+        self.lock_panes()
             .live
             .iter()
-            .map(|(pane_id, handle)| (*pane_id, handle.clone()))
-            .collect();
-        let mut reports = Vec::new();
-        for (pane_id, handle) in handles {
-            if let Some(activity) = handle.activity().await {
-                reports.push(AgentReport { pane_id, activity });
-            }
-        }
-        reports
+            .filter_map(|(&pane_id, handle)| {
+                handle
+                    .activity()
+                    .map(|activity| AgentReport { pane_id, activity })
+            })
+            .collect()
     }
 
     fn list_pane_pids(&self) -> Vec<PanePidInfo> {
@@ -966,7 +963,7 @@ async fn dispatch_client_message(
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
         }
         ClientMessage::ReadAgentReports => {
-            let reports = state.agent_reports().await;
+            let reports = state.agent_reports();
             DispatchOutcome::Reply(DaemonMessage::AgentReports { reports })
         }
         ClientMessage::ListPanePids => {

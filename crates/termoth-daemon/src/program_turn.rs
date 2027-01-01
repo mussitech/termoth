@@ -1,6 +1,8 @@
 //! What the program in a terminal says about its own turn, over OSC 7501.
 //!
 //! Only its own reports count: never a title, a shell mark or the status a terminal starts with.
+//! A shell mark drops nothing either, as a program may print one of its own: a client tells a
+//! report that outlived its program by when that program started.
 //! The answer is read when asked, so a client that attaches late learns when the turn began
 //! instead of taking the news for a change.
 
@@ -17,24 +19,45 @@ const HOLD: Duration = Duration::from_millis(1500);
 pub(crate) struct ProgramTurn {
     since: Option<Instant>,
     ended: Option<Instant>,
+    /// The latest report.
+    heard: Option<Instant>,
+    /// Blocked on the person, or failed.
+    waiting: bool,
+    /// The terminal's foreground process group when that report came.
+    group: Option<u32>,
 }
 
 impl ProgramTurn {
-    pub(crate) fn observe(&mut self, effects: &[VtEffect], now: Instant) {
+    pub(crate) fn observe(
+        &mut self,
+        effects: &[VtEffect],
+        now: Instant,
+        foreground_group: impl Fn() -> Option<u32>,
+    ) {
         for effect in effects {
-            match effect {
-                // A record with an id is one task inside the program, not its turn.
-                VtEffect::ProgramStatus { state, id, .. } if id.is_empty() => {
-                    self.report(*state, now);
+            // A record with an id is one task inside the program, not its turn.
+            if let VtEffect::ProgramStatus { state, id, .. } = effect
+                && id.is_empty()
+            {
+                // Another job reports: nothing said before is about it.
+                let group = foreground_group();
+                if self.group != group {
+                    *self = Self {
+                        group,
+                        ..Self::default()
+                    };
                 }
-                // Back at the shell, so whatever reported is gone.
-                VtEffect::SemanticPrompt { .. } => *self = Self::default(),
-                _ => {}
+                self.report(*state, now);
             }
         }
     }
 
     fn report(&mut self, state: ProgramStatusState, now: Instant) {
+        self.heard = Some(now);
+        self.waiting = matches!(
+            state,
+            ProgramStatusState::Blocked | ProgramStatusState::Error
+        );
         match state {
             ProgramStatusState::Working => {
                 self.since = self.running_since(now).or(Some(now));
@@ -61,12 +84,20 @@ impl ProgramTurn {
 
     /// `None` when the program has not said.
     pub(crate) fn activity(&self, now: Instant) -> Option<AgentActivity> {
+        let ago = |then| {
+            u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX)
+        };
+        if self.waiting {
+            return self
+                .heard
+                .map(|heard| AgentActivity::Waiting { for_ms: ago(heard) });
+        }
         match self.running_since(now) {
-            Some(since) => Some(AgentActivity::Working {
-                for_ms: u64::try_from(now.saturating_duration_since(since).as_millis())
-                    .unwrap_or(u64::MAX),
-            }),
-            None => self.ended.map(|_| AgentActivity::Idle),
+            Some(since) => Some(AgentActivity::Working { for_ms: ago(since) }),
+            None => self
+                .ended
+                .and(self.heard)
+                .map(|heard| AgentActivity::Idle { for_ms: ago(heard) }),
         }
     }
 }
@@ -95,19 +126,37 @@ mod tests {
         let mut turn = ProgramTurn::default();
         assert_eq!(turn.activity(at(0)), None);
 
-        turn.observe(&[report(ProgramStatusState::Idle, "")], at(0));
-        assert_eq!(turn.activity(at(0)), Some(AgentActivity::Idle));
+        let say = |turn: &mut ProgramTurn, state, id, secs, group| {
+            turn.observe(&[report(state, id)], at(secs), || Some(group));
+        };
 
-        turn.observe(&[report(ProgramStatusState::Working, "")], at(10));
-        turn.observe(&[report(ProgramStatusState::Blocked, "")], at(20));
-        turn.observe(&[report(ProgramStatusState::Working, "")], at(30));
-        turn.observe(&[report(ProgramStatusState::Done, "task")], at(30));
-        turn.observe(&[report(ProgramStatusState::Done, "")], at(40));
+        say(&mut turn, ProgramStatusState::Idle, "", 0, 1);
+        let idle = |secs: u64| {
+            Some(AgentActivity::Idle {
+                for_ms: secs * 1000,
+            })
+        };
+        assert_eq!(turn.activity(at(0)), idle(0));
+
+        say(&mut turn, ProgramStatusState::Working, "", 10, 1);
+        say(&mut turn, ProgramStatusState::Blocked, "", 20, 1);
+        assert_eq!(
+            turn.activity(at(20)),
+            Some(AgentActivity::Waiting { for_ms: 0 })
+        );
+        say(&mut turn, ProgramStatusState::Working, "", 30, 1);
+        say(&mut turn, ProgramStatusState::Blocked, "task", 30, 1);
+        say(&mut turn, ProgramStatusState::Done, "", 40, 1);
         let running = Some(AgentActivity::Working { for_ms: 30_000 });
         assert_eq!(turn.activity(at(40)), running);
-        assert_eq!(turn.activity(at(42)), Some(AgentActivity::Idle));
+        assert_eq!(turn.activity(at(42)), idle(2));
 
-        turn.observe(&[report(ProgramStatusState::Clear, "")], at(50));
-        assert_eq!(turn.activity(at(50)), None);
+        say(&mut turn, ProgramStatusState::Working, "", 50, 1);
+        say(&mut turn, ProgramStatusState::Working, "", 60, 2);
+        let another = Some(AgentActivity::Working { for_ms: 0 });
+        assert_eq!(turn.activity(at(60)), another);
+
+        say(&mut turn, ProgramStatusState::Clear, "", 70, 2);
+        assert_eq!(turn.activity(at(70)), None);
     }
 }

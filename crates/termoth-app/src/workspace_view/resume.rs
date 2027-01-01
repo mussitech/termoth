@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui::{App, Context, Subscription, Window, px};
+use gpui::{App, Context, Subscription, Window};
 use termoth_daemon::DEFAULT_MAX_PANES;
 use termoth_protocol::{
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneSummary,
@@ -1011,7 +1011,7 @@ impl WorkspaceView {
     fn resumed_size(&self, pane_id: PaneId, cx: &App) -> TerminalSize {
         self.panes
             .get(&pane_id)
-            .and_then(|entry| entry.canvas.read(cx).size_with_extra_height(px(0.0)))
+            .and_then(|entry| entry.canvas.read(cx).painted_size())
             .unwrap_or_else(|| self.default_terminal_size(cx))
     }
 

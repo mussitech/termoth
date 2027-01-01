@@ -291,6 +291,10 @@ pub(crate) fn aggregate_with_current_names(
             }
         }
 
+        let agent_started_at = nearest_agent
+            .as_ref()
+            .map(|(_, start, _, _)| *start)
+            .filter(|start| *start > 0);
         let foreground_process = nearest_agent
             .map(|(_, _, _, name)| name)
             .or_else(|| best_foreground.map(|(_, _, _, name)| name))
@@ -301,6 +305,7 @@ pub(crate) fn aggregate_with_current_names(
             pane_id: target.pane_id,
             shell_pid: target.shell_pid,
             foreground_process,
+            agent_started_at,
             process_count,
             cpu_percent,
             rss_bytes,

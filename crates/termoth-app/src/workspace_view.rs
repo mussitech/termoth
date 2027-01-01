@@ -825,7 +825,7 @@ impl WorkspaceView {
                         }
                         let updated = this.update(cx, |view, cx| {
                             view.monitor_state.apply_snapshot(latest);
-                            view.observe_agents();
+                            view.observe_agents(cx);
                             cx.notify();
                         });
                         if updated.is_err() {
@@ -3661,6 +3661,7 @@ impl WorkspaceView {
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
+        self.agent_bar = AgentBar::default();
         self.workspace = WorkspaceTree::new();
         // The terminals were listed before this window had the turn, so what the file says was
         // opened is looked at once more, with a new list.

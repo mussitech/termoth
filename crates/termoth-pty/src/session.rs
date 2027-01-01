@@ -911,6 +911,23 @@ impl PtySession {
         self.writer().resize(size)
     }
 
+    /// The process group in the foreground of the terminal. `None` once closed, and where the OS
+    /// has no such thing or will not tell.
+    #[must_use]
+    pub fn foreground_group(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            lock_unpoisoned(&self.shared.master)
+                .as_ref()
+                .and_then(|master| master.process_group_leader())
+                .and_then(|group| u32::try_from(group).ok())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Attempts to read the next buffered output chunk without blocking.
     #[must_use]
     pub fn try_read_chunk(&self) -> PtyRead {

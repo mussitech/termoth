@@ -92,10 +92,11 @@ pub const AGENT_REPORTS_MIN_MINOR: u16 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentActivity {
     /// A turn is running, and began this long ago.
-    Working {
-        for_ms: u64,
-    },
-    Idle,
+    Working { for_ms: u64 },
+    /// The turn waits for the person or failed, as last said this long ago.
+    Waiting { for_ms: u64 },
+    /// The turn ended, as last said this long ago.
+    Idle { for_ms: u64 },
 }
 
 /// [`AgentActivity`] of one pane.

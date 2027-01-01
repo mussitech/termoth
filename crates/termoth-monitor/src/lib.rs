@@ -51,6 +51,9 @@ pub struct PaneResourceUsage {
     pub pane_id: PaneId,
     pub shell_pid: Option<u32>,
     pub foreground_process: Option<String>,
+    /// Start of the coding agent's process in this pane, in seconds since the Unix epoch.
+    /// `None` without an agent, or when the OS does not say.
+    pub agent_started_at: Option<u64>,
     pub process_count: usize,
     pub cpu_percent: f32,
     pub rss_bytes: u64,

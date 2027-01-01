@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
@@ -164,9 +164,6 @@ pub(crate) enum PaneCmd {
     GetSummary {
         reply: oneshot::Sender<PaneSummary>,
     },
-    GetActivity {
-        reply: oneshot::Sender<Option<AgentActivity>>,
-    },
     Close {
         force: bool,
         reply: oneshot::Sender<Result<Option<i32>, DaemonError>>,
@@ -182,6 +179,8 @@ pub(crate) struct PaneHandle {
     input: PaneInput,
     scrolls: Arc<PendingScrolls>,
     pending_mouse: Arc<PendingMouse>,
+    /// Written by the actor; read without it, which a pane that is closing no longer answers.
+    turn: Arc<StdMutex<ProgramTurn>>,
     closing_rx: watch::Receiver<bool>,
     done_rx: watch::Receiver<bool>,
 }
@@ -311,6 +310,7 @@ impl PaneHandle {
         let (done_tx, done_rx) = watch::channel(false);
         let scrolls = Arc::new(PendingScrolls::default());
         let pending_mouse = Arc::new(PendingMouse::default());
+        let turn = Arc::new(StdMutex::new(ProgramTurn::default()));
         let actor = PaneActor {
             pane_id: params.pane_id,
             vt,
@@ -333,7 +333,7 @@ impl PaneHandle {
             title: initial_title,
             cwd: initial_cwd,
             status: PaneStatus::Working,
-            turn: ProgramTurn::default(),
+            turn: Arc::clone(&turn),
             last_exit_code: None,
             created_at_ms: now,
             frame_seq: 0,
@@ -363,6 +363,7 @@ impl PaneHandle {
             input,
             scrolls,
             pending_mouse,
+            turn,
             closing_rx,
             done_rx,
         })
@@ -533,24 +534,30 @@ impl PaneHandle {
     }
 
     pub(crate) async fn summary(&self) -> Result<PaneSummary, DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(PaneCmd::GetSummary { reply: reply_tx })
-            .await
-            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
-        reply_rx
-            .await
-            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+        let mut closing = self.closing_rx.clone();
+        let answered = async {
+            self.cmd_tx
+                .send(PaneCmd::GetSummary { reply: reply_tx })
+                .await
+                .map_err(|_| gone())?;
+            reply_rx.await.map_err(|_| gone())
+        };
+        // As in `mouse`: a closing actor answers nothing for seconds.
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(gone()),
+            answered = answered => answered,
+        }
     }
 
     /// `None` from a pane that is gone, or whose program has not said.
-    pub(crate) async fn activity(&self) -> Option<AgentActivity> {
-        let (reply, answer) = oneshot::channel();
-        self.cmd_tx
-            .send(PaneCmd::GetActivity { reply })
-            .await
-            .ok()?;
-        answer.await.ok()?
+    pub(crate) fn activity(&self) -> Option<AgentActivity> {
+        self.turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .activity(std::time::Instant::now())
     }
 
     pub(crate) async fn close(&self, force: bool) -> Result<Option<i32>, DaemonError> {
@@ -785,7 +792,8 @@ struct PaneActor {
     title: Option<String>,
     cwd: Option<String>,
     status: PaneStatus,
-    turn: ProgramTurn,
+    /// Shared with the [`PaneHandle`].
+    turn: Arc<StdMutex<ProgramTurn>>,
     last_exit_code: Option<i32>,
     created_at_ms: i64,
     frame_seq: u64,
@@ -1011,7 +1019,12 @@ impl PaneActor {
             return;
         }
 
-        self.turn.observe(effects, std::time::Instant::now());
+        self.turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(effects, std::time::Instant::now(), || {
+                self.pty.foreground_group()
+            });
         let mut state = PaneEffectState {
             title: &mut self.title,
             cwd: &mut self.cwd,
@@ -1121,10 +1134,6 @@ impl PaneActor {
             }
             PaneCmd::GetSummary { reply } => {
                 let _ = reply.send(self.summary());
-                None
-            }
-            PaneCmd::GetActivity { reply } => {
-                let _ = reply.send(self.turn.activity(std::time::Instant::now()));
                 None
             }
             PaneCmd::Close { .. } => None,

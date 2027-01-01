@@ -17,10 +17,20 @@ impl WorkspaceView {
     /// Whether and why `pane_id` waits for the person, for any surface that shows it.
     #[must_use]
     pub fn pane_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
-        let entry = self.panes.get(&pane_id)?;
+        let status = self.panes.get(&pane_id)?.status;
+        self.waiting_with_status(pane_id, status)
+    }
+
+    /// The wait a pending ask makes, leaving out the pane status, which a task inside an agent
+    /// changes too.
+    pub(super) fn pane_ask_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
+        self.waiting_with_status(pane_id, PaneStatus::Idle)
+    }
+
+    fn waiting_with_status(&self, pane_id: PaneId, status: PaneStatus) -> Option<Waiting> {
         pane_waiting(
             pane_id,
-            entry.status,
+            status,
             &self.control_plane.pending_asks,
             |id| self.control_plane.is_optimistic_approval(id),
             self.waiting_seen_ms.get(&pane_id).copied(),

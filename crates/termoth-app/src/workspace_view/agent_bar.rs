@@ -1,7 +1,7 @@
 //! The view's side of [`crate::agent_panes`].
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Window};
 use termoth_protocol::{AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus};
@@ -29,28 +29,48 @@ impl AgentBar {
 
 impl WorkspaceView {
     /// Learns from the latest process sample which terminals run an agent.
-    pub(super) fn observe_agents(&mut self) {
+    pub(super) fn observe_agents(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         for &pane_id in self.panes.keys() {
-            let process = self.monitor_state.foreground_process(pane_id);
-            self.agent_bar.panes.observe(pane_id, process, now);
+            let usage = self.monitor_state.pane_usage(pane_id);
+            self.agent_bar.panes.observe(
+                pane_id,
+                usage.and_then(|usage| usage.foreground_process.as_deref()),
+                usage.and_then(|usage| usage.agent_started_at),
+                now,
+            );
         }
+        self.sync_agent_clocks(cx);
     }
 
     /// Takes what the daemon says the agents are doing.
     pub(super) fn apply_agent_reports(&mut self, reports: &[AgentReport], cx: &mut Context<Self>) {
-        self.agent_bar.panes.set_reports(reports, Instant::now());
-        for report in reports {
-            let pane_id = report.pane_id;
-            if let Some(Reported::Working { since }) = self.agent_bar.panes.reported(pane_id)
-                && self
-                    .agent_bar
-                    .clocks
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok())
+            .unwrap_or_default();
+        self.agent_bar
+            .panes
+            .set_reports(reports, Instant::now(), now_unix_ms);
+        self.sync_agent_clocks(cx);
+    }
+
+    /// Keeps a clock for each terminal shown here whose agent is working, and no other.
+    fn sync_agent_clocks(&mut self, cx: &mut Context<Self>) {
+        let AgentBar { panes, clocks } = &mut self.agent_bar;
+        clocks.retain(|&pane_id, _| {
+            self.panes.contains_key(&pane_id)
+                && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
+        });
+        for &pane_id in self.panes.keys() {
+            if let Some(Reported::Working { since }) = panes.reported(pane_id)
+                && clocks
                     .get(&pane_id)
                     .is_none_or(|(began, _)| *began != since)
             {
                 let clock = cx.new(|_| ElapsedClock::new(since));
-                self.agent_bar.clocks.insert(pane_id, (since, clock));
+                clocks.insert(pane_id, (since, clock));
             }
         }
     }
@@ -73,7 +93,7 @@ impl WorkspaceView {
     ) -> Option<AgentHeader> {
         let kind = self.agent_kind(pane_id)?;
         let state = agent_state(
-            self.pane_waiting(pane_id),
+            self.pane_ask_waiting(pane_id),
             self.agent_bar.panes.reported(pane_id),
         );
         // A split pane has a title of its own; a lone one is what its tab names.

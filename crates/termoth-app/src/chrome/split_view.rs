@@ -471,10 +471,6 @@ fn render_pane_header_bar(
                 on_focus(pane_id, window, cx);
             }
         })
-        .on_drag(drag_payload, move |drag, _, window, cx| {
-            on_start_drag(tab_id, pane_id, window, cx);
-            cx.new(|_| DragPreviewView::pane(drag))
-        })
         .can_drop(move |drag_any, _, _| {
             drag_any
                 .downcast_ref::<DraggedPane>()
@@ -535,7 +531,12 @@ fn render_pane_header_bar(
         }));
 
     if !lone {
-        bar = bar.cursor_grab();
+        bar = bar
+            .cursor_grab()
+            .on_drag(drag_payload, move |drag, _, window, cx| {
+                on_start_drag(tab_id, pane_id, window, cx);
+                cx.new(|_| DragPreviewView::pane(drag))
+            });
     }
     if is_focused {
         // Subtle `inset 0 1px 0` neutral top-rim specular reinforcing active surface elevation.
