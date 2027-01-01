@@ -52,7 +52,7 @@ pub use layout::{
     MAX_SPLIT_RATIO, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState,
     SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
-pub use links::{LinkTarget, ViewportLink, link_at, link_display_text};
+pub use links::{LinkTarget, LinkText, ViewportLink, link_at, link_display_text};
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SELECTION_EXTRACT_BYTES, SearchMatch,

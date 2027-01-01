@@ -571,10 +571,10 @@ impl ViewportSearch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PositionedCell {
-    pub(crate) col_start: u16,
-    pub(crate) col_end: u16,
-    pub(crate) ch: char,
+struct PositionedCell {
+    col_start: u16,
+    col_end: u16,
+    ch: char,
     is_combining: bool,
 }
 
@@ -656,7 +656,7 @@ pub(crate) fn char_cell_width(ch: char) -> u16 {
     1
 }
 
-pub(crate) fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
+fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
     let mut cells = Vec::new();
     for run in &row.runs {
         let mut col = run.start_col;

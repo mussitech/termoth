@@ -9,7 +9,8 @@ use termoth_ui::{
     MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
     SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
     TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge,
-    encode_paste_bytes, link_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
+    encode_paste_bytes, link_at, link_display_text, sanitize_hyperlink_uri, shape_mono_run,
+    smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -682,6 +683,31 @@ fn printed_link_bounds_and_refusal_contract() -> Result<(), Box<dyn Error>> {
     // The declared link wins over the printed text and is only shown.
     let declared = link_at(&viewport, 3, 0).ok_or("declared link not found")?;
     assert!(matches!(declared.target, LinkTarget::Refused(_)));
+
+    // Emoji that the width tables get wrong shift no column and cut no address; a mark that
+    // cannot be placed makes the address no link at all.
+    let mut pane = GhosttyPane::new(GridSizePx::new(20, 4, 10, 20))?;
+    let mut viewport = TerminalViewport::new(20, 4)?;
+    pane.feed("\u{26a0}\u{fe0f} https://a.test/abcd\r\nhttps://a.test/e\u{301}".as_bytes())?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    let open = LinkTarget::Open("https://a.test/abcd".to_owned());
+    let link = link_at(&viewport, 1, 1).ok_or("address after an emoji not found")?;
+    assert_eq!(link.target, open);
+    assert!(!link.contains(0, 2) && link.contains(0, 3));
+    assert_eq!(link_at(&viewport, 2, 0), None);
+
+    // The card says what opens: blank look-alikes are written out, and a mail domain is never
+    // in the part cut, whose headers are named.
+    assert_eq!(
+        link_display_text("https://good.test\u{2800}@evil.test/").address,
+        "https://good.test‹U+2800›@evil.test/"
+    );
+    let mail = link_display_text(&format!(
+        "mailto:a/b@evil.test?body={}&%62cc=c@d.test",
+        "x".repeat(300)
+    ));
+    assert!(mail.address.starts_with("mailto:a/b@evil.test?"));
+    assert_eq!(mail.headers.as_deref(), Some("Also sets: bcc, body"));
 
     Ok(())
 }

@@ -6536,6 +6536,7 @@ dependencies = [
  "serde",
  "smallvec",
  "termoth-protocol",
+ "termoth-redact",
  "termoth-theme",
  "termoth-vt",
  "thiserror 2.0.28",

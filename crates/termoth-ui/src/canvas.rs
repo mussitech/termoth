@@ -9,7 +9,7 @@ use gpui::{
     CursorStyle as GpuiCursorStyle, Edges, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent,
+    IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Task,
     TextAlign, TextRun, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle, Window, anchored,
@@ -26,7 +26,7 @@ use termoth_vt::{
 };
 
 use crate::fonts::{mono_font, ui_font};
-use crate::links::{LinkTarget, ViewportLink, link_at, link_display_text};
+use crate::links::{LinkTarget, LinkText, ViewportLink, link_at, link_display_text};
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
     ViewportSearch, char_cell_width, encode_paste_bytes,
@@ -70,6 +70,15 @@ const OPEN_LINK_HINT: &str = "⌘ click to open";
 const OPEN_LINK_HINT: &str = "Ctrl click to open";
 const REFUSED_LINK_HINT: &str = "Termoth does not open this kind of link";
 
+/// Whether the modifier that opens links is held. On macOS Ctrl+click is a right click.
+const fn opens_links(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
 /// The link under a resting or moving pointer.
 struct LinkHover {
     /// The cell where the pointer entered the link.
@@ -77,10 +86,6 @@ struct LinkHover {
     link: ViewportLink,
     tooltip: bool,
     _delay: Task<()>,
-}
-
-fn escape_non_ascii(text: &str) -> String {
-    text.escape_default().to_string()
 }
 
 fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
@@ -116,7 +121,7 @@ pub enum TerminalCanvasEvent {
     Input(Vec<u8>),
     /// Measured terminal grid and pixel dimensions changed after layout.
     Resize(TerminalSize),
-    /// User activated a sanitized link (OSC 8 or printed address) via `Cmd/Ctrl+Click`.
+    /// User activated a sanitized link (OSC 8 or printed address) with the link modifier held.
     OpenHyperlink(String),
     /// Terminal canvas gained keyboard focus.
     Focused(PaneId),
@@ -162,7 +167,10 @@ pub struct TerminalCanvas {
     link_hover: Option<LinkHover>,
     /// The link a modified press landed on; it opens if the release lands on it too.
     link_press: Option<ViewportLink>,
-    visible_text: fn(&str) -> String,
+    /// The link of the card last drawn; only it can be pressed open.
+    link_card: Option<ViewportLink>,
+    /// The link the last press opened, so that a double click does not open it twice.
+    link_opened: Option<ViewportLink>,
     ime_marked_text: Option<String>,
     ime_selected_utf16: Option<Range<usize>>,
     font_size: f32,
@@ -240,7 +248,8 @@ impl TerminalCanvas {
             search: ViewportSearch::new(),
             link_hover: None,
             link_press: None,
-            visible_text: escape_non_ascii,
+            link_card: None,
+            link_opened: None,
             ime_marked_text: None,
             ime_selected_utf16: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
@@ -254,16 +263,21 @@ impl TerminalCanvas {
         }
     }
 
-    /// Whether the pointer is over a link, so the cursor depends on the held modifier.
-    #[must_use]
-    pub const fn hovers_link(&self) -> bool {
-        self.link_hover.is_some()
-    }
-
-    /// Sets how control and direction characters of a link address are spelled out in its
-    /// tooltip. Until set, everything outside printable ASCII is escaped.
-    pub fn set_visible_text(&mut self, visible_text: fn(&str) -> String) {
-        self.visible_text = visible_text;
+    /// The modifier went down or up: the card and the hand follow without the pointer moving.
+    pub fn modifiers_changed(
+        &mut self,
+        modifiers: Modifiers,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if opens_links(modifiers) && !window.last_input_was_keyboard() && self.link_hover.is_none()
+        {
+            let pointed = self.point_in_grid(window.mouse_position());
+            self.hover_link(pointed, cx);
+        }
+        if self.link_hover.is_some() {
+            cx.notify();
+        }
     }
 
     fn dismiss_link_hover(&mut self, cx: &mut Context<Self>) {
@@ -330,14 +344,33 @@ impl TerminalCanvas {
             LinkTarget::Open(uri) => (uri, OPEN_LINK_HINT, LINK_TOOLTIP_MIN_WIDTH),
             LinkTarget::Refused(uri) => (uri, REFUSED_LINK_HINT, LINK_TOOLTIP_REFUSED_WIDTH),
         };
-        let address = (self.visible_text)(&link_display_text(uri)).replace('\n', "");
+        let LinkText {
+            address,
+            headers,
+            host,
+        } = link_display_text(uri);
         let mono = theme.source.typography.mono_metric;
         let (mono_size, mono_line) = TermothTheme::type_style_metrics(mono);
         let caption = theme.source.typography.caption;
         let (size, line_height) = TermothTheme::type_style_metrics(caption);
         // A set width, so that a narrow pane never squeezes the address into a column.
-        let width = (address.chars().count() as f32 * mono_size.as_f32() * 0.6 + 20.0)
-            .clamp(min_width, LINK_TOOLTIP_MAX_WIDTH);
+        let width = if headers.is_some() || host.is_some() {
+            LINK_TOOLTIP_MAX_WIDTH
+        } else {
+            (address.chars().count() as f32 * mono_size.as_f32() * 0.6 + 20.0)
+                .clamp(min_width, LINK_TOOLTIP_MAX_WIDTH)
+        };
+        let line = |text: SharedString, color: Hsla| {
+            div()
+                .font(ui_font(
+                    TermothTheme::resolve_font_weight(caption.weight),
+                    caption.tabular_nums,
+                ))
+                .text_size(size)
+                .line_height(line_height)
+                .text_color(color)
+                .child(text)
+        };
         let card = div()
             .w(px(width))
             .px(px(8.0))
@@ -354,17 +387,13 @@ impl TerminalCanvas {
                     .text_color(theme.colors.texto)
                     .child(SharedString::from(address)),
             )
-            .child(
-                div()
-                    .font(ui_font(
-                        TermothTheme::resolve_font_weight(caption.weight),
-                        caption.tabular_nums,
-                    ))
-                    .text_size(size)
-                    .line_height(line_height)
-                    .text_color(theme.colors.apagado)
-                    .child(hint),
-            );
+            .children(
+                [headers, host]
+                    .into_iter()
+                    .flatten()
+                    .map(|note| line(note.into(), theme.colors.texto)),
+            )
+            .child(line(hint.into(), theme.colors.apagado));
         Some(deferred(
             anchored()
                 .position(point(x, px(y)))
@@ -570,6 +599,7 @@ impl TerminalCanvas {
     pub fn evict_images(&mut self, cx: &mut Context<Self>) {
         self.link_hover = None;
         self.link_press = None;
+        self.link_card = None;
         self.viewport.evict_all_images();
         for entry in core::mem::take(&mut self.kitty_gpu_cache).into_values() {
             if entry.uploaded {
@@ -584,6 +614,7 @@ impl TerminalCanvas {
     pub fn evict_images_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link_hover = None;
         self.link_press = None;
+        self.link_card = None;
         self.viewport.evict_all_images();
         for pending in core::mem::take(&mut self.pending_drop_images) {
             let _ = window.drop_image(pending);
@@ -858,16 +889,20 @@ impl TerminalCanvas {
 
         self.dismiss_link_hover(cx);
         self.link_press = None;
+        let opened = self.link_opened.take();
 
-        // Cmd/Ctrl+Click on a link that may be opened (never from the padding gutter) does not
-        // start a selection. It opens on release, once, however many clicks follow.
-        if (event.modifiers.platform || event.modifiers.control)
+        // A modified click on a link that may be opened (never from the padding gutter) does not
+        // start a selection. It opens on release, and only the link whose card is on screen, so
+        // output that swaps the text just before the click opens nothing.
+        if opens_links(event.modifiers)
             && let Some(link_pt) = self.point_in_grid(event.position)
             && let Some(link) = link_at(&self.viewport, link_pt.row, link_pt.col)
             && matches!(link.target, LinkTarget::Open(_))
         {
             self.selection_dragging = false;
-            if event.click_count <= 1 {
+            if event.click_count > 1 && opened.as_ref() == Some(&link) {
+                self.link_opened = opened;
+            } else if self.link_card.as_ref() == Some(&link) {
                 self.link_press = Some(link);
             }
             cx.stop_propagation();
@@ -994,9 +1029,14 @@ impl TerminalCanvas {
         if let Some(pressed) = self.link_press.take()
             && let Some(pt) = self.point_in_grid(event.position)
             && link_at(&self.viewport, pt.row, pt.col).as_ref() == Some(&pressed)
-            && let LinkTarget::Open(uri) = pressed.target
+            && let LinkTarget::Open(uri) = &pressed.target
         {
-            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
+            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri.clone()));
+            self.link_opened = Some(pressed);
+            // The card comes back, so the next press needs no pointer move.
+            if self.hover_link(Some(pt), cx) {
+                cx.notify();
+            }
         }
     }
 
@@ -1208,7 +1248,17 @@ impl EntityInputHandler for TerminalCanvas {
 impl Render for TerminalCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        if opens_links(window.modifiers())
+            && let Some(hover) = self.link_hover.as_mut()
+        {
+            // With the modifier held the card does not wait: a press needs it on screen.
+            hover.tooltip = true;
+        }
         let tooltip = self.link_tooltip(window, cx);
+        self.link_card = tooltip
+            .as_ref()
+            .and(self.link_hover.as_ref())
+            .map(|hover| hover.link.clone());
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1380,7 +1430,10 @@ impl Element for TerminalGridElement {
         // A link stays hovered only while the pointer is on it with nothing in front. Typing,
         // keyboard shortcuts and a covering overlay all make the hitbox report not hovered.
         let pointer = window.mouse_position();
-        let over_canvas = prepaint.hitbox.is_hovered(window);
+        // Windows sends no exit event when the pointer leaves the window. macOS does, and there
+        // "window hovered" only means the window is active.
+        let over_canvas = prepaint.hitbox.is_hovered(window)
+            && (cfg!(target_os = "macos") || window.is_window_hovered());
         let modifiers = window.modifiers();
         let (hovering, openable) = self.canvas.update(cx, |canvas, cx| {
             let stays = over_canvas
@@ -1400,7 +1453,7 @@ impl Element for TerminalGridElement {
                 .is_some_and(|hover| matches!(hover.link.target, LinkTarget::Open(_)));
             (canvas.link_hover.is_some(), openable)
         });
-        let pointer_style = if openable && (modifiers.platform || modifiers.control) {
+        let pointer_style = if openable && opens_links(modifiers) {
             GpuiCursorStyle::PointingHand
         } else {
             GpuiCursorStyle::IBeam
