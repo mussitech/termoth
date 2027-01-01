@@ -154,6 +154,12 @@ const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
 /// How long "That pane has closed" stays once the new list is in.
 const PEER_CLOSED_NOTICE_LINGER: Duration = Duration::from_secs(4);
 
+/// What a tooltip says about one question between agents, redacted.
+struct QuestionText {
+    asked: SharedString,
+    first_line: SharedString,
+}
+
 /// What asked for a jump to a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JumpTrigger {
@@ -443,6 +449,8 @@ pub struct WorkspaceView {
     /// Clicks on Approve and Deny are ignored until then; keys act on the selection and are not.
     card_click_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
+    /// By ask id, made once per refresh: redacting on every draw is too slow.
+    question_texts: HashMap<String, QuestionText>,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
@@ -758,6 +766,7 @@ impl WorkspaceView {
             drawn_cards: Default::default(),
             card_click_guard_until: None,
             truncated_ask_ids: HashSet::new(),
+            question_texts: HashMap::new(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
@@ -3892,6 +3901,7 @@ impl WorkspaceView {
                     self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     self.sync_all_pane_attention(cx);
+                    self.refresh_question_texts();
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -3914,6 +3924,8 @@ impl WorkspaceView {
                 }
                 self.control_plane.mthop_bus = bus;
                 self.control_plane.apply_mthop_peers(peers);
+                // The peers settle who a question's title names.
+                self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
                 self.control_plane.mthop_can_forget = can_forget;
                 self.expire_peer_closed_notice(cx);
@@ -6226,14 +6238,15 @@ impl WorkspaceView {
             .map(|peer| peer.status != MthopPeerStatus::Offline)
     }
 
-    /// The peers as the Agent View shows them, sanitised.
-    fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
-        let mut questions: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
-        for ask in &self.control_plane.pending_asks {
-            if let Some((asker, asked)) =
-                agent_question_parties(ask, &self.control_plane.mthop_peers)
-            {
+    fn refresh_question_texts(&mut self) {
+        let texts = self
+            .control_plane
+            .pending_asks
+            .iter()
+            .filter_map(|ask| {
+                let (_, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
                 let line = ask.detail.lines().find(|line| !line.trim().is_empty());
+                // Redacted whole, then cut: a cut could split a secret past recognising.
                 let line = self.sanitize(line.unwrap_or_default().trim());
                 let cut = bounded_utf8_prefix(&line, MAX_QUESTION_LINE_BYTES);
                 let first_line = if cut.len() < line.len() {
@@ -6241,11 +6254,29 @@ impl WorkspaceView {
                 } else {
                     line
                 };
-                questions.entry(asker).or_default().push(AskedQuestion {
+                let text = QuestionText {
                     asked: SharedString::from(self.sanitize(asked)),
+                    first_line: SharedString::from(first_line),
+                };
+                Some((ask.ask_id.clone(), text))
+            })
+            .collect();
+        self.question_texts = texts;
+    }
+
+    /// The peers as the Agent View shows them, sanitised.
+    fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
+        let mut questions: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
+        for ask in &self.control_plane.pending_asks {
+            if let Some((asker, asked)) =
+                agent_question_parties(ask, &self.control_plane.mthop_peers)
+            {
+                let text = self.question_texts.get(&ask.ask_id);
+                questions.entry(asker).or_default().push(AskedQuestion {
+                    asked: text.map(|text| text.asked.clone()).unwrap_or_default(),
                     asked_open: self.peer_open(asked),
                     sent_at_ms: ask.created_at_ms,
-                    first_line: SharedString::from(first_line),
+                    first_line: text.map(|text| text.first_line.clone()).unwrap_or_default(),
                 });
             }
         }

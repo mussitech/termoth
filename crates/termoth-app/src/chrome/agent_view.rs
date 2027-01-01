@@ -1933,6 +1933,7 @@ fn render_peer_row(
             let (cap_font, _, _) = caption_font(theme);
             div()
                 .w_full()
+                .pl(px(13.0))
                 .truncate()
                 .font(cap_font)
                 .text_size(px(10.5))
@@ -1969,7 +1970,8 @@ fn render_peer_row(
 }
 
 /// The second line of a row: where a click goes, or why it goes nowhere. Every row of a daemon
-/// that places peers has it, so a refresh does not change row heights.
+/// that places peers has it. A row still grows or shrinks when a refresh adds or drops the
+/// "no one online" line above this one.
 fn render_peer_place(
     theme: &TermothTheme,
     peer: &AgentPeerItem,
