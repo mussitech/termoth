@@ -1262,13 +1262,24 @@ impl WorkspaceView {
 
     fn start_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
-        self.sidebar_clicks.set(ClickSequence::default());
+        // A drag from the second press of a name double-click undoes the first click's toggle,
+        // before the snapshot a cancelled drag returns to.
+        if let (_, Some((project_id, true))) = self.sidebar_clicks.get().release()
+            && self.workspace.toggle_project_collapsed(project_id).is_ok()
+        {
+            self.schedule_ui_state_save();
+        }
+        self.forget_sidebar_clicks();
         self.live_drag = Some(LiveDragState {
             kind,
             pre_drag_workspace: self.workspace.clone(),
             last_pointer_y: None,
             mutated: false,
         });
+    }
+
+    fn forget_sidebar_clicks(&self) {
+        self.sidebar_clicks.set(self.sidebar_clicks.get().forget());
     }
 
     fn is_post_drop_click_suppressed(&self) -> bool {
@@ -1296,7 +1307,7 @@ impl WorkspaceView {
         if let Some(ClickTarget::WorkspaceName(id)) = self.sidebar_clicks.get().origin()
             && !projects.iter().any(|p| p.id == id)
         {
-            self.sidebar_clicks.set(ClickSequence::default());
+            self.sidebar_clicks.set(self.sidebar_clicks.get().forget());
         }
         for project in projects {
             let open = !project.collapsed;
@@ -1608,7 +1619,7 @@ impl WorkspaceView {
         if self.sidebar_open != open {
             self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
             self.sidebar_open = open;
-            self.sidebar_clicks.set(ClickSequence::default());
+            self.forget_sidebar_clicks();
             if !open {
                 self.hovered_sidebar_project = None;
                 self.hovered_sidebar_tab = None;
@@ -6106,7 +6117,7 @@ impl Render for WorkspaceView {
         // Sidebar wiring (always mounted inside an interruptible critically damped spring drawer).
         let sidebar_element = {
             if self.has_overlay() {
-                self.sidebar_clicks.set(ClickSequence::default());
+                self.forget_sidebar_clicks();
             }
             // Drags snap the accordions so drop-target geometry never moves under the pointer.
             let animate_accordion = !theme.source.reduced_motion && self.live_drag.is_none();

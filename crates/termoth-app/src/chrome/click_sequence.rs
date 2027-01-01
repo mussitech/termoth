@@ -3,6 +3,9 @@
 //! Rows can move under a still pointer between two presses (a collapse at the bottom of a
 //! scrolled list clamps the offset, a closed row lets the next one slide up), so a later click
 //! acts only on the target of the first press, never on whatever ends up under it.
+//!
+//! The press is the only source of truth: a release can report another count or button than its
+//! press did (a held or moved pointer, Ctrl, a second button).
 
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, TabId};
@@ -48,10 +51,12 @@ pub enum PressClaim {
     Swallow,
 }
 
-/// Origin of the current click sequence. The default belongs to no target.
+/// The current click sequence and its latest press. The default belongs to no target.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClickSequence {
     origin: Option<ClickTarget>,
+    /// Click count of the latest press.
+    count: usize,
     /// Target of the latest press, which is not the origin once rows have moved.
     pressed: Option<ClickTarget>,
     toggled: bool,
@@ -59,24 +64,34 @@ pub struct ClickSequence {
 }
 
 impl ClickSequence {
-    /// Every press anywhere in the window, before any target records it.
+    /// Every left press anywhere in the window, before any target records it.
     #[must_use]
     pub fn begin(mut self, click_count: usize) -> Self {
         if click_count <= 1 {
-            return Self::default();
+            self = Self::default();
         }
+        self.count = click_count;
         self.pressed = None;
+        self
+    }
+
+    /// Ends the sequence. The latest press stays, so its own release is still judged by it.
+    #[must_use]
+    pub const fn forget(mut self) -> Self {
+        self.origin = None;
+        self.toggled = false;
+        self.rename_armed = false;
         self
     }
 
     /// Records the target under the press. Handlers run innermost first, so the first one wins.
     #[must_use]
-    pub fn press(mut self, click_count: usize, target: ClickTarget) -> Self {
+    pub fn press(mut self, target: ClickTarget) -> Self {
         if self.pressed.is_some() {
             return self;
         }
         self.pressed = Some(target);
-        if click_count <= 1 {
+        if self.count <= 1 {
             self.origin = Some(target);
         }
         self
@@ -91,23 +106,26 @@ impl ClickSequence {
         self
     }
 
-    /// Whether a click on `target` may act. A workspace name double-click only renames.
+    /// Whether the release of the latest press may act on `target`. A workspace name
+    /// double-click only renames.
     #[must_use]
-    pub fn accepts(self, click_count: usize, target: ClickTarget) -> bool {
-        click_count <= 1
+    pub fn accepts(self, target: ClickTarget) -> bool {
+        self.count <= 1
             || (!target.is_single_click_only()
                 && !matches!(self.origin, Some(ClickTarget::WorkspaceName(_)))
-                && self.origin == Some(target))
+                && self.origin == Some(target)
+                && self.pressed == Some(target))
+    }
+
+    /// Whether the latest press was a second or later click.
+    #[must_use]
+    pub const fn is_repeat(self) -> bool {
+        self.count >= 2
     }
 
     #[must_use]
     pub const fn origin(self) -> Option<ClickTarget> {
         self.origin
-    }
-
-    #[must_use]
-    pub const fn pressed(self) -> Option<ClickTarget> {
-        self.pressed
     }
 
     #[must_use]
@@ -125,7 +143,8 @@ impl ClickSequence {
         self
     }
 
-    /// The workspace to rename on this release, and whether to reverse the first click's toggle.
+    /// The workspace whose rename is pending, and whether the first click's toggle must be
+    /// reversed. The release renames it; a drag only reverses the toggle.
     #[must_use]
     pub fn release(mut self) -> (Self, Option<(ProjectId, bool)>) {
         let rename = match self.origin {
@@ -146,33 +165,30 @@ mod tests {
     #[test]
     fn a_multi_click_stays_with_the_target_of_its_first_press() {
         let (workspace, tab) = (ProjectId(1), TabId(2));
-        let first = |target| ClickSequence::default().begin(1).press(1, target);
+        let first = |target| ClickSequence::default().begin(1).press(target);
+        let again = |sequence: ClickSequence, target| sequence.begin(2).press(target);
 
         // Click 2 lands on a tab row that slid under the pointer.
         let name = first(ClickTarget::WorkspaceName(workspace)).toggled(workspace);
         assert_eq!(name.claim(2), PressClaim::RenameOnRelease);
-        let second = name.arm_rename().begin(2).press(2, ClickTarget::Tab(tab));
-        assert!(!second.accepts(2, ClickTarget::Tab(tab)));
+        let second = again(name.arm_rename(), ClickTarget::Tab(tab));
+        assert!(!second.accepts(ClickTarget::Tab(tab)));
         assert_eq!(second.release().1, Some((workspace, true)));
         assert_eq!(second.claim(3), PressClaim::Swallow);
 
+        // Judged by the press, so whatever the release reports cannot close anything.
         let close = ClickTarget::CloseTab(tab);
-        assert!(first(close).accepts(1, close));
-        assert!(!first(close).accepts(2, close));
+        assert!(first(close).accepts(close));
+        assert!(!again(first(close), close).accepts(close));
+        assert!(!again(first(close), close).forget().accepts(close));
 
         let add = ClickTarget::AddTab(workspace);
-        assert!(first(add).accepts(3, add));
-        assert!(!first(add).accepts(2, ClickTarget::Tab(tab)));
+        assert!(again(first(add), add).accepts(add));
+        assert!(!again(first(add), ClickTarget::Tab(tab)).accepts(ClickTarget::Tab(tab)));
 
-        // The name records before the header around it.
+        // The name records before the header around it, which then does not act.
         let header = ClickTarget::WorkspaceHeader(workspace);
-        let on_name = first(header)
-            .begin(2)
-            .press(2, ClickTarget::WorkspaceName(workspace))
-            .press(2, header);
-        assert_eq!(
-            on_name.pressed(),
-            Some(ClickTarget::WorkspaceName(workspace))
-        );
+        let on_name = again(first(header), ClickTarget::WorkspaceName(workspace)).press(header);
+        assert!(!on_name.accepts(header));
     }
 }

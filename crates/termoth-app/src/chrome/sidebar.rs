@@ -129,26 +129,28 @@ impl std::fmt::Debug for SidebarActions {
 }
 
 /// Wires a sidebar button or row: its press is recorded in the click sequence, and its click runs
-/// only if the sequence accepts it.
+/// only if the sequence accepts it. The action learns whether the press was a repeated click.
 fn sequenced_click(
     element: Stateful<Div>,
     actions: &SidebarActions,
     target: ClickTarget,
-    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    action: impl Fn(&ClickEvent, bool, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let press_clicks = Rc::clone(&actions.clicks);
     let release_clicks = Rc::clone(&actions.clicks);
     let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
     element
-        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
-            press_clicks.set(press_clicks.get().press(ev.click_count, target));
+            press_clicks.set(press_clicks.get().press(target));
             on_dismiss(window, cx);
         })
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            if release_clicks.get().accepts(ev.click_count(), target) {
-                action(ev, window, cx);
+            // A keyboard click has no press, so it is always a single click.
+            let clicks = release_clicks.get();
+            if ev.is_keyboard() || clicks.accepts(target) {
+                action(ev, !ev.is_keyboard() && clicks.is_repeat(), window, cx);
             }
         })
 }
@@ -395,7 +397,7 @@ pub fn render_sidebar(
                 .child("+ Workspace"),
             actions,
             ClickTarget::NewWorkspace,
-            move |_, window, cx| on_new_ws_header(window, cx),
+            move |_, _, window, cx| on_new_ws_header(window, cx),
         ));
 
     let on_quick_term_bg = Rc::clone(&actions.on_quick_terminal);
@@ -415,8 +417,8 @@ pub fn render_sidebar(
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             on_dismiss_list_bg(window, cx);
             let target = ClickTarget::Background;
-            clicks_bg.set(clicks_bg.get().press(ev.click_count, target));
-            if ev.click_count == 2 && clicks_bg.get().accepts(ev.click_count, target) {
+            clicks_bg.set(clicks_bg.get().press(target));
+            if ev.click_count == 2 && clicks_bg.get().accepts(target) {
                 on_quick_term_bg(window, cx);
             }
         });
@@ -596,9 +598,9 @@ pub fn render_sidebar(
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, move |ev, _, _| {
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
                     let target = ClickTarget::WorkspaceName(project_id);
-                    clicks_name.set(clicks_name.get().press(ev.click_count, target));
+                    clicks_name.set(clicks_name.get().press(target));
                 })
                 .child(
                     div()
@@ -680,7 +682,7 @@ pub fn render_sidebar(
                 add_btn,
                 actions,
                 ClickTarget::AddTab(project_id),
-                move |_, window, cx| on_new_tab_ws(project_id, window, cx),
+                move |_, _, window, cx| on_new_tab_ws(project_id, window, cx),
             );
 
             let (close_slot, menu_slot) = if project.hovered {
@@ -721,14 +723,14 @@ pub fn render_sidebar(
                         close_btn,
                         actions,
                         ClickTarget::CloseWorkspace(project_id),
-                        move |_, window, cx| on_close_ws(project_id, window, cx),
+                        move |_, _, window, cx| on_close_ws(project_id, window, cx),
                     )
                     .into_any_element(),
                     sequenced_click(
                         menu_btn,
                         actions,
                         ClickTarget::WorkspaceMenu(project_id),
-                        move |ev, window, cx| {
+                        move |ev, _, window, cx| {
                             on_open_ws_menu_btn(project_id, ev.position(), window, cx);
                         },
                     )
@@ -790,18 +792,15 @@ pub fn render_sidebar(
                 cx.stop_propagation();
                 on_open_ws_menu_ctx(project_id, ev.position, window, cx);
             })
-            .on_mouse_down(MouseButton::Left, move |ev, _, _| {
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
                 let target = ClickTarget::WorkspaceHeader(project_id);
-                clicks_header_press.set(clicks_header_press.get().press(ev.click_count, target));
+                clicks_header_press.set(clicks_header_press.get().press(target));
             })
             .on_click(move |ev, window, cx| {
                 cx.stop_propagation();
-                // The click also covers the name, which records its own press.
-                let clicks = clicks_header.get();
-                let target = clicks
-                    .pressed()
-                    .unwrap_or(ClickTarget::WorkspaceHeader(project_id));
-                if clicks.accepts(ev.click_count(), target) {
+                // The click also covers the name, whose press keeps the header out of a repeat.
+                let target = ClickTarget::WorkspaceHeader(project_id);
+                if ev.is_keyboard() || clicks_header.get().accepts(target) {
                     on_toggle_collapse(project_id, window, cx);
                 }
             })
@@ -1024,7 +1023,7 @@ pub fn render_sidebar(
                 empty_row,
                 actions,
                 ClickTarget::EmptyRowAdd(project_id),
-                move |_, window, cx| on_new_tab_empty(project_id, window, cx),
+                move |_, _, window, cx| on_new_tab_empty(project_id, window, cx),
             ));
         }
 
@@ -1097,8 +1096,8 @@ pub fn render_sidebar(
                 tab_row,
                 actions,
                 ClickTarget::Tab(tab_id),
-                move |ev, window, cx| {
-                    if ev.click_count() >= 2 {
+                move |_, repeat, window, cx| {
+                    if repeat {
                         on_start_rename_tab(tab_id, window, cx);
                     } else {
                         on_select_tab(project_id, tab_id, window, cx);
@@ -1249,7 +1248,7 @@ pub fn render_sidebar(
                         unpin_btn,
                         actions,
                         ClickTarget::UnpinTab(tab_id),
-                        move |_, window, cx| on_toggle_pin(tab_id, window, cx),
+                        move |_, _, window, cx| on_toggle_pin(tab_id, window, cx),
                     )
                 } else {
                     let close_btn = div()
@@ -1273,7 +1272,7 @@ pub fn render_sidebar(
                         close_btn,
                         actions,
                         ClickTarget::CloseTab(tab_id),
-                        move |_, window, cx| on_close_tab(tab_id, window, cx),
+                        move |_, _, window, cx| on_close_tab(tab_id, window, cx),
                     )
                 };
                 let menu_btn = div()
@@ -1294,7 +1293,7 @@ pub fn render_sidebar(
                     menu_btn,
                     actions,
                     ClickTarget::TabMenu(tab_id),
-                    move |ev, window, cx| {
+                    move |ev, _, window, cx| {
                         on_open_tab_menu_btn(project_id, tab_id, ev.position(), window, cx);
                     },
                 );
@@ -1520,8 +1519,8 @@ pub fn render_sidebar(
                         pane_row,
                         actions,
                         ClickTarget::Pane(pane_id),
-                        move |ev, window, cx| {
-                            if ev.click_count() >= 2 {
+                        move |_, repeat, window, cx| {
+                            if repeat {
                                 on_rename_pane(pane_id, window, cx);
                             } else {
                                 on_select_pane(pane_id, window, cx);
@@ -1592,12 +1591,22 @@ pub fn render_sidebar(
         |_, _, _| (),
         move |_, (), window, _| {
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
-                if phase == DispatchPhase::Capture {
-                    clicks_begin.set(clicks_begin.get().begin(ev.click_count));
+                if phase != DispatchPhase::Capture {
+                    return;
                 }
+                let clicks = clicks_begin.get();
+                clicks_begin.set(if ev.button == MouseButton::Left {
+                    clicks.begin(ev.click_count)
+                } else {
+                    clicks.forget()
+                });
             });
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                // macOS reports the release of a left press as Right while Ctrl is down. A real
+                // right press ends the sequence first, so it cannot complete a rename.
+                if phase != DispatchPhase::Capture
+                    || !matches!(ev.button, MouseButton::Left | MouseButton::Right)
+                {
                     return;
                 }
                 let (clicks, rename) = clicks_release.get().release();
@@ -1623,7 +1632,7 @@ pub fn render_sidebar(
         .flex_col()
         .bg(theme.colors.carvao)
         // Runs before any row. A drag that starts from the second press of a workspace
-        // double-click resets the sequence, which drops the rename.
+        // double-click drops the rename and restores the section.
         .capture_any_mouse_down(move |ev, window, cx| {
             on_press(window, cx);
             if ev.button != MouseButton::Left {
