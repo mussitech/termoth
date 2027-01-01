@@ -1221,6 +1221,12 @@ impl ControlPlaneState {
         self.actionable_asks().map(|ask| ask.priority).min()
     }
 
+    /// Whether the app still holds this approval from its push, not yet from a daemon snapshot.
+    #[must_use]
+    pub fn is_optimistic_approval(&self, approval_id: ApprovalId) -> bool {
+        self.optimistic_approvals.contains_key(&approval_id)
+    }
+
     /// Computes the control-plane attention override for `pane_id`:
     /// - `Some(PaneAttentionState::Stuck)` when `pane_id` has any unresolved P0 ask,
     /// - `Some(PaneAttentionState::NeedsYou)` when `pane_id` has any unresolved P1 or P2 ask,

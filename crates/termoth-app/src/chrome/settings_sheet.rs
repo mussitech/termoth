@@ -1185,7 +1185,7 @@ fn render_hooks_tab(
 }
 
 fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyElement {
-    let entries: [(&'static str, SharedString); 17] = [
+    let entries: [(&'static str, SharedString); 18] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
         ("New Workspace", format_secondary_shift_shortcut("N")),
@@ -1195,6 +1195,10 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         ("Close Active Pane", format_primary_shortcut("W")),
         ("Command Palette", format_primary_shortcut("K")),
         ("Pending Asks Hub", format_primary_shortcut("J")),
+        (
+            "Go to Next Waiting Tab",
+            format_secondary_shift_shortcut("U"),
+        ),
         (
             "Hook Inspector",
             format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY),
