@@ -713,6 +713,10 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     assert!(asks[3].title.contains(&expected_aws_tag));
 
     let peers = client.list_mthop_peers().await?;
+    assert_eq!(
+        client.mthop_bus_state().await?,
+        Some(termoth_protocol::MthopBusState::Ready)
+    );
     assert_eq!(peers.len(), 2);
     assert_eq!(peers[0].name, "alpha");
     assert_eq!(peers[0].status, MthopPeerStatus::Listening);

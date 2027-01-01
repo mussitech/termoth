@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookEventSummary,
     MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId, PaneStatus,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PaneId,
+    PaneStatus, PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -216,6 +216,8 @@ pub struct ControlPlaneState {
     pub timeline_filter_pane: Option<PaneId>,
     pub pending_asks: Vec<PendingAskSummary>,
     pub mthop_peers: Vec<MthopPeerSummary>,
+    /// Why [`Self::mthop_peers`] is empty, when the daemon says.
+    pub mthop_bus: Option<MthopBusState>,
     pub timeline: Vec<TimelineEventSummary>,
     pub hook_events: Vec<HookEventSummary>,
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
@@ -730,6 +732,7 @@ impl ControlPlaneState {
         self.optimistic_approvals.clear();
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
+        self.mthop_bus = None;
         self.timeline.clear();
         self.hook_events.clear();
         self.in_flight_resolutions.clear();

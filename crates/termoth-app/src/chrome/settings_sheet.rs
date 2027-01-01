@@ -11,9 +11,10 @@ use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::{
-    UiAction, UiCallback, caption_font, chrome_hairline, format_primary_alt_shortcut,
-    format_primary_shortcut, format_secondary_shift_shortcut, format_split_down_shortcut,
-    keycap_badge, mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
+    UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
+    format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
+    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, srgb,
+    ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
 
@@ -796,47 +797,10 @@ fn render_hooks_tab(
                         .child(TERMOTH_HOOK_SETUP_COMMAND),
                 )
                 .child(
-                    div()
-                        .id("settings-copy-hook-cmd")
-                        .w(px(108.0))
-                        .h(px(28.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .bg(if model.hook_cmd_copied {
-                            theme.colors.dobra.alpha(0.80)
-                        } else {
-                            theme.colors.grafite
-                        })
-                        .border_1()
-                        .border_color(if model.hook_cmd_copied {
-                            theme.colors.asa.alpha(0.60)
-                        } else {
-                            overlay_hairline(theme)
-                        })
-                        .font(cap_font.clone())
-                        .text_size(cap_size)
-                        .line_height(cap_lh)
-                        .text_color(if model.hook_cmd_copied {
-                            theme.colors.papel
-                        } else {
-                            theme.colors.texto
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                    copy_command_button(theme, "settings-copy-hook-cmd", model.hook_cmd_copied)
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_copy(window, cx);
-                        })
-                        .child(if model.hook_cmd_copied {
-                            "Copied"
-                        } else {
-                            "Copy command"
                         }),
                 ),
         );
