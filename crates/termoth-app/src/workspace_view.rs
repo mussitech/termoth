@@ -3085,6 +3085,7 @@ impl WorkspaceView {
             DaemonUiEvent::ConnectionFailed {
                 connection_generation,
                 message,
+                retry,
             } => {
                 if self
                     .control_plane
@@ -3110,6 +3111,9 @@ impl WorkspaceView {
                 }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                if retry {
+                    self.daemon.wait_for_daemon(connection_generation);
+                }
             }
             DaemonUiEvent::Disconnected {
                 connection_generation,
@@ -3131,6 +3135,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::PaneList {
                 panes,

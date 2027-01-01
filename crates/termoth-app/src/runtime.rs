@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use gpui::Global;
 use termoth_daemon::{
-    AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity,
-    DaemonServer, PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK, detached_daemon_command,
-    sanitize_ipc_error_message,
+    AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonEventStream,
+    DaemonIdentity, DaemonServer, PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK,
+    detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
@@ -58,6 +58,11 @@ const OWNER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
 const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// Pause before each look for a daemon after a lost connection, doubling up to the maximum.
+const WAIT_FIRST_DELAY: Duration = Duration::from_secs(1);
+const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
+/// Looks in a row at a daemon that answers but cannot be read before waiting stops.
+const WAIT_UNREADABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -300,6 +305,8 @@ pub enum DaemonUiEvent {
     ConnectionFailed {
         connection_generation: u64,
         message: String,
+        /// Waiting for a daemon may heal this: see [`DaemonBridge::wait_for_daemon`].
+        retry: bool,
     },
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
@@ -435,10 +442,12 @@ impl fmt::Debug for DaemonUiEvent {
             Self::ConnectionFailed {
                 connection_generation,
                 message,
+                retry,
             } => f
                 .debug_struct("ConnectionFailed")
                 .field("connection_generation", connection_generation)
                 .field("message_len", &message.len())
+                .field("retry", retry)
                 .finish(),
             Self::Disconnected {
                 connection_generation,
@@ -1176,13 +1185,29 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
         };
-        bridge.connect(false);
+        bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
     }
 
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
     pub fn reconnect(&self) {
-        self.connect(false);
+        self.connect(ConnectMode::Start);
+    }
+
+    /// Connects again once a daemon answers, without ever starting one: a daemon that was shut
+    /// down on purpose stays down. [`Self::reconnect`] ends the wait.
+    ///
+    /// `lost_generation` is the connection that failed; nothing happens if it has been replaced.
+    pub fn wait_for_daemon(&self, lost_generation: u64) {
+        let current = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation;
+        // Only the UI thread starts connections, so the generation cannot move in between.
+        if current == lost_generation {
+            self.connect(ConnectMode::Wait);
+        }
     }
 
     /// Asks the connected daemon to shut down, closing every pane it owns, then connects again.
@@ -1190,10 +1215,10 @@ impl DaemonBridge {
     /// Call only after the user confirmed. A daemon that cannot be stopped is left running and
     /// reported through [`DaemonUiEvent::Error`] once reconnected.
     pub fn restart_daemon(&self) {
-        self.connect(true);
+        self.connect(ConnectMode::Restart);
     }
 
-    fn connect(&self, shut_down_current: bool) {
+    fn connect(&self, mode: ConnectMode) {
         let rt = self.rt.clone();
         let event_tx = self.event_tx.clone();
         let state = Arc::clone(&self.state);
@@ -1210,7 +1235,9 @@ impl DaemonBridge {
         }
         let my_generation = guard.generation;
         // Taken under the same lock as the generation bump so nothing else can use it.
-        let retiring = shut_down_current.then(|| guard.client.take()).flatten();
+        let retiring = (mode == ConnectMode::Restart)
+            .then(|| guard.client.take())
+            .flatten();
         if let Some(prev_pump) = guard.pump_task.take() {
             prev_pump.abort();
         }
@@ -1233,52 +1260,34 @@ impl DaemonBridge {
                     restart_failed = true;
                 }
             }
-            let connected = match connect_or_start_daemon(&rt).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to connect to or start termothd");
-                    report_connection_failure(
-                        &state,
-                        &event_tx,
-                        my_generation,
-                        connection_failure_message(&err),
-                        restart_failed,
-                    )
-                    .await;
-                    return;
-                }
+            let opened = match mode {
+                ConnectMode::Wait => wait_for_session().await,
+                ConnectMode::Start | ConnectMode::Restart => start_session(&rt).await,
             };
-
-            let ConnectedDaemon {
-                mut client,
+            let Session {
+                client,
+                event_stream,
                 embedded,
-            } = connected;
-            let is_embedded = embedded.is_some();
-            let event_stream = client.take_events();
-            let client = Arc::new(client);
-
-            // Read before the client is installed, so no pane id reaches an unidentified daemon.
-            let (identity, daemon, existing_panes) = match read_daemon_state(&client).await {
-                Ok(read) => read,
-                Err(err) => {
-                    tracing::warn!(
-                        kind = safe_daemon_error_kind(&err),
-                        "failed to read the daemon state after connecting"
-                    );
-                    if let Some((shutdown_tx, server_task)) = embedded {
-                        await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
-                    }
+                identity,
+                daemon,
+                existing_panes,
+            } = match opened {
+                Ok(session) => session,
+                Err(failure) => {
                     report_connection_failure(
                         &state,
                         &event_tx,
                         my_generation,
-                        DAEMON_STATE_UNREADABLE.to_owned(),
+                        failure.message,
+                        // A restart the user confirmed ends with what it reports.
+                        failure.retry && mode != ConnectMode::Restart,
                         restart_failed,
                     )
                     .await;
                     return;
                 }
             };
+            let is_embedded = embedded.is_some();
             // It outlived the wait and left since: the restart worked after all.
             if restart_failed && retired.is_some_and(|old| is_other_daemon(old, daemon)) {
                 restart_failed = false;
@@ -2165,6 +2174,7 @@ async fn report_connection_failure(
     event_tx: &async_channel::Sender<DaemonUiEvent>,
     connection_generation: u64,
     message: String,
+    retry: bool,
     restart_failed: bool,
 ) {
     {
@@ -2180,6 +2190,7 @@ async fn report_connection_failure(
         .send(DaemonUiEvent::ConnectionFailed {
             connection_generation,
             message,
+            retry,
         })
         .await;
     if restart_failed {
@@ -3121,6 +3132,122 @@ struct ConnectedDaemon {
     embedded: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    /// Connect, starting a daemon when none listens.
+    Start,
+    /// Shut the connected daemon down, then as [`Self::Start`].
+    Restart,
+    /// Connect only to a daemon that someone else starts.
+    Wait,
+}
+
+/// A connected daemon that said who it is and which panes it has.
+struct Session {
+    client: Arc<DaemonClient>,
+    event_stream: Option<DaemonEventStream>,
+    embedded: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    identity: DaemonIdentity,
+    daemon: DaemonStamp,
+    existing_panes: Vec<PaneSummary>,
+}
+
+struct ConnectFailure {
+    message: String,
+    retry: bool,
+}
+
+impl ConnectFailure {
+    /// Security, permission and setup errors need the user: looking again cannot heal them.
+    fn from_error(err: &DaemonError) -> Self {
+        tracing::warn!(error = %err, "failed to connect to or start termothd");
+        Self {
+            message: connection_failure_message(err),
+            retry: is_post_spawn_retryable_error(err)
+                || matches!(
+                    err,
+                    DaemonError::AlreadyRunning(_)
+                        | DaemonError::DatabaseInUse(_)
+                        | DaemonError::Disconnected
+                ),
+        }
+    }
+}
+
+async fn start_session(rt: &TokioHandle) -> Result<Session, ConnectFailure> {
+    let connected = connect_or_start_daemon(rt)
+        .await
+        .map_err(|err| ConnectFailure::from_error(&err))?;
+    open_session(connected).await
+}
+
+/// Looks for a daemon until one answers. Never starts one.
+async fn wait_for_session() -> Result<Session, ConnectFailure> {
+    let mut delay = WAIT_FIRST_DELAY;
+    let mut unreadable = 0;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = WAIT_MAX_DELAY.min(delay * 2);
+        match DaemonClient::connect_default().await {
+            Ok(client) => {
+                let connected = ConnectedDaemon {
+                    client,
+                    embedded: None,
+                };
+                match open_session(connected).await {
+                    Ok(session) => return Ok(session),
+                    // One that is leaving reads badly once; an incompatible one every time.
+                    Err(failure) => {
+                        unreadable += 1;
+                        if unreadable >= WAIT_UNREADABLE_LIMIT {
+                            return Err(ConnectFailure {
+                                retry: false,
+                                ..failure
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) if is_post_spawn_retryable_error(&err) => unreadable = 0,
+            Err(err) => return Err(ConnectFailure::from_error(&err)),
+        }
+    }
+}
+
+/// Reads the daemon's state before the client is installed, so no pane id reaches an
+/// unidentified daemon.
+async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFailure> {
+    let ConnectedDaemon {
+        mut client,
+        embedded,
+    } = connected;
+    let event_stream = client.take_events();
+    let client = Arc::new(client);
+    match read_daemon_state(&client).await {
+        Ok((identity, daemon, existing_panes)) => Ok(Session {
+            client,
+            event_stream,
+            embedded,
+            identity,
+            daemon,
+            existing_panes,
+        }),
+        Err(err) => {
+            tracing::warn!(
+                kind = safe_daemon_error_kind(&err),
+                "failed to read the daemon state after connecting"
+            );
+            if let Some((shutdown_tx, server_task)) = embedded {
+                await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
+            }
+            Err(ConnectFailure {
+                message: DAEMON_STATE_UNREADABLE.to_owned(),
+                retry: true,
+            })
+        }
+    }
+}
+
 async fn connect_or_start_daemon(rt: &TokioHandle) -> Result<ConnectedDaemon, DaemonError> {
     match DaemonClient::connect_default().await {
         Ok(client) => {
@@ -3629,6 +3756,7 @@ mod tests {
             DaemonUiEvent::ConnectionFailed {
                 connection_generation: 2,
                 message: canary_conn.to_owned(),
+                retry: false,
             }
         );
         let status_debug = format!(
