@@ -174,9 +174,8 @@ impl SessionBadgeKind {
 /// Detects the active tool or agent [`SessionBadgeKind`] in bounded linear time.
 ///
 /// The process name decides: an agent found as a process wins outright, and a shell in the
-/// foreground is a shell whatever its title says, and a known tool keeps its own badge. The OSC
-/// title is a weak hint for the rest (`ssh`, a runtime hosting an agent, an unknown program, or a
-/// pane not sampled yet): its words match whole, and
+/// foreground is a shell whatever its title says. The OSC title is a weak hint for the rest
+/// (`ssh`, a runtime hosting an agent, or a pane not sampled yet): its words match whole, and
 /// environment assignments (`KEY=VALUE`), hidden dotfiles and file path arguments never match.
 ///
 /// Each input is truncated to [`MAX_BADGE_SCAN_BYTES`] on a UTF-8 word boundary.
@@ -201,21 +200,10 @@ pub fn detect_session_badge(
         return SessionBadgeKind::Shell;
     }
 
-    // A runtime or `ssh` does not say what runs in it, so only there may a title name an agent.
-    // Any other known tool wins: the title may be left from an agent that has exited.
-    let tool = process.and_then(match_dev_process);
-    if let Some(kind) = tool
-        && !matches!(
-            kind,
-            SessionBadgeKind::Node | SessionBadgeKind::Python | SessionBadgeKind::Ssh
-        )
-    {
-        return kind;
-    }
-
+    // Agents come before dev tools: a title may name the agent that a `node` process hosts.
     title
         .and_then(detect_agent_in_osc_title)
-        .or(tool)
+        .or_else(|| process.and_then(match_dev_process))
         .or_else(|| title.and_then(detect_dev_in_osc_title))
         .unwrap_or(SessionBadgeKind::Shell)
 }

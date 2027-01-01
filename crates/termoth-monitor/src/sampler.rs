@@ -85,7 +85,8 @@ impl ResourceSampler {
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
         let mut refresh = ProcessRefreshKind::new().with_cpu().with_memory();
-        // See `current_name`. sysinfo reads this path on every refresh anyway and only keeps it.
+        // See `current_name`. sysinfo reads this path on every refresh and only keeps it, except where
+        // macOS refuses a process's arguments: there keeping it costs one more `proc_pidpath` call.
         if cfg!(target_os = "macos") {
             refresh = refresh.with_exe(UpdateKind::Always);
         }

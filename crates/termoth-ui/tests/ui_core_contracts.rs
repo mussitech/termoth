@@ -1029,6 +1029,10 @@ fn session_badge_detection_and_smart_title_contract() {
         SessionBadgeKind::Claude
     );
     assert_eq!(
+        detect_session_badge(Some("✳ Claude"), Some("cargo")),
+        SessionBadgeKind::Claude
+    );
+    assert_eq!(
         detect_session_badge(Some("CLAUDE_CONFIG_DIR=/tmp cargo check"), None),
         SessionBadgeKind::Rust
     );
