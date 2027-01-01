@@ -19,8 +19,9 @@ use termoth_daemon::{
 };
 use termoth_hook::{HookAgent, HookRunOptions, compute_payload_sha256, execute_hook_bytes};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, ApprovalRiskLevel, HookDetailKind, HookEventNotice,
-    HookHistoryQuery, PaneId, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
+    HookEventNotice, HookHistoryQuery, PaneId, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize,
 };
 use termoth_store::{
     ApprovalOutcome, ApprovalRiskLevel as StoredRiskLevel, CURRENT_SCHEMA_VERSION, NOT_KEPT,
@@ -190,13 +191,15 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     // Approvals through the real hook: a described command, a file path, an unknown tool whose
     // input is kept as JSON, and a bare command. The first is denied with a reason, the others
     // are approved.
+    // Redacted everywhere else, and kept byte for byte for the open approval.
+    let exact = format!("deploy --password {MARKER}\r\n\t\u{202e}\u{200b}");
     let payloads = [
         json!({
             "hook_event_name": "PermissionRequest",
             "cwd": format!("/tmp/{MARKER}"),
             "tool_name": "Bash",
             "tool_input": {
-                "command": format!("deploy --password {MARKER}"),
+                "command": exact.clone(),
                 "description": format!("use {MARKER}"),
             },
         }),
@@ -224,6 +227,25 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
         options.timeout_ms = 30_000;
         let hook = tokio::spawn(async move { execute_hook_bytes(&stdin, &options).await });
         let request = next_approval(&mut events).await?;
+        if index == 0 {
+            let id = request.approval_id;
+            let answer = client.exact_command(id, digest).await?.ok_or("not kept")?;
+            assert!(answer.is_complete());
+            let words: Vec<&str> = answer
+                .parts
+                .iter()
+                .flat_map(|part| part.words.iter().map(|word| word.expose()))
+                .collect();
+            assert!(words == [exact.as_str()]);
+            assert!(!format!("{answer:?}").contains(MARKER));
+            let secret = format!("--password {MARKER}");
+            assert!(!request.redacted_command.contains(&secret));
+            // Neither another digest nor another id gets it.
+            let other = compute_payload_sha256(b"another approval");
+            assert!(client.exact_command(id, other).await.is_err());
+            let next = ApprovalId(id.0 + 1);
+            assert!(client.exact_command(next, digest).await.is_err());
+        }
         let decision = if index == 0 {
             ApprovalDecision::Deny
         } else {
@@ -239,6 +261,8 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
             .await?;
         assert!(ack.applied);
         tokio::time::timeout(WAIT, hook).await??;
+        let gone = client.exact_command(request.approval_id, digest).await;
+        assert!(gone.is_err());
     }
 
     // Every field of a direct submission, superseded by typing into its pane.

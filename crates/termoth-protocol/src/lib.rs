@@ -7,10 +7,15 @@
 //! bounded strictly by [`MAX_FRAME_BYTES`] (16 MiB) and validated against
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
+mod exact;
 mod frame;
 mod hooks;
 mod messages;
 
+pub use exact::{
+    EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
+    MAX_EXACT_WORDS,
+};
 pub use frame::{
     ENVELOPE_HEADER_LEN, Envelope, EnvelopeHeader, FRAME_HEADER_LEN, FrameHeader, Lane, MAGIC,
     MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, decode_payload, encode_frame,
@@ -662,6 +667,7 @@ mod tests {
         let (_, env) = decode_frame::<ClientRequest>(&old)?;
         assert_eq!(env.payload.hook_detail, None);
         let request = ClientRequest {
+            exact: None,
             message: submit.clone(),
             hook_detail: Some(HookDetail {
                 kind: HookDetailKind::Command,
