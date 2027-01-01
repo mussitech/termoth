@@ -81,6 +81,8 @@ struct Program {
     path: PathBuf,
     /// The absolute entries of the login shell's `PATH`: `mthop` needs `node` from it.
     search_path: OsString,
+    /// The folder it runs in.
+    work_dir: PathBuf,
 }
 
 /// When a running program has had its time.
@@ -88,7 +90,7 @@ struct Program {
 pub(crate) enum Limit {
     After(Duration),
     /// Lets a test end the time itself.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Signal(std::sync::Arc<tokio::sync::Notify>),
 }
 
@@ -96,7 +98,7 @@ impl Limit {
     async fn expired(&self) {
         match self {
             Self::After(time) => tokio::time::sleep(*time).await,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Signal(signal) => signal.notified().await,
         }
     }
@@ -161,17 +163,10 @@ impl MthopRunner {
         })
     }
 
-    fn command(&self, program: &Path) -> Command {
+    fn command(&self, program: &Path, work_dir: &Path) -> Command {
         let mut command = Command::new(program);
         command.env_clear();
-        // Never a folder others can write to: a program may load what it finds where it runs.
-        let home = self
-            .env
-            .iter()
-            .find(|(key, _)| key == "HOME")
-            .map(|(_, value)| Path::new(value))
-            .filter(|home| home.is_absolute() && home.is_dir());
-        command.current_dir(home.unwrap_or_else(|| Path::new("/")));
+        command.current_dir(work_dir);
         for (key, value) in &self.env {
             if !key.to_str().is_some_and(is_scrubbed_nested_agent_env_key) {
                 command.env(key, value);
@@ -188,19 +183,27 @@ impl MthopRunner {
         if cfg!(windows) {
             return Err(RunError::Unsupported);
         }
-        let shell = match self.shell.clone() {
-            Some(shell) => shell,
-            None => tokio::time::timeout(
-                LOOKUP_LIMIT,
-                tokio::task::spawn_blocking(|| default_shell().map(|shell| shell.path)),
-            )
+        let shell = self.shell.clone();
+        let home = self
+            .env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .map(|(_, value)| PathBuf::from(value));
+        let start = tokio::task::spawn_blocking(move || {
+            let shell = shell.or_else(|| default_shell().map(|shell| shell.path))?;
+            // Never a folder others can write to: a program may load what it finds where it runs.
+            let work_dir = home
+                .filter(|home| home.is_absolute() && home.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            Some((shell, work_dir))
+        });
+        let (shell, work_dir) = tokio::time::timeout(LOOKUP_LIMIT, start)
             .await
+            .map_err(|_| RunError::SlowPath)?
             .ok()
-            .and_then(Result::ok)
             .flatten()
-            .ok_or(RunError::NoPath)?,
-        };
-        let mut command = self.command(&shell);
+            .ok_or(RunError::NoPath)?;
+        let mut command = self.command(&shell, &work_dir);
         // Interactive too: version managers set `PATH` in the profile of interactive shells.
         command.args(["-i", "-l", "-c", PRINT_PATH]);
         let output = run_bounded(command, &Limit::After(SHELL_LIMIT))
@@ -222,7 +225,11 @@ impl MthopRunner {
                 .map(|dir| dir.join("mthop"))
                 .find(|path| is_executable_file(path))?;
             let search_path = std::env::join_paths(dirs).ok()?;
-            Some(Program { path, search_path })
+            Some(Program {
+                path,
+                search_path,
+                work_dir,
+            })
         });
         tokio::time::timeout(LOOKUP_LIMIT, search)
             .await
@@ -251,7 +258,7 @@ impl Turn<'_> {
     ) -> Result<Output, RunError> {
         self.locate().await?;
         let program = self.program.as_ref().ok_or(RunError::NotInstalled)?;
-        let mut child = self.runner.command(&program.path);
+        let mut child = self.runner.command(&program.path, &program.work_dir);
         child
             .args(command.args())
             .env("PATH", &program.search_path)

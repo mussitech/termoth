@@ -78,9 +78,10 @@ impl MthopForgetter {
             return unsent(verdicts, err);
         }
         // Finding the program can take a while, so look again right before running it.
-        // shortcut: a session used or messaged between this read and `mthop`'s own transaction is
-        // still removed (`mthop` itself refuses one that is running); pass it on when `mthop
-        // forget` accepts a "used at" condition per name.
+        // shortcut: a session used again, or sent a message, between this read and `mthop`'s own
+        // transaction is still removed (`mthop` itself refuses one that is running). When `mthop`
+        // has `forget --unused-since <epoch ms>`, pass it: it closes the first case only, not the
+        // message.
         let Some(verdicts) = judge(db_path, wanted).await else {
             return all(UNREADABLE);
         };
@@ -349,6 +350,7 @@ mod tests {
             ("-rf", 0, 1_000),
             ("a;reboot", 0, 1_000),
             ("All", 0, 1_000),
+            ("mail", 0, 1_000),
         ];
         // Removes only `done`, and says so of the other.
         let mthop = "printf '%s\\n' \"$@\" > \"$MTHOP_HOME/args\"\n\
@@ -359,6 +361,8 @@ mod tests {
         let after = sandbox.root.join("after.db");
         fs::copy(sandbox.root.join("bus.db"), &after)?;
         Connection::open(&after)?.execute("DELETE FROM sessions WHERE name = 'done'", [])?;
+        Connection::open(sandbox.root.join("bus.db"))?
+            .execute("INSERT INTO messages (recipient) VALUES ('mail')", [])?;
 
         let mut wanted = Vec::new();
         for (name, _, _) in rows {
@@ -366,6 +370,8 @@ mod tests {
         }
         // Shown before the row was used again.
         wanted[3].last_used_at_ms = 1_999;
+        // Shown before its message arrived.
+        wanted[7].pending_messages = 0;
         wanted.push(MthopForgetRequest {
             key: 1,
             last_used_at_ms: 1_000,
@@ -387,6 +393,7 @@ mod tests {
                 refused(MthopForgetRefusal::InvalidName),
                 refused(MthopForgetRefusal::InvalidName),
                 refused(MthopForgetRefusal::InvalidName),
+                refused(MthopForgetRefusal::Changed),
                 refused(MthopForgetRefusal::Gone),
             ]
         );

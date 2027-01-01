@@ -53,11 +53,12 @@ pub const MTHOP_FORGET_MIN_MINOR: u16 = 10;
 pub struct MthopForgetRequest {
     /// [`MthopPeerLocated::key`].
     pub key: u64,
-    /// `last_used_at_ms` of the summary shown. A session used since, also a new one under the same
-    /// name, is not forgotten.
+    /// `last_used_at_ms` of the summary shown. A session that the daemon's last read, made before
+    /// it runs `mthop`, finds used since, also a new one under the same name, is not forgotten. One
+    /// used after that read can still be.
     pub last_used_at_ms: u64,
-    /// `pending_messages` of the summary shown, which `mthop` drops with the session. One with more
-    /// by now is not forgotten.
+    /// `pending_messages` of the summary shown. A session that the same read finds with more is not
+    /// forgotten. A message that arrives after that read can be dropped with the session.
     pub pending_messages: u32,
 }
 
