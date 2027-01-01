@@ -8,8 +8,8 @@ use gpui::{
     Styled, TextRun, WindowTextSystem, canvas, div, point, px,
 };
 use termoth_protocol::{
-    MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary,
-    TimelineActor, TimelineDiffOrigin,
+    MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, MthopResumeRefusal, MthopResumeRequest,
+    PaneId, PendingAskPriority, PendingAskSummary, TimelineActor, TimelineDiffOrigin,
 };
 use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_invisibles};
 use termoth_theme::CursorState;
@@ -316,7 +316,12 @@ pub enum PeerLink {
     /// In a pane that is not in this window.
     NotHere,
     Outside,
+    /// Closed, with nothing known about resuming it.
     Closed,
+    /// Closed; a click resumes it in a new tab.
+    Resumable,
+    /// Closed, and why it cannot be resumed.
+    Unresumable(MthopResumeRefusal),
 }
 
 impl fmt::Debug for PeerLink {
@@ -327,6 +332,8 @@ impl fmt::Debug for PeerLink {
             Self::NotHere => f.write_str("NotHere"),
             Self::Outside => f.write_str("Outside"),
             Self::Closed => f.write_str("Closed"),
+            Self::Resumable => f.write_str("Resumable"),
+            Self::Unresumable(why) => f.debug_tuple("Unresumable").field(why).finish(),
         }
     }
 }
@@ -543,6 +550,42 @@ fn reveal_delta((top, bottom): (f32, f32), (list_top, list_bottom): (f32, f32)) 
     }
 }
 
+/// Why a session is not resumed, in the words shown on its row or in the header.
+#[must_use]
+pub const fn resume_refusal_text(why: MthopResumeRefusal) -> &'static str {
+    match why {
+        MthopResumeRefusal::StillOpen => "Already open",
+        MthopResumeRefusal::InvalidName => "Name mthop cannot take",
+        MthopResumeRefusal::Gone => "That session is gone",
+        MthopResumeRefusal::Changed => "That session changed",
+        MthopResumeRefusal::NoConversation => "No saved conversation",
+        MthopResumeRefusal::FolderMissing => "Its folder is missing",
+        MthopResumeRefusal::AlreadyResuming(_) => "Already opening",
+        MthopResumeRefusal::UnknownAccount => "mthop does not know that account",
+    }
+}
+
+/// What a click or `Enter` on a peer row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAction {
+    Go(PaneId),
+    Resume(MthopResumeRequest),
+}
+
+/// `None` for a row that goes nowhere, which a closed one is while a resume is pending.
+#[must_use]
+pub fn peer_action(peer: &AgentPeerItem, resume_pending: bool) -> Option<PeerAction> {
+    match peer.link {
+        PeerLink::InPane { pane_id, .. } => Some(PeerAction::Go(pane_id)),
+        // As shown: a session used since is refused.
+        PeerLink::Resumable if !resume_pending => Some(PeerAction::Resume(MthopResumeRequest {
+            key: peer.key,
+            last_used_at_ms: peer.last_used_at_ms,
+        })),
+        _ => None,
+    }
+}
+
 /// Keys of the rows on screen that a click or Enter opens, in display order.
 #[must_use]
 pub fn clickable_peer_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> Vec<u64> {
@@ -552,7 +595,7 @@ pub fn clickable_peer_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> Vec<
         .iter()
         .chain(&groups.running)
         .chain(offline)
-        .filter(|peer| matches!(peer.link, PeerLink::InPane { .. }))
+        .filter(|peer| matches!(peer.link, PeerLink::InPane { .. } | PeerLink::Resumable))
         .map(|peer| peer.key)
         .collect()
 }
@@ -627,8 +670,10 @@ pub struct AgentViewModel {
     pub offline_expanded: bool,
     /// The peer the arrow keys are on.
     pub peer_cursor: Option<u64>,
-    /// The last click found its pane closed.
-    pub peer_pane_closed: bool,
+    /// Said in the section header: why a click did not go through.
+    pub peer_notice: Option<SharedString>,
+    /// The session whose pane is being opened.
+    pub resuming: Option<u64>,
     /// Whether closed sessions can be forgotten.
     pub can_forget: bool,
     /// The saved age "Forget N closed" starts at.
@@ -717,7 +762,10 @@ pub struct AgentViewActions {
     pub on_send_composer: UiCallback<PaneId>,
     pub on_focus_peer_filter: UiAction,
     pub on_toggle_offline_peers: UiAction,
-    pub on_open_peer: UiCallback<PaneId>,
+    /// The mouse went down on a row that showed this.
+    pub on_press_peer: UiCallback<PeerAction>,
+    /// A click on a row, with what it shows now.
+    pub on_click_peer: UiCallback<PeerAction>,
     /// Opens the confirmation for the closed sessions with these keys.
     pub on_ask_forget: UiCallback<Vec<u64>>,
     /// The same for the closed group, where an age picks among them.
@@ -1414,12 +1462,17 @@ fn render_roster_sections(
                 .gap(px(6.0))
                 .child(
                     div()
+                        // Shrinks, so a long notice is cut and the count stays.
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font(cap_font.clone())
                                 .text_size(px(10.5))
                                 .line_height(px(14.0))
@@ -1427,15 +1480,22 @@ fn render_roster_sections(
                                 .child("MTHOP PEERS"),
                         )
                         // The notice takes the chip's place, so no row moves.
-                        .child(if model.peer_pane_closed {
-                            div()
+                        .child(if let Some(notice) = model.peer_notice.clone() {
+                            let mut said = div()
+                                .id("agent-view-peer-notice")
+                                .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
                                 .font(cap_font.clone())
                                 .text_size(px(10.5))
                                 .line_height(px(14.0))
                                 .text_color(theme.colors.texto)
-                                .child("That pane has closed")
+                                .child(notice.clone());
+                            // The header keeps its height: a cut notice is read whole here.
+                            if !model.dialog_open {
+                                said = said.tooltip(text_tooltip(theme, vec![notice]));
+                            }
+                            said.into_any_element()
                         } else {
                             div()
                                 .px(px(4.0))
@@ -1453,10 +1513,12 @@ fn render_roster_sections(
                                 } else {
                                     "v5 · read-only"
                                 })
+                                .into_any_element()
                         }),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font(metric_font.clone())
                         .text_size(px(10.5))
                         .line_height(px(14.0))
@@ -1948,8 +2010,9 @@ fn render_peer_row(
         row = row.tooltip(text_tooltip(theme, details));
     }
 
-    if let PeerLink::InPane { pane_id, .. } = peer.link {
-        let on_open = Rc::clone(&actions.on_open_peer);
+    if let Some(action) = peer_action(peer, model.resuming.is_some()) {
+        let on_press = Rc::clone(&actions.on_press_peer);
+        let on_click = Rc::clone(&actions.on_click_peer);
         let on_blur = Rc::clone(&actions.on_blur_composer);
         let hover_bg = srgb(0x23, 0x25, 0x28);
         row = row
@@ -1957,10 +2020,11 @@ fn render_peer_row(
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_blur(window, cx);
+                on_press(action, window, cx);
             })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                on_open(pane_id, window, cx);
+                on_click(action, window, cx);
             });
         if !selected {
             row = row.hover(move |s| s.bg(hover_bg));
@@ -1990,6 +2054,19 @@ fn render_peer_place(
         PeerLink::NotHere => ("In a pane not open here".into(), None, theme.colors.apagado),
         PeerLink::Outside => ("Outside Termoth".into(), None, theme.colors.apagado),
         PeerLink::Closed => ("Closed".into(), None, theme.colors.apagado),
+        PeerLink::Resumable if model.resuming == Some(peer.key) => {
+            ("Opening…".into(), None, theme.colors.apagado)
+        }
+        // One resume at a time.
+        PeerLink::Resumable if model.resuming.is_some() => {
+            ("Resume in a new tab".into(), None, theme.colors.apagado)
+        }
+        PeerLink::Resumable => ("Resume in a new tab".into(), Some("↵"), theme.colors.texto),
+        PeerLink::Unresumable(why) => (
+            format!("Closed · {}", resume_refusal_text(*why)).into(),
+            None,
+            theme.colors.apagado,
+        ),
     };
     let forget = (model.can_forget && peer.forgettable).then(|| {
         let in_flight = model
@@ -2064,7 +2141,10 @@ fn forget_button(
         .line_height(px(13.0))
         .child(label);
     let Some(keys) = keys else {
-        return button.text_color(theme.colors.apagado);
+        // The press must not reach the row under it, which may resume this very session.
+        return button
+            .text_color(theme.colors.apagado)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     };
     let on_ask = Rc::clone(on_ask);
     let on_blur = Rc::clone(&actions.on_blur_composer);
@@ -2183,6 +2263,8 @@ fn render_peer_report(
         .text_size(cap_size)
         .line_height(cap_lh)
         .text_color(theme.colors.texto)
+        // The wheel over the report moves only the report, not the list behind it.
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .children(header)
         .child(
             div()
@@ -3676,7 +3758,8 @@ mod tests {
             peer_filter_focused: false,
             offline_expanded: false,
             peer_cursor: None,
-            peer_pane_closed: false,
+            peer_notice: None,
+            resuming: None,
             can_forget: true,
             forget_age: ForgetAge::default(),
             forgetting: None,

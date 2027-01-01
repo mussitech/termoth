@@ -547,6 +547,7 @@ pub fn render_context_menu(
     div()
         .id("termoth-context-menu-scrim")
         .absolute()
+        .occlude()
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))

@@ -19,6 +19,7 @@ pub mod segmented;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
+pub mod steady_press;
 pub mod titlebar;
 
 use std::cmp::Reverse;
@@ -28,7 +29,7 @@ use std::rc::Rc;
 use gpui::{
     AnyView, App, AppContext as _, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString, Stateful, Styled, Window,
-    div, px,
+    div, prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -38,7 +39,8 @@ use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_
 
 use crate::monitor_bridge::TelemetrySeverity;
 
-/// Hover text for what a narrow row has no room for, at most two lines per entry.
+/// Hover text for what a narrow row has no room for, at most two lines per entry. A lone entry
+/// is a cut text, shown whole.
 struct TextTooltip {
     theme: TermothTheme,
     lines: Vec<SharedString>,
@@ -74,11 +76,13 @@ impl Render for TextTooltip {
             .line_height(cap_lh)
             .text_color(self.theme.colors.texto)
             // Two lines an entry, so that a long list still fits the smallest window.
-            .children(
-                self.lines
-                    .iter()
-                    .map(|line| div().line_clamp(2).text_ellipsis().child(line.clone())),
-            )
+            .children(self.lines.iter().map(|line| {
+                div()
+                    .when(self.lines.len() > 1, |entry| {
+                        entry.line_clamp(2).text_ellipsis()
+                    })
+                    .child(line.clone())
+            }))
     }
 }
 

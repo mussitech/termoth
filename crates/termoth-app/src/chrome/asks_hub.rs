@@ -17,6 +17,7 @@ use crate::chrome::ask_decision::{
     BAR_HEAD_PX, render_decision_bar, render_preview_with_notice, render_reason,
 };
 use crate::chrome::exact_command::render_exact_command_block;
+use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
@@ -916,6 +917,7 @@ pub(crate) fn render_cas_action_buttons(
                             cx.stop_propagation();
                             on_approve(approve_id.clone(), window, cx);
                         })
+                        .child(steady_press())
                         .child(approve_label),
                 )
                 .child(
@@ -954,9 +956,11 @@ pub(crate) fn render_cas_action_buttons(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |event, window, cx| {
                             cx.stop_propagation();
-                            on_inspect(inspect_id.clone(), window, cx);
+                            if event.click_count() <= 1 {
+                                on_inspect(inspect_id.clone(), window, cx);
+                            }
                         })
                         .child(inspect_label),
                 )
@@ -988,6 +992,7 @@ pub(crate) fn render_cas_action_buttons(
                             cx.stop_propagation();
                             on_deny(deny_id.clone(), window, cx);
                         })
+                        .child(steady_press())
                         .child(deny_label),
                 );
         }
@@ -1041,9 +1046,11 @@ pub(crate) fn render_cas_action_buttons(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |event, window, cx| {
                         cx.stop_propagation();
-                        on_inspect(inspect_id.clone(), window, cx);
+                        if event.click_count() <= 1 {
+                            on_inspect(inspect_id.clone(), window, cx);
+                        }
                     })
                     .child(inspect_label),
             );
@@ -1398,9 +1405,11 @@ pub fn render_asks_hub(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |event, window, cx| {
                             cx.stop_propagation();
-                            on_begin_reason(reason_id.clone(), window, cx);
+                            if event.click_count() <= 1 {
+                                on_begin_reason(reason_id.clone(), window, cx);
+                            }
                         })
                         .child("Deny with reason…"),
                 );
@@ -1553,6 +1562,7 @@ pub fn render_asks_hub(
                                     cx.stop_propagation();
                                     on_deny_with_reason(deny_id.clone(), window, cx);
                                 })
+                                .child(steady_press())
                                 .child("Send Deny"),
                         )
                         .child(
@@ -1609,9 +1619,12 @@ pub fn render_asks_hub(
                 .rounded(theme.geometry.radius_control)
                 .border_1()
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     cx.stop_propagation();
-                    on_select(select_id.clone(), window, cx);
+                    // The first press may have moved another card under the pointer.
+                    if event.click_count <= 1 {
+                        on_select(select_id.clone(), window, cx);
+                    }
                 })
                 .child(
                     // Fixed-width left rail reserves width at all times (zero CLS).

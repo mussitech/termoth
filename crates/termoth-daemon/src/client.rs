@@ -8,10 +8,11 @@ use termoth_protocol::{
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
     HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
     MTHOP_BUS_STATE_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocated,
-    MthopPeerSummary, MthopResumable, MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId,
-    PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState, MthopForgetRequest,
+    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
+    MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
+    encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -699,6 +700,45 @@ impl DaemonClient {
         }
     }
 
+    /// What is left of each account's plan. `None` from a daemon too old to say. The reply can
+    /// take the better part of a minute.
+    pub async fn mthop_quota(&self, refresh: bool) -> Result<Option<MthopQuota>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_QUOTA_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ReadMthopQuota { refresh })
+            .await?
+        {
+            DaemonMessage::MthopQuota { quota } => Ok(Some(quota)),
+            other => Err(unexpected_reply("MthopQuota", &other)),
+        }
+    }
+
+    /// [`Self::resume_mthop_session`] on an account [`Self::mthop_quota`] reported. `None` from a
+    /// daemon too old to.
+    pub async fn resume_mthop_session_on(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: String,
+    ) -> Result<Option<MthopResumeOutcome>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_QUOTA_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::ResumeMthopSessionOn {
+            session,
+            size,
+            account,
+        };
+        match self.request(msg).await? {
+            DaemonMessage::MthopSessionResumed { outcome } => Ok(Some(outcome)),
+            other => Err(unexpected_reply("MthopSessionResumed", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -822,7 +862,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopPeerLocations { .. }
         | DaemonMessage::MthopSessionsForgotten { .. }
         | DaemonMessage::MthopResumableSessions { .. }
-        | DaemonMessage::MthopSessionResumed { .. } => None,
+        | DaemonMessage::MthopSessionResumed { .. }
+        | DaemonMessage::MthopQuota { .. } => None,
     }
 }
 
@@ -858,6 +899,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopSessionsForgotten { .. } => "MthopSessionsForgotten",
         DaemonMessage::MthopResumableSessions { .. } => "MthopResumableSessions",
         DaemonMessage::MthopSessionResumed { .. } => "MthopSessionResumed",
+        DaemonMessage::MthopQuota { .. } => "MthopQuota",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

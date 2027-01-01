@@ -18,6 +18,8 @@ use termoth_redact::{
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
+use crate::exact::EVENT_KEYS;
+
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
 pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 
@@ -600,7 +602,8 @@ struct Omissions {
     hidden_raises: bool,
     /// Set when a part of the request could not be rated.
     not_checked: bool,
-    /// Set when the summary is an argument of a call without a command, so its text is what runs.
+    /// Set when the summary is an argument of a tool that is not a known one, so its text is what
+    /// runs.
     summary_is_argument: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
     /// supplied arguments, and a whole input before redaction.
@@ -999,8 +1002,10 @@ pub(crate) fn prepare_with_detail(
         )
     };
     let mut reading = prepare(true)?;
-    // Reading `CommandLine` as a command lowers no level: the request is also rated with it read as
-    // any other field. Only the rating carries over: what that reading hides is not what is shown.
+    // Reading `CommandLine` as a command lowers no rating of what runs: the request is also rated
+    // with it read as any other field, and the higher rating stays. A rise that the other reading
+    // makes only for what it does not show is not carried over, since that is not what is shown here,
+    // so the level can be lower than that reading alone would give.
     if reading.has_command_line
         && let PreparedHook::Approval { request, .. } = &mut reading.prepared
         && let Some((level, reason)) = prepare(false)?.rating
@@ -1247,14 +1252,12 @@ fn prepare_reading(
             }
         }
     }
-    // Whether the command text is what runs. A patch is not a command line, though it arrives as
-    // one, and the text of a call with no command, path or input only describes it.
-    let patch =
-        extracted.tool_name.as_deref() == Some("apply_patch") && !extracted.command_line_promoted;
-    let command_runs = !patch
-        && (extracted.command.is_some()
-            || extracted.target_path.is_some()
-            || extracted.fallback_input.is_some());
+    // Whether the command text holds what runs, a patch included. The text of a call with no
+    // command, path, input or shown option only describes it.
+    let command_runs = extracted.command.is_some()
+        || extracted.target_path.is_some()
+        || extracted.fallback_input.is_some()
+        || !omissions.shown.is_empty();
     let texts = compose_texts(
         &mut omissions,
         escape_untrusted(&redacted_command, redactor),
@@ -1439,6 +1442,8 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
             target_path: target_path.as_deref(),
             summary: explicit_summary.as_deref(),
             read_command_line,
+            // Without a tool or a path, the root is an event such as a notification, not a call.
+            flat: input_key.is_none() && (tool_name.is_some() || target_path.is_some()),
         };
         command = note_omissions(
             root,
@@ -1695,6 +1700,8 @@ struct Call<'a> {
     summary: Option<&'a str>,
     /// [`CommandLines`] reads the `CommandLine` fields.
     read_command_line: bool,
+    /// Flat shape: the fields of the call are the root's own.
+    flat: bool,
 }
 
 /// How an undisplayed field is reported.
@@ -1763,9 +1770,10 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
             return FieldEffect::Announce;
         }
     }
-    // Beside a path and no command, one unshown string is rated instead of raising by itself.
+    // Beside a path or in the flat shape, and no command, one unshown string is rated instead of
+    // raising by itself.
     let harmless = !has_command
-        && call.target_path.is_some()
+        && (call.target_path.is_some() || call.flat)
         && if value.is_string() {
             !names_runner(key)
         } else {
@@ -1967,10 +1975,9 @@ fn note_omissions(
     }
 
     let mut folders: Vec<(&str, &Value)> = Vec::new();
-    // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
-    let flat_path =
-        call.target_path.is_some() && !INPUT_KEYS.iter().any(|key| root.contains_key(*key));
-    let flat_fields = (command_from_root && has_command || flat_path)
+    // The first path keys of the root are done above.
+    let bare = call.flat && !has_command && call.target_path.is_none();
+    let flat_fields = (command_from_root && has_command || call.flat)
         .then_some(root)
         .into_iter()
         .flatten()
@@ -1979,6 +1986,8 @@ fn note_omissions(
             !ENVELOPE_KEYS.contains(&key)
                 && !INPUT_KEYS.contains(&key)
                 && !root_path_keys.contains(&key)
+                // Only here, so that no level moves where these were already read.
+                && !(bare && EVENT_KEYS.contains(&key))
         });
     // A fixed order: the map's own depends on the `serde_json` features the build turns on.
     let mut fields: Vec<(&String, &Value)> =
@@ -2019,8 +2028,7 @@ fn note_omissions(
         }
         let effect = field_effect(call, has_command, key, value);
         // For a tool that is not a known one, its descriptive text is an argument like any other.
-        omissions.summary_is_argument |= !has_command
-            && call.tool.is_none()
+        omissions.summary_is_argument |= call.tool.is_none()
             && TEXT_KEYS.contains(&key)
             && value.as_str().map(str::trim) == call.summary;
         // What is announced instead of shown is still rated.
