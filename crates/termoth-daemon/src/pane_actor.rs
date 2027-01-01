@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
-    AgentActivity, DaemonMessage, HookEventNotice, MouseInput, PaneId, PaneStatus,
+    AgentActivity, DaemonMessage, HookEventNotice, MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus,
     PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
@@ -17,8 +17,8 @@ use termoth_store::{
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
     KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, PromptExitCode, RenderColors,
-    RenderDirtyKind, RenderFrameDelta, ScrollPosition, SemanticEventKind, VtEffect, VtEngine,
-    VtError,
+    RenderDirtyKind, RenderFrameDelta, RunCells, ScrollPosition, SemanticEventKind, VtEffect,
+    VtEngine, VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -40,6 +40,12 @@ use crate::{
 /// Unique identifier for a connected IPC client session.
 pub(crate) type ClientId = u64;
 
+/// Kept free in a frame beside its rows and images: the message header, the row numbers, the exit
+/// codes and, in a snapshot, the title and folder.
+const FRAME_RESERVE_BYTES: usize = 32 * 1024;
+/// Upper bounds of the encoded size of an image without its pixels, and of the mark of one run.
+const IMAGE_WIRE_BYTES: usize = 48;
+const MARK_WIRE_BYTES: usize = 6;
 const CMD_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
@@ -636,10 +642,9 @@ impl FrameMeta {
 
 /// Bounded coalescing state for pending Kitty graphics payloads.
 ///
-/// Prunes unreferenced images, enforces [`MAX_KITTY_PLACEMENTS`] on placements, filters out
-/// placements whose images were evicted or skipped, and strictly caps retained RGBA bytes at
-/// [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the daemon or exceed
-/// `MAX_FRAME_BYTES` (16 MiB).
+/// Prunes unreferenced images, enforces [`MAX_KITTY_PLACEMENTS`] on placements and strictly caps
+/// retained RGBA bytes at [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the
+/// daemon. A frame takes only what its rows leave room for; the rest stays owed to the client.
 #[derive(Debug, Default)]
 struct PendingKittyState {
     storage_generation: u64,
@@ -647,7 +652,9 @@ struct PendingKittyState {
     placements: Vec<KittyPlacement>,
     images: BTreeMap<u32, KittyImageData>,
     images_bytes: usize,
-    dropped_image_ids: HashSet<u32>,
+    /// Placed images not held here, with their pixel bytes: they are read again from the terminal
+    /// once there is room.
+    left_out: BTreeMap<u32, usize>,
 }
 
 impl PendingKittyState {
@@ -660,8 +667,8 @@ impl PendingKittyState {
         let referenced_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
         self.images
             .retain(|image_id, _| referenced_ids.contains(image_id));
-        self.dropped_image_ids
-            .retain(|image_id| referenced_ids.contains(image_id));
+        self.left_out
+            .retain(|image_id, _| referenced_ids.contains(image_id));
         self.images_bytes = self.images.values().map(|img| img.rgba_pixels.len()).sum();
 
         for img in &incoming.images {
@@ -673,7 +680,7 @@ impl PendingKittyState {
                 if let Some(prev) = self.images.remove(&img.image_id) {
                     self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
                 }
-                self.dropped_image_ids.insert(img.image_id);
+                self.left_out.insert(img.image_id, img_bytes);
                 continue;
             }
             if let Some(prev) = self.images.remove(&img.image_id) {
@@ -684,47 +691,117 @@ impl PendingKittyState {
                     break;
                 };
                 self.images_bytes = self.images_bytes.saturating_sub(evicted.rgba_pixels.len());
-                self.dropped_image_ids.insert(evicted_id);
+                self.left_out.insert(evicted_id, evicted.rgba_pixels.len());
             }
             if self.images_bytes.saturating_add(img_bytes) <= MAX_PENDING_KITTY_BYTES {
                 self.images_bytes = self.images_bytes.saturating_add(img_bytes);
                 self.images.insert(img.image_id, img.clone());
-                self.dropped_image_ids.remove(&img.image_id);
+                self.left_out.remove(&img.image_id);
             } else {
-                self.dropped_image_ids.insert(img.image_id);
+                self.left_out.insert(img.image_id, img_bytes);
             }
-        }
-
-        if !self.dropped_image_ids.is_empty() {
-            self.placements
-                .retain(|p| !self.dropped_image_ids.contains(&p.image_id));
         }
     }
 
-    fn to_kitty_delta(&self) -> KittyDelta {
-        KittyDelta {
+    /// Reads again the left-out images that fit in `room` beside the ones held.
+    fn restock(&mut self, room: usize, vt: &GhosttyPane) {
+        let mut space = MAX_PENDING_KITTY_BYTES
+            .min(room)
+            .saturating_sub(self.images_bytes);
+        let wanted: Vec<u32> = self
+            .left_out
+            .iter()
+            .filter(|&(_, &bytes)| bytes <= space)
+            .map(|(&image_id, _)| image_id)
+            .collect();
+        for image_id in wanted {
+            let Ok(Some(img)) = vt.kitty_image(image_id) else {
+                self.left_out.remove(&image_id);
+                self.placements.retain(|p| p.image_id != image_id);
+                continue;
+            };
+            let img_bytes = img.rgba_pixels.len();
+            if let Some(left) = space.checked_sub(img_bytes) {
+                space = left;
+                self.images_bytes = self.images_bytes.saturating_add(img_bytes);
+                self.images.insert(image_id, img);
+                self.left_out.remove(&image_id);
+            } else {
+                self.left_out.insert(image_id, img_bytes);
+            }
+        }
+    }
+
+    /// The images of a frame with `room` bytes left beside its rows: every placement whose image
+    /// the client has or gets now. `None` where not even the placements fit, so that the client
+    /// keeps what it shows.
+    fn next_delta(&mut self, room: usize, vt: &GhosttyPane) -> Option<KittyDelta> {
+        let placements_bytes: usize = self.placements.iter().map(wire_size).sum();
+        let mut room = room.checked_sub(placements_bytes)?;
+        self.restock(room, vt);
+        let mut images = Vec::new();
+        let mut sending = HashSet::new();
+        for (&image_id, img) in &self.images {
+            if let Some(left) = room.checked_sub(img.rgba_pixels.len() + IMAGE_WIRE_BYTES) {
+                room = left;
+                images.push(img.clone());
+                sending.insert(image_id);
+            }
+        }
+        let placements = self
+            .placements
+            .iter()
+            .filter(|p| {
+                sending.contains(&p.image_id)
+                    || !(self.images.contains_key(&p.image_id)
+                        || self.left_out.contains_key(&p.image_id))
+            })
+            .cloned()
+            .collect();
+        Some(KittyDelta {
             storage_generation: self.storage_generation,
             placements_generation: self.placements_generation,
             changed: true,
-            images: self.images.values().cloned().collect(),
-            placements: self.placements.clone(),
+            images,
+            placements,
+        })
+    }
+
+    /// Forgets the images `frame` took to the client. `true` while a later frame has more to take.
+    fn sent(&mut self, frame: &KittyDelta) -> bool {
+        if !frame.changed {
+            return true;
         }
+        for img in &frame.images {
+            if let Some(prev) = self.images.remove(&img.image_id) {
+                self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
+            }
+        }
+        !self.images.is_empty()
+            || self
+                .left_out
+                .values()
+                .any(|&bytes| bytes <= MAX_PENDING_KITTY_BYTES)
     }
 }
 
-fn cap_kitty_delta(kitty: &mut KittyDelta) {
-    if !kitty.changed && kitty.images.is_empty() && kitty.placements.is_empty() {
-        return;
-    }
-    let mut state = PendingKittyState::default();
-    state.merge(kitty);
-    // Full snapshots carry all visible image payloads; drop any placement whose image is absent.
-    state
-        .placements
-        .retain(|p| state.images.contains_key(&p.image_id));
-    let was_changed = kitty.changed;
-    *kitty = state.to_kitty_delta();
-    kitty.changed = was_changed;
+/// Bytes `value` takes on the wire.
+fn wire_size<T: serde::Serialize>(value: &T) -> usize {
+    postcard::experimental::serialized_size(value).unwrap_or(MAX_FRAME_BYTES)
+}
+
+/// What the images of `frame`, which has none yet, may take of the IPC frame.
+fn kitty_room(frame: &RenderFrameDelta) -> usize {
+    let marks = frame
+        .dirty_rows
+        .iter()
+        .flat_map(|row| &row.runs)
+        .filter(|run| run.cells != RunCells::Narrow)
+        .count();
+    MAX_FRAME_BYTES
+        .saturating_sub(FRAME_RESERVE_BYTES)
+        .saturating_sub(wire_size(frame))
+        .saturating_sub(marks.saturating_mul(MARK_WIRE_BYTES))
 }
 
 struct SubscriberState {
@@ -734,6 +811,8 @@ struct SubscriberState {
     pending_full: bool,
     pending_rows: BTreeMap<i32, DirtyRow>,
     pending_kitty: Option<PendingKittyState>,
+    /// The last frame was refused: the next one goes without images.
+    text_only: bool,
     last_acked_seq: u64,
 }
 
@@ -746,6 +825,7 @@ impl SubscriberState {
             pending_full: false,
             pending_rows: BTreeMap::new(),
             pending_kitty: None,
+            text_only: false,
             last_acked_seq: initial_seq,
         }
     }
@@ -755,6 +835,35 @@ impl SubscriberState {
         self.pending_full = false;
         self.pending_rows.clear();
         self.pending_kitty = None;
+    }
+
+    /// Clears what a frame that went took with it, and keeps the images it had no room for.
+    fn frame_sent(&mut self, kitty: &KittyDelta) {
+        let owed = if self.text_only {
+            None
+        } else {
+            self.pending_kitty
+                .take()
+                .and_then(|mut pending| pending.sent(kitty).then_some(pending))
+        };
+        self.clear_pending();
+        self.text_only = false;
+        self.owe(owed);
+    }
+
+    fn owe(&mut self, images: Option<PendingKittyState>) {
+        if images.is_some() {
+            self.dirty = true;
+            self.pending_kitty = images;
+        }
+    }
+
+    /// Drops a frame that could not be sent. `true` where a whole frame without images is to take
+    /// its place, which `retry` allows.
+    fn frame_refused(&mut self, retry: bool) -> bool {
+        self.clear_pending();
+        self.text_only = retry;
+        retry
     }
 
     fn merge_delta(&mut self, delta: &RenderFrameDelta) {
@@ -767,7 +876,10 @@ impl SubscriberState {
         for row in &delta.dirty_rows {
             self.pending_rows.insert(row.viewport_y, row.clone());
         }
-        if delta.kitty.changed {
+        // A full frame with no images also ends what is still owed of the earlier ones.
+        if delta.kitty.changed
+            || (delta.dirty == RenderDirtyKind::Full && self.pending_kitty.is_some())
+        {
             self.pending_kitty
                 .get_or_insert_with(PendingKittyState::default)
                 .merge(&delta.kitty);
@@ -1185,9 +1297,17 @@ impl PaneActor {
             extracted_existing = true;
         }
 
-        let attach_res = (|| -> Result<(u64, FrameMeta, KeyModeState), DaemonError> {
+        let attach_res = (|| {
             let mut full_frame = self.vt.render_full_delta()?;
-            cap_kitty_delta(&mut full_frame.kitty);
+            let mut images = None;
+            if full_frame.kitty.changed {
+                let mut pending = PendingKittyState::default();
+                pending.merge(&std::mem::take(&mut full_frame.kitty));
+                full_frame.kitty = pending
+                    .next_delta(kitty_room(&full_frame), &self.vt)
+                    .unwrap_or_default();
+                images = Some(pending);
+            }
             let mut next_meta = self.last_frame_meta.clone();
             next_meta.update_from(&full_frame);
 
@@ -1199,6 +1319,8 @@ impl PaneActor {
                 summary: self.summary(),
             };
             let encoded = encode_pane_snapshot(&payload)?;
+            let owed = images
+                .and_then(|mut pending| pending.sent(&payload.frame.kitty).then_some(pending));
 
             // Enqueue `PaneAttached` directly onto the subscriber's FIFO render channel BEFORE
             // registering the subscriber so no subsequent `RenderDelta(seq + 1)` can ever overtake
@@ -1209,13 +1331,13 @@ impl PaneActor {
                 seq,
             };
             match outbound.try_send_message(req_id, attached_msg)? {
-                OutboundStatus::Sent => Ok((seq, next_meta, key_mode)),
+                OutboundStatus::Sent => Ok((seq, next_meta, key_mode, owed)),
                 OutboundStatus::Full => Err(DaemonError::ClientBackpressure),
                 OutboundStatus::Closed => Err(DaemonError::Disconnected),
             }
         })();
 
-        let (seq, next_meta, key_mode) = match attach_res {
+        let (seq, next_meta, key_mode, owed) = match attach_res {
             Ok(ok) => ok,
             Err(err) => {
                 // If this failed attach already resized or extracted dirty rows for existing
@@ -1238,10 +1360,12 @@ impl PaneActor {
         self.frame_seq = seq;
 
         let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
-        self.subscribers
-            .insert(client_id, SubscriberState::new(outbound, seq));
+        let owes_images = owed.is_some();
+        let mut subscriber = SubscriberState::new(outbound, seq);
+        subscriber.owe(owed);
+        self.subscribers.insert(client_id, subscriber);
 
-        if (resized_existing || had_post_resize_hold || extracted_existing)
+        if (resized_existing || had_post_resize_hold || extracted_existing || owes_images)
             && self.sync_hold_deadline.is_none()
         {
             self.flush_render_deltas();
@@ -1451,10 +1575,7 @@ impl PaneActor {
             return;
         }
         let delta_res = if self.force_full_next_render {
-            self.vt.render_full_delta().map(|mut delta| {
-                cap_kitty_delta(&mut delta.kitty);
-                delta
-            })
+            self.vt.render_full_delta()
         } else {
             self.vt.render_delta()
         };
@@ -1480,10 +1601,10 @@ impl PaneActor {
     }
 
     fn flush_render_deltas(&mut self) {
-        self.flush_render_deltas_inner(false);
+        self.flush_render_deltas_inner(false, true);
     }
 
-    fn flush_render_deltas_inner(&mut self, force_flush: bool) {
+    fn flush_render_deltas_inner(&mut self, force_flush: bool, retry_refused: bool) {
         if self.subscribers.is_empty() {
             return;
         }
@@ -1491,17 +1612,13 @@ impl PaneActor {
         self.extract_dirty_into_subscribers();
 
         let mut closed_clients = Vec::new();
+        let mut resync = false;
         for (&client_id, sub) in &mut self.subscribers {
             if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
                 continue;
             }
 
             let dirty_rows_vec: Vec<DirtyRow> = sub.pending_rows.values().cloned().collect();
-            let kitty = sub
-                .pending_kitty
-                .as_ref()
-                .map(PendingKittyState::to_kitty_delta)
-                .unwrap_or_default();
             let dirty_kind = if sub.pending_full {
                 RenderDirtyKind::Full
             } else if !dirty_rows_vec.is_empty() {
@@ -1510,7 +1627,7 @@ impl PaneActor {
                 RenderDirtyKind::Clean
             };
 
-            let frame_delta = RenderFrameDelta {
+            let mut frame_delta = RenderFrameDelta {
                 cols: self.last_frame_meta.cols,
                 rows: self.last_frame_meta.rows,
                 dirty: dirty_kind,
@@ -1519,14 +1636,20 @@ impl PaneActor {
                 cursor: self.last_frame_meta.cursor,
                 colors: self.last_frame_meta.colors,
                 dirty_rows: dirty_rows_vec,
-                kitty,
+                kitty: KittyDelta::default(),
                 scroll: self.last_frame_meta.scroll,
                 exit_codes: self.last_frame_meta.exit_codes.clone(),
             };
+            if !sub.text_only && sub.pending_kitty.is_some() {
+                let room = kitty_room(&frame_delta);
+                if let Some(pending) = &mut sub.pending_kitty {
+                    frame_delta.kitty = pending.next_delta(room, &self.vt).unwrap_or_default();
+                }
+            }
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
                 tracing::warn!(pane_id = %self.pane_id, client_id, "failed to encode RenderFrameDelta; clearing pending delta");
-                sub.clear_pending();
+                resync |= sub.frame_refused(retry_refused);
                 if matches!(
                     sub.outbound.try_send_message(
                         0,
@@ -1566,7 +1689,7 @@ impl PaneActor {
             {
                 Ok(OutboundStatus::Sent) => {
                     sub.in_flight_seq = Some(seq);
-                    sub.clear_pending();
+                    sub.frame_sent(&frame_delta.kitty);
                 }
                 Ok(OutboundStatus::Full) => {
                     // Stalled client: leave pending rows intact and never block the pane actor.
@@ -1588,7 +1711,7 @@ impl PaneActor {
                         error = %err,
                         "failed to frame RenderDelta for client; clearing pending delta"
                     );
-                    sub.clear_pending();
+                    resync |= sub.frame_refused(retry_refused);
                     if matches!(
                         sub.outbound.try_send_message(
                             0,
@@ -1617,6 +1740,12 @@ impl PaneActor {
                 self.compress_scrollback();
                 self.compressed_since_activity = true;
             }
+        }
+
+        // The rows of a refused frame are gone, so the client gets every row again, once.
+        if resync {
+            self.force_full_next_render = true;
+            self.flush_render_deltas_inner(force_flush, false);
         }
     }
 
@@ -1667,7 +1796,7 @@ impl PaneActor {
         // so short-lived commands never lose their final lines before `PaneClosed` is sent.
         self.sync_hold_deadline = None;
         self.post_resize_hold_deadline = None;
-        self.flush_render_deltas_inner(true);
+        self.flush_render_deltas_inner(true, true);
         let _ = self.close_and_reap(false).await;
     }
 

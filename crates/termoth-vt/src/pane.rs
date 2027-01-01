@@ -18,8 +18,8 @@ use core::ptr;
 use serde::{Deserialize, Serialize};
 use termoth_vt_sys::{
     GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE, GHOSTTY_CELL_CONTENT_BG_COLOR_RGB,
-    GHOSTTY_CELL_DATA_COLOR_PALETTE, GHOSTTY_CELL_DATA_COLOR_RGB, GHOSTTY_CELL_DATA_CONTENT_TAG,
-    GHOSTTY_CELL_DATA_HAS_HYPERLINK, GHOSTTY_CELL_DATA_HAS_STYLING,
+    GHOSTTY_CELL_DATA_CODEPOINT, GHOSTTY_CELL_DATA_COLOR_PALETTE, GHOSTTY_CELL_DATA_COLOR_RGB,
+    GHOSTTY_CELL_DATA_CONTENT_TAG, GHOSTTY_CELL_DATA_HAS_HYPERLINK, GHOSTTY_CELL_DATA_HAS_STYLING,
     GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_SEMANTIC_INPUT,
     GHOSTTY_CELL_SEMANTIC_OUTPUT, GHOSTTY_CELL_SEMANTIC_PROMPT, GHOSTTY_CELL_WIDE_SPACER_HEAD,
     GHOSTTY_CELL_WIDE_SPACER_TAIL, GHOSTTY_CELL_WIDE_WIDE, GHOSTTY_CURSOR_STYLE_BAR,
@@ -106,12 +106,14 @@ const MAX_CELL_UTF8_BYTES: usize = 4096;
 const MAX_CELL_GRAPHEME_CODEPOINTS: usize = 1024;
 const MAX_HYPERLINK_URI_BYTES: usize = 16 * 1024;
 /// What the rows of one frame may weigh once encoded: the 16 MiB IPC frame limit less 32 KiB for
-/// everything else in it. Each row gets an equal share, so rows coalesced from several frames
+/// what is around them. Images are no part of it: the daemon gives them what the rows leave. Each
+/// row gets an equal share, so rows coalesced from several frames
 /// still add up to less. The largest screen (1024x512, one run of one 4-byte character per cell,
 /// every colour set) takes 16,726,016 bytes of it.
 const FRAME_ROWS_BYTES: usize = 16 * 1024 * 1024 - 32 * 1024;
-/// What combining marks and link addresses may add to one frame, within `FRAME_ROWS_BYTES`. It
-/// leaves room beside them for the 12 MiB of images a frame may also carry.
+/// What combining marks and link addresses may add to one frame, within `FRAME_ROWS_BYTES`, so
+/// that images keep room beside them. A row of a tall screen may still use enough of its share for
+/// one address of the longest kind.
 const FRAME_EXTRA_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bounds of the encoded size of a run without its text and link, and of what a run of one
 /// cluster or wide character adds after the frame.
@@ -782,6 +784,9 @@ impl GhosttyPane {
 
         let mut runs: Vec<CellRun> = Vec::new();
         let mut col: u16 = 0;
+        // No row keeps more address bytes than its share, so none are copied past it.
+        let link_share = FRAME_ROWS_BYTES / usize::from(self.grid_size.rows.max(1));
+        let mut link_bytes = 0;
 
         // SAFETY: `cells_handle` was populated for the current row above.
         while unsafe { ghostty_render_state_row_cells_next(cells_handle) } {
@@ -897,7 +902,7 @@ impl GhosttyPane {
                 }
             };
 
-            let hyperlink = if has_hyperlink {
+            let hyperlink = if has_hyperlink && link_bytes <= link_share {
                 self.read_viewport_hyperlink(current_col, viewport_y)?
             } else {
                 None
@@ -905,13 +910,14 @@ impl GhosttyPane {
 
             let semantic = map_semantic_kind(semantic_raw);
 
-            let text_slice = read_cell_utf8(cells_handle, &mut self.utf8_scratch)?;
+            let text_slice = read_cell_utf8(cells_handle, raw_cell, &mut self.utf8_scratch)?;
             let cell_str = if text_slice.is_empty() {
                 " "
             } else {
                 text_slice
             };
 
+            let run_count = runs.len();
             append_cell_to_runs(
                 &mut runs,
                 CellAppend {
@@ -924,6 +930,12 @@ impl GhosttyPane {
                     selected,
                 },
             );
+            if runs.len() > run_count {
+                link_bytes += runs
+                    .last()
+                    .and_then(|run| run.hyperlink.as_ref())
+                    .map_or(0, String::len);
+            }
         }
 
         shrink_scratch_if_oversized(&mut self.utf8_scratch);
@@ -1807,7 +1819,7 @@ fn fit_row(runs: &mut [CellRun], rows: u16) {
         .sum();
     let mut spare = (FRAME_ROWS_BYTES / rows)
         .saturating_sub(base)
-        .min(FRAME_EXTRA_BYTES / rows);
+        .min((FRAME_EXTRA_BYTES / rows).max(MAX_HYPERLINK_URI_BYTES + 3));
 
     for run in runs.iter_mut() {
         if run.cells != RunCells::Cluster {
@@ -1832,8 +1844,8 @@ fn fit_row(runs: &mut [CellRun], rows: u16) {
         let Some(link) = &run.hyperlink else {
             continue;
         };
-        // Two bytes tell the length of an address.
-        if let Some(left) = spare.checked_sub(link.len() + 2) {
+        // Up to three bytes tell the length of an address.
+        if let Some(left) = spare.checked_sub(link.len() + 3) {
             spare = left;
         } else {
             run.hyperlink = None;
@@ -1859,8 +1871,11 @@ unsafe fn read_optional_cell_rgb(
     }
 }
 
+/// The text of the positioned cell. A cell with more than `MAX_CELL_UTF8_BYTES` of it keeps its
+/// first character only, so that no output can hold back a frame.
 fn read_cell_utf8(
     cells: GhosttyRenderStateRowCells,
+    raw_cell: GhosttyCell,
     scratch: &mut Vec<u8>,
 ) -> Result<&str, VtError> {
     if scratch.len() < 32 {
@@ -1881,9 +1896,20 @@ fn read_cell_utf8(
     };
     if res == GHOSTTY_OUT_OF_SPACE {
         if buf.len > MAX_CELL_UTF8_BYTES {
-            return Err(VtError::LimitExceeded {
-                context: "row_cells_get(GRAPHEMES_UTF8)",
-            });
+            let mut codepoint: u32 = 0;
+            // SAFETY: `raw_cell` is a valid packed `GhosttyCell` and `CODEPOINT` writes a `u32`.
+            check_result(
+                unsafe {
+                    ghostty_cell_get(
+                        raw_cell,
+                        GHOSTTY_CELL_DATA_CODEPOINT,
+                        (&raw mut codepoint).cast::<c_void>(),
+                    )
+                },
+                "cell_get(CODEPOINT)",
+            )?;
+            let first = char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
+            return Ok(first.encode_utf8(scratch));
         }
         scratch.resize(buf.len, 0);
         buf.ptr = scratch.as_mut_ptr();
