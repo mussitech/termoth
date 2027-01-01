@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Owner-only SQLite persistence with automatic secret redaction for Termoth.
+//! Owner-only SQLite persistence for Termoth that keeps no command text.
 //!
 //! Security boundaries enforced by construction:
 //! - Database paths must be absolute (and on a local non-UNC disk on Windows).
@@ -17,12 +17,11 @@
 //!   inside `BEGIN IMMEDIATE` transactions only when upgrading, and databases
 //!   with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` are refused fail-closed
 //!   without modifying the file.
-//! - [`Store`] owns a [`termoth_redact::Redactor`] and unconditionally redacts
-//!   pane titles/cwds, command text/cwds, notification sources/titles/bodies,
-//!   approval metadata/commands/reasons, timeline events, and hook events
-//!   (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms
-//!   for v2 control-plane writes) before writing to SQLite.
+//! - No command, argument, path, working directory, title, summary or reason sent by an agent
+//!   or a shell is written: the write types in [`closed`] cannot carry it. Rows written by older
+//!   versions are left as they are.
 
+pub mod closed;
 mod fs_security;
 mod migrations;
 mod models;
@@ -33,15 +32,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
-use termoth_redact::Redactor;
 
+pub use closed::{
+    AgentTag, EventPrefix, HookPoint, HookSource, NOT_KEPT, NewApprovalRecord, NewCommandBlock,
+    NewHookEventRecord, NewNotification, NewPane, NewProject, NewTimelineEventRecord, NewWorkspace,
+    NotificationSource, RowId, TimelineBody, TimelineEventId, TimelineKind, TimelineLabel,
+    ToolName,
+};
 pub use fs_security::{default_db_path, prepare_database_dir};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use models::{
     ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, CommandBlock, HookEventRecord,
-    NewApprovalRecord, NewCommandBlock, NewHookEventRecord, NewNotification,
-    NewTimelineEventRecord, Notification, NotificationSeverity, Pane, PaneStatus, Project,
-    TimelineActor, TimelineDiffOrigin, TimelineEventRecord, Workspace,
+    Notification, NotificationSeverity, Pane, PaneStatus, Project, TimelineActor,
+    TimelineDiffOrigin, TimelineEventRecord, Workspace,
 };
 pub use v2_queries::{
     ApprovalCommit, MAX_HOOK_EVENTS, MAX_PENDING_ASKS, MAX_STORED_HOOK_EVENTS,
@@ -59,8 +62,6 @@ pub enum StoreError {
     },
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("secret redactor initialization failed: {0}")]
-    Redact(#[from] termoth_redact::RedactError),
     #[error("database schema version {found} is newer than supported version {supported}")]
     NewerSchemaVersion { found: i32, supported: i32 },
     #[error("invalid database schema version: {found}")]
@@ -90,10 +91,9 @@ pub enum StoreError {
     },
 }
 
-/// Persistent SQLite state store enforcing owner-only storage and automatic redaction.
+/// Persistent SQLite state store enforcing owner-only storage of closed values only.
 pub struct Store {
     conn: Connection,
-    redactor: Redactor,
     path: Option<PathBuf>,
     max_stored_timeline_events: usize,
     max_stored_hook_events: usize,
@@ -104,7 +104,6 @@ impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
             .field("path", &self.path)
-            .field("redactor", &self.redactor)
             .field(
                 "max_stored_timeline_events",
                 &self.max_stored_timeline_events,
@@ -119,14 +118,8 @@ impl fmt::Debug for Store {
 }
 
 impl Store {
-    /// Opens (or initializes) a persistent SQLite store at `path` with the default [`Redactor`].
+    /// Opens (or initializes) a persistent SQLite store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let redactor = Redactor::new()?;
-        Self::open_with_redactor(path, redactor)
-    }
-
-    /// Opens (or initializes) a persistent SQLite store at `path` with a caller-supplied [`Redactor`].
-    pub fn open_with_redactor(path: &Path, redactor: Redactor) -> Result<Self, StoreError> {
         fs_security::prepare_storage_path(path)?;
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -146,7 +139,6 @@ impl Store {
 
         Ok(Self {
             conn,
-            redactor,
             path: Some(path.to_path_buf()),
             max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
             max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
@@ -154,19 +146,12 @@ impl Store {
         })
     }
 
-    /// Opens an ephemeral in-memory SQLite store with the default [`Redactor`].
+    /// Opens an ephemeral in-memory SQLite store.
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let redactor = Redactor::new()?;
-        Self::open_in_memory_with_redactor(redactor)
-    }
-
-    /// Opens an ephemeral in-memory SQLite store with a caller-supplied [`Redactor`].
-    pub fn open_in_memory_with_redactor(redactor: Redactor) -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
         migrations::configure_and_migrate(&mut conn, false)?;
         Ok(Self {
             conn,
-            redactor,
             path: None,
             max_stored_timeline_events: MAX_STORED_TIMELINE_EVENTS,
             max_stored_hook_events: MAX_STORED_HOOK_EVENTS,
@@ -201,11 +186,6 @@ impl Store {
     /// Returns the filesystem path of this store, or `None` when opened in memory.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
-    }
-
-    /// Returns the store's compiled secret [`Redactor`].
-    pub fn redactor(&self) -> &Redactor {
-        &self.redactor
     }
 
     /// Queries the current SQLite `PRAGMA user_version` of the open database.

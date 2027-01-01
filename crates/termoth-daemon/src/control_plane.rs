@@ -19,10 +19,11 @@ use termoth_protocol::{
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    HookEventRecord, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, StoreError,
-    TimelineActor as StoreTimelineActor, TimelineDiffOrigin as StoreTimelineDiffOrigin,
-    TimelineEventRecord,
+    AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
+    EventPrefix, HookEventRecord, HookPoint, HookSource, NewApprovalRecord, NewHookEventRecord,
+    NewTimelineEventRecord, StoreError, TimelineActor as StoreTimelineActor, TimelineBody,
+    TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId, TimelineEventRecord,
+    TimelineKind, TimelineLabel, ToolName,
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
@@ -32,6 +33,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot,
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
+use crate::live_text::LiveHookText;
 use crate::pane_actor::ClientId;
 use crate::scan_monitor::{
     Claim, FIRST_SCAN_WAIT, SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting,
@@ -599,7 +601,6 @@ impl Drop for SubmitDropGuard {
                                 approval_id.0,
                                 digest,
                                 StoreApprovalOutcome::TimedOut,
-                                Some("approval request cancelled".to_owned()),
                                 now_ms,
                             )
                             .await;
@@ -783,10 +784,10 @@ struct ClaimedTransition {
 }
 
 struct TimelineEntryParams<'a> {
-    prefix: &'a str,
+    prefix: EventPrefix,
+    stored_body: TimelineBody,
     pane_id: Option<PaneId>,
     actor: TimelineActor,
-    kind: TimelineEventKind,
     title: &'a str,
     body: &'a str,
     timestamp_ms: u64,
@@ -1103,7 +1104,7 @@ impl ControlPlane {
             };
         }
 
-        let (approval_id, wire_request, new_record) = {
+        let (approval_id, wire_request, new_record, live_text) = {
             let now_ms = now_unix_u64();
             let mut inner = self.lock_broker();
             if inner.shutting_down {
@@ -1141,17 +1142,20 @@ impl ControlPlane {
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
                 pane_id: pending.pane_id.map(|id| id.0),
-                agent_kind: pending.agent_kind,
-                hook_event: pending.hook_event,
-                summary: pending.summary,
-                redacted_command: pending.redacted_command,
+                agent: AgentTag::parse(&pending.agent_kind),
+                hook_point: HookPoint::parse(&pending.hook_event),
+                tool: ToolName::from_summary(&pending.summary),
                 payload_sha256: pending.payload_sha256,
                 risk_level: map_store_risk_level(pending.risk_level),
-                reason: pending.reason,
                 created_at_ms: pending.created_at_ms,
                 deadline_ms: pending.deadline_ms,
             };
-            (approval_id, wire_request, new_record)
+            let live_text = LiveHookText {
+                hook_name: format!("{}:{}", pending.agent_kind, pending.hook_event),
+                agent_kind: pending.agent_kind,
+                detail: pending.summary,
+            };
+            (approval_id, wire_request, new_record, live_text)
         };
 
         let payload_sha256 = wire_request.payload_sha256;
@@ -1166,9 +1170,9 @@ impl ControlPlane {
         };
 
         let persist_pane_id = request.pane_id;
-        let persist_agent = new_record.agent_kind.clone();
+        let persist_agent = live_text.agent_kind.clone();
         let persist_created_ms = new_record.created_at_ms;
-        if let Err(err) = self.store.record_approval(new_record).await {
+        if let Err(err) = self.store.record_approval(new_record, live_text).await {
             drop_guard.armed = false;
             {
                 let mut inner = self.lock_broker();
@@ -1241,10 +1245,10 @@ impl ControlPlane {
         }
 
         self.record_timeline_best_effort(TimelineEntryParams {
-            prefix: "approval-req",
+            prefix: EventPrefix::ApprovalRequest,
+            stored_body: TimelineBody::NotKept,
             pane_id: persist_pane_id,
             actor: actor_from_agent_tag(&persist_agent),
-            kind: TimelineEventKind::Approval,
             title: &wire_request.summary,
             body: &wire_request.redacted_command,
             timestamp_ms: persist_created_ms,
@@ -1355,7 +1359,6 @@ impl ControlPlane {
                 approval_id.0,
                 payload_sha256,
                 map_store_outcome(outcome),
-                resolution.reason.clone(),
                 now_ms,
             )
             .await
@@ -1480,7 +1483,6 @@ impl ControlPlane {
                 approval_id.0,
                 payload_sha256,
                 StoreApprovalOutcome::TimedOut,
-                fallback_timeout.reason.clone(),
                 now_ms,
             )
             .await
@@ -1649,7 +1651,6 @@ impl ControlPlane {
                         approval_id.0,
                         payload_sha256,
                         StoreApprovalOutcome::TimedOut,
-                        expired_reason.clone(),
                         now_ms,
                     )
                     .await
@@ -1727,7 +1728,6 @@ impl ControlPlane {
                         approval_id.0,
                         expected_payload_sha256,
                         map_store_outcome(resolution.outcome),
-                        resolution.reason.clone(),
                         resolution.resolved_at_ms,
                     )
                     .await;
@@ -1784,6 +1784,11 @@ impl ControlPlane {
                         .then(|| "approval requester already timed out or disconnected".to_owned())
                 });
 
+                let stored_body = if delivered {
+                    TimelineBody::Resolved(map_store_outcome(resolution.outcome))
+                } else {
+                    TimelineBody::NotDelivered
+                };
                 let outcome_label = if delivered {
                     match resolution.outcome {
                         ApprovalOutcome::Approved => "approved",
@@ -1799,10 +1804,10 @@ impl ControlPlane {
                     _ => outcome_label.to_owned(),
                 };
                 self.record_timeline_best_effort(TimelineEntryParams {
-                    prefix: "approval-res",
+                    prefix: EventPrefix::ApprovalResolution,
+                    stored_body,
                     pane_id,
                     actor: TimelineActor::User,
-                    kind: TimelineEventKind::Approval,
                     title: &summary,
                     body: &body,
                     timestamp_ms: resolution.resolved_at_ms,
@@ -1923,7 +1928,6 @@ impl ControlPlane {
                     claim.approval_id.0,
                     claim.payload_sha256,
                     map_store_outcome(claim.resolution.outcome),
-                    claim.resolution.reason.clone(),
                     claim.resolution.resolved_at_ms,
                 )
                 .await
@@ -2028,8 +2032,9 @@ impl ControlPlane {
         self.commit_claimed_transitions(claims).await;
     }
 
-    /// Redacts, persists (`hook_events` + `timeline_events`), updates the in-memory
-    /// [`TimelineRing`], and broadcasts an external or shell hook event.
+    /// Redacts an external or shell hook event, records it (`hook_events` + `timeline_events`)
+    /// without its text, keeps the text in memory ([`TimelineRing`] and the hook text cache), and
+    /// broadcasts it.
     pub(crate) async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
         if notice.hook_name.len() > MAX_CONTROL_PLANE_INPUT_BYTES
             || notice.detail.len() > MAX_CONTROL_PLANE_INPUT_BYTES
@@ -2057,30 +2062,37 @@ impl ControlPlane {
         let pane_opt = (notice.pane_id.0 != 0).then_some(notice.pane_id);
         let (agent_kind, actor) = parse_hook_agent_and_actor(&hook_name);
 
+        let source = HookSource::parse(&hook_name);
         self.store
-            .record_hook_event(NewHookEventRecord {
-                pane_id: pane_opt.map(|id| id.0),
-                agent_kind,
-                hook_name: hook_name.clone(),
-                detail: detail.clone(),
-                exit_code: None,
-                duration_ms: None,
-                outcome: None,
-                timestamp_ms,
-            })
+            .record_hook_event(
+                NewHookEventRecord {
+                    pane_id: pane_opt.map(|id| id.0),
+                    source,
+                    tool: ToolName::known_in_summary(&detail),
+                    exit_code: None,
+                    duration_ms: None,
+                    outcome: None,
+                    timestamp_ms,
+                },
+                LiveHookText {
+                    agent_kind,
+                    hook_name: hook_name.clone(),
+                    detail: detail.clone(),
+                },
+            )
             .await?;
 
-        let event_id = self.next_event_id("hook", timestamp_ms);
+        let stored_id = self.next_event_id(EventPrefix::Hook, timestamp_ms);
+        let event_id = stored_id.to_string();
         self.store
             .insert_timeline_event(NewTimelineEventRecord {
-                event_id: event_id.clone(),
+                event_id: stored_id,
                 pane_id: pane_opt.map(|id| id.0),
                 actor: map_store_actor(actor),
-                kind: TimelineEventKind::Hook.as_str().to_owned(),
-                title: hook_name.clone(),
-                body: detail.clone(),
+                kind: TimelineKind::Hook,
+                title: TimelineLabel::Hook(source),
+                body: TimelineBody::NotKept,
                 diff_origin: None,
-                diff_path: None,
                 diff_additions: 0,
                 diff_deletions: 0,
                 timestamp_ms,
@@ -2115,7 +2127,8 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Lists recent redacted hook execution events directly from SQLite's `hook_events` table
+    /// Lists recent hook execution events from SQLite's `hook_events` table, with the text this
+    /// process still holds in memory
     /// (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below `MAX_FRAME_BYTES`).
     pub(crate) async fn list_hook_events(
         &self,
@@ -2247,9 +2260,21 @@ impl ControlPlane {
             .store
             .list_timeline_events(pane_id.map(|id| id.0), bounded)
             .await?;
-        let in_mem_events = {
+        // The ring holds the text, so its events are taken first: the newest ones and every one
+        // the store also returned.
+        let stored_ids: HashSet<&str> = stored.iter().map(|r| r.event_id.as_str()).collect();
+        let in_mem_events: Vec<TimelineEvent> = {
             let ring = self.lock_timeline();
-            ring.snapshot_cloned(pane_id, bounded)
+            let events = ring.list(pane_id, ring.capacity());
+            let newest_from = events.len().saturating_sub(bounded);
+            events
+                .into_iter()
+                .enumerate()
+                .filter(|(index, event)| {
+                    *index >= newest_from || stored_ids.contains(event.event_id.as_str())
+                })
+                .map(|(_, event)| event.clone())
+                .collect()
         };
         let in_mem: Vec<TimelineEventSummary> = in_mem_events
             .into_iter()
@@ -2259,13 +2284,13 @@ impl ControlPlane {
         let mut seen: HashSet<String> = HashSet::with_capacity(stored.len() + in_mem.len());
         let mut merged: Vec<TimelineEventSummary> = Vec::with_capacity(stored.len() + in_mem.len());
 
-        for record in stored {
-            let summary = timeline_record_to_summary(&self.redactor, record);
+        for summary in in_mem {
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
         }
-        for summary in in_mem {
+        for record in stored {
+            let summary = timeline_record_to_summary(&self.redactor, record);
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
@@ -2347,13 +2372,17 @@ impl ControlPlane {
         roots.into_iter().collect()
     }
 
-    fn next_event_id(&self, prefix: &str, timestamp_ms: u64) -> String {
-        let seq = self.next_timeline_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{timestamp_ms}-{seq}")
+    fn next_event_id(&self, prefix: EventPrefix, timestamp_ms: u64) -> TimelineEventId {
+        TimelineEventId {
+            prefix,
+            timestamp_ms,
+            seq: self.next_timeline_seq.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     async fn record_timeline_best_effort(&self, entry: TimelineEntryParams<'_>) {
-        let event_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
+        let stored_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
+        let event_id = stored_id.to_string();
         let safe_title =
             self.redactor
                 .redact_and_sanitize(entry.title, true, MAX_PROTOCOL_TEXT_BYTES);
@@ -2366,7 +2395,7 @@ impl ControlPlane {
                 event_id: &event_id,
                 pane_id: entry.pane_id,
                 actor: entry.actor,
-                kind: entry.kind,
+                kind: TimelineEventKind::Approval,
                 title: &safe_title,
                 body: &safe_body,
                 diff: None,
@@ -2381,14 +2410,13 @@ impl ControlPlane {
         if let Err(err) = self
             .store
             .insert_timeline_event(NewTimelineEventRecord {
-                event_id,
+                event_id: stored_id,
                 pane_id: entry.pane_id.map(|id| id.0),
                 actor: map_store_actor(entry.actor),
-                kind: entry.kind.as_str().to_owned(),
-                title: safe_title,
-                body: safe_body,
+                kind: TimelineKind::Approval,
+                title: TimelineLabel::Tool(ToolName::from_summary(entry.title)),
+                body: entry.stored_body,
                 diff_origin: None,
-                diff_path: None,
                 diff_additions: 0,
                 diff_deletions: 0,
                 timestamp_ms: entry.timestamp_ms,

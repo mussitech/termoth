@@ -147,7 +147,13 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`state.db` also keeps recent agent requests, including their commands, whether approved or not: up to 5,000 resolved requests, plus an activity timeline of up to 10,000 events that repeats the commands. It also stores other agent hook events (up to 5,000) and terminal activity, which has no limit: pane titles, folders, command times and exit codes, notifications, and command text when the shell reports it. Only secrets that match the known patterns are redacted there.
+`state.db` keeps no command text. Nothing an agent or a shell sends as text is written to it: no command, arguments, paths, folders, tool input, pane or notification titles, or reasons. What it keeps:
+
+- Agent requests, up to 5,000 resolved: agent, hook event, tool name when Termoth knows it (else `other`), risk level, decision, times, and a SHA-256 of the request. Someone with the file could confirm a guess of a whole request, including a short password in it, by hashing it.
+- An activity timeline of up to 10,000 events and up to 5,000 hook events, with the same fields.
+- Terminal activity, which has no limit: pane status, command start and end times and exit codes, and when notifications arrived.
+
+The text of requests, the timeline and hook events stays in the daemon's memory while it runs (the newest 2,000 timeline events, and 5,000 events and 12 MiB of text each for requests and for other hooks). After the daemon restarts, the history shows `command not kept` in its place. Rows written by earlier versions keep their text, with only known secret patterns redacted, until they are pruned or you delete the file.
 
 ## More
 

@@ -1,11 +1,10 @@
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use termoth_redact::Redactor;
 
-use crate::queries::{clamp_limit, require_non_empty};
+use crate::queries::clamp_limit;
 use crate::{
-    ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, HookEventRecord, NewApprovalRecord,
-    NewHookEventRecord, NewTimelineEventRecord, Store, StoreError, TimelineActor,
-    TimelineDiffOrigin, TimelineEventRecord,
+    AgentTag, ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, HookEventRecord, HookPoint,
+    HookSource, NOT_KEPT, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, Store,
+    StoreError, TimelineActor, TimelineDiffOrigin, TimelineEventRecord, ToolName,
 };
 
 /// Maximum number of pending approval records returned in a single [`Store::list_pending_approvals`] call.
@@ -46,13 +45,14 @@ pub struct ApprovalCommit {
     /// Why a hook event was not written. The transitions counted in `resolved` are committed
     /// either way.
     pub event_error: Option<StoreError>,
+    /// `seq` of the hook event written by a single resolution.
+    pub event_seq: Option<i64>,
 }
 
 struct CasUpdate<'a> {
     approval_id: i64,
     expected_payload_sha256: &'a [u8; 32],
     outcome: ApprovalOutcome,
-    resolution_reason: Option<String>,
     resolved_at_ms: i64,
     waited_ms: Option<u64>,
 }
@@ -65,18 +65,13 @@ const PRUNE_HOOK_EVENTS_SQL: &str = "DELETE FROM hook_events
      LIMIT -1 OFFSET ?2
    )";
 
-const MAX_TAG_BYTES: usize = 128;
-const MAX_TITLE_BYTES: usize = 512;
-const MAX_DIFF_PATH_BYTES: usize = 512;
-const MAX_TEXT_BYTES: usize = 8 * 1024;
-
 impl Store {
-    /// Persists a new pending compare-and-swap approval record after redacting all text fields.
+    /// Persists a new pending compare-and-swap approval record.
     ///
-    /// Every text field is redacted over raw, pre-cleaned, boundary-normalized, and
-    /// control-collapsed forms before UTF-8 truncation and SQLite binding. `approval_id` must
-    /// strictly increase beyond the persisted `approval_watermark` so duplicate or previously
-    /// evicted approval IDs cannot be replayed, and `deadline_ms` must be `>= created_at_ms`.
+    /// The summary keeps only the tool name; command and reason are [`NOT_KEPT`]. `approval_id`
+    /// must strictly increase beyond the persisted `approval_watermark` so duplicate or
+    /// previously evicted approval IDs cannot be replayed, and `deadline_ms` must be
+    /// `>= created_at_ms`.
     pub fn record_approval(&self, record: &NewApprovalRecord) -> Result<(), StoreError> {
         let approval_id = u64_to_i64(
             record.approval_id,
@@ -99,19 +94,6 @@ impl Store {
                 "approval deadline_ms must not precede created_at_ms",
             ));
         }
-
-        let agent_kind = redact_text(&self.redactor, &record.agent_kind, MAX_TAG_BYTES, true);
-        require_non_empty(&agent_kind, "approval agent_kind must not be empty")?;
-        let hook_event = redact_text(&self.redactor, &record.hook_event, MAX_TAG_BYTES, true);
-        require_non_empty(&hook_event, "approval hook_event must not be empty")?;
-        let summary = redact_text(&self.redactor, &record.summary, MAX_TEXT_BYTES, false);
-        let redacted_command = redact_text(
-            &self.redactor,
-            &record.redacted_command,
-            MAX_TEXT_BYTES,
-            false,
-        );
-        let reason = redact_text(&self.redactor, &record.reason, MAX_TEXT_BYTES, false);
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let max_seen_id: i64 = {
@@ -149,13 +131,13 @@ impl Store {
             stmt.execute(params![
                 approval_id,
                 pane_id,
-                agent_kind,
-                hook_event,
-                summary,
-                redacted_command,
+                record.agent.as_str(),
+                record.hook_point.as_str(),
+                record.tool.kept_summary(),
+                NOT_KEPT,
                 record.payload_sha256.as_slice(),
                 record.risk_level.as_str(),
-                reason,
+                NOT_KEPT,
                 created_at_ms,
                 deadline_ms,
             ])?;
@@ -202,14 +184,12 @@ impl Store {
         approval_id: u64,
         expected_payload_sha256: &[u8; 32],
         outcome: ApprovalOutcome,
-        resolution_reason: Option<&str>,
         resolved_at_ms: u64,
     ) -> Result<bool, StoreError> {
         self.resolve_approval_cas_waited(
             approval_id,
             expected_payload_sha256,
             outcome,
-            resolution_reason,
             resolved_at_ms,
             None,
         )
@@ -228,7 +208,6 @@ impl Store {
         approval_id: u64,
         expected_payload_sha256: &[u8; 32],
         outcome: ApprovalOutcome,
-        resolution_reason: Option<&str>,
         resolved_at_ms: u64,
         waited_ms: Option<u64>,
     ) -> Result<ApprovalCommit, StoreError> {
@@ -236,8 +215,6 @@ impl Store {
             approval_id: u64_to_i64(approval_id, "approval_id exceeds SQLite integer range")?,
             expected_payload_sha256,
             outcome,
-            resolution_reason: resolution_reason
-                .map(|text| redact_text(&self.redactor, text, MAX_TEXT_BYTES, false)),
             resolved_at_ms: u64_to_i64(
                 resolved_at_ms,
                 "approval resolved_at_ms exceeds SQLite integer range",
@@ -268,34 +245,33 @@ impl Store {
         let resolved = {
             let mut stmt = tx.prepare_cached(
                 "UPDATE approvals
-                 SET outcome = ?1, resolution_reason = ?2, resolved_at_ms = ?3
-                 WHERE approval_id = ?4
+                 SET outcome = ?1, resolved_at_ms = ?2
+                 WHERE approval_id = ?3
                    AND outcome IS NULL
-                   AND payload_sha256 = ?5",
+                   AND payload_sha256 = ?4",
             )?;
             stmt.execute(params![
                 update.outcome.as_str(),
-                update.resolution_reason,
                 update.resolved_at_ms,
                 update.approval_id,
                 update.expected_payload_sha256.as_slice(),
             ])?
         };
         let mut event_error = None;
+        let mut event_seq = None;
         if resolved == 0 {
             return Ok(Ok(ApprovalCommit {
                 resolved,
                 event_error,
+                event_seq,
             }));
         }
-        if with_event
-            && let Err(err) =
-                self.write_approval_event(&mut tx, update.approval_id, update.waited_ms)
-        {
-            if tx.is_autocommit() {
-                return Ok(Err(err));
+        if with_event {
+            match self.write_approval_event(&mut tx, update.approval_id, update.waited_ms) {
+                Ok(seq) => event_seq = Some(seq),
+                Err(err) if tx.is_autocommit() => return Ok(Err(err)),
+                Err(err) => event_error = Some(err),
             }
-            event_error = Some(err);
         }
         tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?
             .execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
@@ -303,6 +279,7 @@ impl Store {
             Ok(()) => Ok(Ok(ApprovalCommit {
                 resolved,
                 event_error,
+                event_seq,
             })),
             Err(err) if with_event => Ok(Err(err.into())),
             Err(err) => Err(err.into()),
@@ -316,21 +293,22 @@ impl Store {
         tx: &mut Transaction<'_>,
         approval_id: i64,
         waited_ms: Option<u64>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<i64, StoreError> {
         let savepoint = tx.savepoint()?;
-        self.insert_approval_hook_event(&savepoint, approval_id, waited_ms)?;
+        let seq = self.insert_approval_hook_event(&savepoint, approval_id, waited_ms)?;
         savepoint.commit()?;
-        Ok(())
+        Ok(seq)
     }
 
     /// Writes the hook event describing an approval that just reached its final state, built
-    /// only from the already-redacted approval row.
+    /// from the approval row. The row may predate the closed write types, so its text is
+    /// reduced to closed values again.
     fn insert_approval_hook_event(
         &self,
         conn: &Connection,
         approval_id: i64,
         waited_ms: Option<u64>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<i64, StoreError> {
         let (pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms) = conn
             .prepare_cached(
                 "SELECT pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms
@@ -353,12 +331,14 @@ impl Store {
                 pane_id: pane_id
                     .map(|id| i64_to_u64(id, "approvals", "pane_id"))
                     .transpose()?,
-                hook_name: format!("{agent_kind}:{hook_event}"),
-                agent_kind,
-                detail: summary,
+                source: HookSource::Agent(
+                    AgentTag::parse(&agent_kind),
+                    HookPoint::parse(&hook_event),
+                ),
+                tool: Some(ToolName::from_summary(&summary)),
                 exit_code: None,
                 duration_ms: waited_ms,
-                outcome: Some(outcome),
+                outcome: Some(ApprovalOutcome::from_db_str(&outcome)?),
                 timestamp_ms: i64_to_u64(resolved_at_ms, "approvals", "resolved_at_ms")?,
             },
         )
@@ -441,6 +421,7 @@ impl Store {
             return Ok(Ok(ApprovalCommit {
                 resolved: 0,
                 event_error,
+                event_seq: None,
             }));
         }
         let updated = tx
@@ -471,6 +452,7 @@ impl Store {
             Ok(()) => Ok(Ok(ApprovalCommit {
                 resolved: updated,
                 event_error,
+                event_seq: None,
             })),
             Err(err) if with_event => Ok(Err(err.into())),
             Err(err) => Err(err.into()),
@@ -501,7 +483,7 @@ impl Store {
         Ok(approvals)
     }
 
-    /// Inserts a redacted timeline event with idempotent `event_id` deduplication and automatic
+    /// Inserts a timeline event with idempotent `event_id` deduplication and automatic
     /// bounded retention.
     ///
     /// Returns `Ok(true)` when a new event row was inserted, or `Ok(false)` if an event with the
@@ -520,17 +502,6 @@ impl Store {
             "timeline timestamp_ms exceeds SQLite integer range",
         )?;
 
-        let event_id = redact_text(&self.redactor, &record.event_id, MAX_TAG_BYTES, true);
-        require_non_empty(&event_id, "timeline event_id must not be empty")?;
-        let kind = redact_text(&self.redactor, &record.kind, MAX_TAG_BYTES, true);
-        require_non_empty(&kind, "timeline kind must not be empty")?;
-        let title = redact_text(&self.redactor, &record.title, MAX_TITLE_BYTES, true);
-        let body = redact_text(&self.redactor, &record.body, MAX_TEXT_BYTES, false);
-        let diff_path = record
-            .diff_path
-            .as_deref()
-            .map(|path| redact_text(&self.redactor, path, MAX_DIFF_PATH_BYTES, true));
-
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let inserted = {
             let mut stmt = tx.prepare_cached(
@@ -541,14 +512,14 @@ impl Store {
                  ON CONFLICT(event_id) DO NOTHING",
             )?;
             stmt.execute(params![
-                event_id,
+                record.event_id.to_string(),
                 pane_id,
                 record.actor.as_str(),
-                kind,
-                title,
-                body,
+                record.kind.as_str(),
+                record.title.to_string(),
+                record.body.to_string(),
                 record.diff_origin.map(TimelineDiffOrigin::as_str),
-                diff_path,
+                None::<&str>,
                 i64::from(record.diff_additions),
                 i64::from(record.diff_deletions),
                 timestamp_ms,
@@ -629,22 +600,23 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Persists a redacted hook execution event and enforces automatic bounded retention.
+    /// Persists a hook execution event, enforces automatic bounded retention and returns the new
+    /// row's `seq`.
     ///
     /// Rows of the same class (approval or external) beyond the retention cap are pruned in
     /// insertion order, atomically in the same transaction. Timestamps never decide eviction.
-    pub fn record_hook_event(&self, record: &NewHookEventRecord) -> Result<(), StoreError> {
+    pub fn record_hook_event(&self, record: &NewHookEventRecord) -> Result<i64, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.insert_hook_event(&tx, record)?;
+        let seq = self.insert_hook_event(&tx, record)?;
         tx.commit()?;
-        Ok(())
+        Ok(seq)
     }
 
     fn insert_hook_event(
         &self,
         conn: &Connection,
         record: &NewHookEventRecord,
-    ) -> Result<(), StoreError> {
+    ) -> Result<i64, StoreError> {
         let pane_id = record
             .pane_id
             .map(|id| u64_to_i64(id, "hook event pane_id exceeds SQLite integer range"))
@@ -658,15 +630,9 @@ impl Store {
             "hook event timestamp_ms exceeds SQLite integer range",
         )?;
 
-        let agent_kind = redact_text(&self.redactor, &record.agent_kind, MAX_TAG_BYTES, true);
-        require_non_empty(&agent_kind, "hook event agent_kind must not be empty")?;
-        let hook_name = redact_text(&self.redactor, &record.hook_name, MAX_TAG_BYTES, true);
-        require_non_empty(&hook_name, "hook event hook_name must not be empty")?;
-        let detail = redact_text(&self.redactor, &record.detail, MAX_TEXT_BYTES, false);
-        let outcome = record
-            .outcome
-            .as_deref()
-            .map(|text| redact_text(&self.redactor, text, MAX_TAG_BYTES, true));
+        let detail = record
+            .tool
+            .map_or_else(|| NOT_KEPT.to_owned(), ToolName::kept_summary);
 
         {
             let mut stmt = conn.prepare_cached(
@@ -677,21 +643,22 @@ impl Store {
             )?;
             stmt.execute(params![
                 pane_id,
-                agent_kind,
-                hook_name,
+                record.source.agent_kind(),
+                record.source.to_string(),
                 detail,
                 record.exit_code,
                 duration_ms,
-                outcome,
+                record.outcome.map(ApprovalOutcome::as_str),
                 timestamp_ms,
             ])?;
         }
+        let seq = conn.last_insert_rowid();
         conn.prepare_cached(PRUNE_HOOK_EVENTS_SQL)?
             .execute(params![
                 record.outcome.is_some(),
                 clamp_limit(self.max_stored_hook_events)
             ])?;
-        Ok(())
+        Ok(seq)
     }
 
     /// Lists up to `min(limit, MAX_HOOK_EVENTS)` most recent hook execution events, newest first.
@@ -725,10 +692,6 @@ impl Store {
         }
         Ok(deleted)
     }
-}
-
-fn redact_text(redactor: &Redactor, raw: &str, max_bytes: usize, single_line: bool) -> String {
-    redactor.redact_and_sanitize(raw, single_line, max_bytes)
 }
 
 fn u64_to_i64(value: u64, message: &'static str) -> Result<i64, StoreError> {
