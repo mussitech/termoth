@@ -94,7 +94,7 @@ impl WorkspaceView {
     }
 
     /// The open confirmation. It goes with the opening of the asks list it was asked from.
-    fn dismiss_dialog(&self) -> Option<&DismissDialog> {
+    pub(super) fn dismiss_dialog(&self) -> Option<&DismissDialog> {
         self.question_dismiss.dialog.as_ref().filter(|dialog| {
             self.control_plane.asks_hub.open && dialog.opened_in == self.asks_hub_generation
         })

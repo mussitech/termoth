@@ -9999,7 +9999,9 @@ impl Render for WorkspaceView {
                 &self.asks_hub_scroll_handle,
                 &asks_actions,
             ));
+            self.see_mthop_rows(window);
         }
+        self.wake_for_mthop_notice(cx);
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {

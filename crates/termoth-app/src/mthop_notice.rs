@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use termoth_protocol::{ApprovalRiskLevel, PendingAskSource, PendingAskSummary};
 
-/// How long a card stays where it can be seen.
+/// How long cards are in view, all added up, before one leaves and a quiet time starts.
 const LINGER: Duration = Duration::from_secs(10);
-/// How long a question must have been in view to count as seen.
+/// How long a question must have been in view, all added up, to count as seen.
 const MIN_VIEW: Duration = Duration::from_secs(2);
 /// A frame asked for that comes this late says that none were being drawn.
 const LATE: Duration = Duration::from_secs(1);
@@ -75,15 +75,24 @@ enum Watch {
     Armed,
 }
 
-/// What a frame drawn with the window in front and on screen has before the person.
+/// Where a frame puts questions before the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sight {
-    /// Neither, or no such frame.
-    Nothing,
-    /// The card, with nothing over it.
+pub enum Place {
+    /// The card.
     Card,
     /// The list of pending asks.
     List,
+}
+
+/// What the last frame drawn has in view.
+#[derive(Debug)]
+struct Frame {
+    drawn: Instant,
+    place: Place,
+    /// Its questions that are not seen yet.
+    unseen: Vec<Key>,
+    /// When a time is up, so that another frame is needed.
+    due: Instant,
 }
 
 /// What is kept of a question listed before.
@@ -94,8 +103,8 @@ struct Seen {
     listed_ms: u64,
     /// The latest list found that it needs the person, and it was not seen.
     needs: bool,
-    /// The first of the unbroken run of frames that had it in view.
-    viewed_since: Option<Instant>,
+    /// How long it has been in view.
+    viewed: Duration,
 }
 
 /// The notices of one window, fed by each pending list and each peer list.
@@ -109,19 +118,16 @@ pub struct QuestionNotices {
     since_ms: Option<u64>,
     /// When the latest peer list of this connection was read.
     peers_read_ms: Option<u64>,
-    /// When a card last left.
+    /// When a card last left by time or by the person.
     left_ms: Option<u64>,
-    /// The card. Its questions are spent only by [`Self::drawn`], so one that is taken off it
-    /// before that can raise it again.
+    /// The card. A question on it is spent only by being in view or by [`Self::put_away`].
     shown: Vec<(Key, Why)>,
     /// Counts the cards.
     card: u64,
-    /// The first of the unbroken run of frames that had this card in view.
-    card_since: Option<Instant>,
-    /// This card has been in view for the least a question needs.
-    card_viewed: bool,
-    /// When the next frame is needed to count the time in view.
-    due: Option<Instant>,
+    /// How long cards have been in view since the last quiet time.
+    card_time: Duration,
+    /// Set only by [`Self::built`], and counted once.
+    on_screen: Option<Frame>,
 }
 
 impl QuestionNotices {
@@ -130,8 +136,6 @@ impl QuestionNotices {
         self.since_ms = None;
         self.peers_read_ms = None;
         self.shown.clear();
-        self.card_viewed = false;
-        self.looked_away();
         for seen in self.seen.values_mut() {
             seen.needs = false;
         }
@@ -147,6 +151,7 @@ impl QuestionNotices {
     fn clock(&mut self, now_ms: u64) {
         self.since_ms = self.since_ms.map(|since| since.min(now_ms));
         self.peers_read_ms = self.peers_read_ms.filter(|read| *read <= now_ms);
+        self.left_ms = self.left_ms.map(|left| left.min(now_ms));
     }
 
     /// Takes in the latest pending list, with `asked` reading the latest peer list; `None`
@@ -163,8 +168,7 @@ impl QuestionNotices {
         let since = *self.since_ms.get_or_insert(now_ms);
         let quiet = self
             .left_ms
-            .and_then(|left| now_ms.checked_sub(left))
-            .is_some_and(|ago| ago < QUIET_MS);
+            .is_some_and(|left| now_ms.saturating_sub(left) < QUIET_MS);
         let before: Vec<Key> = self.shown.iter().map(|(shown, _)| shown.clone()).collect();
         self.shown
             .retain(|(shown, _)| asks.iter().any(|ask| key(ask) == *shown));
@@ -234,7 +238,7 @@ impl QuestionNotices {
                 watch,
                 listed_ms: now_ms,
                 needs: watch != Watch::Done && why.is_some(),
-                viewed_since: known.and_then(|seen| seen.viewed_since),
+                viewed: known.map_or(Duration::ZERO, |seen| seen.viewed),
             };
             self.seen.insert(key, seen);
         }
@@ -242,100 +246,104 @@ impl QuestionNotices {
         self.seen.retain(|(_, sent_at_ms), seen| {
             let keep = now_ms.saturating_sub(seen.listed_ms) < REMEMBER_MS;
             if !keep {
-                *since_ms = (*since_ms).max(Some(sent_at_ms.saturating_add(1)));
+                // A date in the future counts only up to the list that had it.
+                let sent_ms = (*sent_at_ms).min(seen.listed_ms);
+                *since_ms = (*since_ms).max(Some(sent_ms.saturating_add(1)));
             }
             keep
         });
-        // What is neither on the card nor owed one starts over when it comes back.
-        for (key, seen) in &mut self.seen {
-            if !seen.needs && !self.shown.iter().any(|(shown, _)| shown == key) {
-                seen.viewed_since = None;
-            }
-        }
-        if self.shown.is_empty() {
-            // It was in view and what it held is gone: the next one waits as after any card.
-            if self.card_viewed {
-                self.put_away(now_ms);
-            }
-        } else if !self.shown.iter().any(|(shown, _)| before.contains(shown)) {
+        if !self.shown.is_empty() && !self.shown.iter().any(|(shown, _)| before.contains(shown)) {
             self.card = self.card.wrapping_add(1);
-            self.card_since = None;
-            self.card_viewed = false;
         }
         joined
     }
 
-    /// A frame was drawn. The only thing that counts time in view, spends a question and takes
-    /// a card down by time.
-    pub fn drawn(&mut self, sight: Sight, now: Instant, now_ms: u64) {
+    /// Counts the time what the last frame built was on screen, which is up to now. The only
+    /// thing that adds time in view.
+    pub fn count(&mut self, now: Instant, now_ms: u64) {
         self.clock(now_ms);
-        let late = self
-            .due
-            .is_some_and(|due| now.saturating_duration_since(due) > LATE);
-        if late || sight == Sight::Nothing {
-            self.looked_away();
-        }
-        if sight == Sight::Nothing {
+        let Some(frame) = self.on_screen.take() else {
+            return;
+        };
+        if now.saturating_duration_since(frame.due) > LATE {
             return;
         }
-        let shown = &self.shown;
-        let mut due: Option<Instant> = None;
-        let mut need = |at: Instant| due = Some(due.map_or(at, |due| due.min(at)));
-        for (key, seen) in &mut self.seen {
-            let on_card = shown.iter().any(|(shown, _)| shown == key);
-            let in_sight = on_card || (sight == Sight::List && seen.needs);
-            if !in_sight || seen.watch == Watch::Done {
-                seen.viewed_since = None;
+        let time = now.saturating_duration_since(frame.drawn);
+        for key in &frame.unseen {
+            let Some(seen) = self.seen.get_mut(key) else {
                 continue;
-            }
-            let from = *seen.viewed_since.get_or_insert(now);
-            if now.saturating_duration_since(from) >= MIN_VIEW {
+            };
+            seen.viewed = seen.viewed.saturating_add(time);
+            if seen.viewed >= MIN_VIEW {
                 seen.watch = Watch::Done;
                 seen.needs = false;
-            } else {
-                need(from + MIN_VIEW);
+                // Seen in the list, it has no use for the card.
+                if frame.place == Place::List {
+                    self.shown.retain(|(shown, _)| shown != key);
+                }
             }
         }
-        if sight == Sight::List {
-            // The list shows what the card held.
-            let seen = &self.seen;
-            self.shown.retain(|(shown, _)| {
-                seen.get(shown)
-                    .is_some_and(|seen| seen.watch != Watch::Done)
-            });
-            self.card_since = None;
-            if self.shown.is_empty() {
-                self.card_viewed = false;
+        if frame.place == Place::Card {
+            self.card_time = self.card_time.saturating_add(time);
+            if self.card_time >= LINGER {
+                self.leave(now_ms);
             }
-        } else if !self.shown.is_empty() {
-            let since = *self.card_since.get_or_insert(now);
-            let viewed = now.saturating_duration_since(since);
-            self.card_viewed |= viewed >= MIN_VIEW;
-            if viewed >= LINGER {
-                self.put_away(now_ms);
-                return;
-            }
-            need(since + LINGER);
         }
-        self.due = due;
     }
 
-    /// The window is behind or off screen, or something covers it all: the time in view
-    /// starts over.
-    pub fn looked_away(&mut self) {
-        self.card_since = None;
-        self.due = None;
-        for seen in self.seen.values_mut() {
-            seen.viewed_since = None;
+    /// A frame built `asks` into `place`, with the window in front and on screen and nothing
+    /// over them.
+    pub fn built<'a>(
+        &mut self,
+        place: Place,
+        asks: impl IntoIterator<Item = &'a PendingAskSummary>,
+        now: Instant,
+    ) {
+        let card_left = (place == Place::Card).then(|| LINGER.saturating_sub(self.card_time));
+        let mut unseen = Vec::new();
+        let mut wait: Option<Duration> = None;
+        for ask in asks {
+            let key = key(ask);
+            let left = self.seen.get(&key).and_then(|seen| {
+                let counts = seen.watch != Watch::Done && (place == Place::Card || seen.needs);
+                counts.then(|| MIN_VIEW.saturating_sub(seen.viewed))
+            });
+            if left.is_some() {
+                unseen.push(key);
+            }
+            wait = [wait, left, card_left].into_iter().flatten().min();
         }
+        self.on_screen = wait.map(|wait| Frame {
+            drawn: now,
+            place,
+            unseen,
+            due: now + wait,
+        });
+    }
+
+    /// The window is off screen, which may draw nothing to say so: what the last frame built
+    /// counts for nothing.
+    pub fn looked_away(&mut self) {
+        self.on_screen = None;
+    }
+
+    /// The person acted on the card: what it holds is spent.
+    pub fn put_away(&mut self, now_ms: u64) {
+        for (key, _) in &self.shown {
+            if let Some(seen) = self.seen.get_mut(key) {
+                seen.watch = Watch::Done;
+                seen.needs = false;
+            }
+        }
+        self.leave(now_ms);
     }
 
     /// Takes the card down. Until a while has passed, what needs the person is gathered for
-    /// the next card; what was not in view long enough is still owed one.
-    pub fn put_away(&mut self, now_ms: u64) {
+    /// the next card.
+    fn leave(&mut self, now_ms: u64) {
         self.shown.clear();
-        self.card_viewed = false;
-        self.looked_away();
+        self.card_time = Duration::ZERO;
+        self.on_screen = None;
         self.left_ms = Some(now_ms);
     }
 
@@ -354,7 +362,7 @@ impl QuestionNotices {
     /// When a frame must be drawn for the time in view to be counted.
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        self.due
+        self.on_screen.as_ref().map(|frame| frame.due)
     }
 
     /// The questions of the notice that `asks` still lists, in its order, each with why.
@@ -393,6 +401,26 @@ mod tests {
             },
             created_at_ms: sent_at_ms,
         }
+    }
+
+    /// One frame: counts the one before, then builds the card or the list.
+    fn frame(
+        notices: &mut QuestionNotices,
+        place: Place,
+        asks: &[PendingAskSummary],
+        now: Instant,
+        now_ms: u64,
+    ) {
+        notices.count(now, now_ms);
+        let built: Vec<_> = match place {
+            Place::Card => notices
+                .shown(asks)
+                .into_iter()
+                .map(|(ask, _)| ask)
+                .collect(),
+            Place::List => asks.iter().collect(),
+        };
+        notices.built(place, built, now);
     }
 
     #[test]
@@ -437,24 +465,33 @@ mod tests {
         notices.peers_read(246);
         assert!(notices.observe(&asks, 247, closed));
 
-        // Nor by a time with no frames, or with the window away between two of them.
-        notices.drawn(Sight::Card, at(0), 248);
-        notices.drawn(Sight::Card, at(60_000), 249);
+        // Nor by a time with no frames, or with the window off screen between two of them.
+        frame(&mut notices, Place::Card, &asks, at(0), 250);
+        frame(&mut notices, Place::Card, &asks, at(60_000), 250);
         notices.looked_away();
-        notices.drawn(Sight::Card, at(62_000), 250);
+        frame(&mut notices, Place::Card, &asks, at(62_000), 250);
         assert!(!notices.observe(&asks, 251, working));
         assert!(notices.observe(&asks, 252, closed));
-        // Once in view long enough it is, and then the card that loses it starts the quiet.
-        notices.drawn(Sight::Card, at(70_000), 253);
-        notices.drawn(Sight::Card, at(72_000), 254);
-        assert!(!notices.observe(&asks, 255, working));
-        assert!(!notices.observe(&asks, 256, closed));
-        asks = vec![question("new", 200, true), question("old", 12, true)];
-        assert!(!notices.observe(&asks, 257, working));
+
+        // A disconnect empties the lists: nothing is built, so nothing is spent.
+        notices.looked_away();
+        frame(&mut notices, Place::Card, &asks, at(70_000), 252);
+        frame(&mut notices, Place::Card, &[], at(71_000), 252);
+        frame(&mut notices, Place::List, &[], at(90_000), 252);
+        notices.reconnected();
+        assert!(!notices.observe(&asks, 253, closed));
+        notices.peers_read(254);
+        assert!(notices.observe(&asks, 255, closed));
+
+        // The time in view adds up, and then the question is spent.
+        frame(&mut notices, Place::Card, &asks, at(100_000), 255);
+        frame(&mut notices, Place::Card, &asks, at(101_000), 255);
+        assert!(!notices.observe(&asks, 256, working));
+        assert!(!notices.observe(&asks, 257, closed));
 
         // The deadline needs no peer list, and a question from before raises on it too.
-        let next = 255 + QUIET_MS;
-        assert!(notices.observe(&asks, next, working));
+        asks = vec![question("new", 200, true), question("old", 12, true)];
+        assert!(notices.observe(&asks, 258, working));
         let shown: Vec<_> = notices
             .shown(&asks)
             .iter()
@@ -462,27 +499,49 @@ mod tests {
             .collect();
         assert_eq!(shown, [("old".to_owned(), Why::NoAnswer)]);
 
-        // A card whose questions are all replaced in one list is another card.
+        // Acting on the card spends what it holds, however short it was in view.
+        notices.put_away(300);
+        let next = 300 + QUIET_MS;
+        asks.push(question("first", next, true));
+        assert!(!notices.observe(&asks, next - 1, working));
+        assert!(notices.observe(&asks, next, working));
+        assert_eq!(notices.shown(&asks).len(), 1);
+
+        // Questions replaced one after another share one time, and one that joins just
+        // before it is up is owed the next card.
+        frame(&mut notices, Place::Card, &asks, at(200_000), next + 3);
+        frame(&mut notices, Place::Card, &asks, at(202_000), next + 3);
         let card = notices.card();
-        asks = vec![question("other", next, true)];
+        asks = vec![question("second", next, true)];
         assert!(notices.observe(&asks, next + 1, working));
         assert_ne!(notices.card(), card);
-
-        // One that joins just before the card leaves is owed the next one.
-        notices.drawn(Sight::Card, at(100_000), next + 2);
-        notices.drawn(Sight::Card, at(102_000), next + 3);
-        asks.push(question("joins", next + 3, true));
-        assert!(notices.observe(&asks, next + 4, working));
-        notices.drawn(Sight::Card, at(109_900), next + 5);
-        notices.drawn(Sight::Card, at(110_000), next + 6);
+        frame(&mut notices, Place::Card, &asks, at(205_000), next + 3);
+        frame(&mut notices, Place::Card, &asks, at(207_000), next + 3);
+        asks.push(question("joins", next + 2, true));
+        assert!(notices.observe(&asks, next + 2, working));
+        frame(&mut notices, Place::Card, &asks, at(209_900), next + 3);
+        frame(&mut notices, Place::Card, &asks, at(210_000), next + 3);
         assert!(notices.is_empty());
-        assert!(!notices.observe(&asks, next + 6 + QUIET_MS - 1, working));
-        assert!(notices.observe(&asks, next + 6 + QUIET_MS, working));
+        assert!(!notices.observe(&asks, next + 3 + QUIET_MS - 1, working));
+        assert!(notices.observe(&asks, next + 3 + QUIET_MS, working));
         assert_eq!(notices.shown(&asks).len(), 1);
-        // The list of pending asks takes as long to spend it.
-        notices.drawn(Sight::List, at(200_000), next + 7 + QUIET_MS);
+
+        // The list of pending asks spends it too, and takes it off the card.
+        frame(
+            &mut notices,
+            Place::List,
+            &asks,
+            at(300_000),
+            next + 3 + QUIET_MS,
+        );
         assert!(!notices.is_empty());
-        notices.drawn(Sight::List, at(202_000), next + 8 + QUIET_MS);
+        frame(
+            &mut notices,
+            Place::List,
+            &asks,
+            at(302_000),
+            next + 3 + QUIET_MS,
+        );
         assert!(notices.is_empty());
     }
 }

@@ -15,7 +15,7 @@ use crate::chrome::mthop_notice::{
 };
 use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
-use crate::mthop_notice::{Asked, QuestionNotices, Sight, Why};
+use crate::mthop_notice::{Asked, Place, QuestionNotices, Why};
 
 /// Keeps the card under the Agent View's own header buttons.
 const AGENT_VIEW_HEADER_PX: f32 = 48.0;
@@ -61,35 +61,34 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Stops the time in view when the window is behind or off screen, which may draw nothing
+    /// Ends the time in view when the window is behind or off screen, which may draw nothing
     /// to say so.
     pub(super) fn unsee_mthop_notice(&mut self, window: &Window) {
-        if !(window.is_window_active() && window.is_visible()) {
-            self.mthop_notice.questions.looked_away();
+        if !in_front(window) {
+            self.count_mthop_view(window);
             self.mthop_notice.wake = None;
         }
     }
 
-    /// For each frame, and only there: counts the time in view, and keeps the card's corner
-    /// off the line the cursor is on and off the find bar.
+    /// Only a frame built in front is left to count: on screen, it was there until now.
+    fn count_mthop_view(&mut self, window: &Window) {
+        if window.is_visible() {
+            let questions = &mut self.mthop_notice.questions;
+            questions.count(Instant::now(), unix_now_ms());
+        } else {
+            self.mthop_notice.questions.looked_away();
+        }
+    }
+
+    /// For each frame, and only there, before the card is built: counts the time in view, and
+    /// keeps the card's corner off the line the cursor is on and off the find bar.
     pub(super) fn place_mthop_notice(
         &mut self,
         theme: &TermothTheme,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let sight = if !(window.is_window_active() && window.is_visible()) {
-            Sight::Nothing
-        } else if self.control_plane.asks_hub.open {
-            Sight::List
-        } else if !self.has_overlay() {
-            Sight::Card
-        } else {
-            Sight::Nothing
-        };
-        let now = Instant::now();
-        self.mthop_notice.questions.drawn(sight, now, unix_now_ms());
-        self.wake_for_mthop_notice(now, cx);
+        self.count_mthop_view(window);
         if self.mthop_notice.questions.is_empty() {
             self.mthop_notice.corner = None;
             return;
@@ -117,14 +116,25 @@ impl WorkspaceView {
         });
     }
 
-    /// One frame at the time due, so that nothing is drawn in between.
-    fn wake_for_mthop_notice(&mut self, now: Instant, cx: &mut Context<Self>) {
+    /// For the frame that builds the rows of Pending Asks.
+    pub(super) fn see_mthop_rows(&mut self, window: &Window) {
+        // The confirmation over the list covers its rows.
+        if in_front(window) && self.dismiss_dialog().is_none() {
+            let asks = &self.control_plane.pending_asks;
+            let questions = &mut self.mthop_notice.questions;
+            questions.built(Place::List, asks, Instant::now());
+        }
+    }
+
+    /// After all that reports what it built: one frame at the time due, so that nothing is
+    /// drawn in between.
+    pub(super) fn wake_for_mthop_notice(&mut self, cx: &mut Context<Self>) {
         let due = self.mthop_notice.questions.due();
         if self.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
             return;
         }
         self.mthop_notice.wake = due.map(|due| {
-            let wait = due.saturating_duration_since(now);
+            let wait = due.saturating_duration_since(Instant::now());
             let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |view, cx| {
@@ -245,7 +255,7 @@ impl WorkspaceView {
 
     /// The card, in the corner chosen by [`Self::place_mthop_notice`].
     pub(super) fn render_mthop_notice(
-        &self,
+        &mut self,
         theme: &TermothTheme,
         window: &Window,
         view: WeakEntity<Self>,
@@ -280,6 +290,11 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
+        if in_front(window) && !self.has_overlay() {
+            let asks = shown.iter().map(|(ask, _)| *ask);
+            let questions = &mut self.mthop_notice.questions;
+            questions.built(Place::Card, asks, Instant::now());
+        }
         Some(render_mthop_notice(
             theme,
             MthopNoticeModel {
@@ -302,6 +317,11 @@ impl WorkspaceView {
             &close,
         ))
     }
+}
+
+/// Whether the person can be looking at this window.
+fn in_front(window: &Window) -> bool {
+    window.is_window_active() && window.is_visible()
 }
 
 /// The card's left edge and width.
