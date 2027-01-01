@@ -17,9 +17,9 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MthopBusState, MthopPeerSummary, PaneId, PanePidInfo,
-    PaneStatusUpdate, PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize,
-    TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MthopBusState, MthopForgetRequest,
+    MthopForgetResult, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -66,6 +66,22 @@ const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
 const WAIT_UNUSABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// The daemon runs programs to forget sessions, which can take most of a minute.
+const FORGET_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How a request to forget sessions ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MthopForgetReply {
+    /// One result per session.
+    Answered(Vec<MthopForgetResult>),
+    /// The daemon is too old.
+    Unsupported,
+    TooManySessions,
+    TooManyPending,
+    NoAnswer,
+    /// A sanitised reason.
+    Failed(String),
+}
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for a daemon that acknowledged `Shutdown` to stop listening.
 /// Above the daemon's own shutdown limits: connection drain, pane close and store close.
@@ -390,10 +406,13 @@ pub enum DaemonUiEvent {
         peers: Vec<MthopPeerSummary>,
         /// By index of `peers`; empty from a daemon too old to place them.
         places: Vec<PeerPlace>,
+        can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
         connection_generation: u64,
     },
+    /// The answer to [`DaemonBridge::forget_mthop_sessions`].
+    MthopForgetFinished { reply: MthopForgetReply },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
     TimelineSnapshot {
         pane_id: Option<PaneId>,
@@ -557,6 +576,10 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("count", &asks.len())
                 .field("snapshot_seq", snapshot_seq)
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::MthopForgetFinished { reply } => f
+                .debug_struct("MthopForgetFinished")
+                .field("reply", reply)
                 .finish(),
             Self::MthopPeersSnapshot {
                 peers,
@@ -1942,6 +1965,37 @@ impl DaemonBridge {
             .request(ControlPlaneRefreshMask::PEERS_ONLY);
     }
 
+    /// Asks the daemon to forget closed sessions and reports one
+    /// [`DaemonUiEvent::MthopForgetFinished`]. `false` when no daemon is connected.
+    #[must_use]
+    pub fn forget_mthop_sessions(&self, sessions: Vec<MthopForgetRequest>) -> bool {
+        let Some((client, _)) = self.unaddressed_client() else {
+            return false;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let request = client.forget_mthop_sessions(sessions);
+            let reply =
+                match tokio::time::timeout(FORGET_TIMEOUT, request).await {
+                    Ok(Ok(Some(results))) => MthopForgetReply::Answered(results),
+                    Ok(Ok(None)) => MthopForgetReply::Unsupported,
+                    Ok(Err(DaemonError::Remote { code, message })) => match code.as_str() {
+                        "too_many_sessions" => MthopForgetReply::TooManySessions,
+                        "too_many_pending_forgets" => MthopForgetReply::TooManyPending,
+                        _ => MthopForgetReply::Failed(sanitize_ipc_error_message(
+                            &DaemonError::Remote { code, message },
+                        )),
+                    },
+                    Ok(Err(err)) => MthopForgetReply::Failed(sanitize_ipc_error_message(&err)),
+                    Err(_) => MthopForgetReply::NoAnswer,
+                };
+            let _ = event_tx
+                .send(DaemonUiEvent::MthopForgetFinished { reply })
+                .await;
+        });
+        true
+    }
+
     /// Triggers a coalesced refresh of both `mthop` peers and pending asks.
     pub fn list_mthop_peers_and_asks(&self) {
         self.control_plane_refresh
@@ -2465,11 +2519,13 @@ async fn fetch_and_emit_asks(
 /// The peers with their places, or the peers alone from a daemon too old to place them.
 async fn read_peers(
     client: &DaemonClient,
-) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>), DaemonError> {
+) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>, bool), DaemonError> {
     let Some(located) = client.list_mthop_peer_locations().await? else {
-        return Ok((client.list_mthop_peers().await?, Vec::new()));
+        return Ok((client.list_mthop_peers().await?, Vec::new(), false));
     };
-    Ok(located
+    // The daemon runs on this machine, and it cannot run `mthop` on Windows.
+    let can_forget = !cfg!(windows) && client.ping().await?.1 >= MTHOP_FORGET_MIN_MINOR;
+    let (peers, places) = located
         .into_iter()
         .map(|located| {
             let place = PeerPlace {
@@ -2478,7 +2534,8 @@ async fn read_peers(
             };
             (located.peer, place)
         })
-        .unzip())
+        .unzip();
+    Ok((peers, places, can_forget))
 }
 
 async fn fetch_and_emit_peers(
@@ -2491,7 +2548,7 @@ async fn fetch_and_emit_peers(
         return true;
     }
     match run_rpc(read_peers(client)).await {
-        Ok((peers, places)) => {
+        Ok((peers, places, can_forget)) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
                     .await
@@ -2504,6 +2561,7 @@ async fn fetch_and_emit_peers(
                 .send(DaemonUiEvent::MthopPeersSnapshot {
                     peers,
                     places,
+                    can_forget,
                     bus,
                     connection_generation,
                 })

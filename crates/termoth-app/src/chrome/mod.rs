@@ -12,6 +12,7 @@ pub mod hook_inspector;
 pub mod monitor_modal;
 pub mod palette;
 pub mod panel_resize;
+pub mod peer_actions;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;

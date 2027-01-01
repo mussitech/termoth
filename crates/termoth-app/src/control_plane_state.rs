@@ -319,6 +319,8 @@ pub struct ControlPlaneState {
     pub mthop_peers: Vec<MthopPeerSummary>,
     /// Key and location of each of [`Self::mthop_peers`], by index; empty from an older daemon.
     pub mthop_places: Vec<PeerPlace>,
+    /// Whether the daemon of the last snapshot can forget closed sessions.
+    pub mthop_can_forget: bool,
     /// Why [`Self::mthop_peers`] is empty, when the daemon says.
     pub mthop_bus: Option<MthopBusState>,
     pub timeline: Vec<TimelineEventSummary>,
@@ -954,6 +956,7 @@ impl ControlPlaneState {
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
         self.mthop_places.clear();
+        self.mthop_can_forget = false;
         self.mthop_bus = None;
         self.timeline.clear();
         self.hook_events.clear();

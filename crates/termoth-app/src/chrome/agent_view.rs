@@ -21,6 +21,7 @@ use crate::chrome::asks_hub::{
 };
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
+use crate::chrome::peer_actions::ForgetPlan;
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
     UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
@@ -450,8 +451,12 @@ pub struct AgentViewModel {
     pub offline_expanded: bool,
     /// The peer the arrow keys are on.
     pub peer_cursor: Option<u64>,
-    /// The last click found its pane closed.
-    pub peer_pane_closed: bool,
+    /// Whether closed sessions can be forgotten.
+    pub can_forget: bool,
+    /// The request to forget that is running.
+    pub forgetting: Option<ForgetPlan>,
+    /// How the last action on a peer ended, one line each.
+    pub peer_report: Vec<SharedString>,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub timeline_filter_pane: Option<PaneId>,
     pub timeline_filter_label: Option<SharedString>,
@@ -528,6 +533,9 @@ pub struct AgentViewActions {
     pub on_focus_peer_filter: UiAction,
     pub on_toggle_offline_peers: UiAction,
     pub on_open_peer: UiCallback<PaneId>,
+    /// Opens the confirmation for the closed sessions with these keys.
+    pub on_ask_forget: UiCallback<Vec<u64>>,
+    pub on_dismiss_peer_report: UiAction,
 }
 
 impl fmt::Debug for AgentViewActions {
@@ -1241,7 +1249,11 @@ fn render_roster_sections(
                                 .text_size(px(9.5))
                                 .line_height(px(12.0))
                                 .text_color(theme.colors.apagado)
-                                .child("v5 · read-only"),
+                                .child(if model.can_forget {
+                                    "v5"
+                                } else {
+                                    "v5 · read-only"
+                                }),
                         ),
                 )
                 .child(
@@ -1254,17 +1266,18 @@ fn render_roster_sections(
                 ),
         );
 
-    if model.peer_pane_closed {
-        peers_section = peers_section.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .font(cap_font.clone())
-                .text_size(cap_size)
-                .line_height(cap_lh)
-                .text_color(theme.colors.texto)
-                .child("That pane has closed. Refreshing the list."),
-        );
+    let mut report: Vec<SharedString> = model
+        .forgetting
+        .iter()
+        .map(|plan| SharedString::from(plan.progress()))
+        .collect();
+    report.extend(model.peer_report.iter().cloned());
+    if !report.is_empty() {
+        let dismiss = model
+            .forgetting
+            .is_none()
+            .then(|| Rc::clone(&actions.on_dismiss_peer_report));
+        peers_section = peers_section.child(render_peer_report(theme, report, dismiss));
     }
 
     if model.peers.is_empty() {
@@ -1397,6 +1410,24 @@ fn render_peer_groups(
         }
         section = section.child(header);
         if expanded {
+            let closed: Vec<u64> = groups
+                .offline
+                .iter()
+                .filter(|peer| peer.link == PeerLink::Closed)
+                .map(|peer| peer.key)
+                .collect();
+            if model.can_forget && !closed.is_empty() {
+                let label = format!("Forget {} closed…", closed.len());
+                let enabled = model.forgetting.is_none();
+                section =
+                    section.child(div().flex().flex_row().justify_end().child(forget_button(
+                        theme,
+                        "agent-view-forget-all".into(),
+                        label.into(),
+                        enabled.then_some(closed),
+                        actions,
+                    )));
+            }
             for (index, peer) in groups.offline.iter().enumerate() {
                 section = section.child(render_peer_row(
                     theme,
@@ -1679,7 +1710,7 @@ fn render_peer_row(
             chrome_hairline(theme)
         })
         .child(line)
-        .children(render_peer_place(theme, peer));
+        .children(render_peer_place(theme, peer, model, actions));
 
     if let PeerLink::InPane { pane_id, .. } = peer.link {
         let on_open = Rc::clone(&actions.on_open_peer);
@@ -1704,7 +1735,12 @@ fn render_peer_row(
 
 /// The second line of a row: where a click goes, or why it goes nowhere. Every row of a daemon
 /// that places peers has it, so a refresh does not change row heights.
-fn render_peer_place(theme: &TermothTheme, peer: &AgentPeerItem) -> Option<Div> {
+fn render_peer_place(
+    theme: &TermothTheme,
+    peer: &AgentPeerItem,
+    model: &AgentViewModel,
+    actions: &AgentViewActions,
+) -> Option<Div> {
     let (cap_font, _, _) = caption_font(theme);
     let (text, color) = match &peer.link {
         PeerLink::Unknown => return None,
@@ -1716,18 +1752,136 @@ fn render_peer_place(theme: &TermothTheme, peer: &AgentPeerItem) -> Option<Div> 
         PeerLink::Outside => ("Outside Termoth".into(), theme.colors.apagado),
         PeerLink::Closed => ("Closed".into(), theme.colors.apagado),
     };
+    let forget = (model.can_forget && peer.link == PeerLink::Closed).then(|| {
+        let in_flight = model
+            .forgetting
+            .as_ref()
+            .is_some_and(|plan| plan.includes(peer.key));
+        let label = if in_flight {
+            "Forgetting…"
+        } else {
+            "Forget…"
+        };
+        forget_button(
+            theme,
+            SharedString::from(format!("agent-view-forget-{}", peer.key)),
+            label.into(),
+            model.forgetting.is_none().then(|| vec![peer.key]),
+            actions,
+        )
+    });
     Some(
         div()
             .w_full()
             .h(px(18.0))
             .pl(px(13.0))
-            .truncate()
-            .font(cap_font)
-            .text_size(px(10.5))
-            .line_height(px(18.0))
-            .text_color(color)
-            .child(text),
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font(cap_font)
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .text_color(color)
+                    .child(text),
+            )
+            .children(forget),
     )
+}
+
+/// Disabled, and dimmed, without `keys`.
+fn forget_button(
+    theme: &TermothTheme,
+    id: SharedString,
+    label: SharedString,
+    keys: Option<Vec<u64>>,
+    actions: &AgentViewActions,
+) -> Stateful<Div> {
+    let (cap_font, _, _) = caption_font(theme);
+    let button = div()
+        .id(id)
+        .h(px(18.0))
+        .px(px(6.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .rounded(px(4.0))
+        .bg(theme.colors.carvao)
+        .border_1()
+        .border_color(overlay_hairline(theme))
+        .font(cap_font)
+        .text_size(px(10.5))
+        .line_height(px(13.0))
+        .child(label);
+    let Some(keys) = keys else {
+        return button.text_color(theme.colors.apagado);
+    };
+    let on_ask = Rc::clone(&actions.on_ask_forget);
+    let on_blur = Rc::clone(&actions.on_blur_composer);
+    let hover_bg = theme.colors.papel.alpha(0.10);
+    let hover_fg = theme.colors.papel;
+    button
+        .text_color(theme.colors.texto)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_blur(window, cx);
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_ask(keys.clone(), window, cx);
+        })
+}
+
+/// Lines that wrap, so no answer is cut. Without `dismiss` the request is still running.
+fn render_peer_report(
+    theme: &TermothTheme,
+    lines: Vec<SharedString>,
+    dismiss: Option<UiAction>,
+) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let hover_fg = theme.colors.papel;
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .rounded(px(6.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(overlay_hairline(theme))
+        .font(cap_font)
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        .text_color(theme.colors.texto)
+        .children(lines.into_iter().map(|line| div().w_full().child(line)))
+        .children(dismiss.map(|dismiss| {
+            div()
+                .id("agent-view-peer-report-dismiss")
+                .flex()
+                .justify_end()
+                .text_color(theme.colors.apagado)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    dismiss(window, cx);
+                })
+                .child("Dismiss")
+        }))
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
@@ -3166,7 +3320,9 @@ mod tests {
             peer_filter_focused: false,
             offline_expanded: false,
             peer_cursor: None,
-            peer_pane_closed: false,
+            can_forget: true,
+            forgetting: None,
+            peer_report: vec![SharedString::from(format!("report-{canary}"))],
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
             timeline_filter_label: Some(SharedString::from(format!("filter-{canary}"))),

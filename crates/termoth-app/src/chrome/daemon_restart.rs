@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_ui::TermothTheme;
 
@@ -35,10 +35,39 @@ pub fn render_daemon_restart(
     dialog: DaemonRestartDialog,
     actions: &DaemonRestartActions,
 ) -> AnyElement {
+    let text = ConfirmationText {
+        id: "daemon-restart",
+        title: "Restart the daemon?".into(),
+        body: "Every open terminal and tab closes, in all windows, and whatever runs in them \
+               ends. Pending approvals are cancelled. Workspaces are kept."
+            .into(),
+        confirm: "Restart daemon".into(),
+    };
+    render_confirmation(theme, text, dialog.restart_focused, actions)
+}
+
+/// What a destructive confirmation says. `id` keeps its elements apart from other dialogs.
+#[derive(Debug)]
+pub struct ConfirmationText {
+    pub id: &'static str,
+    pub title: SharedString,
+    pub body: SharedString,
+    pub confirm: SharedString,
+}
+
+/// The app's confirmation of a destructive action: a scrim, Cancel and the action in red.
+#[must_use]
+pub fn render_confirmation(
+    theme: &TermothTheme,
+    text: ConfirmationText,
+    confirm_focused: bool,
+    actions: &DaemonRestartActions,
+) -> AnyElement {
+    let id = text.id;
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
 
-    let button = |id: &'static str, label: &'static str, focused: bool, action: &UiAction| {
+    let button = |id: SharedString, label: SharedString, focused: bool, action: &UiAction| {
         let action = Rc::clone(action);
         let hover_bg = theme.colors.linha.alpha(0.45);
         div()
@@ -86,7 +115,7 @@ pub fn render_daemon_restart(
                 .text_size(label_size)
                 .line_height(label_lh)
                 .text_color(theme.colors.papel)
-                .child("Restart the daemon?"),
+                .child(text.title),
         )
         .child(
             div()
@@ -94,10 +123,7 @@ pub fn render_daemon_restart(
                 .text_size(body_size)
                 .line_height(body_lh)
                 .text_color(theme.colors.texto)
-                .child(
-                    "Every open terminal and tab closes, in all windows, and whatever runs in \
-                     them ends. Pending approvals are cancelled. Workspaces are kept.",
-                ),
+                .child(text.body),
         )
         .child(
             div()
@@ -108,18 +134,18 @@ pub fn render_daemon_restart(
                 .gap(theme.geometry.spacing_sm)
                 .child(
                     button(
-                        "daemon-restart-cancel",
-                        "Cancel",
-                        !dialog.restart_focused,
+                        format!("{id}-cancel").into(),
+                        "Cancel".into(),
+                        !confirm_focused,
                         &actions.on_cancel,
                     )
                     .text_color(theme.colors.papel),
                 )
                 .child(
                     button(
-                        "daemon-restart-confirm",
-                        "Restart daemon",
-                        dialog.restart_focused,
+                        format!("{id}-confirm").into(),
+                        text.confirm,
+                        confirm_focused,
                         &actions.on_confirm,
                     )
                     .text_color(theme.colors.erro),
@@ -130,7 +156,7 @@ pub fn render_daemon_restart(
         card.into_any_element()
     } else {
         card.with_animation(
-            "daemon-restart-enter",
+            SharedString::from(format!("{id}-enter")),
             Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
             |el, raw_t| {
                 let t = if raw_t.is_finite() {
@@ -146,7 +172,7 @@ pub fn render_daemon_restart(
 
     let on_cancel = Rc::clone(&actions.on_cancel);
     div()
-        .id("daemon-restart-scrim")
+        .id(SharedString::from(format!("{id}-scrim")))
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
