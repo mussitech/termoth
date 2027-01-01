@@ -1,4 +1,11 @@
 #![forbid(unsafe_code)]
+// Release builds on Windows are GUI-subsystem, so opening the app opens no console window; debug
+// builds keep it. Redirected or piped stdout and stderr still receive output. A release build run
+// directly from a terminal returns the prompt at once and prints nothing there.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 use std::process::ExitCode;
 

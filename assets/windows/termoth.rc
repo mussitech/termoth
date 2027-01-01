@@ -4,6 +4,7 @@
 #define VS_VERSION_INFO 1
 #endif
 
+// GPUI loads the window and taskbar icon from resource id 1.
 #define IDI_ICON1 1
 
 IDI_ICON1 ICON "../icons/termoth.ico"
