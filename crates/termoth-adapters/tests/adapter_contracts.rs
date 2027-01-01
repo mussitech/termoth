@@ -1671,17 +1671,92 @@ path = 'docs\..\outside.md'
             ),
         )?;
     }
-    let scan = scan_packs(&packs_dir, &[ws], &[], 1, &redactor);
+    let scan = scan_packs(&packs_dir, std::slice::from_ref(&ws), &[], 1, &redactor);
     for prefix in ["[pack a] ", "[pack b] "] {
-        let shown = scan.asks.iter().filter(|ask| ask.title.starts_with(prefix));
+        let shown = scan
+            .asks
+            .iter()
+            .filter(|ask| ask.summary.title.starts_with(prefix));
         assert_eq!(shown.count(), MAX_PACK_ASKS_PER_PACK);
     }
-    assert_eq!(scan.asks[0].title, "Workflow packs: 2 more not shown");
+    assert_eq!(
+        scan.asks[0].summary.title,
+        "Workflow packs: 2 more not shown"
+    );
     assert!(
         scan.packs
             .iter()
             .all(|pack| pack.detail == "asks not shown: 1")
     );
+
+    // A busy first root starves no other root, and full packs starve no later pack.
+    let busy = tmp.path().join("busy-ws");
+    let quiet = tmp.path().join("quiet-ws");
+    fs::create_dir_all(&busy)?;
+    fs::create_dir_all(&quiet)?;
+    // Almost a whole pack's share of bytes, and more asks than a pack may show.
+    let huge = format!("- Busy huge\n{}", " ".repeat(MAX_MARKDOWN_BYTES - 16));
+    fs::write(busy.join("shared.md"), huge)?;
+    let many = |root: &str| -> String {
+        (0..=MAX_PACK_ASKS_PER_PACK)
+            .map(|index| format!("- {root} {index}\n"))
+            .collect()
+    };
+    fs::write(busy.join("small.md"), many("Busy"))?;
+    fs::write(quiet.join("shared.md"), many("Quiet"))?;
+    let ids = ["a", "b", "c", "d", "e"];
+    for id in ids {
+        fs::write(
+            packs_dir.join(format!("{id}.toml")),
+            format!(
+                "[pack]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\n\
+                 [[watch_files]]\nkind = \"decisions\"\npath = \"shared.md\"\n\
+                 [[watch_files]]\nkind = \"decisions\"\npath = \"small.md\"\n"
+            ),
+        )?;
+    }
+    let scan = scan_packs(&packs_dir, &[busy, quiet], &[], 1, &redactor);
+    let has = |title: String| scan.asks.iter().any(|ask| ask.summary.title == title);
+    for id in ids {
+        assert!(has(format!("[pack {id}] Quiet 0")));
+        assert!(has(format!("[pack {id}] Busy 0")));
+        // The huge file no longer fits after the other root's, and is counted.
+        assert!(has(format!(
+            "Workflow packs: {id} has 1 watched files not read"
+        )));
+    }
+    assert!(
+        scan.asks
+            .iter()
+            .any(|ask| ask.summary.title.starts_with("Workflow packs: at least "))
+    );
+
+    // Spellings that differ only in case are one file or two, as the disk says.
+    let (packs_dir, ws) = (tmp.path().join("case-packs"), tmp.path().join("case-ws"));
+    fs::create_dir_all(&packs_dir)?;
+    fs::create_dir_all(ws.join("docs"))?;
+    fs::write(ws.join("PENDING-DECISIONS.md"), "- Upper question\n")?;
+    fs::write(ws.join("docs").join("A.md"), "- Same question\n")?;
+    fs::write(ws.join("docs").join("a.md"), "- Same question\n")?;
+    fs::write(
+        packs_dir.join("case.toml"),
+        "[pack]\nid = \"case\"\nname = \"Case\"\nversion = \"1\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"PENDING-DECISIONS.md\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"docs/A.md\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"docs/a.md\"\n",
+    )?;
+    let builtin = "pending-decisions.md";
+    let builtin_reads_it = ws.join(builtin).exists();
+    let docs_files = fs::read_dir(ws.join("docs"))?.count();
+    let scan = scan_packs(&packs_dir, &[ws], &[builtin], 1, &redactor);
+    let listed = |question: &str| {
+        scan.asks
+            .iter()
+            .filter(|ask| ask.summary.title.ends_with(question))
+            .count()
+    };
+    assert_eq!(listed("Upper question"), usize::from(!builtin_reads_it));
+    assert_eq!(listed("Same question"), docs_files);
 
     let empty_cmd_toml = r#"
 [pack]
@@ -1779,7 +1854,16 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
 
     let scan = scan_packs(&packs, &[root], &[], 1, &Redactor::new()?);
 
-    assert!(scan.asks.is_empty(), "escaped the root: {:?}", scan.asks);
+    // Only notices, which come from no root.
+    assert!(
+        scan.asks.iter().all(|ask| ask.root.is_none()),
+        "escaped the root: {:?}",
+        scan.asks
+    );
+    for id in ["a", "b", "c"] {
+        let title = format!("Workflow packs: {id} has 1 watched files not read");
+        assert!(scan.asks.iter().any(|ask| ask.summary.title == title));
+    }
     assert_eq!(scan.packs.len(), 3);
     assert!(
         scan.packs

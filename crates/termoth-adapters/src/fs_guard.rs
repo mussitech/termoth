@@ -193,7 +193,7 @@ pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UnixFileIdentity {
     pub(crate) dev: u64,
     pub(crate) ino: u64,
@@ -206,6 +206,28 @@ pub(crate) fn unix_file_identity(meta: &Metadata) -> UnixFileIdentity {
     UnixFileIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+    }
+}
+
+/// Names one file however its path is spelled: a case-insensitive disk opens `A.md` and `a.md`
+/// as the same file, a case-sensitive one does not.
+#[cfg(unix)]
+pub(crate) type FileKey = UnixFileIdentity;
+
+/// The resolved path, which Windows returns in the casing stored on disk.
+#[cfg(not(unix))]
+pub(crate) type FileKey = PathBuf;
+
+fn file_key(path: &Path, meta: &Metadata) -> Result<FileKey, AdapterError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(unix_file_identity(meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(fs::canonicalize(path)?)
     }
 }
 
@@ -279,6 +301,13 @@ pub(crate) fn read_bounded_utf8_file(
     read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)
 }
 
+/// The identity of `path`, only if [`read_bounded_utf8_file`] can read it.
+pub(crate) fn readable_file_key(path: &Path, max_bytes: usize) -> Result<FileKey, AdapterError> {
+    let (file, open_meta) = open_verified_regular_file(path)?;
+    read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)?;
+    file_key(path, &open_meta)
+}
+
 fn read_open_utf8_file(
     file: File,
     open_meta: &Metadata,
@@ -328,6 +357,16 @@ fn checked_path_under(root: &Path, relative: &Path) -> Result<PathBuf, AdapterEr
         }
     }
     Ok(path)
+}
+
+/// Identity and size of the regular file at `relative` under `root`, without opening it.
+pub(crate) fn stat_file_under(
+    root: &Path,
+    relative: &Path,
+) -> Result<(FileKey, u64), AdapterError> {
+    let path = checked_path_under(root, relative)?;
+    let meta = validate_regular_file_not_symlink(&path)?;
+    Ok((file_key(&path, &meta)?, meta.len()))
 }
 
 /// [`read_bounded_utf8_file`] for a path that must stay under `root`, checked at read time.

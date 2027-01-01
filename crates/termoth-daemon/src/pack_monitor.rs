@@ -5,7 +5,8 @@
 //!
 //! - a result is shown for at most [`PACK_STALE_AFTER`] after its scan finished;
 //! - a scan that has not returned after that long is reported as stuck. It is never replaced, so
-//!   it costs one thread, and it does not hold up shutdown.
+//!   it costs one thread, and it does not hold up shutdown;
+//! - a scan that panicked or never started is reported as failed until one succeeds.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,12 +24,14 @@ pub(crate) enum PackView {
     /// No recent result yet; one is on its way.
     Pending,
     Stuck,
+    Failed,
 }
 
 #[derive(Default)]
 struct State {
     last: Option<Finished>,
     running_since: Option<Instant>,
+    failed: bool,
 }
 
 struct Finished {
@@ -44,6 +47,23 @@ pub(crate) struct PackMonitor {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held by the scan thread. Dropping it ends the run, also when the scan panicked.
+struct Running {
+    state: Arc<Mutex<State>>,
+    finished: Option<Finished>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        state.running_since = None;
+        state.failed = self.finished.is_none();
+        if let Some(finished) = self.finished.take() {
+            state.last = Some(finished);
+        }
+    }
 }
 
 impl PackMonitor {
@@ -62,6 +82,7 @@ impl PackMonitor {
                 PackView::Ready(Arc::clone(&last.scan))
             }
             (_, Some(since)) if since.elapsed() >= stale_after => PackView::Stuck,
+            _ if state.failed => PackView::Failed,
             _ => PackView::Pending,
         };
         let due = state.running_since.is_none()
@@ -69,33 +90,49 @@ impl PackMonitor {
                 .last
                 .as_ref()
                 .is_none_or(|last| last.roots != roots || last.finished_at.elapsed() >= interval);
-        if due {
-            let shared = Arc::clone(&self.state);
-            let spawned = thread::Builder::new()
-                .name("termoth-pack-scan".to_owned())
-                .spawn(move || {
-                    let scan = Arc::new(scan(&roots));
-                    let mut state = lock(&shared);
-                    state.running_since = None;
-                    // Warned when the count changes, not on every scan.
-                    let invalid = invalid_count(&scan);
-                    let before = state.last.as_ref().map(|last| invalid_count(&last.scan));
-                    if invalid > 0 && before != Some(invalid) {
-                        tracing::warn!(invalid, "some workflow pack files are invalid");
-                    }
-                    state.last = Some(Finished {
-                        roots,
-                        scan,
-                        finished_at: Instant::now(),
-                    });
-                });
-            // The thread cannot clear the mark before this lock is released.
-            match spawned {
-                Ok(_) => state.running_since = Some(Instant::now()),
-                Err(err) => tracing::warn!(error = %err, "could not start a workflow pack scan"),
-            }
+        if !due {
+            return view;
         }
-        view
+        state.running_since = Some(Instant::now());
+        drop(state);
+
+        let shared = Arc::clone(&self.state);
+        let spawned = thread::Builder::new()
+            .name("termoth-pack-scan".to_owned())
+            .spawn(move || {
+                let mut running = Running {
+                    state: shared,
+                    finished: None,
+                };
+                let scan = Arc::new(scan(&roots));
+                // Warned when the count changes, not on every scan.
+                let invalid = invalid_count(&scan);
+                let before = lock(&running.state)
+                    .last
+                    .as_ref()
+                    .map(|last| invalid_count(&last.scan));
+                if invalid > 0 && before != Some(invalid) {
+                    tracing::warn!(invalid, "some workflow pack files are invalid");
+                }
+                running.finished = Some(Finished {
+                    roots,
+                    scan,
+                    finished_at: Instant::now(),
+                });
+            });
+        let Err(err) = spawned else {
+            return view;
+        };
+        {
+            let mut state = lock(&self.state);
+            state.running_since = None;
+            state.failed = true;
+        }
+        tracing::warn!(error = %err, "could not start a workflow pack scan");
+        match view {
+            PackView::Pending => PackView::Failed,
+            other => other,
+        }
     }
 }
 

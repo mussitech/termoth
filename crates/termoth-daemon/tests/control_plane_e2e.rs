@@ -1777,8 +1777,13 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
     let client = DaemonClient::connect(&endpoint).await?;
 
     // Packs are scanned in the background, so a change shows up a poll or so later.
-    let asks = poll_asks(&client, |asks| !asks.is_empty()).await?;
-    assert_eq!(asks.len(), 1, "expected one pack ask: {asks:?}");
+    let raised =
+        |asks: &[PendingAskSummary]| asks.iter().any(|ask| ask.title.starts_with("[pack "));
+    let cleared = |asks: &[PendingAskSummary]| !raised(asks);
+    let mut asks = poll_asks(&client, raised).await?;
+    // The broken pack file is said in the list too.
+    assert_eq!(asks.len(), 2, "expected one notice and one ask: {asks:?}");
+    asks.retain(|ask| ask.title.starts_with("[pack "));
     assert_eq!(asks[0].source, PendingAskSource::DecisionFile);
     assert_eq!(asks[0].priority, PendingAskPriority::P3Decision);
     assert_eq!(asks[0].approval_id, None);
@@ -1798,11 +1803,11 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
     );
 
     fs::write(&decisions, "- [x] Ship it? | yes / no | yes\n")?;
-    poll_asks(&client, <[PendingAskSummary]>::is_empty).await?;
+    poll_asks(&client, cleared).await?;
     fs::write(&decisions, "- Ship it? | yes / no | yes\n")?;
-    poll_asks(&client, |asks| !asks.is_empty()).await?;
+    poll_asks(&client, raised).await?;
     fs::remove_file(&decisions)?;
-    poll_asks(&client, <[PendingAskSummary]>::is_empty).await?;
+    poll_asks(&client, cleared).await?;
 
     client.shutdown().await?;
     drop(client);

@@ -355,12 +355,14 @@ fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {
         validate_watch_file(wf, idx)?;
     }
     let mut paths = HashSet::new();
+    // Exact spelling only: a case-sensitive disk holds `A.md` and `a.md` as two files, and the
+    // scan reads each file once however it is spelled.
     for (idx, wf) in pack.watch_files.iter().enumerate() {
         let normalized: PathBuf = Path::new(&wf.path)
             .components()
             .filter(|part| !matches!(part, Component::CurDir))
             .collect();
-        if !paths.insert(normalized.as_os_str().to_ascii_lowercase()) {
+        if !paths.insert(normalized) {
             return Err(AdapterError::InvalidPack {
                 reason: format!("watch_files[{idx}].path is listed twice"),
             });

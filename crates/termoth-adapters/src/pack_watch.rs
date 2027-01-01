@@ -17,8 +17,8 @@ use termoth_redact::Redactor;
 
 use crate::AdapterError;
 use crate::fs_guard::{
-    read_bounded_utf8_file_under, redact_single_line_unbounded, truncate_utf8,
-    validate_real_directory,
+    FileKey, read_bounded_utf8_file_under, readable_file_key, redact_single_line_unbounded,
+    stat_file_under, truncate_utf8, validate_real_directory,
 };
 use crate::packs::{LoadedPack, PackWatchFile, WatchFileKind, load_packs_from_dir};
 use crate::work_state::{
@@ -27,13 +27,16 @@ use crate::work_state::{
 };
 
 /// File lookups per scan (one per watch entry and root, whatever the outcome), split evenly
-/// between the loaded packs.
+/// between the loaded packs. A pack spends its part on one watch entry at a time across all
+/// roots.
 pub const MAX_PACK_SCAN_LOOKUPS: usize = 4096;
-/// Bytes of watched files read per scan, split evenly between the loaded packs.
+/// Bytes of watched files read per scan, split evenly between the loaded packs, at most
+/// [`MAX_MARKDOWN_BYTES`] each. Inside a pack, the root that has asked for the fewest bytes is
+/// read first.
 pub const MAX_PACK_SCAN_BYTES: usize = 2 * 1024 * 1024;
-/// Asks kept per scan across all packs.
+/// Asks kept per scan across all packs, one per pack in turn. Notices do not count.
 pub const MAX_PACK_ASKS: usize = 64;
-/// Asks kept per pack, so one pack cannot crowd out the others.
+/// Asks kept per pack, one per root in turn.
 pub const MAX_PACK_ASKS_PER_PACK: usize = 16;
 
 const MAX_ASK_TITLE_BYTES: usize = 512;
@@ -45,27 +48,75 @@ const MAX_SUMMARY_TEXT_BYTES: usize = 512;
 pub struct PackScan {
     /// Loaded and invalid pack files, in filename order.
     pub packs: Vec<PackSummary>,
-    pub asks: Vec<PendingAskSummary>,
+    /// Notices first, then the asks of each pack.
+    pub asks: Vec<PackAsk>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackAsk {
+    /// Root the watched file was found under, `None` for a notice about the packs themselves.
+    pub root: Option<PathBuf>,
+    pub summary: PendingAskSummary,
 }
 
 struct Scanner<'a> {
     roots: Vec<&'a PathBuf>,
-    /// Decision files the caller already reads, skipped here to avoid listing them twice.
-    builtin_decision_files: &'a [&'a str],
+    /// Decision files the caller reads itself, skipped here to avoid listing them twice.
+    builtin: HashSet<FileKey>,
     observed_at_ms: u64,
     redactor: &'a Redactor,
 }
 
-/// What one pack may still use of the scan, and what came out of it.
+/// What one pack may still use of the scan, and what it could not read.
 #[derive(Default)]
 struct Share {
     lookups_left: usize,
     bytes_left: usize,
     seen: HashSet<String>,
-    asks: Vec<PendingAskSummary>,
     /// A file held more entries than its parser returns, so counts are lower bounds.
     capped: bool,
+    /// Watch entries, per root, that were refused or never reached.
+    unread: usize,
     problem: Option<String>,
+}
+
+impl Share {
+    fn skip(&mut self, watch_index: usize, reason: &str) {
+        self.unread = self.unread.saturating_add(1);
+        self.problem
+            .get_or_insert_with(|| format!("watch_files[{watch_index}]: {reason}"));
+    }
+}
+
+/// A watch file that exists and waits for its turn to be read.
+struct Candidate {
+    /// Bytes its root has asked for up to and including this file.
+    queued: usize,
+    root_index: usize,
+    watch_index: usize,
+    kind: WatchFileKind,
+    relative: PathBuf,
+    len: usize,
+}
+
+/// Merges `groups` one item per group in turn, so that cutting the end of the result is fair to
+/// all of them. Each item keeps the index of its group.
+fn take_turns<T>(groups: Vec<Vec<T>>) -> Vec<(usize, T)> {
+    let mut items: Vec<(usize, usize, T)> = groups
+        .into_iter()
+        .enumerate()
+        .flat_map(|(group, items)| {
+            items
+                .into_iter()
+                .enumerate()
+                .map(move |(turn, item)| (turn, group, item))
+        })
+        .collect();
+    items.sort_by_key(|&(turn, group, _)| (turn, group));
+    items
+        .into_iter()
+        .map(|(_, group, item)| (group, item))
+        .collect()
 }
 
 /// Bounds `text`, ending it in an ellipsis when something was cut.
@@ -78,15 +129,10 @@ fn cut(text: &str, max_bytes: usize) -> String {
     format!("{kept}{MARK}")
 }
 
-fn same_ignoring_case(a: &Path, b: &Path) -> bool {
-    let fold = |part: Component<'_>| part.as_os_str().to_ascii_lowercase();
-    a.components().map(fold).eq(b.components().map(fold))
-}
-
 /// Loads the packs in `packs_dir` and reads their watch files under each of `roots`.
 ///
-/// A broken pack is listed as invalid and never hides the others. A refused watch file is noted
-/// on its pack; a missing one is simply not pending.
+/// A broken pack is listed as invalid and never hides the others. A missing watch file is simply
+/// not pending; anything else that is not read, loaded or kept is said in a notice.
 pub fn scan_packs(
     packs_dir: &Path,
     roots: &[PathBuf],
@@ -110,30 +156,49 @@ pub fn scan_packs(
         day_limit: None,
         night_limit: None,
     };
+    let notice = |key: &str, title: String, detail: &str| PackAsk {
+        root: None,
+        summary: notice_ask(key, title, detail, observed_at_ms),
+    };
 
     let mut scan = PackScan::default();
     let directory = match load_packs_from_dir(packs_dir) {
         Ok(directory) => directory,
         Err(err) => {
-            scan.packs.push(invalid("", &err.to_string()));
+            let summary = invalid("", &err.to_string());
+            scan.asks.push(notice(
+                "directory",
+                "Workflow packs: the packs directory was not loaded".to_owned(),
+                &summary.detail,
+            ));
+            scan.packs.push(summary);
             return scan;
         }
     };
 
+    // A root that is itself a link is skipped, as for the built-in decision files.
+    let roots: Vec<&PathBuf> = roots
+        .iter()
+        .filter(|root| validate_real_directory(root).is_ok())
+        .collect();
+    let builtin = roots
+        .iter()
+        .flat_map(|root| builtin_decision_files.iter().map(|name| root.join(name)))
+        .filter_map(|path| readable_file_key(&path, MAX_MARKDOWN_BYTES).ok())
+        .collect();
     let scanner = Scanner {
-        // A root that is itself a link is skipped, as for the built-in decision files.
-        roots: roots
-            .iter()
-            .filter(|root| validate_real_directory(root).is_ok())
-            .collect(),
-        builtin_decision_files,
+        roots,
+        builtin,
         observed_at_ms,
         redactor,
     };
+
     let pack_count = directory.packs.len().max(1);
-    let mut hidden = 0usize;
-    let mut capped = false;
+    let mut unread_notices = Vec::new();
     let mut entries: Vec<(String, PackSummary)> = Vec::new();
+    // Per loaded pack: its asks in turn order, how many it found and whether that is a minimum.
+    let mut queues: Vec<Vec<(usize, PendingAskSummary)>> = Vec::new();
+    let mut totals: Vec<(usize, bool)> = Vec::new();
     for LoadedPack { file_name, pack } in directory.packs {
         let id = clean(&pack.pack.id);
         let mut share = Share {
@@ -141,25 +206,24 @@ pub fn scan_packs(
             bytes_left: (MAX_PACK_SCAN_BYTES / pack_count).min(MAX_MARKDOWN_BYTES),
             ..Share::default()
         };
-        for (index, watch) in pack.watch_files.iter().enumerate() {
-            if let Err(reason) = scanner.read_watch(&id, watch, &mut share) {
-                share
-                    .problem
-                    .get_or_insert_with(|| format!("watch_files[{index}]: {reason}"));
-            }
-        }
+        let mut asks = take_turns(scanner.read_pack(&id, &pack.watch_files, &mut share));
+        totals.push((asks.len(), share.capped || share.unread > 0));
+        asks.truncate(MAX_PACK_ASKS_PER_PACK);
+        queues.push(asks);
 
-        let room = MAX_PACK_ASKS.saturating_sub(scan.asks.len());
-        let kept = share.asks.len().min(room).min(MAX_PACK_ASKS_PER_PACK);
-        let dropped = share.asks.len().saturating_sub(kept);
-        hidden = hidden.saturating_add(dropped);
-        capped |= share.capped;
-        scan.asks.extend(share.asks.into_iter().take(kept));
-
-        let mut notes: Vec<String> = share.problem.into_iter().collect();
-        if dropped > 0 {
-            let at_least = if share.capped { "at least " } else { "" };
-            notes.push(format!("asks not shown: {at_least}{dropped}"));
+        let detail = share
+            .problem
+            .map(|reason| clean(&reason))
+            .unwrap_or_default();
+        if share.unread > 0 {
+            unread_notices.push(notice(
+                &format!("unread:{id}"),
+                format!(
+                    "Workflow packs: {id} has {} watched files not read",
+                    share.unread
+                ),
+                &detail,
+            ));
         }
         let caps = pack.agent_caps.unwrap_or_default();
         entries.push((
@@ -170,25 +234,60 @@ pub fn scan_packs(
                 id,
                 name: clean(&pack.pack.name),
                 version: clean(&pack.pack.version),
-                detail: clean(&notes.join("; ")),
+                detail,
                 day_limit: caps.day_limit,
                 night_limit: caps.night_limit,
             },
         ));
     }
-    if hidden > 0 {
-        let at_least = if capped { "at least " } else { "" };
-        // First, so that it is the last pack line a full list would cut.
-        scan.asks.insert(
-            0,
-            notice_ask(
-                "overflow",
-                format!("Workflow packs: {at_least}{hidden} more not shown"),
-                "Open the watched files to see the rest.",
-                observed_at_ms,
-            ),
-        );
+
+    let mut kept = take_turns(queues);
+    kept.truncate(MAX_PACK_ASKS);
+    // Back to pack and root order. The sort is stable, so lines keep their file order.
+    kept.sort_by_key(|&(pack, (root, _))| (pack, root));
+
+    let mut hidden = 0usize;
+    let mut partial = false;
+    for (index, ((_, summary), &(total, at_least))) in entries.iter_mut().zip(&totals).enumerate() {
+        let shown = kept.iter().filter(|(pack, _)| *pack == index).count();
+        let dropped = total.saturating_sub(shown);
+        hidden = hidden.saturating_add(dropped);
+        partial |= at_least;
+        if dropped > 0 {
+            let at_least = if at_least { "at least " } else { "" };
+            let separator = if summary.detail.is_empty() { "" } else { "; " };
+            summary.detail = clean(&format!(
+                "{}{separator}asks not shown: {at_least}{dropped}",
+                summary.detail
+            ));
+        }
     }
+    if hidden > 0 {
+        let at_least = if partial { "at least " } else { "" };
+        // First, so that it is the last pack line a full list would cut.
+        scan.asks.push(notice(
+            "overflow",
+            format!("Workflow packs: {at_least}{hidden} more not shown"),
+            "Open the watched files to see the rest.",
+        ));
+    }
+    if !directory.errors.is_empty() {
+        scan.asks.push(notice(
+            "invalid",
+            format!(
+                "Workflow packs: {} pack files not loaded",
+                directory.errors.len()
+            ),
+            "Check the files in the packs directory with `termoth pack list`.",
+        ));
+    }
+    scan.asks.append(&mut unread_notices);
+    scan.asks
+        .extend(kept.into_iter().map(|(_, (root, summary))| PackAsk {
+            root: scanner.roots.get(root).map(|&root| root.clone()),
+            summary,
+        }));
+
     for error in directory.errors {
         let summary = invalid(&error.file_name, &error.reason);
         entries.push((error.file_name, summary));
@@ -235,43 +334,80 @@ fn pack_ask(
 }
 
 impl Scanner<'_> {
-    fn read_watch(
+    /// Reads the watch files of one pack and returns its asks, one list per root.
+    fn read_pack(
         &self,
         pack_id: &str,
-        watch: &PackWatchFile,
+        watch_files: &[PackWatchFile],
         share: &mut Share,
-    ) -> Result<(), String> {
-        let relative: PathBuf = Path::new(&watch.path)
-            .components()
-            .filter(|part| !matches!(part, Component::CurDir))
-            .collect();
-
-        let mut refused = None;
-        for &root in &self.roots {
-            let path = root.join(&relative);
-            // Case-insensitive disks open one file under several spellings.
-            let builtin = self.roots.iter().any(|other| {
-                self.builtin_decision_files
-                    .iter()
-                    .any(|name| same_ignoring_case(&path, &other.join(name)))
-            });
-            if builtin {
-                continue;
-            }
-            if share.lookups_left == 0 || share.bytes_left == 0 {
-                return Err("not all read: this pack used its share of the scan".to_owned());
-            }
-            share.lookups_left -= 1;
-            let mut spent = 0;
-            let read = read_bounded_utf8_file_under(root, &relative, share.bytes_left, &mut spent);
-            share.bytes_left = share.bytes_left.saturating_sub(spent);
-            match read {
-                Ok(content) => self.parse(pack_id, watch.kind, &path, &content, share),
-                Err(AdapterError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => refused = Some(err.to_string()),
+    ) -> Vec<Vec<PendingAskSummary>> {
+        let mut candidates = Vec::new();
+        let mut opened = HashSet::new();
+        let mut queued = vec![0usize; self.roots.len()];
+        for (watch_index, watch) in watch_files.iter().enumerate() {
+            let relative: PathBuf = Path::new(&watch.path)
+                .components()
+                .filter(|part| !matches!(part, Component::CurDir))
+                .collect();
+            for (root_index, (root, queued)) in self.roots.iter().zip(&mut queued).enumerate() {
+                if share.lookups_left == 0 {
+                    share.skip(watch_index, "this pack used its file lookups");
+                    continue;
+                }
+                share.lookups_left -= 1;
+                match stat_file_under(root, &relative) {
+                    Ok((key, len)) => {
+                        if self.builtin.contains(&key) || !opened.insert(key) {
+                            continue;
+                        }
+                        let len = usize::try_from(len).unwrap_or(usize::MAX);
+                        if len > share.bytes_left {
+                            share.skip(watch_index, "larger than this pack may read");
+                            continue;
+                        }
+                        *queued = queued.saturating_add(len);
+                        candidates.push(Candidate {
+                            queued: *queued,
+                            root_index,
+                            watch_index,
+                            kind: watch.kind,
+                            relative: relative.clone(),
+                            len,
+                        });
+                    }
+                    Err(AdapterError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => share.skip(watch_index, &err.to_string()),
+                }
             }
         }
-        refused.map_or(Ok(()), Err)
+
+        candidates.sort_by_key(|file| (file.queued, file.root_index));
+        let mut asks = vec![Vec::new(); self.roots.len()];
+        for file in candidates {
+            let (Some(root), Some(asks)) = (
+                self.roots.get(file.root_index),
+                asks.get_mut(file.root_index),
+            ) else {
+                continue;
+            };
+            if file.len > share.bytes_left {
+                share.skip(file.watch_index, "this pack used its share of the scan");
+                continue;
+            }
+            let mut spent = 0;
+            // Bounded by the size it was admitted with, so a growing file takes no one's turn.
+            let read = read_bounded_utf8_file_under(root, &file.relative, file.len, &mut spent);
+            share.bytes_left = share.bytes_left.saturating_sub(spent);
+            match read {
+                Ok(content) => {
+                    let path = root.join(&file.relative);
+                    self.parse(pack_id, file.kind, &path, &content, share, asks);
+                }
+                Err(AdapterError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => share.skip(file.watch_index, &err.to_string()),
+            }
+        }
+        asks
     }
 
     fn parse(
@@ -281,6 +417,7 @@ impl Scanner<'_> {
         path: &Path,
         content: &str,
         share: &mut Share,
+        asks: &mut Vec<PendingAskSummary>,
     ) {
         let (found, parser_cap): (Vec<(String, String)>, usize) = match kind {
             WatchFileKind::Decisions => (
@@ -321,7 +458,7 @@ impl Scanner<'_> {
             }
             let title = format!("[pack {pack_id}] {title}");
             let detail = format!("From workflow pack {pack_id}, {file_name}: {detail}");
-            share.asks.push(pack_ask(
+            asks.push(pack_ask(
                 ask_id,
                 cut(&title, MAX_ASK_TITLE_BYTES),
                 cut(&detail, MAX_ASK_DETAIL_BYTES),
