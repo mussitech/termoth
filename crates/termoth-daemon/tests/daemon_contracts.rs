@@ -13,8 +13,8 @@ use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
-    MAX_COLS, StoreConfig, read_framed, write_framed,
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity, DaemonServer,
+    IpcEndpoint, IpcListener, MAX_COLS, StoreConfig, read_framed, write_framed,
 };
 use termoth_protocol::{
     ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
@@ -198,10 +198,9 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     // Client 1: connect, verify protocol version, spawn real interactive PTY/VT pane, attach.
     let mut client1 = DaemonClient::connect(&endpoint).await?;
     assert_eq!(client1.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
-    assert_eq!(
-        client1.daemon_version().await?.as_deref(),
-        Some(env!("CARGO_PKG_VERSION"))
-    );
+    let identity = client1.daemon_info().await?;
+    assert_eq!(identity.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(identity.instance_id.is_some());
 
     let pane_id = client1
         .spawn_pane(
@@ -730,7 +729,7 @@ async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<()
     });
 
     let client = DaemonClient::connect(&endpoint).await?;
-    assert_eq!(client.daemon_version().await?, None);
+    assert_eq!(client.daemon_info().await?, DaemonIdentity::default());
     assert_eq!(client.ping().await?, (PROTOCOL_MAJOR, 3));
     old_daemon.await??;
     Ok(())

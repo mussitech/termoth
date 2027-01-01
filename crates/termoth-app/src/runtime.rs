@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use gpui::Global;
 use termoth_daemon::{
-    AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer,
-    sanitize_ipc_error_message,
+    AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity,
+    DaemonServer, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventNotice, HookEventSummary,
@@ -58,8 +58,13 @@ const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for a daemon that acknowledged `Shutdown` to stop listening.
-const DAEMON_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Above the daemon's own shutdown limits: connection drain, pane close and store close.
+const DAEMON_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+const DAEMON_EXIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Shown when a connected daemon does not say who it is or what it runs.
+pub const DAEMON_STATE_UNREADABLE: &str =
+    "Could not read the daemon's state. Reconnect to try again.";
 /// Shown when the daemon could not be asked to stop.
 pub const RESTART_DAEMON_FAILED: &str =
     "Could not restart the daemon. Run `termoth ctl shutdown`, then Reconnect.";
@@ -153,21 +158,56 @@ pub enum SpawnPurpose {
 pub enum DaemonBuild {
     /// Same version, including the in-process embedded daemon.
     Current,
-    /// A daemon too old to report its version.
+    /// A daemon that reports no usable version.
     Unknown,
-    /// A different version, as reported by the daemon (unsanitized).
-    Other(String),
+    /// Holds the daemon's version.
+    Older(String),
+    /// Holds the daemon's version.
+    Newer(String),
 }
 
 impl DaemonBuild {
     #[must_use]
     pub fn compare(reported: Option<&str>, app: &str) -> Self {
-        match reported {
-            None => Self::Unknown,
-            Some(version) if version == app => Self::Current,
-            Some(version) => Self::Other(version.to_owned()),
+        let Some(version) = reported else {
+            return Self::Unknown;
+        };
+        if version == app {
+            return Self::Current;
+        }
+        match (version_key(version), version_key(app)) {
+            (Some(daemon), Some(app)) if daemon < app => Self::Older(version.to_owned()),
+            (Some(daemon), Some(app)) if daemon > app => Self::Newer(version.to_owned()),
+            _ => Self::Unknown,
         }
     }
+
+    /// A newer daemon is left alone: an older one may refuse its database.
+    #[must_use]
+    pub fn offers_restart(&self) -> bool {
+        matches!(self, Self::Unknown | Self::Older(_))
+    }
+}
+
+/// `major.minor.patch`, with a pre-release ordered before its release.
+fn version_key(version: &str) -> Option<([u64; 3], bool)> {
+    let version = version.split('+').next()?;
+    let (core, release) = match version.split_once('-') {
+        Some((core, _)) => (core, false),
+        None => (version, true),
+    };
+    let mut parts = core.split('.').map(|part| part.parse().ok());
+    let key = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some((key, release))
+}
+
+/// Whether pane ids held for `layout` still name the same terminals on the connected daemon.
+///
+/// Pane ids restart at 1 in every daemon. Daemons too old to report an instance compare equal,
+/// except right after a restart this app asked for.
+#[must_use]
+pub fn same_daemon(layout: Option<u64>, connected: Option<u64>, restarted: bool) -> bool {
+    !restarted && layout == connected
 }
 
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
@@ -177,6 +217,9 @@ pub enum DaemonUiEvent {
         existing_panes: Vec<PaneSummary>,
         embedded: bool,
         daemon_build: DaemonBuild,
+        daemon_instance: Option<u64>,
+        /// A restart this app asked for stopped the previous daemon.
+        restarted: bool,
         connection_generation: u64,
     },
     /// Initial or manual connection attempt failed.
@@ -187,7 +230,10 @@ pub enum DaemonUiEvent {
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
     /// Response to an explicit `list_panes` refresh.
-    PaneList { panes: Vec<PaneSummary> },
+    PaneList {
+        panes: Vec<PaneSummary>,
+        connection_generation: u64,
+    },
     /// Response to a `list_pane_pids` telemetry refresh mapping live panes to shell PIDs.
     PanePids {
         daemon_pid: u32,
@@ -199,6 +245,7 @@ pub enum DaemonUiEvent {
         purpose: SpawnPurpose,
         initial_size: TerminalSize,
         initial_cwd: Option<PathBuf>,
+        connection_generation: u64,
     },
     /// Pane attachment succeeded with an authoritative full viewport snapshot.
     PaneAttached(Box<AttachedPane>),
@@ -274,6 +321,8 @@ pub enum DaemonUiEvent {
     Error {
         context: &'static str,
         message: String,
+        /// Fixed text for a known error kind, safe to show.
+        reason: Option<&'static str>,
     },
 }
 
@@ -284,12 +333,15 @@ impl fmt::Debug for DaemonUiEvent {
                 existing_panes,
                 embedded,
                 daemon_build,
+                restarted,
                 connection_generation,
+                ..
             } => f
                 .debug_struct("Connected")
                 .field("existing_panes", &existing_panes.len())
                 .field("embedded", embedded)
                 .field("daemon_build", daemon_build)
+                .field("restarted", restarted)
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::ConnectionFailed {
@@ -306,7 +358,7 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("Disconnected")
                 .field("connection_generation", connection_generation)
                 .finish(),
-            Self::PaneList { panes } => f
+            Self::PaneList { panes, .. } => f
                 .debug_struct("PaneList")
                 .field("count", &panes.len())
                 .finish(),
@@ -435,7 +487,9 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("event_seq", event_seq)
                 .field("connection_generation", connection_generation)
                 .finish(),
-            Self::Error { context, message } => f
+            Self::Error {
+                context, message, ..
+            } => f
                 .debug_struct("Error")
                 .field("context", context)
                 .field("message_len", &message.len())
@@ -913,6 +967,8 @@ impl ControlPlaneRefreshState {
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
+    /// A requested restart stopped a daemon and no `Connected` has reported it yet.
+    daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
@@ -1038,33 +1094,30 @@ impl DaemonBridge {
         cp_refresh.reset_timeline_pane();
 
         let task = self.rt.spawn(async move {
-            let restart_failed = match retiring {
-                Some(old) => !shut_down_daemon(old).await,
-                None => false,
-            };
+            let mut restart_failed = false;
+            if let Some(old) = retiring {
+                if shut_down_daemon(old).await {
+                    // Survives a failed connect, so the next one still drops the dead pane ids.
+                    state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .daemon_stopped = true;
+                } else {
+                    restart_failed = true;
+                }
+            }
             let connected = match connect_or_start_daemon(&rt).await {
                 Ok(conn) => conn,
                 Err(err) => {
-                    let is_current = {
-                        let mut guard = state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.generation == my_generation {
-                            clear_active_connection(&mut guard);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if is_current {
-                        tracing::warn!(error = %err, "failed to connect to or start termothd");
-                        let _ = event_tx
-                            .send(DaemonUiEvent::ConnectionFailed {
-                                connection_generation: my_generation,
-                                message: connection_failure_message(&err),
-                            })
-                            .await;
-                    }
+                    tracing::warn!(error = %err, "failed to connect to or start termothd");
+                    report_connection_failure(
+                        &state,
+                        &event_tx,
+                        my_generation,
+                        connection_failure_message(&err),
+                        restart_failed,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1076,6 +1129,34 @@ impl DaemonBridge {
             let is_embedded = embedded.is_some();
             let event_stream = client.take_events();
             let client = Arc::new(client);
+
+            // Read before the client is installed, so no pane id reaches an unidentified daemon.
+            let (identity, existing_panes) = match read_daemon_state(&client).await {
+                Ok(read) => read,
+                Err(err) => {
+                    tracing::warn!(
+                        kind = safe_daemon_error_kind(&err),
+                        "failed to read the daemon state after connecting"
+                    );
+                    if let Some((shutdown_tx, server_task)) = embedded {
+                        await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
+                    }
+                    report_connection_failure(
+                        &state,
+                        &event_tx,
+                        my_generation,
+                        DAEMON_STATE_UNREADABLE.to_owned(),
+                        restart_failed,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let daemon_build = if is_embedded {
+                DaemonBuild::Current
+            } else {
+                DaemonBuild::compare(identity.version.as_deref(), env!("CARGO_PKG_VERSION"))
+            };
 
             let (input_tx, mut input_rx) = mpsc::channel::<InputCommand>(FAST_INPUT_QUEUE_CAPACITY);
             let pending_acks = Arc::new(PendingFrameAcks::default());
@@ -1224,37 +1305,14 @@ impl DaemonBridge {
                 await_embedded_shutdown(handles.shutdown_tx, handles.server_task).await;
             }
 
-            let existing_panes = match run_rpc(client.list_panes()).await {
-                Ok(panes) => panes,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to list panes after connecting");
-                    Vec::new()
-                }
-            };
-
-            let send_connected = {
-                let guard = state
+            let restarted = {
+                let mut guard = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.generation == my_generation
-            };
-            if !send_connected {
-                return;
-            }
-
-            let daemon_build = if is_embedded {
-                DaemonBuild::Current
-            } else {
-                match run_rpc(client.daemon_version()).await {
-                    Ok(version) => {
-                        DaemonBuild::compare(version.as_deref(), env!("CARGO_PKG_VERSION"))
-                    }
-                    Err(err) => {
-                        // Nothing is claimed about a daemon that did not answer.
-                        log_control_plane_rpc_error("daemon_version", &err);
-                        DaemonBuild::Current
-                    }
+                if guard.generation != my_generation {
+                    return;
                 }
+                std::mem::take(&mut guard.daemon_stopped)
             };
 
             if event_tx
@@ -1262,6 +1320,8 @@ impl DaemonBridge {
                     existing_panes,
                     embedded: is_embedded,
                     daemon_build,
+                    daemon_instance: identity.instance_id,
+                    restarted,
                     connection_generation: my_generation,
                 })
                 .await
@@ -1282,6 +1342,7 @@ impl DaemonBridge {
                     .send(DaemonUiEvent::Error {
                         context: "restart_daemon",
                         message: RESTART_DAEMON_FAILED.to_owned(),
+                        reason: None,
                     })
                     .await;
             }
@@ -1355,6 +1416,23 @@ impl DaemonBridge {
         guard.pump_task = Some(task);
     }
 
+    /// Whether an event tagged with `generation` belongs to the current connection.
+    #[must_use]
+    pub fn is_current_generation(&self, generation: u64) -> bool {
+        is_connection_generation_current(&self.state, generation)
+    }
+
+    fn current_client_and_generation(&self) -> Option<(Arc<DaemonClient>, u64)> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .client
+            .clone()
+            .map(|client| (client, guard.generation))
+    }
+
     fn current_client(&self) -> Option<Arc<DaemonClient>> {
         self.state
             .lock()
@@ -1375,20 +1453,26 @@ impl DaemonBridge {
 
     /// Queries the daemon for all currently live panes.
     pub fn list_panes(&self) {
-        let Some(client) = self.current_client() else {
+        let Some((client, connection_generation)) = self.current_client_and_generation() else {
             return;
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match run_rpc(client.list_panes()).await {
                 Ok(panes) => {
-                    let _ = event_tx.send(DaemonUiEvent::PaneList { panes }).await;
+                    let _ = event_tx
+                        .send(DaemonUiEvent::PaneList {
+                            panes,
+                            connection_generation,
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::Error {
                             context: "list_panes",
                             message: sanitize_ipc_error_message(&err),
+                            reason: daemon_error_reason(&err),
                         })
                         .await;
                 }
@@ -1424,7 +1508,7 @@ impl DaemonBridge {
         title: Option<String>,
         purpose: SpawnPurpose,
     ) {
-        let Some(client) = self.current_client() else {
+        let Some((client, connection_generation)) = self.current_client_and_generation() else {
             return;
         };
         let initial_size = request.size;
@@ -1439,6 +1523,7 @@ impl DaemonBridge {
                             purpose,
                             initial_size,
                             initial_cwd,
+                            connection_generation,
                         })
                         .await;
                 }
@@ -1447,6 +1532,7 @@ impl DaemonBridge {
                         .send(DaemonUiEvent::Error {
                             context: "spawn_pane",
                             message: sanitize_ipc_error_message(&err),
+                            reason: daemon_error_reason(&err),
                         })
                         .await;
                 }
@@ -1472,6 +1558,7 @@ impl DaemonBridge {
                         .send(DaemonUiEvent::Error {
                             context: "attach_pane",
                             message: sanitize_ipc_error_message(&err),
+                            reason: daemon_error_reason(&err),
                         })
                         .await;
                 }
@@ -1816,9 +1903,10 @@ impl Drop for DaemonBridge {
     }
 }
 
-/// Requests shutdown and waits for the daemon to stop listening. Returns `false` if it may still
-/// be running. Never signals a process.
+/// Requests shutdown and waits until the daemon is gone. Returns `false` if it may still be
+/// running. Never signals a process.
 async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
+    let retiring = run_rpc(client.daemon_info()).await.ok();
     match run_rpc(client.shutdown()).await {
         Ok(()) | Err(DaemonError::Disconnected) => {}
         Err(err) => {
@@ -1832,14 +1920,83 @@ async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
     drop(client);
     let deadline = tokio::time::Instant::now() + DAEMON_EXIT_TIMEOUT;
     loop {
-        match DaemonClient::connect_default().await {
-            Err(err) if is_no_listener_error(&err) => return true,
-            Ok(_) | Err(_) => {}
+        let attempt_deadline =
+            deadline.min(tokio::time::Instant::now() + DAEMON_EXIT_ATTEMPT_TIMEOUT);
+        let gone = tokio::time::timeout_at(attempt_deadline, async {
+            match DaemonClient::connect_default().await {
+                Err(err) => is_no_listener_error(&err),
+                // Still listening: only another daemon's identity proves the old one left.
+                Ok(next) => match (next.daemon_info().await, retiring.as_ref()) {
+                    (Ok(identity), Some(old)) => identity != *old,
+                    _ => false,
+                },
+            }
+        })
+        .await;
+        if matches!(gone, Ok(true)) {
+            return true;
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(DAEMON_EXIT_POLL_INTERVAL).await;
+    }
+}
+
+/// Identity and live panes of a freshly connected daemon. A failure is never an empty list.
+async fn read_daemon_state(
+    client: &DaemonClient,
+) -> Result<(DaemonIdentity, Vec<PaneSummary>), DaemonError> {
+    let identity = run_rpc(client.daemon_info()).await?;
+    let panes = run_rpc(client.list_panes()).await?;
+    Ok((identity, panes))
+}
+
+async fn report_connection_failure(
+    state: &StdMutex<ConnectionState>,
+    event_tx: &async_channel::Sender<DaemonUiEvent>,
+    connection_generation: u64,
+    message: String,
+    restart_failed: bool,
+) {
+    {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != connection_generation {
+            return;
+        }
+        clear_active_connection(&mut guard);
+    }
+    let _ = event_tx
+        .send(DaemonUiEvent::ConnectionFailed {
+            connection_generation,
+            message,
+        })
+        .await;
+    if restart_failed {
+        let _ = event_tx
+            .send(DaemonUiEvent::Error {
+                context: "restart_daemon",
+                message: RESTART_DAEMON_FAILED.to_owned(),
+                reason: None,
+            })
+            .await;
+    }
+}
+
+/// Text for a known error kind. Anything else shows no reason.
+fn daemon_error_reason(err: &DaemonError) -> Option<&'static str> {
+    match err {
+        DaemonError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut => Some("timed out"),
+        DaemonError::Disconnected => Some("connection lost"),
+        DaemonError::ShuttingDown => Some("the daemon is shutting down"),
+        DaemonError::PaneNotFound(_) => Some("the terminal no longer exists"),
+        DaemonError::LimitExceeded(_) => Some("a limit was reached"),
+        DaemonError::InputBackpressure(_) | DaemonError::ClientBackpressure => {
+            Some("the daemon is busy")
+        }
+        _ => None,
     }
 }
 
@@ -2297,6 +2454,7 @@ fn map_daemon_event(
             DaemonUiEvent::Error {
                 context: "daemon_event",
                 message: format!("{code}: {message}"),
+                reason: None,
             },
             ControlPlaneEventTrigger::None,
         ),
@@ -2678,16 +2836,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_build_compares_versions_and_treats_silence_as_unknown() {
-        assert_eq!(
-            DaemonBuild::compare(Some("0.2.0"), "0.2.0"),
-            DaemonBuild::Current
-        );
-        assert_eq!(DaemonBuild::compare(None, "0.2.0"), DaemonBuild::Unknown);
-        assert_eq!(
-            DaemonBuild::compare(Some("0.1.0"), "0.2.0"),
-            DaemonBuild::Other("0.1.0".to_owned())
-        );
+    fn restart_is_offered_only_for_an_older_or_unknown_daemon() {
+        let offered = |reported| DaemonBuild::compare(reported, "0.2.0").offers_restart();
+        assert!(offered(None));
+        assert!(offered(Some("0.1.9")));
+        assert!(offered(Some("0.2.0-rc.1")));
+        assert!(!offered(Some("0.2.0")));
+        assert!(!offered(Some("0.10.0")));
+    }
+
+    #[test]
+    fn pane_ids_are_trusted_only_for_the_same_daemon_instance() {
+        assert!(same_daemon(Some(1), Some(1), false));
+        assert!(!same_daemon(Some(1), Some(2), false));
+        // A layout saved before instance ids, against a daemon that has one.
+        assert!(!same_daemon(None, Some(2), false));
+        // Two daemons without ids: unchanged, unless this app just restarted it.
+        assert!(same_daemon(None, None, false));
+        assert!(!same_daemon(None, None, true));
     }
 
     #[test]
@@ -2960,6 +3126,7 @@ mod tests {
             DaemonUiEvent::Error {
                 context: "spawn_pane",
                 message: canary_err.to_owned(),
+                reason: None,
             }
         );
         let conn_debug = format!(

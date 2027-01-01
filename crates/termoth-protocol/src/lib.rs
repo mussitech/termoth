@@ -790,6 +790,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::DaemonInfo)?, [22]);
         let reply = DaemonMessage::DaemonInfo {
             version: "1.2.3".to_owned(),
+            instance_id: 7,
         };
         assert_eq!(postcard::to_allocvec(&reply)?.first(), Some(&21));
         assert_eq!(

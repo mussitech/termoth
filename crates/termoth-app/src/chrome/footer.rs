@@ -46,6 +46,8 @@ pub struct FooterModel {
     pub monitor_open: bool,
     /// Set when the daemon's version differs from the app's.
     pub daemon_notice: Option<SharedString>,
+    /// Whether acting on `daemon_notice` offers a restart.
+    pub daemon_restart_offered: bool,
     /// Latest daemon error, shown in place of the working directory until dismissed.
     pub error_notice: Option<SharedString>,
 }
@@ -158,21 +160,24 @@ pub fn render_footer(
         .child(daemon_chip);
 
     if let Some(notice) = model.daemon_notice.as_ref() {
-        let on_restart = Rc::clone(&actions.on_restart_daemon);
-        let hover_fg = theme.colors.papel;
-        left = left.child(sep()).child(
-            div()
-                .id("footer-daemon-version")
-                .flex_shrink_0()
+        let mut segment = div()
+            .id("footer-daemon-version")
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(theme.colors.cursor)
+            .child(notice.clone());
+        if model.daemon_restart_offered {
+            let on_restart = Rc::clone(&actions.on_restart_daemon);
+            let hover_fg = theme.colors.papel;
+            segment = segment
                 .cursor_pointer()
-                .text_color(theme.colors.cursor)
                 .hover(move |s| s.text_color(hover_fg))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_restart(window, cx);
-                })
-                .child(notice.clone()),
-        );
+                });
+        }
+        left = left.child(sep()).child(segment);
     }
 
     if let Some(error) = model.error_notice.as_ref() {
@@ -182,7 +187,8 @@ pub fn render_footer(
             div()
                 .id("footer-daemon-error")
                 .max_w(px(420.0))
-                .min_w(px(0.0))
+                // Room for the dismiss control and some text at the narrowest window.
+                .min_w(px(96.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -210,7 +216,12 @@ pub fn render_footer(
         );
     }
 
-    if let Some(git) = model.git.as_ref() {
+    // A narrow window has no room for git next to an error.
+    let git = model
+        .git
+        .as_ref()
+        .filter(|_| !compact_chrome || model.error_notice.is_none());
+    if let Some(git) = git {
         left = left.child(sep());
         let mut git_seg = div()
             .min_w(px(0.0))

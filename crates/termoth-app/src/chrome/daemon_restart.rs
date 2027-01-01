@@ -94,7 +94,10 @@ pub fn render_daemon_restart(
                 .text_size(body_size)
                 .line_height(body_lh)
                 .text_color(theme.colors.texto)
-                .child("This closes every open terminal and ends whatever is running in them."),
+                .child(
+                    "Every open terminal and tab closes, in all windows, and whatever runs in \
+                     them ends. Pending approvals are cancelled. Workspaces are kept.",
+                ),
         )
         .child(
             div()

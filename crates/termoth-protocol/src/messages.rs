@@ -626,7 +626,7 @@ pub enum ClientMessage {
     ListHookEvents {
         limit: Option<u32>,
     },
-    /// Query the daemon's build version. Send only when the daemon's `Pong` reports at least
+    /// Query the daemon's build version and instance id. Send only when the daemon's `Pong` reports at least
     /// [`DAEMON_INFO_MIN_MINOR`].
     DaemonInfo,
 }
@@ -849,6 +849,9 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::DaemonInfo`].
     DaemonInfo {
         version: String,
+        /// Random per daemon start. Tells whether saved pane ids still belong to this daemon;
+        /// never used for trust.
+        instance_id: u64,
     },
 }
 
@@ -965,7 +968,7 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("HookEventsList")
                 .field("events_len", &events.len())
                 .finish(),
-            Self::DaemonInfo { version } => f
+            Self::DaemonInfo { version, .. } => f
                 .debug_struct("DaemonInfo")
                 .field("version_len", &version.len())
                 .finish(),

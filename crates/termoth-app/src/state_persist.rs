@@ -114,6 +114,8 @@ pub struct PersistedWorkspace {
     #[serde(default)]
     pub collapsed: bool,
     #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
     pub tabs: Vec<PersistedTab>,
 }
 
@@ -137,6 +139,9 @@ pub struct PersistedUiState {
     pub version: u32,
     #[serde(default)]
     pub workspaces: Vec<PersistedWorkspace>,
+    /// Daemon instance the saved pane ids belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_instance: Option<u64>,
 }
 
 fn default_schema_version() -> u32 {
@@ -148,6 +153,7 @@ impl Default for PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces: Vec::new(),
+            daemon_instance: None,
         }
     }
 }
@@ -208,6 +214,7 @@ impl PersistedUiState {
                     root_path,
                     color: project.color.as_str().to_owned(),
                     collapsed: project.collapsed,
+                    active: workspace.active_project_id() == Some(project.id),
                     tabs,
                 }
             })
@@ -216,6 +223,14 @@ impl PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces,
+            daemon_instance: None,
+        }
+    }
+
+    /// Drops every saved tab, and with it every pane id. Workspaces stay.
+    pub fn forget_tabs(&mut self) {
+        for workspace in &mut self.workspaces {
+            workspace.tabs.clear();
         }
     }
 
