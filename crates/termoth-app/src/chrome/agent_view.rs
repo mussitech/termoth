@@ -2,8 +2,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement,
+    Styled, TextRun, WindowTextSystem, div, px,
 };
 use termoth_protocol::{
     MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
@@ -14,17 +15,18 @@ use termoth_theme::CursorState;
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::asks_hub::{
-    AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, is_ask_escalated,
-    render_ask_meta_badges, render_ask_summary_preview, render_cas_action_buttons,
-    render_cas_inspect_box, render_feedback_banner,
+    AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
+    is_ask_escalated, render_ask_meta_badges, render_ask_summary_preview,
+    render_cas_action_buttons, render_cas_inspect_box, render_feedback_banner,
 };
-use crate::chrome::panel_resize::{AGENT_ROSTER_WIDTH_PX, PanelBorder};
+use crate::chrome::find_bar::render_query_box;
+use crate::chrome::panel_resize::PanelBorder;
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
     UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
     footer_font, format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
-    mono_metric_font, overlay_hairline, session_badge_with_status, srgb, ui_body_font,
-    ui_label_font, ui_semibold_font,
+    mono_metric_font, overlay_hairline, session_badge_with_status, srgb, text_tooltip,
+    ui_body_font, ui_label_font, ui_semibold_font,
 };
 use crate::control_plane_state::is_ask_resolvable;
 
@@ -40,8 +42,10 @@ pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
 const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
-/// Widest a peer's role tag gets in the default roster column.
-const PEER_TAG_MAX_WIDTH_PX: f32 = 88.0;
+/// The peer filter appears once the list is longer than this.
+pub const PEER_FILTER_MIN_PEERS: usize = 10;
+/// Width a peer name keeps (about 12 characters) before the items beside it give way.
+const PEER_NAME_MIN_WIDTH_PX: f32 = 80.0;
 /// Shown for the person to run: Termoth installs and runs nothing.
 pub const MTHOP_INSTALL_COMMAND: &str = "npm install -g mthop";
 
@@ -255,7 +259,55 @@ pub struct AgentPeerItem {
     pub status: MthopPeerStatus,
     pub pending_messages: u32,
     pub needs_reply_count: u32,
+    /// Questions this session asked that still wait for a reply.
+    pub awaiting_reply_count: u32,
     pub last_used_at_ms: u64,
+}
+
+impl AgentPeerItem {
+    fn is_open(&self) -> bool {
+        self.status != MthopPeerStatus::Offline
+    }
+
+    const fn has_pending(&self) -> bool {
+        self.needs_reply_count > 0 || self.awaiting_reply_count > 0
+    }
+}
+
+/// The peer list as shown: each group in display order.
+#[derive(Debug, Default)]
+pub struct PeerGroups<'a> {
+    pub attention: Vec<&'a AgentPeerItem>,
+    pub running: Vec<&'a AgentPeerItem>,
+    pub offline: Vec<&'a AgentPeerItem>,
+}
+
+/// Splits the peers whose name or role contains `filter` into open sessions with a question
+/// pending, other open sessions and closed ones, each most recently used first. Closed sessions
+/// with something pending lead their group.
+#[must_use]
+pub fn group_peers<'a>(peers: &'a [AgentPeerItem], filter: &str) -> PeerGroups<'a> {
+    let needle = filter.trim().to_lowercase();
+    let matches = |text: &str| text.to_lowercase().contains(&needle);
+    let mut shown: Vec<&AgentPeerItem> = peers
+        .iter()
+        .filter(|peer| matches(&peer.name) || peer.agent.as_deref().is_some_and(matches))
+        .collect();
+    shown.sort_by(|a, b| {
+        b.last_used_at_ms
+            .cmp(&a.last_used_at_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut groups = PeerGroups::default();
+    for peer in shown {
+        match (peer.is_open(), peer.has_pending()) {
+            (true, true) => groups.attention.push(peer),
+            (true, false) => groups.running.push(peer),
+            (false, _) => groups.offline.push(peer),
+        }
+    }
+    groups.offline.sort_by_key(|peer| !peer.has_pending());
+    groups
 }
 
 impl fmt::Debug for AgentPeerItem {
@@ -266,6 +318,7 @@ impl fmt::Debug for AgentPeerItem {
             .field("status", &self.status)
             .field("pending_messages", &self.pending_messages)
             .field("needs_reply_count", &self.needs_reply_count)
+            .field("awaiting_reply_count", &self.awaiting_reply_count)
             .field("last_used_at_ms", &self.last_used_at_ms)
             .finish()
     }
@@ -318,7 +371,14 @@ pub struct AgentViewModel {
     pub mthop_bus: Option<MthopBusState>,
     pub mthop_cmd_copied: bool,
     pub total_pending_asks: usize,
+    /// The part of [`Self::total_pending_asks`] that is between agents.
+    pub agent_questions_count: usize,
     pub blocking_asks_count: usize,
+    /// Wall clock used to show how long ago each peer was used.
+    pub now_ms: u64,
+    pub peer_filter: SharedString,
+    pub peer_filter_focused: bool,
+    pub offline_expanded: bool,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub timeline_filter_pane: Option<PaneId>,
     pub timeline_filter_label: Option<SharedString>,
@@ -392,6 +452,8 @@ pub struct AgentViewActions {
     pub on_focus_composer: UiAction,
     pub on_blur_composer: UiAction,
     pub on_send_composer: UiCallback<PaneId>,
+    pub on_focus_peer_filter: UiAction,
+    pub on_toggle_offline_peers: UiAction,
 }
 
 impl fmt::Debug for AgentViewActions {
@@ -614,7 +676,24 @@ fn render_context_bar(
                 .child("Agent View"),
         );
 
+    let asks_for_you = model
+        .total_pending_asks
+        .saturating_sub(model.agent_questions_count);
     if !compact_bar {
+        let mut summary = format!(
+            "{} {} · {} mthop · {} {}",
+            model.total_panes,
+            plural_noun(model.total_panes, "session", "sessions"),
+            model.total_peers,
+            asks_for_you,
+            plural_noun(asks_for_you, "ask", "asks"),
+        );
+        if model.agent_questions_count > 0 {
+            summary.push_str(&format!(
+                " · {} between agents",
+                model.agent_questions_count
+            ));
+        }
         left_cluster = left_cluster.child(
             div()
                 .flex_shrink_1()
@@ -624,14 +703,7 @@ fn render_context_bar(
                 .text_size(px(11.5))
                 .line_height(px(15.0))
                 .text_color(theme.colors.apagado)
-                .child(SharedString::from(format!(
-                    "{} {} · {} mthop · {} {}",
-                    model.total_panes,
-                    plural_noun(model.total_panes, "session", "sessions"),
-                    model.total_peers,
-                    model.total_pending_asks,
-                    plural_noun(model.total_pending_asks, "ask", "asks"),
-                ))),
+                .child(SharedString::from(summary)),
         );
     }
 
@@ -676,7 +748,7 @@ fn render_context_bar(
         refresh_btn = refresh_btn.child("Refresh");
     }
 
-    let (asks_bg, asks_border, asks_fg, asks_hover_bg) = if model.total_pending_asks > 0 {
+    let (asks_bg, asks_border, asks_fg, asks_hover_bg) = if asks_for_you > 0 {
         let accent = match model.highest_ask_priority {
             Some(PendingAskPriority::P0Critical) => theme.colors.erro,
             _ => theme.colors.cursor,
@@ -696,15 +768,15 @@ fn render_context_bar(
         )
     };
     let asks_label = if compact_bar {
-        if model.total_pending_asks > 0 {
-            SharedString::from(format!("Asks ({})", model.total_pending_asks))
+        if asks_for_you > 0 {
+            SharedString::from(format!("Asks ({asks_for_you})"))
         } else {
             SharedString::from("Asks")
         }
-    } else if model.total_pending_asks > 0 {
+    } else if asks_for_you > 0 {
         SharedString::from(format!(
             "Asks Hub · {} ({})",
-            model.total_pending_asks,
+            asks_for_you,
             format_primary_shortcut("J")
         ))
     } else {
@@ -809,11 +881,9 @@ fn render_roster_sections(
     theme: &TermothTheme,
     model: &AgentViewModel,
     roster_width: f32,
+    text_system: &WindowTextSystem,
     actions: &AgentViewActions,
 ) -> (Div, Div) {
-    // Half of the room gained goes to the role tag and the rest to the peer name.
-    let tag_max_width =
-        PEER_TAG_MAX_WIDTH_PX + ((roster_width - AGENT_ROSTER_WIDTH_PX) * 0.5).max(0.0);
     let (label_font, _, _) = ui_label_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
@@ -1135,136 +1205,376 @@ fn render_roster_sections(
                 ),
         );
     } else {
-        for peer in &model.peers {
-            let dot_color = peer_status_dot_color(theme, peer.status);
-            let alive = matches!(
-                peer.status,
-                MthopPeerStatus::Online | MthopPeerStatus::Listening
-            );
-
-            let mut name_row = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .flex_shrink_0()
-                        .rounded(theme.geometry.radius_pill)
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .flex_shrink_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .font(label_font.clone())
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(if alive {
-                            theme.colors.papel
-                        } else {
-                            theme.colors.texto
-                        })
-                        .child(peer.name.clone()),
-                );
-
-            if let Some(agent) = peer.agent.as_ref().filter(|s| !s.trim().is_empty()) {
-                name_row = name_row.child(
-                    div()
-                        .max_w(px(tag_max_width))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .px(px(4.0))
-                        .py(px(0.5))
-                        .rounded(theme.geometry.radius_compact)
-                        .bg(theme.colors.carvao)
-                        .border_1()
-                        .border_color(chrome_hairline(theme))
-                        .font(metric_font.clone())
-                        .text_size(px(9.5))
-                        .line_height(px(12.0))
-                        .text_color(theme.colors.apagado)
-                        .child(div().min_w(px(0.0)).truncate().child(agent.clone())),
-                );
-            }
-
-            let counter_pill = if peer.needs_reply_count > 0 {
-                let text = if peer.pending_messages > peer.needs_reply_count {
-                    SharedString::from(format!(
-                        "{} reply · {}",
-                        peer.needs_reply_count, peer.pending_messages
-                    ))
-                } else {
-                    SharedString::from(format!("{} reply", peer.needs_reply_count))
-                };
-                div()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(theme.geometry.radius_compact)
-                    .bg(theme.colors.cursor.alpha(0.16))
-                    .border_1()
-                    .border_color(theme.colors.cursor.alpha(0.42))
-                    .font(metric_font.clone())
-                    .text_size(px(10.0))
-                    .line_height(px(13.0))
-                    .text_color(theme.colors.cursor)
-                    .child(text)
-            } else if peer.pending_messages > 0 {
-                div()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(theme.geometry.radius_compact)
-                    .bg(theme.colors.carvao)
-                    .border_1()
-                    .border_color(chrome_hairline(theme))
-                    .font(metric_font.clone())
-                    .text_size(px(10.0))
-                    .line_height(px(13.0))
-                    .text_color(theme.colors.apagado)
-                    .child(SharedString::from(format!(
-                        "{} unread",
-                        peer.pending_messages
-                    )))
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .font(metric_font.clone())
-                    .text_size(px(10.0))
-                    .line_height(px(13.0))
-                    .text_color(theme.colors.apagado)
-                    .child(peer_status_label(peer.status))
-            };
-
-            peers_section = peers_section.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(theme.colors.noite)
-                    .border_1()
-                    .border_color(chrome_hairline(theme))
-                    .child(name_row)
-                    .child(counter_pill),
-            );
-        }
+        peers_section = render_peer_groups(
+            theme,
+            model,
+            roster_width,
+            text_system,
+            peers_section,
+            actions,
+        );
     }
 
     (sessions_section, peers_section)
+}
+
+fn render_peer_groups(
+    theme: &TermothTheme,
+    model: &AgentViewModel,
+    roster_width: f32,
+    text_system: &WindowTextSystem,
+    mut section: Div,
+    actions: &AgentViewActions,
+) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let filterable = model.peers.len() > PEER_FILTER_MIN_PEERS;
+    let filter = if filterable {
+        model.peer_filter.as_ref()
+    } else {
+        ""
+    };
+    if filterable {
+        let on_focus = Rc::clone(&actions.on_focus_peer_filter);
+        section = section.child(
+            render_query_box(theme, filter, "Filter sessions…", model.peer_filter_focused)
+                .w_full()
+                .flex_shrink_0()
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_focus(window, cx);
+                }),
+        );
+    }
+
+    let groups = group_peers(&model.peers, filter);
+    let heading = |text: String| {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(4.0))
+            .font(cap_font.clone())
+            .text_size(px(10.5))
+            .line_height(px(14.0))
+            .text_color(theme.colors.apagado)
+            .child(SharedString::from(text))
+    };
+
+    for (label, peers) in [
+        ("NEEDS ATTENTION", &groups.attention),
+        ("RUNNING", &groups.running),
+    ] {
+        if peers.is_empty() {
+            continue;
+        }
+        section = section.child(heading(format!("{label} · {}", peers.len())));
+        for (index, peer) in peers.iter().enumerate() {
+            section = section.child(render_peer_row(
+                theme,
+                (label, index),
+                peer,
+                model.now_ms,
+                roster_width,
+                text_system,
+            ));
+        }
+    }
+
+    if !groups.offline.is_empty() {
+        // A filter searches the closed sessions too, so it opens the group.
+        let searching = !filter.trim().is_empty();
+        let expanded = model.offline_expanded || searching;
+        let chevron = if expanded { "▾" } else { "▸" };
+        let mut label = format!("{chevron} OFFLINE · {}", groups.offline.len());
+        let pending = groups
+            .offline
+            .iter()
+            .filter(|peer| peer.has_pending())
+            .count();
+        if !expanded && pending > 0 {
+            label.push_str(&format!(" · {pending} pending"));
+        }
+        let mut header = heading(label).id("agent-view-offline-peers");
+        if !searching {
+            let on_toggle = Rc::clone(&actions.on_toggle_offline_peers);
+            let on_blur = Rc::clone(&actions.on_blur_composer);
+            let hover_fg = theme.colors.papel;
+            header = header
+                .cursor_pointer()
+                .hover(move |s| s.text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_blur(window, cx);
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(window, cx);
+                });
+        }
+        section = section.child(header);
+        if expanded {
+            for (index, peer) in groups.offline.iter().enumerate() {
+                section = section.child(render_peer_row(
+                    theme,
+                    ("OFFLINE", index),
+                    peer,
+                    model.now_ms,
+                    roster_width,
+                    text_system,
+                ));
+            }
+        }
+    }
+
+    if groups.attention.is_empty() && groups.running.is_empty() && groups.offline.is_empty() {
+        section = section.child(
+            div()
+                .font(cap_font.clone())
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.apagado)
+                .child("No session matches"),
+        );
+    }
+    section
+}
+
+/// What a peer row drops, in this order, so the name keeps its minimum width.
+#[derive(Clone, Copy)]
+struct PeerRowFit {
+    age: bool,
+    compact_badge: bool,
+    status_word: bool,
+}
+
+/// Row items other than the name, each measured with the gap before it.
+#[derive(Clone, Copy)]
+struct PeerRowWidths {
+    name: f32,
+    word: f32,
+    badge: f32,
+    compact_badge: f32,
+}
+
+/// The age column and the gap before it.
+const PEER_AGE_WIDTH_PX: f32 = 30.0;
+
+fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
+    let name = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
+    let age = name + widths.badge + widths.word + PEER_AGE_WIDTH_PX <= room;
+    let compact_badge = !age && name + widths.badge + widths.word > room;
+    let badge = if compact_badge {
+        widths.compact_badge
+    } else {
+        widths.badge
+    };
+    PeerRowFit {
+        age,
+        compact_badge,
+        status_word: age || name + badge + widths.word <= room,
+    }
+}
+
+/// One line: status dot, name, optional role tag and badge, status word and last use. The name
+/// has priority for the width: the tag and the unread count only show when they fit, and in a
+/// narrow roster the age, the badge text and the status word give way. The tooltip has them all.
+fn render_peer_row(
+    theme: &TermothTheme,
+    id: (&'static str, usize),
+    peer: &AgentPeerItem,
+    now_ms: u64,
+    roster_width: f32,
+    text_system: &WindowTextSystem,
+) -> Stateful<Div> {
+    let (label_font, _, _) = ui_label_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let word = peer_status_label(peer.status);
+    let age = format_age(now_ms, peer.last_used_at_ms);
+    // Real widths in the fonts the row draws with; GPUI caches the shaped lines.
+    let text_width = |text: &SharedString, font: &Font, size: f32| {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: theme.colors.texto,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = text_system.shape_line(text.clone(), px(size), &[run], None);
+        f32::from(line.width).ceil()
+    };
+    // Chip padding, border and the gap before it.
+    let chip_width =
+        |text: &str| text_width(&SharedString::from(text.to_owned()), &metric_font, 9.5) + 16.0;
+
+    // `(full, compact)` text of the pending badge.
+    let pending_badge = if peer.needs_reply_count > 0 {
+        let count = peer.needs_reply_count;
+        Some((format!("{count} reply"), format!("↩{count}")))
+    } else if peer.awaiting_reply_count > 0 {
+        let count = peer.awaiting_reply_count;
+        Some((format!("{count} asked"), format!("?{count}")))
+    } else {
+        None
+    };
+    let widths = PeerRowWidths {
+        name: text_width(&peer.name, &label_font, 12.0),
+        word: text_width(&SharedString::from(word), &metric_font, 10.0) + 6.0,
+        badge: pending_badge
+            .as_ref()
+            .map_or(0.0, |(full, _)| chip_width(full)),
+        compact_badge: pending_badge
+            .as_ref()
+            .map_or(0.0, |(_, compact)| chip_width(compact)),
+    };
+    // Column and row padding, borders, the dot and its gap.
+    let room = roster_width - 55.0;
+    let fit = fit_peer_row(room, widths);
+
+    let mut details = vec![peer.name.clone()];
+    details.extend(peer.agent.clone());
+    for (count, what) in [
+        (peer.needs_reply_count, "to reply"),
+        (peer.awaiting_reply_count, "asked, waiting"),
+        (peer.pending_messages, "unread"),
+    ] {
+        if count > 0 {
+            details.push(SharedString::from(format!("{count} {what}")));
+        }
+    }
+    details.push(SharedString::from(match age.as_deref() {
+        Some("now") => format!("{word} · used just now"),
+        Some(age) => format!("{word} · used {age} ago"),
+        None => word.to_owned(),
+    }));
+
+    let badge = pending_badge.map(|(full, compact)| {
+        let text = if fit.compact_badge { compact } else { full };
+        (text, true)
+    });
+    // What the full name and the items kept by `fit` leave for the tag and the unread count.
+    let mut left = room - widths.name;
+    left -= if fit.compact_badge {
+        widths.compact_badge
+    } else {
+        widths.badge
+    };
+    if fit.status_word {
+        left -= widths.word;
+    }
+    if fit.age {
+        left -= PEER_AGE_WIDTH_PX;
+    }
+    let mut fits = |width: f32| {
+        let fits = width <= left;
+        if fits {
+            left -= width;
+        }
+        fits
+    };
+    let tag = peer.agent.as_ref().filter(|tag| {
+        let tag_lower = tag.trim().to_lowercase();
+        !tag_lower.is_empty()
+            && !peer.name.to_lowercase().starts_with(&tag_lower)
+            && fits(chip_width(tag))
+    });
+    let badge = badge.or_else(|| {
+        let text = format!("{} unread", peer.pending_messages);
+        (peer.pending_messages > 0 && fits(chip_width(&text))).then_some((text, false))
+    });
+
+    let chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
+        badge_chip(theme, text, bg, border, fg)
+            .px(px(4.0))
+            .py(px(0.5))
+            .text_size(px(9.5))
+            .line_height(px(12.0))
+    };
+    let meta = |text: SharedString| {
+        div()
+            .flex_shrink_0()
+            .font(metric_font.clone())
+            .text_size(px(10.0))
+            .line_height(px(13.0))
+            .text_color(theme.colors.apagado)
+            .child(text)
+    };
+
+    let name_keep = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
+
+    div()
+        .id(SharedString::from(format!(
+            "agent-view-peer-{}-{}",
+            id.0, id.1
+        )))
+        .tooltip(text_tooltip(theme, details))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(5.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(chrome_hairline(theme))
+        .child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .flex_shrink_0()
+                .rounded(theme.geometry.radius_pill)
+                .bg(peer_status_dot_color(theme, peer.status)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(name_keep))
+                .truncate()
+                .font(label_font)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(if peer.is_open() {
+                    theme.colors.papel
+                } else {
+                    theme.colors.texto
+                })
+                .child(peer.name.clone()),
+        )
+        .children(tag.map(|tag| {
+            chip(
+                tag.clone(),
+                theme.colors.carvao,
+                chrome_hairline(theme),
+                theme.colors.apagado,
+            )
+        }))
+        .children(badge.map(|(text, pending)| {
+            let (bg, border, fg) = if pending {
+                (
+                    theme.colors.cursor.alpha(0.16),
+                    theme.colors.cursor.alpha(0.42),
+                    theme.colors.cursor,
+                )
+            } else {
+                (
+                    theme.colors.carvao,
+                    chrome_hairline(theme),
+                    theme.colors.apagado,
+                )
+            };
+            chip(SharedString::from(text), bg, border, fg)
+        }))
+        .children(fit.status_word.then(|| meta(SharedString::from(word))))
+        .children(fit.age.then(|| {
+            meta(SharedString::from(age.unwrap_or_default()))
+                .w(px(24.0))
+                .flex()
+                .justify_end()
+        }))
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
@@ -1310,12 +1620,13 @@ fn render_mthop_install(theme: &TermothTheme, copied: bool, actions: &AgentViewA
 fn render_wide_roster_column(
     theme: &TermothTheme,
     model: &AgentViewModel,
+    text_system: &WindowTextSystem,
     border: &PanelBorder,
     scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> Div {
     let (sessions_section, peers_section) =
-        render_roster_sections(theme, model, border.width, actions);
+        render_roster_sections(theme, model, border.width, text_system, actions);
     let scroll_list = div()
         .id("agent-view-roster-scroll")
         .size_full()
@@ -1495,7 +1806,7 @@ fn render_inline_approvals_strip(
         if item.expanded {
             content = content.child(render_cas_inspect_box(theme, item, "agent-view", 156.0));
         } else if !item.summary_detail.is_empty() {
-            content = content.child(render_ask_summary_preview(theme, &item.summary_detail));
+            content = content.child(render_ask_summary_preview(theme, &item.summary_detail, 1));
         }
 
         let primary_actions = render_cas_action_buttons(
@@ -2318,6 +2629,21 @@ fn render_bottom_composer(
     }
 }
 
+/// Where Agent View draws: the region it fills and the window's text system, which measures the
+/// peer rows.
+pub struct AgentViewFrame<'a> {
+    pub size: Size<Pixels>,
+    pub text_system: &'a WindowTextSystem,
+}
+
+impl fmt::Debug for AgentViewFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentViewFrame")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Renders the Page 2 **Agent View** surface inside the main workspace region (sharing Termoth's
 /// `40px` command header, collapsible, resizable sidebar, and `26px` status footer with zero
 /// duplicate chrome).
@@ -2325,13 +2651,13 @@ fn render_bottom_composer(
 pub fn render_agent_view(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    content_size: Size<Pixels>,
+    frame: AgentViewFrame<'_>,
     roster_scroll_handle: &ScrollHandle,
     stream_scroll_handle: &ScrollHandle,
     roster_border: &PanelBorder,
     actions: &AgentViewActions,
 ) -> AnyElement {
-    let content_w = f32::from(content_size.width);
+    let content_w = f32::from(frame.size.width);
     let is_wide = !content_w.is_finite() || content_w >= AGENT_VIEW_WIDE_BREAKPOINT_PX;
 
     let context_bar = render_context_bar(theme, model, content_w, actions);
@@ -2351,8 +2677,14 @@ pub fn render_agent_view(
     let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {
-        let roster_col =
-            render_wide_roster_column(theme, model, roster_border, roster_scroll_handle, actions);
+        let roster_col = render_wide_roster_column(
+            theme,
+            model,
+            frame.text_system,
+            roster_border,
+            roster_scroll_handle,
+            actions,
+        );
 
         let mut stream_inner = div()
             .id("agent-view-stream-scroll")
@@ -2398,7 +2730,7 @@ pub fn render_agent_view(
         roster_border.track(columns)
     } else {
         let (sessions_section, peers_section) =
-            render_roster_sections(theme, model, content_w, actions);
+            render_roster_sections(theme, model, content_w, frame.text_system, actions);
 
         let mut stacked_scroll = div()
             .id("agent-view-stream-scroll")
@@ -2636,6 +2968,7 @@ mod tests {
             status: MthopPeerStatus::Online,
             pending_messages: 3,
             needs_reply_count: 1,
+            awaiting_reply_count: 0,
             last_used_at_ms: 42,
         };
         let timeline_item = AgentTimelineItem {
@@ -2656,7 +2989,12 @@ mod tests {
             mthop_bus: None,
             mthop_cmd_copied: false,
             total_pending_asks: 1,
+            agent_questions_count: 0,
             blocking_asks_count: 1,
+            now_ms: 1_700_000_000_000,
+            peer_filter: SharedString::from(format!("find-{canary}")),
+            peer_filter_focused: false,
+            offline_expanded: false,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
             timeline_filter_label: Some(SharedString::from(format!("filter-{canary}"))),
@@ -2679,6 +3017,7 @@ mod tests {
                 in_flight: false,
                 selected: false,
                 expanded: true,
+                question: None,
             }],
             feedback: Some(AsksHubFeedback {
                 kind: ResolutionFeedbackKind::Applied,
@@ -2706,6 +3045,39 @@ mod tests {
                 "free-text canary leaked into Debug output"
             );
         }
+    }
+
+    #[test]
+    fn peers_group_by_attention_running_and_offline_most_recent_first() {
+        let peer = |name: &'static str, status, needs, awaiting, used| AgentPeerItem {
+            name: SharedString::from(name),
+            agent: None,
+            status,
+            pending_messages: 0,
+            needs_reply_count: needs,
+            awaiting_reply_count: awaiting,
+            last_used_at_ms: used,
+        };
+        let peers = [
+            peer("idle-old", MthopPeerStatus::Online, 0, 0, 1),
+            peer("closed-recent", MthopPeerStatus::Offline, 0, 0, 9),
+            peer("asker", MthopPeerStatus::Listening, 0, 1, 2),
+            peer("closed-pending", MthopPeerStatus::Offline, 1, 0, 3),
+            peer("asked", MthopPeerStatus::Limited, 1, 0, 4),
+            peer("idle-new", MthopPeerStatus::Listening, 0, 0, 5),
+        ];
+        let names = |group: &[&AgentPeerItem]| -> Vec<String> {
+            group.iter().map(|peer| peer.name.to_string()).collect()
+        };
+
+        let groups = group_peers(&peers, "");
+        assert_eq!(names(&groups.attention), ["asked", "asker"]);
+        assert_eq!(names(&groups.running), ["idle-new", "idle-old"]);
+        assert_eq!(names(&groups.offline), ["closed-pending", "closed-recent"]);
+        assert_eq!(
+            names(&group_peers(&peers, "CLOSED-R").offline),
+            ["closed-recent"]
+        );
     }
 
     #[test]
