@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use termoth_adapters::{
-    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, read_decisions_file,
-    validate_real_directory,
+    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, PackScan, counted, notice_ask,
+    read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage,
     HookEventNotice, HookEventSummary, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId,
-    PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary,
+    PackStatus, PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
+    TimelineDiffOrigin, TimelineEventSummary,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
@@ -32,6 +32,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot,
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
+use crate::pack_monitor::{PACK_STALE_AFTER, PackMonitor, PackView};
 use crate::pane_actor::ClientId;
 use crate::store_worker::{StoreHandle, now_unix_u64};
 use crate::transport::{ClientOutbound, OutboundStatus};
@@ -558,6 +559,9 @@ pub(crate) struct ControlPlane {
     clients: Arc<StdMutex<HashMap<ClientId, ClientOutbound>>>,
     mthop: Arc<MthopReader>,
     workspace_roots: Vec<PathBuf>,
+    packs_dir: Option<PathBuf>,
+    pack_scan_interval: Duration,
+    pack_monitor: PackMonitor,
 }
 
 impl fmt::Debug for ControlPlane {
@@ -616,7 +620,21 @@ impl ControlPlane {
             clients: Arc::new(StdMutex::new(HashMap::new())),
             mthop,
             workspace_roots,
+            packs_dir: None,
+            pack_scan_interval: Duration::ZERO,
+            pack_monitor: PackMonitor::default(),
         })
+    }
+
+    /// Reads workflow packs from `packs_dir`, at most once per `scan_interval`.
+    pub(crate) fn with_packs(
+        mut self,
+        packs_dir: Option<PathBuf>,
+        scan_interval: Duration,
+    ) -> Self {
+        self.packs_dir = packs_dir;
+        self.pack_scan_interval = scan_interval;
+        self
     }
 
     fn spawn_expire_cleanup(self: &Arc<Self>, approval_id: ApprovalId, reason: &'static str) {
@@ -1919,7 +1937,8 @@ impl ControlPlane {
         let mthop_snapshot = self.mthop.refresh_snapshot().await;
         asks.extend(mthop_snapshot.pending_asks);
 
-        let decision_asks = self.collect_decision_asks(active_pane_cwds).await;
+        let roots = self.decision_roots(active_pane_cwds);
+        let decision_asks = self.collect_decision_asks(roots.clone()).await;
         asks.extend(decision_asks);
 
         // Rust's `sort_by_key` is a stable sort: preserves internal priority-tier ordering
@@ -1927,6 +1946,26 @@ impl ControlPlane {
         // while strictly ordering P0Critical -> P1Approval -> P2Reply -> P3Decision.
         asks.sort_by_key(|ask| ask.priority);
         asks.truncate(MAX_PENDING_ASKS);
+
+        let notice = |key: &str, title: &str, detail: &str| PackScan {
+            asks: vec![notice_ask(key, title.to_owned(), detail, now_unix_u64()).into()],
+            ..PackScan::default()
+        };
+        let pack_scan = match self.pack_view(roots.clone()) {
+            Some(PackView::Ready(scan)) => (*scan).clone(),
+            Some(PackView::Stuck) => notice(
+                "stuck",
+                "Workflow packs: scan is not finishing",
+                "Pack asks are hidden until a watched folder answers again.",
+            ),
+            Some(PackView::Failed) => notice(
+                "failed",
+                "Workflow packs: scan failed",
+                "Pack asks are hidden until a scan succeeds.",
+            ),
+            Some(PackView::Pending) | None => PackScan::default(),
+        };
+        append_pack_asks(&mut asks, pack_scan, &roots, now_unix_u64());
         asks
     }
 
@@ -1993,10 +2032,39 @@ impl ControlPlane {
         Ok(merged)
     }
 
-    async fn collect_decision_asks(
-        &self,
-        active_pane_cwds: Vec<PathBuf>,
-    ) -> Vec<PendingAskSummary> {
+    /// Lists the workflow pack files with their load status and caps, from the last finished
+    /// scan.
+    pub(crate) fn list_packs(&self, active_pane_cwds: Vec<PathBuf>) -> Vec<PackSummary> {
+        match self.pack_view(self.decision_roots(active_pane_cwds)) {
+            Some(PackView::Ready(scan)) => scan.packs.clone(),
+            Some(PackView::Stuck) => scan_problem("workflow pack scan is not finishing"),
+            Some(PackView::Failed) => scan_problem("workflow pack scan failed"),
+            Some(PackView::Pending) | None => Vec::new(),
+        }
+    }
+
+    /// The last finished pack scan, refreshed in the background. Nothing here is persisted.
+    fn pack_view(&self, roots: Vec<PathBuf>) -> Option<PackView> {
+        let packs_dir = self.packs_dir.clone()?;
+        let redactor = Arc::clone(&self.redactor);
+        Some(self.pack_monitor.view(
+            roots,
+            self.pack_scan_interval,
+            PACK_STALE_AFTER,
+            move |roots| {
+                scan_packs(
+                    &packs_dir,
+                    roots,
+                    DECISION_FILE_CANDIDATES,
+                    now_unix_u64(),
+                    &redactor,
+                )
+            },
+        ))
+    }
+
+    /// Configured workspace roots, then live pane directories, bounded and deduplicated.
+    fn decision_roots(&self, active_pane_cwds: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut roots = BTreeSet::new();
         for root in &self.workspace_roots {
             if root.is_absolute() {
@@ -2016,7 +2084,11 @@ impl ControlPlane {
                 }
             }
         }
-        if roots.is_empty() {
+        roots.into_iter().collect()
+    }
+
+    async fn collect_decision_asks(&self, root_list: Vec<PathBuf>) -> Vec<PendingAskSummary> {
+        if root_list.is_empty() {
             return Vec::new();
         }
 
@@ -2025,7 +2097,6 @@ impl ControlPlane {
         };
         let redactor = Arc::clone(&self.redactor);
         let now_ms = now_unix_u64();
-        let root_list: Vec<PathBuf> = roots.into_iter().collect();
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -2086,6 +2157,61 @@ impl ControlPlane {
             tracing::warn!(error = %err, "failed to persist control-plane timeline event");
         }
     }
+}
+
+fn scan_problem(detail: &str) -> Vec<PackSummary> {
+    vec![PackSummary {
+        file_name: String::new(),
+        status: PackStatus::Invalid,
+        id: String::new(),
+        name: String::new(),
+        version: String::new(),
+        detail: detail.to_owned(),
+        day_limit: None,
+        night_limit: None,
+    }]
+}
+
+/// Adds the pack lines after the others, which are already sorted and cut to
+/// [`MAX_PENDING_ASKS`], without displacing any of them. Asks from a root that is no longer
+/// current are left out, and lines that do not fit are counted in the list.
+fn append_pack_asks(
+    asks: &mut Vec<PendingAskSummary>,
+    scan: PackScan,
+    roots: &[PathBuf],
+    now_ms: u64,
+) {
+    let mut lines = scan.asks;
+    lines.retain(|ask| ask.roots.is_empty() || ask.roots.iter().any(|root| roots.contains(root)));
+    let room = MAX_PENDING_ASKS.saturating_sub(asks.len());
+    let mut full = None;
+    if lines.len() > room {
+        // One of the free places goes to the line that says what was cut.
+        let keep = room.saturating_sub(1);
+        let at_least = if scan.at_least { "at least " } else { "" };
+        let text = format!(
+            "Workflow packs: {at_least}{} not shown, the list is full",
+            counted(lines.len() - keep, "line")
+        );
+        lines.truncate(keep);
+        if room > 0 {
+            full = Some(notice_ask(
+                "list-full",
+                text,
+                "Resolve other asks to see them.",
+                now_ms,
+            ));
+        } else if let Some(last) = asks.iter_mut().rev().find(|ask| ask.approval_id.is_none()) {
+            // No free place: noted on the last line, never on an approval.
+            last.detail.insert_str(0, &format!("[{text}] "));
+            let end = last.detail.floor_char_boundary(MAX_PROTOCOL_TEXT_BYTES);
+            last.detail.truncate(end);
+        }
+    }
+    // Cut in turns above, listed by pack and root here.
+    lines.sort_by_key(|ask| ask.group);
+    asks.extend(lines.into_iter().map(|ask| ask.summary));
+    asks.extend(full);
 }
 
 fn read_decision_files_from_roots(
@@ -2257,5 +2383,52 @@ fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookE
         exit_code: record.exit_code,
         duration_ms: record.duration_ms,
         created_at_ms: record.timestamp_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use termoth_adapters::PackAsk;
+
+    use super::*;
+
+    #[test]
+    fn pack_lines_never_displace_other_asks_and_follow_current_roots() {
+        let current = PathBuf::from("current");
+        let pack = |key: &str, root: Option<&PathBuf>| PackAsk {
+            roots: root.into_iter().cloned().collect(),
+            ..notice_ask(key, key.to_owned(), "", 1).into()
+        };
+        let old = PathBuf::from("closed");
+        let lines = || {
+            vec![
+                pack("notice", None),
+                pack("old", Some(&old)),
+                pack("a", Some(&current)),
+                pack("b", Some(&current)),
+            ]
+        };
+        for others in [0, MAX_PENDING_ASKS - 2, MAX_PENDING_ASKS] {
+            let core: Vec<_> = (0..others)
+                .map(|index| notice_ask(&index.to_string(), "core".to_owned(), "", 1))
+                .collect();
+            let mut asks = core.clone();
+            let scan = PackScan {
+                asks: lines(),
+                ..PackScan::default()
+            };
+            append_pack_asks(&mut asks, scan, std::slice::from_ref(&current), 1);
+
+            assert!(asks.len() <= MAX_PENDING_ASKS);
+            let ids = |list: &[PendingAskSummary]| -> Vec<String> {
+                list.iter().map(|ask| ask.ask_id.clone()).collect()
+            };
+            assert_eq!(ids(&asks[..others]), ids(&core));
+            assert!(asks.iter().all(|ask| ask.title != "old"));
+            let said_cut = asks
+                .iter()
+                .any(|ask| ask.title.contains("not shown") || ask.detail.contains("not shown"));
+            assert_eq!(said_cut, others > 0, "{others} other asks");
+        }
     }
 }
