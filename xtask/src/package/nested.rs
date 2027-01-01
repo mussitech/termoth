@@ -363,36 +363,7 @@ pub(super) fn check_dependencies(package: &Package) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// Names the Zig that `termoth-vt-sys` will run, looked up the way its build script does.
-fn report_zig() {
-    let name = non_empty_env("TERMOTH_VT_ZIG")
-        .or_else(|| non_empty_env("ZIG"))
-        .unwrap_or_else(|| "zig".to_owned());
-    let path = env::var_os("PATH")
-        .filter(|_| !name.contains('/'))
-        .and_then(|paths| {
-            env::split_paths(&paths)
-                .map(|dir| dir.join(&name))
-                .find(|candidate| candidate.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from(&name));
-    let version = Command::new(&path)
-        .arg("version")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    println!(
-        "Zig: {} at {}",
-        version.as_deref().unwrap_or("unknown version"),
-        path.display()
-    );
-}
-
 pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
-    if package.vt.is_none() {
-        report_zig();
-    }
     let remaps = path_remaps(package)?;
     let mut rustflags: Vec<String> = remaps
         .iter()

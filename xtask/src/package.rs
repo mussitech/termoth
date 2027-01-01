@@ -66,6 +66,9 @@ struct Package {
     triple: &'static str,
     build_dir: PathBuf,
     toolchain: Toolchain,
+    out_dir: PathBuf,
+    /// Commit and tree state, read before anything was resolved from the checkout.
+    source: String,
     /// `None` while no `libghostty-vt` archive is pinned (Linux): it is built from source.
     vt: Option<(CachedArchive, TargetSpec, String)>,
     conpty: Option<CachedArchive>,
@@ -85,16 +88,20 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
 
     let root = workspace_root()?;
+    let target_dir = std::path::absolute(
+        non_empty_env("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from),
+    )?;
+    let out_dir = normalize_out_dir(&out_arg.unwrap_or_else(|| target_dir.join("package")))?;
+    // Read first: a checkout that moves at any later point is refused after staging.
+    let source = source_state(&root, &out_dir);
+    print!("Source:\n{source}");
+
     let version = workspace_version(&root)?;
     check_metadata_versions(&root, &version)?;
 
     let toolchain = Toolchain::resolve(&root)?;
 
     let triple = default_host_target()?;
-    let target_dir = std::path::absolute(
-        non_empty_env("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from),
-    )?;
-    let out_dir = normalize_out_dir(&out_arg.unwrap_or_else(|| target_dir.join("package")))?;
     let build_dir = target_dir.join("package-build");
     let vt = cached_vt(&root, triple)?;
     let conpty = if cfg!(windows) {
@@ -109,6 +116,8 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
         triple,
         build_dir,
         toolchain,
+        out_dir,
+        source,
         vt,
         conpty,
     };
@@ -125,15 +134,12 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     // Both locks are held until the package is published, so a second run cannot rebuild under
     // our feet. The output is checked before anything in the build directory is deleted.
     let _build_lock = lock_build_dir(&package.build_dir)?;
-    let output = Output::open(&out_dir, &package.build_dir, &name, &archive_name)?;
-    // Read only now: waiting for a lock can take long enough for the checkout to move.
-    let source = source_state(&package.root);
-    print!("Source:\n{source}");
+    let output = Output::open(&package.out_dir, &package.build_dir, &name, &archive_name)?;
     clean_build_dir(&package)?;
     build_binaries(&package)?;
 
-    let archive = output
-        .publish(|work, archive| stage_and_archive(&package, &source, &name, work, archive))?;
+    let archive =
+        output.publish(|work, archive| stage_and_archive(&package, &name, work, archive))?;
     println!("Packaged -> {}", archive.display());
     println!(
         "Checksums -> {}",
@@ -142,17 +148,29 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Which source is being packaged. Informational: a dirty tree is not refused.
-fn source_state(root: &Path) -> String {
+/// Which source is being packaged. Informational: a dirty tree is not refused. What this command
+/// itself wrote into `out_dir` does not count.
+fn source_state(root: &Path, out_dir: &Path) -> String {
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("--no-optional-locks")
-            .arg("-C")
+        let mut command = Command::new("git");
+        // A global ignore file must not hide an untracked source file.
+        command
+            .args(["--no-optional-locks", "-c", "core.excludesFile=", "-C"])
             .arg(root)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
+            .args(args);
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+        ] {
+            command.env_remove(name);
+        }
+        command
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -164,11 +182,25 @@ fn source_state(root: &Path) -> String {
     );
     let git = |args: &[&str]| own_repository.then(|| git(args)).flatten();
     let commit = git(&["rev-parse", "HEAD"]);
-    let state = git(&["status", "--porcelain", "--untracked-files=normal"]).map(|changes| {
-        match changes.is_empty() {
-            true => "clean",
-            false => "dirty",
-        }
+    // Missing before the first run, when there is nothing of ours to skip.
+    let out = fs::canonicalize(out_dir).ok();
+    let top = fs::canonicalize(root).ok();
+    let own = |entry: &str| {
+        let (Some(path), Some(top), Some(out)) = (entry.strip_prefix("?? "), &top, &out) else {
+            return false;
+        };
+        let path = top.join(path);
+        let first = path
+            .strip_prefix(out)
+            .ok()
+            .and_then(|p| p.components().next());
+        first.is_some_and(|first| first.as_os_str() == LOCK_FILE || has_marker(&out.join(first)))
+    };
+    // `all` lists files one by one, and also overrides a configuration that hides them.
+    let status = git(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+    let state = status.map(|changes| match changes.split_terminator('\0').all(own) {
+        true => "clean",
+        false => "dirty",
     });
     format!(
         "commit {}\ntree {}\n",
@@ -343,7 +375,6 @@ fn clean_build_dir(package: &Package) -> Result<(), Box<dyn Error>> {
 
 fn stage_and_archive(
     package: &Package,
-    source: &str,
     name: &str,
     work: &Path,
     archive: &Path,
@@ -392,7 +423,7 @@ fn stage_and_archive(
         stage_repo_file(&package.root, parts, &top, parts, 0o644)?;
     }
     let source_file = top.join(SOURCE_FILE);
-    fs::write(&source_file, source)?;
+    fs::write(&source_file, &package.source)?;
     set_unix_mode(&source_file, 0o644)?;
 
     let prefixes: Vec<String> = path_remaps(package)?
@@ -400,8 +431,14 @@ fn stage_and_archive(
         .map(|(from, _)| from)
         .collect();
     scan_for_prefixes(&tree, &prefixes)?;
-    if source_state(&package.root) != source {
-        return Err("the checkout changed while it was being packaged; run package again".into());
+    let now = source_state(&package.root, &package.out_dir);
+    if now != package.source {
+        // Neither a commit nor a clean or dirty state is spelled this way.
+        return Err(match now.contains("unknown") {
+            true => "git failed while re-reading the source state; nothing was packaged",
+            false => "the checkout changed while it was being packaged; run package again",
+        }
+        .into());
     }
     write_archive(work, &tree, archive)
 }
