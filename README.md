@@ -10,7 +10,7 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down.
 - **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
-  - A daemon that is already running keeps running after you rebuild without a version change. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again.
+  - A daemon that is already running does not pick up a rebuild. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again. On Windows, close the app and shut the daemon down before you rebuild, because running programs cannot be replaced.
   - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
   - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
   - Terminals do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
@@ -26,8 +26,8 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 **Check every request in the agent's own terminal before you approve it.** That terminal has the full request; Termoth's approval screen shows only a summary:
 
 - The title can be the description the agent wrote, not the command.
-- A request with a file path and no command shows the tool name and the path, never the file content.
-- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name marks a secret, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed, long text is cut and other fields are not shown.
+- A request with a recognised file path and no command shows the tool name and the path, not the file content.
+- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name ends in a known word, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed and long text is cut. If Termoth finds no command or file path in the request, it shows the tool's input, which can include file content and secrets; otherwise other fields are not shown.
 
 The risk level is only a hint. If anything is unclear, deny the request.
 
@@ -147,7 +147,7 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`state.db` also keeps recent agent requests (up to 5,000 resolved ones), including their commands. Only secrets that match the known patterns are redacted there.
+`state.db` also keeps recent agent requests, including their commands, whether approved or not: up to 5,000 resolved requests, plus an activity timeline of up to 10,000 events that repeats the commands. It also stores terminal activity: pane titles, folders, command times and exit codes, notifications, and command text when the shell reports it. Only secrets that match the known patterns are redacted there.
 
 ## More
 
