@@ -509,18 +509,24 @@ impl ExtractedCommand {
     /// escaping `'` as `'\''` cannot defeat secret patterns, then a post-format redaction pass
     /// runs as defense-in-depth.
     fn format_redacted_display(&self, redactor: &Redactor) -> String {
+        self.format_display(redactor, false)
+    }
+
+    /// The display a person reads: [`Self::format_redacted_display`] with what is hidden marked.
+    fn format_marked_display(&self, redactor: &Redactor) -> String {
+        self.format_display(redactor, true)
+    }
+
+    fn format_display(&self, redactor: &Redactor, mark: bool) -> String {
         match self {
-            Self::ShellString(s) => redactor.redact_and_sanitize(s, false, usize::MAX),
-            Self::Argv(args) => {
-                let redacted_args = redact_argv_cross_arg(args, redactor);
-                let formatted = format_posix_argv(&redacted_args);
-                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
-            }
+            Self::ShellString(s) if mark => redact_marked(redactor, s),
+            Self::ShellString(s) => redact_text(redactor, s),
+            Self::Argv(args) => format_argv_display(args, redactor, mark, format_posix_argv),
             Self::ShellWithArgs(s, args) => {
-                let mut redacted = redact_argv_cross_arg(&shell_argv(s, args), redactor);
-                let tail = redacted.split_off(1);
-                let formatted = format!("{} {}", redacted.concat(), format_posix_argv(&tail));
-                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
+                format_argv_display(&shell_argv(s, args), redactor, mark, |words| {
+                    let (shell, tail) = words.split_at(words.len().min(1));
+                    format!("{} {}", shell.concat(), format_posix_argv(tail))
+                })
             }
         }
     }
@@ -565,6 +571,35 @@ impl ExtractedCommand {
             }
         }
     }
+}
+
+/// Arguments are redacted together as they are without marks, which would split a secret. Only an
+/// argument that this left as it is alone gets its marks, and none does if the joined text still
+/// had something to redact.
+fn format_argv_display(
+    args: &[String],
+    redactor: &Redactor,
+    mark: bool,
+    format: impl Fn(&[String]) -> String,
+) -> String {
+    let redacted = redact_argv_cross_arg(args, redactor);
+    let formatted = format(&redacted);
+    let plain = redact_text(redactor, &formatted);
+    if !mark || plain != formatted {
+        return plain;
+    }
+    let marked: Vec<String> = args
+        .iter()
+        .zip(redacted)
+        .map(|(raw, redacted)| {
+            if redact_text(redactor, raw) == redacted {
+                redact_marked(redactor, raw)
+            } else {
+                redacted
+            }
+        })
+        .collect();
+    redact_text(redactor, &format(&marked))
 }
 
 fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
@@ -737,6 +772,15 @@ pub(crate) fn redact_sanitize_and_bound_line(
     truncate_utf8_bytes(&sanitized, max_bytes)
 }
 
+fn redact_marked(redactor: &Redactor, text: &str) -> String {
+    redactor.redact_and_mark(text).0
+}
+
+/// One line of shown text, with what is hidden marked.
+fn redact_marked_line(redactor: &Redactor, text: &str) -> String {
+    collapse_single_line_whitespace(&redact_marked(redactor, text))
+}
+
 fn escape_non_marker_closing_brackets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
@@ -776,7 +820,7 @@ fn escape_non_marker_closing_brackets(input: &str) -> String {
 /// `[target: ...]` prefix, replacing unredacted `]` characters so untrusted paths cannot break out
 /// of or visually spoof the prefix while preserving emitted `[REDACTED:...]` tags.
 fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String {
-    let (redacted, count) = redactor.redact_and_sanitize_with_count(path, true, usize::MAX);
+    let (redacted, count) = redactor.redact_and_mark(path);
     let sanitized = collapse_single_line_whitespace(&redacted);
     if count == 0 {
         sanitized.replace(']', "?")
@@ -792,10 +836,7 @@ fn trim_drops_more_than_blanks(text: &str) -> bool {
 }
 
 fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
-    redactor
-        .redact_and_sanitize(input, false, usize::MAX)
-        .trim()
-        .to_owned()
+    redact_marked(redactor, input).trim().to_owned()
 }
 
 fn redact_text(redactor: &Redactor, text: &str) -> String {
@@ -965,7 +1006,7 @@ fn prepare_reading(
     let bare_display = extracted
         .bare_command
         .as_ref()
-        .map(|cmd| cmd.format_redacted_display(redactor));
+        .map(|cmd| cmd.format_marked_display(redactor));
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
     // A whole input is rated before redaction. It is dropped if redacting it as one text differs
@@ -995,7 +1036,7 @@ fn prepare_reading(
     let redacted_cmd_display = extracted
         .command
         .as_ref()
-        .map(|cmd| cmd.format_redacted_display(redactor));
+        .map(|cmd| cmd.format_marked_display(redactor));
     let (summary, kind, summary_dropped) = build_summary(
         agent,
         &event,
@@ -1014,7 +1055,7 @@ fn prepare_reading(
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
     if !extracted.omissions.shown.is_empty() {
         let options = ExtractedCommand::Argv(extracted.omissions.shown.clone())
-            .format_redacted_display(redactor);
+            .format_marked_display(redactor);
         let line = collapse_single_line_whitespace(&options);
         if joins_cleanly(redactor, &[&summary, &line], " ")
             && joins_cleanly(redactor, &[&redacted_command, &options], " ")
@@ -1481,6 +1522,10 @@ pub(crate) fn is_shell_tool(name: &str) -> bool {
         && KNOWN_TOOLS
             .first()
             .is_some_and(|shells| shells.names.contains(&name))
+}
+
+pub(crate) fn is_known_tool(name: &str) -> bool {
+    KNOWN_TOOLS.iter().any(|tool| tool.names.contains(&name))
 }
 
 pub(crate) fn is_blank(value: &Value) -> bool {
@@ -2556,7 +2601,7 @@ fn strips_printable_text(text: &str) -> bool {
     !printable(&stripped).eq(printable(&uncoloured))
 }
 
-/// The one-line summary, what its text is and, when it had to be dropped, the part left out of it.
+/// The summary, one line unless it is a command, what its text is and, when it had to be dropped, the part left out of it.
 fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
@@ -2600,8 +2645,13 @@ fn build_summary(
             HookDetailKind::Unknown,
         ),
     };
-    let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
-    let mut subject = line(subject);
+    let line = |part: &str| redact_marked_line(redactor, part);
+    // A command keeps its line breaks, so that it never reads as one command.
+    let mut subject = if extracted.explicit_summary.is_none() && redacted_cmd_display.is_some() {
+        redact_trimmed(subject, redactor)
+    } else {
+        line(subject)
+    };
     if extracted.explicit_summary.is_none() && redacted_cmd_display.is_none() {
         subject = quote_before_options(subject, extracted);
     }
@@ -2636,7 +2686,7 @@ fn command_parts(
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
 ) -> (Option<(String, &'static str)>, String) {
-    let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
+    let line = |part: &str| redact_marked_line(redactor, part);
     match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
@@ -2838,7 +2888,7 @@ fn compose_texts(
     let mut unshown = Vec::new();
     let mut shown = 0usize;
     for (key, cmd) in &omissions.conflicting {
-        let display = cmd.format_redacted_display(redactor);
+        let display = cmd.format_marked_display(redactor);
         let line = format!("{key}: {}", escape_untrusted(display.trim(), redactor));
         // The second separator stops a match left open by the text above from taking the label.
         let separator = ["\n", "\n| "]

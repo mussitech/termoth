@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::RedactError;
+use crate::pieces::{marked_kind, push_mark};
 
 /// Explicit NFA compile memory ceiling (8 MiB) so untrusted custom rules cannot exhaust RAM.
 const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
@@ -853,6 +854,25 @@ impl Redactor {
         single_line: bool,
         max_bytes: usize,
     ) -> (String, usize) {
+        self.redact_and_clean(raw, single_line, max_bytes, false)
+    }
+
+    /// [`Self::redact_and_sanitize_with_count`] for text a person reads before approving it: line
+    /// breaks stay, and each control, bidirectional or invisible character outside a redacted span
+    /// is shown as `\u{27e8}U+XXXX\u{27e9}` instead of vanishing. The same spans are redacted.
+    /// Apply it to the original text: a mark splits a secret for any later pass.
+    #[must_use]
+    pub fn redact_and_mark(&self, raw: &str) -> (String, usize) {
+        self.redact_and_clean(raw, false, usize::MAX, true)
+    }
+
+    fn redact_and_clean(
+        &self,
+        raw: &str,
+        single_line: bool,
+        max_bytes: usize,
+        mark: bool,
+    ) -> (String, usize) {
         if raw.is_empty() {
             return (String::new(), 0);
         }
@@ -931,10 +951,12 @@ impl Redactor {
             + report_boundary_findings.len()
             + report_collapsed_findings.len();
         if total_findings == 0 {
-            return (
-                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
-                0,
-            );
+            let clean = if mark {
+                mark_hidden(raw, &pre_cleaned, &[]).0
+            } else {
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls)
+            };
+            return (clean, 0);
         }
 
         let mut intervals: Vec<(usize, usize, u8, String)> = Vec::with_capacity(total_findings);
@@ -981,13 +1003,18 @@ impl Redactor {
         );
 
         if intervals.is_empty() {
-            return (
-                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
-                0,
-            );
+            let clean = if mark {
+                mark_hidden(raw, &pre_cleaned, &[]).0
+            } else {
+                finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls)
+            };
+            return (clean, 0);
         }
 
         let merged = merge_intervals(intervals);
+        if mark {
+            return mark_hidden(raw, &pre_cleaned, &merged);
+        }
 
         let mut redacted = String::with_capacity(pre_cleaned.len());
         let mut cursor = 0usize;
@@ -1000,12 +1027,7 @@ impl Redactor {
                 push_clean_slice(&mut redacted, prefix, single_line);
             }
             if let Some(secret_slice) = pre_cleaned.get(start..end) {
-                let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
-                redacted.push_str("[REDACTED:");
-                redacted.push_str(&kind);
-                redacted.push(':');
-                redacted.push_str(&hash_prefix);
-                redacted.push(']');
+                push_redaction_marker(&mut redacted, &kind, secret_slice);
                 emitted_count += 1;
             }
             cursor = end;
@@ -1201,12 +1223,7 @@ impl Redactor {
                 out.push_str(prefix);
             }
             if let Some(secret_slice) = lf_clean.get(start..end) {
-                let hash_prefix = sha256_prefix4(secret_slice.as_bytes());
-                out.push_str("[REDACTED:");
-                out.push_str(&kind);
-                out.push(':');
-                out.push_str(&hash_prefix);
-                out.push(']');
+                push_redaction_marker(&mut out, &kind, secret_slice);
                 let lf_count = secret_slice.bytes().filter(|&b| b == b'\n').count();
                 for _ in 0..lf_count {
                     out.push('\n');
@@ -1708,6 +1725,67 @@ fn finalize_clean_text(
     let mut out = String::with_capacity(pre_cleaned.len());
     push_clean_slice(&mut out, pre_cleaned, true);
     truncate_utf8(&out, max_bytes).to_owned()
+}
+
+fn push_redaction_marker(out: &mut String, kind: &str, secret: &str) {
+    out.push_str("[REDACTED:");
+    out.push_str(kind);
+    out.push(':');
+    out.push_str(&sha256_prefix4(secret.as_bytes()));
+    out.push(']');
+}
+
+/// `pre_cleaned` with the spans of `merged` redacted and, outside them, a mark for every character
+/// of `raw` that cleaning removed or that is drawn as a mark. Printable text of a removed escape
+/// sequence stays removed: no redaction pass read it in place.
+fn mark_hidden(
+    raw: &str,
+    pre_cleaned: &str,
+    merged: &[(usize, usize, u8, String)],
+) -> (String, usize) {
+    let mark_all = |out: &mut String, start: usize, end: usize| {
+        for ch in raw.get(start..end).unwrap_or_default().chars() {
+            if ch != '\n' && marked_kind(ch).is_some() {
+                push_mark(out, ch);
+            }
+        }
+    };
+    let mut out = String::with_capacity(pre_cleaned.len());
+    let mut spans = merged.iter().peekable();
+    let (mut pre_pos, mut redacted_to, mut count) = (0_usize, 0_usize, 0_usize);
+    for_each_clean_unit(raw, |unit| {
+        let emitted = match unit {
+            CleanUnit::Keep { ch, .. } => ch.len_utf8(),
+            CleanUnit::LineSep { .. } => 1,
+            CleanUnit::StrippedControlOrEscape { .. } | CleanUnit::StrippedInvisible { .. } => 0,
+        };
+        // A span opens on the first character it covers, so what was removed before it is marked.
+        while emitted > 0
+            && let Some((start, end, _, kind)) = spans.next_if(|span| span.0 < pre_pos + emitted)
+        {
+            if let Some(secret) = pre_cleaned.get(*start..*end) {
+                push_redaction_marker(&mut out, kind, secret);
+                redacted_to = *end;
+                count += 1;
+            }
+        }
+        if pre_pos >= redacted_to {
+            match unit {
+                CleanUnit::Keep { ch, .. } if ch != '\n' && marked_kind(ch).is_some() => {
+                    push_mark(&mut out, ch);
+                }
+                CleanUnit::Keep { ch, .. } => out.push(ch),
+                CleanUnit::LineSep { start, end } => {
+                    mark_all(&mut out, start, end);
+                    out.push('\n');
+                }
+                CleanUnit::StrippedControlOrEscape { start, end }
+                | CleanUnit::StrippedInvisible { start, end } => mark_all(&mut out, start, end),
+            }
+        }
+        pre_pos += emitted;
+    });
+    (out, count)
 }
 
 fn push_direct_findings(

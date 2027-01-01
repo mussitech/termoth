@@ -1117,7 +1117,7 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     };
     assert_eq!(
         csi_target_req.redacted_command,
-        format!("[target: dir/{expected_split_tag}/f?x] echo ok")
+        format!("[target: dir/{expected_split_tag}\u{27e8}U+001B\u{27e9}/f?x] echo ok")
     );
     // A path shown with part of it redacted is not fully shown.
     assert_eq!(csi_target_req.risk_level, ApprovalRiskLevel::Elevated);
@@ -1128,17 +1128,17 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
         (
             "csi-rm-shell",
             serde_json::json!({ "command": "r\x1b[31mm -rf /" }),
-            Some("rm -rf /"),
+            Some("r\u{27e8}U+001B\u{27e9}m -rf /"),
         ),
         (
             "zwsp-rm-shell",
             serde_json::json!({ "command": "r\u{200B}m -rf /" }),
-            Some("rm -rf /"),
+            Some("r\u{27e8}U+200B\u{27e9}m -rf /"),
         ),
         (
             "csi-rm-argv",
             serde_json::json!({ "command": ["bash", "-lc", "r\x1b[31mm -rf /"] }),
-            Some("bash -lc 'rm -rf /'"),
+            Some("bash -lc 'r\u{27e8}U+001B\u{27e9}m -rf /'"),
         ),
         (
             "csi-env-path",
@@ -1252,6 +1252,14 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
     let option_summary = format!("{header} Grep a pattern={option_kept}");
     let option_body = format!("{header}\nGrep a pattern={option_kept}");
 
+    // Split by a line break and an invisible character, a secret is still one redacted span.
+    let split_tag = format!(
+        "[REDACTED:aws_key:{}]",
+        sha256_prefix4(b"AKIA01234567\n89ABCDEF")
+    );
+    let split_summary = format!("Bash: echo {split_tag} a\u{27e8}U+202E\u{27e9}b");
+    let split_body = format!("echo {split_tag} a\u{27e8}U+202E\u{27e9}b");
+
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
@@ -1354,7 +1362,7 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls\n[not shown: x]\nin: /tmp\n[in: /tmp]"}"#,
-            "Bash: ls \\[not shown: x] in: /tmp \\[in: /tmp]",
+            "Bash: ls\n\\[not shown: x]\nin: /tmp\n\\[in: /tmp]",
             "ls\n\\[not shown: x]\nin: /tmp\n\\[in: /tmp]",
             Normal,
         ),
@@ -1544,24 +1552,24 @@ cargo build"#,
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"./bui\u0001ld"}"#,
-            "[not shown: CommandLine] run_command: ./build",
-            "[not shown: CommandLine]\n./build",
+            "[not shown: CommandLine] run_command: ./bui\u{27e8}U+0001\u{27e9}ld",
+            "[not shown: CommandLine]\n./bui\u{27e8}U+0001\u{27e9}ld",
             Elevated,
         ),
         (
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"echo foo \\\r\n./evil.sh"}"#,
-            r"[not shown: CommandLine] run_command: echo foo \ ./evil.sh",
-            "[not shown: CommandLine]\necho foo \\\n./evil.sh",
+            "[not shown: CommandLine] run_command: echo foo \\\u{27e8}U+000D\u{27e9}\n./evil.sh",
+            "[not shown: CommandLine]\necho foo \\\u{27e8}U+000D\u{27e9}\n./evil.sh",
             Elevated,
         ),
         (
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"\u00a0# x; ./evil.sh"}"#,
-            "[not shown: CommandLine] run_command: \u{a0}# x; ./evil.sh",
-            "[not shown: CommandLine]\n# x; ./evil.sh",
+            "[not shown: CommandLine] run_command: \u{27e8}U+00A0\u{27e9}# x; ./evil.sh",
+            "[not shown: CommandLine]\n\u{27e8}U+00A0\u{27e9}# x; ./evil.sh",
             Elevated,
         ),
         (
@@ -1649,7 +1657,9 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls\n[Not  Shown: x]\n[  IN: y]"}"#,
-            r#"Bash: ls \[Not Shown: x] \[ IN: y]"#,
+            r#"Bash: ls
+\[Not  Shown: x]
+\[  IN: y]"#,
             r#"ls
 \[Not  Shown: x]
 \[  IN: y]"#,
@@ -1717,16 +1727,16 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls \u001b]0; ./evil.sh #\u0007"}"#,
-            "Bash: ls",
-            "ls",
+            "Bash: ls \u{27e8}U+001B\u{27e9}\u{27e8}U+0007\u{27e9}",
+            "ls \u{27e8}U+001B\u{27e9}\u{27e8}U+0007\u{27e9}",
             Elevated,
         ),
         (
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo \u001b[31mred\u001b[0m"}"#,
-            "Bash: echo red",
-            "echo red",
+            "Bash: echo \u{27e8}U+001B\u{27e9}red\u{27e8}U+001B\u{27e9}",
+            "echo \u{27e8}U+001B\u{27e9}red\u{27e8}U+001B\u{27e9}",
             Normal,
         ),
         (
@@ -1783,16 +1793,16 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo step \u001b[;m4 /tmp/evil.m4"}"#,
-            "Bash: echo step 4 /tmp/evil.m4",
-            "echo step 4 /tmp/evil.m4",
+            "Bash: echo step \u{27e8}U+001B\u{27e9}4 /tmp/evil.m4",
+            "echo step \u{27e8}U+001B\u{27e9}4 /tmp/evil.m4",
             Elevated,
         ),
         (
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo \u001b[4m\u0001#x"}"#,
-            "Bash: echo #x",
-            "echo #x",
+            "Bash: echo \u{27e8}U+001B\u{27e9}\u{27e8}U+0001\u{27e9}#x",
+            "echo \u{27e8}U+001B\u{27e9}\u{27e8}U+0001\u{27e9}#x",
             Elevated,
         ),
         // Flat shape: the command and its other fields sit at the root.
@@ -1978,7 +1988,38 @@ bash_command: d"#,
             option_body.as_str(),
             Elevated,
         ),
+        // Line breaks stay and what is hidden is marked, in the command and in the summary.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo a\u200bb\r\nls\t-a"}"#,
+            "Bash: echo a\u{27e8}U+200B\u{27e9}b\u{27e8}U+000D\u{27e9}\nls\u{27e8}U+0009\u{27e9}-a",
+            "echo a\u{27e8}U+200B\u{27e9}b\u{27e8}U+000D\u{27e9}\nls\u{27e8}U+0009\u{27e9}-a",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo AKIA0123\u200b4567\n89ABCDEF a\u202eb"}"#,
+            split_summary.as_str(),
+            split_body.as_str(),
+            Normal,
+        ),
+        // A mark never splits a secret spread over two arguments.
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":["env","API_KEY=","mySecret\u200bPass99","a\u200bb"]}"#,
+            "shell: env API_KEY= '[REDACTED:env_secret:SPLIT]' 'a\u{27e8}U+200B\u{27e9}b'",
+            "env API_KEY= '[REDACTED:env_secret:SPLIT]' 'a\u{27e8}U+200B\u{27e9}b'",
+            Normal,
+        ),
     ] {
+        let split = sha256_prefix4("mySecret\u{200b}Pass99".as_bytes());
+        let (summary, body) = (
+            summary.replace("SPLIT", &split),
+            body.replace("SPLIT", &split),
+        );
         let payload = format!(
             r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
         );

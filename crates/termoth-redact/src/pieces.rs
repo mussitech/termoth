@@ -1,6 +1,8 @@
 //! Splits unredacted text into pieces to draw, so that no character vanishes from the screen or is
 //! drawn out of the order it runs in.
 
+use core::fmt::Write as _;
+
 use crate::is_unsafe_invisible_or_control;
 
 /// Why a character is drawn as a mark with its code point instead of as itself.
@@ -38,7 +40,7 @@ impl core::fmt::Debug for TextPiece<'_> {
     }
 }
 
-fn marked_kind(ch: char) -> Option<MarkedKind> {
+pub(crate) fn marked_kind(ch: char) -> Option<MarkedKind> {
     match ch {
         '\u{061C}'
         | '\u{200E}'
@@ -72,6 +74,12 @@ fn marked_kind(ch: char) -> Option<MarkedKind> {
         | '\u{1D167}'..='\u{1D169}' => Some(MarkedKind::Invisible),
         _ => None,
     }
+}
+
+/// The visible form of a [`TextPiece::Marked`] character inside a string.
+pub(crate) fn push_mark(out: &mut String, ch: char) {
+    // Writing to a `String` cannot fail.
+    let _ = write!(out, "\u{27e8}U+{:04X}\u{27e9}", u32::from(ch));
 }
 
 /// Every character of `text` is in exactly one piece, in order. Linear in its length.
