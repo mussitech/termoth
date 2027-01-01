@@ -22,9 +22,9 @@ unsound = "all"
 unused-ignored-advisory = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "Unmaintained (non-CVE, non-unsound) ttf-parser 0.25.1 pulled by upstream gpui 0.3.0; No safe upgrade is available." },
-    { id = "RUSTSEC-2026-0370", reason = "Unmaintained (non-CVE, non-unsound) zvariant 5.15.2 pulled by upstream zbus 5.19.2 <- atspi-common <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
-    { id = "RUSTSEC-2026-0371", reason = "Unmaintained (non-CVE, non-unsound) zbus_names 4.3.5 pulled by upstream zbus 5.19.2 <- atspi-common <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
-    { id = "RUSTSEC-2026-0372", reason = "Unmaintained (non-CVE, non-unsound) zvariant_derive 5.15.1 pulled by upstream zvariant 5.15.2 <- zbus 5.19.2 <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
+    { id = "RUSTSEC-2026-0370", reason = "Unmaintained (non-CVE, non-unsound) zvariant 5.15.2 pulled by upstream zbus 5.19.3 <- atspi-common <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
+    { id = "RUSTSEC-2026-0371", reason = "Unmaintained (non-CVE, non-unsound) zbus_names 4.3.5 pulled by upstream zbus 5.19.3 <- atspi-common <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
+    { id = "RUSTSEC-2026-0372", reason = "Unmaintained (non-CVE, non-unsound) zvariant_derive 5.15.1 pulled by upstream zvariant 5.15.2 <- zbus 5.19.3 <- gpui_platform 0.3.0 (gpui 0.3.0); No safe upgrade is available." },
 ]
 
 [licenses]
