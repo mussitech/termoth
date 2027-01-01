@@ -968,7 +968,7 @@ impl WorkspaceView {
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
-            resume: ResumeState::default(),
+            resume: ResumeState::watch(window, cx),
             _pid_poll_task: pid_poll_task,
         }
     }

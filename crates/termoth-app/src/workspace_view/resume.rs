@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{Context, Window};
+use gpui::{Context, Subscription, Window};
 use termoth_protocol::{
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneSummary,
     SpawnPaneRequest, TerminalSize, is_shell_or_wrapper,
@@ -23,6 +23,9 @@ use crate::tab_recall::{add_split_tab, split_of};
 
 /// Pane id polls between two peer lists asked only to remember sessions: `10s`.
 const PEER_POLL_EVERY: u32 = 5;
+/// The same while the window is not on screen: `60s`. Not never, because the restart the record
+/// is for often happens while nobody looks.
+const HIDDEN_PEER_POLL_EVERY: u32 = 30;
 
 /// A saved tab whose terminals are still to be opened.
 struct PendingTab {
@@ -47,11 +50,30 @@ pub(super) struct ResumeState {
     /// Terminals "Resume all" has still to go through.
     queue: VecDeque<PaneId>,
     polls: u32,
+    hidden: bool,
     /// Selection and folders as last seen, to save when they change.
     seen: Option<u64>,
+    _visibility: Option<Subscription>,
 }
 
 impl ResumeState {
+    pub(super) fn watch(window: &mut Window, cx: &mut Context<WorkspaceView>) -> Self {
+        let view = cx.weak_entity();
+        let visibility = window.observe_window_visibility(move |visibility, _, cx| {
+            let _ = view.update(cx, |this, _| {
+                this.resume.hidden = !visibility.is_visible();
+                if !this.resume.hidden {
+                    this.daemon.list_mthop_peers();
+                }
+            });
+        });
+        Self {
+            hidden: !window.is_visible(),
+            _visibility: Some(visibility),
+            ..Self::default()
+        }
+    }
+
     /// `true` every few polls, when the sessions should be looked at again. `unsaved` keeps the
     /// claim until what this window opened is in the file.
     pub(super) fn poll_is_due(&mut self, unsaved: bool) -> bool {
@@ -59,7 +81,11 @@ impl ResumeState {
             self.claim = None;
         }
         self.polls = self.polls.wrapping_add(1);
-        self.polls.is_multiple_of(PEER_POLL_EVERY)
+        self.polls.is_multiple_of(if self.hidden {
+            HIDDEN_PEER_POLL_EVERY
+        } else {
+            PEER_POLL_EVERY
+        })
     }
 
     pub(super) fn connection_lost(&mut self) {
