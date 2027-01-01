@@ -1097,9 +1097,11 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
         sha256_prefix4(fake_gh.as_bytes())
     );
 
+    let pane_id = client.spawn_pane(interactive_shell_request(), None).await?;
+
     client
         .emit_hook_event(HookEventNotice {
-            pane_id: PaneId(7),
+            pane_id,
             hook_name: "claude:PostToolUse".to_owned(),
             detail: format!("tool completed aws={fake_aws} gh={fake_gh}"),
             // Future-dated: the daemon clamps it to its own clock.
@@ -1109,21 +1111,21 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
 
     let notice =
         wait_for_hook_notice(&mut events, "claude:PostToolUse", Duration::from_secs(10)).await?;
-    assert_eq!(notice.pane_id, PaneId(7));
+    assert_eq!(notice.pane_id, pane_id);
     assert!(notice.timestamp_ms < 4_000_000_000_000_000);
     assert!(!notice.detail.contains(&fake_aws));
     assert!(!notice.detail.contains(&fake_gh));
     assert!(notice.detail.contains(&expected_aws_tag));
     assert!(notice.detail.contains(&expected_gh_tag));
 
-    let pane7_timeline = client.list_timeline(Some(PaneId(7)), 20).await?;
-    assert_eq!(pane7_timeline.len(), 1);
-    assert_eq!(pane7_timeline[0].actor, TimelineActor::Claude);
-    assert_eq!(pane7_timeline[0].kind, "hook");
-    assert!(!pane7_timeline[0].summary.contains(&fake_aws));
-    assert!(!pane7_timeline[0].summary.contains(&fake_gh));
-    assert!(pane7_timeline[0].summary.contains(&expected_aws_tag));
-    assert!(pane7_timeline[0].summary.contains(&expected_gh_tag));
+    let pane_timeline = client.list_timeline(Some(pane_id), 20).await?;
+    assert_eq!(pane_timeline.len(), 1);
+    assert_eq!(pane_timeline[0].actor, TimelineActor::Claude);
+    assert_eq!(pane_timeline[0].kind, "hook");
+    assert!(!pane_timeline[0].summary.contains(&fake_aws));
+    assert!(!pane_timeline[0].summary.contains(&fake_gh));
+    assert!(pane_timeline[0].summary.contains(&expected_aws_tag));
+    assert!(pane_timeline[0].summary.contains(&expected_gh_tag));
 
     let other_pane_timeline = client.list_timeline(Some(PaneId(99)), 20).await?;
     assert!(other_pane_timeline.is_empty());

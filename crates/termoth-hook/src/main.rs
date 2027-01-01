@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
-use termoth_daemon::IpcEndpoint;
+use termoth_daemon::{IpcEndpoint, PANE_ID_ENV};
 use termoth_hook::{
     DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
     HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes, read_bounded_stdin,
@@ -119,7 +119,7 @@ fn resolve_pane_id(cli_pane_id: Option<u64>) -> Option<PaneId> {
     if let Some(id) = cli_pane_id {
         return (id > 0).then_some(PaneId(id));
     }
-    let raw = env::var("TERMOTH_PANE_ID").ok()?;
+    let raw = env::var(PANE_ID_ENV).ok()?;
     let trimmed = raw.trim();
     let numeric = trimmed.strip_prefix("pane-").unwrap_or(trimmed);
     let id = numeric.parse::<u64>().ok()?;

@@ -250,6 +250,15 @@ impl DaemonState {
         self.lock_panes().live.get(&pane_id).cloned()
     }
 
+    /// Whether this daemon runs that pane, one being closed included. An approval or event that
+    /// names any other is kept as of no pane: an id not yet given out would pass to a later pane.
+    // shortcut: a pane is listed only once its start returns, so a hook run faster than that would
+    // lose its pane; list it before the start if that is ever seen.
+    fn has_pane(&self, pane_id: PaneId) -> bool {
+        let reg = self.lock_panes();
+        reg.live.contains_key(&pane_id) || reg.closing.contains_key(&pane_id)
+    }
+
     fn begin_close_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
         let mut reg = self.lock_panes();
         let handle = reg.live.remove(&pane_id)?;
@@ -716,7 +725,11 @@ async fn handle_connection(
                         shutdown_requested_by_client = true;
                         break;
                     }
-                    ClientMessage::SubmitApproval(request) => {
+                    ClientMessage::SubmitApproval(mut request) => {
+                        // Zero stays, to be refused as invalid.
+                        request.pane_id = request
+                            .pane_id
+                            .filter(|id| id.0 == 0 || state.has_pane(*id));
                         // Gate both per-connection and global pending-approval concurrency
                         // BEFORE spawning a task or waiting on `submit_lock`.
                         let conn_permit = match Arc::clone(&conn_submit_slots).try_acquire_owned() {
@@ -1194,7 +1207,10 @@ async fn dispatch_client_message(
                 Err(err) => DispatchOutcome::Reply(error_reply("set_title_failed", &err)),
             }
         }
-        ClientMessage::EmitHookEvent(notice) => {
+        ClientMessage::EmitHookEvent(mut notice) => {
+            if !state.has_pane(notice.pane_id) {
+                notice.pane_id = PaneId(0);
+            }
             match state
                 .control_plane
                 .emit_hook_event(notice, hook_detail)

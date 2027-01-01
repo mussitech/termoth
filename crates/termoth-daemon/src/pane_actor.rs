@@ -249,7 +249,9 @@ impl PaneHandle {
         };
 
         // The pane reports where its process starts, also when that is not what was asked for.
-        let (pty, start_dir) = starts.start(pty_cfg, params.request.cwd.is_some()).await?;
+        let (pty, start_dir) = starts
+            .start(pty_cfg, params.pane_id, params.request.cwd.is_some())
+            .await?;
         let pty = Arc::new(pty);
         let initial_cwd = start_dir
             .as_deref()

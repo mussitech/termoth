@@ -182,6 +182,55 @@ async fn connect_raw_local_socket(
     }
 }
 
+/// A hook run in a pane reads which pane it is from its environment, so a value from elsewhere
+/// (an outer pane's, sent along by a client) must never get through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pane_is_told_its_own_id_over_any_other_value() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("id")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    config.pty_grace_period_ms = 500;
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    let mut request = interactive_shell_request(size);
+    request
+        .env
+        .push(("TERMOTH_PANE_ID".to_owned(), "999".to_owned()));
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    let pane_id = client.spawn_pane(request, None).await?;
+    let attached = client.attach_pane(pane_id, size).await?;
+    let mut screen = BTreeMap::new();
+    apply_delta_to_screen(&mut screen, &attached.frame);
+
+    // The echo of the command never holds the marker.
+    #[cfg(unix)]
+    let command = b"printf '%s%s=%s;\\n' PANE_ ID \"$TERMOTH_PANE_ID\"\n".to_vec();
+    #[cfg(not(unix))]
+    let command = b"echo PANE^_ID=%TERMOTH_PANE_ID%;\r".to_vec();
+    client.send_input(pane_id, command).await?;
+    wait_for_screen_marker(
+        &mut client,
+        pane_id,
+        &mut screen,
+        &format!("PANE_ID={};", pane_id.0),
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task).await???;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("s")?;
