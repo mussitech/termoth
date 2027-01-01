@@ -52,6 +52,8 @@ struct KnownTool {
     names: &'static [&'static str],
     /// Search, read and permission-prompt options: not shown and not announced.
     options: &'static [&'static str],
+    /// Options that change what is read: shown after the target, as `key=value`.
+    shown: &'static [&'static str],
     /// Like `options`, only while the value is a number or a boolean.
     switches: &'static [&'static str],
     /// What a file tool writes: announced, without raising risk if there is a path and no command.
@@ -73,6 +75,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
             "run_command",
         ],
         options: &[],
+        shown: &[],
         switches: &["persistent", "tty", "login"],
         data: &[],
         read_only: false,
@@ -80,13 +83,15 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["Read"],
         options: &["pages"],
+        shown: &[],
         switches: &["allow_large"],
         data: &[],
         read_only: true,
     },
     KnownTool {
         names: &["Grep", "Glob"],
-        options: &["pattern", "glob", "output_mode", "type"],
+        options: &["output_mode"],
+        shown: &["pattern", "glob", "type"],
         switches: &[
             "-n",
             "-i",
@@ -104,6 +109,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["LS"],
         options: &["ignore"],
+        shown: &[],
         switches: &[],
         data: &[],
         read_only: true,
@@ -111,6 +117,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["Write", "Edit", "MultiEdit"],
         options: &[],
+        shown: &[],
         switches: &[],
         data: &[
             "content",
@@ -122,7 +129,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
         read_only: false,
     },
 ];
-/// Text about a call: quiet for a known tool, or for any tool when it is the summary's own text.
+/// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
 const TEXT_KEYS: [&str; 7] = [
     "description",
     "summary",
@@ -400,6 +407,16 @@ impl ExtractedCommand {
         }
     }
 
+    /// Every string of the command.
+    fn words(&self) -> impl Iterator<Item = &String> {
+        let (first, rest): (Option<&String>, &[String]) = match self {
+            Self::ShellString(s) => (Some(s), &[]),
+            Self::Argv(args) => (None, args),
+            Self::ShellWithArgs(s, args) => (Some(s), args),
+        };
+        first.into_iter().chain(rest)
+    }
+
     const fn argc(&self) -> Option<usize> {
         match self {
             Self::ShellString(_) => None,
@@ -485,6 +502,8 @@ struct Omissions {
     /// Other views of what runs, rated and never shown: space-joined commands with separately
     /// supplied arguments, and a whole input before redaction.
     rated: Vec<ExtractedCommand>,
+    /// `key=value` options displayed after the target of a call without a command.
+    shown: Vec<String>,
 }
 
 impl Omissions {
@@ -503,6 +522,8 @@ struct ExtractedPayload {
     tool_name: Option<String>,
     command: Option<ExtractedCommand>,
     target_path: Option<String>,
+    /// The `glob` of the tool input, which selects the files read: rated as a path.
+    path_filter: Option<String>,
     explicit_summary: Option<String>,
     /// The whole tool input, displayed when it holds neither a command nor a path.
     fallback_input: Option<Value>,
@@ -795,15 +816,28 @@ pub fn prepare_hook_action(
         .command
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
-    let (summary, summary_dropped) = build_summary(
+    let (mut summary, summary_dropped) = build_summary(
         agent,
         &event,
         &extracted,
         redacted_cmd_display.as_deref(),
         redactor,
     );
-    let (redacted_command, command_dropped) =
+    let (mut redacted_command, command_dropped) =
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
+    if !extracted.omissions.shown.is_empty() {
+        let options = ExtractedCommand::Argv(extracted.omissions.shown.clone())
+            .format_redacted_display(redactor);
+        let line = collapse_single_line_whitespace(&options);
+        if joins_cleanly(redactor, &[&summary, &line], " ")
+            && joins_cleanly(redactor, &[&redacted_command, &options], " ")
+        {
+            summary = format!("{summary} {line}");
+            redacted_command = format!("{redacted_command} {options}");
+        } else {
+            extracted.omissions.hide("options");
+        }
+    }
 
     if !event.requires_approval() {
         let notice = pane_id.map(|pane_id| {
@@ -834,10 +868,21 @@ pub fn prepare_hook_action(
         .chain(extracted.command.as_ref())
         .map(|cmd| classify_extracted_command(cmd, classifier))
         .max_by_key(|assessment| assessment.level);
-    let path_assessment = extracted
-        .target_path
+    // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
+    let filtered: Vec<String> = extracted
+        .path_filter
         .as_deref()
-        .map(|path| classify_target_path(path, classifier));
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+        .filter(|glob| !glob.starts_with('!'))
+        .map(|glob| glob.replace('*', ""))
+        .collect();
+    let path_assessment = filtered
+        .iter()
+        .map(String::as_str)
+        .chain(extracted.target_path.as_deref())
+        .map(|path| classify_target_path(path, classifier))
+        .max_by_key(|assessment| assessment.level);
 
     let cmd_level = cmd_assessment
         .as_ref()
@@ -871,6 +916,32 @@ pub fn prepare_hook_action(
             .1
             > 0
     });
+    // The shell still runs what sanitizing removes from the text.
+    let whole_input = (extracted.command.is_none() && extracted.target_path.is_none())
+        .then(|| extracted.fallback_input.as_ref().map(Value::to_string))
+        .flatten();
+    let removes_text = extracted
+        .command
+        .iter()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+        .flat_map(ExtractedCommand::words)
+        .chain(
+            [
+                &extracted.tool_name,
+                &extracted.target_path,
+                &extracted.explicit_summary,
+                &whole_input,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .chain(&omissions.shown)
+        .chain(&omissions.hidden)
+        .any(|part| strips_printable_text(part));
+    if removes_text && highest_level < RiskLevel::Critical {
+        highest_level = RiskLevel::Elevated;
+        "terminal control sequences remove text from the request shown".clone_into(&mut raw_reason);
+    }
     let texts = compose_texts(
         &mut omissions,
         escape_untrusted(&redacted_command, redactor),
@@ -991,6 +1062,10 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         tool_name,
         command,
         target_path,
+        path_filter: tool_input_val
+            .and_then(|input| input.get("glob"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         explicit_summary,
         fallback_input,
         omissions,
@@ -1054,6 +1129,7 @@ struct Call<'a> {
 /// How an undisplayed field is reported.
 enum FieldEffect {
     Quiet,
+    Show,
     Announce,
     Raise,
 }
@@ -1076,11 +1152,11 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
         _ => false,
     };
     let bound = SCALAR_KEYS.contains(&key) && number_or_flag;
-    let text = TEXT_KEYS.contains(&key)
-        && (call.tool.is_some() && scalar
-            || call.summary.is_some() && value.as_str().map(str::trim) == call.summary);
-    // A proposed lasting permission: said, but the request itself is unchanged.
-    if key == "prefix_rule" && call.tool.is_some() {
+    let text = TEXT_KEYS.contains(&key);
+    let summary_text =
+        text && call.summary.is_some() && value.as_str().map(str::trim) == call.summary;
+    // Said, but the request itself is unchanged: descriptive text and a proposed lasting permission.
+    if !summary_text && call.tool.is_some() && (text && scalar || key == "prefix_rule") {
         return FieldEffect::Announce;
     }
     // Nothing of a read-only tool is quiet or harmless as such once the call carries a command.
@@ -1091,8 +1167,21 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
             tool.options.contains(&key) && !value.is_object()
                 || tool.switches.contains(&key) && number_or_flag
         });
-    if default_value || bound || text || option {
+    if default_value || bound || summary_text || option {
         return FieldEffect::Quiet;
+    }
+    let escalates = matches!(
+        key,
+        "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
+    );
+    let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
+    let shown = !has_command
+        && match call.tool {
+            Some(tool) => tool.shown.contains(&key) && scalar,
+            None => number_or_flag && !escalates && short(key) && value.as_str().is_none_or(short),
+        };
+    if shown {
+        return FieldEffect::Show;
     }
     let harmless = match call.tool {
         Some(tool) if tool.read_only && !has_command => {
@@ -1102,10 +1191,6 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
                 || folded.contains("command")
                 || folded.contains("cmd")
                 || key == "shell";
-            let escalates = matches!(
-                key,
-                "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
-            );
             scalar && !runs && !escalates
         }
         Some(tool) => tool.data.contains(&key) && call.target_path.is_some() && !has_command,
@@ -1223,6 +1308,12 @@ fn note_omissions(
         }
         match field_effect(call, has_command, key, value) {
             FieldEffect::Quiet => {}
+            FieldEffect::Show => {
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                omissions.shown.push(format!("{key}={value}"));
+            }
             FieldEffect::Announce => omissions.hidden.push(key.to_owned()),
             FieldEffect::Raise => omissions.hide(key),
         }
@@ -1239,6 +1330,14 @@ fn note_omissions(
         }
     }
     omissions.risky |= omissions.dirs.len() > 1;
+
+    // Arguments can also talk the classifier down, so each command is rated without them too.
+    if !tails.is_empty() {
+        let alone = command
+            .iter()
+            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd));
+        omissions.rated.extend(alone.cloned());
+    }
 
     let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
     omissions.conflicting = std::mem::take(&mut omissions.conflicting)
@@ -1773,19 +1872,15 @@ fn classify_extracted_command(
             }
         }
         ExtractedCommand::ShellWithArgs(s, args) => {
-            let joined = format!("{s} {}", format_posix_argv(args));
-            [
-                ExtractedCommand::ShellString(joined),
-                ExtractedCommand::Argv(shell_argv(s, args)),
-            ]
-            .iter()
-            .fold(
-                classify_extracted_command(&ExtractedCommand::ShellString(s.clone()), classifier),
-                |best, view| {
-                    let next = classify_extracted_command(view, classifier);
-                    if next.level > best.level { next } else { best }
-                },
-            )
+            let joined = ExtractedCommand::ShellString(format!("{s} {}", format_posix_argv(args)));
+            let joined = classify_extracted_command(&joined, classifier);
+            let argv = ExtractedCommand::Argv(shell_argv(s, args));
+            let argv = classify_extracted_command(&argv, classifier);
+            if argv.level > joined.level {
+                argv
+            } else {
+                joined
+            }
         }
         ExtractedCommand::Argv(argv) => {
             let raw = classifier.classify_argv(argv);
@@ -1818,6 +1913,32 @@ fn classify_target_path(path: &str, classifier: &RiskClassifier) -> RiskAssessme
     } else {
         raw
     }
+}
+
+/// Whether sanitizing `text` for display removes printable characters, as an escape sequence with a
+/// body does. Colour codes are exempt, and so are invisible characters removed one by one.
+fn strips_printable_text(text: &str) -> bool {
+    fn printable(text: &str) -> impl Iterator<Item = char> {
+        text.chars().filter(|&c| {
+            !is_unsafe_invisible_or_control(c) && !matches!(c, '\u{2028}' | '\u{2029}')
+        })
+    }
+    let seven_bit = text.replace('\u{9b}', "\u{1b}[");
+    let mut pieces = seven_bit.split("\u{1b}[");
+    let mut uncoloured = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        let code_end =
+            piece.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | ':'));
+        match code_end.strip_prefix('m') {
+            Some(rest) => uncoloured.push_str(rest),
+            None => {
+                uncoloured.push('[');
+                uncoloured.push_str(piece);
+            }
+        }
+    }
+    let stripped = strip_terminal_escapes_and_invisibles(text, false);
+    !printable(&stripped).eq(printable(&uncoloured))
 }
 
 /// The one-line summary and, when it had to be dropped, the part left out of it.
