@@ -1170,6 +1170,135 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
 }
 
 #[test]
+fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>> {
+    use ApprovalRiskLevel::{Critical, Elevated, Normal};
+
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+
+    let header = "[not shown: rest of text]";
+    let long_command = format!("echo {}", "x".repeat(MAX_PROTOCOL_TEXT_BYTES));
+    let long_input = serde_json::json!({ "command": long_command }).to_string();
+    let kept = "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "echo ".len());
+    let long_body = format!("{header}\necho {kept}");
+    let long_summary_kept =
+        "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "Bash: echo ".len());
+    let long_summary = format!("{header} Bash: echo {long_summary_kept}");
+
+    for (agent, tool, input, summary, body, risk) in [
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls -la","description":"List files","timeout":120000,"run_in_background":false}"#,
+            "Bash: List files",
+            "ls -la",
+            Normal,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":["bash","-lc","cargo build"],"timeout_ms":1000,"justification":"Build"}"#,
+            "shell: bash -lc 'cargo build'",
+            "bash -lc 'cargo build'",
+            Normal,
+        ),
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"command":"git status","toolAction":"Running","toolSummary":"Status"}"#,
+            "run_command: git status",
+            "git status",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Write",
+            r#"{"file_path":"src/a.txt","content":"hi"}"#,
+            "[not shown: content] Write src/a.txt",
+            "[not shown: content]\nWrite src/a.txt",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"rm","args":["-rf","/"]}"#,
+            "Bash: rm -rf /",
+            "rm -rf /",
+            Critical,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":["rm"],"argv":["-rf","/"]}"#,
+            "shell: rm -rf /",
+            "rm -rf /",
+            Critical,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","cmd":"pwd"}"#,
+            "[conflicting: cmd] Bash: ls",
+            "[conflicting: cmd]\nls\ncmd: pwd",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","env":{"A":"1"},"workdir":"/tmp"}"#,
+            "[not shown: env, workdir] Bash: ls",
+            "[not shown: env, workdir]\nls",
+            Elevated,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":["echo",["x"]]}"#,
+            "[not shown: command (nested)] shell: echo '<arg>'",
+            "[not shown: command (nested)]\necho '<arg>'",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","a],\nb":1}"#,
+            "[not shown: a?? b] Bash: ls",
+            "[not shown: a?? b]\nls",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            long_input.as_str(),
+            long_summary.as_str(),
+            long_body.as_str(),
+            Elevated,
+        ),
+    ] {
+        let payload = format!(
+            r#"{{"hook_event_name":"PermissionRequest","tool_name":"{tool}","tool_input":{input}}}"#
+        );
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            payload.as_bytes(),
+            agent,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval".into());
+        };
+        assert_eq!(request.summary, summary, "summary for {input}");
+        assert_eq!(request.redacted_command, body, "command for {input}");
+        assert_eq!(request.risk_level, risk, "risk for {input}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn agent_decision_json_formatter_contracts() -> Result<(), Box<dyn Error>> {
     let fake_aws = synthetic_aws_key();
     let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));

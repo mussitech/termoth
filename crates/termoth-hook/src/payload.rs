@@ -21,6 +21,62 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 /// Default approval wait timeout in milliseconds when `--timeout-ms` is omitted (2 minutes).
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 120_000;
 
+const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "script", "bash_command", "shell_command"];
+const PATH_KEYS: [&str; 7] = [
+    "file_path",
+    "filePath",
+    "path",
+    "target_path",
+    "targetPath",
+    "filename",
+    "destination",
+];
+/// Root-level path keys; the other [`PATH_KEYS`] are only read inside the tool input.
+const ROOT_PATH_KEY_COUNT: usize = 5;
+const INPUT_KEYS: [&str; 3] = ["tool_input", "toolInput", "input"];
+/// Keys whose values are arguments of the command and are displayed and classified with it.
+const ARG_KEYS: [&str; 7] = [
+    "args",
+    "argv",
+    "arguments",
+    "command_args",
+    "commandArgs",
+    "cmd_args",
+    "script_args",
+];
+/// Scalar fields that describe a call or bound its output without changing what runs.
+const DESCRIPTIVE_KEYS: [&str; 16] = [
+    "description",
+    "summary",
+    "title",
+    "message",
+    "justification",
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+    "yield_time_ms",
+    "max_output_tokens",
+    "offset",
+    "limit",
+    "toolAction",
+    "toolSummary",
+    "WaitMsBeforeAsync",
+    "SafeToAutoRun",
+];
+/// File-tool data. Announced when omitted, without raising risk, if there is a path and no command.
+const FILE_DATA_KEYS: [&str; 8] = [
+    "content",
+    "old_string",
+    "new_string",
+    "replace_all",
+    "edits",
+    "pattern",
+    "glob",
+    "output_mode",
+];
+const MAX_ANNOUNCED_NAMES: usize = 6;
+const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
+
 /// Supported external coding agent CLIs invoking `termoth-hook`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum HookAgent {
@@ -191,9 +247,19 @@ impl fmt::Debug for PreparedHook {
 }
 
 /// Extracted command preserving raw `argv` elements when supplied as a JSON array.
+#[derive(Clone, PartialEq, Eq)]
 enum ExtractedCommand {
     ShellString(String),
     Argv(Vec<String>),
+    /// A shell string followed by separately supplied arguments.
+    ShellWithArgs(String, Vec<String>),
+}
+
+/// Value of one argument field.
+#[derive(PartialEq, Eq)]
+enum ArgTail {
+    Text(String),
+    List(Vec<String>),
 }
 
 impl ExtractedCommand {
@@ -201,6 +267,7 @@ impl ExtractedCommand {
         match self {
             Self::ShellString(s) => s.len(),
             Self::Argv(args) => args.iter().map(String::len).sum(),
+            Self::ShellWithArgs(s, args) => s.len() + args.iter().map(String::len).sum::<usize>(),
         }
     }
 
@@ -208,6 +275,7 @@ impl ExtractedCommand {
         match self {
             Self::ShellString(_) => None,
             Self::Argv(args) => Some(args.len()),
+            Self::ShellWithArgs(_, args) => Some(args.len()),
         }
     }
 
@@ -226,7 +294,60 @@ impl ExtractedCommand {
                 let formatted = format_posix_argv(&redacted_args);
                 redactor.redact_and_sanitize(&formatted, false, usize::MAX)
             }
+            Self::ShellWithArgs(s, args) => {
+                let mut redacted = redact_argv_cross_arg(&shell_argv(s, args), redactor);
+                let tail = redacted.split_off(1);
+                let formatted = format!("{} {}", redacted.concat(), format_posix_argv(&tail));
+                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
+            }
         }
+    }
+
+    fn with_tail(self, tail: &ArgTail) -> Self {
+        match (self, tail) {
+            (Self::ShellString(s), ArgTail::Text(t)) => Self::ShellString(format!("{s} {t}")),
+            (Self::ShellString(s), ArgTail::List(list)) => Self::ShellWithArgs(s, list.clone()),
+            (Self::Argv(mut args), ArgTail::Text(t)) => {
+                args.push(t.clone());
+                Self::Argv(args)
+            }
+            (Self::Argv(mut args), ArgTail::List(list)) => {
+                args.extend_from_slice(list);
+                Self::Argv(args)
+            }
+            (Self::ShellWithArgs(s, mut args), ArgTail::Text(t)) => {
+                args.push(t.clone());
+                Self::ShellWithArgs(s, args)
+            }
+            (Self::ShellWithArgs(s, mut args), ArgTail::List(list)) => {
+                args.extend_from_slice(list);
+                Self::ShellWithArgs(s, args)
+            }
+        }
+    }
+}
+
+fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
+    std::iter::once(shell.to_owned())
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+/// What the approval text does not present as one plain command and target.
+#[derive(Default)]
+struct Omissions {
+    /// Commands that differ from the primary one, each displayed under its key.
+    conflicting: Vec<(&'static str, ExtractedCommand)>,
+    /// Raw names of fields whose values are not displayed.
+    hidden: Vec<String>,
+    /// Set when a hidden field could change what runs.
+    risky: bool,
+}
+
+impl Omissions {
+    fn hide(&mut self, name: impl Into<String>) {
+        self.hidden.push(name.into());
+        self.risky = true;
     }
 }
 
@@ -241,6 +362,7 @@ struct ExtractedPayload {
     target_path: Option<String>,
     explicit_summary: Option<String>,
     fallback_input: Option<String>,
+    omissions: Omissions,
 }
 
 impl fmt::Debug for ExtractedPayload {
@@ -271,6 +393,8 @@ impl fmt::Debug for ExtractedPayload {
                 "fallback_input_len",
                 &self.fallback_input.as_ref().map(String::len),
             )
+            .field("conflicting_count", &self.omissions.conflicting.len())
+            .field("hidden_count", &self.omissions.hidden.len())
             .finish()
     }
 }
@@ -454,11 +578,11 @@ pub fn prepare_hook_action(
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
     let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
-    let redacted_command = build_redacted_command(
+    let mut redacted_command = build_redacted_command(
         &extracted,
         redacted_cmd_display.as_deref(),
         redactor,
-        MAX_PROTOCOL_TEXT_BYTES,
+        usize::MAX,
     );
 
     if !event.requires_approval() {
@@ -488,10 +612,16 @@ pub fn prepare_hook_action(
         });
     }
 
-    let cmd_assessment = extracted
-        .command
-        .as_ref()
-        .map(|cmd| classify_extracted_command(cmd, classifier));
+    let omissions = &extracted.omissions;
+    // The highest assessment wins; `rev` keeps the primary command's reason on a tie.
+    let cmd_assessment = omissions
+        .conflicting
+        .iter()
+        .map(|(_, cmd)| cmd)
+        .rev()
+        .chain(extracted.command.as_ref())
+        .map(|cmd| classify_extracted_command(cmd, classifier))
+        .max_by_key(|assessment| assessment.level);
     let path_assessment = extracted
         .target_path
         .as_deref()
@@ -503,9 +633,9 @@ pub fn prepare_hook_action(
     let path_level = path_assessment
         .as_ref()
         .map_or(RiskLevel::Normal, |a| a.level);
-    let highest_level = cmd_level.max(path_level);
+    let mut highest_level = cmd_level.max(path_level);
 
-    let raw_reason = combine_risk_reasons(
+    let mut raw_reason = combine_risk_reasons(
         agent,
         &event,
         cmd_assessment.as_ref().and_then(|a| a.primary_reason()),
@@ -518,7 +648,27 @@ pub fn prepare_hook_action(
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    let summary = redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
+    for (key, cmd) in &omissions.conflicting {
+        let display = cmd.format_redacted_display(redactor);
+        redacted_command.push_str(&format!("\n{key}: {}", display.trim()));
+    }
+    let mut notice = announcement(omissions, false, redactor);
+    let cut = redacted_command.len() > room_after(&notice);
+    if cut {
+        notice = announcement(omissions, true, redactor);
+    }
+    redacted_command = truncate_utf8_bytes(&redacted_command, room_after(&notice));
+    let mut summary = redact_sanitize_and_bound_line(&raw_summary, redactor, room_after(&notice));
+    if !notice.is_empty() {
+        redacted_command = format!("{notice}\n{redacted_command}");
+        summary = format!("{notice} {summary}");
+    }
+    if highest_level < RiskLevel::Elevated
+        && (omissions.risky || cut || !omissions.conflicting.is_empty())
+    {
+        highest_level = RiskLevel::Elevated;
+        "tool input is not fully or unambiguously shown".clone_into(&mut raw_reason);
+    }
     let reason = redact_sanitize_and_bound_line(&raw_reason, redactor, MAX_PROTOCOL_TEXT_BYTES);
     let clamped_timeout_ms = timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
 
@@ -545,10 +695,8 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     let json_event_name = first_non_empty_str(root, &["hook_event_name", "hookEventName", "event"]);
     let tool_name = first_non_empty_str(root, &["tool_name", "toolName", "tool"]);
 
-    let tool_input_val = root
-        .get("tool_input")
-        .or_else(|| root.get("toolInput"))
-        .or_else(|| root.get("input"));
+    let input_key = INPUT_KEYS.into_iter().find(|key| root.contains_key(*key));
+    let tool_input_val = input_key.and_then(|key| root.get(key));
 
     let mut command = None;
     let mut target_path = None;
@@ -558,22 +706,8 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     if let Some(input_val) = tool_input_val {
         match input_val {
             Value::Object(input_map) => {
-                command = first_command_value(
-                    input_map,
-                    &["command", "cmd", "script", "bash_command", "shell_command"],
-                );
-                target_path = first_non_empty_str(
-                    input_map,
-                    &[
-                        "file_path",
-                        "filePath",
-                        "path",
-                        "target_path",
-                        "targetPath",
-                        "filename",
-                        "destination",
-                    ],
-                );
+                command = first_command_value(input_map, &COMMAND_KEYS);
+                target_path = first_non_empty_str(input_map, &PATH_KEYS);
                 explicit_summary =
                     first_non_empty_str(input_map, &["description", "summary", "title", "message"]);
                 if command.is_none()
@@ -594,17 +728,13 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
-    if command.is_none() {
-        command = first_command_value(
-            root,
-            &["command", "cmd", "script", "bash_command", "shell_command"],
-        );
+    let command_from_root = command.is_none();
+    if command_from_root {
+        command = first_command_value(root, &COMMAND_KEYS);
     }
     if target_path.is_none() {
-        target_path = first_non_empty_str(
-            root,
-            &["file_path", "filePath", "path", "target_path", "targetPath"],
-        );
+        let root_path_keys = PATH_KEYS.get(..ROOT_PATH_KEY_COUNT).unwrap_or_default();
+        target_path = first_non_empty_str(root, root_path_keys);
     }
     if explicit_summary.is_none() {
         explicit_summary = first_non_empty_str(
@@ -620,6 +750,25 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         );
     }
 
+    // With neither command nor path, the display is the whole serialized input.
+    let input_shown_whole = command.is_none() && target_path.is_none() && fallback_input.is_some();
+    let mut omissions = Omissions::default();
+    note_other_inputs(root, input_key, &mut omissions);
+    if !input_shown_whole {
+        let input_map = tool_input_val.and_then(Value::as_object);
+        command = note_omissions(
+            root,
+            input_map,
+            command,
+            command_from_root,
+            target_path.as_deref(),
+            &mut omissions,
+        );
+        if tool_input_val.is_some_and(has_nested_items) {
+            omissions.hide("input (nested)");
+        }
+    }
+
     ExtractedPayload {
         json_event_name,
         tool_name,
@@ -627,7 +776,167 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         target_path,
         explicit_summary,
         fallback_input,
+        omissions,
     }
+}
+
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn has_nested_items(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| matches!(item, Value::Null | Value::Array(_) | Value::Object(_)))
+    })
+}
+
+/// Records tool input the parser never reads: a second input field, or an unsupported shape.
+fn note_other_inputs(
+    root: &Map<String, Value>,
+    input_key: Option<&str>,
+    omissions: &mut Omissions,
+) {
+    let chosen = input_key.and_then(|key| root.get(key));
+    let unsupported = match chosen {
+        Some(Value::Bool(_) | Value::Number(_)) => true,
+        // An array with no string in it yields no command, so nothing of it is displayed.
+        Some(Value::Array(items)) => !items.is_empty() && extract_argv_command(items).is_none(),
+        _ => false,
+    };
+    if let Some(key) = input_key
+        && unsupported
+    {
+        omissions.hide(key);
+    }
+    let unread: &[&str] = if input_key.is_some() {
+        &INPUT_KEYS
+    } else {
+        &["toolCall", "tool_call"]
+    };
+    for key in unread {
+        if let Some(value) = root.get(*key)
+            && Some(*key) != input_key
+            && Some(value) != chosen
+            && !is_blank(value)
+        {
+            omissions.hide(*key);
+        }
+    }
+}
+
+/// Appends argument fields to the command and records every tool input field left undisplayed.
+fn note_omissions(
+    root: &Map<String, Value>,
+    input_map: Option<&Map<String, Value>>,
+    command: Option<ExtractedCommand>,
+    command_from_root: bool,
+    target_path: Option<&str>,
+    omissions: &mut Omissions,
+) -> Option<ExtractedCommand> {
+    let has_command = command.is_some();
+    let mut tails: Vec<ArgTail> = Vec::new();
+
+    if has_command {
+        for (map, is_root) in input_map
+            .map(|map| (map, false))
+            .into_iter()
+            .chain([(root, true)])
+        {
+            for key in COMMAND_KEYS {
+                let Some(value) = map.get(key) else {
+                    continue;
+                };
+                let Some(other) = command_value(value) else {
+                    continue;
+                };
+                if has_nested_items(value) {
+                    omissions.hide(format!("{key} (nested)"));
+                }
+                if Some(&other) != command.as_ref()
+                    && !omissions.conflicting.iter().any(|(_, seen)| *seen == other)
+                {
+                    omissions.conflicting.push((key, other));
+                }
+            }
+            for key in ARG_KEYS {
+                let Some(value) = map.get(key).filter(|value| !is_blank(value)) else {
+                    continue;
+                };
+                let tail = match value {
+                    Value::String(s) => ArgTail::Text(s.clone()),
+                    Value::Array(items) => ArgTail::List(items.iter().map(argv_item).collect()),
+                    Value::Bool(_) | Value::Number(_) => ArgTail::List(vec![value.to_string()]),
+                    Value::Null | Value::Object(_) => {
+                        if is_root {
+                            omissions.hide(key);
+                        }
+                        continue;
+                    }
+                };
+                if tails.contains(&tail) {
+                    continue;
+                }
+                if is_root && !command_from_root {
+                    omissions.hide(key);
+                    continue;
+                }
+                if has_nested_items(value) {
+                    omissions.hide(format!("{key} (nested)"));
+                }
+                tails.push(tail);
+            }
+        }
+    }
+
+    let root_path_keys = PATH_KEYS.get(..ROOT_PATH_KEY_COUNT).unwrap_or_default();
+    for key in root_path_keys {
+        if let Some(path) = root.get(*key).and_then(Value::as_str)
+            && !path.trim().is_empty()
+            && Some(path.trim()) != target_path
+        {
+            omissions.hide(*key);
+        }
+    }
+
+    for (key, value) in input_map.into_iter().flatten() {
+        let key = key.as_str();
+        let displayed =
+            (has_command && COMMAND_KEYS.contains(&key) && command_value(value).is_some())
+                || (has_command && ARG_KEYS.contains(&key) && !value.is_object())
+                || (PATH_KEYS.contains(&key)
+                    && value
+                        .as_str()
+                        .is_some_and(|p| Some(p.trim()) == target_path));
+        let descriptive =
+            DESCRIPTIVE_KEYS.contains(&key) && !value.is_object() && !value.is_array();
+        let default_flag = match key {
+            "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
+                value.as_bool() == Some(false)
+            }
+            "sandbox_permissions" => value.as_str() == Some("use_default"),
+            _ => false,
+        };
+        if displayed || descriptive || default_flag || is_blank(value) {
+            continue;
+        }
+        omissions.hidden.push(key.to_owned());
+        omissions.risky |= has_command || target_path.is_none() || !FILE_DATA_KEYS.contains(&key);
+    }
+
+    let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
+    omissions.conflicting = std::mem::take(&mut omissions.conflicting)
+        .into_iter()
+        .map(|(key, cmd)| (key, with_tails(cmd)))
+        .collect();
+    command.map(with_tails)
 }
 
 fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -643,47 +952,32 @@ fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String
 }
 
 fn first_command_value(map: &Map<String, Value>, keys: &[&str]) -> Option<ExtractedCommand> {
-    for key in keys {
-        let Some(val) = map.get(*key) else {
-            continue;
-        };
-        match val {
-            Value::String(s) if !s.trim().is_empty() => {
-                return Some(ExtractedCommand::ShellString(s.clone()));
-            }
-            Value::Array(items) => {
-                if let Some(cmd) = extract_argv_command(items) {
-                    return Some(cmd);
-                }
-            }
-            _ => {}
-        }
+    keys.iter()
+        .find_map(|key| map.get(*key).and_then(command_value))
+}
+
+fn command_value(value: &Value) -> Option<ExtractedCommand> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(ExtractedCommand::ShellString(s.clone())),
+        Value::Array(items) => extract_argv_command(items),
+        _ => None,
     }
-    None
+}
+
+fn argv_item(item: &Value) -> String {
+    match item {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => "<arg>".to_owned(),
+    }
 }
 
 fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
-    let mut parts = Vec::with_capacity(items.len());
-    let mut has_non_empty_string = false;
-
-    for item in items {
-        match item {
-            Value::String(s) => {
-                if !s.trim().is_empty() {
-                    has_non_empty_string = true;
-                }
-                parts.push(s.clone());
-            }
-            Value::Number(n) => parts.push(n.to_string()),
-            Value::Bool(b) => parts.push(b.to_string()),
-            Value::Null | Value::Array(_) | Value::Object(_) => parts.push("<arg>".to_owned()),
-        }
-    }
-
-    if !has_non_empty_string {
-        return None;
-    }
-    Some(ExtractedCommand::Argv(parts))
+    let has_non_empty_string = items
+        .iter()
+        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()));
+    has_non_empty_string.then(|| ExtractedCommand::Argv(items.iter().map(argv_item).collect()))
 }
 
 fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
@@ -1035,6 +1329,21 @@ fn classify_extracted_command(
                 raw
             }
         }
+        ExtractedCommand::ShellWithArgs(s, args) => {
+            let joined = format!("{s} {}", format_posix_argv(args));
+            [
+                ExtractedCommand::ShellString(joined),
+                ExtractedCommand::Argv(shell_argv(s, args)),
+            ]
+            .iter()
+            .fold(
+                classify_extracted_command(&ExtractedCommand::ShellString(s.clone()), classifier),
+                |best, view| {
+                    let next = classify_extracted_command(view, classifier);
+                    if next.level > best.level { next } else { best }
+                },
+            )
+        }
         ExtractedCommand::Argv(argv) => {
             let raw = classifier.classify_argv(argv);
             let stripped_argv: Vec<String> = argv
@@ -1131,6 +1440,55 @@ fn build_redacted_command(
             redact_sanitize_and_bound_command(fallback, redactor, max_bytes)
         }
     }
+}
+
+/// Builds the fixed-format line naming what the text does not show, or an empty string.
+fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String {
+    let label = |name: &str| {
+        let safe = redact_and_sanitize_target_bracket(name, redactor).replace(',', "?");
+        if safe.is_empty() {
+            "?".to_owned()
+        } else if safe.len() > MAX_ANNOUNCED_NAME_BYTES {
+            format!(
+                "{}...",
+                truncate_utf8_bytes(&safe, MAX_ANNOUNCED_NAME_BYTES)
+            )
+        } else {
+            safe
+        }
+    };
+    let mut parts = Vec::new();
+    if !omissions.conflicting.is_empty() {
+        let keys: Vec<&str> = omissions.conflicting.iter().map(|(key, _)| *key).collect();
+        parts.push(format!("[conflicting: {}]", keys.join(", ")));
+    }
+    let mut names: Vec<String> = omissions
+        .hidden
+        .iter()
+        .take(MAX_ANNOUNCED_NAMES)
+        .map(|name| label(name))
+        .collect();
+    let more = omissions.hidden.len().saturating_sub(MAX_ANNOUNCED_NAMES);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    if cut {
+        names.push("rest of text".to_owned());
+    }
+    if !names.is_empty() {
+        parts.push(format!("[not shown: {}]", names.join(", ")));
+    }
+    parts.join(" ")
+}
+
+/// Bytes left for a text field once `notice` and its separator are reserved.
+fn room_after(notice: &str) -> usize {
+    let reserved = if notice.is_empty() {
+        0
+    } else {
+        notice.len() + 1
+    };
+    MAX_PROTOCOL_TEXT_BYTES.saturating_sub(reserved)
 }
 
 fn combine_risk_reasons(
