@@ -1251,6 +1251,9 @@ pub enum ClientMessage {
     /// Replaces the settings of the daemon, answered with [`DaemonMessage::Ack`]. Send only when
     /// the daemon's `Pong` reports at least [`crate::DAEMON_SETTINGS_MIN_MINOR`].
     SetDaemonSettings(DaemonSettings),
+    /// Asks what was set, answered with [`DaemonMessage::DaemonSettings`]. Same minor as
+    /// [`ClientMessage::SetDaemonSettings`].
+    GetDaemonSettings,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1340,6 +1343,7 @@ impl fmt::Debug for ClientMessage {
             Self::SetDaemonSettings(settings) => {
                 f.debug_tuple("SetDaemonSettings").field(settings).finish()
             }
+            Self::GetDaemonSettings => f.write_str("GetDaemonSettings"),
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1452,6 +1456,7 @@ impl ClientMessage {
             | Self::ReadAgentReports
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
+            | Self::GetDaemonSettings
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1603,6 +1608,8 @@ pub enum DaemonMessage {
     MthopSessionAccounts {
         sessions: Vec<MthopSessionAccount>,
     },
+    /// Reply to [`ClientMessage::GetDaemonSettings`].
+    DaemonSettings(DaemonSettings),
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1767,6 +1774,9 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::DaemonSettings(settings) => {
+                f.debug_tuple("DaemonSettings").field(settings).finish()
+            }
             Self::MthopSessionAccounts { sessions } => f
                 .debug_struct("MthopSessionAccounts")
                 .field("sessions_len", &sessions.len())
@@ -1820,6 +1830,7 @@ impl DaemonMessage {
             | Self::MthopQuestionsDismissed { .. }
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
+            | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }

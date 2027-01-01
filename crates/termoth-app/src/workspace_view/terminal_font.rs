@@ -222,7 +222,7 @@ impl WorkspaceView {
         let hidden = match control {
             TerminalControl::Size | TerminalControl::Family => px(0.0),
             // The second section: enough to show all of it.
-            TerminalControl::History => {
+            TerminalControl::History | TerminalControl::ApprovalWait => {
                 let padding = cx.global::<TermothTheme>().geometry.spacing_md;
                 let heights = [0, 1]
                     .map(|index| self.settings_scroll.bounds_for_item(index))
@@ -269,13 +269,14 @@ impl WorkspaceView {
             return false;
         }
         if key == "tab" {
-            use TerminalControl::{Family, Folder, History, Shell, Size};
+            use TerminalControl::{ApprovalWait, Family, Folder, History, Shell, Size};
             let next = match (self.terminal_font.focus, mods.shift) {
-                (None | Some(History), false) | (Some(Family), true) => Size,
+                (None | Some(ApprovalWait), false) | (Some(Family), true) => Size,
                 (Some(Size), false) | (Some(Shell), true) => Family,
                 (Some(Family), false) | (Some(Folder), true) => Shell,
                 (Some(Shell), false) | (Some(History), true) => Folder,
-                (Some(Folder), false) | (None | Some(Size), true) => History,
+                (Some(Folder), false) | (Some(ApprovalWait), true) => History,
+                (Some(History), false) | (None | Some(Size), true) => ApprovalWait,
             };
             self.terminal_font.focus = Some(next);
             self.reveal_terminal_control(next, cx);
@@ -316,6 +317,12 @@ impl WorkspaceView {
             }
             (Some(TerminalControl::History), "left" | "right" | "up" | "down" | "home" | "end") => {
                 self.step_history(key, cx);
+            }
+            (
+                Some(TerminalControl::ApprovalWait),
+                "left" | "right" | "up" | "down" | "home" | "end",
+            ) => {
+                self.step_approval_wait(key, cx);
             }
             (Some(TerminalControl::Family), "enter") if self.terminal_font.highlight.is_some() => {
                 self.apply_highlighted_font(cx);

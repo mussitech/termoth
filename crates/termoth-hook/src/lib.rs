@@ -19,7 +19,7 @@ pub mod payload;
 
 use std::time::Duration;
 
-use termoth_daemon::{IpcEndpoint, default_ipc_endpoint};
+use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
 use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
@@ -62,11 +62,36 @@ impl HookRunOptions {
     }
 }
 
+/// How long the daemon has to say how long an approval waits.
+const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the exact stdout JSON.
 ///
 /// Never panics and never returns an approval decision on error: every failure path resolves to
 /// [`FAIL_CLOSED_PASSTHROUGH_JSON`] (`{}`).
 pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
+    run_hook(raw_stdin, options, false).await
+}
+
+/// [`execute_hook_bytes`], except that an approval waits as long as the daemon was set to, and
+/// `options.timeout_ms` only when it was set to nothing or does not answer.
+pub async fn execute_hook_bytes_with_daemon_wait(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+) -> String {
+    run_hook(raw_stdin, options, true).await
+}
+
+async fn daemon_wait(endpoint: &IpcEndpoint) -> Option<u64> {
+    tokio::time::timeout(DAEMON_WAIT_TIMEOUT, async {
+        let client = DaemonClient::connect(endpoint).await.ok()?;
+        client.daemon_settings().await.ok()??.approval_wait_ms
+    })
+    .await
+    .ok()?
+}
+
+async fn run_hook(raw_stdin: &[u8], options: &HookRunOptions, daemon_sets_wait: bool) -> String {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(
             max_bytes = MAX_HOOK_STDIN_BYTES,
@@ -130,29 +155,34 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
         PreparedHook::Approval {
             agent,
             event,
-            request,
-        } => match submit_approval(
-            &endpoint,
-            request,
-            Some(detail),
-            exact::exact_command(raw_stdin),
-        )
-        .await
-        {
-            Ok(result) => format_decision_json_with_redactor(
-                agent,
-                &event,
-                result.outcome,
-                result.reason.as_deref(),
-                &redactor,
-            ),
-            Err(err) => {
-                tracing::debug!(
-                    error = %err,
-                    "approval IPC exchange failed; falling back fail-closed"
-                );
-                FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+            mut request,
+        } => {
+            if daemon_sets_wait && let Some(wait_ms) = daemon_wait(&endpoint).await {
+                request.timeout_ms = wait_ms;
             }
-        },
+            match submit_approval(
+                &endpoint,
+                request,
+                Some(detail),
+                exact::exact_command(raw_stdin),
+            )
+            .await
+            {
+                Ok(result) => format_decision_json_with_redactor(
+                    agent,
+                    &event,
+                    result.outcome,
+                    result.reason.as_deref(),
+                    &redactor,
+                ),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "approval IPC exchange failed; falling back fail-closed"
+                    );
+                    FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+                }
+            }
+        }
     }
 }

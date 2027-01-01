@@ -12,11 +12,12 @@ use crate::chrome::UiCallback;
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::settings_sheet::settings_row;
 use crate::chrome::terminal_font_rows::TerminalControl;
-use crate::daemon_settings::{DaemonSettingsCommand, HISTORY_SIZES};
+use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DaemonRowsModel {
     pub history_mib: u16,
+    pub approval_wait_secs: u16,
     /// `None` while no daemon has said.
     pub daemon_takes: Option<bool>,
     pub focus: Option<TerminalControl>,
@@ -37,6 +38,16 @@ fn history_lines(mib: u16) -> &'static str {
 
 /// One segment: what it reads, whether it is the choice, and what it asks for.
 type Choice = (SharedString, bool, DaemonSettingsCommand);
+
+const WAIT_NOTE: &str =
+    "For hooks with no --timeout-ms. An agent's own time limit for hooks can end it sooner.";
+
+fn wait_label(secs: u16) -> SharedString {
+    match secs {
+        30 => "30 s".into(),
+        _ => format!("{} min", secs / 60).into(),
+    }
+}
 
 /// A row with its choices on a line of their own, so that the note never moves them.
 fn choice_row(
@@ -81,7 +92,8 @@ pub(crate) fn daemon_rows(
     on_command: &UiCallback<DaemonSettingsCommand>,
 ) -> Vec<Div> {
     let mib = model.history_mib;
-    vec![choice_row(
+    let wait = model.approval_wait_secs;
+    let history = choice_row(
         theme,
         model,
         ("History of each terminal", "settings-history"),
@@ -99,5 +111,21 @@ pub(crate) fn daemon_rows(
             )
         }),
         on_command,
-    )]
+    );
+    let approvals = choice_row(
+        theme,
+        model,
+        ("Approvals wait for an answer", "settings-approval-wait"),
+        WAIT_NOTE.into(),
+        TerminalControl::ApprovalWait,
+        APPROVAL_WAITS.map(|secs| {
+            (
+                wait_label(secs),
+                secs == wait,
+                DaemonSettingsCommand::ApprovalWait(secs),
+            )
+        }),
+        on_command,
+    );
+    vec![history, approvals]
 }

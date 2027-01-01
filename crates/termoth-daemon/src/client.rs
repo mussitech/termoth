@@ -547,6 +547,17 @@ impl DaemonClient {
         }
     }
 
+    /// What was set on the daemon. `None` from a daemon too old to keep settings.
+    pub async fn daemon_settings(&self) -> Result<Option<DaemonSettings>, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::GetDaemonSettings).await? {
+            DaemonMessage::DaemonSettings(settings) => Ok(Some(settings)),
+            other => Err(unexpected_reply("DaemonSettings", &other)),
+        }
+    }
+
     /// What each pane's program says it is doing. `None` from a daemon too old to say.
     pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
         if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
@@ -1028,7 +1039,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopQuestionsDismissed { .. }
         | DaemonMessage::PaneTags { .. }
         | DaemonMessage::AgentReports { .. }
-        | DaemonMessage::MthopSessionAccounts { .. } => None,
+        | DaemonMessage::MthopSessionAccounts { .. }
+        | DaemonMessage::DaemonSettings(_) => None,
     }
 }
 
@@ -1070,6 +1082,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::PaneTags { .. } => "PaneTags",
         DaemonMessage::AgentReports { .. } => "AgentReports",
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
+        DaemonMessage::DaemonSettings(_) => "DaemonSettings",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

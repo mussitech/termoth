@@ -5,6 +5,8 @@ use std::sync::{Mutex, MutexGuard};
 use termoth_protocol::DaemonSettings;
 use termoth_vt::PaneConfig;
 
+use crate::control_plane::{MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS};
+
 const MIB: u64 = 1024 * 1024;
 const MIN_HISTORY_BYTES: u64 = 8 * MIB;
 const MAX_HISTORY_BYTES: u64 = 128 * MIB;
@@ -24,7 +26,14 @@ impl LiveSettings {
             history_bytes: settings
                 .history_bytes
                 .map(|bytes| bytes.clamp(MIN_HISTORY_BYTES, MAX_HISTORY_BYTES)),
+            approval_wait_ms: settings
+                .approval_wait_ms
+                .map(|ms| ms.clamp(MIN_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS)),
         };
+    }
+
+    pub(crate) fn get(&self) -> DaemonSettings {
+        *self.lock()
     }
 
     /// The configuration of a pane opened now. Open panes keep theirs: a smaller history would
@@ -44,11 +53,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_client_cannot_set_a_history_outside_the_limits() {
+    fn a_client_cannot_set_anything_outside_the_limits() {
         let settings = LiveSettings::default();
         let history = |asked| {
             settings.set(DaemonSettings {
                 history_bytes: asked,
+                ..DaemonSettings::default()
             });
             settings
                 .pane_config(PaneConfig::default())
@@ -61,5 +71,16 @@ mod tests {
             history(None),
             PaneConfig::default().scrollback_max_bytes as u64
         );
+
+        let wait = |asked| {
+            settings.set(DaemonSettings {
+                approval_wait_ms: asked,
+                ..DaemonSettings::default()
+            });
+            settings.get().approval_wait_ms
+        };
+        assert_eq!(wait(Some(u64::MAX)), Some(MAX_BROKER_APPROVAL_TIMEOUT_MS));
+        assert_eq!(wait(Some(0)), Some(MIN_APPROVAL_TIMEOUT_MS));
+        assert_eq!(wait(None), None);
     }
 }

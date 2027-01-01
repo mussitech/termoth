@@ -15,12 +15,13 @@ use termoth_daemon::{
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
     MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
-    execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
+    execute_hook_bytes, execute_hook_bytes_with_daemon_wait, format_decision_json,
+    prepare_hook_action, read_bounded_stdin,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, ClientRequest,
-    DaemonMessage, Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
+    DaemonMessage, DaemonSettings, Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS,
+    MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
 };
 use termoth_redact::{Redactor, RiskClassifier, sha256_prefix4};
 use tokio::sync::oneshot;
@@ -2798,5 +2799,38 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
             .map_err(|err| format!("informational mock failed: {err}"))?;
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_wait_set_on_the_daemon_ends_unanswered_and_approves_nothing()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("wait")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let server =
+        DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let app = DaemonClient::connect(&endpoint).await?;
+    assert!(
+        app.set_daemon_settings(DaemonSettings {
+            approval_wait_ms: Some(1_000),
+            ..DaemonSettings::default()
+        })
+        .await?
+    );
+
+    let mut options = HookRunOptions::new(HookAgent::Claude);
+    options.event_override = Some(HookEventKind::parse("PermissionRequest"));
+    options.endpoint = Some(endpoint);
+    let input = br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    // Without the daemon's wait the hook keeps its own 2 minutes and this gives up first.
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        execute_hook_bytes_with_daemon_wait(input, &options),
+    )
+    .await?;
+
+    assert_eq!(output, FAIL_CLOSED_PASSTHROUGH_JSON);
     Ok(())
 }

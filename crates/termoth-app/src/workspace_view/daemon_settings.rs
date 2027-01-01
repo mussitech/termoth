@@ -4,7 +4,7 @@ use gpui::Context;
 
 use super::WorkspaceView;
 use crate::chrome::daemon_rows::DaemonRowsModel;
-use crate::daemon_settings::{DaemonSettingsCommand, HISTORY_SIZES};
+use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 
 /// Where `key` takes the choice in `options`: arrows step, `Home` and `End` go to the ends.
 fn stepped<T: Copy + PartialEq>(options: &[T], now: T, key: &str) -> Option<T> {
@@ -23,6 +23,7 @@ impl WorkspaceView {
     pub(super) fn daemon_rows_model(&self) -> DaemonRowsModel {
         DaemonRowsModel {
             history_mib: self.daemon_settings.choice.history(),
+            approval_wait_secs: self.daemon_settings.choice.approval_wait(),
             daemon_takes: self.daemon.daemon_takes_settings(),
             focus: self.terminal_font.focus,
         }
@@ -47,6 +48,13 @@ impl WorkspaceView {
                 self.daemon_settings
                     .choose(|choice| choice.history_mib = Some(mib), unsaved);
             }
+            DaemonSettingsCommand::ApprovalWait(secs) => {
+                if self.daemon_settings.choice.approval_wait() == secs {
+                    return;
+                }
+                self.daemon_settings
+                    .choose(|choice| choice.approval_wait_secs = Some(secs), unsaved);
+            }
         }
         self.push_daemon_settings();
         self.schedule_ui_state_save();
@@ -57,6 +65,13 @@ impl WorkspaceView {
         let now = self.daemon_settings.choice.history();
         if let Some(mib) = stepped(&HISTORY_SIZES, now, key) {
             self.run_daemon_settings_command(DaemonSettingsCommand::History(mib), cx);
+        }
+    }
+
+    pub(super) fn step_approval_wait(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now = self.daemon_settings.choice.approval_wait();
+        if let Some(secs) = stepped(&APPROVAL_WAITS, now, key) {
+            self.run_daemon_settings_command(DaemonSettingsCommand::ApprovalWait(secs), cx);
         }
     }
 }

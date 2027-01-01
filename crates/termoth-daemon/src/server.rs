@@ -1329,6 +1329,9 @@ async fn dispatch_client_message(
             state.settings.set(settings);
             DispatchOutcome::Reply(DaemonMessage::Ack)
         }
+        ClientMessage::GetDaemonSettings => {
+            DispatchOutcome::Reply(DaemonMessage::DaemonSettings(state.settings.get()))
+        }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
 }
