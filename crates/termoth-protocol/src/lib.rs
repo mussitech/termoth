@@ -8,6 +8,7 @@
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
 mod exact;
+mod find;
 mod frame;
 mod hooks;
 mod messages;
@@ -17,6 +18,9 @@ mod settings;
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
     MAX_EXACT_WORDS,
+};
+pub use find::{
+    FIND_MIN_MINOR, FindMatch, FindOutcome, FindStep, MAX_FIND_MATCHES, MAX_FIND_QUERY_BYTES,
 };
 pub use frame::{
     ENVELOPE_HEADER_LEN, Envelope, EnvelopeHeader, FRAME_HEADER_LEN, FrameHeader, Lane, MAGIC,

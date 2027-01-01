@@ -1,4 +1,5 @@
 use std::error::Error;
+use termoth_protocol::{FindMatch, FindOutcome, FindStep, MAX_FIND_MATCHES};
 use termoth_vt::{
     CompressionMode, FormatKind, FormatOpts, GhosttyPane, GridSizePx, KeyCode, KeyEncoder,
     KeyEventInput, KeyMods, PaneConfig, RenderDirtyKind, RgbColor, RowRange, ScrollPosition,
@@ -654,5 +655,130 @@ fn vt_discarded_history_moves_a_scrolled_viewport_to_the_oldest_row() -> Result<
     let position = pane.scroll_position()?;
     assert!(position.total_rows < 50_000);
     assert_eq!(position.offset_from_bottom, position.total_rows - 24);
+    Ok(())
+}
+
+fn find(
+    pane: &mut GhosttyPane,
+    query: &str,
+    case_sensitive: bool,
+    step: FindStep,
+) -> Result<(u32, bool, Option<FindMatch>), Box<dyn Error>> {
+    assert!(pane.find_start(query, case_sensitive));
+    while !pane.find_step()? {}
+    match pane.find_select(step)? {
+        FindOutcome::Found {
+            total,
+            more,
+            selected,
+        } => Ok((total, more, selected)),
+        FindOutcome::Stopped => Err("search stopped".into()),
+    }
+}
+
+fn selected_row(pane: &GhosttyPane, found: Option<FindMatch>) -> Result<String, Box<dyn Error>> {
+    let row = found.ok_or("no match selected")?.row;
+    let rows = pane.snapshot_rows(RowRange {
+        start: row,
+        end: row + 1,
+    })?;
+    Ok(rows.first().ok_or("no such row")?.text.clone())
+}
+
+#[test]
+fn vt_find_matches_over_a_wrap_with_wide_and_joined_characters() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(20, 4, 10, 20))?;
+    pane.feed("abcdefghijklmnopqr\u{754c}Ne\u{301}edle\r\n".as_bytes())?;
+    feed_lines(&mut pane, 30)?;
+
+    let (total, _, found) = find(&mut pane, "R\u{754c}ne\u{301}", false, FindStep::Nearest)?;
+    assert_eq!(total, 1);
+    assert_eq!(
+        found,
+        Some(FindMatch {
+            index: 1,
+            row: 0,
+            col: 17,
+            end_row: 1,
+            end_col: 2,
+        })
+    );
+    // The match was out of sight.
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 29);
+    assert_eq!(find(&mut pane, "Ne", true, FindStep::Nearest)?.0, 1);
+    Ok(())
+}
+
+#[test]
+fn vt_find_never_points_at_other_text_after_history_moves() -> Result<(), Box<dyn Error>> {
+    let config = PaneConfig {
+        scrollback_max_bytes: 1,
+        ..PaneConfig::default()
+    };
+    let mut pane = GhosttyPane::with_config(default_grid(), config)?;
+    let feed_needles = |pane: &mut GhosttyPane, count: u32| -> Result<(), Box<dyn Error>> {
+        for _ in 0..count {
+            feed_lines(pane, 50)?;
+            pane.feed(b"needle\r\n")?;
+        }
+        Ok(())
+    };
+    feed_needles(&mut pane, 400)?;
+
+    // Output that discards old rows while the history is being read.
+    assert!(pane.find_start("needle", false));
+    assert!(!pane.find_step()?);
+    feed_needles(&mut pane, 60)?;
+    let (before, _, found) = find(&mut pane, "needle", false, FindStep::Previous)?;
+    assert!(before > 1);
+    assert_eq!(selected_row(&pane, found)?, "needle");
+
+    feed_needles(&mut pane, 60)?;
+    let (_, _, found) = find(&mut pane, "needle", false, FindStep::Previous)?;
+    assert_eq!(selected_row(&pane, found)?, "needle");
+
+    pane.resize(GridSizePx::new(5, 24, 10, 20))?;
+    let (total, _, found) = find(&mut pane, "needle", false, FindStep::Next)?;
+    assert!(total > 0);
+    assert_eq!(selected_row(&pane, found)?, "needl");
+
+    pane.feed(b"\x1b[2J\x1b[3J")?;
+    assert_eq!(find(&mut pane, "needle", false, FindStep::Next)?.0, 0);
+    Ok(())
+}
+
+/// A program changes the columns by itself, and a row read at the size asked for would go past its
+/// end.
+#[test]
+fn vt_find_reads_the_columns_the_program_set() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx {
+        cols: 100,
+        rows: 4,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    })?;
+    // Modes 40 and 3: 132 columns, wider than asked for.
+    pane.feed(b"\x1b[?40h\x1b[?3h")?;
+    pane.feed(format!("{}needle{}", " ".repeat(120), "\r\n".repeat(8)).as_bytes())?;
+    let (total, _, found) = find(&mut pane, "needle", true, FindStep::Nearest)?;
+    assert_eq!((total, found.map(|found| found.col)), (1, Some(120)));
+
+    // 80 columns, narrower than asked for.
+    pane.feed(b"\x1b[?3l")?;
+    let (total, _, found) = find(&mut pane, "needle", true, FindStep::Nearest)?;
+    assert_eq!((total, found.map(|found| found.col)), (1, Some(40)));
+    Ok(())
+}
+
+#[test]
+fn vt_find_past_the_cap_keeps_the_newest_and_says_there_are_more() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    for _ in 0..200 {
+        pane.feed(&[b'x'; 80])?;
+    }
+    let (total, more, found) = find(&mut pane, "x", false, FindStep::Nearest)?;
+    assert_eq!((total, more), (MAX_FIND_MATCHES, true));
+    assert!(found.is_some());
+    assert!(!pane.find_start(&"x".repeat(4097), false));
     Ok(())
 }

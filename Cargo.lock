@@ -6552,6 +6552,7 @@ name = "termoth-vt"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "termoth-protocol",
  "termoth-vt-sys",
  "thiserror 2.0.28",
  "tracing",

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use termoth_protocol::FindMatch;
 use termoth_vt::{
     CellRun, CursorSnapshot, CursorStyle, DirtyRow, KeyEncoder, KeyEventInput, KeyModeState,
     KittyDelta, KittyImageData, KittyImageFormat, KittyPlacement, PromptExitCode, RenderColors,
@@ -249,6 +250,8 @@ pub struct TerminalViewport {
     /// As the last frame gave them: the daemon knows which command each code belongs to.
     exit_codes: Vec<PromptExitCode>,
     scroll: Option<ScrollPosition>,
+    /// Where the daemon's selected search match is in the last frame.
+    find_mark: Option<FindMatch>,
     kitty_cache: BTreeMap<u32, CachedKittyImage>,
     kitty_lru: BTreeSet<(u64, u32)>,
     kitty_cached_bytes: usize,
@@ -291,6 +294,7 @@ impl TerminalViewport {
             command_blocks: Vec::new(),
             exit_codes: Vec::new(),
             scroll: None,
+            find_mark: None,
             kitty_cache: BTreeMap::new(),
             kitty_lru: BTreeSet::new(),
             kitty_cached_bytes: 0,
@@ -374,6 +378,12 @@ impl TerminalViewport {
     #[must_use]
     pub const fn scroll(&self) -> Option<ScrollPosition> {
         self.scroll
+    }
+
+    /// The daemon's selected search match, on rows counted as [`Self::scroll`] counts them.
+    #[must_use]
+    pub const fn find_mark(&self) -> Option<FindMatch> {
+        self.find_mark
     }
 
     /// Whether the view is above the newest row.
@@ -507,6 +517,7 @@ impl TerminalViewport {
         let cleared_grid = delta.dirty == RenderDirtyKind::Full || resized;
 
         self.scroll = delta.scroll;
+        self.find_mark = delta.find;
         let codes_changed = self.exit_codes != delta.exit_codes;
         if codes_changed {
             self.exit_codes.clone_from(&delta.exit_codes);

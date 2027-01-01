@@ -799,6 +799,44 @@ impl TerminalCanvas {
         self.search.match_summary()
     }
 
+    /// Marks the match the daemon selected in the whole history, where its frames have it; none
+    /// while `selected` is `false`.
+    pub fn follow_history_match(&mut self, selected: bool, cx: &mut Context<Self>) {
+        self.search.follow_history(selected);
+        cx.notify();
+    }
+
+    /// Where the selected match is drawn, from the canvas's corner, and the canvas's height.
+    #[must_use]
+    pub fn chosen_match_area(&self) -> (Option<Bounds<Pixels>>, Pixels) {
+        let cell = self.last_cell_size;
+        let area = self
+            .search
+            .highlights(&self.viewport)
+            .into_iter()
+            .filter(|&(_, chosen)| chosen)
+            .map(|(span, _)| {
+                let x = CANVAS_PADDING_X + f32::from(span.col_start) * cell.width.as_f32();
+                let y = CANVAS_PADDING_Y + f32::from(span.row) * cell.height.as_f32();
+                let width = f32::from(span.col_end.saturating_sub(span.col_start));
+                Bounds::new(
+                    point(px(x), px(y)),
+                    size(px(width * cell.width.as_f32()), cell.height),
+                )
+            })
+            .reduce(|all, next| all.union(&next));
+        let height = self
+            .last_bounds
+            .map_or(px(0.0), |bounds| bounds.size.height);
+        (area, height)
+    }
+
+    /// Marks one of the visible matches, moved by [`Self::search_next`].
+    pub fn follow_visible_match(&mut self, cx: &mut Context<Self>) {
+        self.search.follow_visible();
+        cx.notify();
+    }
+
     /// Clears any active text selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         if self.clear_selection_state() {
@@ -1888,7 +1926,7 @@ impl Element for TerminalGridElement {
                 paint_cell_backgrounds(viewport, metrics, theme, window);
 
                 // 5. Search match highlights.
-                paint_search_highlights(&canvas.search, viewport.rows(), metrics, theme, window);
+                paint_search_highlights(&canvas.search, viewport, metrics, theme, window);
 
                 // 6. Active selection highlight (#4a7a40 soft tint).
                 if let Some(held) = &canvas.selection {
@@ -2325,20 +2363,19 @@ fn paint_cell_backgrounds(
 
 fn paint_search_highlights(
     search: &ViewportSearch,
-    rows: u16,
+    viewport: &TerminalViewport,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
 ) {
-    if search.matches().is_empty() {
+    if search.query().is_empty() {
         return;
     }
-    let active_idx = search.active_index();
     let cell_w_f = metrics.cell_w.as_f32();
     let line_h_f = metrics.line_h.as_f32();
 
-    for (idx, m) in search.matches().iter().enumerate() {
-        if m.row >= rows || m.col_end <= m.col_start {
+    for (m, chosen) in search.highlights(viewport) {
+        if m.row >= viewport.rows() || m.col_end <= m.col_start {
             continue;
         }
         let rect = Bounds::new(
@@ -2351,7 +2388,7 @@ fn paint_search_highlights(
                 metrics.line_h,
             ),
         );
-        if active_idx == Some(idx) {
+        if chosen {
             window.paint_quad(quad(
                 rect,
                 Corners::all(px(2.0)),
