@@ -211,8 +211,19 @@ Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`)
 
 When a tab contains multiple tiled panes (`pane_count >= 2`) or an active zoomed pane (`zoomed_pane.is_some()`), each visible pane displays a compact `26px` header strip (`carvao` `#1c1d1f`, `1px` bottom `linha` hairline):
 
-- **Hidden on single unzoomed panes** to keep single-terminal sessions free of stacked chrome.
+- **Hidden on single unzoomed panes** to keep single-terminal sessions free of stacked chrome, unless the terminal runs an agent or offers a session back (§17).
 - Displays the pane attention indicator, custom/smart pane label, drag-to-swap handle, zoom toggle (`zoomed_pane`), and close control inside fixed-width slots (zero CLS).
+
+### Agent header
+
+A terminal running Claude, Codex or Antigravity has its header bar say who is there and what it is doing, also on a lone pane (without grip and split controls). It is the header above, with the same height and never a second bar; the resume offer of §17 takes its place while shown.
+
+- **Content:** the round tool badge of §9 (`18px`), the session name (its `mthop` name, else the title of the split pane or of the lone pane's tab, cleaned and cut like a title), the tool's name quieter, and the state at the right.
+- **States:** `Needs approval` (the sidebar's gold chip; a click opens that ask in Pending Asks), `Waiting for you` (gold), `Working` with the time since it began (`12s`, `3m 05s`, `1h 04m`, redrawn once a second while on screen), `Idle`.
+- **Never guessed:** a wait comes from a pending approval or from the program reporting itself blocked or failed (OSC 7501). `Working` and `Idle` count only when the terminal was seen to change into them with the agent already running; otherwise the header shows name and tool alone. A terminal's title and screen text never make it an agent's or give it a state.
+- **Rows:** the bar comes when a process sample finds the agent and leaves when one finds none, so the terminal is resized once each way; a sample that says nothing keeps it, and no state change moves it.
+- **Narrow panes:** the tool's name gives way first, then the time, then the end of the name. Under `252px` a split pane drops its controls (still in the pane menu). Where the full wording does not fit, `Needs approval` reads `Approval` and `Waiting for you` reads `Waiting`; in the narrowest panes a wait reads `!`. The state and the start of the name always stay; the tooltip has the whole line.
+- **Motion:** a new state fades in over `180ms`; none with reduced motion. Nothing blinks and the bar's height never animates.
 
 ## 11. Footer CPU/RAM Telemetry Pill & Detail Modal
 
@@ -310,7 +321,7 @@ A terminal that was running an mthop session also offers to bring it back. It is
 - Content: tool glyph, "`name` was running here", `Resume`, and `×` to stop offering. With two or more to bring back, the first also has `Resume all`, which starts them one after another.
 - In a narrow header these give way, in order: the split controls, "was running here", `Resume all`, then the end of the name. `Resume` and `×` always stay. A refusal, an error or "used since" takes the room of the name instead. The tooltip has the whole line.
 - A session whose tool is another, or last used over 10 minutes after it was last seen here, reads "`name`: used since". So does one whose saved tool or last use is not known. It has `Resume`, and `Resume all` leaves it out.
-- The header comes with its tab when the sessions are already known. On a lone pane the resumed session starts at the size it has once the header is gone.
+- The header comes with its tab when the sessions are already known. The resumed session keeps the terminal's size: the agent header takes the offer's place.
 - No session starts without a click. The same actions are in the command palette.
 - `Resume` puts the session in the place of the empty shell. A shell that was used stays, and the session opens in a new tab. The tab is titled after the session while it runs, unless the person renamed it. The focus goes to it only if the person did nothing since.
 - While resuming the button reads `Resuming…` and does nothing. A refusal is written after the name and the button stays. A session that cannot be resumed, or that mthop no longer knows, is said in one line with no `Resume`.

@@ -48,6 +48,7 @@ impl WorkspaceView {
             {
                 entry.status = PaneStatus::Idle;
             }
+            self.agent_bar.forget(pane_id);
             self.sync_pane_attention(pane_id, cx);
         }
     }
