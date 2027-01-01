@@ -24,6 +24,7 @@ use crate::pane_actor::{
     ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
     validate_terminal_size,
 };
+use crate::pane_start::PaneStarts;
 use crate::store_worker::StoreHandle;
 use crate::transport::{
     BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
@@ -49,6 +50,7 @@ struct DaemonState {
     redactor: Arc<Redactor>,
     control_plane: Arc<ControlPlane>,
     cwd_probes: CwdProbes,
+    pane_starts: PaneStarts,
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     connection_slots: Arc<Semaphore>,
@@ -102,6 +104,10 @@ impl DaemonState {
             Some(None) => Some(Err(Unused::Invalid)),
             None => None,
         };
+        // Registered before the check, so no later request to stop is missed.
+        let shutdown_notified = self.shutdown_notify.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
         // The daemon may have been told to stop during that wait.
         if self.shutdown_requested.load(Ordering::Acquire) {
             return Err(DaemonError::ShuttingDown);
@@ -116,7 +122,7 @@ impl DaemonState {
             );
         }
         let cwd = requested.and_then(Result::ok);
-        let handle = PaneHandle::spawn(PaneSpawnParams {
+        let params = PaneSpawnParams {
             pane_id,
             request,
             cwd,
@@ -130,7 +136,13 @@ impl DaemonState {
             store: self.store.clone(),
             redactor: Arc::clone(&self.redactor),
             exited_tx: self.exited_tx.clone(),
-        })?;
+        };
+        // A stop does not wait for the process to start.
+        let handle = tokio::select! {
+            biased;
+            () = &mut shutdown_notified => return Err(DaemonError::ShuttingDown),
+            spawned = PaneHandle::spawn(params, &self.pane_starts) => spawned?,
+        };
 
         // Synchronously register the spawned handle BEFORE any `.await` so `abort_all()` during
         // shutdown can never drop a live `PaneHandle` before it is tracked for reaping.
@@ -256,6 +268,7 @@ impl DaemonServer {
             redactor,
             control_plane,
             cwd_probes: CwdProbes::default(),
+            pane_starts: PaneStarts::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             connection_slots,
@@ -420,6 +433,9 @@ impl DaemonServer {
         let close_timeout = Duration::from_millis(self.state.config.pty_grace_period_ms)
             .saturating_add(Duration::from_secs(5));
 
+        // A start under way closes its own process; give it the time a pane gets.
+        let starts_settled = tokio::time::timeout(close_timeout, self.state.pane_starts.settled());
+
         let mut close_tasks = Vec::with_capacity(live_handles.len() + closing_handles.len());
         for handle in live_handles.into_iter().chain(closing_handles) {
             close_tasks.push(tokio::spawn(async move {
@@ -435,6 +451,8 @@ impl DaemonServer {
         let _ = tokio::time::timeout(Duration::from_secs(5), self.state.store.close()).await;
         self.listener.cleanup_socket();
         drop(self.listener);
+        // Last: a caller that gives up on this wait has lost nothing else of the shutdown.
+        let _ = starts_settled.await;
         tracing::info!("termothd shutdown complete");
         Ok(())
     }
