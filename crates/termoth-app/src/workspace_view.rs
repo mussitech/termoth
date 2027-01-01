@@ -47,6 +47,9 @@ use crate::chrome::click_sequence::{ClickSequence, ClickTarget};
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
+use crate::chrome::daemon_restart::{
+    DaemonRestartActions, DaemonRestartDialog, render_daemon_restart,
+};
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -89,7 +92,8 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonUiEvent, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal,
+    DaemonBridge, DaemonBuild, DaemonUiEvent, RESTART_DAEMON_FAILED, SIDEBAR_TOGGLE_RESIZE_SETTLE,
+    SpawnPurpose, TokioRuntimeGlobal,
 };
 use crate::state_persist::{
     PersistedUiState, UiStateSaver, default_ui_state_path, load_ui_state_or_default,
@@ -333,6 +337,10 @@ pub struct WorkspaceView {
     daemon_state: DaemonConnectionState,
     daemon_embedded: bool,
     daemon_error: Option<String>,
+    daemon_build: DaemonBuild,
+    daemon_restart_dialog: Option<DaemonRestartDialog>,
+    /// Latest non-fatal daemon error; one slot, so repeats never pile up.
+    daemon_notice: Option<String>,
     control_plane: ControlPlaneState,
     asks_hub_generation: u64,
     asks_hub_deny_reason_editing: Option<String>,
@@ -606,6 +614,9 @@ impl WorkspaceView {
             daemon_state: DaemonConnectionState::Connecting,
             daemon_embedded: false,
             daemon_error: None,
+            daemon_build: DaemonBuild::Current,
+            daemon_restart_dialog: None,
+            daemon_notice: None,
             control_plane: ControlPlaneState::default(),
             asks_hub_generation: 0,
             asks_hub_deny_reason_editing: None,
@@ -680,6 +691,10 @@ impl WorkspaceView {
         else {
             return;
         };
+        // An empty layout still waiting for its panes must not replace the saved one.
+        if !self.persisted_hydrated && self.workspace.projects().is_empty() {
+            return;
+        }
         let snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         saver.schedule(snapshot);
     }
@@ -857,6 +872,7 @@ impl WorkspaceView {
             || self.monitor_modal_open
             || self.control_plane.asks_hub.open
             || self.control_plane.settings_open
+            || self.daemon_restart_dialog.is_some()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -883,6 +899,7 @@ impl WorkspaceView {
     fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.palette.close();
+        self.daemon_restart_dialog = None;
         self.monitor_modal_open = false;
         self.inline_rename = None;
         self.blur_agent_composer();
@@ -2277,6 +2294,74 @@ impl WorkspaceView {
         self.daemon.reconnect();
     }
 
+    fn set_daemon_build(
+        &mut self,
+        build: DaemonBuild,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.daemon_build = build;
+        self.palette.offer_daemon_restart = self.daemon_build != DaemonBuild::Current;
+        // A confirmation never carries over to another connection.
+        if self.daemon_restart_dialog.take().is_some() {
+            self.sync_focus(window, cx);
+        }
+    }
+
+    fn open_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.daemon_build == DaemonBuild::Current {
+            return;
+        }
+        self.close_transient_overlays(cx);
+        self.daemon_restart_dialog = Some(DaemonRestartDialog::default());
+        self.sync_focus(window, cx);
+    }
+
+    fn cancel_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.daemon_restart_dialog = None;
+        self.sync_focus(window, cx);
+    }
+
+    /// Runs only from the confirmation dialog.
+    fn confirm_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.daemon_restart_dialog.take().is_none()
+            || self.daemon_embedded
+            || !matches!(self.daemon_state, DaemonConnectionState::Connected)
+        {
+            return;
+        }
+        self.daemon_state = DaemonConnectionState::Reconnecting;
+        self.set_daemon_build(DaemonBuild::Current, window, cx);
+        self.daemon_notice = None;
+        self.cancel_asks_hub_deny_reason_editing();
+        self.asks_hub_action_guard_until = None;
+        self.truncated_ask_ids.clear();
+        self.agent_view_expanded_ask_id = None;
+        self.clear_agent_composer();
+        self.expanded_timeline_events.clear();
+        self.control_plane.on_disconnected();
+        self.reset_connection_tracking(cx);
+        self.forget_panes(window, cx);
+        self.daemon.restart_daemon();
+        self.sync_focus(window, cx);
+    }
+
+    /// Returns the layout to its startup state: a new daemon reuses pane ids. Names and colors are
+    /// kept so hydration restores them if the old daemon turns out to be still running.
+    fn forget_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(redactor) = self.redactor.as_ref() {
+            self.persisted_ui = PersistedUiState::capture(&self.workspace, Some(redactor));
+        }
+        for (_, removed) in std::mem::take(&mut self.panes) {
+            removed
+                .canvas
+                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        }
+        self.workspace = WorkspaceTree::new();
+        self.persisted_hydrated = false;
+        self.section_motion.clear();
+    }
+
     fn reset_connection_tracking(&mut self, cx: &mut Context<Self>) {
         self.last_reported_sizes.clear();
         let canvases: Vec<Entity<TerminalCanvas>> = self
@@ -2358,6 +2443,7 @@ impl WorkspaceView {
                     || self.control_plane.asks_hub.open
                     || self.control_plane.settings_open
                     || self.context_menu.is_some()
+                    || self.daemon_restart_dialog.is_some()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -2406,6 +2492,7 @@ impl WorkspaceView {
             DaemonUiEvent::Connected {
                 existing_panes,
                 embedded,
+                daemon_build,
                 connection_generation,
             } => {
                 tracing::info!(
@@ -2417,6 +2504,8 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_embedded = embedded;
                 self.daemon_error = None;
+                self.set_daemon_build(daemon_build, window, cx);
+                self.daemon_notice = None;
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -2443,6 +2532,8 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
+                self.set_daemon_build(DaemonBuild::Current, window, cx);
+                self.daemon_notice = None;
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -2464,6 +2555,8 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
+                self.set_daemon_build(DaemonBuild::Current, window, cx);
+                self.daemon_notice = None;
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -2866,6 +2959,8 @@ impl WorkspaceView {
             DaemonUiEvent::Error { context, message } => {
                 let safe_message = self.sanitize(&message);
                 tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
+                self.daemon_notice = Some(daemon_error_notice(context, &safe_message));
+                cx.notify();
             }
         }
     }
@@ -4132,6 +4227,11 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::RestartDaemon => {
+                self.open_daemon_restart(window, cx);
+                cx.notify();
+                return;
+            }
             PaletteCommand::RefreshControlPlane => {
                 self.daemon
                     .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -4161,6 +4261,25 @@ impl WorkspaceView {
         // 0. Escape cancels an active live-reordering drag and restores pre-drag order cleanly.
         if key == "escape" && self.live_drag.is_some() {
             self.cancel_live_drag(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // The restart confirmation captures every key; Enter acts on the focused button.
+        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
+            match key {
+                "escape" => self.cancel_daemon_restart(window, cx),
+                "tab" | "left" | "right" => dialog.restart_focused = !dialog.restart_focused,
+                "enter" | "space" if !event.is_held => {
+                    if dialog.restart_focused {
+                        self.confirm_daemon_restart(window, cx);
+                    } else {
+                        self.cancel_daemon_restart(window, cx);
+                    }
+                }
+                _ => {}
+            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -5408,6 +5527,16 @@ impl WorkspaceView {
             pane_status,
             telemetry,
             monitor_open: self.monitor_modal_open,
+            daemon_notice: match &self.daemon_build {
+                DaemonBuild::Current => None,
+                DaemonBuild::Unknown => Some(SharedString::from("Older daemon · Restart…")),
+                DaemonBuild::Other(version) => Some(SharedString::from(format!(
+                    "Daemon {}, app {} · Restart…",
+                    self.sanitize(version),
+                    env!("CARGO_PKG_VERSION")
+                ))),
+            },
+            error_notice: self.daemon_notice.clone().map(SharedString::from),
         }
     }
 
@@ -6509,6 +6638,26 @@ impl Render for WorkspaceView {
             window_width,
         };
         let footer_actions = FooterActions {
+            on_restart_daemon: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.blur_agent_composer();
+                        this.open_daemon_restart(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_dismiss_error: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.daemon_notice = None;
+                        cx.notify();
+                    });
+                })
+            },
             on_reconnect: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -7217,6 +7366,30 @@ impl Render for WorkspaceView {
             ));
         }
 
+        if let Some(dialog) = self.daemon_restart_dialog {
+            let restart_actions = DaemonRestartActions {
+                on_confirm: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.confirm_daemon_restart(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_cancel: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.cancel_daemon_restart(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+            };
+            root = root.child(render_daemon_restart(&theme, dialog, &restart_actions));
+        }
+
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
             let palette_actions = PaletteActions {
@@ -7259,6 +7432,22 @@ impl Render for WorkspaceView {
 
 /// Flattens an already-redacted, control-stripped multiline string to a bounded single-line
 /// summary without re-running regex redaction on every render frame.
+/// Footer text for a daemon error. A reason that may carry a filesystem path is left out.
+fn daemon_error_notice(context: &str, reason: &str) -> String {
+    let what = match context {
+        "restart_daemon" => return RESTART_DAEMON_FAILED.to_owned(),
+        "list_panes" => "Could not refresh terminals",
+        "spawn_pane" => "Could not open a terminal",
+        "attach_pane" => "Could not attach to a terminal",
+        _ => "Daemon error",
+    };
+    if reason.is_empty() || reason.contains(['/', '\\']) {
+        what.to_owned()
+    } else {
+        format!("{what}: {reason}")
+    }
+}
+
 fn collapse_presanitized_single_line(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter_map(|ch| {
@@ -7402,5 +7591,20 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
         #[cfg(not(target_os = "macos"))]
         "(" => Some(9),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::daemon_error_notice;
+
+    #[test]
+    fn daemon_error_notice_never_carries_a_path() {
+        for reason in ["cannot enter /srv/secret dir", r"cannot open D:\work\x"] {
+            assert_eq!(
+                daemon_error_notice("spawn_pane", reason),
+                "Could not open a terminal"
+            );
+        }
     }
 }

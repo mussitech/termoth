@@ -13,12 +13,12 @@ use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, MAX_COLS,
-    StoreConfig,
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
+    MAX_COLS, StoreConfig, read_framed, write_framed,
 };
 use termoth_protocol::{
-    EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
-    SpawnPaneRequest, TerminalSize,
+    ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::Store;
@@ -198,6 +198,10 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     // Client 1: connect, verify protocol version, spawn real interactive PTY/VT pane, attach.
     let mut client1 = DaemonClient::connect(&endpoint).await?;
     assert_eq!(client1.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+    assert_eq!(
+        client1.daemon_version().await?.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 
     let pane_id = client1
         .spawn_pane(
@@ -696,5 +700,38 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
     assert!(!osc9_row.title_redacted.contains(&fake_aws));
     assert!(!osc9_row.title_redacted.contains(&fake_gh));
 
+    Ok(())
+}
+
+/// A daemon built before `DaemonInfo` drops the connection when it receives it, so the client must
+/// stop at the `Pong` minor version and stay connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("old")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let listener = IpcListener::bind(endpoint.clone()).await?;
+    let old_daemon = tokio::spawn(async move {
+        let mut stream = listener.accept().await?;
+        // Answers two pings and fails on anything else.
+        for _ in 0..2 {
+            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                break;
+            };
+            if env.payload != ClientMessage::Ping {
+                return Err(DaemonError::InvalidRequest("expected ping"));
+            }
+            let pong = DaemonMessage::Pong {
+                proto_major: PROTOCOL_MAJOR,
+                proto_minor: 3,
+            };
+            write_framed(&mut stream, lane, &Envelope::new(env.req_id, pong)).await?;
+        }
+        Ok(())
+    });
+
+    let client = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client.daemon_version().await?, None);
+    assert_eq!(client.ping().await?, (PROTOCOL_MAJOR, 3));
+    old_daemon.await??;
     Ok(())
 }

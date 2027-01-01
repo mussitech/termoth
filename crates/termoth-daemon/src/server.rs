@@ -645,6 +645,9 @@ async fn dispatch_client_message(
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
         }),
+        ClientMessage::DaemonInfo => DispatchOutcome::Reply(DaemonMessage::DaemonInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }),
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })

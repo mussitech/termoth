@@ -3,6 +3,7 @@ pub mod agent_view;
 pub mod asks_hub;
 pub mod click_sequence;
 pub mod context_menu;
+pub mod daemon_restart;
 pub mod drag_preview;
 pub mod find_bar;
 pub mod footer;

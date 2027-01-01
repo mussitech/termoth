@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ClientMessage, DaemonMessage, Envelope, HookEventNotice,
-    HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage, Envelope,
+    HookEventNotice, HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
+    encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -326,6 +327,18 @@ impl DaemonClient {
         }
     }
 
+    /// Returns the daemon's build version, or `None` for a daemon too old to report one.
+    pub async fn daemon_version(&self) -> Result<Option<String>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < DAEMON_INFO_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::DaemonInfo).await? {
+            DaemonMessage::DaemonInfo { version } => Ok(Some(version)),
+            other => Err(unexpected_reply("DaemonInfo", &other)),
+        }
+    }
+
     /// Returns summaries of all currently live panes managed by `termothd`.
     pub async fn list_panes(&self) -> Result<Vec<PaneSummary>, DaemonError> {
         match self.request(ClientMessage::ListPanes).await? {
@@ -641,7 +654,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PendingAsksList { .. }
         | DaemonMessage::MthopPeersList { .. }
         | DaemonMessage::TimelineList { .. }
-        | DaemonMessage::HookEventsList { .. } => None,
+        | DaemonMessage::HookEventsList { .. }
+        | DaemonMessage::DaemonInfo { .. } => None,
     }
 }
 
@@ -668,6 +682,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
         DaemonMessage::TimelineList { .. } => "TimelineList",
         DaemonMessage::HookEventsList { .. } => "HookEventsList",
+        DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

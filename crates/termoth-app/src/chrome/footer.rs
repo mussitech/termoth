@@ -44,6 +44,10 @@ pub struct FooterModel {
     pub pane_status: Option<PaneStatus>,
     pub telemetry: Option<FooterTelemetry>,
     pub monitor_open: bool,
+    /// Set when the daemon's version differs from the app's.
+    pub daemon_notice: Option<SharedString>,
+    /// Latest daemon error, shown in place of the working directory until dismissed.
+    pub error_notice: Option<SharedString>,
 }
 
 /// Responsive viewport state passed into [`render_footer`].
@@ -57,6 +61,8 @@ pub struct FooterState {
 pub struct FooterActions {
     pub on_reconnect: UiAction,
     pub on_toggle_monitor: UiAction,
+    pub on_restart_daemon: UiAction,
+    pub on_dismiss_error: UiAction,
 }
 
 impl std::fmt::Debug for FooterActions {
@@ -151,7 +157,47 @@ pub fn render_footer(
         .overflow_hidden()
         .child(daemon_chip);
 
-    if !compact_chrome {
+    if let Some(notice) = model.daemon_notice.as_ref() {
+        let on_restart = Rc::clone(&actions.on_restart_daemon);
+        let hover_fg = theme.colors.papel;
+        left = left.child(sep()).child(
+            div()
+                .id("footer-daemon-version")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_color(theme.colors.cursor)
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_restart(window, cx);
+                })
+                .child(notice.clone()),
+        );
+    }
+
+    if let Some(error) = model.error_notice.as_ref() {
+        let on_dismiss = Rc::clone(&actions.on_dismiss_error);
+        let hover_fg = theme.colors.papel;
+        left = left.child(sep()).child(
+            div()
+                .id("footer-daemon-error")
+                .max_w(px(420.0))
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .text_color(theme.colors.erro)
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(window, cx);
+                })
+                .child(div().min_w(px(0.0)).truncate().child(error.clone()))
+                .child(div().flex_shrink_0().child("×")),
+        );
+    } else if !compact_chrome {
         left = left.child(sep()).child(
             div()
                 .max_w(px(260.0))

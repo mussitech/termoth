@@ -57,6 +57,12 @@ const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for a daemon that acknowledged `Shutdown` to stop listening.
+const DAEMON_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Shown when the daemon could not be asked to stop.
+pub const RESTART_DAEMON_FAILED: &str =
+    "Could not restart the daemon. Run `termoth ctl shutdown`, then Reconnect.";
 const CONTROL_PLANE_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const CONTROL_PLANE_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CONTROL_PLANE_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -140,12 +146,37 @@ pub enum SpawnPurpose {
     Restart { replacing_pane: PaneId },
 }
 
+/// How the connected daemon's build compares with this app's.
+///
+/// Only the package version is compared: two builds sharing one version number look equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonBuild {
+    /// Same version, including the in-process embedded daemon.
+    Current,
+    /// A daemon too old to report its version.
+    Unknown,
+    /// A different version, as reported by the daemon (unsanitized).
+    Other(String),
+}
+
+impl DaemonBuild {
+    #[must_use]
+    pub fn compare(reported: Option<&str>, app: &str) -> Self {
+        match reported {
+            None => Self::Unknown,
+            Some(version) if version == app => Self::Current,
+            Some(version) => Self::Other(version.to_owned()),
+        }
+    }
+}
+
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
 pub enum DaemonUiEvent {
     /// Connected to `termothd` (external or in-process) with the current live pane list.
     Connected {
         existing_panes: Vec<PaneSummary>,
         embedded: bool,
+        daemon_build: DaemonBuild,
         connection_generation: u64,
     },
     /// Initial or manual connection attempt failed.
@@ -252,11 +283,13 @@ impl fmt::Debug for DaemonUiEvent {
             Self::Connected {
                 existing_panes,
                 embedded,
+                daemon_build,
                 connection_generation,
             } => f
                 .debug_struct("Connected")
                 .field("existing_panes", &existing_panes.len())
                 .field("embedded", embedded)
+                .field("daemon_build", daemon_build)
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::ConnectionFailed {
@@ -963,16 +996,24 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
         };
-        bridge.connect();
+        bridge.connect(false);
         (bridge, event_rx)
     }
 
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
     pub fn reconnect(&self) {
-        self.connect();
+        self.connect(false);
     }
 
-    fn connect(&self) {
+    /// Asks the connected daemon to shut down, closing every pane it owns, then connects again.
+    ///
+    /// Call only after the user confirmed. A daemon that cannot be stopped is left running and
+    /// reported through [`DaemonUiEvent::Error`] once reconnected.
+    pub fn restart_daemon(&self) {
+        self.connect(true);
+    }
+
+    fn connect(&self, shut_down_current: bool) {
         let rt = self.rt.clone();
         let event_tx = self.event_tx.clone();
         let state = Arc::clone(&self.state);
@@ -988,6 +1029,8 @@ impl DaemonBridge {
             guard.generation = 1;
         }
         let my_generation = guard.generation;
+        // Taken under the same lock as the generation bump so nothing else can use it.
+        let retiring = shut_down_current.then(|| guard.client.take()).flatten();
         if let Some(prev_pump) = guard.pump_task.take() {
             prev_pump.abort();
         }
@@ -995,6 +1038,10 @@ impl DaemonBridge {
         cp_refresh.reset_timeline_pane();
 
         let task = self.rt.spawn(async move {
+            let restart_failed = match retiring {
+                Some(old) => !shut_down_daemon(old).await,
+                None => false,
+            };
             let connected = match connect_or_start_daemon(&rt).await {
                 Ok(conn) => conn,
                 Err(err) => {
@@ -1195,10 +1242,26 @@ impl DaemonBridge {
                 return;
             }
 
+            let daemon_build = if is_embedded {
+                DaemonBuild::Current
+            } else {
+                match run_rpc(client.daemon_version()).await {
+                    Ok(version) => {
+                        DaemonBuild::compare(version.as_deref(), env!("CARGO_PKG_VERSION"))
+                    }
+                    Err(err) => {
+                        // Nothing is claimed about a daemon that did not answer.
+                        log_control_plane_rpc_error("daemon_version", &err);
+                        DaemonBuild::Current
+                    }
+                }
+            };
+
             if event_tx
                 .send(DaemonUiEvent::Connected {
                     existing_panes,
                     embedded: is_embedded,
+                    daemon_build,
                     connection_generation: my_generation,
                 })
                 .await
@@ -1211,6 +1274,16 @@ impl DaemonBridge {
                     clear_active_connection(&mut guard);
                 }
                 return;
+            }
+
+            // After `Connected`, which clears earlier notices.
+            if restart_failed {
+                let _ = event_tx
+                    .send(DaemonUiEvent::Error {
+                        context: "restart_daemon",
+                        message: RESTART_DAEMON_FAILED.to_owned(),
+                    })
+                    .await;
             }
 
             {
@@ -1315,7 +1388,7 @@ impl DaemonBridge {
                     let _ = event_tx
                         .send(DaemonUiEvent::Error {
                             context: "list_panes",
-                            message: err.to_string(),
+                            message: sanitize_ipc_error_message(&err),
                         })
                         .await;
                 }
@@ -1373,7 +1446,7 @@ impl DaemonBridge {
                     let _ = event_tx
                         .send(DaemonUiEvent::Error {
                             context: "spawn_pane",
-                            message: err.to_string(),
+                            message: sanitize_ipc_error_message(&err),
                         })
                         .await;
                 }
@@ -1398,7 +1471,7 @@ impl DaemonBridge {
                     let _ = event_tx
                         .send(DaemonUiEvent::Error {
                             context: "attach_pane",
-                            message: err.to_string(),
+                            message: sanitize_ipc_error_message(&err),
                         })
                         .await;
                 }
@@ -1740,6 +1813,33 @@ impl Drop for DaemonBridge {
             (guard.embedded_shutdown.take(), guard.embedded_task.take())
         };
         shutdown_embedded_server(&self.rt, embedded_shutdown, embedded_task);
+    }
+}
+
+/// Requests shutdown and waits for the daemon to stop listening. Returns `false` if it may still
+/// be running. Never signals a process.
+async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
+    match run_rpc(client.shutdown()).await {
+        Ok(()) | Err(DaemonError::Disconnected) => {}
+        Err(err) => {
+            tracing::warn!(
+                kind = safe_daemon_error_kind(&err),
+                "daemon did not accept the shutdown request"
+            );
+            return false;
+        }
+    }
+    drop(client);
+    let deadline = tokio::time::Instant::now() + DAEMON_EXIT_TIMEOUT;
+    loop {
+        match DaemonClient::connect_default().await {
+            Err(err) if is_no_listener_error(&err) => return true,
+            Ok(_) | Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(DAEMON_EXIT_POLL_INTERVAL).await;
     }
 }
 
@@ -2576,6 +2676,19 @@ async fn connect_embedded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_build_compares_versions_and_treats_silence_as_unknown() {
+        assert_eq!(
+            DaemonBuild::compare(Some("0.2.0"), "0.2.0"),
+            DaemonBuild::Current
+        );
+        assert_eq!(DaemonBuild::compare(None, "0.2.0"), DaemonBuild::Unknown);
+        assert_eq!(
+            DaemonBuild::compare(Some("0.1.0"), "0.2.0"),
+            DaemonBuild::Other("0.1.0".to_owned())
+        );
+    }
 
     #[test]
     fn connect_error_classification_fails_closed_on_security_and_permission_errors() {
