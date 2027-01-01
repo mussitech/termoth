@@ -36,6 +36,19 @@ pub const DAEMON_INFO_MIN_MINOR: u16 = 4;
 /// [`ClientMessage::ListPacks`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const LIST_PACKS_MIN_MINOR: u16 = 5;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::MthopBusState`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_BUS_STATE_MIN_MINOR: u16 = 7;
+
+/// Whether the read-only `mthop` bus could be read, and why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopBusState {
+    Ready,
+    NotFound,
+    UnsupportedVersion { found: i32, expected: i32 },
+    Unreadable,
+}
+
 /// Maximum number of [`PendingAskSummary`] entries returned in a single [`DaemonMessage::PendingAsksList`].
 ///
 /// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
@@ -679,6 +692,9 @@ pub enum ClientMessage {
     /// Query hook events with their tool, risk and detail kind. Send only when the daemon's
     /// `Pong` reports at least [`crate::HOOK_HISTORY_MIN_MINOR`].
     ListHookHistory(HookHistoryQuery),
+    /// Query why the `mthop` peer list may be empty. Send only when the daemon's `Pong` reports
+    /// at least [`MTHOP_BUS_STATE_MIN_MINOR`].
+    MthopBusState,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -737,6 +753,7 @@ impl fmt::Debug for ClientMessage {
             Self::Shutdown => f.write_str("Shutdown"),
             Self::DaemonInfo => f.write_str("DaemonInfo"),
             Self::ListPacks => f.write_str("ListPacks"),
+            Self::MthopBusState => f.write_str("MthopBusState"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -815,6 +832,7 @@ impl ClientMessage {
             | Self::Shutdown
             | Self::DaemonInfo
             | Self::ListPacks
+            | Self::MthopBusState
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -913,6 +931,10 @@ pub enum DaemonMessage {
     },
     /// Reply to [`ClientMessage::ListHookHistory`].
     HookHistoryList(HookHistory),
+    /// Reply to [`ClientMessage::MthopBusState`].
+    MthopBusState {
+        state: MthopBusState,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1035,6 +1057,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("DaemonInfo")
                 .field("version_len", &version.len())
                 .finish(),
+            Self::MthopBusState { state } => f
+                .debug_struct("MthopBusState")
+                .field("state", state)
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1069,6 +1095,7 @@ impl DaemonMessage {
             | Self::Ack
             | Self::DaemonInfo { .. }
             | Self::PacksList { .. }
+            | Self::MthopBusState { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

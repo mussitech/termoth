@@ -28,7 +28,7 @@ pub use agents::{AgyAdapter, ClaudeAdapter, CodexAdapter, MAX_JSONL_LINE_BYTES, 
 pub use fs_guard::validate_real_directory;
 pub use mthop::{
     MTHOP_SCHEMA_VERSION, MthopBridge, MthopSnapshot, MthopWalWatcher, MthopWatchSignal,
-    default_mthop_db_path,
+    default_mthop_db_path, mthop_bus_state,
 };
 pub use pack_watch::{
     MAX_PACK_ASKS, MAX_PACK_SCAN_BYTES, MAX_PACK_SCAN_LOOKUPS, PackAsk, PackScan, counted,

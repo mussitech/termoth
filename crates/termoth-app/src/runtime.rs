@@ -17,8 +17,9 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary,
-    PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MthopBusState, MthopPeerSummary, PaneId, PanePidInfo,
+    PaneStatusUpdate, PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -379,6 +380,8 @@ pub enum DaemonUiEvent {
     /// Authoritative discovered `mthop` peers snapshot returned by `termothd`.
     MthopPeersSnapshot {
         peers: Vec<MthopPeerSummary>,
+        /// Asked only when `peers` is empty; `None` from an older daemon.
+        bus: Option<MthopBusState>,
         connection_generation: u64,
     },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
@@ -540,10 +543,12 @@ impl fmt::Debug for DaemonUiEvent {
                 .finish(),
             Self::MthopPeersSnapshot {
                 peers,
+                bus,
                 connection_generation,
             } => f
                 .debug_struct("MthopPeersSnapshot")
                 .field("count", &peers.len())
+                .field("bus", bus)
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::TimelineSnapshot {
@@ -2388,13 +2393,24 @@ async fn fetch_and_emit_peers(
         return true;
     }
     match run_rpc(client.list_mthop_peers()).await {
-        Ok(peers) => event_tx
-            .send(DaemonUiEvent::MthopPeersSnapshot {
-                peers,
-                connection_generation,
-            })
-            .await
-            .is_ok(),
+        Ok(peers) => {
+            let bus = if peers.is_empty() {
+                run_rpc(client.mthop_bus_state())
+                    .await
+                    .inspect_err(|err| log_control_plane_rpc_error("mthop_bus_state", err))
+                    .unwrap_or_default()
+            } else {
+                None
+            };
+            event_tx
+                .send(DaemonUiEvent::MthopPeersSnapshot {
+                    peers,
+                    bus,
+                    connection_generation,
+                })
+                .await
+                .is_ok()
+        }
         Err(err) => {
             log_control_plane_rpc_error("list_mthop_peers", &err);
             !is_disconnect_error(&err)

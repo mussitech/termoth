@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, BoxShadow, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, Rgba,
-    SharedString, Styled, Window, div, px,
+    SharedString, Stateful, Styled, Window, div, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -31,6 +31,47 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
+
+/// The button beside a command the person runs by hand; the caller adds the click handler.
+pub fn copy_command_button(theme: &TermothTheme, id: &'static str, copied: bool) -> Stateful<Div> {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let hover_bg = theme.colors.papel.alpha(0.10);
+    let hover_fg = theme.colors.papel;
+    div()
+        .id(id)
+        .w(px(108.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(if copied {
+            theme.colors.dobra.alpha(0.80)
+        } else {
+            theme.colors.grafite
+        })
+        .border_1()
+        .border_color(if copied {
+            theme.colors.asa.alpha(0.60)
+        } else {
+            overlay_hairline(theme)
+        })
+        .font(cap_font)
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        .text_color(if copied {
+            theme.colors.papel
+        } else {
+            theme.colors.texto
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(if copied { "Copied" } else { "Copy command" })
+}
 
 /// Shared single-threaded UI callback invoked with no payload from chrome UI elements.
 pub type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;

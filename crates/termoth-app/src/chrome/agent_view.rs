@@ -6,7 +6,7 @@ use gpui::{
     Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, div, px,
 };
 use termoth_protocol::{
-    MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
+    MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
     TimelineDiffOrigin,
 };
 use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_invisibles};
@@ -21,8 +21,8 @@ use crate::chrome::asks_hub::{
 use crate::chrome::panel_resize::{AGENT_ROSTER_WIDTH_PX, PanelBorder};
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
-    UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, footer_font,
-    format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
+    UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
+    footer_font, format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
     mono_metric_font, overlay_hairline, session_badge_with_status, srgb, ui_body_font,
     ui_label_font, ui_semibold_font,
 };
@@ -42,6 +42,8 @@ const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
 /// Widest a peer's role tag gets in the default roster column.
 const PEER_TAG_MAX_WIDTH_PX: f32 = 88.0;
+/// Shown for the person to run: Termoth installs and runs nothing.
+pub const MTHOP_INSTALL_COMMAND: &str = "npm install -g mthop";
 
 /// Result of appending single-key typed input into the Agent View bottom composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +315,8 @@ impl fmt::Debug for AgentTimelineItem {
 pub struct AgentViewModel {
     pub total_panes: usize,
     pub total_peers: usize,
+    pub mthop_bus: Option<MthopBusState>,
+    pub mthop_cmd_copied: bool,
     pub total_pending_asks: usize,
     pub blocking_asks_count: usize,
     pub highest_ask_priority: Option<PendingAskPriority>,
@@ -374,6 +378,7 @@ impl fmt::Debug for AgentViewModel {
 /// Interactive callbacks wired from Page 2 Agent View back into `WorkspaceView`.
 pub struct AgentViewActions {
     pub on_refresh: UiAction,
+    pub on_copy_mthop_command: UiAction,
     pub on_open_asks_hub: UiAction,
     pub on_return_to_terminal: UiAction,
     pub on_set_timeline_filter: UiCallback<Option<PaneId>>,
@@ -1120,7 +1125,14 @@ fn render_roster_sections(
                 .text_size(cap_size)
                 .line_height(cap_lh)
                 .text_color(theme.colors.apagado)
-                .child("No active mthop peers"),
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(mthop_empty_text(model.mthop_bus))
+                .children(
+                    (model.mthop_bus == Some(MthopBusState::NotFound))
+                        .then(|| render_mthop_install(theme, model.mthop_cmd_copied, actions)),
+                ),
         );
     } else {
         for peer in &model.peers {
@@ -1253,6 +1265,46 @@ fn render_roster_sections(
     }
 
     (sessions_section, peers_section)
+}
+
+fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
+    match bus {
+        Some(MthopBusState::NotFound) => {
+            "No mthop bus found. mthop is the local message bus between coding agents, installed separately.".into()
+        }
+        Some(MthopBusState::Ready) => "No peers yet. Agents appear here when they join mthop.".into(),
+        Some(MthopBusState::UnsupportedVersion { found, expected }) => format!(
+            "The installed mthop uses bus version {found}; this Termoth reads version {expected}. Update whichever is older."
+        )
+        .into(),
+        Some(MthopBusState::Unreadable) => "The mthop bus can't be read right now.".into(),
+        None => "No active mthop peers".into(),
+    }
+}
+
+/// Stacked so the command and its button fit the narrowest roster.
+fn render_mthop_install(theme: &TermothTheme, copied: bool, actions: &AgentViewActions) -> Div {
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let on_copy = Rc::clone(&actions.on_copy_mthop_command);
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            div()
+                .font(metric_font)
+                .text_color(theme.colors.texto)
+                .child(MTHOP_INSTALL_COMMAND),
+        )
+        .child(
+            copy_command_button(theme, "agent-view-copy-mthop-cmd", copied).on_click(
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_copy(window, cx);
+                },
+            ),
+        )
 }
 
 fn render_wide_roster_column(
@@ -2601,6 +2653,8 @@ mod tests {
         let model = AgentViewModel {
             total_panes: 1,
             total_peers: 1,
+            mthop_bus: None,
+            mthop_cmd_copied: false,
             total_pending_asks: 1,
             blocking_asks_count: 1,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
