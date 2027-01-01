@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PanePidInfo, SpawnPaneRequest,
+    ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, MAX_MTHOP_PEERS,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -20,6 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
 use crate::cwd_probe::{CwdProbes, Unused};
+use crate::mthop_forget::MthopForgetter;
 use crate::pane_actor::{
     ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
     validate_terminal_size,
@@ -60,6 +61,7 @@ struct DaemonState {
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     peer_locator: Arc<PeerLocator>,
+    mthop_forgetter: Arc<MthopForgetter>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     instance_id: u64,
@@ -270,6 +272,10 @@ impl DaemonServer {
         let pane_slots = Arc::new(Semaphore::new(config.max_panes.max(1)));
         let connection_slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
         let mthop_watcher = control_plane.start_mthop_watcher();
+        let mthop_forgetter = Arc::new(MthopForgetter::new(
+            config.mthop_db_path.clone(),
+            Arc::clone(&redactor),
+        ));
 
         let state = Arc::new(DaemonState {
             config,
@@ -281,6 +287,7 @@ impl DaemonServer {
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             peer_locator: Arc::new(PeerLocator::new()),
+            mthop_forgetter,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
@@ -648,6 +655,26 @@ async fn handle_connection(
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
+                    ClientMessage::ForgetMthopSessions { sessions } => {
+                        // Runs a program, so it must not hold up this connection. Not tied to it
+                        // either: what was confirmed still happens if the client leaves.
+                        let forgetter = Arc::clone(&state.mthop_forgetter);
+                        let out = outbound.clone();
+                        tokio::spawn(async move {
+                            let reply = if sessions.len() > MAX_MTHOP_PEERS {
+                                DaemonMessage::Error {
+                                    code: "too_many_sessions".to_owned(),
+                                    message: format!(
+                                        "at most {MAX_MTHOP_PEERS} sessions in one request"
+                                    ),
+                                }
+                            } else {
+                                let results = forgetter.forget(sessions).await;
+                                DaemonMessage::MthopSessionsForgotten { results }
+                            };
+                            let _ = out.send_reply(req_id, reply).await;
+                        });
+                    }
                     msg => {
                         match dispatch_client_message(
                             client_id,
@@ -936,7 +963,9 @@ async fn dispatch_client_message(
             }),
             Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
         },
-        ClientMessage::SubmitApproval(_) => DispatchOutcome::Handled,
+        ClientMessage::SubmitApproval(_) | ClientMessage::ForgetMthopSessions { .. } => {
+            DispatchOutcome::Handled
+        }
         ClientMessage::GetExactCommand {
             approval_id,
             expected_payload_sha256,

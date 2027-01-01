@@ -451,3 +451,20 @@ pub(crate) mod win {
         Ok(())
     }
 }
+
+/// Makes the child lead its own session: its own process group, and no controlling terminal that an
+/// interactive shell could stop on.
+#[cfg(unix)]
+pub(crate) fn start_own_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    let detach = || {
+        // SAFETY: `setsid` takes no arguments.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs between fork and exec, where it only calls `setsid`, which is
+    // async-signal-safe, and reads `errno`; it allocates and locks nothing.
+    unsafe { command.pre_exec(detach) };
+}

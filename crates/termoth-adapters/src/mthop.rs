@@ -52,6 +52,25 @@ pub struct MthopSession {
     pub pid: Option<u32>,
 }
 
+/// One listed session with its real name, for handing back to `mthop`. Never shown or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MthopSessionRow {
+    /// [`MthopSession::key`] of the same row.
+    pub key: u64,
+    pub name: String,
+    pub used_at_ms: u64,
+    pub open: bool,
+}
+
+impl fmt::Debug for MthopSessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopSessionRow")
+            .field("key", &self.key)
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Resolves the default `mthop` bus SQLite path without creating or mutating any files.
 ///
 /// Honors `MTHOP_HOME` when set and non-empty (`<MTHOP_HOME>/bus.db`), otherwise resolves
@@ -83,6 +102,11 @@ pub fn default_mthop_db_path() -> Result<PathBuf, AdapterError> {
         }
         Err(AdapterError::MissingHomeDirectory)
     }
+}
+
+/// 0 when the OS cannot tell, which leaves every row newer than the boot.
+fn booted_at_ms() -> u64 {
+    sysinfo::System::boot_time().saturating_mul(1_000)
 }
 
 fn non_empty_env_os(name: &str) -> Option<OsString> {
@@ -218,9 +242,71 @@ impl MthopBridge {
         now_ms: u64,
         redactor: &Redactor,
     ) -> Result<MthopSnapshot, AdapterError> {
-        // 0 when the OS cannot tell, which leaves every row newer than the boot.
-        let booted_at_ms = sysinfo::System::boot_time().saturating_mul(1_000);
-        self.snapshot_with_liveness(now_ms, redactor, booted_at_ms, termoth_pty::process_exists)
+        self.snapshot_with_liveness(
+            now_ms,
+            redactor,
+            booted_at_ms(),
+            termoth_pty::process_exists,
+        )
+    }
+
+    /// The sessions a snapshot lists, with their real names.
+    pub fn listed_sessions(&self) -> Result<Vec<MthopSessionRow>, AdapterError> {
+        let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
+        self.session_rows(
+            "SELECT name, pid, used_at FROM sessions \
+             WHERE LOWER(name) NOT LIKE '% (forgotten)' \
+               AND name NOT IN ('cli', 'mthop', 'all') \
+             ORDER BY name ASC \
+             LIMIT ?1",
+            [limit],
+        )
+    }
+
+    /// The session with exactly this name, listed or not.
+    pub fn session_named(&self, name: &str) -> Result<Option<MthopSessionRow>, AdapterError> {
+        let rows = self.session_rows(
+            "SELECT name, pid, used_at FROM sessions WHERE name = ?1",
+            [name],
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn session_rows(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<MthopSessionRow>, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
+        let booted_at_ms = booted_at_ms();
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (name, pid, used_at) = row?;
+            let status = derive_peer_status(
+                pid,
+                None,
+                used_at,
+                None,
+                booted_at_ms,
+                &termoth_pty::process_exists,
+            );
+            sessions.push(MthopSessionRow {
+                key: SESSION_KEY_SEED.hash_one(&name),
+                used_at_ms: u64::try_from(used_at).unwrap_or(0),
+                open: status != MthopPeerStatus::Offline,
+                name,
+            });
+        }
+        Ok(sessions)
     }
 
     /// Captures a redacted read-only snapshot using a caller-provided boot time and OS process

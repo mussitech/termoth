@@ -30,12 +30,13 @@ pub use messages::{
     HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
     MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MthopBusState, MthopPeerLocated,
-    MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, PackStatus, PackSummary, PaneId,
-    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
-    encode_sha256_hex,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
+    MthopBusState, MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
+    MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, PackStatus,
+    PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -841,7 +842,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[28]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[29]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
@@ -862,6 +863,15 @@ mod tests {
         let reply = DaemonMessage::MthopPeerLocations { peers: Vec::new() };
         assert_eq!(postcard::to_allocvec(&reply)?.first(), Some(&26));
         assert_eq!(MTHOP_PEER_LOCATIONS_MIN_MINOR, 9);
+        let request = ClientMessage::ForgetMthopSessions {
+            sessions: Vec::new(),
+        };
+        assert_eq!(postcard::to_allocvec(&request)?, [28, 0]);
+        let reply = DaemonMessage::MthopSessionsForgotten {
+            results: Vec::new(),
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?.first(), Some(&27));
+        assert_eq!(MTHOP_FORGET_MIN_MINOR, 10);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };
