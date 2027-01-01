@@ -63,6 +63,7 @@ pub use control_plane::{
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
 };
+pub use pane_start::{PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK};
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
 pub use transport::{

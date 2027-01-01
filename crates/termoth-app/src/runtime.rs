@@ -11,7 +11,8 @@ use std::time::Duration;
 use gpui::Global;
 use termoth_daemon::{
     AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity,
-    DaemonServer, detached_daemon_command, sanitize_ipc_error_message,
+    DaemonServer, PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK, detached_daemon_command,
+    sanitize_ipc_error_message,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventNotice, HookEventSummary,
@@ -2159,8 +2160,25 @@ fn daemon_error_reason(err: &DaemonError) -> Option<&'static str> {
         DaemonError::InputBackpressure(_) | DaemonError::ClientBackpressure => {
             Some("the daemon is busy")
         }
+        DaemonError::Remote { code, message } if code == "spawn_failed" => {
+            pane_start_reason(message)
+        }
         _ => None,
     }
+}
+
+/// Text for a pane start the daemon refused or gave up on. The protocol gives these no code of
+/// their own, so the whole message is compared with the daemon's; one that differs, as from a
+/// daemon of another version, shows no reason.
+fn pane_start_reason(message: &str) -> Option<&'static str> {
+    [
+        (PANE_START_LATE, "the command may still run briefly"),
+        (PANE_START_STUCK, "a similar start may still run"),
+        (PANE_START_LIMIT, "many earlier starts may still run"),
+    ]
+    .into_iter()
+    .find(|&(sent, _)| message == sanitize_ipc_error_message(&DaemonError::LimitExceeded(sent)))
+    .map(|(_, reason)| reason)
 }
 
 async fn run_rpc<T, F>(fut: F) -> Result<T, DaemonError>
