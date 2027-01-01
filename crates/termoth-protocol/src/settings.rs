@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 /// Same rule as [`crate::DAEMON_INFO_MIN_MINOR`].
 pub const DAEMON_SETTINGS_MIN_MINOR: u16 = 20;
 
-/// Every setting at once; `None` is the daemon's own default.
+/// The settings of the daemon. `None` is one nobody set: the daemon's own default, and in
+/// [`crate::ClientMessage::SetDaemonSettings`] one to leave as it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonSettings {
     /// History of each terminal opened from then on. The daemon clamps it.

@@ -21,14 +21,13 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, DaemonSettings, HookEventCursor,
-    HookEventNotice, HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MouseButton, MouseInput, MthopBusState, MthopForgetRequest,
-    MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopQuota, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, MthopSessionAccount, PaneId, PanePidInfo, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize,
-    TimelineEventSummary,
+    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
+    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
+    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
+    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -44,9 +43,10 @@ use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
     ResolutionFeedbackKind,
 };
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::settings_link::SettingsLink;
-use crate::state_persist::LayoutWrite;
+use crate::state_persist::{LayoutWrite, default_ui_state_path};
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -1376,7 +1376,11 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
-            settings: Arc::default(),
+            settings: Arc::new(SettingsLink::new(
+                default_ui_state_path()
+                    .ok()
+                    .map(DaemonSettingsFiles::beside),
+            )),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1394,10 +1398,19 @@ impl DaemonBridge {
             .is_some_and(|task| !task.is_finished())
     }
 
-    /// The settings the daemon is to have, sent now and on every later connection.
-    pub fn set_daemon_settings(&self, settings: DaemonSettings) {
-        // Stored before the client is looked for: a connection made in between sends it.
-        self.settings.want(settings);
+    /// The daemon settings in force, `None` when there is nowhere to save them.
+    #[must_use]
+    pub fn saved_daemon_settings(&self) -> Option<DaemonSettingsChoice> {
+        self.settings.saved()
+    }
+
+    /// Saves one setting and tells the daemon, now or on the next connection. `false` when it
+    /// could not be saved.
+    pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> bool {
+        // Held before the client is looked for: a connection made in between sends it.
+        if !self.settings.choose(command) {
+            return false;
+        }
         let client = self
             .state
             .lock()
@@ -1406,8 +1419,10 @@ impl DaemonBridge {
             .clone();
         if let Some(client) = client {
             let link = Arc::clone(&self.settings);
-            self.rt.spawn(async move { link.send(&client).await });
+            self.rt
+                .spawn(async move { link.send_changed(&client).await });
         }
+        true
     }
 
     /// Whether the daemon takes the settings; `None` while no daemon has said.
@@ -1555,6 +1570,9 @@ impl DaemonBridge {
                 Superseded(Option<EmbeddedHandles>),
                 Installed(Option<EmbeddedHandles>),
             }
+
+            // Before the client is installed, so ahead of any request that opens a terminal.
+            settings.send_saved(&client).await;
 
             let install_outcome = {
                 let mut guard = state
@@ -1712,8 +1730,8 @@ impl DaemonBridge {
                 std::mem::take(&mut guard.daemon_stopped)
             };
 
-            // Before `Connected`, after which this window opens terminals.
-            settings.send(&client).await;
+            // Anything chosen while the client was being installed.
+            settings.send_changed(&client).await;
 
             if event_tx
                 .send(DaemonUiEvent::Connected {

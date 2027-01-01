@@ -20,7 +20,6 @@ use thiserror::Error;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
-use crate::daemon_settings::DaemonSettingsChoice;
 use crate::new_terminals::NewTerminalChoice;
 use crate::runtime::{DaemonStamp, same_daemon};
 use crate::session_memory::{RememberedSession, lenient_sessions};
@@ -273,9 +272,6 @@ pub struct PersistedUiState {
     /// The shell and folder of new terminals, as the person chose them.
     #[serde(flatten)]
     pub new_terminals: NewTerminalChoice,
-    /// What the daemon is told, as the person chose it.
-    #[serde(flatten)]
-    pub daemon_settings: DaemonSettingsChoice,
 }
 
 /// A value that is not a boolean counts as never chosen instead of failing the file.
@@ -331,7 +327,6 @@ impl Default for PersistedUiState {
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
-            daemon_settings: DaemonSettingsChoice::default(),
         }
     }
 }
@@ -417,7 +412,6 @@ impl PersistedUiState {
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
-            daemon_settings: DaemonSettingsChoice::default(),
         }
     }
 
@@ -724,7 +718,9 @@ fn parse_ui_state(raw: &[u8]) -> Result<PersistedUiState, StatePersistError> {
 
 /// [`read_state_file`], tried again a few times when another window replaced the file mid-read.
 /// `None` means there is no file.
-fn read_state_file_if_present(path: &Path) -> Result<Option<Vec<u8>>, StatePersistError> {
+pub(crate) fn read_state_file_if_present(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, StatePersistError> {
     let mut result = read_state_file(path);
     for _ in 1..CHANGED_READ_ATTEMPTS {
         if !matches!(result, Err(StatePersistError::ChangedDuringRead { .. })) {
@@ -781,7 +777,7 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
 }
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
-fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;

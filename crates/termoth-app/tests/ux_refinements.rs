@@ -143,7 +143,6 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         reduced_motion: None,
         terminal_font: Default::default(),
         new_terminals: Default::default(),
-        daemon_settings: Default::default(),
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,

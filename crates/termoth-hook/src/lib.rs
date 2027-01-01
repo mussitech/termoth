@@ -19,7 +19,7 @@ pub mod payload;
 
 use std::time::Duration;
 
-use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
+use termoth_daemon::{IpcEndpoint, MAX_BROKER_APPROVAL_TIMEOUT_MS, default_ipc_endpoint};
 use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
@@ -70,7 +70,7 @@ const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Never panics and never returns an approval decision on error: every failure path resolves to
 /// [`FAIL_CLOSED_PASSTHROUGH_JSON`] (`{}`).
 pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
-    run_hook(raw_stdin, options, false).await
+    run_hook(raw_stdin, options, None).await
 }
 
 /// [`execute_hook_bytes`], except that an approval waits as long as the daemon was set to, and
@@ -79,19 +79,25 @@ pub async fn execute_hook_bytes_with_daemon_wait(
     raw_stdin: &[u8],
     options: &HookRunOptions,
 ) -> String {
-    run_hook(raw_stdin, options, true).await
+    run_hook(raw_stdin, options, Some(DAEMON_WAIT_TIMEOUT)).await
 }
 
-async fn daemon_wait(endpoint: &IpcEndpoint) -> Option<u64> {
-    tokio::time::timeout(DAEMON_WAIT_TIMEOUT, async {
-        let client = DaemonClient::connect(endpoint).await.ok()?;
-        client.daemon_settings().await.ok()??.approval_wait_ms
-    })
-    .await
-    .ok()?
+/// [`execute_hook_bytes_with_daemon_wait`] with another limit for the daemon's answer, so that a
+/// test does not depend on how fast the machine is.
+#[doc(hidden)]
+pub async fn execute_hook_bytes_with_daemon_wait_within(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    answer_limit: Duration,
+) -> String {
+    run_hook(raw_stdin, options, Some(answer_limit)).await
 }
 
-async fn run_hook(raw_stdin: &[u8], options: &HookRunOptions, daemon_sets_wait: bool) -> String {
+async fn run_hook(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    daemon_answer_limit: Option<Duration>,
+) -> String {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(
             max_bytes = MAX_HOOK_STDIN_BYTES,
@@ -157,10 +163,18 @@ async fn run_hook(raw_stdin: &[u8], options: &HookRunOptions, daemon_sets_wait: 
             event,
             mut request,
         } => {
-            if daemon_sets_wait && let Some(wait_ms) = daemon_wait(&endpoint).await {
-                request.timeout_ms = wait_ms;
-            }
-            match submit_approval(
+            let asked = match daemon_answer_limit {
+                Some(limit) => ipc::ask_approval_wait(&endpoint, limit).await,
+                None => None,
+            };
+            let open = asked.map(|(open, wait_ms)| {
+                if let Some(wait_ms) = wait_ms {
+                    request.timeout_ms = wait_ms.min(MAX_BROKER_APPROVAL_TIMEOUT_MS);
+                }
+                open
+            });
+            match ipc::submit_approval_on(
+                open,
                 &endpoint,
                 request,
                 Some(detail),

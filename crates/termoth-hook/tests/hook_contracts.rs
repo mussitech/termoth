@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener, StoreConfig,
-    read_framed, write_framed,
+    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
+    MAX_BROKER_APPROVAL_TIMEOUT_MS, StoreConfig, read_framed, write_framed,
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
     MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
-    execute_hook_bytes, execute_hook_bytes_with_daemon_wait, format_decision_json,
+    execute_hook_bytes, execute_hook_bytes_with_daemon_wait_within, format_decision_json,
     prepare_hook_action, read_bounded_stdin,
 };
 use termoth_protocol::{
@@ -2803,34 +2803,72 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_wait_set_on_the_daemon_ends_unanswered_and_approves_nothing()
+async fn the_wait_set_on_the_daemon_is_capped_and_asked_on_the_approval_connection()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("wait")?;
     let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
-    let server =
-        DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await?;
-    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
-    let app = DaemonClient::connect(&endpoint).await?;
-    assert!(
-        app.set_daemon_settings(DaemonSettings {
-            approval_wait_ms: Some(1_000),
-            ..DaemonSettings::default()
-        })
-        .await?
-    );
+    let listener = IpcListener::bind(endpoint.clone()).await?;
+
+    // One connection only: a second one would find nobody accepting it.
+    let server_task = tokio::spawn(async move {
+        let mut stream = listener.accept().await?;
+        loop {
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+                return Err("closed before an approval was asked".into());
+            };
+            let (reply, done) = match env.payload.message {
+                ClientMessage::Ping => (
+                    DaemonMessage::Pong {
+                        proto_major: PROTOCOL_MAJOR,
+                        proto_minor: PROTOCOL_MINOR,
+                    },
+                    false,
+                ),
+                ClientMessage::GetDaemonSettings => (
+                    DaemonMessage::DaemonSettings(DaemonSettings {
+                        approval_wait_ms: Some(u64::MAX),
+                        ..DaemonSettings::default()
+                    }),
+                    false,
+                ),
+                ClientMessage::SubmitApproval(request) => {
+                    assert_eq!(request.timeout_ms, MAX_BROKER_APPROVAL_TIMEOUT_MS);
+                    let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                        approval_id: ApprovalId(1),
+                        outcome: ApprovalOutcome::TimedOut,
+                        reason: None,
+                    };
+                    (reply, true)
+                }
+                _ => return Err("unexpected request".into()),
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            if done {
+                return Ok::<(), Box<dyn Error + Send + Sync>>(());
+            }
+        }
+    });
 
     let mut options = HookRunOptions::new(HookAgent::Claude);
     options.event_override = Some(HookEventKind::parse("PermissionRequest"));
     options.endpoint = Some(endpoint);
     let input = br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
-    // Without the daemon's wait the hook keeps its own 2 minutes and this gives up first.
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        execute_hook_bytes_with_daemon_wait(input, &options),
+    let output = execute_hook_bytes_with_daemon_wait_within(
+        input,
+        &options,
+        std::time::Duration::from_secs(60),
     )
-    .await?;
+    .await;
 
     assert_eq!(output, FAIL_CLOSED_PASSTHROUGH_JSON);
+    server_task
+        .await
+        .map_err(|err| format!("wait mock join failed: {err}"))?
+        .map_err(|err| format!("wait mock failed: {err}"))?;
     Ok(())
 }

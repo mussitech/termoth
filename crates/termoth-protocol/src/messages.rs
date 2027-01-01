@@ -1260,8 +1260,9 @@ pub enum ClientMessage {
         case_sensitive: bool,
         step: FindStep,
     },
-    /// Replaces the settings of the daemon, answered with [`DaemonMessage::Ack`]. Send only when
-    /// the daemon's `Pong` reports at least [`crate::DAEMON_SETTINGS_MIN_MINOR`].
+    /// Sets the settings it carries, leaving the absent ones as they are; answered with
+    /// [`DaemonMessage::Ack`]. Send only when the daemon's `Pong` reports at least
+    /// [`crate::DAEMON_SETTINGS_MIN_MINOR`].
     SetDaemonSettings(DaemonSettings),
     /// Asks what was set, answered with [`DaemonMessage::DaemonSettings`]. Same minor as
     /// [`ClientMessage::SetDaemonSettings`].

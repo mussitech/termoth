@@ -134,7 +134,7 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     agent_question_parties, is_ask_resolvable,
 };
-use crate::daemon_settings::SavedDaemonSettings;
+use crate::daemon_settings::DaemonSettingsChoice;
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -643,7 +643,7 @@ pub struct WorkspaceView {
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
-    daemon_settings: SavedDaemonSettings,
+    daemon_settings: DaemonSettingsChoice,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -900,7 +900,7 @@ impl WorkspaceView {
             }
         });
 
-        daemon.set_daemon_settings(persisted_ui.daemon_settings.wire());
+        let daemon_settings = daemon.saved_daemon_settings().unwrap_or_default();
         Self {
             focus_handle,
             workspace: WorkspaceTree::new(),
@@ -978,7 +978,7 @@ impl WorkspaceView {
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
-            daemon_settings: SavedDaemonSettings::new(persisted_ui.daemon_settings),
+            daemon_settings,
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
@@ -1037,7 +1037,6 @@ impl WorkspaceView {
         snapshot.reduced_motion = self.reduced_motion.choice;
         snapshot.terminal_font = self.terminal_font.saved.choice.clone();
         snapshot.new_terminals = self.new_terminals.saved.choice.clone();
-        snapshot.daemon_settings = self.daemon_settings.choice;
         self.write_sessions(&mut snapshot);
         Some(snapshot)
     }
@@ -2763,6 +2762,7 @@ impl WorkspaceView {
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2801,6 +2801,7 @@ impl WorkspaceView {
         self.control_plane.settings_section = section;
         self.settings_scroll = ScrollHandle::new();
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -3809,7 +3810,6 @@ impl WorkspaceView {
         mine.reduced_motion = self.reduced_motion.choice;
         mine.terminal_font = self.terminal_font.saved.choice.clone();
         mine.new_terminals = self.new_terminals.saved.choice.clone();
-        mine.daemon_settings = self.daemon_settings.choice;
         // Before reading, so that no other window goes on from what is read here.
         let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
         let saved = self.ui_state_saver.as_ref().map_or(
@@ -3835,10 +3835,6 @@ impl WorkspaceView {
             .new_terminals
             .saved
             .load(&self.persisted_ui.new_terminals);
-        self.persisted_ui.daemon_settings = self
-            .daemon_settings
-            .load(&self.persisted_ui.daemon_settings);
-        self.push_daemon_settings();
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed

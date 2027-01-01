@@ -1,15 +1,10 @@
 //! The rows of Settings' `SESSIONS`: what the daemon applies.
 
-use std::rc::Rc;
-
-use gpui::{
-    Div, InteractiveElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, div, px,
-};
+use gpui::{Div, ParentElement, SharedString, Styled, div, px};
 use termoth_ui::TermothTheme;
 
 use crate::chrome::UiCallback;
-use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::segmented::segmented_choices;
 use crate::chrome::settings_sheet::settings_row;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
@@ -64,20 +59,7 @@ fn choice_row(
     } else {
         (note, theme.colors.apagado)
     };
-    let track = choices.into_iter().enumerate().fold(
-        segmented_track(theme, model.focus == Some(control)),
-        |track, (index, (label, selected, command))| {
-            let on_command = Rc::clone(on_command);
-            track.child(
-                segment(theme, (id, index), label, selected)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_command(command, window, cx);
-                    }),
-            )
-        },
-    );
+    let track = segmented_choices(theme, model.focus == Some(control), id, choices, on_command);
     div()
         .w_full()
         .flex()
