@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage, Envelope,
-    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
-    LIST_PACKS_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MthopBusState,
-    MthopPeerLocated, MthopPeerSummary, PackSummary, PaneId, PanePidInfo, PaneSummary,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
-    encode_frame,
+    ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
+    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
+    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MthopBusState, MthopPeerLocated,
+    MthopPeerSummary, PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -568,6 +568,34 @@ impl DaemonClient {
         }
     }
 
+    /// The exact command of one open approval, for the screen only. `None` when it is not
+    /// available, also from a daemon too old to answer. An approval that is no longer open, or a
+    /// different digest, is an error.
+    pub async fn exact_command(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+    ) -> Result<Option<ExactCommand>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < EXACT_COMMAND_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::GetExactCommand {
+            approval_id,
+            expected_payload_sha256,
+        };
+        match self.request(msg).await? {
+            DaemonMessage::ExactCommand {
+                approval_id: answered,
+                payload_sha256,
+                command,
+            } if answered == approval_id && payload_sha256 == expected_payload_sha256 => {
+                Ok(command)
+            }
+            other => Err(unexpected_reply("ExactCommand", &other)),
+        }
+    }
+
     /// Emits a redacted external or shell hook event into the daemon's hook store and timeline.
     pub async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
         match self.request(ClientMessage::EmitHookEvent(notice)).await? {
@@ -742,6 +770,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::DaemonInfo { .. }
         | DaemonMessage::PacksList { .. }
         | DaemonMessage::MthopBusState { .. }
+        | DaemonMessage::ExactCommand { .. }
         | DaemonMessage::MthopPeerLocations { .. } => None,
     }
 }
@@ -773,6 +802,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
         DaemonMessage::PacksList { .. } => "PacksList",
         DaemonMessage::MthopBusState { .. } => "MthopBusState",
+        DaemonMessage::ExactCommand { .. } => "ExactCommand",
         DaemonMessage::MthopPeerLocations { .. } => "MthopPeerLocations",
     };
     DaemonError::UnexpectedReply { expected, actual }

@@ -5,7 +5,7 @@ use core::fmt;
 use serde::de::{Deserialize, Deserializer, Error as _, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeTuple, Serializer};
 
-use crate::{ApprovalRiskLevel, ClientMessage, HookEventSummary};
+use crate::{ApprovalRiskLevel, ClientMessage, ExactCommand, HookEventSummary};
 
 /// First `Pong` `proto_minor` of a daemon that answers [`ClientMessage::ListHookHistory`]. Same
 /// rule as [`crate::DAEMON_INFO_MIN_MINOR`].
@@ -40,22 +40,31 @@ impl fmt::Debug for HookDetail {
     }
 }
 
-/// A [`ClientMessage`] as it travels, with the optional [`HookDetail`] after it.
+/// A [`ClientMessage`] as it travels, with the optional [`HookDetail`] and [`ExactCommand`] after
+/// it.
 ///
 /// Without a detail the bytes are those of the message alone, which is what an older client
-/// sends. An older daemon ignores the detail as trailing bytes of a newer minor version.
+/// sends. An older daemon ignores what it does not know as trailing bytes of a newer minor
+/// version. An `exact` command without a detail is sent after a default one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientRequest {
     pub message: ClientMessage,
     pub hook_detail: Option<HookDetail>,
+    /// Only with [`ClientMessage::SubmitApproval`].
+    pub exact: Option<ExactCommand>,
 }
 
 impl Serialize for ClientRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut tuple = serializer.serialize_tuple(1 + usize::from(self.hook_detail.is_some()))?;
+        let has_detail = self.hook_detail.is_some() || self.exact.is_some();
+        let len = 1 + usize::from(has_detail) + usize::from(self.exact.is_some());
+        let mut tuple = serializer.serialize_tuple(len)?;
         tuple.serialize_element(&self.message)?;
-        if let Some(detail) = &self.hook_detail {
-            tuple.serialize_element(detail)?;
+        if has_detail {
+            tuple.serialize_element(&self.hook_detail.clone().unwrap_or_default())?;
+        }
+        if let Some(exact) = &self.exact {
+            tuple.serialize_element(exact)?;
         }
         tuple.end()
     }
@@ -81,7 +90,14 @@ impl<'de> Deserialize<'de> for ClientRequest {
                     ClientMessage::SubmitApproval(_) | ClientMessage::EmitHookEvent(_)
                 );
                 // A read error here is the end of an older client's message.
-                let hook_detail = if takes_detail {
+                let hook_detail: Option<HookDetail> = if takes_detail {
+                    seq.next_element().ok().flatten()
+                } else {
+                    None
+                };
+                let exact = if hook_detail.is_some()
+                    && matches!(message, ClientMessage::SubmitApproval(_))
+                {
                     seq.next_element().ok().flatten()
                 } else {
                     None
@@ -89,11 +105,12 @@ impl<'de> Deserialize<'de> for ClientRequest {
                 Ok(ClientRequest {
                     message,
                     hook_detail,
+                    exact,
                 })
             }
         }
 
-        deserializer.deserialize_tuple(2, RequestVisitor)
+        deserializer.deserialize_tuple(3, RequestVisitor)
     }
 }
 
