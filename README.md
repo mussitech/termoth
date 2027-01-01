@@ -9,7 +9,10 @@ There are **no published downloads yet**: you build it from source.
 No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README names them, run them by their full path, such as `target/release/termoth` (`target\release\termoth.exe` on Windows).
 
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down.
-- **Persistent terminals.** Quitting the window leaves `termothd` and its shells running, and the app reconnects to it on the next start. This needs `termothd` next to the app binary (or already running). If the app cannot start it, it runs a daemon inside its own process and the terminals end with the app. `termoth ctl shutdown` stops the daemon and closes every terminal.
+- **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
+  - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window. A daemon you run yourself in a terminal stops with that terminal.
+  - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
+  - Terminals do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
 - **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
 
   ```sh
@@ -19,7 +22,13 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
   Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
 - **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run.
 
-**Read every command before you approve it.** The risk level shown next to it is only a hint. The approval screen can hide part of a request: secrets are redacted, some characters are removed, long text is cut and some fields are not shown. If anything is unclear, deny it and check in the agent's own terminal.
+**Check every request in the agent's own terminal before you approve it.** That terminal has the full request; Termoth's approval screen shows only a summary:
+
+- The title can be the description the agent wrote, not the command.
+- A request with a file path and no command shows the tool name and the path, never the file content.
+- Secrets are redacted, some characters are removed, long text is cut and other fields are not shown.
+
+The risk level is only a hint. If anything is unclear, deny the request.
 
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
@@ -29,11 +38,11 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 | Command palette | `⌘K` | `Ctrl+Shift+K` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
 
-`termoth --help` lists the other commands.
+`termoth --help` lists the command-line commands.
 
 ## Platforms
 
-CI runs `cargo test --workspace` on macOS, Windows and Linux, and runs Clippy on Linux. It does not build release packages, and there is **no automated check of the window itself** on any platform.
+CI runs `cargo test --workspace` on macOS, Windows and Linux, and runs Clippy on Linux. For Linux, CI builds `libghostty-vt` from the pinned sources in its own step and links that copy; it does not go through `TERMOTH_VT_FROM_SOURCE`. A separate workflow, started by hand, runs `cargo xtask package` on all three systems (on Linux with `TERMOTH_VT_FROM_SOURCE=1`) and starts the packaged daemon and command line. It publishes nothing. There is **no automated check of the window itself** on any platform.
 
 | Platform | State |
 | --- | --- |
@@ -49,7 +58,7 @@ You need:
 - [rustup](https://rustup.rs/). The toolchain (1.101.0) is pinned in `rust-toolchain.toml`.
 - `git`, `curl` and network access. The build downloads `libghostty-vt` and checks its SHA-256.
 - A C toolchain: Xcode Command Line Tools on macOS, the MSVC build tools on Windows.
-- On Linux, [Zig](https://ziglang.org/download/) 0.17.0 or later (0.17.1 recommended) and these packages (Debian and Ubuntu names):
+- On Linux, [Zig](https://ziglang.org/download/) 0.17.1 and these packages (Debian and Ubuntu names). The build accepts Zig 0.17.0 or later, but the source build is tested only with 0.17.1.
 
   ```sh
   sudo apt-get install build-essential pkg-config libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
@@ -85,11 +94,13 @@ After the release build:
 cargo xtask bundle-macos --release --install
 ```
 
-This writes `target/release/Termoth.app` and installs a copy in `~/Applications`. The command-line tools are inside the bundle, in `Termoth.app/Contents/Resources/bin/` (`termoth` and `termoth-hook`). The bundle has an ad-hoc signature only: it is not certificate-signed or notarized. It is for your own machine, because it contains the local paths mentioned above.
+This writes `target/release/Termoth.app` and installs a copy in `~/Applications`. It refuses to install if `~/Applications` is a symlink or is group- or world-writable. The command-line tools are inside the bundle, in `Termoth.app/Contents/Resources/bin/` (`termoth` and `termoth-hook`). The bundle has an ad-hoc signature only: it is not certificate-signed or notarized. It is for your own machine, because it contains the local paths mentioned above.
 
 ### Package
 
-`cargo xtask package` makes a clean release build for the host and archives it. So far it has only been run on Apple silicon macOS. Cargo runs offline in it, so fetch the inputs first.
+`cargo xtask package` makes a clean release build for the host and archives it. It has run on Apple silicon macOS, x86_64 Windows and x86_64 Linux. Cargo runs offline in it, so fetch the inputs first.
+
+It stops if a cargo config file (in the checkout, a parent folder or the cargo home) sets something it cannot override, such as `[env]`, `[source]` or `[profile.release]`. Remove that setting for the run.
 
 macOS:
 
