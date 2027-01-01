@@ -40,6 +40,28 @@ pub const LIST_PACKS_MIN_MINOR: u16 = 5;
 /// [`ClientMessage::MthopBusState`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_BUS_STATE_MIN_MINOR: u16 = 7;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ListMthopPeerLocations`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_PEER_LOCATIONS_MIN_MINOR: u16 = 8;
+
+/// Where an `mthop` session runs, as far as this daemon can prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopPeerLocation {
+    InPane(PaneId),
+    /// Running, but not provably under one of this daemon's panes.
+    Outside,
+    Closed,
+}
+
+/// One peer with its location, read from one snapshot so equal names cannot be mixed up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopPeerLocated {
+    /// Opaque; the same for the same session until the daemon restarts.
+    pub key: u64,
+    pub peer: MthopPeerSummary,
+    pub location: MthopPeerLocation,
+}
+
 /// Whether the read-only `mthop` bus could be read, and why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopBusState {
@@ -695,6 +717,9 @@ pub enum ClientMessage {
     /// Query why the `mthop` peer list may be empty. Send only when the daemon's `Pong` reports
     /// at least [`MTHOP_BUS_STATE_MIN_MINOR`].
     MthopBusState,
+    /// Query the `mthop` peers with the pane each one runs in. Send only when the daemon's
+    /// `Pong` reports at least [`MTHOP_PEER_LOCATIONS_MIN_MINOR`].
+    ListMthopPeerLocations,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -754,6 +779,7 @@ impl fmt::Debug for ClientMessage {
             Self::DaemonInfo => f.write_str("DaemonInfo"),
             Self::ListPacks => f.write_str("ListPacks"),
             Self::MthopBusState => f.write_str("MthopBusState"),
+            Self::ListMthopPeerLocations => f.write_str("ListMthopPeerLocations"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -833,6 +859,7 @@ impl ClientMessage {
             | Self::DaemonInfo
             | Self::ListPacks
             | Self::MthopBusState
+            | Self::ListMthopPeerLocations
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -934,6 +961,11 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::MthopBusState`].
     MthopBusState {
         state: MthopBusState,
+    },
+    /// Reply to [`ClientMessage::ListMthopPeerLocations`], at most [`MAX_MTHOP_PEERS`] entries in
+    /// the order of [`DaemonMessage::MthopPeersList`].
+    MthopPeerLocations {
+        peers: Vec<MthopPeerLocated>,
     },
 }
 
@@ -1061,6 +1093,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopBusState")
                 .field("state", state)
                 .finish(),
+            Self::MthopPeerLocations { peers } => f
+                .debug_struct("MthopPeerLocations")
+                .field("peers_len", &peers.len())
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1096,6 +1132,7 @@ impl DaemonMessage {
             | Self::DaemonInfo { .. }
             | Self::PacksList { .. }
             | Self::MthopBusState { .. }
+            | Self::MthopPeerLocations { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

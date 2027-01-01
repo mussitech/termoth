@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use termoth_adapters::{
-    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, PackScan, counted, mthop_bus_state,
-    notice_ask, read_decisions_file, scan_packs, validate_real_directory,
+    AdapterError, MthopBridge, MthopSession, MthopSnapshot, MthopWalWatcher, PackScan, counted,
+    mthop_bus_state, notice_ask, read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, HookDetail,
@@ -476,6 +476,7 @@ fn empty_mthop_snapshot(now_ms: u64) -> MthopSnapshot {
     MthopSnapshot {
         captured_at_ms: now_ms,
         peers: Vec::new(),
+        sessions: Vec::new(),
         pending_asks: Vec::new(),
     }
 }
@@ -2305,6 +2306,12 @@ impl ControlPlane {
         let mut peers = self.mthop.refresh_snapshot().await.peers;
         peers.truncate(MAX_MTHOP_PEERS);
         peers
+    }
+
+    /// The same peers as [`Self::list_mthop_peers`], each with its session from one snapshot.
+    pub(crate) async fn list_mthop_sessions(&self) -> (Vec<MthopPeerSummary>, Vec<MthopSession>) {
+        let snapshot = self.mthop.refresh_snapshot().await;
+        (snapshot.peers, snapshot.sessions)
     }
 
     /// Why the peer list may be empty, from a fresh read-only attempt on the bus.

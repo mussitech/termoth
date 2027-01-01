@@ -947,6 +947,12 @@ async fn dispatch_client_message(
             let bus = state.control_plane.mthop_bus_state().await;
             DispatchOutcome::Reply(DaemonMessage::MthopBusState { state: bus })
         }
+        ClientMessage::ListMthopPeerLocations => {
+            // Panes are read after the bus, so a pane opened in between is already listed.
+            let (peers, sessions) = state.control_plane.list_mthop_sessions().await;
+            let peers = crate::peer_pane::locate_peers(peers, &sessions, &state.list_pane_pids());
+            DispatchOutcome::Reply(DaemonMessage::MthopPeerLocations { peers })
+        }
         ClientMessage::ListMthopPeers => {
             let peers = state.control_plane.list_mthop_peers().await;
             DispatchOutcome::Reply(DaemonMessage::MthopPeersList { peers })

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
+use std::sync::{Arc, LazyLock};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
@@ -37,6 +39,17 @@ const MAX_AGGREGATE_RECIPIENT_ROWS: i64 = 1024;
 const REBOOT_TOLERANCE_MS: u64 = 60_000;
 const FORGOTTEN_SUFFIX: &str = " (forgotten)";
 const RESERVED_NAMES: [&str; 3] = ["cli", "mthop", "all"];
+/// Seeded once per process, so a key cannot be turned back into the name it stands for.
+static SESSION_KEY_SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// What the daemon needs about one peer beyond its public summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopSession {
+    /// Opaque; the same for the same session while this process lives.
+    pub key: u64,
+    /// The launcher's process id; `None` when the session is closed.
+    pub pid: Option<u32>,
+}
 
 /// Resolves the default `mthop` bus SQLite path without creating or mutating any files.
 ///
@@ -83,6 +96,8 @@ fn non_empty_env_os(name: &str) -> Option<OsString> {
 pub struct MthopSnapshot {
     pub captured_at_ms: u64,
     pub peers: Vec<MthopPeerSummary>,
+    /// One per entry of `peers`, in the same order.
+    pub sessions: Vec<MthopSession>,
     pub pending_asks: Vec<PendingAskSummary>,
 }
 
@@ -227,7 +242,7 @@ impl MthopBridge {
 
         let pending_counts = query_pending_counts(&self.conn)?;
         let needs_reply_counts = query_open_reply_counts(&self.conn)?;
-        let peers = query_peers(
+        let (peers, sessions) = query_peers(
             &self.conn,
             redactor,
             &pending_counts,
@@ -241,6 +256,7 @@ impl MthopBridge {
         Ok(MthopSnapshot {
             captured_at_ms: now_ms,
             peers,
+            sessions,
             pending_asks,
         })
     }
@@ -428,7 +444,7 @@ fn query_peers<F>(
     needs_reply_counts: &HashMap<String, u32>,
     booted_at_ms: u64,
     is_pid_alive: &F,
-) -> Result<Vec<MthopPeerSummary>, AdapterError>
+) -> Result<(Vec<MthopPeerSummary>, Vec<MthopSession>), AdapterError>
 where
     F: Fn(u32) -> bool,
 {
@@ -453,6 +469,7 @@ where
     })?;
 
     let mut peers = Vec::new();
+    let mut sessions = Vec::new();
     for entry in rows {
         if peers.len() >= MAX_MTHOP_PEERS {
             break;
@@ -480,6 +497,12 @@ where
             .map(|value| redact_single_line(value, redactor, MAX_PROTOCOL_TAG_BYTES))
             .filter(|value| !value.is_empty());
 
+        sessions.push(MthopSession {
+            key: SESSION_KEY_SEED.hash_one(&raw_name),
+            pid: u32::try_from(pid)
+                .ok()
+                .filter(|_| status != MthopPeerStatus::Offline),
+        });
         peers.push(MthopPeerSummary {
             name,
             agent,
@@ -490,7 +513,7 @@ where
         });
     }
 
-    Ok(peers)
+    Ok((peers, sessions))
 }
 
 fn query_open_reply_asks(
