@@ -167,7 +167,8 @@ enum CtlAction {
         /// Shell or executable path to spawn (defaults to auto-discovered user shell).
         #[arg(long)]
         shell: Option<String>,
-        /// Working directory for the spawned process.
+        /// Working directory for the spawned process; a relative path starts from the current
+        /// directory. An unusable directory prints a warning and opens the default one.
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Initial terminal column width.
@@ -780,8 +781,13 @@ fn cwd_to_send(dir: PathBuf) -> Result<String, CliError> {
         .into_os_string()
         .into_string()
         .map_err(|_| refuse("the path is not valid UTF-8"))?;
-    // The daemon trims the path, which can name another directory.
-    if !is_uri && normalize_local_cwd(&sent).is_some_and(|used| used != sent) {
+    // The daemon trims what it gets, which can name another directory.
+    let trimmed = if is_uri {
+        sent.trim_end() != sent
+    } else {
+        normalize_local_cwd(&sent).is_some_and(|used| used != sent)
+    };
+    if trimmed {
         return Err(refuse(
             "the daemon drops the whitespace at the end of this path",
         ));
@@ -1059,6 +1065,7 @@ mod tests {
     #[test]
     fn spawn_cwd_is_never_swapped_for_another_directory() -> Result<(), CliError> {
         assert!(cwd_to_send("/work/project ".into()).is_err());
+        assert!(cwd_to_send("file:///work/project ".into()).is_err());
         let uri = "file://localhost/work/a%20";
         assert_eq!(cwd_to_send(uri.into())?, uri);
         let relative = PathBuf::from(cwd_to_send("project".into())?);
