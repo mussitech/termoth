@@ -2545,19 +2545,19 @@ fn flush_shaped_segment(
     window: &Window,
     out: &mut Vec<(Point<Pixels>, ShapedLine)>,
 ) {
-    if !seg_text.is_empty() && !seg_runs.is_empty() {
-        columns::shape_on_grid(
+    if !seg_text.is_empty()
+        && !seg_runs.is_empty()
+        && let Some((col, shaped)) = columns::shape_on_grid(
             SharedString::from(core::mem::take(seg_text)),
             seg_runs,
             seg_cells,
             metrics.font_size,
             metrics.cell_w,
             window,
-            |col, shaped| {
-                let x = metrics.grid_origin.x + px(f32::from(col) * metrics.cell_w.as_f32());
-                out.push((point(x, row_y), shaped));
-            },
-        );
+        )
+    {
+        let x = metrics.grid_origin.x + px(f32::from(col) * metrics.cell_w.as_f32());
+        out.push((point(x, row_y), shaped));
     }
     seg_text.clear();
     seg_runs.clear();

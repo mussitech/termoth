@@ -1,13 +1,16 @@
 //! Holds the text of a grid row to its columns, whatever the fonts drawing it advance.
 
-use core::ops::Range;
+use std::sync::Arc;
 
-use gpui::{Pixels, ShapedLine, SharedString, TextRun, Window};
+use gpui::{
+    LineLayout, Pixels, ShapedGlyph, ShapedLine, ShapedRun, SharedString, TextRun, Window, point,
+    px,
+};
 use termoth_vt::{CellRun, RunCells};
 
 use crate::cells::walk_cells;
 
-/// How far, in pixels, a glyph may land from its column before it is shaped apart.
+/// How far, in pixels, a glyph may land from its column before it is moved there.
 const DRIFT: f32 = 0.5;
 
 /// Where a cell's text starts in the text of a line, and its column.
@@ -39,10 +42,15 @@ fn is_right_to_left(ch: char) -> bool {
     )
 }
 
-/// The cells at which a shaped line has left the grid, where a piece of its own has to start.
-/// `xs` holds, by byte of the text, where the glyph starting there landed.
-fn breaks(cells: &[Cell], xs: &[Option<f32>], cell_w: f32) -> Vec<Cell> {
-    let mut cuts = Vec::new();
+/// Where a stretch of a shaped line has to move to stay on the grid: the byte its text starts
+/// at, and how far its glyphs go.
+type Shift = (usize, f32);
+
+/// The shifts a shaped line needs, one for each cell at which it leaves the grid. `xs` holds, by
+/// byte of the text, where the glyph starting there landed.
+fn shifts(cells: &[Cell], xs: &[Option<f32>], cell_w: f32) -> Vec<Shift> {
+    let first_col = cells.first().map_or(0, |&(_, col)| col);
+    let mut shifts = Vec::new();
     let mut anchor: Option<(f32, u16)> = None;
     for &(at, col) in cells {
         // A ligature has one glyph for several cells.
@@ -54,30 +62,46 @@ fn breaks(cells: &[Cell], xs: &[Option<f32>], cell_w: f32) -> Vec<Cell> {
             if (x - from_x - expected).abs() <= DRIFT {
                 continue;
             }
-            cuts.push((at, col));
+            let column_x = f32::from(col.saturating_sub(first_col)) * cell_w;
+            shifts.push((at, column_x - x));
         }
         anchor = Some((x, col));
     }
-    cuts
+    shifts
 }
 
-fn runs_within(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
-    let mut start = 0;
-    let mut within = Vec::new();
-    for run in runs {
-        let end = start + run.len;
-        let len = end.min(range.end).saturating_sub(start.max(range.start));
-        if len > 0 {
-            within.push(TextRun { len, ..run.clone() });
-        }
-        start = end;
+/// The same line with each glyph moved as the stretch of text it comes from says. `shifts` is in
+/// text order; the text before the first one stays.
+fn shifted(line: &LineLayout, shifts: &[Shift]) -> LineLayout {
+    let shift_of = |index: usize| {
+        let after = shifts.partition_point(|&(at, _)| at <= index);
+        let shift = after.checked_sub(1).and_then(|i| shifts.get(i));
+        px(shift.map_or(0.0, |&(_, by)| by))
+    };
+    let moved = |glyph: &ShapedGlyph| ShapedGlyph {
+        position: point(glyph.position.x + shift_of(glyph.index), glyph.position.y),
+        ..glyph.clone()
+    };
+    LineLayout {
+        font_size: line.font_size,
+        width: line.width + shift_of(line.len),
+        ascent: line.ascent,
+        descent: line.descent,
+        runs: line
+            .runs
+            .iter()
+            .map(|run| ShapedRun {
+                font_id: run.font_id,
+                glyphs: run.glyphs.iter().map(moved).collect(),
+            })
+            .collect(),
+        len: line.len,
     }
-    within
 }
 
-/// Shapes a line of cells and hands each piece to `place` with its first column. A line whose
-/// glyphs all land on their columns is one piece; elsewhere a new one starts at the column. A line
-/// with right-to-left text is one piece too: cut apart, it would not be in reading order.
+/// Shapes a line of cells with every glyph on its column, and gives the column the line starts
+/// at. A line with right-to-left text is left as shaped: moved apart, it would not be in reading
+/// order.
 pub(super) fn shape_on_grid(
     text: SharedString,
     runs: &[TextRun],
@@ -85,38 +109,23 @@ pub(super) fn shape_on_grid(
     font_size: Pixels,
     cell_w: Pixels,
     window: &Window,
-    mut place: impl FnMut(u16, ShapedLine),
-) {
-    let Some(&(_, first_col)) = cells.first() else {
-        return;
-    };
-    let text_system = window.text_system();
-    let whole = text_system.shape_line(text.clone(), font_size, runs, None);
-    if text.chars().any(is_right_to_left) {
-        place(first_col, whole);
-        return;
+) -> Option<(u16, ShapedLine)> {
+    let &(_, first_col) = cells.first()?;
+    let mut line = window.text_system().shape_line(text, font_size, runs, None);
+    if line.text.chars().any(is_right_to_left) {
+        return Some((first_col, line));
     }
-    let mut xs = vec![None; text.len()];
-    for glyph in whole.runs.iter().flat_map(|run| run.glyphs.iter()) {
+    let mut xs = vec![None; line.text.len()];
+    for glyph in line.runs.iter().flat_map(|run| run.glyphs.iter()) {
         if let Some(x) = xs.get_mut(glyph.index) {
             x.get_or_insert(glyph.position.x.as_f32());
         }
     }
-    let cuts = breaks(cells, &xs, cell_w.as_f32());
-    if cuts.is_empty() {
-        place(first_col, whole);
-        return;
+    let shifts = shifts(cells, &xs, cell_w.as_f32());
+    if !shifts.is_empty() {
+        // The layout is shared with GPUI's cache, so the moved one is this line's own.
+        let layout = shifted(&line, &shifts);
+        *line = Arc::new(layout);
     }
-    let mut from = (0, first_col);
-    for to in cuts.into_iter().chain([(text.len(), 0)]) {
-        if let Some(piece) = text.get(from.0..to.0) {
-            let runs = runs_within(runs, from.0..to.0);
-            let piece = SharedString::from(piece.to_owned());
-            place(
-                from.1,
-                text_system.shape_line(piece, font_size, &runs, None),
-            );
-        }
-        from = to;
-    }
+    Some((first_col, line))
 }
