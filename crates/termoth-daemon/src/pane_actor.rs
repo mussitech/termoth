@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use termoth_protocol::{
-    DaemonMessage, HookEventNotice, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    AgentActivity, DaemonMessage, HookEventNotice, MouseInput, PaneId, PaneStatus,
+    PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -28,6 +28,7 @@ use crate::pane_input::{InputRefused, PaneInput};
 use crate::pane_mouse::{MouseReporter, MouseTarget, PendingMouse};
 use crate::pane_scroll::PendingScrolls;
 use crate::pane_start::PaneStarts;
+use crate::program_turn::ProgramTurn;
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
 use crate::transport::{ClientOutbound, OutboundStatus};
 use crate::{
@@ -162,6 +163,9 @@ pub(crate) enum PaneCmd {
     },
     GetSummary {
         reply: oneshot::Sender<PaneSummary>,
+    },
+    GetActivity {
+        reply: oneshot::Sender<Option<AgentActivity>>,
     },
     Close {
         force: bool,
@@ -329,6 +333,7 @@ impl PaneHandle {
             title: initial_title,
             cwd: initial_cwd,
             status: PaneStatus::Working,
+            turn: ProgramTurn::default(),
             last_exit_code: None,
             created_at_ms: now,
             frame_seq: 0,
@@ -536,6 +541,16 @@ impl PaneHandle {
         reply_rx
             .await
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    /// `None` from a pane that is gone, or whose program has not said.
+    pub(crate) async fn activity(&self) -> Option<AgentActivity> {
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::GetActivity { reply })
+            .await
+            .ok()?;
+        answer.await.ok()?
     }
 
     pub(crate) async fn close(&self, force: bool) -> Result<Option<i32>, DaemonError> {
@@ -770,6 +785,7 @@ struct PaneActor {
     title: Option<String>,
     cwd: Option<String>,
     status: PaneStatus,
+    turn: ProgramTurn,
     last_exit_code: Option<i32>,
     created_at_ms: i64,
     frame_seq: u64,
@@ -995,6 +1011,7 @@ impl PaneActor {
             return;
         }
 
+        self.turn.observe(effects, std::time::Instant::now());
         let mut state = PaneEffectState {
             title: &mut self.title,
             cwd: &mut self.cwd,
@@ -1104,6 +1121,10 @@ impl PaneActor {
             }
             PaneCmd::GetSummary { reply } => {
                 let _ = reply.send(self.summary());
+                None
+            }
+            PaneCmd::GetActivity { reply } => {
+                let _ = reply.send(self.turn.activity(std::time::Instant::now()));
                 None
             }
             PaneCmd::Close { .. } => None,

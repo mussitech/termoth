@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, MAX_MTHOP_PEERS,
-    MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
-    SpawnPaneRequest,
+    AgentReport, ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent,
+    MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    PaneId, PanePidInfo, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -211,6 +211,22 @@ impl DaemonState {
             }
         }
         summaries
+    }
+
+    async fn agent_reports(&self) -> Vec<AgentReport> {
+        let handles: Vec<(PaneId, PaneHandle)> = self
+            .lock_panes()
+            .live
+            .iter()
+            .map(|(pane_id, handle)| (*pane_id, handle.clone()))
+            .collect();
+        let mut reports = Vec::new();
+        for (pane_id, handle) in handles {
+            if let Some(activity) = handle.activity().await {
+                reports.push(AgentReport { pane_id, activity });
+            }
+        }
+        reports
     }
 
     fn list_pane_pids(&self) -> Vec<PanePidInfo> {
@@ -948,6 +964,10 @@ async fn dispatch_client_message(
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
+        }
+        ClientMessage::ReadAgentReports => {
+            let reports = state.agent_reports().await;
+            DispatchOutcome::Reply(DaemonMessage::AgentReports { reports })
         }
         ClientMessage::ListPanePids => {
             let panes = state.list_pane_pids();

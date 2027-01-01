@@ -875,6 +875,9 @@ impl WorkspaceView {
                 let keep_alive = this.update(cx, |view, cx| {
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
+                        if view.agent_bar.panes.any() {
+                            view.daemon.read_agent_reports();
+                        }
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
@@ -4048,6 +4051,14 @@ impl WorkspaceView {
                 self.reset_connection_tracking(cx);
                 self.daemon.wait_for_daemon(connection_generation);
             }
+            DaemonUiEvent::AgentReports {
+                reports,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.apply_agent_reports(&reports, cx);
+                }
+            }
             DaemonUiEvent::PaneList {
                 panes,
                 asked_at,
@@ -5106,10 +5117,6 @@ impl WorkspaceView {
         // A pane that already waited keeps its start, known or not.
         let started_waiting =
             status == PaneStatus::NeedsYou && self.pane_waiting(pane_id).is_none();
-        let before = self.panes.get(&pane_id).map(|entry| entry.status);
-        if let Some(before) = before {
-            self.note_agent_status(pane_id, before, status, cx);
-        }
         let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
             entry.status = status;
             if update.title.is_some() {

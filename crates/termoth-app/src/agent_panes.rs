@@ -1,17 +1,19 @@
 //! Which terminals run an agent, what is known of what it is doing, and which bar a pane shows.
 //!
-//! Nothing is guessed. Only the process name makes a terminal an agent's, never its title. The
-//! daemon's `Working` is also what a terminal starts with and what a shell marks for any command,
-//! and its `Idle` is what the app starts with, so either counts only when the terminal was seen to
-//! change into it with the agent already running: then only the agent itself (OSC 7501) says so.
+//! Nothing is guessed. Only the process name makes a terminal an agent's, never its title, and
+//! only the agent's own report (OSC 7501, kept by the daemon) says it is working or idle. The
+//! pane status does not: it is also what a shell marks and what a terminal starts with.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use termoth_protocol::{PaneId, PaneStatus};
+use termoth_protocol::{AgentActivity, AgentReport, PaneId};
 use termoth_ui::{SessionBadgeKind, detect_session_badge};
 
 use crate::attention::{WaitReason, Waiting};
+
+/// Start times of one turn that differ by less than this come from the two clocks, not a new turn.
+const SINCE_JITTER: Duration = Duration::from_secs(2);
 
 /// How long a terminal opened for a session keeps its bar while the agent starts.
 const AGENT_START_GRACE: Duration = Duration::from_secs(10);
@@ -82,16 +84,15 @@ pub const fn pane_bar(split: bool, resume: bool, agent: bool) -> PaneBar {
 #[derive(Debug, Clone, Copy)]
 struct AgentPane {
     kind: SessionBadgeKind,
-    /// A process sample has seen the agent, so status changes from here on can be its own.
-    seen: bool,
     expected_until: Option<Instant>,
-    reported: Option<Reported>,
 }
 
 /// The agent of each terminal that runs one.
 #[derive(Debug, Default)]
 pub struct AgentPanes {
     panes: HashMap<PaneId, AgentPane>,
+    /// Kept apart, so a report that arrives before the first process sample is not lost.
+    reports: HashMap<PaneId, Reported>,
 }
 
 impl AgentPanes {
@@ -102,15 +103,13 @@ impl AgentPanes {
             return;
         };
         if let Some(kind) = agent_of(process) {
-            let entry = self.panes.entry(pane).or_insert(AgentPane {
-                kind,
-                seen: true,
-                expected_until: None,
-                reported: None,
-            });
-            entry.kind = kind;
-            entry.seen = true;
-            entry.expected_until = None;
+            self.panes.insert(
+                pane,
+                AgentPane {
+                    kind,
+                    expected_until: None,
+                },
+            );
         } else if !self
             .panes
             .get(&pane)
@@ -127,42 +126,53 @@ impl AgentPanes {
             pane,
             AgentPane {
                 kind,
-                seen: false,
                 expected_until: Some(now + AGENT_START_GRACE),
-                reported: None,
             },
         );
     }
 
-    /// Takes a live status change, and answers what it says the agent is doing.
-    pub fn note_status(
-        &mut self,
-        pane: PaneId,
-        before: PaneStatus,
-        after: PaneStatus,
-        now: Instant,
-    ) -> Option<Reported> {
-        let entry = self.panes.get_mut(&pane).filter(|entry| entry.seen)?;
-        if before != after {
-            entry.reported = match after {
-                PaneStatus::Working => Some(Reported::Working { since: now }),
-                PaneStatus::Idle => Some(Reported::Idle),
-                PaneStatus::NeedsYou | PaneStatus::Stuck | PaneStatus::Exited { .. } => None,
-            };
-        }
-        entry.reported
+    /// Replaces what the agents reported with the daemon's latest answer.
+    pub fn set_reports(&mut self, reports: &[AgentReport], now: Instant) {
+        let next = reports
+            .iter()
+            .map(|report| {
+                let reported = match report.activity {
+                    AgentActivity::Idle => Reported::Idle,
+                    AgentActivity::Working { for_ms } => {
+                        let since = now
+                            .checked_sub(Duration::from_millis(for_ms))
+                            .unwrap_or(now);
+                        match self.reports.get(&report.pane_id) {
+                            Some(Reported::Working { since: old })
+                                if since.saturating_duration_since(*old) < SINCE_JITTER
+                                    && old.saturating_duration_since(since) < SINCE_JITTER =>
+                            {
+                                Reported::Working { since: *old }
+                            }
+                            _ => Reported::Working { since },
+                        }
+                    }
+                };
+                (report.pane_id, reported)
+            })
+            .collect();
+        self.reports = next;
     }
 
-    /// A new connection replays statuses that say nothing about when or who.
+    /// A new connection may be to a daemon that cannot say.
     pub fn forget_reports(&mut self) {
-        for entry in self.panes.values_mut() {
-            entry.seen = false;
-            entry.reported = None;
-        }
+        self.reports.clear();
+    }
+
+    /// Whether any terminal runs an agent, so whether reports are worth asking for.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        !self.panes.is_empty()
     }
 
     pub fn forget(&mut self, pane: PaneId) {
         self.panes.remove(&pane);
+        self.reports.remove(&pane);
     }
 
     #[must_use]
@@ -172,7 +182,7 @@ impl AgentPanes {
 
     #[must_use]
     pub fn reported(&self, pane: PaneId) -> Option<Reported> {
-        self.panes.get(&pane).and_then(|entry| entry.reported)
+        self.reports.get(&pane).copied()
     }
 }
 
@@ -202,11 +212,15 @@ mod tests {
         let mut agents = AgentPanes::default();
         let now = Instant::now();
         agents.observe(PANE, Some("codex"), now);
-        // The status a terminal already had when the agent was found proves nothing.
-        agents.note_status(PANE, PaneStatus::Working, PaneStatus::Working, now);
         assert_eq!(agent_state(None, agents.reported(PANE)), None);
 
-        agents.note_status(PANE, PaneStatus::Idle, PaneStatus::Working, now);
+        agents.set_reports(
+            &[AgentReport {
+                pane_id: PANE,
+                activity: AgentActivity::Working { for_ms: 0 },
+            }],
+            now,
+        );
         assert_eq!(
             agent_state(None, agents.reported(PANE)),
             Some(AgentState::Working)

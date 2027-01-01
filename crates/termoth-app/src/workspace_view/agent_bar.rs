@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Window};
-use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus};
+use termoth_protocol::{AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus};
 use termoth_ui::layout::{ProjectState, TabState};
 use termoth_ui::{SessionBadgeKind, smart_session_title};
 
@@ -16,7 +16,8 @@ use crate::control_plane_state::is_ask_resolvable;
 #[derive(Debug, Default)]
 pub(super) struct AgentBar {
     pub(super) panes: AgentPanes,
-    clocks: HashMap<PaneId, Entity<ElapsedClock>>,
+    /// One clock for each running turn, by when it began.
+    clocks: HashMap<PaneId, (Instant, Entity<ElapsedClock>)>,
 }
 
 impl AgentBar {
@@ -36,26 +37,20 @@ impl WorkspaceView {
         }
     }
 
-    /// Call with the status the terminal had before a live update.
-    pub(super) fn note_agent_status(
-        &mut self,
-        pane_id: PaneId,
-        before: PaneStatus,
-        after: PaneStatus,
-        cx: &mut Context<Self>,
-    ) {
-        let reported = self
-            .agent_bar
-            .panes
-            .note_status(pane_id, before, after, Instant::now());
-        match reported {
-            Some(Reported::Working { since }) if before != after => {
+    /// Takes what the daemon says the agents are doing.
+    pub(super) fn apply_agent_reports(&mut self, reports: &[AgentReport], cx: &mut Context<Self>) {
+        self.agent_bar.panes.set_reports(reports, Instant::now());
+        for report in reports {
+            let pane_id = report.pane_id;
+            if let Some(Reported::Working { since }) = self.agent_bar.panes.reported(pane_id)
+                && self
+                    .agent_bar
+                    .clocks
+                    .get(&pane_id)
+                    .is_none_or(|(began, _)| *began != since)
+            {
                 let clock = cx.new(|_| ElapsedClock::new(since));
-                self.agent_bar.clocks.insert(pane_id, clock);
-            }
-            Some(Reported::Working { .. }) => {}
-            Some(Reported::Idle) | None => {
-                self.agent_bar.clocks.remove(&pane_id);
+                self.agent_bar.clocks.insert(pane_id, (since, clock));
             }
         }
     }
@@ -99,7 +94,7 @@ impl WorkspaceView {
                 .clocks
                 .get(&pane_id)
                 .filter(|_| state == Some(AgentState::Working))
-                .cloned(),
+                .map(|(_, clock)| clock.clone()),
         })
     }
 

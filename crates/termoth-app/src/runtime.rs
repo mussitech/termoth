@@ -15,8 +15,8 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
-    HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
+    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
     MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
@@ -371,6 +371,11 @@ pub enum DaemonUiEvent {
         /// Waiting for a daemon may heal this: see [`DaemonBridge::wait_for_daemon`].
         retry: bool,
     },
+    /// Reply to [`DaemonBridge::read_agent_reports`].
+    AgentReports {
+        reports: Vec<AgentReport>,
+        connection_generation: u64,
+    },
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
     /// Response to an explicit `list_panes` refresh.
@@ -540,6 +545,10 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("Disconnected")
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::AgentReports { reports, .. } => f
+                .debug_struct("AgentReports")
+                .field("reports", &reports.len())
                 .finish(),
             Self::PaneList { panes, .. } => f
                 .debug_struct("PaneList")
@@ -1847,6 +1856,28 @@ impl DaemonBridge {
                 Err(err) => {
                     log_control_plane_rpc_error("list_pane_pids", &err);
                 }
+            }
+        });
+    }
+
+    /// Asks what each pane's agent says it is doing. A daemon too old to say answers nothing.
+    pub fn read_agent_reports(&self) {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match run_rpc(client.agent_reports()).await {
+                Ok(Some(reports)) => {
+                    let _ = event_tx
+                        .send(DaemonUiEvent::AgentReports {
+                            reports,
+                            connection_generation,
+                        })
+                        .await;
+                }
+                Ok(None) => {}
+                Err(err) => log_control_plane_rpc_error("agent_reports", &err),
             }
         });
     }

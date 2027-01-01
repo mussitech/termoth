@@ -84,6 +84,27 @@ pub enum ScrollTo {
 /// [`ClientMessage::MouseInput`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MOUSE_MIN_MINOR: u16 = 15;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadAgentReports`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const AGENT_REPORTS_MIN_MINOR: u16 = 16;
+
+/// What the program in a terminal last said about its own turn, over OSC 7501.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentActivity {
+    /// A turn is running, and began this long ago.
+    Working {
+        for_ms: u64,
+    },
+    Idle,
+}
+
+/// [`AgentActivity`] of one pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub pane_id: PaneId,
+    pub activity: AgentActivity,
+}
+
 /// A place on a pane's grid, in whole numbers so that none of it can be malformed. The daemon
 /// clamps the cell to the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1177,6 +1198,9 @@ pub enum ClientMessage {
         pane_id: PaneId,
         input: MouseInput,
     },
+    /// What each pane's program says it is doing, answered with [`DaemonMessage::AgentReports`].
+    /// Send only when the daemon's `Pong` reports at least [`AGENT_REPORTS_MIN_MINOR`].
+    ReadAgentReports,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1261,6 +1285,7 @@ impl fmt::Debug for ClientMessage {
                 .field("session", session)
                 .finish_non_exhaustive(),
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
+            Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1363,6 +1388,7 @@ impl ClientMessage {
             | Self::ResumeMthopSessionOn { .. }
             | Self::ReadMthopDismissSupport
             | Self::DismissMthopQuestions { .. }
+            | Self::ReadAgentReports
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1500,6 +1526,10 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::DismissMthopQuestions`].
     MthopQuestionsDismissed {
         reply: MthopDismissReply,
+    },
+    /// Reply to [`ClientMessage::ReadAgentReports`]: only the panes whose program has said.
+    AgentReports {
+        reports: Vec<AgentReport>,
     },
 }
 
@@ -1661,6 +1691,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::AgentReports { reports } => f
+                .debug_struct("AgentReports")
+                .field("reports_len", &reports.len())
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1704,6 +1738,7 @@ impl DaemonMessage {
             | Self::MthopQuota { .. }
             | Self::MthopDismissSupport { .. }
             | Self::MthopQuestionsDismissed { .. }
+            | Self::AgentReports { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

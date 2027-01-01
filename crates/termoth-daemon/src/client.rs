@@ -4,16 +4,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
-    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
-    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseInput,
-    MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
-    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
-    MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
-    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
+    DAEMON_INFO_MIN_MINOR, DaemonMessage, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand,
+    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
+    LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
+    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
+    MTHOP_RESUME_MIN_MINOR, MouseInput, MthopBusState, MthopDismissReply, MthopDismissRequest,
+    MthopDismissSupport, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerSummary,
+    MthopQuota, MthopResumable, MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId,
+    PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -494,6 +494,17 @@ impl DaemonClient {
         Ok(minor)
     }
 
+    /// What each pane's program says it is doing. `None` from a daemon too old to say.
+    pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
+        if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::ReadAgentReports).await? {
+            DaemonMessage::AgentReports { reports } => Ok(Some(reports)),
+            other => Err(unexpected_reply("AgentReports", &other)),
+        }
+    }
+
     /// Whether the daemon is known to take [`Self::mouse_input`].
     #[must_use]
     pub fn takes_mouse(&self) -> bool {
@@ -944,7 +955,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopSessionResumed { .. }
         | DaemonMessage::MthopQuota { .. }
         | DaemonMessage::MthopDismissSupport { .. }
-        | DaemonMessage::MthopQuestionsDismissed { .. } => None,
+        | DaemonMessage::MthopQuestionsDismissed { .. }
+        | DaemonMessage::AgentReports { .. } => None,
     }
 }
 
@@ -983,6 +995,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopResumableSessions { .. } => "MthopResumableSessions",
         DaemonMessage::MthopSessionResumed { .. } => "MthopSessionResumed",
         DaemonMessage::MthopQuota { .. } => "MthopQuota",
+        DaemonMessage::AgentReports { .. } => "AgentReports",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
