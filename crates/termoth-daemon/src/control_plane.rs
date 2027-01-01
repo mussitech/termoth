@@ -90,6 +90,14 @@ const SHUTDOWN_SAVE_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// connections get to drain.
 const SHUTDOWN_ANSWER_GRACE: Duration = Duration::from_secs(1);
 
+/// Where a committed decision stands with its requester.
+enum Handoff {
+    /// Nothing left to send: whether it reached the requester's channel.
+    Settled(bool),
+    /// An approval, still to be sent.
+    Unsent(oneshot::Sender<ApprovalResolution>),
+}
+
 struct BrokerInner {
     state: ApprovalBrokerState,
     persisting: HashSet<ApprovalId>,
@@ -108,6 +116,29 @@ struct BrokerInner {
 }
 
 impl BrokerInner {
+    /// Commits a person's saved decision. A refusal is sent under the same lock, so a requester
+    /// that gives up afterwards still gets it. An approval is sent once the lock is released, and
+    /// one that gave up by then does not get it.
+    fn commit_decision(
+        &mut self,
+        approval_id: ApprovalId,
+        resolution: &ApprovalResolution,
+    ) -> Handoff {
+        self.resolving.remove(&approval_id);
+        let expired = self.expired_while_resolving.remove(&approval_id);
+        self.state.commit_resolved(approval_id, resolution.clone());
+        match self.waiters.remove(&approval_id) {
+            Some(waiter) if !expired => {
+                if resolution.outcome == ApprovalOutcome::Approved {
+                    Handoff::Unsent(waiter)
+                } else {
+                    Handoff::Settled(waiter.send(resolution.clone()).is_ok())
+                }
+            }
+            _ => Handoff::Settled(false),
+        }
+    }
+
     /// Releases the claim of a transition that was not saved, and says whether its expiry is
     /// still to be written. At shutdown the claim stays, so it cannot be decided any more.
     fn release_unsaved(&mut self, approval_id: ApprovalId) -> bool {
@@ -1399,6 +1430,7 @@ impl ControlPlane {
 
         // The channel alone decides who won. Once it is closed a send fails, and the sender
         // records the decision as not delivered; one sent before that is what the hook gets.
+        // Refusals are sent with their commit, so a committed one is never lost here.
         let wait_outcome = match wait_outcome {
             WaitOutcome::GivenUp(reason) => {
                 waiter_rx.close();
@@ -1422,7 +1454,7 @@ impl ControlPlane {
             WaitOutcome::GivenUp(reason) => {
                 self.expire_pending_approval(approval_id, reason).await;
                 drop_guard.armed = false;
-                // Never the saved decision, even when one was committed in the meantime.
+                // Nothing was sent, so not even an approval committed in the meantime.
                 DaemonMessage::ApprovalSubmissionOutcome {
                     approval_id,
                     outcome: ApprovalOutcome::TimedOut,
@@ -1876,20 +1908,19 @@ impl ControlPlane {
                 }
 
                 // SQLite CAS committed `Ok(true)`: now transition in-memory state and wake waiter.
-                let (waiter, expired_in_flight, recorded) = {
+                let (handoff, recorded) = {
                     let mut inner = self.lock_broker();
-                    inner.resolving.remove(&approval_id);
                     resolving_guard.armed = false;
-                    let expired = inner.expired_while_resolving.remove(&approval_id);
                     // Already taken: the dropped submission recorded it as not delivered.
                     let recorded = resolution.outcome == ApprovalOutcome::Approved
                         && !inner.approving.remove(&approval_id);
-                    inner.state.commit_resolved(approval_id, resolution.clone());
-                    (inner.waiters.remove(&approval_id), expired, recorded)
+                    (inner.commit_decision(approval_id, &resolution), recorded)
                 };
 
-                let delivered = !expired_in_flight
-                    && waiter.is_some_and(|tx| tx.send(resolution.clone()).is_ok());
+                let delivered = match handoff {
+                    Handoff::Settled(delivered) => delivered,
+                    Handoff::Unsent(waiter) => waiter.send(resolution.clone()).is_ok(),
+                };
                 let reply_reason = resolution
                     .reason
                     .clone()
@@ -2101,7 +2132,8 @@ impl ControlPlane {
                 .await
             {
                 Ok(true) => {
-                    let waiter = {
+                    // Every claim here refuses: sent with its commit, like a person's refusal.
+                    {
                         let mut inner = self.lock_broker();
                         inner.resolving.remove(&claim.approval_id);
                         guard.remaining.remove(&claim.approval_id);
@@ -2109,10 +2141,9 @@ impl ControlPlane {
                         inner
                             .state
                             .commit_resolved(claim.approval_id, claim.resolution.clone());
-                        inner.waiters.remove(&claim.approval_id)
-                    };
-                    if let Some(tx) = waiter {
-                        let _ = tx.send(claim.resolution.clone());
+                        if let Some(tx) = inner.waiters.remove(&claim.approval_id) {
+                            let _ = tx.send(claim.resolution.clone());
+                        }
                     }
                     self.broadcast(DaemonMessage::ApprovalResolved {
                         approval_id: claim.approval_id,
@@ -3055,11 +3086,11 @@ mod tests {
         Ok(())
     }
 
-    /// A decision is committed first and sent after. A requester that gives up in between must
-    /// not get it: the send fails, and the decision is recorded as not delivered.
-    #[tokio::test]
-    async fn a_requester_that_gave_up_never_gets_a_decision_committed_in_the_meantime()
-    -> Result<(), Box<dyn Error>> {
+    /// Commits `decision` for a waiting requester, which then gives up before anything else
+    /// happens. Returns what the requester is answered and whether the decision reached it.
+    async fn give_up_after_commit(
+        decision: ApprovalOutcome,
+    ) -> Result<(ApprovalOutcome, bool), Box<dyn Error>> {
         const LIMIT: Duration = Duration::from_secs(30);
         let store = StoreHandle::open(&StoreConfig::InMemory)?;
         let redactor = Arc::new(Redactor::new()?);
@@ -3084,20 +3115,17 @@ mod tests {
                 .await
         });
 
-        let approved = ApprovalResolution {
-            outcome: ApprovalOutcome::Approved,
+        let resolution = ApprovalResolution {
+            outcome: decision,
             reason: None,
             resolved_at_ms: now_unix_u64(),
         };
         let deadline = Instant::now() + LIMIT;
-        // What `resolve_approval` does under one lock, with the send still to come.
-        let waiter = loop {
+        let handoff = loop {
             {
                 let mut inner = control_plane.lock_broker();
                 if let Some(id) = inner.waiters.keys().next().copied() {
-                    let waiter = inner.waiters.remove(&id);
-                    inner.state.commit_resolved(id, approved.clone());
-                    break waiter.ok_or("no waiter")?;
+                    break inner.commit_decision(id, &resolution);
                 }
             }
             assert!(Instant::now() < deadline, "the submission never waited");
@@ -3106,17 +3134,28 @@ mod tests {
         disconnect.send(true)?;
 
         let reply = submit.await?;
-        assert!(
-            matches!(
-                reply,
-                DaemonMessage::ApprovalSubmissionOutcome {
-                    outcome: ApprovalOutcome::TimedOut,
-                    ..
-                }
-            ),
-            "{reply:?}"
+        let DaemonMessage::ApprovalSubmissionOutcome { outcome, .. } = reply else {
+            return Err(format!("unexpected reply: {reply:?}").into());
+        };
+        let delivered = match handoff {
+            Handoff::Settled(delivered) => delivered,
+            Handoff::Unsent(waiter) => waiter.send(resolution).is_ok(),
+        };
+        Ok((outcome, delivered))
+    }
+
+    /// The history records what `delivered` says, so it must match the answer.
+    #[tokio::test]
+    async fn a_requester_that_gave_up_gets_a_committed_refusal_but_never_an_unsent_approval()
+    -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            give_up_after_commit(ApprovalOutcome::Approved).await?,
+            (ApprovalOutcome::TimedOut, false)
         );
-        assert!(waiter.send(approved).is_err());
+        assert_eq!(
+            give_up_after_commit(ApprovalOutcome::Denied).await?,
+            (ApprovalOutcome::Denied, true)
+        );
         Ok(())
     }
 
