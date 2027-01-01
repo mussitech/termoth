@@ -632,6 +632,7 @@ pub(crate) fn render_ask_expanded(
     item: &AsksHubAskItem,
     id_prefix: &str,
     max_h_px: f32,
+    list: &ScrollHandle,
 ) -> Div {
     let mut body = div()
         .w_full()
@@ -650,6 +651,7 @@ pub(crate) fn render_ask_expanded(
                 ExactSurface::AgentView
             },
             id.into(),
+            list,
         ));
     }
     body.child(render_cas_inspect_box(theme, item, id_prefix, max_h_px))
@@ -1318,8 +1320,13 @@ pub fn render_asks_hub(
             }
 
             if item.expanded {
-                card_content =
-                    card_content.child(render_ask_expanded(theme, item, "asks-hub", 164.0));
+                card_content = card_content.child(render_ask_expanded(
+                    theme,
+                    item,
+                    "asks-hub",
+                    164.0,
+                    scroll_handle,
+                ));
             } else if !item.summary_detail.is_empty() {
                 let lines = if item.question.is_some() { 3 } else { 1 };
                 card_content = card_content.child(render_ask_summary_preview(

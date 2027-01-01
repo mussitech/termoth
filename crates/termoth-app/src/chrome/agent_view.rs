@@ -1656,6 +1656,7 @@ fn render_inline_approvals_strip(
     theme: &TermothTheme,
     approvals: &[AsksHubAskItem],
     content_width: f32,
+    stream_scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> Option<Div> {
     let resolvable_items: Vec<&AsksHubAskItem> =
@@ -1804,7 +1805,13 @@ fn render_inline_approvals_strip(
             );
 
         if item.expanded {
-            content = content.child(render_ask_expanded(theme, item, "agent-view", 156.0));
+            content = content.child(render_ask_expanded(
+                theme,
+                item,
+                "agent-view",
+                156.0,
+                stream_scroll_handle,
+            ));
         } else if !item.summary_detail.is_empty() {
             content = content.child(render_ask_summary_preview(theme, &item.summary_detail, 1));
         }
@@ -2672,8 +2679,13 @@ pub fn render_agent_view(
         .rounded(px(6.0))
         .border_1()
     });
-    let approvals_strip =
-        render_inline_approvals_strip(theme, &model.inline_approvals, content_w, actions);
+    let approvals_strip = render_inline_approvals_strip(
+        theme,
+        &model.inline_approvals,
+        content_w,
+        stream_scroll_handle,
+        actions,
+    );
     let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {

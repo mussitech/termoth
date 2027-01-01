@@ -6,11 +6,12 @@
 //! zeroizing helper.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{UniformListScrollHandle, point, px};
+use gpui::{ScrollHandle, UniformListScrollHandle, point, px};
 use termoth_protocol::{ApprovalId, ExactCommand};
 use termoth_redact::{TextPiece, display_pieces};
 
@@ -94,6 +95,22 @@ struct Surface {
     scroll: UniformListScrollHandle,
     /// The rows at the last width drawn.
     wrapped: Option<(f32, Rc<Vec<DisplayRow>>)>,
+    /// The advance of each character measured so far.
+    widths: HashMap<char, f32>,
+    /// How the last frame showed the block, for the paging keys.
+    paging: Option<Paging>,
+}
+
+/// Where the rows of a drawn block are, against the list around it.
+#[derive(Clone)]
+pub(crate) struct Paging {
+    pub list: ScrollHandle,
+    pub row_height: f32,
+    /// Height of the block's row area that is on screen.
+    pub visible: f32,
+    /// Height of the row area cut off by the list, above and below.
+    pub hidden_above: f32,
+    pub hidden_below: f32,
 }
 
 /// A command prepared for drawing.
@@ -158,22 +175,32 @@ impl ExactLines {
         self.surface(surface).borrow().scroll.clone()
     }
 
+    pub(crate) fn set_paging(&self, surface: ExactSurface, paging: Paging) {
+        self.surface(surface).borrow_mut().paging = Some(paging);
+    }
+
     /// The rows for `width`, wrapped again only when the width changed.
     pub fn rows(
         &self,
         surface: ExactSurface,
         width: f32,
         gutter: f32,
-        char_width: impl FnMut(char) -> f32,
+        mut measure: impl FnMut(char) -> f32,
     ) -> Rc<Vec<DisplayRow>> {
         let mut state = self.surface(surface).borrow_mut();
-        if let Some((held, rows)) = &state.wrapped
-            && (held - width).abs() < 0.5
+        let Surface {
+            wrapped, widths, ..
+        } = &mut *state;
+        let mut char_width = |ch| *widths.entry(ch).or_insert_with(|| measure(ch));
+        // One character of slack, so that rounding never pushes the end of a row out of view.
+        let width = width - char_width('m');
+        if let Some((held, rows)) = wrapped
+            && (*held - width).abs() < 0.5
         {
             return Rc::clone(rows);
         }
         let rows = Rc::new(wrap(&self.segments, width, gutter, char_width));
-        state.wrapped = Some((width, Rc::clone(&rows)));
+        *wrapped = Some((width, Rc::clone(&rows)));
         rows
     }
 }
@@ -233,6 +260,37 @@ pub fn rows_below(rows: usize, row_height: f32, viewport_height: f32, offset_y: 
     let seen = ((viewport_height - offset_y + 0.5) / row_height).floor();
     // `as` saturates, and `seen` is a whole number of rows.
     rows.saturating_sub(seen.max(0.0) as usize)
+}
+
+/// What of a block's rows the person cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowsOnScreen {
+    /// Rows the block has still to scroll to.
+    pub below: usize,
+    /// Rows of the block's current view that are off screen, at the top or the bottom.
+    pub clipped: usize,
+}
+
+/// `band` is the part of the row area that is on screen, measured from the top of that area.
+#[must_use]
+pub fn rows_on_screen(
+    rows: usize,
+    row_height: f32,
+    viewport_height: f32,
+    offset_y: f32,
+    band: Range<f32>,
+) -> RowsOnScreen {
+    let below = rows_below(rows, row_height, viewport_height, offset_y);
+    // `as` saturates. A row scrolled half out of the block is still part of its view.
+    let first = ((0.5 - offset_y) / row_height).floor().max(0.0) as usize;
+    let clipped = (first..rows - below)
+        .filter(|row| {
+            let top = *row as f32 * row_height + offset_y;
+            top.max(0.0) < band.start - 0.5
+                || (top + row_height).min(viewport_height) > band.end + 0.5
+        })
+        .count();
+    RowsOnScreen { below, clipped }
 }
 
 fn is_combining(ch: char) -> bool {
@@ -448,26 +506,47 @@ impl ExactViewState {
         }
     }
 
-    /// Scrolls the held command by a page on `surface`. `false` when there is nothing to scroll.
+    /// Pages the held command on `surface`: first the block's own rows, then the list around it
+    /// while rows are still off screen. `false` when there is nothing to scroll.
     pub fn scroll_page(&self, surface: ExactSurface, down: bool) -> bool {
         let Some((_, ExactContent::Ready(lines))) = &self.held else {
             return false;
         };
-        let handle = lines.scroll_handle(surface).0.borrow().base_handle.clone();
-        let max = handle.max_offset().y;
-        if max <= px(0.0) {
+        let state = lines.surface(surface).borrow();
+        let Some(paging) = &state.paging else {
             return false;
-        }
-        // One row stays from the page before.
-        let page = (handle.bounds().size.height - px(16.0)).max(px(16.0));
-        let offset = handle.offset();
-        let next = if down {
-            offset.y - page
-        } else {
-            offset.y + page
         };
-        handle.set_offset(point(offset.x, next.max(-max).min(px(0.0))));
-        true
+        let block = state.scroll.0.borrow().base_handle.clone();
+        let max = block.max_offset().y;
+        let offset = block.offset();
+        let row = paging.row_height;
+        let sign = if down { -1.0 } else { 1.0 };
+        let more = if down {
+            offset.y > px(0.5) - max
+        } else {
+            offset.y < px(-0.5)
+        };
+        if more && paging.visible >= row - 0.5 {
+            // By what is on screen, with one row kept, so that no row is jumped over.
+            let page = (((paging.visible + 0.5) / row).floor() - 1.0).max(1.0) * row;
+            let next = offset.y + px(sign * page);
+            block.set_offset(point(offset.x, next.max(-max).min(px(0.0))));
+            return true;
+        }
+        let hidden = if down {
+            paging.hidden_below
+        } else {
+            paging.hidden_above
+        };
+        if hidden > 0.5 {
+            let list = &paging.list;
+            let page = (f32::from(list.bounds().size.height) - row).max(row);
+            let offset = list.offset();
+            let next = offset.y + px(sign * hidden.min(page));
+            list.set_offset(point(offset.x, next.max(-list.max_offset().y).min(px(0.0))));
+            return true;
+        }
+        max > px(0.0)
     }
 
     /// The content for `approval_id`, if it is the one held.
@@ -555,5 +634,25 @@ mod tests {
         assert_eq!(rows_below(rows.len(), 16.0, 32.0, 0.0), rows.len() - 2);
         assert_eq!(rows_below(rows.len(), 16.0, 32.0, -16.0), rows.len() - 3);
         assert_eq!(rows_below(2, 16.0, 32.0, 0.0), 0);
+    }
+
+    #[test]
+    fn a_row_off_screen_is_never_counted_as_shown() {
+        // Rows of 16 in a view of 10: offset, visible band, rows to scroll to, rows clipped.
+        for (case, rows, offset, band, below, clipped) in [
+            ("whole block visible", 10, 0.0, 0.0..160.0, 0, 0),
+            ("bottom clipped", 10, 0.0, 0.0..64.0, 0, 6),
+            ("top clipped", 10, 0.0, 64.0..160.0, 0, 4),
+            ("scrolled to the end, clipped", 20, -160.0, 0.0..64.0, 0, 6),
+            ("more to scroll, clipped", 20, 0.0, 0.0..64.0, 10, 6),
+            ("outside, under the list", 10, 0.0, 0.0..0.0, 0, 10),
+            ("outside, over the list", 10, 0.0, 160.0..160.0, 0, 10),
+        ] {
+            assert_eq!(
+                rows_on_screen(rows, 16.0, 160.0, offset, band),
+                RowsOnScreen { below, clipped },
+                "{case}"
+            );
+        }
     }
 }

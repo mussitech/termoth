@@ -3,7 +3,6 @@
 //! It grows with the command up to a limit, then scrolls. The lines above the command stay in place
 //! and say how much of it is out of view. No tooltip, menu or copy reaches the text.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,14 +10,15 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, FontFeatures,
     GlobalElementId, HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId,
-    ParentElement, Pixels, SharedString, Style, Styled, StyledText, Window, div, px, relative,
-    size, uniform_list,
+    ParentElement, Pixels, ScrollHandle, SharedString, Style, Styled, StyledText, Window, div,
+    point, px, relative, size, uniform_list,
 };
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
 use crate::exact_view::{
-    DisplayRow, ExactContent, ExactLines, ExactSurface, SegmentKind, SpanKind, rows_below,
+    DisplayRow, ExactContent, ExactLines, ExactSurface, Paging, SegmentKind, SpanKind,
+    rows_on_screen,
 };
 
 const MIN_HEIGHT_PX: f32 = 132.0;
@@ -28,17 +28,20 @@ const HEIGHT_KEPT_FOR_CARD_PX: f32 = 300.0;
 const STATUS_LINE_PX: f32 = 14.0;
 /// Padding, border and the gap under the status lines.
 const FRAME_PX: f32 = 22.0;
+/// The part of the frame under the rows.
+const FRAME_BOTTOM_PX: f32 = 9.0;
 /// Padding and border on both sides.
 const SIDES_PX: f32 = 18.0;
 const NUMBER_GUTTER_PX: f32 = 34.0;
 const GUTTER_GAP_PX: f32 = 6.0;
 
-/// Draws `content` for the card open on `surface`.
+/// Draws `content` for the card open on `surface`, inside the scrolling `list`.
 pub(crate) fn render_exact_command_block(
     theme: &TermothTheme,
     content: &ExactContent,
     surface: ExactSurface,
     id: SharedString,
+    list: &ScrollHandle,
 ) -> AnyElement {
     let (mut font, font_size, line_height) = mono_metric_font(theme);
     // A ligature would draw `!=` and its like as signs that are not in the command.
@@ -60,42 +63,48 @@ pub(crate) fn render_exact_command_block(
         ground: theme.colors.noite,
         hairline: chrome_hairline(theme),
     };
-    match content {
-        ExactContent::Ready(lines) => ExactBlock {
-            lines: Rc::clone(lines),
-            surface,
-            id,
-            style,
-        }
-        .into_any_element(),
-        ExactContent::Loading => style
-            .block(MIN_HEIGHT_PX, style.hairline)
-            .child(style.status("Loading exact command…".into(), style.dim))
-            .into_any_element(),
-        ExactContent::Unavailable | ExactContent::Failed => {
-            let (status, accent) = if *content == ExactContent::Failed {
-                (
-                    "Exact command not available: the request to the daemon failed",
-                    style.error,
-                )
-            } else {
-                ("Exact command not available", style.warning)
-            };
-            style
-                .block(MIN_HEIGHT_PX, accent.alpha(0.42))
-                .child(style.status(status.into(), accent))
-                .child(
-                    div()
-                        .pt(px(4.0))
-                        .font(style.font.clone())
-                        .text_size(style.font_size)
-                        .line_height(style.row_height)
-                        .text_color(style.dim)
-                        .child("Only the redacted text below is shown."),
-                )
-                .into_any_element()
-        }
+    ExactBlock {
+        content: content.clone(),
+        surface,
+        id,
+        list: list.clone(),
+        style,
     }
+    .into_any_element()
+}
+
+/// The block while there is no command to show.
+fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyElement {
+    let (status, color, accent) = match content {
+        ExactContent::Failed => (
+            "Exact command not available: the request to the daemon failed",
+            style.error,
+            style.error.alpha(0.42),
+        ),
+        ExactContent::Unavailable => (
+            "Exact command not available",
+            style.warning,
+            style.warning.alpha(0.42),
+        ),
+        ExactContent::Loading | ExactContent::Ready(_) => {
+            ("Loading exact command…", style.dim, style.hairline)
+        }
+    };
+    let mut block = style
+        .block(height, accent)
+        .child(style.status(status.into(), color));
+    if matches!(content, ExactContent::Failed | ExactContent::Unavailable) {
+        block = block.child(
+            div()
+                .pt(px(4.0))
+                .font(style.font.clone())
+                .text_size(style.font_size)
+                .line_height(style.row_height)
+                .text_color(style.dim)
+                .child("Only the redacted text below is shown."),
+        );
+    }
+    block.into_any_element()
 }
 
 #[derive(Clone)]
@@ -141,13 +150,74 @@ impl BlockStyle {
     }
 }
 
-/// The block of a command that has arrived. Its height and its rows depend on the width it is
-/// given, so it is measured and built during layout.
+/// The block of the open card. Its height and its rows depend on the width it is given and on the
+/// list around it, so it is measured and built during layout.
 struct ExactBlock {
-    lines: Rc<ExactLines>,
+    content: ExactContent,
     surface: ExactSurface,
     id: SharedString,
+    list: ScrollHandle,
     style: BlockStyle,
+}
+
+/// Where a block was in its list, kept from one frame to the next while the card stays open.
+#[derive(Clone, Copy)]
+struct Seat {
+    /// From the top of the list's content, which scrolling does not change.
+    top: f32,
+    height: f32,
+    list_height: f32,
+    /// As much of the block as fits was on screen.
+    seated: bool,
+}
+
+/// Scrolls the list to show the block whole when the card opens, and again when the block moves or
+/// grows while it was shown. A person who scrolled away from it is left alone.
+fn keep_in_view(
+    id: &GlobalElementId,
+    list: &ScrollHandle,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let view = list.bounds();
+    let list_height = f32::from(view.size.height);
+    if list_height <= 0.0 {
+        return;
+    }
+    window.with_element_state(id, |last: Option<Seat>, window| {
+        let offset = list.offset();
+        let top = f32::from(bounds.origin.y - view.origin.y - offset.y);
+        let height = f32::from(bounds.size.height);
+        let moved = last.is_none_or(|last| {
+            last.seated
+                && ((last.top - top).abs() > 1.0
+                    || (last.height - height).abs() > 1.0
+                    || (last.list_height - list_height).abs() > 1.0)
+        });
+        let mut y = f32::from(offset.y);
+        if moved {
+            let shown_top = top + y;
+            // A block taller than the list is shown from its top.
+            let delta = if shown_top < 0.0 || height > list_height {
+                -shown_top
+            } else {
+                (list_height - shown_top - height).min(0.0)
+            };
+            y = (y + delta).max(-f32::from(list.max_offset().y)).min(0.0);
+            if (y - f32::from(offset.y)).abs() > 0.5 {
+                list.set_offset(point(offset.x, px(y)));
+                window.request_animation_frame();
+            }
+        }
+        let on_screen = (top + y + height).min(list_height) - (top + y).max(0.0);
+        let seat = Seat {
+            top,
+            height,
+            list_height,
+            seated: on_screen >= height.min(list_height) - 1.0,
+        };
+        ((), seat)
+    });
 }
 
 /// Everything above the command: the frame and the status lines.
@@ -169,16 +239,43 @@ fn wrapped_rows(
 ) -> Rc<Vec<DisplayRow>> {
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&style.font);
-    let mut widths = HashMap::new();
-    let mut char_width = |ch| {
-        *widths
-            .entry(ch)
-            .or_insert_with(|| f32::from(text_system.layout_width(font_id, style.font_size, ch)))
+    lines.rows(
+        surface,
+        f32::from(width) - SIDES_PX,
+        NUMBER_GUTTER_PX + GUTTER_GAP_PX,
+        |ch| f32::from(text_system.layout_width(font_id, style.font_size, ch)),
+    )
+}
+
+fn block_height(
+    content: &ExactContent,
+    surface: ExactSurface,
+    style: &BlockStyle,
+    list: &ScrollHandle,
+    width: Pixels,
+    window: &Window,
+) -> f32 {
+    let row_height = f32::from(style.row_height);
+    let (wanted, least) = match content {
+        ExactContent::Ready(lines) => {
+            let rows = wrapped_rows(lines, surface, style, width, window);
+            let chrome = chrome_height(lines);
+            (chrome + rows.len() as f32 * row_height, chrome + row_height)
+        }
+        ExactContent::Loading | ExactContent::Unavailable | ExactContent::Failed => {
+            (MIN_HEIGHT_PX, FRAME_PX + 2.0 * STATUS_LINE_PX)
+        }
     };
-    // One character of slack, so that rounding never pushes the end of a row out of view.
-    let slack = char_width('m');
-    let inner = f32::from(width) - SIDES_PX - slack;
-    lines.rows(surface, inner, NUMBER_GUTTER_PX + GUTTER_GAP_PX, char_width)
+    let most = (f32::from(window.viewport_size().height) - HEIGHT_KEPT_FOR_CARD_PX)
+        .clamp(MIN_HEIGHT_PX, MAX_HEIGHT_PX);
+    let height = wanted.clamp(MIN_HEIGHT_PX, most);
+    // Zero until the list was drawn once.
+    let list_height = f32::from(list.bounds().size.height);
+    if list_height > 0.0 && list_height < MIN_HEIGHT_PX {
+        height.min(list_height.max(least))
+    } else {
+        height
+    }
 }
 
 impl Element for ExactBlock {
@@ -186,7 +283,7 @@ impl Element for ExactBlock {
     type PrepaintState = AnyElement;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(self.id.clone().into())
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -203,7 +300,8 @@ impl Element for ExactBlock {
         let mut layout = Style::default();
         layout.size.width = relative(1.0).into();
         layout.flex_shrink = 0.0;
-        let (lines, surface, style) = (Rc::clone(&self.lines), self.surface, self.style.clone());
+        let (content, surface) = (self.content.clone(), self.surface);
+        let (list, style) = (self.list.clone(), self.style.clone());
         let layout_id =
             window.request_measured_layout(layout, move |known, available, window, _| {
                 let width = known.width.or(match available.width {
@@ -213,19 +311,15 @@ impl Element for ExactBlock {
                 let Some(width) = width else {
                     return size(px(0.0), px(MIN_HEIGHT_PX));
                 };
-                let rows = wrapped_rows(&lines, surface, &style, width, window);
-                let most = (f32::from(window.viewport_size().height) - HEIGHT_KEPT_FOR_CARD_PX)
-                    .clamp(MIN_HEIGHT_PX, MAX_HEIGHT_PX);
-                let wanted =
-                    chrome_height(&lines) + rows.len() as f32 * f32::from(style.row_height);
-                size(width, px(wanted.clamp(MIN_HEIGHT_PX, most)))
+                let height = block_height(&content, surface, &style, &list, width, window);
+                size(width, px(height))
             });
         (layout_id, ())
     }
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut (),
@@ -233,19 +327,77 @@ impl Element for ExactBlock {
         cx: &mut App,
     ) -> AnyElement {
         let style = self.style.clone();
-        let rows = wrapped_rows(&self.lines, self.surface, &style, bounds.size.width, window);
+        if let Some(id) = id {
+            keep_in_view(id, &self.list, bounds, window);
+        }
+        // The list's height is this frame's only now: measure again if the layout used another.
+        let height = block_height(
+            &self.content,
+            self.surface,
+            &style,
+            &self.list,
+            bounds.size.width,
+            window,
+        );
+        if (height - f32::from(bounds.size.height)).abs() > 1.0 {
+            window.request_animation_frame();
+        }
+        let ExactContent::Ready(lines) = &self.content else {
+            let mut block = placeholder(&style, &self.content, f32::from(bounds.size.height));
+            block.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
+            block.prepaint_at(bounds.origin, window, cx);
+            return block;
+        };
+        let rows = wrapped_rows(lines, self.surface, &style, bounds.size.width, window);
         let row_height = f32::from(style.row_height);
-        let room = f32::from(bounds.size.height) - chrome_height(&self.lines);
+        let chrome = chrome_height(lines);
+        let room = f32::from(bounds.size.height) - chrome;
         let shown = ((room / row_height).floor().max(1.0) as usize).min(rows.len());
         let viewport = shown as f32 * row_height;
 
-        let handle = self.lines.scroll_handle(self.surface);
-        let offset = f32::from(handle.0.borrow().base_handle.offset().y);
-        let below = rows_below(rows.len(), row_height, viewport, offset);
-        let (scroll_line, scroll_color) = if below > 0 {
-            let lines = if below == 1 { "line" } else { "lines" };
+        let handle = lines.scroll_handle(self.surface);
+        let scrolled = f32::from(handle.0.borrow().base_handle.offset().y);
+        // The list clamps it later, when the block or the width changed.
+        let offset = scrolled
+            .max(viewport - rows.len() as f32 * row_height)
+            .min(0.0);
+        let rows_top = f32::from(bounds.origin.y) + chrome - FRAME_BOTTOM_PX;
+        let mask = window.content_mask().bounds.intersect(&bounds);
+        let band_top = (f32::from(mask.top()) - rows_top).clamp(0.0, viewport);
+        let band_bottom = (f32::from(mask.bottom()) - rows_top).clamp(band_top, viewport);
+        let on_screen = rows_on_screen(
+            rows.len(),
+            row_height,
+            viewport,
+            offset,
+            band_top..band_bottom,
+        );
+        lines.set_paging(
+            self.surface,
+            Paging {
+                list: self.list.clone(),
+                row_height,
+                visible: band_bottom - band_top,
+                hidden_above: band_top,
+                hidden_below: viewport - band_bottom,
+            },
+        );
+
+        let hidden = on_screen.below + on_screen.clipped;
+        let unit = if hidden == 1 { "line" } else { "lines" };
+        let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
+            let key = if on_screen.below > 0 || band_bottom < viewport - 0.5 {
+                "PgDn"
+            } else {
+                "PgUp"
+            };
             (
-                format!("{below} more {lines} below, scroll to read · PgDn"),
+                format!("{hidden} {unit} outside the visible area · {key}"),
+                style.warning,
+            )
+        } else if hidden > 0 {
+            (
+                format!("{hidden} more {unit} below, scroll to read · PgDn"),
                 style.warning,
             )
         } else if rows.len() > shown {
@@ -254,8 +406,8 @@ impl Element for ExactBlock {
             ("All lines shown".to_owned(), style.dim)
         };
 
-        let notice = self.lines.missing_notice();
-        let border = if notice.is_some() || below > 0 {
+        let notice = lines.missing_notice();
+        let border = if notice.is_some() || hidden > 0 {
             style.warning.alpha(0.42)
         } else {
             style.hairline
@@ -272,11 +424,11 @@ impl Element for ExactBlock {
         let count = rows.len();
         let total = if count == 1 { "line" } else { "lines" };
         let mut scroll_status = style.status(scroll_line.into(), scroll_color).truncate();
-        if below > 0 {
+        if hidden > 0 {
             scroll_status = scroll_status.bg(style.warning.alpha(0.16));
         }
 
-        let lines = Rc::clone(&self.lines);
+        let lines = Rc::clone(lines);
         let row_style = style.clone();
         let list = uniform_list(self.id.clone(), count, move |range, _, _| {
             range

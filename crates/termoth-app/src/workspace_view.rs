@@ -8437,7 +8437,6 @@ impl Render for WorkspaceView {
 
 const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
 
-/// Footer text for a daemon error, built only from fixed strings.
 /// What becomes of the composer draft's terminal after the terminals or the selection changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftTarget {
@@ -8494,6 +8493,7 @@ impl Selection {
     }
 }
 
+/// Footer text for a daemon error, built only from fixed strings.
 fn daemon_error_notice(context: &str, reason: Option<&'static str>) -> String {
     let what = match context {
         "restart_daemon" => return RESTART_DAEMON_FAILED.to_owned(),
