@@ -52,6 +52,46 @@ pub fn default_shell() -> Option<ShellInfo> {
     discover_shells().into_iter().next()
 }
 
+/// The shells a person may choose for a new terminal, found without running any of them: on Unix
+/// those of `/etc/shells` that are executable files, on Windows [`discover_shells`].
+#[must_use]
+pub fn listed_shells() -> Vec<ShellInfo> {
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string("/etc/shells")
+            .map(|list| shells_in(&list))
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        discover_shells()
+    }
+}
+
+/// Two names of one shell in one folder are one entry; `sh` linked to `dash` stays apart, as a
+/// shell behaves by the name it is run under.
+#[cfg(unix)]
+fn shells_in(list: &str) -> Vec<ShellInfo> {
+    let mut seen = HashSet::new();
+    list.lines()
+        .filter_map(|line| {
+            let path = PathBuf::from(line.split('#').next().unwrap_or_default().trim());
+            let name = path.file_name()?.to_str()?.to_owned();
+            if !path.is_absolute() || !is_executable_file(&path) {
+                return None;
+            }
+            let folder = path.parent()?;
+            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+            seen.insert(folder.join(&name)).then(|| ShellInfo {
+                kind: classify_unix_shell(&path),
+                name,
+                path,
+                is_default: false,
+            })
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 fn discover_unix_shells() -> Vec<ShellInfo> {
     let mut shells = Vec::new();
