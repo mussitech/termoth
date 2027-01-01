@@ -3796,13 +3796,16 @@ impl WorkspaceView {
                 let covered = self.has_overlay()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
                 if !covered || matches!(input, MouseInput::Release { .. }) {
+                    if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
+                        self.resume.memory.note_input(pane_id);
+                    }
                     self.daemon.mouse_input(pane_id, *input);
                 }
             }
         }
     }
 
-    fn handle_canvas_scroll(&self, pane_id: PaneId, lines: i32, cx: &mut Context<Self>) {
+    fn handle_canvas_scroll(&mut self, pane_id: PaneId, lines: i32, cx: &mut Context<Self>) {
         if lines == 0 {
             return;
         }
@@ -3826,6 +3829,7 @@ impl WorkspaceView {
                     at: MousePosition::default(),
                     mods: KeyModifiers::default(),
                 };
+                self.resume.memory.note_input(pane_id);
                 self.daemon.mouse_input(pane_id, input);
             }
             return;
@@ -3845,6 +3849,7 @@ impl WorkspaceView {
         for _ in 0..steps {
             bytes.extend_from_slice(seq);
         }
+        self.resume.memory.note_input(pane_id);
         self.daemon.send_input_async(pane_id, bytes);
     }
 
