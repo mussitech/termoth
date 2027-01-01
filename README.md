@@ -9,11 +9,16 @@ There are **no published downloads yet**: you build it from source.
 No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README names them, run them by their full path, such as `target/release/termoth` (`target\release\termoth.exe` on Windows).
 
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down. Drag the sidebar edge, or the edge of the Agent View roster, to set its width.
+- **Scroll history.** The wheel, the trackpad and `Shift+PageUp`, `PageDown`, `Home` or `End` move through a terminal's past output. The daemon holds the history in memory, up to 32 MiB per terminal. In a full-screen program the wheel sends arrow keys instead.
+- **Links.** Hold `⌘` (macOS) or `Ctrl` (Linux, Windows) and click an `http`, `https` or `mailto` link to open it. Hovering shows where it leads.
+- **Mouse in programs.** A program that asks for the mouse gets clicks, drags, motion and the wheel. Hold `Shift` to select text or scroll the history instead.
 - **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
   - A daemon that is already running does not pick up a rebuild. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again. On Windows, close the app and shut the daemon down before you rebuild, because running programs cannot be replaced.
   - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
   - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
-  - Terminals do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
+  - Running programs and scroll history do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
+- **Tabs after a restart.** After a reboot or the end of the daemon, the app reopens your workspaces, tabs and splits with fresh shells, in their saved folders where it can. A terminal that was running an [mthop](https://www.npmjs.com/package/mthop) session offers to resume it; nothing resumes without a click.
+- **Agent View.** One view of your terminals, pending approvals and an activity timeline, with a box to send text to the focused terminal. With [mthop](https://www.npmjs.com/package/mthop) installed it also lists its agent sessions: go to the terminal that runs one, resume a closed one or forget closed ones.
 - **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`: `asks approve` and `asks deny` need the ID and the `--sha256` value shown by `termoth asks list`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
 
   ```sh
@@ -23,11 +28,17 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
   Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
 - **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run. While the daemon runs, it also reads the Markdown files a pack watches (`[[watch_files]]`) and lists the decisions pending in them in Pending Asks.
 
-**Check every request in the agent's own terminal before you approve it.** That terminal has the full request; Termoth's approval screen shows only a summary:
+**Check every request in the agent's own terminal before you approve it.** An expanded approval (**Inspect**) shows the exact command above a redacted summary of the request:
+
+- The exact command is not redacted, so it may show secrets. It covers command and argument fields only, not the environment, shell or working folder. A command too long to keep is marked incomplete.
+- There is no exact command when Termoth cannot tell that it has the whole one, such as for a file edit with no command. The screen then says it is not available.
+- `termoth asks` and a collapsed card show only the redacted summary.
+
+In the summary:
 
 - The title can be the description the agent wrote, not the command.
 - A request with a recognised file path and no command shows the tool name and the path, not the file content.
-- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name ends in a known word, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed and long text is cut. If Termoth finds no command or file path in the request, it shows the tool's input, which can include file content and secrets; otherwise other fields are not shown.
+- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name ends in a known word, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed and long text is cut. If Termoth finds no command or file path in the request, it shows the tool's input, which can include file content and secrets; otherwise other fields can be left out.
 
 The risk level is only a hint. If anything is unclear, deny the request.
 
@@ -36,6 +47,7 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | New tab | `⌘T` | `Ctrl+Shift+T` |
 | Split right | `⌘D` | `Ctrl+Shift+D` |
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
+| Agent View | `⌘⇧V` | `Ctrl+Alt+Shift+V` |
 | Command palette | `⌘K` | `Ctrl+Shift+K` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
 | Next tab waiting for you | `⌘⇧U` | `Ctrl+Alt+Shift+U` |
@@ -148,6 +160,8 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Workflow packs | `$XDG_CONFIG_HOME/termoth/packs/`, else `~/.config/termoth/packs/` | `%APPDATA%\termoth\packs\` |
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
+
+`workspace-ui.json` keeps what is needed to reopen tabs: titles, layout, local folders and the names of mthop sessions, with no commands or screen text.
 
 `state.db` keeps no command text. Nothing an agent or a shell sends as text is written to it: no command, arguments, paths, folders, tool input, pane or notification titles, or reasons. What it keeps:
 
