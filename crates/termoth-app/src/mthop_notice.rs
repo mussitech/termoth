@@ -11,7 +11,8 @@ const LINGER: Duration = Duration::from_secs(10);
 const MIN_VIEW: Duration = Duration::from_secs(2);
 /// A frame asked for that comes this late says that none were being drawn.
 const LATE: Duration = Duration::from_secs(1);
-/// How long no new card is raised after one leaves.
+/// How long no new card is raised after one leaves, and how long with no card in view starts
+/// their time over.
 const QUIET_MS: u64 = 5 * 60_000;
 /// How long a question stays remembered after the last list that had it.
 const REMEMBER_MS: u64 = 60 * 60_000;
@@ -124,8 +125,10 @@ pub struct QuestionNotices {
     shown: Vec<(Key, Why)>,
     /// Counts the cards.
     card: u64,
-    /// How long cards have been in view since the last quiet time.
+    /// How long cards have been in view since the last quiet time or pause as long.
     card_time: Duration,
+    /// When a card was last in view.
+    card_seen: Option<Instant>,
     /// Set only by [`Self::built`], and counted once.
     on_screen: Option<Frame>,
 }
@@ -284,6 +287,7 @@ impl QuestionNotices {
             }
         }
         if frame.place == Place::Card {
+            self.card_seen = Some(now);
             self.card_time = self.card_time.saturating_add(time);
             if self.card_time >= LINGER {
                 self.leave(now_ms);
@@ -299,6 +303,14 @@ impl QuestionNotices {
         asks: impl IntoIterator<Item = &'a PendingAskSummary>,
         now: Instant,
     ) {
+        let pause = Duration::from_millis(QUIET_MS);
+        if place == Place::Card
+            && self
+                .card_seen
+                .is_some_and(|seen| now.saturating_duration_since(seen) >= pause)
+        {
+            self.card_time = Duration::ZERO;
+        }
         let card_left = (place == Place::Card).then(|| LINGER.saturating_sub(self.card_time));
         let mut unseen = Vec::new();
         let mut wait: Option<Duration> = None;
@@ -312,6 +324,9 @@ impl QuestionNotices {
                 unseen.push(key);
             }
             wait = [wait, left, card_left].into_iter().flatten().min();
+        }
+        if place == Place::Card && wait.is_some() {
+            self.card_seen = Some(now);
         }
         self.on_screen = wait.map(|wait| Frame {
             drawn: now,
@@ -543,5 +558,14 @@ mod tests {
             next + 3 + QUIET_MS,
         );
         assert!(notices.is_empty());
+
+        // After a pause as long as the quiet time, with no card in view, the time starts over.
+        let later = next + 4 + QUIET_MS;
+        asks.push(question("after", later, true));
+        assert!(notices.observe(&asks, later, working));
+        for ms in [400_000, 402_000, 409_000, 709_000, 710_000] {
+            frame(&mut notices, Place::Card, &asks, at(ms), later);
+        }
+        assert!(!notices.is_empty());
     }
 }
