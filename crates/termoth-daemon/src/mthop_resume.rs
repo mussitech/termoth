@@ -1,12 +1,12 @@
 //! Resumes a closed `mthop` session by opening a pane that runs `mthop resume`.
 //!
 //! A client names a session by the key it was shown and by when it was last used. The name and the
-//! folder come from a read of the bus made right before, never from the client. The name reaches
-//! the shell only as an argument of its own: the script is constant. One session gets at most one
-//! pane.
+//! folder come from a read of the bus made right before, never from the client. They reach the
+//! shells only as arguments of their own: the scripts are constant. One use of a session gets at
+//! most one pane.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 
 use termoth_adapters::MthopResumeRow;
@@ -16,25 +16,37 @@ use termoth_protocol::{
 };
 use termoth_pty::{ShellInfo, ShellKind, default_shell};
 
+use crate::DaemonError;
 use crate::cwd_probe::{CwdProbes, Unused};
-use crate::mthop_command::MthopRunner;
+use crate::mthop_command::{LOOKUP_LIMIT, MthopRunner};
 use crate::mthop_forget::{is_forgettable_name, read_bus};
 use crate::pane_actor::normalize_local_cwd;
 
-/// `$0` is the shell itself and `$1` the session. The trap keeps an interrupt that ends `mthop`
-/// from ending the shell too; `mthop` does not inherit it.
+/// Run by `/bin/sh`, which reads no profile: `$0` is the script for the user's shell, `$1` that
+/// shell, then the session, `mthop`, the bus folder and the `PATH` for `mthop`. The values go on
+/// as variables of our own, because `set --` in a `zsh` profile replaces the shell's arguments.
+const HAND_OVER: &str = r#"TERMOTH_RESUME_SESSION=$2 TERMOTH_RESUME_MTHOP=$3 TERMOTH_RESUME_HOME=$4 TERMOTH_RESUME_PATH=$5; export TERMOTH_RESUME_SESSION TERMOTH_RESUME_MTHOP TERMOTH_RESUME_HOME TERMOTH_RESUME_PATH; exec "$1" -i -l -c "$0" "$1""#;
+/// `$0` is the shell itself, which no profile can replace. Runs after the profile, so `mthop`,
+/// its bus and its `PATH` are the ones given here. `set +m` keeps `mthop` in the shell's process
+/// group, where Ctrl+Z is discarded: with job control the script would go on and leave the agent
+/// suspended, out of reach. The trap keeps an interrupt that ends `mthop` from ending the shell
+/// too; `mthop` does not inherit it.
 ///
 /// The name is given as a word rather than as `--session=<name>`: `mthop` 0.1.7 has no such
 /// option, and a name that passed [`is_forgettable_name`] cannot be read as an option.
-const POSIX_SCRIPT: &str = r#"trap : INT; mthop resume "$1"; exec "$0" -i -l"#;
-/// `fish` gives what follows the script as `$argv`: the session, then the shell itself.
-const FISH_SCRIPT: &str = "mthop resume $argv[1]; exec $argv[2] -i -l";
+// shortcut: the shell left after the agent has no shell integration (no OSC 7/133), as staging it
+// needs arguments and variables set right before this `exec`; expose that from `termoth-pty` once
+// command blocks or the folder are wanted in a resumed pane.
+const POSIX_SCRIPT: &str = r#"set +m; trap : INT; MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" "$TERMOTH_RESUME_MTHOP" resume "$TERMOTH_RESUME_SESSION"; exec "$0" -i -l"#;
+/// `fish` gives what follows the script as `$argv`: the shell itself.
+const FISH_SCRIPT: &str = r#"MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" $TERMOTH_RESUME_MTHOP resume $TERMOTH_RESUME_SESSION; exec $argv[1] -i -l"#;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Claim {
-    used_at_ms: u64,
-    /// `None` while the pane is being opened.
-    pane: Option<PaneId>,
+    /// The last use that got a pane, and that pane, while it lives.
+    opened: Option<(u64, PaneId)>,
+    /// A request is working on the session.
+    busy: bool,
 }
 
 #[derive(Debug)]
@@ -47,7 +59,7 @@ pub(crate) struct MthopResumer {
     claims: StdMutex<HashMap<u64, Claim>>,
 }
 
-/// A claim being worked on, given up on drop unless a pane was opened for it.
+/// The right to work on one session, given up on drop. What was opened before stays claimed.
 struct Claimed<'a> {
     resumer: &'a MthopResumer,
     key: u64,
@@ -56,11 +68,11 @@ struct Claimed<'a> {
 impl Drop for Claimed<'_> {
     fn drop(&mut self) {
         let mut claims = self.resumer.claims();
-        if claims
-            .get(&self.key)
-            .is_some_and(|claim| claim.pane.is_none())
-        {
-            claims.remove(&self.key);
+        if let Some(claim) = claims.get_mut(&self.key) {
+            claim.busy = false;
+            if claim.opened.is_none() {
+                claims.remove(&self.key);
+            }
         }
     }
 }
@@ -86,7 +98,11 @@ impl MthopResumer {
             .db_path
             .as_ref()
             .filter(|path| path.file_name().is_some_and(|name| name == "bus.db"))?;
-        read_bus(db_path, |bus| bus.resume_rows()).await
+        // shortcut: a hung read keeps its blocking thread, see `LOOKUP_LIMIT`.
+        tokio::time::timeout(LOOKUP_LIMIT, read_bus(db_path, |bus| bus.resume_rows()))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// One entry per closed session; none where a session cannot be resumed at all.
@@ -129,31 +145,41 @@ impl MthopResumer {
         }
     }
 
-    /// `None` when the session has a pane already, or is getting one.
+    /// When this use of the session has a pane, or a request is working on the session: the
+    /// pane, if there is one already.
     fn claim(
         &self,
         wanted: MthopResumeRequest,
         pane_lives: impl Fn(PaneId) -> bool,
-    ) -> Option<Claimed<'_>> {
+    ) -> Result<Claimed<'_>, Option<PaneId>> {
         let mut claims = self.claims();
-        claims.retain(|_, claim| claim.pane.is_none_or(&pane_lives));
-        if claims
-            .get(&wanted.key)
-            .is_some_and(|claim| claim.pane.is_none() || claim.used_at_ms == wanted.last_used_at_ms)
-        {
-            return None;
+        claims.retain(|_, claim| {
+            claim.opened = claim.opened.filter(|(_, pane)| pane_lives(*pane));
+            claim.busy || claim.opened.is_some()
+        });
+        let claim = claims.entry(wanted.key).or_default();
+        match claim.opened {
+            Some((used_at_ms, pane)) if used_at_ms == wanted.last_used_at_ms => {
+                return Err(Some(pane));
+            }
+            _ if claim.busy => return Err(None),
+            _ => claim.busy = true,
         }
-        claims.insert(
-            wanted.key,
-            Claim {
-                used_at_ms: wanted.last_used_at_ms,
-                pane: None,
-            },
-        );
-        Some(Claimed {
+        Ok(Claimed {
             resumer: self,
             key: wanted.key,
         })
+    }
+
+    async fn shell(&self) -> Option<ShellInfo> {
+        if self.shell.is_some() {
+            return self.shell.clone();
+        }
+        tokio::time::timeout(LOOKUP_LIMIT, tokio::task::spawn_blocking(default_shell))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
     }
 
     /// Opens a pane for `wanted` with `spawn`, unless something is not as the person saw it.
@@ -163,38 +189,50 @@ impl MthopResumer {
         size: TerminalSize,
         folders: &CwdProbes,
         pane_lives: impl Fn(PaneId) -> bool,
-        spawn: impl AsyncFnOnce(SpawnPaneRequest) -> Option<PaneId>,
+        spawn: impl AsyncFnOnce(SpawnPaneRequest) -> Result<PaneId, DaemonError>,
     ) -> MthopResumeOutcome {
-        let Some(claimed) = self.claim(wanted, pane_lives) else {
-            return MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming);
+        let claimed = match self.claim(wanted, pane_lives) {
+            Ok(claimed) => claimed,
+            Err(pane) => {
+                return MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(pane));
+            }
         };
         if let Err(outcome) = self.judge(wanted).await {
             return outcome;
         }
-        // Says why before a pane is opened that could only print "command not found".
-        let Some(mut turn) = self.runner.begin().await else {
-            return failed("another mthop command is running");
+        // The pane's `mthop` reads the same bus as this daemon.
+        let Some(home) = self
+            .db_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::to_str)
+        else {
+            return failed("the mthop bus folder cannot be passed to mthop");
         };
-        if let Err(err) = turn.locate().await {
-            return failed(&err.to_string());
-        }
-        drop(turn);
-        let shell = match self.shell.clone() {
-            Some(shell) => Some(shell),
-            None => tokio::task::spawn_blocking(default_shell)
-                .await
-                .ok()
-                .flatten(),
+        // Says why before a pane is opened that could only print "command not found". Looked up
+        // each time, so a `mthop` or `node` that has since moved is not used.
+        let program = match self.runner.find().await {
+            Ok(program) => program,
+            Err(err) => return failed(&err.to_string()),
         };
-        let Some(shell) = shell else {
+        let (Some(mthop), Some(search_path)) =
+            (program.path.to_str(), program.search_path.to_str())
+        else {
+            return failed("mthop's path or your PATH cannot be passed to a terminal");
+        };
+        let Some(shell) = self.shell().await else {
             return failed("no shell was found");
         };
         // Finding those can take a while, so look again right before opening the pane.
+        // shortcut: the conversation, folder and account are not pinned between this read and
+        // `mthop`'s own; pin them when `mthop resume` takes what is expected of the row.
         let row = match self.judge(wanted).await {
             Ok(row) => row,
             Err(outcome) => return outcome,
         };
-        let Some(folder) = normalize_local_cwd(&row.folder) else {
+        // Normalizing trims and decodes `file://`, so only a folder it leaves alone is the row's.
+        let Some(folder) = normalize_local_cwd(&row.folder).filter(|folder| *folder == row.folder)
+        else {
             return MthopResumeOutcome::Refused(MthopResumeRefusal::FolderMissing);
         };
         match folders.find_dir(PathBuf::from(&folder)).await {
@@ -204,32 +242,34 @@ impl MthopResumer {
             }
             Err(_) => return failed("the session's folder did not answer"),
         }
-        let Some(args) = launch_args(shell.kind, &shell.path.to_string_lossy(), &row.session.name)
-        else {
+        let Some(args) = launch_args(
+            shell.kind,
+            &shell.path.to_string_lossy(),
+            &row.session.name,
+            mthop,
+            home,
+            search_path,
+        ) else {
             return failed("resume needs zsh, bash, fish or sh as your shell");
         };
-        // The pane's `mthop` reads the same bus as this daemon.
-        let env = self
-            .db_path
-            .as_ref()
-            .and_then(|path| path.parent())
-            .and_then(|home| home.to_str())
-            .map(|home| ("MTHOP_HOME".to_owned(), home.to_owned()))
-            .into_iter()
-            .collect();
         // The agent session variables are taken out of every pane, see `PtyConfig`.
         let request = SpawnPaneRequest {
             cwd: Some(folder),
-            shell: Some(shell.path.to_string_lossy().into_owned()),
+            shell: Some("/bin/sh".to_owned()),
             args,
-            env,
+            env: Vec::new(),
             size,
         };
-        let Some(pane_id) = spawn(request).await else {
-            return failed("could not open a terminal");
+        let pane_id = match spawn(request).await {
+            Ok(pane_id) => pane_id,
+            // Fixed texts of the daemon's own.
+            Err(DaemonError::LimitExceeded(why) | DaemonError::InvalidRequest(why)) => {
+                return failed(why);
+            }
+            Err(_) => return failed("could not open a terminal"),
         };
         if let Some(claim) = self.claims().get_mut(&claimed.key) {
-            claim.pane = Some(pane_id);
+            claim.opened = Some((wanted.last_used_at_ms, pane_id));
         }
         MthopResumeOutcome::Started(pane_id)
     }
@@ -246,20 +286,31 @@ fn blocked(row: &MthopResumeRow) -> Option<MthopResumeRefusal> {
     }
 }
 
-/// The arguments that make `shell` run `mthop resume` and then stay as a login shell. `None` for a
-/// shell whose syntax is not known.
-fn launch_args(kind: ShellKind, shell: &str, name: &str) -> Option<Vec<String>> {
+/// The arguments that make `/bin/sh` start `shell` to run `mthop resume` and then stay as a
+/// login shell. `None` for a shell whose syntax is not known.
+fn launch_args(
+    kind: ShellKind,
+    shell: &str,
+    name: &str,
+    mthop: &str,
+    home: &str,
+    search_path: &str,
+) -> Option<Vec<String>> {
     let script = match kind {
         ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh => POSIX_SCRIPT,
         ShellKind::Fish => FISH_SCRIPT,
         _ => return None,
     };
-    let mut args = vec!["-i", "-l", "-c", script];
-    if kind == ShellKind::Fish {
-        args.extend([name, shell]);
-    } else {
-        args.extend([shell, name]);
-    }
+    let args = [
+        "-c",
+        HAND_OVER,
+        script,
+        shell,
+        name,
+        mthop,
+        home,
+        search_path,
+    ];
     Some(args.into_iter().map(str::to_owned).collect())
 }
 
@@ -380,8 +431,11 @@ mod tests {
                     async |spawn| {
                         // Lets a second request arrive while the pane is being opened.
                         tokio::task::yield_now().await;
-                        opened.lock().ok()?.push(spawn);
-                        Some(PaneId(1))
+                        opened
+                            .lock()
+                            .map_err(|_| DaemonError::Disconnected)?
+                            .push(spawn);
+                        Ok(PaneId(1))
                     },
                 )
                 .await
@@ -399,11 +453,15 @@ mod tests {
         let wanted = request("ok", 7)?;
         let (first, second) = tokio::join!(resume(wanted), resume(wanted));
         assert_eq!(first, MthopResumeOutcome::Started(PaneId(1)));
-        assert_eq!(second, refused(MthopResumeRefusal::AlreadyResuming));
+        assert_eq!(second, refused(MthopResumeRefusal::AlreadyResuming(None)));
+        let open = refused(MthopResumeRefusal::AlreadyResuming(Some(PaneId(1))));
+        assert_eq!(resume(wanted).await, open);
+        // A stale request is refused, and leaves the claim of the open pane alone.
         assert_eq!(
-            resume(wanted).await,
-            refused(MthopResumeRefusal::AlreadyResuming)
+            resume(request("ok", 6)?).await,
+            refused(MthopResumeRefusal::Changed)
         );
+        assert_eq!(resume(wanted).await, open);
         // Opened again since, under the same name.
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         db.execute(
@@ -418,16 +476,19 @@ mod tests {
         let opened = opened.lock().map_err(|_| "poisoned")?;
         assert_eq!(opened.len(), 1);
         for kind in [ShellKind::Zsh, ShellKind::Fish] {
-            let args = launch_args(kind, "/bin/x", HOSTILE).ok_or("no arguments")?;
+            let args =
+                launch_args(kind, "/bin/x", HOSTILE, "/m", "/h", "/p").ok_or("no arguments")?;
             assert_eq!(args.iter().filter(|arg| *arg == HOSTILE).count(), 1);
             assert!(
                 args.iter()
                     .all(|arg| arg == HOSTILE || !arg.contains("pwned"))
             );
         }
+        let (home, mthop) = (root.to_str(), root.join("mthop"));
+        let (home, mthop) = home.zip(mthop.to_str()).ok_or("unreadable folder")?;
         assert_eq!(
             opened.first().map(|request| request.args.as_slice()),
-            launch_args(ShellKind::Zsh, "/bin/zsh", "ok").as_deref()
+            launch_args(ShellKind::Zsh, "/bin/zsh", "ok", mthop, home, home).as_deref()
         );
         Ok(())
     }

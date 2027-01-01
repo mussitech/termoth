@@ -843,7 +843,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[29]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[31]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
@@ -873,6 +873,34 @@ mod tests {
         };
         assert_eq!(postcard::to_allocvec(&reply)?.first(), Some(&27));
         assert_eq!(MTHOP_FORGET_MIN_MINOR, 10);
+        assert_eq!(
+            postcard::to_allocvec(&ClientMessage::ListMthopResumable)?,
+            [29]
+        );
+        let request = ClientMessage::ResumeMthopSession {
+            session: MthopResumeRequest {
+                key: 1,
+                last_used_at_ms: 2,
+            },
+            size: TerminalSize {
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        };
+        assert_eq!(postcard::to_allocvec(&request)?, [30, 1, 2, 80, 24, 0, 0]);
+        let reply = DaemonMessage::MthopResumableSessions {
+            sessions: Vec::new(),
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?, [28, 0]);
+        let reply = DaemonMessage::MthopSessionResumed {
+            outcome: MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(
+                PaneId(3),
+            ))),
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?, [29, 1, 6, 1, 3]);
+        assert_eq!(MTHOP_RESUME_MIN_MINOR, 11);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };
