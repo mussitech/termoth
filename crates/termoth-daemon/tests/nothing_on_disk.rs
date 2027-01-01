@@ -335,7 +335,8 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
 }
 
 /// Rows as earlier versions wrote them, with the marker in every column that held text from an
-/// agent or a shell.
+/// agent or a shell. The file also has a value that is not UTF-8 and a trigger that would copy
+/// the text elsewhere.
 fn write_old_rows(db_path: &Path) -> Result<(), Box<dyn Error>> {
     drop(Store::open(db_path)?);
     let raw = Connection::open(db_path)?;
@@ -349,7 +350,8 @@ fn write_old_rows(db_path: &Path) -> Result<(), Box<dyn Error>> {
          INSERT INTO notifications
              VALUES (6, 'pane-1', 'osc777', 'info', '{MARKER}', '{MARKER}', 40, 41, NULL);
          INSERT INTO approvals VALUES
-             (7, 1, '{MARKER}', '{MARKER}', 'Bash: {MARKER}', '{MARKER}', zeroblob(32), 'critical',
+             (7, 1, '{MARKER}', '{MARKER}', 'Bash: {MARKER}', '{MARKER}',
+              CAST('0123456789abcdef0123456789abcdef' AS BLOB), 'critical',
               '{MARKER}', 'denied', '{MARKER}', 50, 60, 55);
          INSERT INTO timeline_events VALUES
              (8, 'approval-res-55-1', 1, 'user', 'approval', 'Bash {MARKER}', 'denied: {MARKER}',
@@ -357,7 +359,11 @@ fn write_old_rows(db_path: &Path) -> Result<(), Box<dyn Error>> {
              (9, 'hook-56-2', 1, 'hook', 'hook', '{MARKER}', '{MARKER}', NULL, NULL, 0, 0, 56);
          INSERT INTO hook_events VALUES
              (10, 1, 'claude', 'claude:PostToolUse', 'Bash: {MARKER}', 0, 12, NULL, 70),
-             (11, 1, '{MARKER}', '{MARKER}', '{MARKER}', NULL, NULL, '{MARKER}', 71);
+             (11, 1, '{MARKER}', '{MARKER}', CAST(x'ff' AS TEXT) || '{MARKER}', NULL, NULL,
+              '{MARKER}', 71);
+         CREATE TABLE copied (text TEXT);
+         CREATE TRIGGER copy_text BEFORE UPDATE ON panes
+             BEGIN INSERT INTO copied VALUES (OLD.title); END;
          PRAGMA user_version = 2;"
     ))?;
     Ok(())
@@ -384,22 +390,23 @@ async fn text_stored_by_an_older_version_is_gone_after_a_start() -> Result<(), B
     let db_path = db_dir.join("state.db");
     write_old_rows(&db_path)?;
 
-    // A reader that will not let go of its snapshot stops the first run before the end. The
-    // daemon still starts and answers.
+    // A reader that holds its snapshot keeps the first run from emptying the log, so the database
+    // file keeps the old rows. The daemon still starts and answers.
     let reader = Connection::open(&db_path)?;
     reader.execute_batch("BEGIN; SELECT * FROM panes;")?;
     start_and_stop(&tmp.0, &db_path).await?;
+    reader.execute_batch("COMMIT")?;
+    let version: i32 = reader.pragma_query_one(None, "user_version")?;
+    assert!(version < CURRENT_SCHEMA_VERSION);
+    // The reader stays open: closing the last connection would empty the log by itself.
     assert!(
         file_with_marker(&db_dir)?.is_some(),
         "the interrupted run was expected to leave text behind"
     );
-    reader.execute_batch("COMMIT")?;
-    let version: i32 = reader.pragma_query_one(None, "user_version")?;
-    assert!(version < CURRENT_SCHEMA_VERSION);
-    drop(reader);
 
     start_and_stop(&tmp.0, &db_path).await?;
     assert_no_marker_on_disk(&db_dir)?;
+    drop(reader);
 
     let store = Store::open(&db_path)?;
     assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);

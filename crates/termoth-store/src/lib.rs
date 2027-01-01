@@ -12,7 +12,8 @@
 //!   (inheriting the current user's profile ACLs) and rejects symlinks and NTFS
 //!   reparse points / directory junctions in pure safe Rust (`#![forbid(unsafe_code)]`).
 //! - Connection safety enables `PRAGMA trusted_schema = OFF`,
-//!   `PRAGMA foreign_keys = ON`, and `PRAGMA secure_delete = ON`. Steady-state
+//!   `PRAGMA foreign_keys = ON`, and `PRAGMA secure_delete = ON`, and runs no trigger or view
+//!   stored in the file. Steady-state
 //!   opens of a database with every table avoid taking a write lock; table migrations run
 //!   inside `BEGIN IMMEDIATE` transactions only when upgrading, and databases
 //!   with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` are refused fail-closed

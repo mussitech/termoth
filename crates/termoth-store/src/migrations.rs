@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
@@ -11,7 +14,7 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 /// Version of a database that has every table.
 const TABLES_VERSION: i32 = 2;
 
-const BUSY_TIMEOUT_MS: i64 = 5_000;
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -165,7 +168,11 @@ pub(crate) fn configure_and_migrate(
     conn: &mut Connection,
     file_backed: bool,
 ) -> Result<(), StoreError> {
-    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    // A tampered file's triggers and views must not run: they could copy stored text elsewhere
+    // or stall the start. The schema uses neither, and foreign key actions still run.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -197,6 +204,12 @@ pub(crate) fn configure_and_migrate(
     validate_supported_version(version)?;
 
     if version < TABLES_VERSION {
+        // Asked before the tables are created. A version of 0 alone does not make a file new.
+        let new_database: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get(0),
+        )?;
         if version < 1 {
             tx.execute_batch(MIGRATION_V1_SQL)?;
         }
@@ -204,7 +217,7 @@ pub(crate) fn configure_and_migrate(
             tx.execute_batch(MIGRATION_V2_SQL)?;
         }
         // A new database never held old text, so it has nothing left to do.
-        let reached = if version == 0 {
+        let reached = if new_database {
             CURRENT_SCHEMA_VERSION
         } else {
             TABLES_VERSION
