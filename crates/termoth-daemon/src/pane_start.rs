@@ -4,6 +4,7 @@
 //! stalled mount, home or program path may hold a start forever. A process that starts after its
 //! caller stopped waiting is closed.
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +56,7 @@ impl Drop for Unclaimed {
 pub(crate) struct PaneStarts {
     offload: Offload,
     start: Arc<Start>,
+    seed: RandomState,
 }
 
 impl Default for PaneStarts {
@@ -62,6 +64,7 @@ impl Default for PaneStarts {
         Self {
             offload: Offload::new("termoth-pane-start", MAX_PANE_STARTS, PANE_START_WAIT),
             start: Arc::new(PtySession::spawn),
+            seed: RandomState::new(),
         }
     }
 }
@@ -79,10 +82,14 @@ impl PaneStarts {
         config: PtyConfig,
         report_default_dir: bool,
     ) -> Result<(PtySession, Option<PathBuf>), DaemonError> {
-        // Only the same start in the same directory is taken to stall the same way.
+        // Only a start with the same program and environment in the same directory is taken to
+        // stall the same way. The key outlives a stuck start's caller and the environment may
+        // hold secrets, so it keeps a hash of them only.
         let key = (
             config.cwd.clone().unwrap_or_default(),
-            format!("{:?}", (&config.program, &config.env)),
+            self.seed
+                .hash_one((&config.program, &config.env))
+                .to_string(),
         );
         let start = Arc::clone(&self.start);
         let (started, dir) = self
@@ -103,7 +110,8 @@ impl PaneStarts {
                     "the pane start ran out of time; it may still run briefly before it is closed",
                 ),
                 Failed::Stuck => DaemonError::LimitExceeded(
-                    "the same pane start has not finished; this one was not run",
+                    "a pane start with this program, environment and directory has not finished; \
+                     this one was not run",
                 ),
                 Failed::Limit => DaemonError::LimitExceeded(
                     "too many pane starts have not finished; this one was not run",
@@ -169,6 +177,9 @@ mod tests {
         starts.offload.wait = Duration::ZERO;
         let stalled = starts.start(config(Some("stalled")), false).await;
         assert!(matches!(stalled, Err(DaemonError::LimitExceeded(_))));
+        // The same start is not run again; the one below, which differs, is.
+        let again = starts.start(config(Some("stalled")), false).await;
+        assert!(matches!(again, Err(DaemonError::LimitExceeded(_))));
 
         starts.offload.wait = LIMIT;
         assert!(starts.start(config(None), false).await.is_ok());
