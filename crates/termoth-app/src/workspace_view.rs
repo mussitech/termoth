@@ -17,9 +17,9 @@ use gpui::{
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    SpawnPaneRequest, TerminalSize,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerLocation, MthopPeerStatus, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -37,8 +37,9 @@ use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
     AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, append_composer_input, append_composer_paste,
-    filter_inline_approvals, render_agent_view, sanitize_composer_input,
+    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerLink, append_composer_input,
+    append_composer_paste, clickable_peer_keys, effective_peer_filter, filter_inline_approvals,
+    group_peers, render_agent_view, sanitize_composer_input, step_peer_cursor,
     validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
@@ -138,6 +139,54 @@ pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
 /// Pending Asks Hub is open, blocking Approve/Deny actions so a race can never hijack a
 /// keystroke or click.
 const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
+/// Longer than the usual delay before a held key repeats (X11 defaults to 660 ms).
+// shortcut: a longer custom delay gets through; read the system's setting if someone has one.
+const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
+/// How long "That pane has closed" stays once the new list is in.
+const PEER_CLOSED_NOTICE_LINGER: Duration = Duration::from_secs(4);
+
+/// What asked for a jump to a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpTrigger {
+    Enter,
+    Pointer,
+}
+
+/// Keeps the `Enter` that made a jump from reaching the terminal while it auto-repeats. It
+/// cannot trust `is_held`: gpui on X11 never sets it, and may send a key-up between repeats.
+#[derive(Debug, Default)]
+struct EnterRepeatGuard {
+    /// The last `Enter` press it counts from; `None` when it is off.
+    last_press: Option<Instant>,
+}
+
+impl EnterRepeatGuard {
+    fn arm(&mut self, now: Instant) {
+        self.last_press = Some(now);
+    }
+
+    fn disarm(&mut self) {
+        self.last_press = None;
+    }
+
+    /// Whether to drop this key press. A dropped one extends the guard; any other ends it.
+    fn drops(&mut self, is_enter: bool, is_held: bool, now: Instant) -> bool {
+        let Some(last) = self.last_press else {
+            return false;
+        };
+        let repeat =
+            is_enter && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
+        self.last_press = repeat.then_some(now);
+        repeat
+    }
+}
+
+/// The "That pane has closed" notice.
+#[derive(Debug, Default)]
+struct PeerClosedNotice {
+    /// Takes the notice down; set once the new list is in. Dropping it cancels.
+    expiry: Option<Task<()>>,
+}
 
 /// Returns `true` when a synthetic pointer click occurring at `now` falls strictly inside the
 /// [`POST_DROP_CLICK_SUPPRESSION`] cooldown window following `last_drag_end`.
@@ -392,6 +441,12 @@ pub struct WorkspaceView {
     agent_peer_filter: FindState,
     agent_peer_filter_focused: bool,
     agent_offline_peers_expanded: bool,
+    /// The peer the arrow keys are on, by the daemon's key.
+    // shortcut: the roster does not scroll to it; add that when a list outgrows the window.
+    agent_peer_cursor: Option<u64>,
+    /// Set while the view says that the pane of the last opened peer had closed.
+    peer_closed_notice: Option<PeerClosedNotice>,
+    enter_repeat_guard: EnterRepeatGuard,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
@@ -692,6 +747,9 @@ impl WorkspaceView {
             agent_peer_filter: FindState::default(),
             agent_peer_filter_focused: false,
             agent_offline_peers_expanded: false,
+            agent_peer_cursor: None,
+            peer_closed_notice: None,
+            enter_repeat_guard: EnterRepeatGuard::default(),
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
@@ -867,9 +925,15 @@ impl WorkspaceView {
         }
     }
 
+    fn reset_peer_list_state(&mut self) {
+        self.agent_peer_filter_focused = false;
+        self.agent_peer_cursor = None;
+        self.peer_closed_notice = None;
+    }
+
     fn leave_agent_view_surface(&mut self) {
         self.clear_agent_composer();
-        self.agent_peer_filter_focused = false;
+        self.reset_peer_list_state();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -2124,6 +2188,8 @@ impl WorkspaceView {
             self.clear_agent_composer();
         }
         self.agent_peer_filter_focused = false;
+        // `Enter` is the composer's from here, also after it loses focus on its own.
+        self.agent_peer_cursor = None;
         self.agent_composer_focused = true;
         self.agent_composer_target = Some(target);
         self.agent_composer_notice = None;
@@ -2365,7 +2431,7 @@ impl WorkspaceView {
         self.control_plane.set_surface_mode(mode);
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
-            self.agent_peer_filter_focused = false;
+            self.reset_peer_list_state();
             self.agent_view_expanded_ask_id = None;
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
@@ -2428,15 +2494,24 @@ impl WorkspaceView {
         );
     }
 
-    fn jump_to_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump_to_pane(
+        &mut self,
+        pane_id: PaneId,
+        trigger: JumpTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.contains_pane(pane_id) {
             return;
+        }
+        if trigger == JumpTrigger::Enter {
+            self.enter_repeat_guard.arm(Instant::now());
         }
         self.release_hook_inspector();
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
-        self.agent_peer_filter_focused = false;
+        self.reset_peer_list_state();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -2596,7 +2671,7 @@ impl WorkspaceView {
             "enter" if event.is_held => {}
             "enter" if command => {
                 if let Some(pane_id) = self.hook_inspector.selected_pane() {
-                    self.jump_to_pane(pane_id, window, cx);
+                    self.jump_to_pane(pane_id, JumpTrigger::Enter, window, cx);
                 }
             }
             "enter" | "space" | "right" if focus.is_chip() => {
@@ -2701,7 +2776,7 @@ impl WorkspaceView {
             },
             on_go_to_pane: Rc::new(move |pane_id, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.jump_to_pane(pane_id, window, cx);
+                    this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
                     cx.notify();
                 });
             }),
@@ -2774,6 +2849,86 @@ impl WorkspaceView {
         // A confirmation never carries over to another connection.
         if self.daemon_restart_dialog.take().is_some() {
             self.sync_focus(window, cx);
+        }
+    }
+
+    /// Goes to the pane of a peer. Only focuses: nothing is typed or sent.
+    fn open_peer_pane(
+        &mut self,
+        pane_id: PaneId,
+        trigger: JumpTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.contains_pane(pane_id) {
+            self.jump_to_pane(pane_id, trigger, window, cx);
+        } else {
+            if trigger == JumpTrigger::Enter {
+                self.enter_repeat_guard.arm(Instant::now());
+            }
+            self.peer_closed_notice = Some(PeerClosedNotice::default());
+            self.daemon.list_mthop_peers();
+        }
+    }
+
+    fn expire_peer_closed_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = self.peer_closed_notice.as_mut() else {
+            return;
+        };
+        if notice.expiry.is_some() {
+            return;
+        }
+        notice.expiry = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(PEER_CLOSED_NOTICE_LINGER)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.peer_closed_notice = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Arrows, Enter and Escape on the peer list. `false` leaves the key to whoever else wants it.
+    fn handle_peer_cursor_key(
+        &mut self,
+        key: &str,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let peers = self.agent_peer_items();
+        let filter = effective_peer_filter(peers.len(), &self.agent_peer_filter.query);
+        let offline_shown = self.agent_offline_peers_expanded || !filter.trim().is_empty();
+        let keys = clickable_peer_keys(&group_peers(&peers, filter), offline_shown);
+        match key {
+            "escape" => {
+                let on_screen = self
+                    .agent_peer_cursor
+                    .is_some_and(|cursor| keys.contains(&cursor));
+                if on_screen {
+                    self.agent_peer_cursor = None;
+                }
+                on_screen
+            }
+            "up" | "down" => {
+                self.agent_peer_cursor =
+                    step_peer_cursor(&keys, self.agent_peer_cursor, key == "down");
+                self.agent_peer_cursor.is_some()
+            }
+            "enter" => {
+                let selected = peers.iter().find(|peer| {
+                    Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
+                });
+                let Some(PeerLink::InPane { pane_id, .. }) = selected.map(|peer| &peer.link) else {
+                    return false;
+                };
+                if !held {
+                    self.open_peer_pane(*pane_id, JumpTrigger::Enter, window, cx);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3526,6 +3681,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::MthopPeersSnapshot {
                 mut peers,
+                places,
                 bus,
                 connection_generation,
             } => {
@@ -3542,6 +3698,8 @@ impl WorkspaceView {
                 }
                 self.control_plane.mthop_bus = bus;
                 self.control_plane.apply_mthop_peers(peers);
+                self.control_plane.mthop_places = places;
+                self.expire_peer_closed_notice(cx);
             }
             DaemonUiEvent::TimelineSnapshot {
                 pane_id,
@@ -4998,6 +5156,14 @@ impl WorkspaceView {
             return;
         }
 
+        if self
+            .enter_repeat_guard
+            .drops(key == "enter", event.is_held, Instant::now())
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         // Holding the inspector shortcut must not open and close it over and over.
         if event.is_held && is_hook_inspector_shortcut(mods, key) {
             cx.stop_propagation();
@@ -5307,7 +5473,7 @@ impl WorkspaceView {
                         .and_then(|ask| ask.pane_id)
                         .filter(|pid| self.workspace.contains_pane(*pid))
                     {
-                        self.jump_to_pane(pane_id, window, cx);
+                        self.jump_to_pane(pane_id, JumpTrigger::Enter, window, cx);
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -5630,6 +5796,18 @@ impl WorkspaceView {
             }
         }
 
+        // The peer list keys work from the filter too, never from the composer.
+        if in_agent_view
+            && !self.agent_composer_focused
+            && !mods.modified()
+            && matches!(key, "up" | "down" | "enter" | "escape")
+            && self.handle_peer_cursor_key(key, event.is_held, window, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // The Agent View peer filter captures typing only while focused.
         if in_agent_view && self.agent_peer_filter_captures_keys() {
             match key {
@@ -5826,6 +6004,65 @@ impl WorkspaceView {
 
         // 7. All remaining terminal keystrokes (including IME / dead-key composition) propagate
         // untouched to the focused `TerminalCanvas`.
+    }
+
+    /// The peers as the Agent View shows them, sanitised.
+    fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
+        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
+        for ask in &self.control_plane.pending_asks {
+            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
+                *awaiting_replies.entry(asker).or_default() += 1;
+            }
+        }
+
+        self.control_plane
+            .mthop_peers
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| {
+                let sanitized_name = self.sanitize(&peer.name);
+                let name = if sanitized_name.trim().is_empty() {
+                    SharedString::from("peer")
+                } else {
+                    SharedString::from(sanitized_name)
+                };
+                let agent = peer
+                    .agent
+                    .as_deref()
+                    .map(|raw| self.sanitize(raw))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SharedString::from);
+                let place = self.control_plane.mthop_places.get(index);
+                let link = match place.map(|place| place.location) {
+                    None => PeerLink::Unknown,
+                    Some(MthopPeerLocation::InPane(pane_id))
+                        if self.workspace.contains_pane(pane_id) =>
+                    {
+                        PeerLink::InPane {
+                            pane_id,
+                            title: SharedString::from(self.pane_display_title(pane_id)),
+                        }
+                    }
+                    Some(MthopPeerLocation::InPane(_)) => PeerLink::NotHere,
+                    Some(MthopPeerLocation::Outside) => PeerLink::Outside,
+                    Some(MthopPeerLocation::Closed) => PeerLink::Closed,
+                };
+                AgentPeerItem {
+                    key: place.map_or(0, |place| place.key),
+                    link,
+                    name,
+                    agent,
+                    status: peer.status,
+                    pending_messages: peer.pending_messages,
+                    needs_reply_count: peer.needs_reply_count,
+                    awaiting_reply_count: awaiting_replies
+                        .get(peer.name.as_str())
+                        .copied()
+                        .unwrap_or(0),
+                    last_used_at_ms: peer.last_used_at_ms,
+                }
+            })
+            .collect()
     }
 
     fn build_tab_subline(
@@ -6077,44 +6314,7 @@ impl WorkspaceView {
             }
         }
 
-        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
-        for ask in &self.control_plane.pending_asks {
-            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
-                *awaiting_replies.entry(asker).or_default() += 1;
-            }
-        }
-
-        let peers: Vec<AgentPeerItem> = self
-            .control_plane
-            .mthop_peers
-            .iter()
-            .map(|peer| {
-                let sanitized_name = self.sanitize(&peer.name);
-                let name = if sanitized_name.trim().is_empty() {
-                    SharedString::from("peer")
-                } else {
-                    SharedString::from(sanitized_name)
-                };
-                let agent = peer
-                    .agent
-                    .as_deref()
-                    .map(|raw| self.sanitize(raw))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(SharedString::from);
-                AgentPeerItem {
-                    name,
-                    agent,
-                    status: peer.status,
-                    pending_messages: peer.pending_messages,
-                    needs_reply_count: peer.needs_reply_count,
-                    awaiting_reply_count: awaiting_replies
-                        .get(peer.name.as_str())
-                        .copied()
-                        .unwrap_or(0),
-                    last_used_at_ms: peer.last_used_at_ms,
-                }
-            })
-            .collect();
+        let peers = self.agent_peer_items();
 
         let expanded_ask_id = self.agent_view_expanded_ask_id.as_deref();
         let inline_approvals: Vec<AsksHubAskItem> =
@@ -6209,6 +6409,8 @@ impl WorkspaceView {
             peer_filter: SharedString::from(self.agent_peer_filter.query.clone()),
             peer_filter_focused: self.agent_peer_filter_focused,
             offline_expanded: self.agent_offline_peers_expanded,
+            peer_cursor: self.agent_peer_cursor,
+            peer_pane_closed: self.peer_closed_notice.is_some(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
             timeline_filter_label,
@@ -6899,7 +7101,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.jump_to_pane(pane_id, window, cx);
+                        this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
                         cx.notify();
                     });
                 })
@@ -6968,6 +7170,15 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.agent_offline_peers_expanded = !this.agent_offline_peers_expanded;
+                        cx.notify();
+                    });
+                })
+            },
+            on_open_peer: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_peer_pane(pane_id, JumpTrigger::Pointer, window, cx);
                         cx.notify();
                     });
                 })
@@ -8075,6 +8286,9 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .capture_key_down(cx.listener(Self::handle_key_down))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.enter_repeat_guard.disarm();
+            }))
             .child(titlebar)
             .child(middle_row)
             .child(footer);
@@ -8215,7 +8429,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.jump_to_pane(pane_id, window, cx);
+                            this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
                             cx.notify();
                         });
                     })
@@ -8667,6 +8881,30 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_enter_that_made_a_jump_never_reaches_the_terminal_by_repeating() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut guard = EnterRepeatGuard::default();
+
+        // X11 repeats arrive as not held: the first after 660 ms, then every 40 ms.
+        guard.arm(at(0));
+        for ms in [660, 700, 740, 1500] {
+            assert!(guard.drops(true, false, at(ms)), "repeat at {ms} ms");
+        }
+        // A press after a quiet gap is a new one, and ends the guard.
+        assert!(!guard.drops(true, false, at(2400)));
+        assert!(!guard.drops(true, false, at(2401)));
+
+        // A repeat marked as held is dropped however late it comes.
+        guard.arm(at(3000));
+        assert!(guard.drops(true, true, at(5000)));
+
+        // Another key ends it.
+        assert!(!guard.drops(false, false, at(5010)));
+        assert!(!guard.drops(true, false, at(5020)));
+    }
 
     #[test]
     fn a_composer_draft_is_discarded_only_when_the_person_moves_away()

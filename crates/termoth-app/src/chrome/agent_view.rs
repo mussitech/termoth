@@ -262,6 +262,37 @@ pub struct AgentPeerItem {
     /// Questions this session asked that still wait for a reply.
     pub awaiting_reply_count: u32,
     pub last_used_at_ms: u64,
+    /// The daemon's key; zero from a daemon too old to give one.
+    pub key: u64,
+    pub link: PeerLink,
+}
+
+/// Where a click on a peer goes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PeerLink {
+    /// The daemon is too old to say.
+    Unknown,
+    /// `title` is the pane's own, never text from the peer.
+    InPane {
+        pane_id: PaneId,
+        title: SharedString,
+    },
+    /// In a pane that is not in this window.
+    NotHere,
+    Outside,
+    Closed,
+}
+
+impl fmt::Debug for PeerLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("Unknown"),
+            Self::InPane { pane_id, .. } => f.debug_tuple("InPane").field(pane_id).finish(),
+            Self::NotHere => f.write_str("NotHere"),
+            Self::Outside => f.write_str("Outside"),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
 }
 
 impl AgentPeerItem {
@@ -320,8 +351,46 @@ impl fmt::Debug for AgentPeerItem {
             .field("needs_reply_count", &self.needs_reply_count)
             .field("awaiting_reply_count", &self.awaiting_reply_count)
             .field("last_used_at_ms", &self.last_used_at_ms)
+            .field("link", &self.link)
             .finish()
     }
+}
+
+/// The filter that applies: the field is only on screen for a long list.
+#[must_use]
+pub fn effective_peer_filter(total_peers: usize, query: &str) -> &str {
+    if total_peers > PEER_FILTER_MIN_PEERS {
+        query
+    } else {
+        ""
+    }
+}
+
+/// Keys of the rows on screen that a click or Enter opens, in display order.
+#[must_use]
+pub fn clickable_peer_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> Vec<u64> {
+    let offline: &[&AgentPeerItem] = if offline_shown { &groups.offline } else { &[] };
+    groups
+        .attention
+        .iter()
+        .chain(&groups.running)
+        .chain(offline)
+        .filter(|peer| matches!(peer.link, PeerLink::InPane { .. }))
+        .map(|peer| peer.key)
+        .collect()
+}
+
+/// The row the arrow keys move to. `None` when no row can be opened.
+#[must_use]
+pub fn step_peer_cursor(keys: &[u64], current: Option<u64>, down: bool) -> Option<u64> {
+    let at = current.and_then(|current| keys.iter().position(|key| *key == current));
+    let next = match at {
+        Some(at) if down => (at + 1).min(keys.len().saturating_sub(1)),
+        Some(at) => at.saturating_sub(1),
+        None if down => 0,
+        None => keys.len().saturating_sub(1),
+    };
+    keys.get(next).copied()
 }
 
 /// Pre-sanitized redacted activity timeline row rendered inside the Agent View main stream.
@@ -379,6 +448,10 @@ pub struct AgentViewModel {
     pub peer_filter: SharedString,
     pub peer_filter_focused: bool,
     pub offline_expanded: bool,
+    /// The peer the arrow keys are on.
+    pub peer_cursor: Option<u64>,
+    /// The last click found its pane closed.
+    pub peer_pane_closed: bool,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub timeline_filter_pane: Option<PaneId>,
     pub timeline_filter_label: Option<SharedString>,
@@ -454,6 +527,7 @@ pub struct AgentViewActions {
     pub on_send_composer: UiCallback<PaneId>,
     pub on_focus_peer_filter: UiAction,
     pub on_toggle_offline_peers: UiAction,
+    pub on_open_peer: UiCallback<PaneId>,
 }
 
 impl fmt::Debug for AgentViewActions {
@@ -1136,6 +1210,7 @@ fn render_roster_sections(
         .child(
             div()
                 .w_full()
+                .h(px(15.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1155,7 +1230,17 @@ fn render_roster_sections(
                                 .text_color(theme.colors.apagado)
                                 .child("MTHOP PEERS"),
                         )
-                        .child(
+                        // The notice takes the chip's place, so no row moves.
+                        .child(if model.peer_pane_closed {
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font(cap_font.clone())
+                                .text_size(px(10.5))
+                                .line_height(px(14.0))
+                                .text_color(theme.colors.texto)
+                                .child("That pane has closed")
+                        } else {
                             div()
                                 .px(px(4.0))
                                 .py(px(0.5))
@@ -1167,8 +1252,8 @@ fn render_roster_sections(
                                 .text_size(px(9.5))
                                 .line_height(px(12.0))
                                 .text_color(theme.colors.apagado)
-                                .child("v5 · read-only"),
-                        ),
+                                .child("v5 · read-only")
+                        }),
                 )
                 .child(
                     div()
@@ -1228,11 +1313,7 @@ fn render_peer_groups(
 ) -> Div {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let filterable = model.peers.len() > PEER_FILTER_MIN_PEERS;
-    let filter = if filterable {
-        model.peer_filter.as_ref()
-    } else {
-        ""
-    };
+    let filter = effective_peer_filter(model.peers.len(), &model.peer_filter);
     if filterable {
         let on_focus = Rc::clone(&actions.on_focus_peer_filter);
         section = section.child(
@@ -1273,9 +1354,10 @@ fn render_peer_groups(
                 theme,
                 (label, index),
                 peer,
-                model.now_ms,
+                model,
                 roster_width,
                 text_system,
+                actions,
             ));
         }
     }
@@ -1318,9 +1400,10 @@ fn render_peer_groups(
                     theme,
                     ("OFFLINE", index),
                     peer,
-                    model.now_ms,
+                    model,
                     roster_width,
                     text_system,
+                    actions,
                 ));
             }
         }
@@ -1380,12 +1463,14 @@ fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
 /// narrow roster the age, the badge text and the status word give way. The tooltip has them all.
 fn render_peer_row(
     theme: &TermothTheme,
-    id: (&'static str, usize),
+    position: (&'static str, usize),
     peer: &AgentPeerItem,
-    now_ms: u64,
+    model: &AgentViewModel,
     roster_width: f32,
     text_system: &WindowTextSystem,
+    actions: &AgentViewActions,
 ) -> Stateful<Div> {
+    let now_ms = model.now_ms;
     let (label_font, _, _) = ui_label_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
     let word = peer_status_label(peer.status);
@@ -1502,25 +1587,13 @@ fn render_peer_row(
 
     let name_keep = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
 
-    div()
-        .id(SharedString::from(format!(
-            "agent-view-peer-{}-{}",
-            id.0, id.1
-        )))
-        .tooltip(text_tooltip(theme, details))
+    let line = div()
         .w_full()
-        .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(5.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .overflow_hidden()
-        .rounded(px(6.0))
-        .bg(theme.colors.noite)
-        .border_1()
-        .border_color(chrome_hairline(theme))
         .child(
             div()
                 .w(px(7.0))
@@ -1574,7 +1647,89 @@ fn render_peer_row(
                 .w(px(24.0))
                 .flex()
                 .justify_end()
-        }))
+        }));
+
+    let selected = model.peer_cursor == Some(peer.key) && peer.link != PeerLink::Unknown;
+    let mut row = div()
+        // By key, not position: a refresh that swaps rows between press and release must not
+        // turn the click into another peer's.
+        .id(if peer.key == 0 {
+            // No key, no click: a daemon this old places no session.
+            SharedString::from(format!("agent-view-peer-{}-{}", position.0, position.1))
+        } else {
+            SharedString::from(format!("agent-view-peer-{}", peer.key))
+        })
+        .tooltip(text_tooltip(theme, details))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(if selected {
+            theme.colors.grafite
+        } else {
+            theme.colors.noite
+        })
+        .border_1()
+        .border_color(if selected {
+            theme.colors.asa.alpha(0.60)
+        } else {
+            chrome_hairline(theme)
+        })
+        .child(line)
+        .children(render_peer_place(theme, peer));
+
+    if let PeerLink::InPane { pane_id, .. } = peer.link {
+        let on_open = Rc::clone(&actions.on_open_peer);
+        let on_blur = Rc::clone(&actions.on_blur_composer);
+        let hover_bg = srgb(0x23, 0x25, 0x28);
+        row = row
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_blur(window, cx);
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_open(pane_id, window, cx);
+            });
+        if !selected {
+            row = row.hover(move |s| s.bg(hover_bg));
+        }
+    }
+    row
+}
+
+/// The second line of a row: where a click goes, or why it goes nowhere. Every row of a daemon
+/// that places peers has it, so a refresh does not change row heights.
+fn render_peer_place(theme: &TermothTheme, peer: &AgentPeerItem) -> Option<Div> {
+    let (cap_font, _, _) = caption_font(theme);
+    let (text, color) = match &peer.link {
+        PeerLink::Unknown => return None,
+        PeerLink::InPane { title, .. } => (
+            SharedString::from(format!("Go to {title} ↵")),
+            theme.colors.texto,
+        ),
+        PeerLink::NotHere => ("In a pane not open here".into(), theme.colors.apagado),
+        PeerLink::Outside => ("Outside Termoth".into(), theme.colors.apagado),
+        PeerLink::Closed => ("Closed".into(), theme.colors.apagado),
+    };
+    Some(
+        div()
+            .w_full()
+            .h(px(18.0))
+            .pl(px(13.0))
+            .truncate()
+            .font(cap_font)
+            .text_size(px(10.5))
+            .line_height(px(18.0))
+            .text_color(color)
+            .child(text),
+    )
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
@@ -2982,6 +3137,11 @@ mod tests {
             needs_reply_count: 1,
             awaiting_reply_count: 0,
             last_used_at_ms: 42,
+            key: 1,
+            link: PeerLink::InPane {
+                pane_id: PaneId(7),
+                title: SharedString::from(format!("goes-to-{canary}")),
+            },
         };
         let timeline_item = AgentTimelineItem {
             event_id: format!("ev-{canary}"),
@@ -3007,6 +3167,8 @@ mod tests {
             peer_filter: SharedString::from(format!("find-{canary}")),
             peer_filter_focused: false,
             offline_expanded: false,
+            peer_cursor: None,
+            peer_pane_closed: false,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
             timeline_filter_label: Some(SharedString::from(format!("filter-{canary}"))),
@@ -3070,6 +3232,8 @@ mod tests {
             needs_reply_count: needs,
             awaiting_reply_count: awaiting,
             last_used_at_ms: used,
+            key: used,
+            link: PeerLink::Unknown,
         };
         let peers = [
             peer("idle-old", MthopPeerStatus::Online, 0, 0, 1),
@@ -3091,6 +3255,35 @@ mod tests {
             names(&group_peers(&peers, "CLOSED-R").offline),
             ["closed-recent"]
         );
+    }
+
+    #[test]
+    fn only_peers_in_a_pane_of_this_window_can_be_opened() {
+        let peer = |key, status, link| AgentPeerItem {
+            name: SharedString::from("peer"),
+            agent: None,
+            status,
+            pending_messages: 0,
+            needs_reply_count: 0,
+            awaiting_reply_count: 0,
+            last_used_at_ms: 100 - key,
+            key,
+            link,
+        };
+        let in_pane = |pane| PeerLink::InPane {
+            pane_id: PaneId(pane),
+            title: SharedString::from("shell"),
+        };
+        let peers = [
+            peer(1, MthopPeerStatus::Online, in_pane(1)),
+            peer(2, MthopPeerStatus::Online, PeerLink::Outside),
+            peer(3, MthopPeerStatus::Online, PeerLink::NotHere),
+            peer(4, MthopPeerStatus::Online, PeerLink::Unknown),
+            peer(5, MthopPeerStatus::Offline, PeerLink::Closed),
+            peer(6, MthopPeerStatus::Online, in_pane(2)),
+        ];
+        let keys = clickable_peer_keys(&group_peers(&peers, ""), true);
+        assert_eq!(keys, [1, 6]);
     }
 
     #[test]
