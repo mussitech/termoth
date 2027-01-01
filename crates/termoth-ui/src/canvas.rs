@@ -1078,6 +1078,20 @@ impl TerminalCanvas {
         }
     }
 
+    /// The row the cursor is on, across the canvas, in window coordinates; `None` before the
+    /// first paint.
+    #[must_use]
+    pub fn cursor_line(&self) -> Option<Bounds<Pixels>> {
+        let bounds = self.last_bounds?;
+        let height = self.last_cell_size.height;
+        let row = f32::from(self.viewport.cursor().row);
+        let y = grid_origin(bounds).y + px(row * height.as_f32());
+        Some(Bounds::new(
+            point(bounds.origin.x, y),
+            size(bounds.size.width, height),
+        ))
+    }
+
     fn point_to_grid(&self, position: Point<Pixels>) -> Option<GridPoint> {
         let bounds = self.last_bounds?;
         let cell_w = self.last_cell_size.width.as_f32();

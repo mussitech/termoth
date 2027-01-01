@@ -45,6 +45,7 @@ use crate::control_plane_state::{
 };
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::state_persist::LayoutWrite;
+use crate::workspace_view::unix_now_ms;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -498,6 +499,8 @@ pub enum DaemonUiEvent {
         can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
+        /// The moment before the peers were read.
+        read_ms: u64,
         connection_generation: u64,
     },
     /// The answer to [`DaemonBridge::forget_mthop_sessions`].
@@ -1081,6 +1084,14 @@ impl ControlPlaneRefreshMask {
         !(self.asks || self.peers || self.timeline || self.hooks)
     }
 
+    /// Whether a refresh of `self` reads every list that one of `other` does.
+    const fn covers(self, other: Self) -> bool {
+        (self.asks || !other.asks)
+            && (self.peers || !other.peers)
+            && (self.timeline || !other.timeline)
+            && (self.hooks || !other.hooks)
+    }
+
     fn merge(&mut self, other: Self) {
         self.asks |= other.asks;
         self.peers |= other.peers;
@@ -1152,22 +1163,6 @@ impl ControlPlaneRefreshState {
                 ControlPlaneRefreshMask::ALL
             } else {
                 ControlPlaneRefreshMask::INITIAL_IDLE
-            };
-            inner.pending.merge(mask);
-        }
-        self.notify.notify_one();
-    }
-
-    fn request_periodic_poll(&self) {
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mask = if inner.active {
-                ControlPlaneRefreshMask::ALL
-            } else {
-                ControlPlaneRefreshMask::ASKS_ONLY
             };
             inner.pending.merge(mask);
         }
@@ -1269,6 +1264,43 @@ impl ControlPlaneRefreshState {
             timeline_limit: inner.timeline_limit,
             hook_events_limit: inner.hook_events_limit,
             active: inner.active,
+        }
+    }
+}
+
+/// When the periodic read is due. Only a refresh that reads all it asks for moves the deadline,
+/// so that a stream of other requests cannot put it off.
+struct PeriodicRead {
+    read_at: tokio::time::Instant,
+}
+
+impl PeriodicRead {
+    const fn mask(active: bool) -> ControlPlaneRefreshMask {
+        if active {
+            ControlPlaneRefreshMask::ALL
+        } else {
+            ControlPlaneRefreshMask::ASKS_ONLY
+        }
+    }
+
+    fn deadline(&self, active: bool) -> tokio::time::Instant {
+        self.read_at
+            + if active {
+                CONTROL_PLANE_ACTIVE_POLL_INTERVAL
+            } else {
+                CONTROL_PLANE_IDLE_POLL_INTERVAL
+            }
+    }
+
+    fn add_if_due(&self, req: &mut ControlPlaneRefreshRequest, now: tokio::time::Instant) {
+        if now >= self.deadline(req.active) {
+            req.mask.merge(Self::mask(req.active));
+        }
+    }
+
+    fn refreshed(&mut self, req: &ControlPlaneRefreshRequest, now: tokio::time::Instant) {
+        if req.mask.covers(Self::mask(req.active)) {
+            self.read_at = now;
         }
     }
 }
@@ -3071,6 +3103,7 @@ async fn fetch_and_emit_peers(
     if !enabled {
         return true;
     }
+    let read_ms = unix_now_ms();
     match run_rpc(read_peers(client, proto_minor)).await {
         Ok(PeersRead {
             peers,
@@ -3093,6 +3126,7 @@ async fn fetch_and_emit_peers(
                     accounts,
                     can_forget,
                     bus,
+                    read_ms,
                     connection_generation,
                 })
                 .await
@@ -3397,11 +3431,16 @@ async fn run_control_plane_worker(
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
+    let mut periodic = PeriodicRead {
+        read_at: tokio::time::Instant::now(),
+    };
     // This worker serves one connection.
     let mut proto_minor = None;
 
     loop {
         let mut req = refresh_state.take_pending();
+        // Checked here too: requests may leave no moment to wait in.
+        periodic.add_if_due(&mut req, tokio::time::Instant::now());
         if !req.mask.is_empty() {
             if let Some(last) = last_refresh_at {
                 let min_next = last + CONTROL_PLANE_REFRESH_MIN_INTERVAL;
@@ -3434,19 +3473,14 @@ async fn run_control_plane_worker(
             {
                 return;
             }
-            last_refresh_at = Some(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            last_refresh_at = Some(now);
+            periodic.refreshed(&req, now);
             continue;
         }
 
-        let poll_interval = if req.active {
-            CONTROL_PLANE_ACTIVE_POLL_INTERVAL
-        } else {
-            CONTROL_PLANE_IDLE_POLL_INTERVAL
-        };
         tokio::select! {
-            () = tokio::time::sleep(poll_interval) => {
-                refresh_state.request_periodic_poll();
-            }
+            () = tokio::time::sleep_until(periodic.deadline(req.active)) => {}
             () = refresh_state.notify.notified() => {}
         }
     }
@@ -4513,7 +4547,7 @@ mod tests {
         assert_eq!(safe_remote_error_code("custom_unexpected_code"), "unknown");
 
         // Initial hydration merges pending explicit requests instead of wiping them, and idle
-        // periodic poll avoids concurrent double mthop refreshes.
+        // periodic read avoids concurrent double mthop refreshes.
         let refresh = ControlPlaneRefreshState::default();
         refresh.request_hook_events(Some(50), false);
         refresh.request_initial_hydration();
@@ -4523,8 +4557,28 @@ mod tests {
         assert!(hydrated.mask.timeline);
         assert!(hydrated.mask.hooks);
 
-        refresh.request_periodic_poll();
-        let idle_poll = refresh.take_pending();
-        assert_eq!(idle_poll.mask, ControlPlaneRefreshMask::ASKS_ONLY);
+        assert_eq!(
+            PeriodicRead::mask(false),
+            ControlPlaneRefreshMask::ASKS_ONLY
+        );
+    }
+
+    #[test]
+    fn other_requests_do_not_put_off_the_periodic_read() {
+        let start = tokio::time::Instant::now();
+        let mut periodic = PeriodicRead { read_at: start };
+        let refresh = ControlPlaneRefreshState::default();
+        let mut read_after = Vec::new();
+        for seconds in (5..=45).step_by(5) {
+            let now = start + Duration::from_secs(seconds);
+            refresh.request_for_hook_notice();
+            let mut req = refresh.take_pending();
+            periodic.add_if_due(&mut req, now);
+            if req.mask.asks {
+                read_after.push(seconds);
+            }
+            periodic.refreshed(&req, now);
+        }
+        assert_eq!(read_after, [15, 30, 45]);
     }
 }
