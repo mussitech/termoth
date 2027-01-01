@@ -1833,7 +1833,10 @@ fn compose_texts(
     redactor: &Redactor,
 ) -> ApprovalTexts {
     for (key, dir) in std::mem::take(&mut omissions.dirs) {
-        if dir.chars().all(is_plain) && redactor.redact_and_sanitize(&dir, true, usize::MAX) == dir
+        if dir
+            .chars()
+            .all(|c| is_plain(c) || matches!(c, '@' | '(' | ')' | '+'))
+            && redactor.redact_and_sanitize(&dir, true, usize::MAX) == dir
         {
             omissions.dirs.push((key, dir));
         } else {

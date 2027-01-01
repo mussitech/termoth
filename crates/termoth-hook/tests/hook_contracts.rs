@@ -1603,6 +1603,22 @@ bash_command: d"#,
             deep_dir_body.as_str(),
             Normal,
         ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":"ls","workdir":"/repo/node_modules/@scope/pkg"}"#,
+            "[in: /repo/node_modules/@scope/pkg] shell: ls",
+            "[in: /repo/node_modules/@scope/pkg]\nls",
+            Normal,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":"ls","workdir":"/repo/My App (copy)"}"#,
+            "[in: /repo/My App (copy)] shell: ls",
+            "[in: /repo/My App (copy)]\nls",
+            Normal,
+        ),
     ] {
         let payload = format!(
             r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
