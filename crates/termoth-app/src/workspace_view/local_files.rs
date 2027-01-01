@@ -459,7 +459,7 @@ fn opens_by_content(path: &Path, extension: &str) -> bool {
 }
 
 /// Whether the first bytes are those of the type the name says: its signature for an image or a
-/// PDF, and for a text no sign of a program.
+/// PDF, and plain text for the rest.
 fn reads_as(head: &[u8], extension: &str) -> bool {
     let starts = |signatures: &[&[u8]]| signatures.iter().any(|magic| head.starts_with(magic));
     let holds = |at: usize, names: &[&[u8]]| {
@@ -485,8 +485,44 @@ fn reads_as(head: &[u8], extension: &str) -> bool {
         "avif" => holds(4, &[b"ftyp"]) && holds(8, &[b"avif", b"avis", b"mif1"]),
         "ico" => starts(&[b"\0\0\x01\0"]),
         "pdf" => starts(&[b"%PDF-"]),
-        _ => !head.contains(&0) && !starts(&[b"MZ", b"\x7fELF", b"[Desktop Entry]"]),
+        _ => reads_as_text(head, extension),
     }
+}
+
+/// Whether the first bytes are UTF-8 with no control character that a text has no use for, and
+/// do not start like something a handler runs. A program or an archive may hold no NUL there.
+fn reads_as_text(head: &[u8], extension: &str) -> bool {
+    let valid = match std::str::from_utf8(head) {
+        Ok(_) => head.len(),
+        // The end of the read may cut a character.
+        Err(error)
+            if error.error_len().is_none() && u64::try_from(head.len()) == Ok(HEAD_BYTES) =>
+        {
+            error.valid_up_to()
+        }
+        Err(_) => return false,
+    };
+    let Some(Ok(text)) = head.get(..valid).map(std::str::from_utf8) else {
+        return false;
+    };
+    let plain = text.chars().all(|character| {
+        !character.is_control() || matches!(character, '\t' | '\n' | '\r' | '\x0c' | '\x1b')
+    });
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // A Windows program, an archive such as a JAR, and a script under another name.
+    let other = text.starts_with("MZ")
+        || text.starts_with("PK")
+        || (text.starts_with("#!") && !SHOWN_OFF_WINDOWS.contains(&extension));
+    // Blank lines and comments may come before the first group of a desktop entry.
+    let desktop_entry = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| {
+            line.starts_with("[Desktop Entry]") || line.starts_with("[KDE Desktop Entry]")
+        });
+    // Java Web Start runs what such a document names.
+    plain && !other && !desktop_entry && !text.contains("<jnlp")
 }
 
 /// The first [`HEAD_BYTES`] of a file. `None` when what is there now is not a file to read.
@@ -671,8 +707,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn an_image_that_is_something_else_is_only_revealed() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn content_that_is_something_else_is_only_revealed() -> Result<(), Box<dyn std::error::Error>> {
         let root = fs::canonicalize(std::env::temp_dir())?
             .join(format!("termoth-path-content-{}", std::process::id()));
         fs::create_dir_all(&root)?;
@@ -684,6 +719,25 @@ mod tests {
         assert_eq!(action(), Some(FileAction::Open));
         fs::write(&file, b"PK\x03\x04")?;
         assert_eq!(action(), Some(FileAction::Reveal));
+
+        // The read ends in the middle of a character.
+        let mut cut = b"a".repeat(4095);
+        cut.push(0xc3);
+        for (head, extension, text) in [
+            ("plain\ttext \u{e9}\r\n\x1b[0m\x0c".as_bytes(), "txt", true),
+            (cut.as_slice(), "txt", true),
+            (b"a\xc3", "txt", false),
+            (b"caf\xe9", "txt", false),
+            (b"a\x01", "txt", false),
+            (b"PK is text with no NUL", "txt", false),
+            (b"#!/bin/sh\n", "txt", false),
+            (b"#!/usr/bin/env node\n", "js", true),
+            (b"\xef\xbb\xbf\n# a\n\n[Desktop Entry]\n", "txt", false),
+            (b"[KDE Desktop Entry]\n", "txt", false),
+            (b"<?xml version=\"1.0\"?>\n<jnlp>", "xml", false),
+        ] {
+            assert_eq!(reads_as(head, extension), text, "{head:?}");
+        }
         Ok(())
     }
 
