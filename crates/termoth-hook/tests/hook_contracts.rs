@@ -18,9 +18,9 @@ use termoth_hook::{
     execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, DaemonMessage,
-    Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, ClientRequest,
+    DaemonMessage, Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
 };
 use termoth_redact::{Redactor, RiskClassifier, sha256_prefix4};
 use tokio::sync::oneshot;
@@ -156,7 +156,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await?;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await?;
             drop(stream);
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
@@ -184,7 +184,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected SubmitApproval frame".into());
             };
             let reply = DaemonMessage::Error {
@@ -198,7 +198,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             )
             .await?;
             // Wait for client close so Windows named pipes never discard unread reply bytes.
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 
@@ -225,7 +225,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected SubmitApproval frame".into());
             };
             let reply = DaemonMessage::ApprovalSubmissionOutcome {
@@ -239,7 +239,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
                 &Envelope::new(env.req_id + 42, reply),
             )
             .await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 
@@ -267,7 +267,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await?;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await?;
             let _ = release_rx.await;
             drop(stream);
             Ok::<(), Box<dyn Error + Send + Sync>>(())
@@ -323,7 +323,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((_lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected SubmitApproval frame".into());
             };
             let broadcast = DaemonMessage::PaneStatusUpdate(PaneStatusUpdate {
@@ -357,7 +357,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
                     &Envelope::new(env.req_id, reply),
                 )
                 .await;
-                let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+                let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             }
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
@@ -2232,13 +2232,13 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected SubmitApproval frame".into());
             };
             assert_eq!(lane, Lane::EventsHooks);
             assert_eq!(env.proto_major, PROTOCOL_MAJOR);
             assert_eq!(env.proto_minor, PROTOCOL_MINOR);
-            let ClientMessage::SubmitApproval(req) = env.payload else {
+            let ClientMessage::SubmitApproval(req) = env.payload.message else {
                 return Err("expected ClientMessage::SubmitApproval".into());
             };
             assert_eq!(req.pane_id, Some(PaneId(7)));
@@ -2273,7 +2273,7 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
                 &Envelope::new(env.req_id, reply),
             )
             .await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 
@@ -2307,11 +2307,11 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected SubmitApproval frame for deny test".into());
             };
             assert_eq!(lane, Lane::EventsHooks);
-            let ClientMessage::SubmitApproval(req) = env.payload else {
+            let ClientMessage::SubmitApproval(req) = env.payload.message else {
                 return Err("expected ClientMessage::SubmitApproval for deny test".into());
             };
             assert_eq!(req.risk_level, ApprovalRiskLevel::Critical);
@@ -2327,7 +2327,7 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
                 &Envelope::new(env.req_id, reply),
             )
             .await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 
@@ -2376,11 +2376,11 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+            let Some((lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
                 return Err("expected EmitHookEvent frame".into());
             };
             assert_eq!(lane, Lane::EventsHooks);
-            let ClientMessage::EmitHookEvent(notice) = env.payload else {
+            let ClientMessage::EmitHookEvent(notice) = env.payload.message else {
                 return Err("expected ClientMessage::EmitHookEvent".into());
             };
             assert_eq!(notice.pane_id, PaneId(9));
@@ -2395,7 +2395,7 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
                 &Envelope::new(env.req_id, reply),
             )
             .await?;
-            let _ = read_framed::<_, ClientMessage>(&mut stream).await;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 

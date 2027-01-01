@@ -19,9 +19,9 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PackStatus, PaneId,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
+    ClientMessage, DaemonMessage, Envelope, HookEventCursor, HookEventNotice, HookHistoryQuery,
+    MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -1420,6 +1420,74 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         assert!(ev.detail.contains(&expected_aws_tag));
         assert!(!ev.detail.contains('\u{200B}'));
         assert!(!ev.detail.contains('\u{00AD}'));
+    }
+
+    let all = observer
+        .list_hook_history(HookHistoryQuery::default())
+        .await?
+        .ok_or("expected hook history")?;
+    assert!(!all.truncated && !all.reset);
+    let total = all.events.len();
+    let last_id = all
+        .events
+        .iter()
+        .map(|entry| entry.event.hook_event_id)
+        .max()
+        .ok_or("expected events")?;
+    let cursor = |instance_id, hook_event_id| {
+        Some(HookEventCursor {
+            instance_id,
+            hook_event_id,
+        })
+    };
+    let here = all.instance_id;
+    // (case, query, events, truncated, reset)
+    let cases = [
+        ("row limit", Some(1), false, None, 1, true, false),
+        ("approvals only", None, true, None, total - 2, false, false),
+        (
+            "after an id",
+            None,
+            false,
+            cursor(here, last_id - 1),
+            1,
+            false,
+            false,
+        ),
+        (
+            "after an id that is gone",
+            None,
+            false,
+            cursor(here, last_id + 100),
+            total,
+            false,
+            true,
+        ),
+        (
+            "after an id of another daemon",
+            None,
+            false,
+            cursor(here ^ 1, last_id),
+            total,
+            false,
+            true,
+        ),
+    ];
+    for (case, limit, approvals_only, after, events, truncated, reset) in cases {
+        let query = HookHistoryQuery {
+            limit,
+            approvals_only,
+            after,
+        };
+        let history = observer
+            .list_hook_history(query)
+            .await?
+            .ok_or("expected hook history")?;
+        assert_eq!(
+            (history.events.len(), history.truncated, history.reset),
+            (events, truncated, reset),
+            "case {case}"
+        );
     }
 
     let timeline = observer.list_timeline(None, 50).await?;
