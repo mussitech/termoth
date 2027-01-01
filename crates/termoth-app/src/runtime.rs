@@ -195,6 +195,9 @@ pub enum SpawnPurpose {
     Restart { replacing_pane: PaneId },
 }
 
+/// What the footer and About call a daemon whose version the app cannot read.
+pub const DAEMON_VERSION_UNKNOWN: &str = "Daemon version unknown";
+
 /// How the connected daemon's build compares with this app's.
 ///
 /// Only the package version is compared: two builds sharing one version number look equal.

@@ -1,3 +1,4 @@
+pub mod about;
 pub mod accordion;
 pub mod agent_view;
 pub mod ask_decision;
@@ -139,6 +140,16 @@ pub fn text_tooltip(
 
 /// The button beside a command the person runs by hand; the caller adds the click handler.
 pub fn copy_command_button(theme: &TermothTheme, id: &'static str, copied: bool) -> Stateful<Div> {
+    copy_button(theme, id, copied, "Copy command")
+}
+
+/// A fixed-width copy button that says `Copied` for a moment after use.
+pub(crate) fn copy_button(
+    theme: &TermothTheme,
+    id: &'static str,
+    copied: bool,
+    label: &'static str,
+) -> Stateful<Div> {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
@@ -175,7 +186,7 @@ pub fn copy_command_button(theme: &TermothTheme, id: &'static str, copied: bool)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .child(if copied { "Copied" } else { "Copy command" })
+        .child(if copied { "Copied" } else { label })
 }
 
 /// Shared single-threaded UI callback invoked with no payload from chrome UI elements.

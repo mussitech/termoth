@@ -24,7 +24,8 @@ Termoth builds upon the following open-source projects and typefaces. All respec
 
 ## `Symbols Nerd Font Mono` (`NerdFontsSymbolsOnly`)
 
-- **License:** MIT License — full text in [`assets/fonts/nerd-symbols/LICENSE`](./assets/fonts/nerd-symbols/LICENSE). Redistributed unmodified; incorporates icon glyphs from upstream open-source sets under MIT, Apache-2.0, SIL OFL-1.1, The Unlicense, and Creative Commons Attribution 4.0 International (CC BY 4.0: <https://creativecommons.org/licenses/by/4.0/>).
+- **License:** MIT License — full text in [`assets/fonts/nerd-symbols/LICENSE`](./assets/fonts/nerd-symbols/LICENSE). Redistributed unmodified.
+- **Also includes:** icon glyphs under MIT, Apache-2.0, SIL OFL-1.1, The Unlicense and Creative Commons Attribution 4.0 (creativecommons.org/licenses/by/4.0), among them Microsoft Codicons and Font Awesome Free (CC BY 4.0).
 - **Version:** `v3.5.1` (bundled static TTF: `SymbolsNerdFontMono-Regular.ttf`)
 - **Upstream:** <https://github.com/ryanoasis/nerd-fonts> (upstream license & attribution notices maintained in the Nerd Fonts repository and `assets/fonts/nerd-symbols/LICENSE`)
 - **Upstream Icon-Set Attributions:**
