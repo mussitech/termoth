@@ -2,11 +2,11 @@
 
 mod pack;
 
-use std::error::Error;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
@@ -257,8 +257,35 @@ fn format_sha256_hex(digest: &[u8; 32]) -> String {
     encode_sha256_hex(digest)
 }
 
+/// Failure of any subcommand, printed once on stderr by `main`.
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error(transparent)]
+    Daemon(#[from] DaemonError),
+    #[error(transparent)]
+    Pack(#[from] pack::PackError),
+}
+
+/// Prints a clap usage error, help or version and returns clap's exit code.
+///
+/// Usage errors quote the raw arguments (for example a hostile file name expanded
+/// by a shell glob), so they are sanitized. Help and version are printed by clap.
+fn report_parse_error(err: &clap::Error) -> ExitCode {
+    let is_help = err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    if err.use_stderr() && !is_help {
+        eprint!("{}", sanitize_json_text(&err.render().to_string()));
+    } else if let Err(io_err) = err.print() {
+        eprintln!("termoth: {}", sanitize_terminal_text(&io_err.to_string()));
+        return ExitCode::FAILURE;
+    }
+    u8::try_from(err.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return report_parse_error(&err),
+    };
 
     if matches!(cli.command, TopCommand::Daemon(_)) {
         init_tracing();
@@ -279,7 +306,7 @@ fn main() -> ExitCode {
     };
 
     match runtime.block_on(dispatch(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
@@ -287,9 +314,9 @@ fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
+async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
-        TopCommand::Pack(args) => return pack::run(args),
+        TopCommand::Pack(args) => return Ok(pack::run(args)?),
         TopCommand::Daemon(args) => run_daemon(args).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
         TopCommand::Asks(args) => run_asks(args).await,
@@ -297,7 +324,7 @@ async fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
         TopCommand::Mthop(args) => run_mthop(args).await,
         TopCommand::Timeline(args) => run_timeline(args).await,
     }?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {

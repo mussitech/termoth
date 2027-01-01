@@ -6392,6 +6392,7 @@ dependencies = [
  "termoth-daemon",
  "termoth-protocol",
  "termoth-redact",
+ "thiserror 2.0.28",
  "tokio",
 ]
 

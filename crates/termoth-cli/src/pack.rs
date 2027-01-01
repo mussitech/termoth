@@ -3,13 +3,17 @@
 //! A pack is data: nothing in it is executed, and every string it (or its file
 //! name) contributes is redacted and sanitized before it is printed.
 
-use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use termoth_adapters::{WorkflowPack, default_packs_dir, load_packs_from_dir};
-use termoth_redact::Redactor;
+use termoth_adapters::{
+    AdapterError, WatchFileKind, WorkflowPack, default_packs_dir, load_packs_from_dir,
+    load_workflow_pack_file,
+};
+use termoth_daemon::DaemonError;
+use termoth_redact::{RedactError, Redactor};
 
 use crate::print_json;
 
@@ -27,12 +31,29 @@ pub(crate) struct PackArgs {
 #[derive(Debug, Subcommand)]
 enum PackAction {
     /// List the packs in the user packs directory, then any broken files.
+    ///
+    /// Exits non-zero, after printing everything, when any file is invalid.
     List,
     /// Validate one pack file; exits non-zero when it is invalid.
     Check {
         /// Path to the `.toml` pack file.
         file: PathBuf,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PackError {
+    #[error(transparent)]
+    Redactor(#[from] RedactError),
+    #[error(transparent)]
+    Packs(#[from] AdapterError),
+    #[error(transparent)]
+    Output(#[from] DaemonError),
+    /// Both fields are already redacted and sanitized.
+    #[error("{file}: {reason}")]
+    InvalidFile { file: String, reason: String },
+    #[error("{0} invalid pack file(s)")]
+    InvalidFiles(usize),
 }
 
 #[derive(Serialize)]
@@ -43,6 +64,7 @@ struct ListJson {
 
 #[derive(Serialize)]
 struct PackJson {
+    file: String,
     id: String,
     name: String,
     version: String,
@@ -63,7 +85,22 @@ struct CheckJson {
     ok: bool,
     #[serde(flatten)]
     pack: PackJson,
+    description: String,
+    declared_watch_files: Vec<WatchFileJson>,
     declared_hooks: Vec<HookJson>,
+}
+
+#[derive(Serialize)]
+struct InvalidJson {
+    ok: bool,
+    file: String,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct WatchFileJson {
+    kind: WatchFileKind,
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -74,7 +111,7 @@ struct HookJson {
     timeout_ms: u64,
 }
 
-pub(crate) fn run(args: PackArgs) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(args: PackArgs) -> Result<ExitCode, PackError> {
     let redactor = Redactor::new()?;
     match args.action {
         PackAction::List => list(&redactor, args.json),
@@ -86,9 +123,10 @@ fn clean(redactor: &Redactor, raw: &str) -> String {
     redactor.redact_and_sanitize(raw, true, usize::MAX)
 }
 
-fn summarize(redactor: &Redactor, pack: &WorkflowPack) -> PackJson {
+fn summarize(redactor: &Redactor, file: &str, pack: &WorkflowPack) -> PackJson {
     let caps = pack.agent_caps.unwrap_or_default();
     PackJson {
+        file: clean(redactor, file),
         id: clean(redactor, &pack.pack.id),
         name: clean(redactor, &pack.pack.name),
         version: clean(redactor, &pack.pack.version),
@@ -101,18 +139,32 @@ fn summarize(redactor: &Redactor, pack: &WorkflowPack) -> PackJson {
 
 fn summary_line(pack: &PackJson) -> String {
     format!(
-        "{}\t{}\t{}\thooks={} ({})\twatch_files={}\tcaps={}",
-        pack.id, pack.name, pack.version, pack.hooks, pack.hooks_note, pack.watch_files, pack.caps,
+        "ok\t{}\t{}\t{}\t{}\thooks={} ({})\twatch_files={}\tcaps={}",
+        pack.file,
+        pack.id,
+        pack.name,
+        pack.version,
+        pack.hooks,
+        pack.hooks_note,
+        pack.watch_files,
+        pack.caps,
     )
 }
 
-fn list(redactor: &Redactor, json: bool) -> Result<(), Box<dyn Error>> {
+const fn watch_kind(kind: WatchFileKind) -> &'static str {
+    match kind {
+        WatchFileKind::WorkState => "work_state",
+        WatchFileKind::Decisions => "decisions",
+    }
+}
+
+fn list(redactor: &Redactor, json: bool) -> Result<ExitCode, PackError> {
     let loaded = load_packs_from_dir(&default_packs_dir()?)?;
     let output = ListJson {
         packs: loaded
             .packs
             .iter()
-            .map(|pack| summarize(redactor, pack))
+            .map(|loaded| summarize(redactor, &loaded.file_name, &loaded.pack))
             .collect(),
         errors: loaded
             .errors
@@ -136,20 +188,43 @@ fn list(redactor: &Redactor, json: bool) -> Result<(), Box<dyn Error>> {
             println!("invalid\t{}\t{}", error.file, error.reason);
         }
     }
-    Ok(())
+    if output.errors.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(PackError::InvalidFiles(output.errors.len()))
+    }
 }
 
-fn check(redactor: &Redactor, file: &Path, json: bool) -> Result<(), Box<dyn Error>> {
-    let pack = termoth_adapters::load_workflow_pack_file(file).map_err(|err| {
-        format!(
-            "{}: {}",
-            clean(redactor, &file.to_string_lossy()),
-            clean(redactor, &err.to_string())
-        )
-    })?;
+fn check(redactor: &Redactor, path: &Path, json: bool) -> Result<ExitCode, PackError> {
+    let file = path.to_string_lossy();
+    let pack = match load_workflow_pack_file(path) {
+        Ok(pack) => pack,
+        Err(err) => {
+            let file = clean(redactor, &file);
+            let reason = clean(redactor, &err.to_string());
+            if !json {
+                return Err(PackError::InvalidFile { file, reason });
+            }
+            print_json(&InvalidJson {
+                ok: false,
+                file,
+                reason,
+            })?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let output = CheckJson {
         ok: true,
-        pack: summarize(redactor, &pack),
+        pack: summarize(redactor, &file, &pack),
+        description: clean(redactor, &pack.pack.description),
+        declared_watch_files: pack
+            .watch_files
+            .iter()
+            .map(|watch| WatchFileJson {
+                kind: watch.kind,
+                path: clean(redactor, &watch.path),
+            })
+            .collect(),
         declared_hooks: pack
             .hooks
             .iter()
@@ -165,13 +240,19 @@ fn check(redactor: &Redactor, file: &Path, json: bool) -> Result<(), Box<dyn Err
     if json {
         print_json(&output)?;
     } else {
-        println!("ok\t{}", summary_line(&output.pack));
+        println!("{}", summary_line(&output.pack));
+        if !output.description.is_empty() {
+            println!("ok\tdescription\t{}", output.description);
+        }
+        for watch in &output.declared_watch_files {
+            println!("ok\twatch_file\t{}\t{}", watch_kind(watch.kind), watch.path);
+        }
         for hook in &output.declared_hooks {
             println!(
-                "hook\t{}\t{}\ttimeout_ms={}\t{HOOKS_NOTE}: {}",
+                "ok\thook\t{}\t{}\ttimeout_ms={}\t{HOOKS_NOTE}: {}",
                 hook.name, hook.event, hook.timeout_ms, hook.command,
             );
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

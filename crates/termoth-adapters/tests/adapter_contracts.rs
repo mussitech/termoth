@@ -1549,17 +1549,29 @@ night_limit = 6
     assert!(!hook_dbg.contains("termoth-hook"));
     assert!(!watch_dbg.contains("docs/work-state.md"));
 
-    // One bad file (or symlink) is reported alone and never hides the good packs.
+    // A missing directory holds no packs. One bad file, symlink or reused id is
+    // reported alone and never hides the good packs, which keep filename order.
+    let missing = load_packs_from_dir(&tmp.path().join("no-such-packs"))?;
+    assert!(missing.packs.is_empty() && missing.errors.is_empty());
+    fs::write(
+        packs_dir.join("second.toml"),
+        "[pack]\nid = \"second\"\nname = \"Second\"\nversion = \"1\"\n",
+    )?;
+    fs::copy(&pack_path, packs_dir.join("z-copy.toml"))?;
     fs::write(packs_dir.join("broken.toml"), "[pack")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&pack_path, packs_dir.join("linked.toml"))?;
     let loaded = load_packs_from_dir(&packs_dir)?;
-    assert_eq!(loaded.packs, vec![pack.clone()]);
+    let accepted: Vec<&str> = loaded.packs.iter().map(|p| p.file_name.as_str()).collect();
+    assert_eq!(accepted, ["default-workflow.toml", "second.toml"]);
+    assert_eq!(loaded.packs[0].pack, pack);
+    let duplicate = loaded.errors.last().ok_or("missing duplicate id error")?;
+    assert!(duplicate.reason.ends_with("default-workflow.toml"));
     let rejected: Vec<&str> = loaded.errors.iter().map(|e| e.file_name.as_str()).collect();
     #[cfg(unix)]
-    assert_eq!(rejected, ["broken.toml", "linked.toml"]);
+    assert_eq!(rejected, ["broken.toml", "linked.toml", "z-copy.toml"]);
     #[cfg(not(unix))]
-    assert_eq!(rejected, ["broken.toml"]);
+    assert_eq!(rejected, ["broken.toml", "z-copy.toml"]);
 
     // 4. Reject oversized, malformed, unknown-field, path-traversal, empty-command, and control-byte packs.
     let oversized_pack_path = tmp.path().join("oversized.toml");
