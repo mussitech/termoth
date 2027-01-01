@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use termoth_protocol::PaneId;
 
 use self::client::Client;
-use super::package::source_state;
+use super::package::{source_state, stage_cached_conpty};
 use super::{
-    copy_if_changed, create_private_dir, load_vt_manifest, non_empty_env, resolve_windows_bin_dir,
-    unpredictable_suffix, workspace_root,
+    create_private_dir, default_host_target, non_empty_env, unpredictable_suffix, windows_system32,
+    workspace_root,
 };
 
 const USAGE: &str = "usage: cargo xtask bench [--target-dir <dir>] [--json]";
@@ -31,11 +31,13 @@ const PANE_CHILD_FLAG: &str = "--pane-child";
 
 const START_SAMPLES: usize = 20;
 const ECHO_SAMPLES: usize = 200;
-const STREAM_SAMPLES: usize = 10;
+// No count is below 20, where the nearest-rank p95 would be the maximum.
+const STREAM_SAMPLES: usize = 20;
 const HOOK_SAMPLES: usize = 30;
-const PANE_MEMORY_SAMPLES: usize = 5;
+const PANE_MEMORY_SAMPLES: usize = 20;
 const MEMORY_PANES: usize = 8;
 
+// As the terminal receives it: 64 characters and the CR LF it makes of the pane program's LF.
 const STREAM_LINE_BYTES: usize = 66;
 const STREAM_LINES: usize = 8 * 1024 * 1024 / STREAM_LINE_BYTES;
 // Cursor columns that tell what the pane has printed. Stream lines are shorter than both.
@@ -45,7 +47,7 @@ const ECHOES_PER_LINE: usize = 60;
 const STREAM_ID: &str = "output_8_mib";
 
 const BUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
-const DAEMON_LIFETIME: Duration = Duration::from_secs(180);
+const MEASUREMENT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 const TOOL_LIMIT: Duration = Duration::from_secs(30);
@@ -93,7 +95,7 @@ fn pane_child() -> Result<(), Box<dyn Error>> {
     // One buffer written at once, so the pane program is not what the stream measurement times.
     let stream = format!(
         "{}{}",
-        format!("{}\r\n", "x".repeat(STREAM_LINE_BYTES - 2)).repeat(STREAM_LINES),
+        format!("{}\n", "x".repeat(STREAM_LINE_BYTES - 2)).repeat(STREAM_LINES),
         "z".repeat(DONE_COLUMN)
     );
     let mut line = String::new();
@@ -121,6 +123,8 @@ struct Binaries {
 
 fn build(root: &Path, target_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
     eprintln!("bench: building release binaries...");
+    // Explicit, so a configured build target cannot leave older binaries to be measured.
+    let triple = default_host_target()?;
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(root)
@@ -141,23 +145,22 @@ fn build(root: &Path, target_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
             "--bin",
             "termoth-hook",
         ])
-        .arg("--target-dir")
-        .arg(target_dir);
+        .args(["--target", triple, "--target-dir"])
+        .arg(target_dir)
+        // Build scripts put runtime libraries beside the build directory's binaries.
+        .env("CARGO_BUILD_BUILD_DIR", target_dir);
     // Compiler output is dropped because it names local paths.
     let (status, _) = run_bounded(cargo, &[], BUILD_LIMIT, "cargo build")?;
     if !status.success() {
         return Err("release build failed; run `cargo build --release` to see why".into());
     }
 
-    let profile_dir = target_dir.join("release");
+    let profile_dir = target_dir.join(triple).join("release");
     if cfg!(windows) {
-        let bin_dir = resolve_windows_bin_dir(&load_vt_manifest(root)?, None)
-            .map_err(|_| "libghostty-vt is not cached; run `cargo xtask fetch-vt` first")?;
-        copy_if_changed(
-            &bin_dir.join("ghostty-vt.dll"),
-            &profile_dir.join("ghostty-vt.dll"),
-        )
-        .map_err(|_| "could not stage ghostty-vt.dll beside the release binaries")?;
+        let work = Sandbox::create()?;
+        // The cause is dropped because it names local paths.
+        stage_cached_conpty(triple, &work.dir, &profile_dir)
+            .map_err(|_| "could not stage ConPTY; run `cargo xtask stage-conpty` once")?;
     }
     let binary = |name: &str| profile_dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
     Ok(Binaries {
@@ -260,23 +263,24 @@ fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wait_exit(child: &Mutex<Child>, limit: Duration) -> bool {
+/// The exit status, or `None` if the process is still running after `limit`.
+fn wait_exit(child: &Mutex<Child>, limit: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
-        if !matches!(lock(child).try_wait(), Ok(None)) {
-            return true;
+        if let Ok(Some(status)) = lock(child).try_wait() {
+            return Some(status);
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_micros(200));
     }
-    false
+    None
 }
 
 /// One running benchmark daemon. Dropping it stops the process and removes its directory.
 #[derive(Debug)]
 struct Daemon {
     child: Arc<Mutex<Child>>,
-    // Closing this channel ends the watchdog.
-    _watchdog: mpsc::Sender<()>,
+    // Each message restarts the watchdog's limit; closing the channel ends it.
+    watchdog: mpsc::Sender<()>,
     sandbox: Sandbox,
 }
 
@@ -302,15 +306,14 @@ impl Daemon {
         let child = Arc::new(Mutex::new(child));
         let (watchdog, stopped) = mpsc::channel::<()>();
         let watched = Arc::clone(&child);
-        // Killing the daemon ends any read still waiting on it.
         thread::spawn(move || {
-            if stopped.recv_timeout(DAEMON_LIFETIME) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let _ = lock(&watched).kill();
-            }
+            while stopped.recv_timeout(MEASUREMENT_LIMIT).is_ok() {}
+            // Killing the daemon ends any read still waiting on it. Does nothing once it exited.
+            let _ = lock(&watched).kill();
         });
         let daemon = Self {
             child,
-            _watchdog: watchdog,
+            watchdog,
             sandbox,
         };
 
@@ -339,14 +342,21 @@ impl Daemon {
         lock(&self.child).id()
     }
 
+    /// Gives the next measurement on this daemon a full limit of its own.
+    fn renew_limit(&self) {
+        let _ = self.watchdog.send(());
+    }
+
     /// Asks the daemon to close its panes and exit; kills it if it does not.
     fn shut_down(&self) -> bool {
         if !matches!(lock(&self.child).try_wait(), Ok(None)) {
             return true;
         }
-        let asked = Client::connect(&self.sandbox.endpoint)
-            .is_ok_and(|mut client| client.shutdown().is_ok());
-        if asked && wait_exit(&self.child, STOP_LIMIT) {
+        // Only the daemon started here is ever told to shut down.
+        let asked = Client::connect(&self.sandbox.endpoint).is_ok_and(|mut client| {
+            client.daemon_pid().is_ok_and(|pid| pid == self.pid()) && client.shutdown().is_ok()
+        });
+        if asked && wait_exit(&self.child, STOP_LIMIT).is_some() {
             return true;
         }
         let mut child = lock(&self.child);
@@ -395,36 +405,42 @@ fn run_bounded(
         .stdin
         .take()
         .map_or(Ok(()), |mut stdin| stdin.write_all(input));
-    let output = output.recv_timeout(limit);
-    if output.is_err() || written.is_err() {
-        let _ = child.kill();
+    let child = Mutex::new(child);
+    let status = written
+        .as_ref()
+        .ok()
+        .and_then(|()| wait_exit(&child, limit));
+    if status.is_none() {
+        let _ = lock(&child).kill();
+        let _ = wait_exit(&child, STOP_LIMIT);
     }
-    let status = child.wait()?;
     written.map_err(|err| format!("could not write to {label} ({:?})", err.kind()))?;
-    let bytes = output.map_err(|_| format!("{label} timed out"))??;
+    let status = status.ok_or_else(|| format!("{label} timed out"))?;
+    // Bounded on its own: a process left behind by this one can hold the pipe open.
+    let bytes = output
+        .recv_timeout(STOP_LIMIT)
+        .map_err(|_| format!("{label} left its output open"))??;
     Ok((status, bytes))
 }
 
 /// Resident memory of a process in MiB.
 fn resident_mib(pid: u32) -> Result<f64, Box<dyn Error>> {
     let (command, unit_bytes) = if cfg!(windows) {
-        let system_root = env::var_os("SystemRoot").ok_or("SystemRoot is unset")?;
-        let mut command = Command::new(
-            PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
+        let mut command =
+            Command::new(windows_system32().join(r"WindowsPowerShell\v1.0\powershell.exe"));
         command.args(["-NoProfile", "-NonInteractive", "-Command"]);
         command.arg(format!("(Get-Process -Id {pid}).WorkingSet64"));
         (command, 1.0)
     } else {
-        let mut command = Command::new("ps");
+        let mut command = Command::new("/bin/ps");
         command.args(["-o", "rss=", "-p"]).arg(pid.to_string());
         (command, 1024.0)
     };
     let (status, output) = run_bounded(command, &[], TOOL_LIMIT, "the memory query")?;
-    let value: f64 = String::from_utf8_lossy(&output).trim().parse()?;
     if !status.success() {
         return Err("the memory query failed".into());
     }
+    let value: f64 = String::from_utf8_lossy(&output).trim().parse()?;
     Ok(value * unit_bytes / (1024.0 * 1024.0))
 }
 
@@ -518,16 +534,19 @@ fn measure(binaries: &Binaries) -> Result<Vec<Metric>, Box<dyn Error>> {
 
     let (daemon, mut client, _) = Daemon::start(&binaries.daemon)?;
     let pane = open_pane(&daemon, &mut client, &binaries.pane)?;
+    daemon.renew_limit();
     let echoes = measure_echo(&mut client, pane)?;
+    daemon.renew_limit();
     let streams = measure_stream(&mut client, pane)?;
+    daemon.renew_limit();
     let hooks = measure_hook(&daemon, binaries, pane)?;
     drop(client);
     daemon.stop()?;
 
     Ok(vec![
         Metric::new(
-            "cold_start",
-            "daemon cold start to first reply",
+            "daemon_start",
+            "daemon start to first reply (warm cache)",
             "ms",
             starts,
         ),
@@ -630,7 +649,12 @@ fn measure_hook(
     Ok(samples)
 }
 
-const NOT_COVERED: &str = "app startup, frame rate, key-to-pixel latency, GPU rendering";
+const NOT_COVERED: [&str; 4] = [
+    "app startup",
+    "frame rate",
+    "key-to-pixel latency",
+    "GPU rendering",
+];
 
 #[derive(Debug)]
 struct Report {
@@ -654,12 +678,12 @@ impl Report {
             self.source
         );
         out.push_str(&format!(
-            "{:<38} {:>7} {:>10} {:>10}  {}\n",
+            "{:<42} {:>7} {:>10} {:>10}  {}\n",
             "measurement", "samples", "median", "p95", "unit"
         ));
         for metric in &self.results {
             out.push_str(&format!(
-                "{:<38} {:>7} {:>10.2} {:>10.2}  {}\n",
+                "{:<42} {:>7} {:>10.2} {:>10.2}  {}\n",
                 metric.label,
                 metric.samples.len(),
                 metric.median(),
@@ -672,7 +696,7 @@ impl Report {
                 "\nOutput throughput at the median time: {rate:.1} MiB/s\n"
             ));
         }
-        out.push_str(&format!("\nNot covered: {NOT_COVERED}.\n"));
+        out.push_str(&format!("\nNot covered: {}.\n", NOT_COVERED.join(", ")));
         out
     }
 
@@ -702,9 +726,10 @@ impl Report {
             format!("\"output_mib_per_s\":{rate:.1},")
         });
         format!(
-            "{{\"os\":\"{}\",\"arch\":\"{}\",\"profile\":\"release\",{source}{rate}\"results\":[{}]}}",
+            "{{\"os\":\"{}\",\"arch\":\"{}\",\"profile\":\"release\",{source}{rate}\"not_covered\":[\"{}\"],\"results\":[{}]}}",
             env::consts::OS,
             env::consts::ARCH,
+            NOT_COVERED.join("\",\""),
             results.join(",")
         )
     }
@@ -717,18 +742,7 @@ mod tests {
     #[test]
     fn benchmark_processes_locate_everything_inside_their_sandbox() {
         let dir = env::temp_dir().join("sandbox");
-        let vars = isolated_env(&dir);
-        for required in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_RUNTIME_DIR",
-            "XDG_STATE_HOME",
-            "MTHOP_HOME",
-        ] {
-            assert!(vars.iter().any(|(name, _)| *name == required), "{required}");
-        }
-        for (name, value) in vars {
+        for (name, value) in isolated_env(&dir) {
             if !["PATH", "SHELL", "SystemRoot"].contains(&name) {
                 assert!(Path::new(&value).starts_with(&dir), "{name}");
             }

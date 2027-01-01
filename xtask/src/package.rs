@@ -484,9 +484,36 @@ fn stage_windows(
         .conpty
         .as_ref()
         .ok_or("no verified ConPTY package for this target")?;
+    copy_conpty(cached, package.triple, work, top)?;
+
+    stage_repo_file(
+        &package.root,
+        &["assets", "icons", "termoth.ico"],
+        top,
+        &["termoth.ico"],
+        0o644,
+    )
+}
+
+/// Puts the ConPTY files a package ships into `dst`, from the verified cache. `work` is an empty
+/// scratch directory.
+pub(super) fn stage_cached_conpty(
+    triple: &str,
+    work: &Path,
+    dst: &Path,
+) -> Result<(), Box<dyn Error>> {
+    copy_conpty(&cached_conpty()?, triple, work, dst)
+}
+
+fn copy_conpty(
+    cached: &CachedArchive,
+    triple: &str,
+    work: &Path,
+    dst: &Path,
+) -> Result<(), Box<dyn Error>> {
     let extracted = work.join("conpty");
     extract_cached(cached, "zip", SymlinkPolicy::ForbidAll, &extracted)?;
-    let arch = match package.triple.starts_with("aarch64") {
+    let arch = match triple.starts_with("aarch64") {
         true => "arm64",
         false => "x64",
     };
@@ -497,16 +524,9 @@ fn stage_windows(
     ] {
         let src = verify_regular_file_under(&extracted, parts)?;
         let file = parts.last().copied().unwrap_or_default();
-        copy_regular_verified(&src, &top.join(file), 0o755)?;
+        copy_regular_verified(&src, &dst.join(file), 0o755)?;
     }
-
-    stage_repo_file(
-        &package.root,
-        &["assets", "icons", "termoth.ico"],
-        top,
-        &["termoth.ico"],
-        0o644,
-    )
+    Ok(())
 }
 
 /// `libghostty-vt` is linked statically on Linux, so no private shared library is shipped.
