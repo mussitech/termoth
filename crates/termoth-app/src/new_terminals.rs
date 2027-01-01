@@ -1,11 +1,30 @@
 //! The shell and folder of new terminals: what is saved, and which shells may be chosen.
 
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
+
 use gpui::SharedString;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use termoth_pty::{default_shell, listed_shells};
 
 const SYSTEM_SHELL: &str = "system";
 const MAX_SHELL_CHARS: usize = 1024;
+/// How long a look at the machine may hold the window before a new terminal goes on without it.
+const LOOK_LIMIT: Duration = Duration::from_millis(200);
+
+/// `find` on a thread of its own, `None` when it has not answered within [`LOOK_LIMIT`]: a stalled
+/// network folder then costs that thread, not the window.
+pub fn look<T: Send + 'static>(find: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (answer, answered) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("termoth-new-terminal".to_owned())
+        .spawn(move || {
+            // Nobody listens any more after the limit.
+            let _ = answer.send(find());
+        })
+        .ok()?;
+    answered.recv_timeout(LOOK_LIMIT).ok()
+}
 
 /// The chosen shell: saved as `system`, or as the path of a listed one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +81,7 @@ pub struct ShellOption {
     pub also: Vec<String>,
 }
 
-/// The shells on this machine now. Looks at files only.
+/// The shells on this machine now. Looks at files only, so keep it off the UI thread.
 #[must_use]
 pub fn shell_options() -> Vec<ShellOption> {
     listed_shells()

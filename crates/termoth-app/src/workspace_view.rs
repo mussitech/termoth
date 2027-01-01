@@ -246,6 +246,8 @@ struct PaneEntry {
     cwd: Option<String>,
     last_exit_code: Option<i32>,
     last_applied_seq: Option<u64>,
+    /// Whether a live update ever moved `cwd`.
+    told_cwd: bool,
 }
 
 impl fmt::Debug for PaneEntry {
@@ -741,6 +743,8 @@ impl WorkspaceView {
         });
         // With its window closed the view is gone before the app quits.
         cx.on_release(|this, _| this.save_before_quit()).detach();
+        // Looked for at once, so that Settings rarely opens without the shells.
+        cx.defer_in(window, |this, _, cx| this.find_shells(cx));
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -4986,7 +4990,7 @@ impl WorkspaceView {
 
         if summary_by_id.is_empty() {
             if self.workspace.projects().is_empty() {
-                let cwd = self.new_terminal_cwd(self.default_cwd.clone(), None);
+                let cwd = self.new_terminal_cwd(self.default_cwd.clone(), None, None);
                 self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
             }
             return;
@@ -5117,6 +5121,7 @@ impl WorkspaceView {
                     });
                 Some(slot.insert(PaneEntry {
                     canvas,
+                    told_cwd: false,
                     _canvas_sub: canvas_sub,
                     status: PaneStatus::Idle,
                     title: None,
@@ -5334,6 +5339,7 @@ impl WorkspaceView {
                 entry.title = update.title;
             }
             if update.cwd.is_some() {
+                entry.told_cwd |= entry.cwd.is_some() && entry.cwd != update.cwd;
                 entry.cwd = update.cwd;
             }
             if last_exit_code.is_some() {
@@ -5504,7 +5510,8 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let project = self.workspace.active_project_id();
-        let cwd = self.new_terminal_cwd(self.active_cwd(), project);
+        let from = self.workspace.active_pane();
+        let cwd = self.new_terminal_cwd(self.active_cwd(), from, project);
         if let Some(project_id) = project {
             self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
         } else {
@@ -5520,7 +5527,9 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let _ = self.workspace.set_project_collapsed(project_id, false);
-        let cwd = if self.workspace.active_project_id() == Some(project_id) {
+        let active = self.workspace.active_project_id() == Some(project_id);
+        let from = self.workspace.active_pane().filter(|_| active);
+        let cwd = if active {
             self.active_cwd()
         } else {
             let project_root = self
@@ -5536,7 +5545,7 @@ impl WorkspaceView {
                 &self.default_cwd,
             )
         };
-        let cwd = self.new_terminal_cwd(cwd, Some(project_id));
+        let cwd = self.new_terminal_cwd(cwd, from, Some(project_id));
         self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
@@ -5763,7 +5772,8 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         // A new workspace has no folder of its own yet.
-        let cwd = self.new_terminal_cwd(self.active_cwd(), None);
+        let from = self.workspace.active_pane();
+        let cwd = self.new_terminal_cwd(self.active_cwd(), from, None);
         let base_name = default_workspace_name(&cwd, self.home_dir.as_deref());
         let name = if self
             .workspace

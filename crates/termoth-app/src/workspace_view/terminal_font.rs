@@ -127,7 +127,7 @@ impl WorkspaceView {
         }
         start_font_search(cx);
         self.terminal_font.reveal_selected(cx);
-        self.open_new_terminal_rows();
+        self.open_new_terminal_rows(cx);
     }
 
     fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {
