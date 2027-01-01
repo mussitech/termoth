@@ -8,8 +8,8 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::sidebar::{
-    COLOR_DOT_PAINT, COLOR_DOT_SIZE, RAIL_GAP, RAIL_WIDTH, sidebar_section_width,
-    sidebar_tab_row_width, workspace_edge,
+    COLOR_DOT_PAINT, COLOR_DOT_SIZE, RAIL_GAP, RAIL_WIDTH, TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT,
+    sidebar_section_width, sidebar_tab_row_width, workspace_edge,
 };
 use crate::chrome::{
     caption_font, chrome_glyph_ink, mono_metric_font, quiet_session_badge_with_status,
@@ -422,7 +422,8 @@ impl Render for DragPreviewView {
                 let mut row = div()
                     .w(sidebar_tab_row_width(&theme))
                     .h(px(46.0))
-                    .px(px(7.0))
+                    .pl(px(TAB_ROW_PAD_LEFT))
+                    .pr(px(TAB_ROW_PAD_RIGHT))
                     .flex()
                     .flex_row()
                     .items_center()

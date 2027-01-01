@@ -84,6 +84,12 @@ const ACTIVE_TINT: f32 = 0.23;
 const TINTED_MUTED_LIFT: f32 = 0.55;
 const ACTIVE_MUTED_LIFT: f32 = 0.75;
 
+// A quiet badge disc closer than this to its row gets a second lift toward `papel`.
+const BADGE_DISC_MIN_CONTRAST: f32 = 1.2;
+const BADGE_DISC_LIFT: f32 = 0.10;
+// Floor for the badge glyph against its disc.
+const BADGE_GLYPH_MIN_CONTRAST: f32 = 3.0;
+
 /// Background of a whole workspace section, header and tabs; the neutral color keeps the
 /// sidebar surface.
 #[must_use]
@@ -236,6 +242,23 @@ pub fn blend_hsla(base: Hsla, overlay: Hsla, alpha: f32) -> Hsla {
         b: b.b * inv + o.b * t,
         a: 1.0,
     })
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let linear = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let c = Rgba::from(color);
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// Sanitized git summary safe for direct rendering inside sidebar and footer chrome.
@@ -1070,7 +1093,12 @@ pub fn session_badge_with_status(
         kind,
         ring_bg,
         size_px,
-        (colors.circle_bg, border, theme.cursor_color(cursor_state)),
+        (
+            colors.circle_bg,
+            border,
+            theme.cursor_color(cursor_state),
+            colors.fg,
+        ),
     )
 }
 
@@ -1083,9 +1111,18 @@ pub fn quiet_session_badge_with_status(
     ring_bg: Hsla,
     size_px: f32,
 ) -> Div {
-    // Composited on the row and lifted toward `papel`, so the disc stays visible on every tint.
-    let tinted = blend_hsla(ring_bg, kind.colors().circle_bg, 0.6);
-    let fill = blend_hsla(tinted, theme.colors.papel, 0.10);
+    // Composited on the row and lifted toward `papel`. On the brighter rows that lands on the
+    // row's own tone, so the disc takes a second step and a dim glyph is lifted with it.
+    let colors = kind.colors();
+    let lift = |base| blend_hsla(base, theme.colors.papel, BADGE_DISC_LIFT);
+    let mut fill = lift(blend_hsla(ring_bg, colors.circle_bg, 0.6));
+    if contrast_ratio(fill, ring_bg) < BADGE_DISC_MIN_CONTRAST {
+        fill = lift(fill);
+    }
+    let mut fg = colors.fg;
+    if contrast_ratio(fg, fill) < BADGE_GLYPH_MIN_CONTRAST {
+        fg = blend_hsla(fg, theme.colors.papel, 0.35);
+    }
     let dot = match cursor_state {
         CursorState::Idle => idle_mark(theme, ring_bg),
         state => theme.cursor_color(state),
@@ -1095,7 +1132,7 @@ pub fn quiet_session_badge_with_status(
         kind,
         ring_bg,
         size_px,
-        (fill, gpui::transparent_black(), dot),
+        (fill, gpui::transparent_black(), dot, fg),
     )
 }
 
@@ -1104,9 +1141,8 @@ fn session_badge(
     kind: SessionBadgeKind,
     ring_bg: Hsla,
     size_px: f32,
-    (fill, border, dot): (Hsla, Hsla, Hsla),
+    (fill, border, dot, fg): (Hsla, Hsla, Hsla, Hsla),
 ) -> Div {
-    let colors = kind.colors();
     let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
         (size_px * 0.38).max(7.5)
     } else {
@@ -1138,7 +1174,7 @@ fn session_badge(
                 .font(mono_font(FontWeight::SEMIBOLD))
                 .text_size(px(glyph_size))
                 .line_height(px(glyph_size + 1.0))
-                .text_color(colors.fg)
+                .text_color(fg)
                 .child(kind.glyph()),
         )
         .child(

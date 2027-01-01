@@ -284,6 +284,12 @@ const ACTION_INSET: f32 = HEADER_PAD_RIGHT + ACTION_SIZE / 2.0 - ADD_GLYPH_ARM;
 const SECTION_BORDER_WIDTH: f32 = 1.0;
 pub(crate) const RAIL_WIDTH: f32 = 3.0;
 pub(crate) const RAIL_GAP: f32 = 3.0;
+/// Padding right of and below the tab rows which, with the section border, leaves them the same
+/// `RAIL_GAP` they keep from the rail.
+pub(crate) const ROW_INSET: f32 = RAIL_GAP - SECTION_BORDER_WIDTH;
+/// Horizontal padding of a tab row. The right side gives back the inset, so content stays put.
+pub(crate) const TAB_ROW_PAD_LEFT: f32 = 7.0;
+pub(crate) const TAB_ROW_PAD_RIGHT: f32 = TAB_ROW_PAD_LEFT - ROW_INSET;
 /// A workspace rail drawn as the left edge of its block: a left border sharing the block's
 /// radius, so it follows the bottom corner exactly. The caller places it on the block's outer
 /// left and bottom edges, at least two radii tall.
@@ -311,7 +317,8 @@ pub fn sidebar_section_width(theme: &TermothTheme) -> Pixels {
 /// Laid-out width of a tab row, shared with its drag preview.
 #[must_use]
 pub fn sidebar_tab_row_width(theme: &TermothTheme) -> Pixels {
-    sidebar_section_width(theme) - px(SECTION_BORDER_WIDTH * 2.0 + RAIL_WIDTH + RAIL_GAP)
+    sidebar_section_width(theme)
+        - px(SECTION_BORDER_WIDTH * 2.0 + RAIL_WIDTH + RAIL_GAP + ROW_INSET)
 }
 
 /// Laid-out height of a section's tab list, including split sub-pane rows.
@@ -1010,7 +1017,7 @@ pub fn render_sidebar(
         // corner while the accordion moves.
         let rail_top = SECTION_HEADER_HEIGHT + body_height;
         let tabs_height = tab_list_height(&project.tabs);
-        body_height += tabs_height;
+        body_height += tabs_height + ROW_INSET;
 
         if project.tabs.is_empty() {
             let on_new_tab_empty = Rc::clone(&actions.on_new_tab_in_project);
@@ -1022,7 +1029,8 @@ pub fn render_sidebar(
                 )))
                 .w_full()
                 .h(px(EMPTY_ROW_HEIGHT))
-                .px(px(8.0))
+                .pl(px(8.0))
+                .pr(px(8.0 - ROW_INSET))
                 .flex()
                 .items_center()
                 .rounded(px(6.0))
@@ -1101,7 +1109,8 @@ pub fn render_sidebar(
                 .w_full()
                 .h(px(TAB_ROW_HEIGHT))
                 .flex_shrink_0()
-                .px(px(7.0))
+                .pl(px(TAB_ROW_PAD_LEFT))
+                .pr(px(TAB_ROW_PAD_RIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1500,7 +1509,7 @@ pub fn render_sidebar(
                         .h(px(PANE_ROW_HEIGHT))
                         .flex_shrink_0()
                         .pl(px(19.0))
-                        .pr(px(6.0))
+                        .pr(px(6.0 - ROW_INSET))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1573,6 +1582,8 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .gap(px(RAIL_GAP))
+                .pr(px(ROW_INSET))
+                .pb(px(ROW_INSET))
                 .child(div().w(px(RAIL_WIDTH)).flex_shrink_0())
                 .child(tabs_col),
         );
@@ -1595,7 +1606,7 @@ pub fn render_sidebar(
                 .child(
                     workspace_edge(theme, project.color)
                         .bottom_0()
-                        .h(px(tabs_height + SECTION_BORDER_WIDTH)),
+                        .h(px(tabs_height + RAIL_GAP)),
                 ),
         );
         project_list = project_list.child(section.child(section_content));
