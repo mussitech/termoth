@@ -15,9 +15,10 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
-    MAX_TIMELINE_EVENTS, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, HookEventSummary, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -57,6 +58,10 @@ use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
 use crate::chrome::footer::{
     DaemonConnectionState, FooterActions, FooterModel, FooterState, FooterTelemetry,
     format_footer_cwd, render_footer,
+};
+use crate::chrome::hook_inspector::{
+    Filters, HOOK_INSPECTOR_KEY, HistoryStatus, HookInspectorActions, HookInspectorModel,
+    HookInspectorState, InspectorFocus, SelectionMove, render_hook_inspector,
 };
 use crate::chrome::monitor_modal::{
     MonitorModalActions, MonitorModalModel, MonitorModalPaneRow, render_monitor_modal,
@@ -353,6 +358,7 @@ pub struct WorkspaceView {
     /// A connection must not write the layout, so its automatic first terminal is not saved.
     hold_spawn_save: bool,
     control_plane: ControlPlaneState,
+    hook_inspector: HookInspectorState,
     asks_hub_generation: u64,
     asks_hub_deny_reason_editing: Option<String>,
     asks_hub_scroll_handle: ScrollHandle,
@@ -640,6 +646,7 @@ impl WorkspaceView {
             layout_daemon: persisted_ui.daemon_stamp(),
             hold_spawn_save: false,
             control_plane: ControlPlaneState::default(),
+            hook_inspector: HookInspectorState::default(),
             asks_hub_generation: 0,
             asks_hub_deny_reason_editing: None,
             asks_hub_scroll_handle: ScrollHandle::default(),
@@ -919,6 +926,7 @@ impl WorkspaceView {
             || self.monitor_modal_open
             || self.control_plane.asks_hub.open
             || self.control_plane.settings_open
+            || self.control_plane.inspector_open
             || self.daemon_restart_dialog.is_some()
     }
 
@@ -967,6 +975,7 @@ impl WorkspaceView {
             self.hook_cmd_copied = false;
             self._hook_copy_reset_task = None;
         }
+        self.release_hook_inspector();
         self.sync_control_plane_active();
     }
 
@@ -2253,10 +2262,11 @@ impl WorkspaceView {
         );
     }
 
-    fn jump_to_ask_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump_to_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.contains_pane(pane_id) {
             return;
         }
+        self.release_hook_inspector();
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
@@ -2282,6 +2292,212 @@ impl WorkspaceView {
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
+    }
+
+    fn open_hook_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient_overlays(cx);
+        self.control_plane.inspector_open = true;
+        self.hook_inspector
+            .reset(!cx.global::<TermothTheme>().source.reduced_motion);
+        self.refresh_hook_inspector_rows();
+        self.sync_control_plane_active();
+        // shortcut: refetches the whole history on every poll while the panel is open;
+        // page it once the protocol can list events after an id.
+        self.daemon
+            .list_hook_events(Some(u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)));
+        self.sync_focus(window, cx);
+    }
+
+    /// Closes the panel and returns the history poll to its small page.
+    fn release_hook_inspector(&mut self) {
+        if !self.control_plane.inspector_open {
+            return;
+        }
+        self.control_plane.inspector_open = false;
+        self.daemon
+            .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+    }
+
+    fn close_hook_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_hook_inspector();
+        self.sync_control_plane_active();
+        self.sync_focus(window, cx);
+    }
+
+    /// Titles of the open panes that the loaded hook events name.
+    fn hook_pane_labels(&self) -> HashMap<PaneId, SharedString> {
+        let named: HashSet<PaneId> = self
+            .control_plane
+            .hook_events
+            .iter()
+            .filter_map(|event| event.pane_id)
+            .collect();
+        named
+            .into_iter()
+            .filter(|pane_id| self.workspace.contains_pane(*pane_id))
+            .map(|pane_id| {
+                (
+                    pane_id,
+                    SharedString::from(self.pane_display_title(pane_id)),
+                )
+            })
+            .collect()
+    }
+
+    fn refresh_hook_inspector_rows(&mut self) {
+        if self.control_plane.inspector_open {
+            let labels = self.hook_pane_labels();
+            self.hook_inspector
+                .set_events(&self.control_plane.hook_events, &labels);
+        }
+    }
+
+    fn apply_hook_inspector_filters(&mut self) {
+        let labels = self.hook_pane_labels();
+        self.hook_inspector.apply_filters(&labels);
+    }
+
+    fn clear_hook_inspector_filters(&mut self) {
+        self.hook_inspector.filters = Filters::default();
+        self.apply_hook_inspector_filters();
+    }
+
+    /// The inspector captures every key while it is open.
+    fn handle_hook_inspector_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = &ks.modifiers;
+        let key = ks.key.as_str();
+        let focus = self.hook_inspector.focus;
+        let command = mods.platform || mods.control;
+        match key {
+            "escape" => self.close_hook_inspector(window, cx),
+            _ if is_hook_inspector_shortcut(mods, key) => self.close_hook_inspector(window, cx),
+            "tab" => self.hook_inspector.focus_step(!mods.shift),
+            "up" => self.hook_inspector.move_selection(SelectionMove::Up(1)),
+            "down" => self.hook_inspector.move_selection(SelectionMove::Down(1)),
+            // A step of zero is one page.
+            "pageup" => self.hook_inspector.move_selection(SelectionMove::Up(0)),
+            "pagedown" => self.hook_inspector.move_selection(SelectionMove::Down(0)),
+            "home" => self.hook_inspector.move_selection(SelectionMove::First),
+            "end" => self.hook_inspector.move_selection(SelectionMove::Last),
+            "enter" if event.is_held => {}
+            "enter" if command => {
+                if let Some(pane_id) = self.hook_inspector.selected_row().and_then(|r| r.pane_id) {
+                    self.jump_to_pane(pane_id, window, cx);
+                }
+            }
+            "enter" | "space" | "right" if focus.is_chip() => {
+                self.hook_inspector.cycle_focused(true);
+                self.apply_hook_inspector_filters();
+            }
+            "left" if focus.is_chip() => {
+                self.hook_inspector.cycle_focused(false);
+                self.apply_hook_inspector_filters();
+            }
+            "enter" if self.hook_inspector.has_no_match() => self.clear_hook_inspector_filters(),
+            "enter" => self.hook_inspector.toggle_selected_detail(),
+            "backspace" | "delete" => {
+                if command {
+                    self.hook_inspector.filters.text.clear();
+                } else {
+                    self.hook_inspector.pop_char();
+                }
+                self.apply_hook_inspector_filters();
+            }
+            _ if is_text_paste_shortcut(mods, key) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.hook_inspector.push_text(&text);
+                    self.apply_hook_inspector_filters();
+                }
+            }
+            _ => {
+                let typed = ks.key_char.as_deref().filter(|text| {
+                    !command && !mods.alt && !text.chars().all(is_disallowed_ui_char)
+                });
+                if let Some(text) = typed {
+                    self.hook_inspector.push_text(text);
+                    self.apply_hook_inspector_filters();
+                }
+            }
+        }
+        if !ks.is_modifier_key() {
+            cx.stop_propagation();
+        }
+        cx.notify();
+    }
+
+    fn build_hook_inspector_actions(&self, view: WeakEntity<Self>) -> HookInspectorActions {
+        HookInspectorActions {
+            on_dismiss: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.close_hook_inspector(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_focus: {
+                let view = view.clone();
+                Rc::new(move |focus, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.hook_inspector.focus = focus;
+                        cx.notify();
+                    });
+                })
+            },
+            on_cycle: {
+                let view = view.clone();
+                Rc::new(move |focus, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.hook_inspector.focus = focus;
+                        this.hook_inspector.cycle_focused(true);
+                        this.apply_hook_inspector_filters();
+                        cx.notify();
+                    });
+                })
+            },
+            on_sort: {
+                let view = view.clone();
+                Rc::new(move |sort, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.hook_inspector.sort = sort;
+                        this.apply_hook_inspector_filters();
+                        cx.notify();
+                    });
+                })
+            },
+            on_clear_filters: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.clear_hook_inspector_filters();
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_row: {
+                let view = view.clone();
+                Rc::new(move |id, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.hook_inspector.focus = InspectorFocus::List;
+                        this.hook_inspector.toggle_detail(id);
+                        cx.notify();
+                    });
+                })
+            },
+            on_go_to_pane: Rc::new(move |pane_id, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.jump_to_pane(pane_id, window, cx);
+                    cx.notify();
+                });
+            }),
+        }
     }
 
     fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
@@ -2389,6 +2605,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.expanded_timeline_events.clear();
         self.control_plane.on_disconnected();
+        self.refresh_hook_inspector_rows();
         self.sync_all_pane_attention(cx);
         self.reset_connection_tracking(cx);
         self.daemon.restart_daemon();
@@ -2548,6 +2765,7 @@ impl WorkspaceView {
                     || self.monitor_modal_open
                     || self.control_plane.asks_hub.open
                     || self.control_plane.settings_open
+                    || self.control_plane.inspector_open
                     || self.context_menu.is_some()
                     || self.daemon_restart_dialog.is_some()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
@@ -2623,6 +2841,7 @@ impl WorkspaceView {
                 self.agent_view_expanded_ask_id = None;
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
+                self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 let changed = !same_daemon(self.layout_daemon, daemon, restarted);
@@ -2712,6 +2931,7 @@ impl WorkspaceView {
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
                     self.control_plane.on_disconnected();
+                    self.refresh_hook_inspector_rows();
                 }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -2733,6 +2953,7 @@ impl WorkspaceView {
                 self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
+                self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
             }
@@ -3127,7 +3348,20 @@ impl WorkspaceView {
                 if !self.control_plane.accepts_generation(connection_generation) {
                     return;
                 }
+                // Rows never change once stored, so only new ones pay for redaction.
+                let seen: HashMap<u64, &HookEventSummary> = self
+                    .control_plane
+                    .hook_events
+                    .iter()
+                    .map(|ev| (ev.hook_event_id, ev))
+                    .collect();
                 for ev in &mut events {
+                    if let Some(known) = seen.get(&ev.hook_event_id)
+                        && known.created_at_ms == ev.created_at_ms
+                    {
+                        *ev = (*known).clone();
+                        continue;
+                    }
                     ev.hook_name =
                         self.sanitize_control_plane_text(&ev.hook_name, MAX_PROTOCOL_TAG_BYTES);
                     ev.agent_kind =
@@ -3140,6 +3374,17 @@ impl WorkspaceView {
                         .map(|o| self.sanitize_control_plane_text(o, MAX_PROTOCOL_TAG_BYTES));
                 }
                 self.control_plane.apply_hook_events(events);
+                self.control_plane.hook_events_loaded = true;
+                self.control_plane.hook_events_failed = false;
+                self.refresh_hook_inspector_rows();
+            }
+            DaemonUiEvent::HookEventsFailed {
+                connection_generation,
+            } => {
+                if !self.control_plane.accepts_generation(connection_generation) {
+                    return;
+                }
+                self.control_plane.hook_events_failed = true;
             }
             DaemonUiEvent::ApprovalResolutionOutcome {
                 approval_id,
@@ -4483,6 +4728,11 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::HookInspector => {
+                self.open_hook_inspector(window, cx);
+                cx.notify();
+                return;
+            }
             PaletteCommand::PendingAsksHub => {
                 self.open_asks_hub(window, cx);
                 cx.notify();
@@ -4714,6 +4964,11 @@ impl WorkspaceView {
             }
         }
 
+        if self.control_plane.inspector_open {
+            self.handle_hook_inspector_key(event, window, cx);
+            return;
+        }
+
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.control_plane.asks_hub.open {
             if self.asks_hub_deny_reason_editing.is_some() {
@@ -4823,7 +5078,7 @@ impl WorkspaceView {
                         .and_then(|ask| ask.pane_id)
                         .filter(|pid| self.workspace.contains_pane(*pid))
                     {
-                        self.jump_to_ask_pane(pane_id, window, cx);
+                        self.jump_to_pane(pane_id, window, cx);
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -4885,6 +5140,12 @@ impl WorkspaceView {
                 || (is_chrome_primary_modifier(mods) && is_settings_shortcut_key(key))
             {
                 self.close_settings(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if is_hook_inspector_shortcut(mods, key) {
+                self.open_hook_inspector(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -4973,6 +5234,12 @@ impl WorkspaceView {
                 }
                 "m" => {
                     self.toggle_monitor_modal(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "h" => {
+                    self.open_hook_inspector(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -5632,6 +5899,7 @@ impl WorkspaceView {
             .control_plane
             .hook_events
             .iter()
+            .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
             .map(|ev| {
                 let agent = self.sanitize(&ev.agent_kind);
                 let agent_kind = if agent.trim().is_empty() {
@@ -6281,7 +6549,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.jump_to_ask_pane(pane_id, window, cx);
+                        this.jump_to_pane(pane_id, window, cx);
                         cx.notify();
                     });
                 })
@@ -7515,7 +7783,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.jump_to_ask_pane(pane_id, window, cx);
+                            this.jump_to_pane(pane_id, window, cx);
                             cx.notify();
                         });
                     })
@@ -7635,12 +7903,41 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_open_inspector: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_hook_inspector(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
             };
             root = root.child(render_settings_sheet(
                 &theme,
                 &settings_model,
                 viewport_size,
                 &settings_actions,
+            ));
+        }
+
+        if self.control_plane.inspector_open {
+            let model = HookInspectorModel {
+                state: &self.hook_inspector,
+                status: HistoryStatus {
+                    connected: self.control_plane.active_connection_generation().is_some(),
+                    loaded: self.control_plane.hook_events_loaded,
+                    load_failed: self.control_plane.hook_events_failed,
+                    truncated: self.control_plane.hook_events.len() >= MAX_HOOK_EVENTS,
+                },
+                pane_labels: self.hook_pane_labels(),
+            };
+            let actions = self.build_hook_inspector_actions(view.clone());
+            root = root.child(render_hook_inspector(
+                &theme,
+                &model,
+                viewport_size,
+                &actions,
             ));
         }
 
@@ -7800,6 +8097,10 @@ fn is_chrome_focus_modifier(mods: &gpui::Modifiers) -> bool {
     } else {
         mods.control && mods.alt && !mods.platform && !mods.shift
     }
+}
+
+fn is_hook_inspector_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
+    is_chrome_secondary_shift_modifier(mods) && key.eq_ignore_ascii_case(HOOK_INSPECTOR_KEY)
 }
 
 fn is_text_paste_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {

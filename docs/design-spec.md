@@ -154,3 +154,22 @@ Termoth ships a unified vector brand mark (`assets/icons/termoth-icon.svg`) and 
 | macOS | `assets/macos/Info.plist` | `tech.mussi.termoth` | `Termoth` | `Contents/MacOS/Termoth` (`Termoth.icns`, bundled via `cargo xtask bundle-macos`; native `Termoth` menu bar) |
 | Linux | `assets/linux/tech.mussi.termoth.desktop` | `tech.mussi.termoth` (`StartupWMClass` / `WindowOptions.app_id`) | `Termoth` | `termoth-app` (`Icon=tech.mussi.termoth`) |
 | Windows | `assets/windows/termoth.rc` | `Termoth` (`ProductName`) | `Termoth` | `termoth-app.exe` (`IDI_ICON1` -> `termoth.ico`) |
+
+---
+
+## 14. Hook Inspector
+
+The history of the agents' hook events, in its own panel rather than inside Settings.
+
+- **Opening:** command palette, `⌘⇧H` (`Ctrl+Alt+Shift+H` on Windows and Linux), or `Open Hook Inspector` in Settings → Hooks, which keeps its short summary. `Esc` closes and focus returns to where it was.
+- **Surface:** opaque `grafite`, hairline border, overlay shadow, at most `1120px` wide, fixed height. No blur or gradient. A `140ms` entry, skipped with reduced motion.
+- **Columns:** time (UTC), agent, event, tool, pane, risk, decision, wait. In narrow windows risk, tool, pane and wait drop in that order. The row detail opens inline.
+- **Data not recorded:** risk is not part of the hook history and shows as `—`. The tool is read from the event summary only when it names a known tool. An event without text shows `Command not kept`.
+- **Decision wording:** it is what Termoth recorded, not proof that the agent received it.
+- **Filters:** text, agent, event, decision and `Approvals only`. They work on the loaded rows (the newest 5,000); when the history is cut, the footer says that older approvals are not shown.
+- **Sorting:** newest, oldest or longest wait.
+- **Keys:** typing filters; `Tab` / `Shift+Tab` move between the filters and the list; `Enter`, `Space` or the side arrows change the focused filter; `↑` `↓` `PageUp` `PageDown` `Home` `End` select; `Enter` opens the detail; `⌘Enter` / `Ctrl+Enter` goes to the pane.
+- **Go to pane:** disabled when the pane is gone. Pane numbers restart with the daemon, and the detail says so.
+- **Stability:** rows are virtualised; the selection follows its event; new rows move the list only when it is at the top with nothing selected or open.
+- **States:** loading, load failed, empty, no match, disconnected, cut history.
+

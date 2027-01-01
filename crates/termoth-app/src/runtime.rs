@@ -389,6 +389,8 @@ pub enum DaemonUiEvent {
         events: Vec<HookEventSummary>,
         connection_generation: u64,
     },
+    /// The hook history could not be listed. The next poll tries again.
+    HookEventsFailed { connection_generation: u64 },
     /// Outcome of a client-initiated CAS `resolve_approval` RPC.
     ApprovalResolutionOutcome {
         approval_id: ApprovalId,
@@ -557,6 +559,12 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("HookEventsSnapshot")
                 .field("count", &events.len())
+                .field("connection_generation", connection_generation)
+                .finish(),
+            Self::HookEventsFailed {
+                connection_generation,
+            } => f
+                .debug_struct("HookEventsFailed")
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::ApprovalResolutionOutcome {
@@ -1877,7 +1885,7 @@ impl DaemonBridge {
     }
 
     /// Switches background control-plane polling cadence between active (`5s`, when Agent View,
-    /// Pending Asks Hub, or Settings -> Hooks is open) and idle (`15s`, Terminal mode).
+    /// Pending Asks Hub, Hook Inspector, or Settings -> Hooks is open) and idle (`15s`, Terminal mode).
     pub fn set_control_plane_active(&self, active: bool) {
         self.control_plane_refresh.set_active(active);
     }
@@ -2411,6 +2419,12 @@ async fn fetch_and_emit_hooks(
         Err(err) => {
             log_control_plane_rpc_error("list_hook_events", &err);
             !is_disconnect_error(&err)
+                && event_tx
+                    .send(DaemonUiEvent::HookEventsFailed {
+                        connection_generation,
+                    })
+                    .await
+                    .is_ok()
         }
     }
 }

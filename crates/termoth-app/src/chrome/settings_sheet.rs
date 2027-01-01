@@ -10,6 +10,7 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::footer::DaemonConnectionState;
+use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_alt_shortcut,
     format_primary_shortcut, format_secondary_shift_shortcut, format_split_down_shortcut,
@@ -78,6 +79,7 @@ pub struct SettingsSheetActions {
     pub on_open_monitor: UiAction,
     pub on_copy_hook_command: UiAction,
     pub on_refresh_hooks: UiAction,
+    pub on_open_inspector: UiAction,
 }
 
 impl fmt::Debug for SettingsSheetActions {
@@ -731,6 +733,7 @@ fn render_hooks_tab(
 
     let on_copy = Rc::clone(&actions.on_copy_hook_command);
     let on_refresh = Rc::clone(&actions.on_refresh_hooks);
+    let on_open_inspector = Rc::clone(&actions.on_open_inspector);
     let btn_hover_bg = theme.colors.papel.alpha(0.10);
     let btn_hover_fg = theme.colors.papel;
 
@@ -862,37 +865,76 @@ fn render_hooks_tab(
         )
         .child(
             div()
-                .id("settings-refresh-hooks")
-                .h(px(22.0))
-                .px(px(8.0))
-                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.0))
-                .rounded(px(5.0))
-                .bg(theme.colors.carvao)
-                .border_1()
-                .border_color(overlay_hairline(theme))
-                .font(cap_font.clone())
-                .text_size(cap_size)
-                .text_color(theme.colors.texto)
-                .cursor_pointer()
-                .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_refresh(window, cx);
-                })
+                .gap(px(6.0))
                 .child(
                     div()
-                        .font(mono_font(FontWeight::NORMAL))
-                        .text_size(px(10.0))
-                        .child("\u{f021}"),
+                        .id("settings-open-hook-inspector")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(theme.colors.carvao)
+                        .border_1()
+                        .border_color(overlay_hairline(theme))
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .text_color(theme.colors.texto)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_open_inspector(window, cx);
+                        })
+                        .child("Open Hook Inspector")
+                        .child(keycap_badge(
+                            theme,
+                            format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY),
+                        )),
                 )
-                .child("Refresh"),
+                .child(
+                    div()
+                        .id("settings-refresh-hooks")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(theme.colors.carvao)
+                        .border_1()
+                        .border_color(overlay_hairline(theme))
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .text_color(theme.colors.texto)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_refresh(window, cx);
+                        })
+                        .child(
+                            div()
+                                .font(mono_font(FontWeight::NORMAL))
+                                .text_size(px(10.0))
+                                .child("\u{f021}"),
+                        )
+                        .child("Refresh"),
+                ),
         );
 
     let mut events_list = div()
@@ -1065,7 +1107,7 @@ fn render_hooks_tab(
 fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
 
-    let entries: [(&'static str, SharedString); 16] = [
+    let entries: [(&'static str, SharedString); 17] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
         ("New Workspace", format_secondary_shift_shortcut("N")),
@@ -1075,6 +1117,10 @@ fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
         ("Close Active Pane", format_primary_shortcut("W")),
         ("Command Palette", format_primary_shortcut("K")),
         ("Pending Asks Hub", format_primary_shortcut("J")),
+        (
+            "Hook Inspector",
+            format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY),
+        ),
         ("Toggle Agent View", format_secondary_shift_shortcut("V")),
         ("Settings & Tools", format_primary_shortcut(",")),
         ("Toggle Sidebar", format_primary_shortcut("B")),

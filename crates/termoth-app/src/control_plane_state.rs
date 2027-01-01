@@ -213,11 +213,16 @@ pub struct ControlPlaneState {
     pub asks_hub: PendingAsksHubState,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
+    pub inspector_open: bool,
     pub timeline_filter_pane: Option<PaneId>,
     pub pending_asks: Vec<PendingAskSummary>,
     pub mthop_peers: Vec<MthopPeerSummary>,
     pub timeline: Vec<TimelineEventSummary>,
     pub hook_events: Vec<HookEventSummary>,
+    /// A hook history snapshot arrived on this connection.
+    pub hook_events_loaded: bool,
+    /// The latest attempt to list the hook history failed.
+    pub hook_events_failed: bool,
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
     pub snapshot_generation: u64,
     active_connection_generation: Option<u64>,
@@ -233,6 +238,7 @@ impl fmt::Debug for ControlPlaneState {
             .field("surface_mode", &self.surface_mode)
             .field("asks_hub", &self.asks_hub)
             .field("settings_open", &self.settings_open)
+            .field("inspector_open", &self.inspector_open)
             .field("settings_section", &self.settings_section)
             .field("timeline_filter_pane", &self.timeline_filter_pane)
             .field("pending_asks_count", &self.pending_asks.len())
@@ -732,6 +738,8 @@ impl ControlPlaneState {
         self.mthop_peers.clear();
         self.timeline.clear();
         self.hook_events.clear();
+        self.hook_events_loaded = false;
+        self.hook_events_failed = false;
         self.in_flight_resolutions.clear();
         self.active_connection_generation = None;
         self.latest_event_seq = 0;
@@ -894,6 +902,7 @@ impl ControlPlaneState {
     pub const fn is_control_plane_active(&self) -> bool {
         matches!(self.surface_mode, SurfaceMode::AgentView)
             || self.asks_hub.open
+            || self.inspector_open
             || (self.settings_open && matches!(self.settings_section, SettingsSection::Hooks))
     }
 

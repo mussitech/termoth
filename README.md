@@ -38,6 +38,7 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
 | Command palette | `⌘K` | `Ctrl+Shift+K` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
+| Hook Inspector | `⌘⇧H` | `Ctrl+Alt+Shift+H` |
 
 `termoth --help` lists the command-line commands.
 
