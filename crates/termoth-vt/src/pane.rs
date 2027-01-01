@@ -7,8 +7,8 @@ use crate::types::{
     CellRun, CellStyle, CompressionMode, CompressionStatus, CursorSnapshot, CursorStyle, DirtyRow,
     FeedReport, FormatKind, FormatOpts, GridPos, GridSizePx, KeyModeState, KittyImageData,
     MemorySnapshot, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange,
-    SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle, VtCapabilities,
-    VtEffect,
+    ScrollPosition, SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle,
+    VtCapabilities, VtEffect,
 };
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
@@ -57,29 +57,31 @@ use termoth_vt_sys::{
     GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
     GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, GHOSTTY_TERMINAL_DATA_MODE,
     GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
-    GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, GHOSTTY_TERMINAL_DATA_VT_GROUND,
-    GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
-    GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+    GHOSTTY_TERMINAL_DATA_SCROLLBAR, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
+    GHOSTTY_TERMINAL_DATA_VT_GROUND, GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR,
+    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
+    GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL,
+    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
     GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_OPT_TITLE_REPORT,
     GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES, GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_REPORT,
     GHOSTTY_TERMINAL_SCREEN_ALTERNATE, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
-    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, GhosttyBuffer,
-    GhosttyCell, GhosttyCellContentTag, GhosttyCellSemanticContent, GhosttyCellWide,
-    GhosttyColorPaletteIndex, GhosttyColorRgb, GhosttyCursorStyle, GhosttyFormatter,
-    GhosttyFormatterExtras, GhosttyFormatterFormat, GhosttyGridRef, GhosttyKittyKeyFlags,
-    GhosttyMode, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyRenderState,
-    GhosttyRenderStateColors, GhosttyRenderStateCursor, GhosttyRenderStateDirty,
-    GhosttyRenderStateImageIterator, GhosttyRenderStateRowCells, GhosttyRenderStateRowId,
-    GhosttyRenderStateRowIterator, GhosttyRow, GhosttyRowSemanticPrompt, GhosttySizedStruct,
-    GhosttyStyle, GhosttyStyleColor, GhosttyTerminal, GhosttyTerminalCompressionMode,
-    GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage, GhosttyTerminalModeConfig,
-    GhosttyTerminalScreen, GhosttyTerminalScrollViewport, GhosttyTerminalScrollViewportValue,
-    ghostty_cell_get, ghostty_formatter_format_buf, ghostty_formatter_free, ghostty_formatter_set,
+    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+    GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, GhosttyBuffer, GhosttyCell, GhosttyCellContentTag,
+    GhosttyCellSemanticContent, GhosttyCellWide, GhosttyColorPaletteIndex, GhosttyColorRgb,
+    GhosttyCursorStyle, GhosttyFormatter, GhosttyFormatterExtras, GhosttyFormatterFormat,
+    GhosttyGridRef, GhosttyKittyKeyFlags, GhosttyMode, GhosttyPoint, GhosttyPointCoordinate,
+    GhosttyPointValue, GhosttyRenderState, GhosttyRenderStateColors, GhosttyRenderStateCursor,
+    GhosttyRenderStateDirty, GhosttyRenderStateImageIterator, GhosttyRenderStateRowCells,
+    GhosttyRenderStateRowId, GhosttyRenderStateRowIterator, GhosttyRow, GhosttyRowSemanticPrompt,
+    GhosttySizedStruct, GhosttyStyle, GhosttyStyleColor, GhosttyTerminal,
+    GhosttyTerminalCompressionMode, GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage,
+    GhosttyTerminalModeConfig, GhosttyTerminalScreen, GhosttyTerminalScrollViewport,
+    GhosttyTerminalScrollViewportValue, GhosttyTerminalScrollbar, ghostty_cell_get,
+    ghostty_formatter_format_buf, ghostty_formatter_free, ghostty_formatter_set,
     ghostty_formatter_terminal_new, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes,
     ghostty_grid_ref_hyperlink_uri, ghostty_grid_ref_row, ghostty_grid_ref_style,
     ghostty_render_state_begin_update, ghostty_render_state_clean, ghostty_render_state_end_update,
@@ -165,6 +167,10 @@ pub trait VtEngine {
     fn reset(&mut self) -> Result<(), VtError>;
 
     /// Scrolls the viewport by a signed row delta (negative = up into scrollback).
+    ///
+    /// A scrolled viewport stays on its rows while output arrives. If the history limit discards
+    /// them it moves to the oldest retained row. Reaching the bottom follows the output again.
+    /// The alternate screen has no history, so scrolling it does nothing.
     fn scroll_viewport(&mut self, delta: i32) -> Result<(), VtError>;
 
     /// Scrolls the viewport to the top of scrollback history.
@@ -172,6 +178,12 @@ pub trait VtEngine {
 
     /// Scrolls the viewport to the bottom (live active area).
     fn scroll_to_bottom(&mut self) -> Result<(), VtError>;
+
+    /// Scrolls so the first visible row is `row`, counted from the oldest retained row.
+    fn scroll_to_row(&mut self, row: u32) -> Result<(), VtError>;
+
+    /// Where the viewport sits in the history.
+    fn scroll_position(&self) -> Result<ScrollPosition, VtError>;
 
     /// Synchronizes the render state via two-phase update, extracts dirty rows and Kitty graphics
     /// deltas, and explicitly marks the render state clean.
@@ -554,6 +566,8 @@ impl GhosttyPane {
             "terminal_get(ACTIVE_SCREEN)",
         )?;
 
+        let scroll = self.scroll_position()?;
+
         // Explicitly consume dirty flags after all dirty rows and images have been copied out.
         // SAFETY: `self.render_state.0` is live.
         check_result(
@@ -591,6 +605,7 @@ impl GhosttyPane {
             colors,
             dirty_rows,
             kitty,
+            scroll: Some(scroll),
         })
     }
 
@@ -607,6 +622,14 @@ impl GhosttyPane {
         };
         check_result(res, "terminal_get(MODE)")?;
         Ok(cfg.value)
+    }
+
+    /// Turns a viewport pinned at the very bottom back into one that follows the output.
+    fn follow_if_at_bottom(&mut self) -> Result<(), VtError> {
+        if self.scroll_position()?.offset_from_bottom == 0 {
+            self.scroll_to_bottom()?;
+        }
+        Ok(())
     }
 
     fn query_bool_data(
@@ -950,7 +973,10 @@ impl VtEngine for GhosttyPane {
             let _ = self.effect_sink.drain_effects();
             return Err(err);
         }
-        Ok(self.effect_sink.drain_effects())
+        let effects = self.effect_sink.drain_effects();
+        // A reflow can leave a scrolled viewport on the last rows.
+        self.follow_if_at_bottom()?;
+        Ok(effects)
     }
 
     fn reset(&mut self) -> Result<(), VtError> {
@@ -963,6 +989,8 @@ impl VtEngine for GhosttyPane {
     }
 
     fn scroll_viewport(&mut self, delta: i32) -> Result<(), VtError> {
+        let total = i32::try_from(self.scroll_position()?.total_rows).unwrap_or(i32::MAX);
+        let delta = delta.clamp(-total, total);
         let behavior = GhosttyTerminalScrollViewport {
             tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             value: GhosttyTerminalScrollViewportValue {
@@ -971,7 +999,8 @@ impl VtEngine for GhosttyPane {
         };
         // SAFETY: `self.terminal.0` is live; `behavior.value.delta` matches `DELTA` tag.
         let res = unsafe { ghostty_terminal_scroll_viewport(self.terminal.0, behavior) };
-        check_result(res, "terminal_scroll_viewport(DELTA)")
+        check_result(res, "terminal_scroll_viewport(DELTA)")?;
+        self.follow_if_at_bottom()
     }
 
     fn scroll_to_top(&mut self) -> Result<(), VtError> {
@@ -992,6 +1021,41 @@ impl VtEngine for GhosttyPane {
         // SAFETY: `self.terminal.0` is live.
         let res = unsafe { ghostty_terminal_scroll_viewport(self.terminal.0, behavior) };
         check_result(res, "terminal_scroll_viewport(BOTTOM)")
+    }
+
+    fn scroll_to_row(&mut self, row: u32) -> Result<(), VtError> {
+        let history = self
+            .scroll_position()?
+            .total_rows
+            .saturating_sub(u32::from(self.grid_size.rows));
+        if row >= history {
+            return self.scroll_to_bottom();
+        }
+        let behavior = GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+            value: GhosttyTerminalScrollViewportValue { row: row as usize },
+        };
+        // SAFETY: `self.terminal.0` is live; `behavior.value.row` matches `ROW` tag.
+        let res = unsafe { ghostty_terminal_scroll_viewport(self.terminal.0, behavior) };
+        check_result(res, "terminal_scroll_viewport(ROW)")
+    }
+
+    fn scroll_position(&self) -> Result<ScrollPosition, VtError> {
+        let mut bar = GhosttyTerminalScrollbar::default();
+        // SAFETY: `bar` matches the output type of `GHOSTTY_TERMINAL_DATA_SCROLLBAR`.
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.0,
+                GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&raw mut bar).cast::<c_void>(),
+            )
+        };
+        check_result(res, "terminal_get(SCROLLBAR)")?;
+        let below = bar.total.saturating_sub(bar.offset).saturating_sub(bar.len);
+        Ok(ScrollPosition {
+            offset_from_bottom: u32::try_from(below).unwrap_or(u32::MAX),
+            total_rows: u32::try_from(bar.total).unwrap_or(u32::MAX),
+        })
     }
 
     fn render_delta(&mut self) -> Result<RenderFrameDelta, VtError> {

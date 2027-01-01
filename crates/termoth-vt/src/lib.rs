@@ -28,6 +28,6 @@ pub use types::{
     ImageLayer, KeyModeState, KittyDelta, KittyImageData, KittyImageFormat, KittyPlacement,
     KittyPlacementKind, MemorySnapshot, OptimizeMode, ProgramStatusKind, ProgramStatusState,
     ProgressState, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange,
-    SemanticEventKind, SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle,
-    VtCapabilities, VtEffect,
+    ScrollPosition, SemanticEventKind, SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow,
+    UnderlineStyle, VtCapabilities, VtEffect,
 };

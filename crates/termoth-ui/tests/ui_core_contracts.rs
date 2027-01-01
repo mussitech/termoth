@@ -456,6 +456,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
             images: vec![synthetic_image(7, 2, 2, 16)],
             placements: vec![synthetic_placement(7)],
         },
+        scroll: None,
     };
     viewport.apply_delta(&seed)?;
 
@@ -500,6 +501,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
             ],
             placements: vec![synthetic_placement(7)],
         },
+        scroll: None,
     };
     viewport.apply_delta(&hostile_kitty)?;
     assert_eq!(viewport.cached_kitty_bytes(), 16);
@@ -521,6 +523,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
         colors: RenderColors::default(),
         dirty_rows: oversized_rows,
         kitty: KittyDelta::default(),
+        scroll: None,
     })?;
     assert!(viewport.retained_text_bytes() <= MAX_VIEWPORT_TEXT_BYTES);
 
@@ -771,6 +774,7 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
             synthetic_row(1, None, "leak".into(), Some("file:///etc/passwd".into())),
         ],
         kitty: KittyDelta::default(),
+        scroll: None,
     })?;
     assert_eq!(
         link_at(&viewport, 0, 2).map(|link| link.target),
@@ -961,6 +965,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             bmp_emoji_row,
         ],
         kitty: KittyDelta::default(),
+        scroll: None,
     })?;
 
     // Reverse drag (head < anchor) normalizes cleanly and trims per-line trailing spaces.
@@ -1077,6 +1082,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         colors: RenderColors::default(),
         dirty_rows: dense_rows,
         kitty: KittyDelta::default(),
+        scroll: None,
     })?;
     search.set_query("a", true);
     search.recompute(&dense);

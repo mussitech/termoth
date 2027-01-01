@@ -58,7 +58,7 @@ use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
 use termoth_redact::RedactError;
 use termoth_store::StoreError;
 use termoth_timeline::TimelineError;
-use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
+use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, ScrollPosition, VtError};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
@@ -471,22 +471,46 @@ impl fmt::Debug for DaemonEvent {
 
 /// Encodes a [`PaneSnapshotPayload`] into compact binary bytes for `DaemonMessage::PaneAttached`.
 pub fn encode_pane_snapshot(payload: &PaneSnapshotPayload) -> Result<Vec<u8>, DaemonError> {
-    Ok(postcard::to_allocvec(payload)?)
+    append_scroll(postcard::to_allocvec(payload)?, payload.frame.scroll)
 }
 
 /// Decodes a [`PaneSnapshotPayload`] from `DaemonMessage::PaneAttached::snapshot`.
 pub fn decode_pane_snapshot(bytes: &[u8]) -> Result<PaneSnapshotPayload, DaemonError> {
-    Ok(postcard::from_bytes(bytes)?)
+    let (mut payload, rest): (PaneSnapshotPayload, _) = postcard::take_from_bytes(bytes)?;
+    payload.frame.scroll = trailing_scroll(rest)?;
+    Ok(payload)
 }
 
 /// Encodes a [`RenderFrameDelta`] into compact binary bytes for `RenderDeltaPayload::encoded_cells`.
 pub fn encode_render_delta(delta: &RenderFrameDelta) -> Result<Vec<u8>, DaemonError> {
-    Ok(postcard::to_allocvec(delta)?)
+    append_scroll(postcard::to_allocvec(delta)?, delta.scroll)
 }
 
 /// Decodes a [`RenderFrameDelta`] from `RenderDeltaPayload::encoded_cells`.
 pub fn decode_render_delta(bytes: &[u8]) -> Result<RenderFrameDelta, DaemonError> {
-    Ok(postcard::from_bytes(bytes)?)
+    let (mut delta, rest): (RenderFrameDelta, _) = postcard::take_from_bytes(bytes)?;
+    delta.scroll = trailing_scroll(rest)?;
+    Ok(delta)
+}
+
+// The scroll position goes after the encoded frame or snapshot: older decoders ignore trailing
+// bytes, and an older daemon sends none.
+fn append_scroll(
+    mut bytes: Vec<u8>,
+    scroll: Option<ScrollPosition>,
+) -> Result<Vec<u8>, DaemonError> {
+    if let Some(scroll) = scroll {
+        bytes.extend(postcard::to_allocvec(&scroll)?);
+    }
+    Ok(bytes)
+}
+
+fn trailing_scroll(rest: &[u8]) -> Result<Option<ScrollPosition>, DaemonError> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let (scroll, _) = postcard::take_from_bytes(rest)?;
+    Ok(Some(scroll))
 }
 
 /// Encodes a [`KeyModeState`] into compact binary bytes for `DaemonMessage::KeyModeChanged`.
@@ -613,4 +637,40 @@ async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
     }
 
     let _ = shutdown_tx.send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termoth_vt::{CursorSnapshot, KittyDelta, RenderColors, RenderDirtyKind};
+
+    #[test]
+    fn scroll_position_travels_past_the_frame_older_peers_know() -> Result<(), DaemonError> {
+        let mut frame = RenderFrameDelta {
+            cols: 80,
+            rows: 24,
+            dirty: RenderDirtyKind::Full,
+            synchronized_output: false,
+            active_screen_alt: false,
+            cursor: CursorSnapshot::default(),
+            colors: RenderColors::default(),
+            dirty_rows: Vec::new(),
+            kitty: KittyDelta::default(),
+            scroll: None,
+        };
+        // What an older daemon sends.
+        let old = postcard::to_allocvec(&frame)?;
+        assert_eq!(decode_render_delta(&old)?, frame);
+
+        frame.scroll = Some(ScrollPosition {
+            offset_from_bottom: 3,
+            total_rows: 100,
+        });
+        let new = encode_render_delta(&frame)?;
+        assert_eq!(decode_render_delta(&new)?, frame);
+        // What an older client does with it.
+        let read_by_old: RenderFrameDelta = postcard::from_bytes(&new)?;
+        assert_eq!(read_by_old.scroll, None);
+        Ok(())
+    }
 }
