@@ -192,7 +192,8 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     // input is kept as JSON, and a bare command. The first is denied with a reason, the others
     // are approved.
     // Redacted everywhere else, and kept byte for byte for the open approval.
-    let exact = format!("deploy --password {MARKER}\r\n\t\u{202e}\u{200b}");
+    let secret = format!("PASSWORD={MARKER}");
+    let exact = format!("{secret} deploy --password {MARKER}\r\n\t\u{202e}\u{200b}");
     let payloads = [
         json!({
             "hook_event_name": "PermissionRequest",
@@ -238,7 +239,8 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
                 .collect();
             assert!(words == [exact.as_str()]);
             assert!(!format!("{answer:?}").contains(MARKER));
-            let secret = format!("--password {MARKER}");
+            // The redactor knows the assignment; it does not know `--password <value>`.
+            assert!(request.redacted_command.contains("PASSWORD=[REDACTED:"));
             assert!(!request.redacted_command.contains(&secret));
             // Neither another digest nor another id gets it.
             let other = compute_payload_sha256(b"another approval");
