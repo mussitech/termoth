@@ -1174,19 +1174,15 @@ fn run_reader_loop(mut reader: PtyReaderStream, shared: Arc<SessionShared>, chun
 }
 
 fn is_eof_io_error(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-    ) {
-        return true;
-    }
-
     #[cfg(unix)]
     if matches!(err.raw_os_error(), Some(libc::EIO | libc::ENXIO)) {
         return true;
     }
 
-    false
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+    )
 }
 
 #[cfg(windows)]
