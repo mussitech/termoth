@@ -81,11 +81,18 @@ impl EnterRepeatGuard {
     }
 
     /// Whether this press was meant for a dialog that closed on its answer a moment ago.
-    pub(super) fn late_for_answer(&self, key: &str, now: Instant) -> bool {
-        answer_key(key).is_some()
+    /// `aimed` says that it is a shortcut or for something opened since. A press that was not
+    /// meant for the dialog ends the wait for one.
+    pub(super) fn late_for_answer(&mut self, key: &str, aimed: bool, now: Instant) -> bool {
+        let late = !aimed
+            && answer_key(key).is_some()
             && self
                 .answered
-                .is_some_and(|answered| within_quiet_gap(answered, now))
+                .is_some_and(|answered| within_quiet_gap(answered, now));
+        if !late {
+            self.answered = None;
+        }
+        late
     }
 
     /// A release may never reach a window that lost the focus, and macOS sends none while `Cmd`
@@ -227,8 +234,29 @@ mod tests {
 
         // A press just after a dialog closed on its answer was meant for the dialog.
         guard.closed_on_answer(at(400_000));
-        assert!(guard.late_for_answer("enter", at(400_500)));
-        assert!(!guard.late_for_answer("a", at(400_500)));
-        assert!(!guard.late_for_answer("enter", at(400_800)));
+        assert!(guard.late_for_answer("enter", false, at(400_500)));
+        assert!(!guard.late_for_answer("enter", false, at(400_800)));
+
+        // Typing, a shortcut or a key for something opened since ends that wait.
+        for (key, aimed) in [("a", false), ("enter", true)] {
+            guard.closed_on_answer(at(500_000));
+            assert!(!guard.late_for_answer(key, aimed, at(500_100)));
+            assert!(!guard.late_for_answer("space", false, at(500_200)));
+        }
+
+        // A click ends the guard of a key already let go, not of one still down.
+        guard.arm(at(600_000));
+        guard.clicked();
+        assert!(guard.drops("enter", false, at(600_100)));
+        guard.released("enter");
+        guard.clicked();
+        assert!(!guard.drops("enter", false, at(600_200)));
+
+        // After `Cmd` an arrow counts as down until the quiet gap passes without it.
+        let mut arrows = ArrowDown::default();
+        assert!(!arrows.repeats("down", false, at(0)));
+        arrows.release_may_be_lost(at(5000));
+        assert!(arrows.repeats("down", false, at(5500)));
+        assert!(!arrows.repeats("down", false, at(6400)));
     }
 }

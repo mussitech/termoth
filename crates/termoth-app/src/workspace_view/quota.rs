@@ -407,7 +407,6 @@ impl WorkspaceView {
             Ok(pane_id) => {
                 if in_sheet {
                     // Closed first, so that the new tab can take the focus.
-                    self.enter_repeat_guard.closed_on_answer(Instant::now());
                     self.dismiss_quota(window, cx);
                 }
                 self.show_resumed(pending.asked, pane_id, pane, window, cx);

@@ -850,7 +850,9 @@ impl WorkspaceView {
                     };
                     entity.update(app, |view, cx| {
                         for ev in batch {
-                            view.handle_daemon_event(ev, window, cx);
+                            view.watch_awaited_dialog(|view| {
+                                view.handle_daemon_event(ev, window, cx)
+                            });
                         }
                         cx.notify();
                     });
@@ -1290,11 +1292,21 @@ impl WorkspaceView {
         ])
     }
 
-    /// Whether a dialog stays open for an answer still to come. What closes it then calls
-    /// `EnterRepeatGuard::closed_on_answer`.
+    /// Whether a dialog stays open for an answer still to come. What is not a key press and
+    /// can remove it runs inside `watch_awaited_dialog`.
     fn awaits_answer(&self) -> bool {
         (self.workspace_close.is_some() && self.workspace_close_check.is_some())
             || self.quota.awaits_answer()
+    }
+
+    /// Runs `change`, and notes a dialog that awaited an answer and that it removed, as a
+    /// press may still be on its way to it.
+    fn watch_awaited_dialog(&mut self, change: impl FnOnce(&mut Self)) {
+        let awaited = self.awaits_answer();
+        change(self);
+        if awaited && self.workspace_close.is_none() && !self.quota.sheet_open() {
+            self.enter_repeat_guard.closed_on_answer(Instant::now());
+        }
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6232,8 +6244,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        // A dialog that awaits an answer closed the rest, so what is open now is newer.
+        let aimed = mods.control
+            || mods.alt
+            || mods.platform
+            || self.has_modal_or_inline_focus()
+            || self.agent_composer_target.is_some();
         // Aimed at a dialog that has just closed on its answer.
-        if self.enter_repeat_guard.late_for_answer(key, Instant::now()) {
+        if self
+            .enter_repeat_guard
+            .late_for_answer(key, aimed, Instant::now())
+        {
             self.enter_repeat_guard
                 .arm_pressed(key, Instant::now(), cx.compositor_name());
             cx.stop_propagation();
