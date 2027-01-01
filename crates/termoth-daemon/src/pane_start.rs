@@ -182,7 +182,10 @@ mod tests {
         assert!(matches!(stalled, Err(DaemonError::LimitExceeded(_))));
         // The same start is not run again; the one below, which differs, is.
         let again = starts.start(config(Some("stalled")), false).await;
-        assert!(matches!(again, Err(DaemonError::LimitExceeded(_))));
+        assert!(matches!(
+            again,
+            Err(DaemonError::LimitExceeded(PANE_START_STUCK))
+        ));
 
         starts.offload.wait = LIMIT;
         assert!(starts.start(config(None), false).await.is_ok());

@@ -2172,18 +2172,9 @@ fn daemon_error_reason(err: &DaemonError) -> Option<&'static str> {
 /// daemon of another version, shows no reason.
 fn pane_start_reason(message: &str) -> Option<&'static str> {
     [
-        (
-            PANE_START_LATE,
-            "it took too long, and the command may still run briefly",
-        ),
-        (
-            PANE_START_STUCK,
-            "an earlier try has not finished and may still run briefly",
-        ),
-        (
-            PANE_START_LIMIT,
-            "too many earlier starts have not finished",
-        ),
+        (PANE_START_LATE, "the command may still run briefly"),
+        (PANE_START_STUCK, "a similar start may still run"),
+        (PANE_START_LIMIT, "many earlier starts may still run"),
     ]
     .into_iter()
     .find(|&(sent, _)| message == sanitize_ipc_error_message(&DaemonError::LimitExceeded(sent)))
