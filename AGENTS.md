@@ -29,7 +29,7 @@ Public contracts are additive: add optional fields or new variants rather than b
 ## 2. Open-Source Hygiene
 
 - This is a public Apache-2.0 repository. Never commit private URLs, organization-internal references, personal names, local machine paths, or credentials.
-- Never add telemetry, analytics, or silent outbound network requests.
+- Never add telemetry, analytics, or silent outbound network requests. The only exception is the check for a newer release: on by default, disclosed in the README and in Settings, with a switch to turn it off.
 - Follow the canonical visual system in [docs/design-spec.md](./docs/design-spec.md) for all UI work.
 
 ## 3. Rust & Safety Standards

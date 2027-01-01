@@ -196,14 +196,14 @@ fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<boo
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
-/// The Reduced Motion choice of one window. While `None` the theme's own value stands.
+/// A saved on/off choice of one window. While `None` the default stands.
 #[derive(Debug, Default)]
-pub struct SavedMotion {
+pub struct SavedSwitch {
     pub choice: Option<bool>,
     keep_over_load: bool,
 }
 
-impl SavedMotion {
+impl SavedSwitch {
     #[must_use]
     pub fn new(choice: Option<bool>) -> Self {
         Self {
@@ -647,10 +647,6 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
 /// [`save_ui_state`], returning the bytes now in the file.
 fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
     let redactor = shared_redactor()?;
-    let parent = validate_state_path(path)?;
-    platform_fs::ensure_owner_only_dir(parent)?;
-    platform_fs::reject_unsafe_target_before_write(path)?;
-
     let normalized = state.clone().normalized_with_redactor(redactor);
     let payload = serde_json::to_vec_pretty(&normalized)?;
     if payload.len() > MAX_UI_STATE_BYTES {
@@ -659,11 +655,21 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
         });
     }
 
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
+    write_private_file(path, &payload)?;
+    Ok(payload)
+}
+
+/// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
+fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+    let parent = validate_state_path(path)?;
+    platform_fs::ensure_owner_only_dir(parent)?;
+    platform_fs::reject_unsafe_target_before_write(path)?;
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(path, parent)?;
     let write_res = (|| -> Result<(), StatePersistError> {
         platform_fs::harden_open_temp_file(&tmp_path, &tmp_file)?;
         tmp_file
-            .write_all(&payload)
+            .write_all(payload)
             .map_err(|source| StatePersistError::Io {
                 path: tmp_path.clone(),
                 source,
@@ -697,7 +703,49 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
         });
     }
 
-    Ok(payload)
+    Ok(())
+}
+
+/// The saved "Check for updates" switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChoice {
+    On,
+    Off,
+    /// There is a file and what it says is unknown.
+    Unreadable,
+}
+
+/// The file of the "Check for updates" switch, apart from the layout: every window writes that
+/// one whole, and a rejected one is replaced with defaults.
+#[must_use]
+pub fn update_choice_path(ui_state_path: &Path) -> PathBuf {
+    ui_state_path.with_file_name("update-checks")
+}
+
+/// No file means on, the default.
+#[must_use]
+pub fn read_update_choice(path: &Path) -> UpdateChoice {
+    match read_state_file_if_present(path) {
+        Ok(None) => UpdateChoice::On,
+        Ok(Some(raw)) => match raw.trim_ascii() {
+            b"on" => UpdateChoice::On,
+            b"off" => UpdateChoice::Off,
+            _ => UpdateChoice::Unreadable,
+        },
+        Err(err) => {
+            tracing::warn!(kind = err.kind(), "could not read the update check choice");
+            UpdateChoice::Unreadable
+        }
+    }
+}
+
+/// Writes the choice at once.
+///
+/// # Errors
+///
+/// The file could not be replaced safely.
+pub fn write_update_choice(path: &Path, on: bool) -> Result<(), StatePersistError> {
+    write_private_file(path, if on { b"on\n" } else { b"off\n" })
 }
 
 fn random_temp_nonce(pid: u32, seq: u64) -> (u64, u64) {
@@ -717,13 +765,17 @@ fn random_temp_nonce(pid: u32, seq: u64) -> (u64, u64) {
     (hi_hasher.finish(), lo_hasher.finish())
 }
 
-fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), StatePersistError> {
+fn create_unique_temp_file(
+    target: &Path,
+    parent: &Path,
+) -> Result<(PathBuf, fs::File), StatePersistError> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
     let pid = std::process::id();
     for _ in 0..32 {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let (nonce_hi, nonce_lo) = random_temp_nonce(pid, seq);
         let tmp_path = parent.join(format!(
-            ".workspace-ui.json.tmp.{pid}.{seq}.{nonce_hi:016x}{nonce_lo:016x}"
+            ".{name}.tmp.{pid}.{seq}.{nonce_hi:016x}{nonce_lo:016x}"
         ));
         match platform_fs::open_new_owner_only_file(&tmp_path) {
             Ok(file) => return Ok((tmp_path, file)),
