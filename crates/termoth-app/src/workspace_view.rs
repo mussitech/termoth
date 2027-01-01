@@ -219,11 +219,17 @@ impl EnterRepeatGuard {
         self.arm_key(now, "space", false);
     }
 
-    /// So that a held `Escape` closes only what it closed first. It is armed by the press, so
-    /// its release is still to come. On X11 gpui may send one between two repeats, so there
-    /// the quiet gap ends the guard.
-    fn arm_escape(&mut self, now: Instant, compositor: &str) {
-        self.arm_key(now, "escape", compositor != "X11");
+    /// So that a held key closes or answers only one thing. The press of `key` did it, so its
+    /// release is still to come. On X11 gpui may send one between two repeats, so there the
+    /// quiet gap ends the guard. Only `Escape`, `Enter` and `Space` are counted.
+    fn arm_pressed(&mut self, key: &str, now: Instant, compositor: &str) {
+        let key = match key {
+            "escape" => "escape",
+            "enter" => "enter",
+            "space" => "space",
+            _ => return,
+        };
+        self.arm_key(now, key, compositor != "X11");
     }
 
     fn arm_key(&mut self, now: Instant, key: &'static str, until_release: bool) {
@@ -238,10 +244,11 @@ impl EnterRepeatGuard {
         }
     }
 
-    /// A release may never reach a window that lost the focus, so from here the quiet gap ends
-    /// the guard of `Escape`. The gap starts again, for a key still held when the focus returns.
-    fn focus_changed(&mut self, now: Instant) {
-        if self.key == "escape" && self.last_press.is_some() {
+    /// A release may never reach a window that lost the focus, and macOS sends none while `Cmd`
+    /// is down, so from here the quiet gap ends a guard that waits for one, and that of
+    /// `Escape`. The gap starts again, for a key still held.
+    fn release_may_be_lost(&mut self, now: Instant) {
+        if (self.key == "escape" || self.until_release) && self.last_press.is_some() {
             self.last_press = Some(now);
             self.until_release = false;
         }
@@ -684,6 +691,8 @@ pub struct WorkspaceView {
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
     arrow_down: ArrowDown,
+    /// Whether `Cmd` was down at the latest change of the modifiers.
+    command_down: bool,
     /// When each waiting pane was seen to start waiting.
     waiting_seen_ms: HashMap<PaneId, u64>,
     agent_bar: AgentBar,
@@ -813,7 +822,7 @@ impl WorkspaceView {
             }
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            this.enter_repeat_guard.focus_changed(Instant::now());
+            this.enter_repeat_guard.release_may_be_lost(Instant::now());
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -1034,6 +1043,7 @@ impl WorkspaceView {
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
             arrow_down: ArrowDown::default(),
+            command_down: false,
             waiting_seen_ms: HashMap::new(),
             agent_bar: AgentBar::default(),
             sidebar_scroll: ScrollHandle::new(),
@@ -1346,17 +1356,39 @@ impl WorkspaceView {
 
     /// A menu or modal layered over the chrome.
     fn has_overlay(&self) -> bool {
-        self.context_menu.is_some()
-            || self.palette.open
-            || self.monitor_modal_open
-            || self.control_plane.asks_hub.open
-            || self.control_plane.settings_open
-            || self.control_plane.inspector_open
-            || self.daemon_restart_dialog.is_some()
-            || self.peer_forget.dialog.is_some()
-            || self.update.dialog_open()
-            || self.quota.sheet_open()
-            || self.workspace_close.is_some()
+        self.overlays().contains(&true)
+    }
+
+    /// Each menu or modal, whether it is open. A new one goes here: it then takes the focus
+    /// from the terminal, and a held key that closes it stops there.
+    fn overlays(&self) -> [bool; 11] {
+        [
+            self.context_menu.is_some(),
+            self.palette.open,
+            self.monitor_modal_open,
+            self.control_plane.asks_hub.open,
+            self.control_plane.settings_open,
+            self.control_plane.inspector_open,
+            self.daemon_restart_dialog.is_some(),
+            self.peer_forget.dialog.is_some(),
+            self.update.dialog_open(),
+            self.quota.sheet_open(),
+            self.workspace_close.is_some(),
+        ]
+    }
+
+    /// Everything a key can close or answer: the overlays and what is not one of them.
+    fn open_to_keys(&self) -> impl Iterator<Item = bool> + use<> {
+        self.overlays().into_iter().chain([
+            self.inline_rename.is_some(),
+            self.find_bar.open,
+            self.live_drag.is_some(),
+            // Over the asks list, and in it.
+            self.dismiss_dialog_open(),
+            self.asks_hub_deny.editing().is_some(),
+            // Answered once the terminals are being read again, though it stays meanwhile.
+            self.workspace_close.is_some() && self.workspace_close_check.is_none(),
+        ])
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3646,10 +3678,6 @@ impl WorkspaceView {
                 if focus == DialogFocus::Age {
                     return true;
                 }
-                // Its auto-repeat must not reach what is behind the dialog.
-                if key == "enter" {
-                    self.enter_repeat_guard.arm(Instant::now());
-                }
                 focus == DialogFocus::Confirm
             }
             "left" | "right" if focus == DialogFocus::Age => {
@@ -3680,10 +3708,6 @@ impl WorkspaceView {
             }
             _ => return true,
         };
-        if key == "escape" && matches!(open, Confirmation::ForgetPeers) {
-            self.enter_repeat_guard
-                .arm_escape(Instant::now(), cx.compositor_name());
-        }
         match (open, confirm) {
             (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
             (Confirmation::AppRestart, false) => self.cancel_app_restart(window, cx),
@@ -6292,7 +6316,30 @@ impl WorkspaceView {
         true
     }
 
+    /// Every key passes here before the terminal. One that closed or answered something is
+    /// guarded here, so that its repeats do not reach what was behind.
     fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open: Vec<bool> = self.open_to_keys().collect();
+        self.route_key_down(event, window, cx);
+        if open
+            .into_iter()
+            .zip(self.open_to_keys())
+            .any(|(was, is)| was && !is)
+        {
+            self.enter_repeat_guard.arm_pressed(
+                &event.keystroke.key,
+                Instant::now(),
+                cx.compositor_name(),
+            );
+        }
+    }
+
+    fn route_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -9773,6 +9820,12 @@ impl Render for WorkspaceView {
             // The card and hand of a link follow the modifier, also over a pane without focus.
             .on_modifiers_changed(
                 cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    // The release of a key let go while `Cmd` was down never comes.
+                    if this.command_down && !event.modifiers.platform {
+                        this.enter_repeat_guard.release_may_be_lost(Instant::now());
+                        this.arrow_down = ArrowDown::default();
+                    }
+                    this.command_down = event.modifiers.platform;
                     for pane in this.panes.values() {
                         pane.canvas.update(cx, |canvas, cx| {
                             canvas.modifiers_changed(event.modifiers, window, cx);
@@ -10630,7 +10683,7 @@ mod tests {
         assert!(!guard.drops("enter", false, at(5020)));
 
         // A held Escape arrives on macOS as not held: only its release ends the guard.
-        guard.arm_escape(at(6000), "");
+        guard.arm_pressed("escape", at(6000), "");
         guard.clicked();
         for ms in [6500, 8000, 12000] {
             assert!(guard.drops("escape", false, at(ms)), "repeat at {ms} ms");
@@ -10639,10 +10692,22 @@ mod tests {
         assert!(!guard.drops("escape", false, at(12001)));
 
         // On X11 a release may be false, so the quiet gap ends it.
-        guard.arm_escape(at(13000), "X11");
+        guard.arm_pressed("escape", at(13000), "X11");
         guard.released("escape");
         assert!(guard.drops("escape", false, at(13660)));
         assert!(!guard.drops("escape", false, at(15000)));
+
+        // A press that closed something is let go like `Escape`: a new one acts at once.
+        guard.arm_pressed("space", at(16000), "");
+        assert!(guard.drops("space", false, at(18000)));
+        guard.released("space");
+        assert!(!guard.drops("space", false, at(18001)));
+
+        // After `Cmd` or the focus, no release may come, so the quiet gap ends it.
+        guard.arm_pressed("enter", at(19000), "");
+        guard.release_may_be_lost(at(20000));
+        assert!(guard.drops("enter", false, at(20500)));
+        assert!(!guard.drops("enter", false, at(22000)));
     }
 
     #[test]
