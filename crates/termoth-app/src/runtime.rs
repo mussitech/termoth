@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::chrome::REDACTOR_UNAVAILABLE_PLACEHOLDER;
 use crate::control_plane_state::{
-    DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate,
+    DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
     ResolutionFeedbackKind,
 };
 use crate::exact_view::{ExactReply, ExactTarget};
@@ -388,6 +388,8 @@ pub enum DaemonUiEvent {
     /// Authoritative discovered `mthop` peers snapshot returned by `termothd`.
     MthopPeersSnapshot {
         peers: Vec<MthopPeerSummary>,
+        /// By index of `peers`; empty from a daemon too old to place them.
+        places: Vec<PeerPlace>,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
         connection_generation: u64,
@@ -560,6 +562,7 @@ impl fmt::Debug for DaemonUiEvent {
                 peers,
                 bus,
                 connection_generation,
+                ..
             } => f
                 .debug_struct("MthopPeersSnapshot")
                 .field("count", &peers.len())
@@ -2459,6 +2462,25 @@ async fn fetch_and_emit_asks(
     }
 }
 
+/// The peers with their places, or the peers alone from a daemon too old to place them.
+async fn read_peers(
+    client: &DaemonClient,
+) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>), DaemonError> {
+    let Some(located) = client.list_mthop_peer_locations().await? else {
+        return Ok((client.list_mthop_peers().await?, Vec::new()));
+    };
+    Ok(located
+        .into_iter()
+        .map(|located| {
+            let place = PeerPlace {
+                key: located.key,
+                location: located.location,
+            };
+            (located.peer, place)
+        })
+        .unzip())
+}
+
 async fn fetch_and_emit_peers(
     client: &DaemonClient,
     event_tx: &async_channel::Sender<DaemonUiEvent>,
@@ -2468,8 +2490,8 @@ async fn fetch_and_emit_peers(
     if !enabled {
         return true;
     }
-    match run_rpc(client.list_mthop_peers()).await {
-        Ok(peers) => {
+    match run_rpc(read_peers(client)).await {
+        Ok((peers, places)) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
                     .await
@@ -2481,6 +2503,7 @@ async fn fetch_and_emit_peers(
             event_tx
                 .send(DaemonUiEvent::MthopPeersSnapshot {
                     peers,
+                    places,
                     bus,
                     connection_generation,
                 })

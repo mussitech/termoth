@@ -79,6 +79,8 @@ Three groups in this order, each headed with its count; an empty group is not sh
 
 A row is one line: status dot, name, role tag, badge, status word and short age (`5m`, `2d`). The name has priority for the width: the tag is hidden when the name starts with it or when it does not fit, and so is the unread count. The name keeps about `12` characters: in a narrow roster the age gives way first, then the badge text turns compact (`↩1` to reply, `?1` asked), then the status word. The row tooltip holds all of it. Above `10` sessions a filter field appears; it also searches the offline group.
 
+**Going to a session.** With a daemon that places sessions, every row has a second line. A session in a pane of this window reads `Go to <title> ↵`, where `<title>` is the pane's own title, never text from the peer. The row has the pointer cursor and hover of a clickable row; a click, or the arrows and `Enter`, opens that workspace, tab and pane in the terminal view. It only focuses: nothing is typed or sent. The other rows read `In a pane not open here`, `Outside Termoth` or `Closed`, muted, and are not clickable. If the pane closed meanwhile, the view stays, says so and refreshes the list. An older daemon gets one-line rows and no click.
+
 ### Pending Asks
 
 Groups, never mixed: **Approvals**, then **Decisions**, then **Between agents**. A question between agents reads `X asks Y`, then its age and whether `Y` is open or closed, then up to three lines of the text, with no risk label. The shortcut line names only the keys that act on the selected item. Header buttons count what the person can act on; questions between agents are counted apart.

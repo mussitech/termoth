@@ -17,9 +17,9 @@ use gpui::{
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    SpawnPaneRequest, TerminalSize,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerLocation, MthopPeerStatus, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -37,8 +37,9 @@ use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
     AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, append_composer_input, append_composer_paste,
-    filter_inline_approvals, render_agent_view, sanitize_composer_input,
+    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerLink, append_composer_input,
+    append_composer_paste, clickable_peer_keys, effective_peer_filter, filter_inline_approvals,
+    group_peers, render_agent_view, sanitize_composer_input, step_peer_cursor,
     validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
@@ -392,6 +393,13 @@ pub struct WorkspaceView {
     agent_peer_filter: FindState,
     agent_peer_filter_focused: bool,
     agent_offline_peers_expanded: bool,
+    /// The peer the arrow keys are on, by the daemon's key.
+    // shortcut: the roster does not scroll to it; add that when a list outgrows the window.
+    agent_peer_cursor: Option<u64>,
+    /// The last click on a peer found its pane closed.
+    peer_pane_closed: bool,
+    /// Enter opened a peer's pane and is still down; its repeats must not reach the terminal.
+    swallow_held_enter: bool,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
@@ -692,6 +700,9 @@ impl WorkspaceView {
             agent_peer_filter: FindState::default(),
             agent_peer_filter_focused: false,
             agent_offline_peers_expanded: false,
+            agent_peer_cursor: None,
+            peer_pane_closed: false,
+            swallow_held_enter: false,
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
@@ -2366,6 +2377,8 @@ impl WorkspaceView {
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
             self.agent_peer_filter_focused = false;
+            self.peer_pane_closed = false;
+            self.agent_peer_cursor = None;
             self.agent_view_expanded_ask_id = None;
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
@@ -2438,6 +2451,8 @@ impl WorkspaceView {
         self.clear_agent_composer();
         self.agent_peer_filter_focused = false;
         self.agent_view_expanded_ask_id = None;
+        self.agent_peer_cursor = None;
+        self.peer_pane_closed = false;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
             self.asks_hub_action_guard_until = None;
@@ -2774,6 +2789,54 @@ impl WorkspaceView {
         // A confirmation never carries over to another connection.
         if self.daemon_restart_dialog.take().is_some() {
             self.sync_focus(window, cx);
+        }
+    }
+
+    /// Goes to the pane of a peer. Only focuses: nothing is typed or sent.
+    fn open_peer_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.contains_pane(pane_id) {
+            self.jump_to_pane(pane_id, window, cx);
+        } else {
+            self.peer_pane_closed = true;
+            self.daemon.list_mthop_peers();
+        }
+    }
+
+    /// Arrows, Enter and Escape on the peer list. `false` leaves the key to whoever else wants it.
+    fn handle_peer_cursor_key(
+        &mut self,
+        key: &str,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key == "escape" {
+            return self.agent_peer_cursor.take().is_some();
+        }
+        let peers = self.agent_peer_items();
+        let filter = effective_peer_filter(peers.len(), &self.agent_peer_filter.query);
+        let offline_shown = self.agent_offline_peers_expanded || !filter.trim().is_empty();
+        let keys = clickable_peer_keys(&group_peers(&peers, filter), offline_shown);
+        match key {
+            "up" | "down" => {
+                self.agent_peer_cursor =
+                    step_peer_cursor(&keys, self.agent_peer_cursor, key == "down");
+                self.agent_peer_cursor.is_some()
+            }
+            "enter" => {
+                let selected = peers.iter().find(|peer| {
+                    Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
+                });
+                let Some(PeerLink::InPane { pane_id, .. }) = selected.map(|peer| &peer.link) else {
+                    return false;
+                };
+                if !held {
+                    self.swallow_held_enter = true;
+                    self.open_peer_pane(*pane_id, window, cx);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3526,6 +3589,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::MthopPeersSnapshot {
                 mut peers,
+                places,
                 bus,
                 connection_generation,
             } => {
@@ -3542,6 +3606,7 @@ impl WorkspaceView {
                 }
                 self.control_plane.mthop_bus = bus;
                 self.control_plane.apply_mthop_peers(peers);
+                self.control_plane.mthop_places = places;
             }
             DaemonUiEvent::TimelineSnapshot {
                 pane_id,
@@ -4998,6 +5063,14 @@ impl WorkspaceView {
             return;
         }
 
+        if self.swallow_held_enter {
+            if key == "enter" && event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.swallow_held_enter = false;
+        }
+
         // Holding the inspector shortcut must not open and close it over and over.
         if event.is_held && is_hook_inspector_shortcut(mods, key) {
             cx.stop_propagation();
@@ -5630,6 +5703,18 @@ impl WorkspaceView {
             }
         }
 
+        // The peer list keys work from the filter too, never from the composer.
+        if in_agent_view
+            && !self.agent_composer_focused
+            && !mods.modified()
+            && matches!(key, "up" | "down" | "enter" | "escape")
+            && self.handle_peer_cursor_key(key, event.is_held, window, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // The Agent View peer filter captures typing only while focused.
         if in_agent_view && self.agent_peer_filter_captures_keys() {
             match key {
@@ -5826,6 +5911,65 @@ impl WorkspaceView {
 
         // 7. All remaining terminal keystrokes (including IME / dead-key composition) propagate
         // untouched to the focused `TerminalCanvas`.
+    }
+
+    /// The peers as the Agent View shows them, sanitised.
+    fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
+        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
+        for ask in &self.control_plane.pending_asks {
+            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
+                *awaiting_replies.entry(asker).or_default() += 1;
+            }
+        }
+
+        self.control_plane
+            .mthop_peers
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| {
+                let sanitized_name = self.sanitize(&peer.name);
+                let name = if sanitized_name.trim().is_empty() {
+                    SharedString::from("peer")
+                } else {
+                    SharedString::from(sanitized_name)
+                };
+                let agent = peer
+                    .agent
+                    .as_deref()
+                    .map(|raw| self.sanitize(raw))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SharedString::from);
+                let place = self.control_plane.mthop_places.get(index);
+                let link = match place.map(|place| place.location) {
+                    None => PeerLink::Unknown,
+                    Some(MthopPeerLocation::InPane(pane_id))
+                        if self.workspace.contains_pane(pane_id) =>
+                    {
+                        PeerLink::InPane {
+                            pane_id,
+                            title: SharedString::from(self.pane_display_title(pane_id)),
+                        }
+                    }
+                    Some(MthopPeerLocation::InPane(_)) => PeerLink::NotHere,
+                    Some(MthopPeerLocation::Outside) => PeerLink::Outside,
+                    Some(MthopPeerLocation::Closed) => PeerLink::Closed,
+                };
+                AgentPeerItem {
+                    key: place.map_or(0, |place| place.key),
+                    link,
+                    name,
+                    agent,
+                    status: peer.status,
+                    pending_messages: peer.pending_messages,
+                    needs_reply_count: peer.needs_reply_count,
+                    awaiting_reply_count: awaiting_replies
+                        .get(peer.name.as_str())
+                        .copied()
+                        .unwrap_or(0),
+                    last_used_at_ms: peer.last_used_at_ms,
+                }
+            })
+            .collect()
     }
 
     fn build_tab_subline(
@@ -6077,44 +6221,7 @@ impl WorkspaceView {
             }
         }
 
-        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
-        for ask in &self.control_plane.pending_asks {
-            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
-                *awaiting_replies.entry(asker).or_default() += 1;
-            }
-        }
-
-        let peers: Vec<AgentPeerItem> = self
-            .control_plane
-            .mthop_peers
-            .iter()
-            .map(|peer| {
-                let sanitized_name = self.sanitize(&peer.name);
-                let name = if sanitized_name.trim().is_empty() {
-                    SharedString::from("peer")
-                } else {
-                    SharedString::from(sanitized_name)
-                };
-                let agent = peer
-                    .agent
-                    .as_deref()
-                    .map(|raw| self.sanitize(raw))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(SharedString::from);
-                AgentPeerItem {
-                    name,
-                    agent,
-                    status: peer.status,
-                    pending_messages: peer.pending_messages,
-                    needs_reply_count: peer.needs_reply_count,
-                    awaiting_reply_count: awaiting_replies
-                        .get(peer.name.as_str())
-                        .copied()
-                        .unwrap_or(0),
-                    last_used_at_ms: peer.last_used_at_ms,
-                }
-            })
-            .collect();
+        let peers = self.agent_peer_items();
 
         let expanded_ask_id = self.agent_view_expanded_ask_id.as_deref();
         let inline_approvals: Vec<AsksHubAskItem> =
@@ -6209,6 +6316,10 @@ impl WorkspaceView {
             peer_filter: SharedString::from(self.agent_peer_filter.query.clone()),
             peer_filter_focused: self.agent_peer_filter_focused,
             offline_expanded: self.agent_offline_peers_expanded,
+            peer_cursor: self
+                .agent_peer_cursor
+                .filter(|_| !self.agent_composer_focused),
+            peer_pane_closed: self.peer_pane_closed,
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
             timeline_filter_label,
@@ -6968,6 +7079,15 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.agent_offline_peers_expanded = !this.agent_offline_peers_expanded;
+                        cx.notify();
+                    });
+                })
+            },
+            on_open_peer: {
+                let view = view.clone();
+                Rc::new(move |pane_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_peer_pane(pane_id, window, cx);
                         cx.notify();
                     });
                 })
