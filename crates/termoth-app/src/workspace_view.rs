@@ -824,7 +824,7 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
-            this.time_mthop_notice(window, cx);
+            this.unsee_mthop_notice(window);
             cx.notify();
         });
 
@@ -2758,7 +2758,6 @@ impl WorkspaceView {
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.control_plane.open_asks_hub();
-        self.mthop_notice.questions.dismiss();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
         self.asks_hub_deny
             .list_opened(&self.control_plane.asks_hub.deny_reason_draft);
@@ -4682,6 +4681,7 @@ impl WorkspaceView {
                 accounts,
                 can_forget,
                 bus,
+                read_ms,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -4700,7 +4700,7 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
-                self.mthop_notice.questions.peers_read(unix_now_ms());
+                self.mthop_notice.questions.peers_read(read_ms);
                 self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
                 // The card follows the sessions as soon as they are known.
@@ -9806,6 +9806,7 @@ impl Render for WorkspaceView {
             .child(footer);
 
         // An overlay opening or closing draws again, which stops or starts the card's time.
+        // A card whose time is up leaves in this frame.
         self.place_mthop_notice(&theme, window, cx);
         // Before the overlays, so that each of them covers it.
         root = root.children(self.render_mthop_notice(&theme, window, view.clone()));

@@ -43,6 +43,7 @@ use crate::control_plane_state::{
 };
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::state_persist::LayoutWrite;
+use crate::workspace_view::unix_now_ms;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -490,6 +491,8 @@ pub enum DaemonUiEvent {
         can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
+        /// The moment before the peers were read.
+        read_ms: u64,
         connection_generation: u64,
     },
     /// The answer to [`DaemonBridge::forget_mthop_sessions`].
@@ -3055,6 +3058,7 @@ async fn fetch_and_emit_peers(
     if !enabled {
         return true;
     }
+    let read_ms = unix_now_ms();
     match run_rpc(read_peers(client, proto_minor)).await {
         Ok(PeersRead {
             peers,
@@ -3077,6 +3081,7 @@ async fn fetch_and_emit_peers(
                     accounts,
                     can_forget,
                     bus,
+                    read_ms,
                     connection_generation,
                 })
                 .await

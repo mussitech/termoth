@@ -139,8 +139,10 @@ pub(super) struct ResumeState {
 impl ResumeState {
     pub(super) fn watch(window: &mut Window, cx: &mut Context<WorkspaceView>) -> Self {
         let view = cx.weak_entity();
-        let visibility = window.observe_window_visibility(move |visibility, _, cx| {
-            let _ = view.update(cx, |this, _| {
+        let visibility = window.observe_window_visibility(move |visibility, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.unsee_mthop_notice(window);
+                cx.notify();
                 this.resume.hidden = !visibility.is_visible();
                 if !this.resume.hidden {
                     this.daemon.list_mthop_peers();

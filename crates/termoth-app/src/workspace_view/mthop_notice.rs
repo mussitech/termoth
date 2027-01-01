@@ -1,7 +1,7 @@
 //! The view's side of [`crate::mthop_notice`] and of its card.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::Instant;
 
 use gpui::{AnyElement, Context, Task, WeakEntity, Window};
 use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
@@ -15,27 +15,26 @@ use crate::chrome::mthop_notice::{
 };
 use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
-use crate::mthop_notice::{Asked, QuestionNotices, Why};
+use crate::mthop_notice::{Asked, QuestionNotices, Sight, Why};
 
-/// How long the card stays where it can be seen.
-const LINGER: Duration = Duration::from_secs(10);
 /// Keeps the card under the Agent View's own header buttons.
 const AGENT_VIEW_HEADER_PX: f32 = 48.0;
 
 #[derive(Debug, Default)]
 pub(super) struct MthopNotice {
     pub(super) questions: QuestionNotices,
-    serial: u64,
-    /// `None` until the card is first drawn.
+    /// `None` until a card is first drawn.
     corner: Option<Corner>,
-    /// Takes the card down; dropping it cancels.
-    expiry: Option<Task<()>>,
+    /// Draws the frame the time in view is due at; dropping it cancels.
+    wake: Option<(Instant, Task<()>)>,
 }
 
 /// Which corner the card is in. It moves at most once, whatever the program does with the
 /// cursor.
 #[derive(Debug, Clone, Copy)]
 struct Corner {
+    /// Which card it was chosen for.
+    card: u64,
     bottom: bool,
     moved: bool,
 }
@@ -47,86 +46,93 @@ impl WorkspaceView {
         if !self.control_plane.has_snapshot() {
             return;
         }
-        let appears = self.mthop_notice.questions.is_empty();
-        let in_list = self.control_plane.asks_hub.open && window.is_window_active();
         let mut questions = std::mem::take(&mut self.mthop_notice.questions);
-        let joined = questions.observe(
-            &self.control_plane.pending_asks,
-            unix_now_ms(),
-            in_list,
-            |ask| self.asked_state(ask),
-        );
+        let joined = questions.observe(&self.control_plane.pending_asks, unix_now_ms(), |ask| {
+            self.question_texts
+                .contains_key(&ask.ask_id)
+                .then(|| self.asked_state(ask))
+        });
         self.mthop_notice.questions = questions;
         if joined {
             // Says where the asked session runs, for the card's action.
             self.daemon.list_mthop_peers();
-            if appears {
-                self.mthop_notice.serial = self.mthop_notice.serial.wrapping_add(1);
-                self.mthop_notice.corner = None;
-            }
         }
-        self.time_mthop_notice(window, cx);
+        self.unsee_mthop_notice(window);
         cx.notify();
     }
 
-    /// Runs the card's time only while it can be seen, from the start each time: not while the
-    /// window is behind, nor while an overlay covers the card. A question that joins does not
-    /// start it over.
-    pub(super) fn time_mthop_notice(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let active = window.is_window_active();
-        if active && self.control_plane.asks_hub.open {
-            // The list shows what the card held.
-            self.mthop_notice.questions.dismiss();
-        }
-        let drawn = self
-            .mthop_notice
-            .questions
-            .shown(&self.control_plane.pending_asks)
-            .first()
-            .is_some_and(|(ask, _)| self.question_texts.contains_key(&ask.ask_id));
-        if !(active && drawn && !self.has_overlay()) {
-            self.mthop_notice.expiry = None;
-        } else if self.mthop_notice.expiry.is_none() {
-            self.mthop_notice.expiry = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                cx.background_executor().timer(LINGER).await;
-                let _ = this.update(cx, |view, cx| {
-                    view.mthop_notice.questions.put_away(unix_now_ms());
-                    cx.notify();
-                });
-            }));
+    /// Stops the time in view when the window is behind or off screen, which may draw nothing
+    /// to say so.
+    pub(super) fn unsee_mthop_notice(&mut self, window: &Window) {
+        if !(window.is_window_active() && window.is_visible()) {
+            self.mthop_notice.questions.looked_away();
+            self.mthop_notice.wake = None;
         }
     }
 
-    /// For each frame: notes that the card is in view, and keeps its corner off the line the
-    /// cursor is on and off the find bar.
+    /// For each frame, and only there: counts the time in view, and keeps the card's corner
+    /// off the line the cursor is on and off the find bar.
     pub(super) fn place_mthop_notice(
         &mut self,
         theme: &TermothTheme,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.time_mthop_notice(window, cx);
-        if self.mthop_notice.expiry.is_some() {
-            self.mthop_notice.questions.saw();
-        }
+        let sight = if !(window.is_window_active() && window.is_visible()) {
+            Sight::Nothing
+        } else if self.control_plane.asks_hub.open {
+            Sight::List
+        } else if !self.has_overlay() {
+            Sight::Card
+        } else {
+            Sight::Nothing
+        };
+        let now = Instant::now();
+        self.mthop_notice.questions.drawn(sight, now, unix_now_ms());
+        self.wake_for_mthop_notice(now, cx);
         if self.mthop_notice.questions.is_empty() {
             self.mthop_notice.corner = None;
             return;
         }
-        let corner = self.mthop_notice.corner;
+        let card = self.mthop_notice.questions.card();
+        let corner = self
+            .mthop_notice
+            .corner
+            .filter(|corner| corner.card == card);
         let bottom = corner.is_some_and(|corner| corner.bottom);
         if corner.is_some_and(|corner| corner.moved)
             || !self.mthop_notice_covers(bottom, theme, window, cx)
         {
-            self.mthop_notice.corner.get_or_insert(Corner {
+            self.mthop_notice.corner = Some(corner.unwrap_or(Corner {
+                card,
                 bottom,
                 moved: false,
-            });
+            }));
             return;
         }
         self.mthop_notice.corner = Some(Corner {
+            card,
             bottom: !bottom,
             moved: corner.is_some(),
+        });
+    }
+
+    /// One frame at the time due, so that nothing is drawn in between.
+    fn wake_for_mthop_notice(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let due = self.mthop_notice.questions.due();
+        if self.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
+            return;
+        }
+        self.mthop_notice.wake = due.map(|due| {
+            let wait = due.saturating_duration_since(now);
+            let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.mthop_notice.wake = None;
+                    cx.notify();
+                });
+            });
+            (due, task)
         });
     }
 
@@ -222,7 +228,7 @@ impl WorkspaceView {
         };
         let ask_id = first.ask_id.clone();
         let pane = (shown.len() == 1).then(|| self.asked_pane(first)).flatten();
-        self.mthop_notice.questions.dismiss();
+        self.mthop_notice.questions.put_away(unix_now_ms());
         // The second click of a double click is not for what comes next.
         self.swallow_repeat_clicks = true;
         self.dismiss_inline_rename_if_active(window, cx);
@@ -257,7 +263,8 @@ impl WorkspaceView {
         let (_, width) = mthop_notice_span(window);
         // What "Go and see" does now: a button that comes to do something else starts over.
         let pane = (more == 0).then(|| self.asked_pane(first)).flatten();
-        let card = format!("{}-{}", self.mthop_notice.serial, first.ask_id);
+        let serial = self.mthop_notice.questions.card();
+        let card = format!("{serial}-{}", first.ask_id);
         let target = format!("{card}-{}-{pane:?}", more > 0);
 
         let open: UiAction = {
@@ -289,7 +296,7 @@ impl WorkspaceView {
                 width,
                 open_id: format!("mthop-notice-open-{target}").into(),
                 close_id: format!("mthop-notice-close-{card}").into(),
-                serial: self.mthop_notice.serial,
+                serial,
             },
             &open,
             &close,
