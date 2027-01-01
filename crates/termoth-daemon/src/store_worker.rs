@@ -362,6 +362,15 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
+    /// Queues a timeline event without waiting, so it keeps its place behind the writes already
+    /// queued. Returns `false` if the queue did not take it.
+    pub(crate) fn try_insert_timeline_event(&self, record: NewTimelineEventRecord) -> bool {
+        let (reply, _) = oneshot::channel();
+        self.tx
+            .try_send(StoreOp::InsertTimelineEvent { record, reply })
+            .is_ok()
+    }
+
     /// Lists up to `limit` most recent persisted timeline events in chronological order.
     pub(crate) async fn list_timeline_events(
         &self,
@@ -620,7 +629,13 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
         }
         StoreOp::InsertTimelineEvent { record, reply } => {
             let res = store.insert_timeline_event(&record);
-            let _ = reply.send(res);
+            // A caller that did not wait cannot report the failure.
+            if let Err(Err(err)) = reply.send(res) {
+                tracing::warn!(
+                    error = %sanitize_ipc_error_message(&DaemonError::Store(err)),
+                    "failed to persist queued timeline event"
+                );
+            }
         }
         StoreOp::ListTimelineEvents {
             pane_id,
