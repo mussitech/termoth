@@ -5,13 +5,15 @@ mod pack;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonError, IpcEndpoint, MAX_QUEUED_INPUT_BYTES, StoreConfig,
-    default_ipc_endpoint, init_tracing, run_daemon_process,
+    default_ipc_endpoint, init_tracing, normalize_local_cwd, run_daemon_process,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
@@ -22,6 +24,8 @@ use termoth_protocol::{
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
+/// How long `ctl spawn` waits on the filesystem to compare two directories.
+const CWD_COMPARE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -613,8 +617,9 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
             rows,
             title,
         } => {
+            let cwd = cwd.map(|p| p.to_string_lossy().into_owned());
             let request = SpawnPaneRequest {
-                cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                cwd: cwd.clone(),
                 shell,
                 args: Vec::new(),
                 env: Vec::new(),
@@ -638,6 +643,9 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
                 })?;
             } else {
                 println!("{pane_id}");
+            }
+            if let Some(requested) = cwd {
+                warn_on_other_cwd(&client, pane_id, &requested).await;
             }
         }
         CtlAction::Send {
@@ -754,6 +762,57 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
 /// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
 /// default-ignorable invisibles and collapses line breaks/tabs to spaces so untrusted text
 /// cannot inject escape sequences or forge columns in human CLI output or stderr.
+/// Warns on stderr when the new pane is not in the directory asked for. The pane
+/// exists by now, so nothing here fails the command.
+async fn warn_on_other_cwd(client: &DaemonClient, pane_id: PaneId, requested: &str) {
+    let reported = client
+        .list_panes()
+        .await
+        .ok()
+        .and_then(|panes| panes.into_iter().find(|pane| pane.pane_id == pane_id))
+        .and_then(|pane| pane.cwd);
+    let warning = match Redactor::new() {
+        Ok(redactor) => {
+            let shown = |path: &str| redactor.redact_and_sanitize(path, true, usize::MAX);
+            match reported {
+                Some(actual) if is_same_dir(&redactor, requested, &actual) => return,
+                Some(actual) => format!(
+                    "{pane_id} is in {}, not in the requested {}",
+                    shown(&actual),
+                    shown(requested)
+                ),
+                None => format!(
+                    "cannot tell which directory {pane_id} is in; requested {}",
+                    shown(requested)
+                ),
+            }
+        }
+        Err(_) => format!("cannot check which directory {pane_id} is in"),
+    };
+    // A closed stderr must not change the exit code.
+    let _ = writeln!(io::stderr(), "termoth: warning: {warning}");
+}
+
+/// Whether the directory the daemon reports is the requested one, however each is spelled.
+fn is_same_dir(redactor: &Redactor, requested: &str, reported: &str) -> bool {
+    let wanted = normalize_local_cwd(requested).unwrap_or_else(|| requested.to_owned());
+    // The daemon reports its directory redacted.
+    if redactor.redact(&wanted) == reported {
+        return true;
+    }
+    // A stalled mount must not keep the command from ending.
+    let (tx, rx) = mpsc::channel();
+    let reported = reported.to_owned();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let same = matches!(
+            (std::fs::canonicalize(wanted), std::fs::canonicalize(reported)),
+            (Ok(wanted), Ok(reported)) if wanted == reported
+        );
+        let _ = tx.send(same);
+    });
+    rx.recv_timeout(CWD_COMPARE_WAIT).unwrap_or(false)
+}
+
 fn sanitize_terminal_text(input: &str) -> String {
     strip_terminal_escapes_and_invisibles(input, true)
 }
