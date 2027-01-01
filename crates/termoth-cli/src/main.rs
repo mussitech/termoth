@@ -3,7 +3,7 @@
 mod pack;
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -267,6 +267,8 @@ enum CliError {
     Daemon(#[from] DaemonError),
     #[error(transparent)]
     Pack(#[from] pack::PackError),
+    #[error("cannot resolve --cwd against the current directory: {0}")]
+    Cwd(io::Error),
 }
 
 /// Prints a clap usage error, help or version and returns clap's exit code.
@@ -341,7 +343,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
         TopCommand::Pack(args) => return Ok(pack::run(args)?),
         TopCommand::Daemon(args) => run_daemon(args).await,
-        TopCommand::Ctl(args) => run_ctl(args).await,
+        TopCommand::Ctl(args) => return run_ctl(args).await.map(|()| ExitCode::SUCCESS),
         TopCommand::Asks(args) => run_asks(args).await,
         TopCommand::Hooks(args) => run_hooks(args).await,
         TopCommand::Mthop(args) => run_mthop(args).await,
@@ -556,7 +558,7 @@ async fn run_timeline(args: TimelineArgs) -> Result<(), DaemonError> {
     Ok(())
 }
 
-async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
+async fn run_ctl(args: CtlArgs) -> Result<(), CliError> {
     let endpoint = resolve_endpoint(args.socket.as_deref())?;
     let client = DaemonClient::connect(&endpoint).await?;
 
@@ -617,9 +619,10 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
             rows,
             title,
         } => {
-            let cwd = cwd.map(|p| p.to_string_lossy().into_owned());
+            let asked = cwd.map(|p| p.to_string_lossy().into_owned());
+            let sent = asked.as_deref().map(absolute_dir).transpose()?;
             let request = SpawnPaneRequest {
-                cwd: cwd.clone(),
+                cwd: sent.clone(),
                 shell,
                 args: Vec::new(),
                 env: Vec::new(),
@@ -644,8 +647,8 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
             } else {
                 println!("{pane_id}");
             }
-            if let Some(requested) = cwd {
-                warn_on_other_cwd(&client, pane_id, &requested).await;
+            if let (Some(asked), Some(sent)) = (asked, sent) {
+                warn_on_other_cwd(&client, pane_id, &asked, &sent).await;
             }
         }
         CtlAction::Send {
@@ -762,9 +765,23 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
 /// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
 /// default-ignorable invisibles and collapses line breaks/tabs to spaces so untrusted text
 /// cannot inject escape sequences or forge columns in human CLI output or stderr.
+/// A directory as the daemon takes it: a relative one is made absolute against this
+/// process's current directory, which the daemon does not share.
+fn absolute_dir(dir: &str) -> Result<String, CliError> {
+    // The daemon also takes `file://` URIs, which are not relative paths.
+    if Path::new(dir).is_absolute() || normalize_local_cwd(dir).is_some() {
+        return Ok(dir.to_owned());
+    }
+    std::path::absolute(dir)
+        .map_err(CliError::Cwd)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CliError::Cwd(io::Error::other("the result is not valid UTF-8")))
+}
+
 /// Warns on stderr when the new pane is not in the directory asked for. The pane
 /// exists by now, so nothing here fails the command.
-async fn warn_on_other_cwd(client: &DaemonClient, pane_id: PaneId, requested: &str) {
+async fn warn_on_other_cwd(client: &DaemonClient, pane_id: PaneId, asked: &str, sent: &str) {
     let reported = client
         .list_panes()
         .await
@@ -775,15 +792,15 @@ async fn warn_on_other_cwd(client: &DaemonClient, pane_id: PaneId, requested: &s
         Ok(redactor) => {
             let shown = |path: &str| redactor.redact_and_sanitize(path, true, usize::MAX);
             match reported {
-                Some(actual) if is_same_dir(&redactor, requested, &actual) => return,
+                Some(actual) if is_same_dir(&redactor, sent, &actual) => return,
                 Some(actual) => format!(
                     "{pane_id} is in {}, not in the requested {}",
                     shown(&actual),
-                    shown(requested)
+                    shown(asked)
                 ),
                 None => format!(
                     "cannot tell which directory {pane_id} is in; requested {}",
-                    shown(requested)
+                    shown(asked)
                 ),
             }
         }
