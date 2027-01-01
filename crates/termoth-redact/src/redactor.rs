@@ -858,8 +858,11 @@ impl Redactor {
     }
 
     /// [`Self::redact_and_sanitize_with_count`] for text a person reads before approving it: line
-    /// breaks stay, and each control, bidirectional or invisible character outside a redacted span
-    /// is shown as `\u{27e8}U+XXXX\u{27e9}` instead of vanishing. The same spans are redacted.
+    /// breaks and tabs stay, a `\r\n` is one break, and each other control, bidirectional or
+    /// invisible character outside a redacted span is shown as `\u{27e8}U+XXXX\u{27e9}` instead of
+    /// vanishing. Right-to-left letters are marked too: drawn as themselves they reorder what is
+    /// around them, so that `mv \u{5d0} \u{5d1}` reads with its two names swapped.
+    /// The same spans are redacted.
     /// Apply it to the original text: a mark splits a secret for any later pass.
     #[must_use]
     pub fn redact_and_mark(&self, raw: &str) -> (String, usize) {
@@ -1743,9 +1746,11 @@ fn mark_hidden(
     pre_cleaned: &str,
     merged: &[(usize, usize, u8, String)],
 ) -> (String, usize) {
+    // A tab and a line feed lay text out, and are written as they are or not at all.
+    let is_marked = |ch: char| !matches!(ch, '\t' | '\n') && marked_kind(ch).is_some();
     let mark_all = |out: &mut String, start: usize, end: usize| {
         for ch in raw.get(start..end).unwrap_or_default().chars() {
-            if ch != '\n' && marked_kind(ch).is_some() {
+            if is_marked(ch) {
                 push_mark(out, ch);
             }
         }
@@ -1771,12 +1776,14 @@ fn mark_hidden(
         }
         if pre_pos >= redacted_to {
             match unit {
-                CleanUnit::Keep { ch, .. } if ch != '\n' && marked_kind(ch).is_some() => {
+                CleanUnit::Keep { ch, .. } if is_marked(ch) => {
                     push_mark(&mut out, ch);
                 }
                 CleanUnit::Keep { ch, .. } => out.push(ch),
                 CleanUnit::LineSep { start, end } => {
-                    mark_all(&mut out, start, end);
+                    if !is_crlf_unit(raw.as_bytes(), start, end) {
+                        mark_all(&mut out, start, end);
+                    }
                     out.push('\n');
                 }
                 CleanUnit::StrippedControlOrEscape { start, end }

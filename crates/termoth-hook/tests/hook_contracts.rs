@@ -1257,8 +1257,9 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "[REDACTED:aws_key:{}]",
         sha256_prefix4(b"AKIA01234567\n89ABCDEF")
     );
-    let split_summary = format!("Bash: echo {split_tag} a\u{27e8}U+202E\u{27e9}b");
-    let split_body = format!("echo {split_tag} a\u{27e8}U+202E\u{27e9}b");
+    let split_rest = "a\u{27e8}U+202E\u{27e9}b \u{27e8}U+05D0\u{27e9}";
+    let split_summary = format!("Bash: echo {split_tag} {split_rest}");
+    let split_body = format!("echo {split_tag} {split_rest}");
 
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
@@ -1560,8 +1561,8 @@ cargo build"#,
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"echo foo \\\r\n./evil.sh"}"#,
-            "[not shown: CommandLine] run_command: echo foo \\\u{27e8}U+000D\u{27e9}\n./evil.sh",
-            "[not shown: CommandLine]\necho foo \\\u{27e8}U+000D\u{27e9}\n./evil.sh",
+            "[not shown: CommandLine] run_command: echo foo \\\n./evil.sh",
+            "[not shown: CommandLine]\necho foo \\\n./evil.sh",
             Elevated,
         ),
         (
@@ -1988,19 +1989,19 @@ bash_command: d"#,
             option_body.as_str(),
             Elevated,
         ),
-        // Line breaks stay and what is hidden is marked, in the command and in the summary.
+        // Layout stays and what is hidden is marked, in the command and in the summary.
         (
             HookAgent::Claude,
             "Bash",
-            r#"{"command":"echo a\u200bb\r\nls\t-a"}"#,
-            "Bash: echo a\u{27e8}U+200B\u{27e9}b\u{27e8}U+000D\u{27e9}\nls\u{27e8}U+0009\u{27e9}-a",
-            "echo a\u{27e8}U+200B\u{27e9}b\u{27e8}U+000D\u{27e9}\nls\u{27e8}U+0009\u{27e9}-a",
+            r#"{"command":"echo a\u200bb\r\nls\t-a\rx"}"#,
+            "Bash: echo a\u{27e8}U+200B\u{27e9}b\nls\t-a\u{27e8}U+000D\u{27e9}\nx",
+            "echo a\u{27e8}U+200B\u{27e9}b\nls\t-a\u{27e8}U+000D\u{27e9}\nx",
             Normal,
         ),
         (
             HookAgent::Claude,
             "Bash",
-            r#"{"command":"echo AKIA0123\u200b4567\n89ABCDEF a\u202eb"}"#,
+            r#"{"command":"echo AKIA0123\u200b4567\n89ABCDEF a\u202eb \u05d0"}"#,
             split_summary.as_str(),
             split_body.as_str(),
             Normal,
