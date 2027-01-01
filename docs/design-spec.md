@@ -275,3 +275,32 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Update state:** under `Version`, one of `Not checked yet`, `Checking`, `Up to date`, `Update <version>` (accent), `Could not check`, `Off` or `Restart to update` (which wins, as the pill does), with a `Check now` link beside it that works with the switch off too.
 - **Opening:** `About Termoth` in the macOS application menu and in the command palette; both open this tab.
 
+## 17. Resume after a restart
+
+When the daemon is gone (Termoth opened again, the daemon crashed or was restarted), the tabs come back by themselves: same workspaces, order, titles, pins, folders, split directions and ratios, the selected tab and workspace, each terminal with a fresh shell. No dialog.
+
+- The selected tab opens first, then the other selected ones, then the rest, one shell at a time. A tab appears once all its terminals have started. A tab whose shell does not start stays saved and is tried again on the next connection; the others go on. Reopening stops 8 terminals short of the daemon's limit and goes on when there is room.
+- The layout file always holds every tab: open, waiting, starting or failed. A waiting tab is saved with the terminals already opened for it. After a stop at any moment, those go to their tab.
+- A live terminal joins a waiting tab only by record: the file names it for that tab, or this window just asked for it. Folder and order never decide. Any other live terminal (started from the command line, for one) gets its own tab, and is never closed unless the person closes that tab. One terminal joins one tab, and none that already has a tab is taken.
+- The record is written as soon as a shell has started. The daemon cannot say what a shell was opened for, so if the app dies in the moment between the two, or the answer to the request is lost, that shell comes back as one extra visible tab, and the waiting tab gets another shell. Nothing is closed or lost.
+- Before a split appears, the daemon's list must show all its terminals alive. One that ended is opened again once; if that happens twice, the tab waits for the next connection.
+- A workspace with tabs still to appear stays when its last open tab is closed. Closing the workspace itself drops them.
+- The saved selected tab is selected when it appears, unless the person chose another tab or, in the workspace on screen, pressed anything since.
+- A folder that is gone or not on this machine is replaced by the workspace's folder. An ssh terminal comes back as a local shell and never reconnects.
+- One window opens the saved tabs, never two. Another window keeps them waiting and takes over when the first is done or gone, after reading the file again. Until then it neither opens them nor writes the file, and keeps its own changes to save afterwards; if it is closed first, those changes of its layout are not saved. A terminal the file does not know gets its tab there at the second look, about 2 seconds later, because the first window may have just opened it.
+- A layout file that could not be read, or that another window wrote later, is written over only by a change the person makes.
+- Disk: titles, pins, order, selection, the split tree and each terminal's local folder (left out when redaction would change it), and per terminal with a session its name, tool, last use (to within 2 minutes) and whether it waits to be offered or was resumed here. No commands, environment or screen text.
+
+A terminal that was running an mthop session also offers to bring it back. It is a state of the pane header of §2, with the same height, padding, glyph size and type, never a floating layer. A lone pane shows the header only while it has something to offer, without the split controls.
+
+- Content: tool glyph, "`name` was running here", `Resume`, and `×` to stop offering. With two or more to bring back, the first also has `Resume all`, which starts them one after another.
+- In a narrow header these give way, in order: the split controls, "was running here", `Resume all`, then the end of the name. `Resume` and `×` always stay. A refusal, an error or "used since" takes the room of the name instead. The tooltip has the whole line.
+- A session whose tool is another, or last used over 10 minutes after it was last seen here, reads "`name`: used since". So does one whose saved tool or last use is not known. It has `Resume`, and `Resume all` leaves it out.
+- The header comes with its tab when the sessions are already known. On a lone pane the resumed session starts at the size it has once the header is gone.
+- No session starts without a click. The same actions are in the command palette.
+- `Resume` puts the session in the place of the empty shell. A shell that was used stays, and the session opens in a new tab. The tab is titled after the session while it runs, unless the person renamed it. The focus goes to it only if the person did nothing since.
+- While resuming the button reads `Resuming…` and does nothing. A refusal is written after the name and the button stays. A session that cannot be resumed, or that mthop no longer knows, is said in one line with no `Resume`.
+- A session open in another Termoth terminal reads "`name` is open in another terminal", with `Go to it`, which only moves the focus.
+- The offer leaves once the session stays open outside Termoth for 15 seconds or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
+- Which session a terminal runs is read from the daemon every `10s`, every `60s` while the window is not on screen, and when it comes back. The daemon reads the bus file and process ancestry; no program is started.
+- Closing a session on purpose is told from a shutdown by time: it is forgotten only after a connected daemon has shown the terminal alive without it for 15 seconds.

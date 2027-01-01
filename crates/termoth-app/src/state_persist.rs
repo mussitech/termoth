@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -21,6 +21,8 @@ use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
+use crate::session_memory::{RememberedSession, lenient_sessions};
+use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -130,7 +132,67 @@ pub struct PersistedTab {
     pub pane_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pane_titles: BTreeMap<u64, String>,
+    /// Agent session of each terminal, to offer it again once that terminal is gone.
+    #[serde(
+        default,
+        deserialize_with = "lenient_sessions",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub sessions: BTreeMap<u64, RememberedSession>,
+    /// The tab its workspace was showing.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub selected: bool,
+    /// Place among its workspace's tabs, while it waits in `recall`.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub position: Option<usize>,
+    /// Split tree; empty for a single terminal.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub layout: Vec<SplitStep>,
+    /// Local folder each terminal was in.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pane_dirs: BTreeMap<u64, String>,
+    /// Terminals already opened again while the tab waits in `recall`, by the one they stand for.
+    /// Ids of the daemon the file names.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub opened: BTreeMap<u64, u64>,
 }
+
+impl PersistedTab {
+    /// Bounds the terminals and drops what was saved about any other.
+    fn keep_listed_panes(&mut self) {
+        self.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+        let listed: BTreeSet<u64> = self.pane_ids.iter().copied().collect();
+        self.sessions.retain(|pane, _| listed.contains(pane));
+        self.opened.retain(|pane, _| listed.contains(pane));
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// Most nodes a tab's split tree can have.
+const MAX_SPLIT_STEPS: usize = MAX_PERSISTED_PANES_PER_TAB * 2;
 
 /// Persisted customization for a single sidebar workspace section.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,6 +207,10 @@ pub struct PersistedWorkspace {
     pub active: bool,
     #[serde(default)]
     pub tabs: Vec<PersistedTab>,
+    /// Tabs of a daemon that is gone, until their terminals are opened again. Their pane ids
+    /// only tie a terminal to what was saved about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recall: Vec<PersistedTab>,
 }
 
 impl PersistedWorkspace {
@@ -293,6 +359,12 @@ impl PersistedUiState {
                             pinned: tab.pinned,
                             pane_ids,
                             pane_titles,
+                            sessions: BTreeMap::new(),
+                            selected: project.active_tab == tab.id,
+                            position: None,
+                            layout: encode_split(&tab.root),
+                            pane_dirs: BTreeMap::new(),
+                            opened: BTreeMap::new(),
                         }
                     })
                     .collect();
@@ -304,6 +376,7 @@ impl PersistedUiState {
                     collapsed: project.collapsed,
                     active: workspace.active_project_id() == Some(project.id),
                     tabs,
+                    recall: Vec::new(),
                 }
             })
             .collect();
@@ -339,10 +412,14 @@ impl PersistedUiState {
         self.daemon_stamped = true;
     }
 
-    /// Drops every saved tab, and with it every pane id. Workspaces stay.
+    /// Drops every saved tab, and with it every pane id. Workspaces stay, and their tabs are
+    /// set aside in `recall` to be opened again.
     pub fn forget_tabs(&mut self) {
         for workspace in &mut self.workspaces {
-            workspace.tabs.clear();
+            workspace.recall = tabs_to_recall(
+                std::mem::take(&mut workspace.tabs),
+                std::mem::take(&mut workspace.recall),
+            );
         }
     }
 
@@ -357,13 +434,14 @@ impl PersistedUiState {
             ws.root_path = redact_and_cap(redactor, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
             ws.color = ws.resolved_color().as_str().to_owned();
             ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
-            for tab in &mut ws.tabs {
+            ws.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            for tab in ws.tabs.iter_mut().chain(&mut ws.recall) {
                 tab.custom_title = tab
                     .custom_title
                     .as_deref()
                     .map(|s| redact_and_cap(redactor, s, MAX_WORKSPACE_NAME_CHARS))
                     .filter(|s| !s.is_empty());
-                tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+                tab.keep_listed_panes();
                 let mut clean_titles = BTreeMap::new();
                 for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
                     let clean = redact_and_cap(redactor, title, MAX_WORKSPACE_NAME_CHARS);
@@ -372,6 +450,18 @@ impl PersistedUiState {
                     }
                 }
                 tab.pane_titles = clean_titles;
+                tab.sessions.retain(|_, session| {
+                    redact_and_cap(redactor, &session.name, MAX_WORKSPACE_NAME_CHARS)
+                        == session.name
+                });
+                tab.layout.truncate(MAX_SPLIT_STEPS);
+                // A folder the redactor would change no longer names anything: it is left out.
+                tab.pane_dirs.retain(|_, dir| {
+                    redact_and_cap(redactor, dir, MAX_PERSISTED_PATH_CHARS) == *dir
+                });
+                while tab.pane_dirs.len() > MAX_PERSISTED_PANES_PER_TAB {
+                    tab.pane_dirs.pop_last();
+                }
             }
         }
         self
@@ -391,13 +481,14 @@ impl PersistedUiState {
             ws.root_path = sanitize_display_text_opt(None, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
             ws.color = ws.resolved_color().as_str().to_owned();
             ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
-            for tab in &mut ws.tabs {
+            ws.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            for tab in ws.tabs.iter_mut().chain(&mut ws.recall) {
                 tab.custom_title = tab
                     .custom_title
                     .as_deref()
                     .map(|s| sanitize_persisted_label(None, s))
                     .filter(|s| !s.is_empty());
-                tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+                tab.keep_listed_panes();
                 let mut clean_titles = BTreeMap::new();
                 for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
                     let clean = sanitize_persisted_label(None, title);
@@ -406,6 +497,8 @@ impl PersistedUiState {
                     }
                 }
                 tab.pane_titles = clean_titles;
+                tab.pane_dirs.clear();
+                tab.layout.truncate(MAX_SPLIT_STEPS);
             }
         }
         self
@@ -800,6 +893,8 @@ struct SaverState {
     unsaved: Option<PersistedUiState>,
     /// The worker has not tried to write `unsaved` yet.
     queued: bool,
+    /// Write `unsaved` without waiting for more changes.
+    urgent: bool,
     /// Counts schedules, so a finished write drops only the layout it wrote.
     revision: u64,
     stopped: bool,
@@ -839,6 +934,13 @@ pub struct LatestLayout {
     pub state: Option<PersistedUiState>,
     /// An unsaved layout was just dropped because another window replaced the file.
     pub superseded: bool,
+}
+
+/// Held by the one window opening the recalled tabs.
+#[derive(Debug, Default)]
+pub struct RecallClaim {
+    /// Never read: dropping it releases the lock.
+    _lock: Option<fs::File>,
 }
 
 /// Non-blocking, debounced background writer for `workspace-ui.json`.
@@ -919,6 +1021,29 @@ impl UiStateSaver {
         Ok(LatestLayout { state, superseded })
     }
 
+    /// Takes the right to open the recalled tabs of this layout file, held until the returned
+    /// value is dropped, so two windows never open them twice. `None` while another holds it.
+    #[must_use]
+    pub fn claim_recall(&self) -> Option<RecallClaim> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK);
+        }
+        // A lock that cannot be taken at all must not cost the tabs.
+        let Ok(file) = options.open(self.path.with_file_name("recall.lock")) else {
+            return Some(RecallClaim::default());
+        };
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => None,
+            Ok(()) | Err(fs::TryLockError::Error(_)) => Some(RecallClaim { _lock: Some(file) }),
+        }
+    }
+
     /// Whether a scheduled layout is not on disk yet.
     #[must_use]
     pub fn has_unsaved(&self) -> bool {
@@ -931,6 +1056,13 @@ impl UiStateSaver {
         guard.unsaved = Some(state);
         guard.queued = true;
         guard.revision = guard.revision.wrapping_add(1);
+        self.shared.wake.notify_all();
+    }
+
+    /// Writes the scheduled layout now: it says what was just opened, which a crash must not lose.
+    pub fn hurry(&self) {
+        let mut guard = lock(&self.shared.state);
+        guard.urgent = guard.queued;
         self.shared.wake.notify_all();
     }
 
@@ -963,7 +1095,7 @@ fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
                     .wait(guard)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if guard.queued && !guard.stopped && !debounce.is_zero() {
+            if guard.queued && !guard.stopped && !guard.urgent && !debounce.is_zero() {
                 let (next_guard, _) = shared
                     .wake
                     .wait_timeout(guard, debounce)
@@ -994,6 +1126,7 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
     let (state, revision) = {
         let mut guard = lock(&shared.state);
         guard.queued = false;
+        guard.urgent = false;
         let Some(state) = guard.unsaved.clone() else {
             return;
         };

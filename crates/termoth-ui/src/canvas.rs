@@ -749,6 +749,14 @@ impl TerminalCanvas {
         self.last_reported_size = None;
     }
 
+    /// The size this terminal would have with `extra` more height, once it has been painted.
+    #[must_use]
+    pub fn size_with_extra_height(&self, extra: Pixels) -> Option<TerminalSize> {
+        let mut bounds = self.last_bounds?;
+        bounds.size.height += extra;
+        compute_terminal_size(bounds, self.last_cell_size)
+    }
+
     fn pointed_row(&self) -> Option<&ViewportRow> {
         self.viewport.row(self.pointer_row?)
     }

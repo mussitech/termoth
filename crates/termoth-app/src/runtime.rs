@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::Global;
 use termoth_daemon::{
@@ -193,6 +193,18 @@ pub enum SpawnPurpose {
     NewWorkspace { name: String, root_path: PathBuf },
     /// Fresh replacement shell for an existing pane.
     Restart { replacing_pane: PaneId },
+    /// Empty shell reopening one terminal of a saved tab, in `fallback` when its own folder is
+    /// gone.
+    Recall { fallback: PathBuf },
+}
+
+/// A folder on a dead mount counts as gone rather than holding the terminals behind it.
+async fn folder_exists(path: String) -> bool {
+    let look = tokio::task::spawn_blocking(move || std::path::Path::new(&path).is_dir());
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), look).await,
+        Ok(Ok(true))
+    )
 }
 
 /// What the footer and About call a daemon whose version the app cannot read.
@@ -363,6 +375,8 @@ pub enum DaemonUiEvent {
     /// Response to an explicit `list_panes` refresh.
     PaneList {
         panes: Vec<PaneSummary>,
+        /// When the list was asked for: a terminal opened later may be missing.
+        asked_at: Instant,
         connection_generation: u64,
     },
     /// Response to a `list_pane_pids` telemetry refresh mapping live panes to shell PIDs.
@@ -371,6 +385,8 @@ pub enum DaemonUiEvent {
         panes: Vec<PanePidInfo>,
         connection_generation: u64,
     },
+    /// A [`SpawnPurpose::Recall`] shell did not start.
+    RecallFailed { connection_generation: u64 },
     /// A newly spawned pane is ready to be placed in the workspace and attached.
     PaneSpawned {
         pane_id: PaneId,
@@ -617,6 +633,12 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("PendingAsksSnapshot")
                 .field("count", &asks.len())
                 .field("snapshot_seq", snapshot_seq)
+                .field("connection_generation", connection_generation)
+                .finish(),
+            Self::RecallFailed {
+                connection_generation,
+            } => f
+                .debug_struct("RecallFailed")
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::MthopResumeSlow {
@@ -1766,12 +1788,14 @@ impl DaemonBridge {
             return;
         };
         let event_tx = self.event_tx.clone();
+        let asked_at = Instant::now();
         self.rt.spawn(async move {
             match run_rpc(client.list_panes()).await {
                 Ok(panes) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneList {
                             panes,
+                            asked_at,
                             connection_generation,
                         })
                         .await;
@@ -1829,9 +1853,16 @@ impl DaemonBridge {
             return;
         };
         let initial_size = request.size;
-        let initial_cwd = request.cwd.as_deref().map(PathBuf::from);
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
+            let mut request = request;
+            if let SpawnPurpose::Recall { fallback } = &purpose
+                && let Some(cwd) = request.cwd.clone()
+                && !folder_exists(cwd).await
+            {
+                request.cwd = fallback.to_str().map(str::to_owned);
+            }
+            let initial_cwd = request.cwd.as_deref().map(PathBuf::from);
             match run_rpc(client.spawn_pane(request, title)).await {
                 Ok(pane_id) => {
                     let _ = event_tx
@@ -1845,6 +1876,13 @@ impl DaemonBridge {
                         .await;
                 }
                 Err(err) => {
+                    if matches!(purpose, SpawnPurpose::Recall { .. }) {
+                        let _ = event_tx
+                            .send(DaemonUiEvent::RecallFailed {
+                                connection_generation,
+                            })
+                            .await;
+                    }
                     let _ = event_tx
                         .send(DaemonUiEvent::Error {
                             context: "spawn_pane",
