@@ -278,50 +278,69 @@ impl RiskClassifier {
     ) {
         let pieces = text.split(['\r', '\n', ';', '&', '|', '(', ')', '{', '}', '`']);
         for piece in pieces.map(str::trim).filter(|piece| !piece.is_empty()) {
-            // An unmatched quote belongs to a span that was split apart.
-            let unmatched = ['\'', '"']
+            // An unmatched quote belongs to a span that was split apart. Read the piece without
+            // quotes, and also the text after that quote, which may be a nested script.
+            let unmatched: Vec<char> = ['\'', '"']
+                .into_iter()
+                .filter(|&quote| piece.matches(quote).count() % 2 == 1)
+                .collect();
+            let opened = unmatched
                 .iter()
-                .any(|&quote| piece.matches(quote).count() % 2 == 1);
-            let piece = if unmatched {
-                Cow::Owned(piece.replace(['\'', '"'], ""))
-            } else {
-                Cow::Borrowed(piece)
-            };
-            let verb = piece.split_whitespace().next().unwrap_or_default();
-            let mut found = Vec::new();
-            let mut level = RiskLevel::Normal;
-            self.evaluate_segment(&piece, 0, budget, &mut found, &mut level);
-            for finding in found {
-                let reliable = match finding.category {
-                    RiskCategory::RecursiveDelete
-                    | RiskCategory::ForceGitPush
-                    | RiskCategory::InsecurePermissions
-                    | RiskCategory::RawDiskWrite => true,
-                    RiskCategory::SensitivePathAccess => {
-                        matches!(verb, "echo" | "printf" | "cat" | "tee")
-                    }
-                    RiskCategory::ProductionDeploy => matches!(
-                        verb,
-                        "terraform"
-                            | "tofu"
-                            | "kubectl"
-                            | "helm"
-                            | "fly"
-                            | "flyctl"
-                            | "vercel"
-                            | "wrangler"
-                    ),
-                    RiskCategory::DestructiveSql | RiskCategory::ShellPipeExecution => false,
+                .filter_map(|&quote| piece.split_once(quote))
+                .map(|(_, rest)| rest);
+            for reading in std::iter::once(piece).chain(opened) {
+                let reading = if unmatched.is_empty() {
+                    Cow::Borrowed(reading)
+                } else {
+                    Cow::Owned(reading.replace(['\'', '"'], ""))
                 };
-                if reliable {
-                    push_finding(
-                        findings,
-                        highest,
-                        finding.level,
-                        finding.category,
-                        &finding.reason,
-                    );
+                self.evaluate_piece(&reading, budget, findings, highest);
+            }
+        }
+    }
+
+    /// Rates one piece of the blind reading and keeps the findings that are reliable on it.
+    fn evaluate_piece(
+        &self,
+        piece: &str,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        let verb = piece.split_whitespace().next().unwrap_or_default();
+        let mut found = Vec::new();
+        let mut level = RiskLevel::Normal;
+        self.evaluate_segment(piece, 0, budget, &mut found, &mut level);
+        for finding in found {
+            let reliable = match finding.category {
+                RiskCategory::RecursiveDelete
+                | RiskCategory::ForceGitPush
+                | RiskCategory::InsecurePermissions
+                | RiskCategory::RawDiskWrite => true,
+                RiskCategory::SensitivePathAccess => {
+                    matches!(verb, "echo" | "printf" | "cat" | "tee")
                 }
+                RiskCategory::ProductionDeploy => matches!(
+                    verb,
+                    "terraform"
+                        | "tofu"
+                        | "kubectl"
+                        | "helm"
+                        | "fly"
+                        | "flyctl"
+                        | "vercel"
+                        | "wrangler"
+                ),
+                RiskCategory::DestructiveSql | RiskCategory::ShellPipeExecution => false,
+            };
+            if reliable {
+                push_finding(
+                    findings,
+                    highest,
+                    finding.level,
+                    finding.category,
+                    &finding.reason,
+                );
             }
         }
     }

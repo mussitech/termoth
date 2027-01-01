@@ -276,8 +276,8 @@ mod tests {
             "rm \\\n -rf /",
             // Each row below hides the command from the shell-aware reading. In order: a line
             // break with escapes ignored, CR, `;`, `&`, `|`, `(`, `)`, `}`, backtick, an
-            // unmatched quote, matched quotes, joined lines, a redirect to a sensitive path and a
-            // deploy tool.
+            // unmatched quote, the script it opens, matched quotes, joined lines, a redirect to a
+            // sensitive path and a deploy tool.
             "# note \\\nrm -rf /",
             "# don't\rrm -rf /",
             "# don't\necho $(true)#; rm -rf /",
@@ -287,7 +287,8 @@ mod tests {
             "# don't\ncase x in x) rm -rf /;; esac",
             "# don't\n{ git push --force}",
             "# don't\necho `rm -rf /`",
-            "# don't\necho \"\n\"rm -rf /",
+            "# don't\necho \"\nrm\" -rf /",
+            "# don't\nbash -c 'rm -rf /; true'",
             "# don't\nbash -c 'rm -rf /'",
             "# don't\nrm \\\n -rf /",
             "# don't\necho x > .env",
