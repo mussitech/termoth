@@ -17,9 +17,10 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MthopBusState, MthopForgetRequest,
-    MthopForgetResult, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary,
-    PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
+    MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopResumeOutcome,
+    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -323,6 +324,18 @@ fn is_other_daemon(old: DaemonStamp, now: DaemonStamp) -> bool {
     old.instance_id != now.instance_id || matches!((old.pid, now.pid), (Some(a), Some(b)) if a != b)
 }
 
+/// What is known of the pane a resume named.
+#[derive(Debug, Clone)]
+pub enum ResumedPane {
+    Listed(PaneSummary),
+    /// The daemon listed its panes and this one is not among them.
+    Gone,
+    /// No pane was named, or the list failed: nothing is known.
+    Unlisted,
+    /// The request ended with the connection.
+    Lost,
+}
+
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
 pub enum DaemonUiEvent {
     /// Connected to `termothd` (external or in-process) with the current live pane list.
@@ -430,6 +443,15 @@ pub enum DaemonUiEvent {
     },
     /// The answer to [`DaemonBridge::forget_mthop_sessions`].
     MthopForgetFinished { reply: MthopForgetReply },
+    /// The answer to [`DaemonBridge::resume_mthop_session`]; the error is sanitised.
+    MthopResumeFinished {
+        outcome: Result<MthopResumeOutcome, String>,
+        /// What is known of the pane the outcome names.
+        pane: ResumedPane,
+        connection_generation: u64,
+    },
+    /// The resume is taking long; [`DaemonUiEvent::MthopResumeFinished`] still follows.
+    MthopResumeSlow { connection_generation: u64 },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
     TimelineSnapshot {
         pane_id: Option<PaneId>,
@@ -593,6 +615,16 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("count", &asks.len())
                 .field("snapshot_seq", snapshot_seq)
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::MthopResumeSlow {
+                connection_generation,
+            } => f
+                .debug_struct("MthopResumeSlow")
+                .field("connection_generation", connection_generation)
+                .finish(),
+            Self::MthopResumeFinished { outcome, .. } => f
+                .debug_struct("MthopResumeFinished")
+                .field("outcome", &outcome.as_ref().map_err(String::len))
                 .finish(),
             Self::MthopForgetFinished { reply } => f
                 .debug_struct("MthopForgetFinished")
@@ -2013,6 +2045,78 @@ impl DaemonBridge {
         true
     }
 
+    /// Asks the daemon to resume a closed session in a new pane and reports one
+    /// [`DaemonUiEvent::MthopResumeFinished`]. `false` when no daemon takes pane requests.
+    #[must_use]
+    pub fn resume_mthop_session(&self, session: MthopResumeRequest, size: TerminalSize) -> bool {
+        let Some((client, connection_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
+            return false;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let request = client.resume_mthop_session(session, size);
+            tokio::pin!(request);
+            let answer = match tokio::time::timeout(FORGET_TIMEOUT, &mut request).await {
+                Ok(answer) => answer,
+                // Not given up: a pane opened late must still get its tab.
+                Err(_) => {
+                    let _ = event_tx
+                        .send(DaemonUiEvent::MthopResumeSlow {
+                            connection_generation,
+                        })
+                        .await;
+                    request.await
+                }
+            };
+            let mut lost = false;
+            let outcome = match answer {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => Err("The daemon is too old to resume".to_owned()),
+                Err(err) => {
+                    lost = is_disconnect_error(&err);
+                    Err(sanitize_ipc_error_message(&err))
+                }
+            };
+            let named = match outcome {
+                Ok(MthopResumeOutcome::Started(pane_id)) => Some((pane_id, true)),
+                Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(pane))) => {
+                    pane.map(|pane_id| (pane_id, false))
+                }
+                _ => None,
+            };
+            let pane = match named {
+                Some((pane_id, new)) => match run_rpc(client.list_panes()).await {
+                    Ok(panes) => panes
+                        .into_iter()
+                        .find(|pane| pane.pane_id == pane_id)
+                        .map_or(ResumedPane::Gone, ResumedPane::Listed),
+                    // The pane just opened, so it gets its tab without the list.
+                    Err(_) if new => ResumedPane::Listed(PaneSummary {
+                        pane_id,
+                        status: PaneStatus::Idle,
+                        title: None,
+                        cwd: None,
+                        size,
+                    }),
+                    Err(_) => ResumedPane::Unlisted,
+                },
+                None if lost => ResumedPane::Lost,
+                None => ResumedPane::Unlisted,
+            };
+            let _ = event_tx
+                .send(DaemonUiEvent::MthopResumeFinished {
+                    outcome,
+                    pane,
+                    connection_generation,
+                })
+                .await;
+        });
+        true
+    }
+
     /// Triggers a coalesced refresh of both `mthop` peers and pending asks.
     pub fn list_mthop_peers_and_asks(&self) {
         self.control_plane_refresh
@@ -2534,20 +2638,35 @@ async fn fetch_and_emit_asks(
 }
 
 /// The peers with their places, or the peers alone from a daemon too old to place them.
-/// `can_forget` keeps the answer for the connection, so the version is asked for only once.
+/// `proto_minor` keeps the daemon's version for the connection, so it is asked for only once.
 async fn read_peers(
     client: &DaemonClient,
-    can_forget: &mut Option<bool>,
+    proto_minor: &mut Option<u16>,
 ) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>, bool), DaemonError> {
     let Some(located) = client.list_mthop_peer_locations().await? else {
         return Ok((client.list_mthop_peers().await?, Vec::new(), false));
     };
-    let can_forget = match *can_forget {
+    let minor = match *proto_minor {
         Some(known) => known,
-        // The daemon runs on this machine, and it cannot run `mthop` on Windows.
-        None => {
-            *can_forget.insert(!cfg!(windows) && client.ping().await?.1 >= MTHOP_FORGET_MIN_MINOR)
+        None => *proto_minor.insert(client.ping().await?.1),
+    };
+    // The daemon runs on this machine, and it cannot run `mthop` on Windows.
+    let can_forget = !cfg!(windows) && minor >= MTHOP_FORGET_MIN_MINOR;
+    let any_closed = located
+        .iter()
+        .any(|located| located.location == MthopPeerLocation::Closed);
+    let resumable = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
+        // Failing or hanging, it costs the resume rows only, never the list.
+        match tokio::time::timeout(RPC_TIMEOUT / 2, client.list_mthop_resumable()).await {
+            Ok(answer) => answer
+                .inspect_err(|err| log_control_plane_rpc_error("list_mthop_resumable", err))
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
         }
+    } else {
+        Vec::new()
     };
     let (peers, places) = located
         .into_iter()
@@ -2555,6 +2674,10 @@ async fn read_peers(
             let place = PeerPlace {
                 key: located.key,
                 location: located.location,
+                resume: resumable
+                    .iter()
+                    .find(|session| session.key == located.key)
+                    .copied(),
             };
             (located.peer, place)
         })
@@ -2567,12 +2690,12 @@ async fn fetch_and_emit_peers(
     event_tx: &async_channel::Sender<DaemonUiEvent>,
     connection_generation: u64,
     enabled: bool,
-    can_forget: &mut Option<bool>,
+    proto_minor: &mut Option<u16>,
 ) -> bool {
     if !enabled {
         return true;
     }
-    match run_rpc(read_peers(client, can_forget)).await {
+    match run_rpc(read_peers(client, proto_minor)).await {
         Ok((peers, places, can_forget)) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
@@ -2840,7 +2963,7 @@ async fn execute_control_plane_refresh(
     connection_generation: u64,
     req: ControlPlaneRefreshRequest,
     hooks: &mut HookFeed,
-    can_forget: &mut Option<bool>,
+    proto_minor: &mut Option<u16>,
 ) -> bool {
     if req.mask.hooks_reload {
         hooks.cursor = None;
@@ -2858,7 +2981,7 @@ async fn execute_control_plane_refresh(
             event_tx,
             connection_generation,
             req.mask.peers,
-            can_forget,
+            proto_minor,
         ),
         fetch_and_emit_timeline(
             client,
@@ -2893,7 +3016,7 @@ async fn run_control_plane_worker(
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
     // This worker serves one connection.
-    let mut can_forget = None;
+    let mut proto_minor = None;
 
     loop {
         let mut req = refresh_state.take_pending();
@@ -2923,7 +3046,7 @@ async fn run_control_plane_worker(
                 connection_generation,
                 req,
                 &mut hooks,
-                &mut can_forget,
+                &mut proto_minor,
             )
             .await
             {

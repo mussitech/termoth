@@ -973,7 +973,8 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     assert_eq!(
         secret_path_req.redacted_command,
         format!(
-            "[target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
+            "[not shown: hidden text that may contain another command - read the exact command]\n\
+             [target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
             sha256_prefix4(secret_path_val.as_bytes())
         )
     );
@@ -1117,7 +1118,10 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     };
     assert_eq!(
         csi_target_req.redacted_command,
-        format!("[not shown: hidden characters]\n[target: dir/{expected_split_tag}/f?x] echo ok")
+        format!(
+            "[not shown: hidden text that may contain another command - read the exact command, \
+             hidden characters]\n[target: dir/{expected_split_tag}/f?x] echo ok"
+        )
     );
     // A path shown with part of it redacted is not fully shown.
     assert_eq!(csi_target_req.risk_level, ApprovalRiskLevel::Elevated);
@@ -1221,8 +1225,10 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "TOKEN=[REDACTED:env_secret:{}]",
         sha256_prefix4(b"abcd1234")
     );
-    let token_summary = format!("[not shown: CommandLine] run_command: {token}");
-    let token_body = format!("[not shown: CommandLine]\n{token}");
+    let token_notice = "[not shown: CommandLine, hidden text that may contain another command - \
+                        read the exact command]";
+    let token_summary = format!("{token_notice} run_command: {token}");
+    let token_body = format!("{token_notice}\n{token}");
 
     let deep_dir = format!("/{}", "a".repeat(100));
     let deep_dir_input = serde_json::json!({ "command": "ls", "workdir": deep_dir }).to_string();
@@ -1238,10 +1244,12 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "TOKEN=[REDACTED:env_secret:{}] in:] ",
         sha256_prefix4(br"ab\[")
     );
-    let late_room = MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - late_head.len();
-    let late_body = format!("{header}\n{late_head}{}", "x".repeat(late_room));
+    let late_header = "[not shown: hidden text that may contain another command - \
+                       read the exact command, rest of text]";
+    let late_room = MAX_PROTOCOL_TEXT_BYTES - late_header.len() - 1 - late_head.len();
+    let late_body = format!("{late_header}\n{late_head}{}", "x".repeat(late_room));
     let late_summary = format!(
-        "{header} Bash: {late_head}{}",
+        "{late_header} Bash: {late_head}{}",
         "x".repeat(late_room - "Bash: ".len())
     );
 
@@ -1814,6 +1822,15 @@ bash_command: d"#,
             "[not shown: shell]\nmake install",
             Elevated,
         ),
+        // Flat shape without a path or a command: what is not shown is named, the envelope is not.
+        (
+            HookAgent::Generic,
+            "mcp__x__query",
+            r#"+"query":"x","body":"hi","session_id":"s","model":"m","effort":{"level":"high"}"#,
+            "[not shown: body] PermissionRequest mcp__x__query query=x",
+            "[not shown: body]\nmcp__x__query query=x",
+            Normal,
+        ),
         // A call without arguments: the agent's own envelope fields do not raise it.
         (
             HookAgent::Claude,
@@ -2044,8 +2061,12 @@ bash_command: d"#,
             Normal,
         ),
     ] {
+        // A leading `+` gives root fields of the flat shape, in place of a tool input.
+        let fields = input
+            .strip_prefix('+')
+            .map_or_else(|| format!(r#""tool_input":{input}"#), str::to_owned);
         let payload = format!(
-            r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
+            r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}",{fields}}}"#
         );
         let PreparedHook::Approval { request, .. } = prepare_hook_action(
             payload.as_bytes(),
@@ -2082,6 +2103,12 @@ bash_command: d"#,
         return Err("expected PreparedHook::Approval".into());
     };
     assert_eq!(request.risk_level, Elevated, "risk for a hostile filter");
+    assert!(
+        request
+            .redacted_command
+            .starts_with("[not shown: filter or command not fully checked"),
+        "notice for a hostile filter"
+    );
 
     Ok(())
 }
@@ -2102,6 +2129,10 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
 
     let long_dir = format!("/{}", "x".repeat(200));
     let (bearer_input, bearer_body) = bearer_request();
+    let bearer_notice =
+        "[not shown: hidden text that may contain another command - read the exact command]";
+    let bearer_summary = format!("{bearer_notice} PermissionRequest mcp__http__request");
+    let bearer_body = format!("{bearer_notice}\n{bearer_body}");
     let label = ["PRIVATE", " KEY-----"].concat();
     let swallow_input = format!(
         r#"{{"a":"TOKEN='abcd-----BEGIN {label}'-----END {label}","method":"DELETE","url":"https://api.example.com/prod","z":"'"}}"#
@@ -2111,9 +2142,9 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
             "mcp__http__request",
             "/repo",
             bearer_input.as_str(),
-            "PermissionRequest mcp__http__request",
+            bearer_summary.as_str(),
             bearer_body.as_str(),
-            Normal,
+            Elevated,
         ),
         (
             "Bash",
@@ -2233,6 +2264,197 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
         hook.await?;
     }
 
+    Ok(())
+}
+
+#[test]
+fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn Error>> {
+    const NOTICE: &str = "hidden text that may contain another command - read the exact command";
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+    let text = |command: &str| serde_json::json!({ "command": command });
+    let key = ["PRIVATE", " KEY"].concat();
+    let pem = format!("-----BEGIN {key}-----\nabcd\n-----END {key}-----");
+    let far = "x ".repeat(MAX_PROTOCOL_TEXT_BYTES);
+    // The text that must not be shown; none where nothing is redacted.
+    let cases = [
+        ("Bash", text("TOKEN=abcd;/tmp/evil.sh"), Some("evil")),
+        (
+            "Bash",
+            text("X=\"TOKEN=\" /tmp/evil.sh \"x\""),
+            Some("evil"),
+        ),
+        ("Bash", text("env {TOKEN=abcd,/tmp/evil.sh}"), Some("evil")),
+        ("Bash", text("env TOKEN=abcd$IFS/tmp/evil.sh"), Some("evil")),
+        ("Bash", text("true bearer\n/tmp/evil.sh"), Some("evil")),
+        (
+            "Bash",
+            text(&format!("TOKEN={pem};/tmp/evil.sh")),
+            Some("evil"),
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": ["env", "API_KEY=", "/tmp/evil.sh"] }),
+            Some("evil"),
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": "TOKEN=", "args": ["/tmp/evil.sh"] }),
+            Some("evil"),
+        ),
+        (
+            "mcp__runner__run",
+            serde_json::json!({ "commands": ["TOKEN=abcd;/tmp/evil.sh"] }),
+            Some("evil"),
+        ),
+        ("Bash", text("TOKEN=a;[ in: x ]"), Some("a;[")),
+        (
+            "Bash",
+            text(&format!("echo {far}TOKEN=abcd;/tmp/evil.sh")),
+            Some("evil"),
+        ),
+        ("Bash", text("TOKEN=abcd1234 ./run"), Some("abcd1234")),
+        ("Bash", text("TOKEN=$TOKEN ./run"), Some("$TOKEN")),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "description": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "path": "app.db", "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "path": "src", "pattern": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "pattern": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "Read",
+            serde_json::json!({ "file_path": "dir/token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "apply_patch",
+            text("*** Begin Patch\n*** Add File: a.env\n+TOKEN=abcd1234\n*** End Patch"),
+            Some("abcd1234"),
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "description": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "title": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "apply_patch",
+            text("*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"),
+            None,
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "query": "select 1" }),
+            None,
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "description": "list files" }),
+            None,
+        ),
+        ("Bash", text("ls; echo done"), None),
+        ("Bash", text("cargo test"), None),
+        ("Bash", text("echo '[REDACTED:'"), None),
+        (
+            "run_command",
+            serde_json::json!({ "CommandLine": "echo \"TOKEN=abc\"" }),
+            None,
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "path": "src", "pattern": "fn main", "glob": "*.rs" }),
+            None,
+        ),
+        ("Glob", serde_json::json!({ "pattern": "**/*.rs" }), None),
+        (
+            "Read",
+            serde_json::json!({ "file_path": "src/a.rs", "limit": 5 }),
+            None,
+        ),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "query": "select 1" }),
+            None,
+        ),
+        (
+            "Write",
+            serde_json::json!({ "file_path": "notes.txt", "content": "TOKEN=abcd;/tmp/evil.sh" }),
+            None,
+        ),
+    ];
+    for (tool_name, tool_input, hidden) in cases {
+        let mut payload = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": tool_name,
+        });
+        // The flat shape has the fields of the call at the root.
+        match (payload.as_object_mut(), tool_input.as_object()) {
+            (Some(root), Some(fields)) if tool_name.starts_with("mcp__flat__") => {
+                root.extend(fields.clone());
+            }
+            (Some(root), _) => {
+                root.insert("tool_input".to_owned(), tool_input.clone());
+            }
+            (None, _) => return Err("expected an object".into()),
+        }
+        let bytes = serde_json::to_vec(&payload)?;
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            &bytes,
+            HookAgent::Claude,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err(format!("expected an approval for {tool_input}").into());
+        };
+        let shown = format!("{}\n{}", request.summary, request.redacted_command);
+        let again = redactor.redact_and_sanitize(&request.redacted_command, false, usize::MAX);
+        assert_eq!(again, request.redacted_command, "{tool_input}");
+        let notices = usize::from(hidden.is_some());
+        assert_eq!(
+            request.redacted_command.matches(NOTICE).count(),
+            notices,
+            "{shown}"
+        );
+        assert_eq!(request.summary.matches(NOTICE).count(), notices, "{shown}");
+        if let Some(hidden) = hidden {
+            assert!(request.risk_level >= ApprovalRiskLevel::Elevated, "{shown}");
+            assert!(!shown.contains(hidden), "{shown}");
+        } else {
+            assert_eq!(request.risk_level, ApprovalRiskLevel::Normal, "{shown}");
+        }
+    }
     Ok(())
 }
 

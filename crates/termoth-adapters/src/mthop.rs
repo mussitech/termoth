@@ -58,6 +58,25 @@ macro_rules! select_listed_sessions {
     };
 }
 
+/// The open questions `m` put to the listed sessions `s`, shared by the count and the list so that
+/// they cannot disagree. The rule is `mthop`'s: a question carries `reply_by` until it is closed
+/// without an answer, and a notice from `mthop` itself answers nothing.
+macro_rules! from_open_questions {
+    () => {
+        "FROM messages AS m \
+         INNER JOIN sessions AS s ON s.name = m.recipient \
+         WHERE m.needs_reply = 1 \
+           AND m.reply_by IS NOT NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM messages AS r \
+               WHERE r.reply_to = m.id AND r.sender <> 'mthop' \
+           ) \
+           AND LOWER(s.name) NOT LIKE '% (forgotten)' \
+           AND s.name NOT IN ('cli', 'mthop', 'all') \
+           AND LOWER(m.sender) NOT LIKE '% (forgotten)'"
+    };
+}
+
 /// The columns of a [`MthopSessionRow`].
 macro_rules! session_row_columns {
     () => {
@@ -162,7 +181,7 @@ fn non_empty_env_os(name: &str) -> Option<OsString> {
     env::var_os(name).filter(|val| !val.is_empty())
 }
 
-/// Point-in-time read-only snapshot of discovered `mthop` peers and unanswered reply asks.
+/// Point-in-time read-only snapshot of discovered `mthop` peers and open questions.
 ///
 /// Uses a compact summary [`fmt::Debug`] implementation so structured logs never leak
 /// peer names or message excerpts.
@@ -283,8 +302,7 @@ impl MthopBridge {
         Ok(self.conn.pragma_query_one(None, "user_version")?)
     }
 
-    /// Captures a redacted read-only snapshot of active `mthop` peers and open unanswered
-    /// `needs_reply = 1` asks. A session runs when its process exists and the machine has not
+    /// Captures a redacted read-only snapshot of active `mthop` peers and open questions. A session runs when its process exists and the machine has not
     /// restarted since the row was used, as `mthop` itself decides.
     pub fn snapshot(
         &self,
@@ -574,22 +592,13 @@ fn query_pending_counts(conn: &Connection) -> Result<HashMap<String, u32>, Adapt
 }
 
 fn query_open_reply_counts(conn: &Connection) -> Result<HashMap<String, u32>, AdapterError> {
-    let mut stmt = conn.prepare(
-        "SELECT m.recipient, COUNT(*) AS total \
-         FROM messages AS m \
-         INNER JOIN sessions AS s ON s.name = m.recipient \
-         WHERE m.needs_reply = 1 \
-           AND LOWER(s.name) NOT LIKE '% (forgotten)' \
-           AND s.name NOT IN ('cli', 'mthop', 'all') \
-           AND LOWER(m.sender) NOT LIKE '% (forgotten)' \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM messages AS r \
-               WHERE r.reply_to = m.id AND r.sender = m.recipient \
-           ) \
-         GROUP BY m.recipient \
+    let mut stmt = conn.prepare(concat!(
+        "SELECT m.recipient, COUNT(*) AS total ",
+        from_open_questions!(),
+        " GROUP BY m.recipient \
          ORDER BY m.recipient ASC \
-         LIMIT ?1",
-    )?;
+         LIMIT ?1"
+    ))?;
     let rows = stmt.query_map([MAX_AGGREGATE_RECIPIENT_ROWS], |row| {
         let recipient: String = row.get(0)?;
         let total: i64 = row.get(1)?;
@@ -685,34 +694,21 @@ fn query_open_reply_asks(
 ) -> Result<Vec<PendingAskSummary>, AdapterError> {
     let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
     let limit = i64::try_from(MAX_PENDING_ASKS).unwrap_or(256);
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.sender, m.recipient, m.body, m.sent_at, m.reply_by \
-         FROM messages AS m \
-         INNER JOIN sessions AS s ON s.name = m.recipient \
-         WHERE m.needs_reply = 1 \
-           AND LOWER(m.recipient) NOT LIKE '% (forgotten)' \
-           AND m.recipient NOT IN ('cli', 'mthop', 'all') \
-           AND LOWER(m.sender) NOT LIKE '% (forgotten)' \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM messages AS r \
-               WHERE r.reply_to = m.id AND r.sender = m.recipient \
-           ) \
-         ORDER BY \
-           CASE WHEN m.reply_by IS NOT NULL AND m.reply_by > 0 AND m.reply_by <= ?1 THEN 0 ELSE 1 END ASC, \
-           CASE WHEN m.reply_by IS NOT NULL AND m.reply_by > 0 THEN 0 ELSE 1 END ASC, \
-           COALESCE(m.reply_by, 0) ASC, \
-           m.sent_at ASC, \
-           m.id ASC \
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map([now_i64, limit], |row| {
+    // The earliest `reply_by` first, which puts the overdue questions at the top.
+    let mut stmt = conn.prepare(concat!(
+        "SELECT m.id, m.sender, m.recipient, m.body, m.sent_at, m.reply_by ",
+        from_open_questions!(),
+        " ORDER BY m.reply_by ASC, m.sent_at ASC, m.id ASC \
+         LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map([limit], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
-            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, i64>(5)?,
         ))
     })?;
 
@@ -725,10 +721,7 @@ fn query_open_reply_asks(
         let title = redact_single_line(&title_raw, redactor, MAX_PROTOCOL_TEXT_BYTES);
         let detail = redact_text_bounded(&raw_body, redactor, MAX_PROTOCOL_TEXT_BYTES);
 
-        let overdue = reply_by
-            .and_then(|deadline| u64::try_from(deadline).ok())
-            .is_some_and(|deadline| deadline > 0 && now_ms >= deadline);
-        let risk_level = if overdue {
+        let risk_level = if reply_by < now_i64 {
             ApprovalRiskLevel::Elevated
         } else {
             ApprovalRiskLevel::Normal

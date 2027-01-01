@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
     ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, MAX_MTHOP_PEERS,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo, SpawnPaneRequest,
+    MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
+    SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -21,6 +22,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
 use crate::cwd_probe::{CwdProbes, Unused};
 use crate::mthop_forget::MthopForgetter;
+use crate::mthop_quota::MthopQuotaReader;
 use crate::mthop_resume::MthopResumer;
 use crate::pane_actor::{
     ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
@@ -39,6 +41,8 @@ const MAX_KEY_EVENT_LEN: usize = 64;
 const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
 /// One runs at a time; the rest wait for it, briefly.
 const MAX_INFLIGHT_FORGETS_PER_CONN: usize = 4;
+/// Apart from the other `mthop` requests: a quota read is slow and must not hold them up.
+const MAX_INFLIGHT_QUOTA_PER_CONN: usize = 2;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about
@@ -66,6 +70,7 @@ struct DaemonState {
     peer_locator: Arc<PeerLocator>,
     mthop_forgetter: Arc<MthopForgetter>,
     mthop_resumer: Arc<MthopResumer>,
+    mthop_quota: MthopQuotaReader,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     instance_id: u64,
@@ -277,6 +282,8 @@ impl DaemonServer {
         let connection_slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
         let mthop_watcher = control_plane.start_mthop_watcher();
         let mthop_resumer = Arc::new(MthopResumer::new(config.mthop_db_path.clone()));
+        let mthop_quota =
+            MthopQuotaReader::new(config.mthop_db_path.clone(), Arc::clone(&redactor));
         let mthop_forgetter = Arc::new(MthopForgetter::new(
             config.mthop_db_path.clone(),
             Arc::clone(&redactor),
@@ -294,6 +301,7 @@ impl DaemonServer {
             peer_locator: Arc::new(PeerLocator::new()),
             mthop_forgetter,
             mthop_resumer,
+            mthop_quota,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
@@ -348,7 +356,7 @@ impl DaemonServer {
                     break;
                 }
 
-                () = shutdown_notified => {
+                () = &mut shutdown_notified => {
                     break;
                 }
 
@@ -361,10 +369,21 @@ impl DaemonServer {
                             reg.live.remove(&pane_id);
                             reg.closing.remove(&pane_id);
                         }
-                        self.state
-                            .control_plane
-                            .supersede_for_pane(pane_id, "pane exited")
-                            .await;
+                        // A locked database holds this for seconds per ask. Shutdown does not
+                        // wait: it refuses the asks left over and saves them itself, under one
+                        // limit for all.
+                        let control_plane = Arc::clone(&self.state.control_plane);
+                        let superseded = control_plane.supersede_for_pane(pane_id, "pane exited");
+                        tokio::pin!(superseded);
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => self.state.request_shutdown(),
+                            () = &mut shutdown_notified => {}
+                            () = &mut superseded => continue,
+                        }
+                        // While the wait still holds its claims, so that none is released.
+                        control_plane.refuse_all_pending();
+                        break;
                     }
                 }
 
@@ -423,14 +442,15 @@ impl DaemonServer {
         self.state.lock_panes().shutting_down = true;
         self.state.request_shutdown();
 
+        // Refused before anything here waits, so that none can be approved meanwhile.
+        self.state.control_plane.refuse_all_pending();
+
         if let Some(watcher) = self.mthop_watcher.take() {
             watcher.stop().await;
         }
 
-        // Supersede all pending interactive approvals deterministically before draining
-        // connections so waiting hooks receive their `Superseded` outcome cleanly and SQLite
-        // records clean outcomes.
-        self.state.control_plane.shutdown_all_pending().await;
+        // Saved before draining connections, so SQLite records clean outcomes.
+        self.state.control_plane.save_refusals().await;
 
         // Signal all tracked client connection tasks to flush in-flight replies (including
         // `ApprovalSubmissionOutcome::Superseded`) and close cleanly before draining `panes`.
@@ -558,13 +578,14 @@ async fn handle_connection(
     let writer = reader.clone();
     let (outbound, outbound_rx) = ClientOutbound::channel();
     let writer_guard = WriterTaskGuard(Some(tokio::spawn(outbound_rx.run_writer(writer))));
-    let _client_guard = state
+    let client_guard = state
         .control_plane
         .register_client(client_id, outbound.clone());
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let conn_submit_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS_PER_CONN));
     let mut pending_submits: JoinSet<()> = JoinSet::new();
     let conn_forget_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_FORGETS_PER_CONN));
+    let conn_quota_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_QUOTA_PER_CONN));
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
@@ -656,9 +677,26 @@ async fn handle_connection(
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
                             let _conn_permit = conn_permit;
-                            let reply = cp
-                                .submit_approval(request, disc, pending_permit, hook_detail, exact)
-                                .await;
+                            // Dropping a submission cleans it up, as on any lost connection.
+                            let reply = tokio::select! {
+                                biased;
+                                reply = cp.submit_approval(
+                                    request,
+                                    disc,
+                                    pending_permit,
+                                    hook_detail,
+                                    exact,
+                                ) => reply,
+                                () = cp.shutdown_grace_elapsed() => {
+                                    tracing::warn!(
+                                        "refused an approval still unanswered at shutdown"
+                                    );
+                                    DaemonMessage::Error {
+                                        code: "shutting_down".to_owned(),
+                                        message: "daemon is shutting down".to_owned(),
+                                    }
+                                }
+                            };
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
@@ -707,9 +745,15 @@ async fn handle_connection(
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
-                    ClientMessage::ResumeMthopSession { session, size } => {
-                        // Shares the forget requests' limit: both run the user's shell.
-                        let Ok(slot) = Arc::clone(&conn_forget_slots).try_acquire_owned() else {
+                    msg @ (ClientMessage::ResumeMthopSession { .. }
+                    | ClientMessage::ResumeMthopSessionOn { .. }
+                    | ClientMessage::ReadMthopQuota { .. }) => {
+                        // Resuming shares the forget requests' limit: both run the user's shell.
+                        let slots = match msg {
+                            ClientMessage::ReadMthopQuota { .. } => &conn_quota_slots,
+                            _ => &conn_forget_slots,
+                        };
+                        let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
                             let reply = DaemonMessage::Error {
                                 code: "too_many_pending_mthop".to_owned(),
                                 message: "too many mthop requests in flight".to_owned(),
@@ -726,18 +770,9 @@ async fn handle_connection(
                         let out = outbound.clone();
                         tokio::spawn(async move {
                             let _slot = slot;
-                            let outcome = state
-                                .mthop_resumer
-                                .resume(
-                                    session,
-                                    size,
-                                    &state.cwd_probes,
-                                    |pane_id| state.get_pane(pane_id).is_some(),
-                                    async |request| state.spawn_pane(request, None).await,
-                                )
-                                .await;
-                            let reply = DaemonMessage::MthopSessionResumed { outcome };
-                            let _ = out.send_reply(req_id, reply).await;
+                            if let Some(reply) = run_mthop_request(&state, msg).await {
+                                let _ = out.send_reply(req_id, reply).await;
+                            }
                         });
                     }
                     msg => {
@@ -791,8 +826,8 @@ async fn handle_connection(
         }
     }
 
-    // On client disconnect (as opposed to graceful daemon shutdown where `shutdown_all_pending`
-    // has already superseded approvals), signal in-flight `SubmitApproval` tasks to expire
+    // On client disconnect (as opposed to graceful daemon shutdown where `refuse_all_pending`
+    // has already refused approvals), signal in-flight `SubmitApproval` tasks to expire
     // cleanly and commit `TimedOut` to SQLite before tearing down the connection.
     if !state.connections_draining.load(Ordering::Acquire) {
         let _ = disconnect_tx.send(true);
@@ -820,6 +855,9 @@ async fn handle_connection(
         }
     }
 
+    // The writer ends once every sender is gone and its queue is written; the registration
+    // holds one.
+    drop(client_guard);
     drop(outbound);
     writer_guard
         .finish_or_abort(Duration::from_millis(500))
@@ -828,6 +866,42 @@ async fn handle_connection(
     if shutdown_requested_by_client {
         state.request_shutdown();
     }
+}
+
+/// The requests that run programs; `None` for any other.
+async fn run_mthop_request(state: &Arc<DaemonState>, msg: ClientMessage) -> Option<DaemonMessage> {
+    let (session, size, account) = match msg {
+        ClientMessage::ReadMthopQuota { refresh } => {
+            let quota = state.mthop_quota.read(refresh).await;
+            return Some(DaemonMessage::MthopQuota { quota });
+        }
+        ClientMessage::ResumeMthopSession { session, size } => (session, size, None),
+        ClientMessage::ResumeMthopSessionOn {
+            session,
+            size,
+            account,
+        } => (session, size, Some(account)),
+        _ => return None,
+    };
+    let outcome = match account {
+        Some(account) if !state.mthop_quota.accepts(&account) => {
+            MthopResumeOutcome::Refused(MthopResumeRefusal::UnknownAccount)
+        }
+        account => {
+            state
+                .mthop_resumer
+                .resume(
+                    session,
+                    account,
+                    size,
+                    &state.cwd_probes,
+                    |pane_id| state.get_pane(pane_id).is_some(),
+                    async |request| state.spawn_pane(request, None).await,
+                )
+                .await
+        }
+    };
+    Some(DaemonMessage::MthopSessionResumed { outcome })
 }
 
 async fn dispatch_client_message(
@@ -1030,7 +1104,9 @@ async fn dispatch_client_message(
         },
         ClientMessage::SubmitApproval(_)
         | ClientMessage::ForgetMthopSessions { .. }
-        | ClientMessage::ResumeMthopSession { .. } => DispatchOutcome::Handled,
+        | ClientMessage::ResumeMthopSession { .. }
+        | ClientMessage::ResumeMthopSessionOn { .. }
+        | ClientMessage::ReadMthopQuota { .. } => DispatchOutcome::Handled,
         ClientMessage::ListMthopResumable => {
             let sessions = state.mthop_resumer.resumable().await;
             DispatchOutcome::Reply(DaemonMessage::MthopResumableSessions { sessions })

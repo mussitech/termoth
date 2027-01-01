@@ -26,6 +26,7 @@ mod live_text;
 mod lock_file;
 mod mthop_command;
 mod mthop_forget;
+mod mthop_quota;
 mod mthop_resume;
 mod offload;
 mod pane_actor;

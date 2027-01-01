@@ -12,7 +12,7 @@ use crate::payload::{
 
 /// Root fields of the agents' hook calls beyond [`ENVELOPE_KEYS`]. No tool receives them, so they
 /// are not looked into.
-const EVENT_KEYS: [&str; 9] = [
+pub(crate) const EVENT_KEYS: [&str; 9] = [
     "agent_id",
     "agent_type",
     "prompt_id",

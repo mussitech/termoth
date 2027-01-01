@@ -8,18 +8,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Size, SpringAnimation,
-    SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
-    px,
+    AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div,
+    Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
+    ScrollHandle, SharedString, Size, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopForgetRequest, MthopPeerLocation,
-    MthopPeerStatus, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    MthopPeerStatus, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -37,10 +38,11 @@ use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
     AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerCursorView, PeerLink, ReportScroll,
-    append_composer_input, append_composer_paste, clickable_peer_keys, effective_peer_filter,
-    filter_inline_approvals, group_peers, offline_group_shown, render_agent_view,
-    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction, PeerCursorView, PeerLink,
+    ReportScroll, append_composer_input, append_composer_paste, clickable_peer_keys,
+    effective_peer_filter, filter_inline_approvals, group_peers, offline_group_shown, peer_action,
+    render_agent_view, resume_refusal_text, sanitize_composer_input, step_peer_cursor,
+    validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -111,7 +113,7 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED,
+    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED, ResumedPane,
     SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
@@ -188,9 +190,34 @@ impl EnterRepeatGuard {
     }
 }
 
-/// The "That pane has closed" notice.
-#[derive(Debug, Default)]
-struct PeerClosedNotice {
+/// What the person is on, and how much they have done: taken when a resume is asked for and
+/// again when it is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersonAt {
+    surface: SurfaceMode,
+    project: Option<ProjectId>,
+    pane: Option<PaneId>,
+    /// Keys, clicks and wheel moves so far; a double-click counts once.
+    presses: u64,
+}
+
+/// A resumed tab takes the focus only from where it was asked for, with nothing pressed or moved
+/// since and nothing open over it.
+fn resume_takes_focus(asked: PersonAt, now: PersonAt, modal_open: bool) -> bool {
+    !modal_open && asked == now
+}
+
+/// The resume that has not been answered.
+#[derive(Debug, Clone, Copy)]
+struct PendingResume {
+    key: u64,
+    asked: PersonAt,
+}
+
+/// A notice in the peer list header: why a click on a peer did not go through.
+#[derive(Debug)]
+struct PeerNotice {
+    text: SharedString,
     /// Takes the notice down; set once the new list is in. Dropping it cancels.
     expiry: Option<Task<()>>,
 }
@@ -455,8 +482,20 @@ pub struct WorkspaceView {
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
-    /// Set while the view says that the pane of the last opened peer had closed.
-    peer_closed_notice: Option<PeerClosedNotice>,
+    /// Set while the peer list header says why a click did not go through.
+    peer_notice: Option<PeerNotice>,
+    /// No other resume is asked for while one is pending.
+    peer_resume: Option<PendingResume>,
+    /// A resumed pane opened behind the person, until they see it.
+    resumed_behind: Option<PaneId>,
+    /// A resume lost its connection: the next one looks for its pane.
+    resume_unheard: bool,
+    /// What the row under the mouse button showed when it went down.
+    peer_press: Option<PeerAction>,
+    /// What the row the arrows are on showed when they got there.
+    peer_cursor_aim: Option<PeerAction>,
+    /// Keys, clicks and wheel moves so far; a double-click counts once.
+    presses: u64,
     enter_repeat_guard: EnterRepeatGuard,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
@@ -763,7 +802,13 @@ impl WorkspaceView {
             peer_report_scroll: ReportScroll::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
-            peer_closed_notice: None,
+            peer_notice: None,
+            peer_resume: None,
+            resumed_behind: None,
+            resume_unheard: false,
+            peer_press: None,
+            peer_cursor_aim: None,
+            presses: 0,
             enter_repeat_guard: EnterRepeatGuard::default(),
             agent_composer_draft: String::new(),
             agent_composer_target: None,
@@ -943,7 +988,7 @@ impl WorkspaceView {
     fn reset_peer_list_state(&mut self) {
         self.agent_peer_filter_focused = false;
         self.agent_peer_cursor = None;
-        self.peer_closed_notice = None;
+        self.peer_notice = None;
     }
 
     fn leave_agent_view_surface(&mut self) {
@@ -2524,6 +2569,7 @@ impl WorkspaceView {
         if trigger == JumpTrigger::Enter {
             self.enter_repeat_guard.arm(Instant::now());
         }
+        self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
@@ -2884,13 +2930,173 @@ impl WorkspaceView {
             if trigger == JumpTrigger::Enter {
                 self.enter_repeat_guard.arm(Instant::now());
             }
-            self.peer_closed_notice = Some(PeerClosedNotice::default());
+            self.peer_notice = Some(PeerNotice {
+                text: "That pane has closed".into(),
+                expiry: None,
+            });
             self.daemon.list_mthop_peers();
         }
     }
 
-    fn expire_peer_closed_notice(&mut self, cx: &mut Context<Self>) {
-        let Some(notice) = self.peer_closed_notice.as_mut() else {
+    /// Does what a peer row showed.
+    fn run_peer_action(
+        &mut self,
+        action: PeerAction,
+        trigger: JumpTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PeerAction::Go(pane_id) => self.open_peer_pane(pane_id, trigger, window, cx),
+            PeerAction::Resume(session) => self.resume_peer(session, trigger, cx),
+        }
+    }
+
+    fn person_at(&self) -> PersonAt {
+        PersonAt {
+            surface: self.control_plane.surface_mode,
+            project: self.workspace.active_project_id(),
+            pane: self.workspace.active_pane(),
+            presses: self.presses,
+        }
+    }
+
+    /// Asks for a new tab that resumes a closed session, as the row showed it.
+    fn resume_peer(
+        &mut self,
+        session: MthopResumeRequest,
+        trigger: JumpTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        if trigger == JumpTrigger::Enter {
+            // The new tab takes the focus: a held `Enter` must not reach its terminal.
+            self.enter_repeat_guard.arm(Instant::now());
+        }
+        if self.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
+            return;
+        }
+        self.peer_notice = None;
+        let size = self.default_terminal_size(cx);
+        if self.daemon.resume_mthop_session(session, size) {
+            self.peer_resume = Some(PendingResume {
+                key: session.key,
+                asked: self.person_at(),
+            });
+        }
+    }
+
+    /// Says something about a resume where the person can see it: over the peer list, or in the
+    /// footer, which stays until dismissed.
+    fn say_about_resume(&mut self, text: impl Into<SharedString>) {
+        let text = text.into();
+        if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+            self.peer_notice = Some(PeerNotice { text, expiry: None });
+            // The notice stays until a few seconds after the new list is in.
+            self.daemon.list_mthop_peers();
+        } else if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
+            self.daemon_notice = Some(DaemonNotice {
+                text: text.into(),
+                important: false,
+            });
+        }
+    }
+
+    /// The connection a resume was asked on is gone, so its pane, if any, has to be looked for.
+    fn find_unheard_resume(&mut self) {
+        if self.daemon.accepts_pane_ops() {
+            self.daemon.list_panes();
+            self.say_about_resume("Reconnected while resuming: a tab appears if it opened");
+        } else {
+            self.resume_unheard = true;
+        }
+    }
+
+    fn finish_peer_resume(
+        &mut self,
+        asked: PersonAt,
+        outcome: Result<MthopResumeOutcome, String>,
+        pane: ResumedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(MthopResumeOutcome::Started(pane_id))
+            | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(pane_id)))) =>
+            {
+                self.show_resumed(asked, pane_id, pane, window, cx);
+            }
+            Ok(MthopResumeOutcome::Refused(why)) => {
+                self.say_about_resume(resume_refusal_text(why));
+            }
+            Ok(MthopResumeOutcome::Failed(reason)) => {
+                let reason = self.sanitize(&reason);
+                self.say_about_resume(reason);
+            }
+            Err(reason) => {
+                // The request may have gone through all the same.
+                self.daemon.list_panes();
+                // On a lost connection that list is dropped: list again after the next one.
+                self.resume_unheard |= matches!(pane, ResumedPane::Lost);
+                let reason = self.sanitize(&reason);
+                self.say_about_resume(reason);
+            }
+        }
+    }
+
+    /// Gives a resumed pane its tab, once, in the workspace it was asked from, and goes to it
+    /// only if the person is still there.
+    fn show_resumed(
+        &mut self,
+        asked: PersonAt,
+        pane_id: PaneId,
+        pane: ResumedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Judged before the tab is added, which may make it the active one.
+        let follow = resume_takes_focus(asked, self.person_at(), self.has_modal_or_inline_focus());
+        let had_terminal = self.workspace.active_pane().is_some();
+        if !self.workspace.contains_pane(pane_id) {
+            let summary = match pane {
+                ResumedPane::Listed(summary) => summary,
+                ResumedPane::Gone => {
+                    self.say_about_resume("That pane has closed");
+                    return;
+                }
+                ResumedPane::Unlisted | ResumedPane::Lost => {
+                    self.daemon.list_panes();
+                    self.say_about_resume("Could not look up the resumed terminal");
+                    return;
+                }
+            };
+            let keep = Selection::held(&self.workspace);
+            if let Some(project_id) = asked.project {
+                let cwd = summary
+                    .cwd
+                    .as_deref()
+                    .and_then(sanitize_local_cwd)
+                    .unwrap_or_else(|| self.default_cwd.clone());
+                let title = self.initial_title_for_summary(Some(&summary), &cwd);
+                let tab_id = self.alloc_tab_id();
+                add_tab_behind(&mut self.workspace, project_id, tab_id, title, pane_id);
+            }
+            self.sync_panes(vec![summary], keep, window, cx);
+            self.daemon.list_pane_pids();
+            self.schedule_ui_state_save();
+        }
+        if follow {
+            self.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
+        } else {
+            self.resumed_behind = Some(pane_id);
+            if !had_terminal {
+                // The new tab may be all its workspace shows; it still gets no keys.
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+    }
+
+    fn expire_peer_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = self.peer_notice.as_mut() else {
             return;
         };
         if notice.expiry.is_some() {
@@ -2901,7 +3107,7 @@ impl WorkspaceView {
                 .timer(PEER_CLOSED_NOTICE_LINGER)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.peer_closed_notice = None;
+                view.peer_notice = None;
                 cx.notify();
             });
         }));
@@ -2933,20 +3139,30 @@ impl WorkspaceView {
                 self.agent_peer_cursor =
                     step_peer_cursor(&keys, self.agent_peer_cursor, key == "down");
                 self.agent_peer_cursor_view.reveal();
+                self.peer_cursor_aim = peers
+                    .iter()
+                    .find(|peer| Some(peer.key) == self.agent_peer_cursor)
+                    .and_then(|peer| peer_action(peer, self.peer_resume.is_some()));
                 self.agent_peer_cursor.is_some()
             }
             "enter" => {
                 let selected = peers.iter().find(|peer| {
                     Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
                 });
-                let Some(PeerLink::InPane { pane_id, .. }) = selected.map(|peer| &peer.link) else {
+                let Some(selected) = selected else {
                     return false;
                 };
                 // A row scrolled out of view is shown first; the next press goes to it.
-                if !held && self.agent_peer_cursor_view.is_out_of_view() {
-                    self.agent_peer_cursor_view.reveal();
-                } else if !held {
-                    self.open_peer_pane(*pane_id, JumpTrigger::Enter, window, cx);
+                let reveal = self.agent_peer_cursor_view.is_out_of_view();
+                if !held {
+                    let shown = peer_action(selected, self.peer_resume.is_some());
+                    // A row that changed under the cursor only shows what it does now.
+                    let aimed = std::mem::replace(&mut self.peer_cursor_aim, shown);
+                    if reveal {
+                        self.agent_peer_cursor_view.reveal();
+                    } else if let Some(action) = shown.filter(|_| aimed == shown) {
+                        self.run_peer_action(action, JumpTrigger::Enter, window, cx);
+                    }
                 }
                 true
             }
@@ -3404,6 +3620,10 @@ impl WorkspaceView {
                 }
                 self.daemon.list_pane_pids();
                 self.sync_control_plane_active();
+                // The list above may be older than the pane a lost resume opened.
+                if std::mem::take(&mut self.resume_unheard) {
+                    self.find_unheard_resume();
+                }
             }
             DaemonUiEvent::ConnectionFailed {
                 connection_generation,
@@ -3464,8 +3684,17 @@ impl WorkspaceView {
                 if !self.daemon.is_accepted_generation(connection_generation) {
                     return;
                 }
-                self.sync_existing_panes(panes, window, cx);
-                self.daemon.list_pane_pids();
+                // Asked for to find panes that have no tab; the others stay as they are.
+                let missing: Vec<PaneSummary> = panes
+                    .into_iter()
+                    .filter(|pane| !self.workspace.contains_pane(pane.pane_id))
+                    .collect();
+                // An empty list would ask for a first terminal.
+                if !missing.is_empty() {
+                    self.sync_existing_panes(missing, window, cx);
+                    self.daemon.list_pane_pids();
+                    self.schedule_ui_state_save();
+                }
             }
             DaemonUiEvent::PanePids {
                 daemon_pid,
@@ -3829,7 +4058,30 @@ impl WorkspaceView {
                 self.control_plane.apply_mthop_peers(peers);
                 self.control_plane.mthop_places = places;
                 self.control_plane.mthop_can_forget = can_forget;
-                self.expire_peer_closed_notice(cx);
+                self.expire_peer_notice(cx);
+            }
+            DaemonUiEvent::MthopResumeSlow {
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.say_about_resume(
+                        "Still resuming: the tab appears when the daemon answers",
+                    );
+                }
+            }
+            DaemonUiEvent::MthopResumeFinished {
+                outcome,
+                pane,
+                connection_generation,
+            } => {
+                let Some(pending) = self.peer_resume.take() else {
+                    return;
+                };
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
+                } else {
+                    self.find_unheard_resume();
+                }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
                 if let Some(plan) = self.peer_forget.running.take() {
@@ -3946,6 +4198,17 @@ impl WorkspaceView {
     fn sync_existing_panes(
         &mut self,
         existing: Vec<PaneSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_panes(existing, None, window, cx);
+    }
+
+    /// Gives each unknown pane a tab, then selects `keep` again, or else what was selected.
+    fn sync_panes(
+        &mut self,
+        existing: Vec<PaneSummary>,
+        keep: Option<Selection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4095,7 +4358,7 @@ impl WorkspaceView {
             return;
         }
 
-        let selection = Selection::of(&self.workspace);
+        let keep = keep.or_else(|| Selection::of(&self.workspace));
         let mut attached_any = false;
         for pane_id in ordered_ids {
             let Some(summary) = summary_by_id.get(&pane_id) else {
@@ -4148,8 +4411,8 @@ impl WorkspaceView {
             self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
         }
-        if let Some(selection) = selection {
-            selection.restore(&mut self.workspace);
+        if let Some(keep) = keep {
+            keep.restore(&mut self.workspace);
         }
 
         if attached_any {
@@ -5300,6 +5563,7 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        self.presses = self.presses.wrapping_add(1);
 
         // Holding the inspector shortcut must not open and close it over and over.
         if event.is_held && is_hook_inspector_shortcut(mods, key) {
@@ -6169,10 +6433,17 @@ impl WorkspaceView {
                     }
                     Some(MthopPeerLocation::InPane(_)) => PeerLink::NotHere,
                     Some(MthopPeerLocation::Outside) => PeerLink::Outside,
-                    Some(MthopPeerLocation::Closed) => PeerLink::Closed,
+                    Some(MthopPeerLocation::Closed) => match place.and_then(|place| place.resume) {
+                        None => PeerLink::Closed,
+                        Some(session) => session
+                            .blocked
+                            .map_or(PeerLink::Resumable, PeerLink::Unresumable),
+                    },
                 };
-                let forgettable = link == PeerLink::Closed
-                    && name.as_ref() == peer.name
+                let forgettable = matches!(
+                    link,
+                    PeerLink::Closed | PeerLink::Resumable | PeerLink::Unresumable(_)
+                ) && name.as_ref() == peer.name
                     && is_forgettable_name(&peer.name);
                 AgentPeerItem {
                     forgettable,
@@ -6545,7 +6816,8 @@ impl WorkspaceView {
             peer_filter_focused: self.agent_peer_filter_focused,
             offline_expanded: self.agent_offline_peers_expanded,
             peer_cursor: self.agent_peer_cursor,
-            peer_pane_closed: self.peer_closed_notice.is_some(),
+            peer_notice: self.peer_notice.as_ref().map(|notice| notice.text.clone()),
+            resuming: self.peer_resume.map(|pending| pending.key),
             can_forget: self.control_plane.mthop_can_forget,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
@@ -6762,6 +7034,8 @@ impl WorkspaceView {
                 ))),
             },
             daemon_restart_offered: self.daemon_build.offers_restart(),
+            resumed_behind: self.resumed_behind.is_some(),
+            dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
             error_notice: self
                 .daemon_notice
                 .as_ref()
@@ -7315,11 +7589,20 @@ impl WorkspaceView {
                     });
                 })
             },
-            on_open_peer: {
+            on_press_peer: {
                 let view = view.clone();
-                Rc::new(move |pane_id, window, cx| {
+                Rc::new(move |action, _, cx| {
+                    let _ = view.update(cx, |this, _| this.peer_press = Some(action));
+                })
+            },
+            on_click_peer: {
+                let view = view.clone();
+                Rc::new(move |action, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.open_peer_pane(pane_id, JumpTrigger::Pointer, window, cx);
+                        // A row that changed between press and release does nothing.
+                        if this.peer_press.take() == Some(action) {
+                            this.run_peer_action(action, JumpTrigger::Pointer, window, cx);
+                        }
                         cx.notify();
                     });
                 })
@@ -7949,6 +8232,14 @@ impl Render for WorkspaceView {
             )
         };
 
+        // Gone, or on screen: nothing left to point at.
+        let on_screen = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            .then(|| self.workspace.active_pane())
+            .flatten();
+        let workspace = &self.workspace;
+        self.resumed_behind
+            .take_if(|pane| on_screen == Some(*pane) || !workspace.contains_pane(*pane));
+
         // Footer wiring.
         let footer_model = self.build_footer_model(cx);
         let footer_state = FooterState {
@@ -7956,6 +8247,18 @@ impl Render for WorkspaceView {
             window_width,
         };
         let footer_actions = FooterActions {
+            on_go_to_resumed: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        if let Some(pane_id) = this.resumed_behind {
+                            this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
             on_restart_daemon: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -8387,6 +8690,37 @@ impl Render for WorkspaceView {
         }
         let middle_row = sidebar_border.track(middle_row);
 
+        // Every click and wheel move in the window, also over what hides the root from hit tests.
+        let count_person_presses = {
+            let view = view.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    let pressed = view.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        // The second click of a double-click is part of the first.
+                        if phase == DispatchPhase::Capture && event.click_count <= 1 {
+                            let _ = pressed.update(cx, |this, _| {
+                                this.presses = this.presses.wrapping_add(1);
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        let moved = event.delta.pixel_delta(window.line_height());
+                        if phase == DispatchPhase::Capture
+                            && !(moved.x.is_zero() && moved.y.is_zero())
+                        {
+                            let _ = view.update(cx, |this, _| {
+                                this.presses = this.presses.wrapping_add(1);
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        };
+
         let mut root = div()
             .id("termoth-workspace-root")
             .relative()
@@ -8449,6 +8783,7 @@ impl Render for WorkspaceView {
                 this.enter_repeat_guard.disarm();
             }))
             .child(count_presses())
+            .child(count_person_presses)
             .child(titlebar)
             .child(middle_row)
             .child(footer);
@@ -8885,9 +9220,14 @@ struct Selection {
 }
 
 impl Selection {
-    /// `None` while there is no active terminal to keep.
+    /// `None` while there is no active terminal to keep, so that a learned one takes its place.
     fn of(tree: &WorkspaceTree) -> Option<Self> {
         tree.active_pane()?;
+        Self::held(tree)
+    }
+
+    /// What is selected, also on a workspace without a terminal. `None` with no workspace.
+    fn held(tree: &WorkspaceTree) -> Option<Self> {
         Some(Self {
             project: tree.active_project_id()?,
             tabs: tree
@@ -8904,6 +9244,23 @@ impl Selection {
             let _ = tree.select_tab(project, tab);
         }
         let _ = tree.select_project(self.project);
+    }
+}
+
+/// Adds the tab of a resumed pane to `project` and leaves the selection where it is. A
+/// workspace that had no tab still shows the new one.
+fn add_tab_behind(
+    tree: &mut WorkspaceTree,
+    project: ProjectId,
+    tab: TabId,
+    title: String,
+    pane: PaneId,
+) {
+    let held = Selection::held(tree);
+    // Fails if that workspace was closed: the session's folder then picks one.
+    let _ = tree.add_tab(project, tab, title, pane);
+    if let Some(held) = held {
+        held.restore(tree);
     }
 }
 
@@ -9076,7 +9433,57 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resumed_tab_takes_the_focus_only_from_where_it_was_asked() {
+        let asked = super::PersonAt {
+            surface: super::SurfaceMode::AgentView,
+            project: Some(super::ProjectId(1)),
+            pane: Some(super::PaneId(1)),
+            presses: 7,
+        };
+        let takes = super::resume_takes_focus;
+        assert!(takes(asked, asked, false));
+        assert!(!takes(asked, asked, true));
+        for now in [
+            super::PersonAt {
+                presses: 8,
+                ..asked
+            },
+            super::PersonAt {
+                surface: super::SurfaceMode::Terminal,
+                ..asked
+            },
+            super::PersonAt {
+                project: Some(super::ProjectId(2)),
+                ..asked
+            },
+            super::PersonAt {
+                pane: Some(super::PaneId(2)),
+                ..asked
+            },
+        ] {
+            assert!(!takes(asked, now, false), "{now:?}");
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn a_resumed_tab_opened_behind_leaves_the_person_on_an_empty_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (asked, empty) = (ProjectId(1), ProjectId(2));
+        let mut tree = WorkspaceTree::new();
+        tree.add_project(asked, "p", "/p", TabId(1), "t", PaneId(1))?;
+        tree.add_empty_project(empty, "q", "/q")?;
+        tree.select_project(empty)?;
+
+        add_tab_behind(&mut tree, asked, TabId(2), "resumed".to_owned(), PaneId(2));
+
+        assert!(tree.contains_pane(PaneId(2)));
+        assert_eq!(tree.active_project_id(), Some(empty));
+        assert_eq!(tree.active_pane(), None);
+        Ok(())
+    }
 
     #[test]
     fn the_enter_that_made_a_jump_never_reaches_the_terminal_by_repeating() {

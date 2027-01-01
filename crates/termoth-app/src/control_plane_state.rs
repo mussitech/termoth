@@ -6,8 +6,8 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
     HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState,
-    MthopPeerLocation, MthopPeerSummary, PaneId, PaneStatus, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, TimelineEventSummary,
+    MthopPeerLocation, MthopPeerSummary, MthopResumable, PaneId, PaneStatus, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -297,6 +297,8 @@ fn bound_hook_entry(entry: &mut HookHistoryEntry) {
 pub struct PeerPlace {
     pub key: u64,
     pub location: MthopPeerLocation,
+    /// For a closed one, from a daemon that can resume sessions.
+    pub resume: Option<MthopResumable>,
 }
 
 /// Pure-Rust, UI-agnostic mirror of the `termoth-daemon` M3 control plane.
