@@ -240,9 +240,9 @@ impl GhosttyPane {
         self.search = None;
     }
 
-    /// Where the selected match is now, for the frame being rendered. `None` without one, on the
-    /// other screen, or once its rows are gone.
-    pub(crate) fn find_mark(&self) -> Result<Option<FindMatch>, VtError> {
+    /// Where the selected match of the open search is now. `None` without one, on the other
+    /// screen, or once its rows are gone.
+    pub fn find_mark(&self) -> Result<Option<FindMatch>, VtError> {
         let Some(mark) = self.search.as_ref().and_then(|search| search.mark.as_ref()) else {
             return Ok(None);
         };
@@ -582,11 +582,11 @@ impl Search {
             all.remove(index);
             self.hits.retain(|other| *other != hit);
             stale += 1;
-            // The next request goes on dropping them.
+            // The next request goes on dropping them. The rest are counted but not yet read.
             if stale >= MAX_STALE_DROPS {
                 self.mark = None;
                 return Ok(FindOutcome::Found {
-                    total: 0,
+                    total: u32::try_from(all.len()).unwrap_or(MAX_FIND_MATCHES),
                     more: true,
                     selected: None,
                 });

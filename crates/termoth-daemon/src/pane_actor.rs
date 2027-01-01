@@ -641,7 +641,6 @@ struct FrameMeta {
     colors: RenderColors,
     scroll: Option<ScrollPosition>,
     exit_codes: Vec<PromptExitCode>,
-    find: Option<FindMatch>,
 }
 
 impl FrameMeta {
@@ -655,7 +654,6 @@ impl FrameMeta {
             colors: RenderColors::default(),
             scroll: None,
             exit_codes: Vec::new(),
-            find: None,
         }
     }
 
@@ -668,7 +666,6 @@ impl FrameMeta {
         self.colors = delta.colors;
         self.scroll = delta.scroll;
         self.exit_codes.clone_from(&delta.exit_codes);
-        self.find = delta.find;
     }
 }
 
@@ -861,7 +858,8 @@ struct PaneActor {
     mouse: MouseReporter,
     /// The primary screen must return to the bottom once the alternate one closes.
     bottom_after_alt: bool,
-    /// The one search of the pane: its client, and the request still to answer.
+    /// The one search of the pane: its client, and the request still to answer. The engine holds
+    /// that client's search and its mark, and no copy is kept: [`Self::end_find`] drops both.
     find: Option<FindJob>,
 }
 
@@ -1390,8 +1388,7 @@ impl PaneActor {
             .as_ref()
             .is_some_and(|job| job.client_id == client_id)
         {
-            self.find = None;
-            self.vt.find_close();
+            self.end_find();
         }
         self.subscribers.remove(&client_id);
         self.pending_mouse.take_from(client_id);
@@ -1473,9 +1470,9 @@ impl PaneActor {
         if query.is_empty() && self.find.as_ref().is_some_and(others) {
             return;
         }
-        // The match of another window's search is not the new one's before it is answered.
+        // Nothing of another window's search, its query or selection, goes on in the new one.
         if self.find.as_ref().is_some_and(others) {
-            self.last_frame_meta.find = None;
+            self.end_find();
         }
         self.find = self.vt.find_start(query, case_sensitive).then(|| FindJob {
             client_id,
@@ -1485,13 +1482,27 @@ impl PaneActor {
         self.flush_if_ready();
     }
 
-    /// The selected match as `client_id` is to see it: only who searches has it marked.
+    fn end_find(&mut self) {
+        self.find = None;
+        self.vt.find_close();
+    }
+
+    /// The selected match and the one client that is to see it, read from the engine each time.
+    fn find_mark(&self) -> Option<(ClientId, FindMatch)> {
+        let job = self.find.as_ref()?;
+        match self.vt.find_mark() {
+            Ok(mark) => Some((job.client_id, mark?)),
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search mark error");
+                None
+            }
+        }
+    }
+
     fn find_mark_of(&self, client_id: ClientId) -> Option<FindMatch> {
-        let searches = self
-            .find
-            .as_ref()
-            .is_some_and(|job| job.client_id == client_id);
-        self.last_frame_meta.find.filter(|_| searches)
+        self.find_mark()
+            .filter(|(searcher, _)| *searcher == client_id)
+            .map(|(_, mark)| mark)
     }
 
     fn find_slice(&mut self) {
@@ -1660,13 +1671,12 @@ impl PaneActor {
 
         self.extract_dirty_into_subscribers();
 
-        let searcher = self.find.as_ref().map(|job| job.client_id);
+        let chosen = self.find_mark();
         let mut closed_clients = Vec::new();
         for (&client_id, sub) in &mut self.subscribers {
-            let mark = self
-                .last_frame_meta
-                .find
-                .filter(|_| searcher == Some(client_id));
+            let mark = chosen
+                .filter(|(searcher, _)| *searcher == client_id)
+                .map(|(_, mark)| mark);
             if (!force_flush && sub.in_flight_seq.is_some())
                 || (!sub.dirty && sub.sent_find == mark)
             {

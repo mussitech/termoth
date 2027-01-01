@@ -165,14 +165,14 @@ fn interactive_shell_request(size: TerminalSize) -> SpawnPaneRequest {
     }
 }
 
-/// Takes frames until one marks a selected match, or with `marked` false until one marks none.
+/// Takes the next frame and says whether it marks a selected match.
 #[cfg(unix)]
-async fn wait_for_mark(client: &mut DaemonClient, marked: bool) -> Result<(), Box<dyn Error>> {
+async fn next_frame_marked(client: &mut DaemonClient) -> Result<bool, Box<dyn Error>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let event = tokio::time::timeout_at(deadline, client.recv_event())
             .await
-            .map_err(|_| format!("timed out waiting for a frame with marked={marked}"))?
+            .map_err(|_| "timed out waiting for a frame")?
             .ok_or("daemon disconnected")?;
         if let DaemonEvent::RenderDelta {
             pane_id,
@@ -181,11 +181,16 @@ async fn wait_for_mark(client: &mut DaemonClient, marked: bool) -> Result<(), Bo
         } = event
         {
             client.frame_ack(pane_id, seq).await?;
-            if delta.find.is_some() == marked {
-                return Ok(());
-            }
+            return Ok(delta.find.is_some());
         }
     }
+}
+
+/// Takes frames until one marks a selected match, or with `marked` false until one marks none.
+#[cfg(unix)]
+async fn wait_for_mark(client: &mut DaemonClient, marked: bool) -> Result<(), Box<dyn Error>> {
+    while next_frame_marked(client).await? != marked {}
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -224,6 +229,21 @@ async fn the_selected_match_is_marked_only_in_the_window_that_searches()
 
     let query = || "needle".to_owned();
     let step = FindStep::Nearest;
+    // A search that was closed, or whose window left, leaves no mark for the next one.
+    for leaves in [false, true] {
+        first.find_in_pane(pane_id, query(), true, step).await?;
+        wait_for_mark(&mut first, true).await?;
+        if leaves {
+            first.detach_pane(pane_id).await?;
+        } else {
+            let closed = String::new();
+            first.find_in_pane(pane_id, closed, true, step).await?;
+        }
+        let absent = "absent".to_owned();
+        second.find_in_pane(pane_id, absent, true, step).await?;
+        assert!(!next_frame_marked(&mut second).await?);
+    }
+    first.attach_pane(pane_id, size).await?;
     first.find_in_pane(pane_id, query(), true, step).await?;
     wait_for_mark(&mut first, true).await?;
     // The same match as the other window had: the frame still has to come.

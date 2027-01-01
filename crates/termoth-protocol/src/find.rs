@@ -44,7 +44,8 @@ pub enum FindOutcome {
         /// There are more matches than `total`, or may be: output kept part of the history from
         /// being read, and the next request reads on from there.
         more: bool,
-        /// `None` only when `total` is 0.
+        /// `None` when `total` is 0, or with `more` set when too many matches turned out to be
+        /// gone to select one yet.
         selected: Option<FindMatch>,
     },
     /// Not answered: a newer request replaced it, the search was closed, or the client detached or

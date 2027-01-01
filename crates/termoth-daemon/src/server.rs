@@ -45,10 +45,10 @@ const MAX_INFLIGHT_FORGETS_PER_CONN: usize = 4;
 /// Apart from the other `mthop` requests: a quota read is slow and must not hold them up.
 const MAX_INFLIGHT_QUOTA_PER_CONN: usize = 2;
 /// Apart too: asking whether questions can be closed must not use up the slots that close them.
+const MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN: usize = 2;
 /// A new search of a pane ends the one before, so only searches of many panes, or replies the
 /// client does not read, hold several of these.
 const MAX_INFLIGHT_FINDS_PER_CONN: usize = 16;
-const MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN: usize = 2;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about

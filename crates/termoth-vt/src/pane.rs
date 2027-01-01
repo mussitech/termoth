@@ -1066,6 +1066,7 @@ impl VtEngine for GhosttyPane {
         // SAFETY: `self.terminal.0` is live.
         unsafe { ghostty_terminal_reset(self.terminal.0) };
         self.layout += 1;
+        self.search = None;
         self.effect_sink.clear_state_for_reset();
         let _ = self.effect_sink.drain_effects();
         self.kitty_bridge.reset();

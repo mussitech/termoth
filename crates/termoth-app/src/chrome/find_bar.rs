@@ -116,13 +116,29 @@ impl FindPosition {
     }
 
     fn spot_for(&self, place: &FindPlace) -> Spot {
-        let hold = place.hold || self.pointer_over.get();
-        next_spot(self.spot.get(), hold, place, &Fit::new(place))
+        let hold = place.hold || (self.pointer_over.get() && !self.pane_changed(place));
+        let spot = match self.spot.get() {
+            // It was measured from a match in the pane as it was then.
+            Spot::Outside(_) if self.pane_changed(place) => Spot::Top,
+            spot => spot,
+        };
+        next_spot(spot, hold, place, &Fit::new(place))
+    }
+
+    /// Whether the pane has another size or place than where the bar was last drawn.
+    fn pane_changed(&self, place: &FindPlace) -> bool {
+        self.drawn
+            .get()
+            .is_some_and(|drawn| drawn.pane() != place.pane())
     }
 
     /// The bar's rectangle in `place`, which is remembered.
     fn draw(&self, place: &FindPlace) -> Fit {
         let spot = self.spot_for(place);
+        // The bar may have left the pointer, or become another element that is never told so.
+        if self.pane_changed(place) {
+            self.pointer_over.set(false);
+        }
         self.spot.set(spot);
         self.drawn.set(Some(*place));
         let mut at = Fit::new(place);
@@ -264,6 +280,16 @@ impl FindState {
                 ..
             } => "None yet".into(),
             FindStatus::History { total: 0, .. } => pick("No results", "None"),
+            // Counted, and none selected yet: the next step reads on.
+            FindStatus::History {
+                index: 0, total, ..
+            } => {
+                if short {
+                    format!("{}+", compact(total)).into()
+                } else {
+                    format!("{}+ found", grouped(total)).into()
+                }
+            }
             FindStatus::History { index, total, more } => {
                 let more = if more { "+" } else { "" };
                 if short {
@@ -334,6 +360,13 @@ pub struct FindPlace {
     pub over_neighbours: bool,
     /// What is typed is not answered yet, so the bar stays where it is.
     pub hold: bool,
+}
+
+impl FindPlace {
+    /// The pane's size and place.
+    fn pane(&self) -> (f32, f32, f32, bool) {
+        (self.left, self.width, self.height, self.at_bottom)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
