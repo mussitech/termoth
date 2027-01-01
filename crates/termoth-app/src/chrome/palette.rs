@@ -8,6 +8,7 @@ use gpui::{
 };
 use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
+use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, bounded_utf8_prefix, chrome_hairline,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
@@ -40,6 +41,7 @@ pub enum PaletteCommand {
     ToggleSidebar,
     ToggleSystemMonitor,
     PendingAsksHub,
+    HookInspector,
     ToggleAgentView,
     SettingsAndTools,
     RefreshControlPlane,
@@ -49,7 +51,7 @@ pub enum PaletteCommand {
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 25] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 26] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -69,6 +71,7 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 25] = [
     PaletteCommand::ToggleSidebar,
     PaletteCommand::ToggleSystemMonitor,
     PaletteCommand::PendingAsksHub,
+    PaletteCommand::HookInspector,
     PaletteCommand::ToggleAgentView,
     PaletteCommand::SettingsAndTools,
     PaletteCommand::RefreshControlPlane,
@@ -101,6 +104,7 @@ impl PaletteCommand {
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleSystemMonitor => "Toggle System Monitor",
             Self::PendingAsksHub => "Pending Asks Hub",
+            Self::HookInspector => "Hook Inspector",
             Self::ToggleAgentView => "Toggle Agent View",
             Self::SettingsAndTools => "Settings & Tools",
             Self::RefreshControlPlane => "Refresh Control Plane",
@@ -132,6 +136,7 @@ impl PaletteCommand {
             | Self::FocusDown => "Panes",
             Self::ToggleSidebar | Self::ToggleSystemMonitor | Self::SettingsAndTools => "View",
             Self::PendingAsksHub
+            | Self::HookInspector
             | Self::ToggleAgentView
             | Self::RefreshControlPlane
             | Self::RestartDaemon => "Control Plane",
@@ -157,6 +162,7 @@ impl PaletteCommand {
             Self::ToggleSidebar => Some(format_primary_shortcut("B")),
             Self::ToggleSystemMonitor => Some(format_secondary_shift_shortcut("M")),
             Self::PendingAsksHub => Some(format_primary_shortcut("J")),
+            Self::HookInspector => Some(format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY)),
             Self::ToggleAgentView => Some(format_secondary_shift_shortcut("V")),
             Self::SettingsAndTools => Some(format_primary_shortcut(",")),
             Self::FindInTerminal => Some(format_primary_shortcut("F")),
