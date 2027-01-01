@@ -510,12 +510,12 @@ fn execute_store_op(
                             "failed to record approval hook event"
                         );
                     }
-                    let resolved = commit.resolved == 1;
-                    if resolved {
-                        approval_starts.remove(&approval_id);
-                    }
-                    resolved
+                    commit.resolved == 1
                 });
+            // `Ok(false)` also means resolved: the daemon only sends the recorded digest.
+            if res.is_ok() {
+                approval_starts.remove(&approval_id);
+            }
             let _ = reply.send(res);
         }
         StoreOp::InsertTimelineEvent { record, reply } => {

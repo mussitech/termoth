@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use termoth_redact::Redactor;
 
 use crate::queries::{clamp_limit, require_non_empty};
@@ -20,7 +20,8 @@ pub const MAX_HOOK_EVENTS: usize = 5_000;
 /// Default maximum number of rows retained in `timeline_events` before oldest rows are pruned.
 pub const MAX_STORED_TIMELINE_EVENTS: usize = 10_000;
 
-/// Default maximum number of rows retained in `hook_events` before oldest rows are pruned.
+/// Default maximum number of rows retained in `hook_events` per class before the first inserted
+/// are pruned. Approval events (`outcome IS NOT NULL`) and external events each get this quota.
 pub const MAX_STORED_HOOK_EVENTS: usize = 5_000;
 
 /// Default maximum number of resolved rows retained in `approvals` before oldest resolved rows are pruned.
@@ -42,7 +43,8 @@ const PRUNE_RESOLVED_APPROVALS_SQL: &str = "DELETE FROM approvals
 pub struct ApprovalCommit {
     /// Approval rows moved out of `pending` by this call.
     pub resolved: usize,
-    /// Why the hook event for those rows was dropped; the transition itself is committed.
+    /// Why a hook event was not written. The transitions counted in `resolved` are committed
+    /// either way.
     pub event_error: Option<StoreError>,
 }
 
@@ -54,6 +56,14 @@ struct CasUpdate<'a> {
     resolved_at_ms: i64,
     waited_ms: Option<u64>,
 }
+
+const PRUNE_HOOK_EVENTS_SQL: &str = "DELETE FROM hook_events
+ WHERE seq IN (
+     SELECT seq FROM hook_events
+     WHERE (outcome IS NOT NULL) = ?1
+     ORDER BY seq DESC
+     LIMIT -1 OFFSET ?2
+   )";
 
 const MAX_TAG_BYTES: usize = 128;
 const MAX_TITLE_BYTES: usize = 512;
@@ -208,6 +218,8 @@ impl Store {
 
     /// [`Store::resolve_approval_cas`] recording how long the requester waited.
     ///
+    /// The event's `outcome` is the stored decision. It does not prove that the requester
+    /// received it.
     /// The winning transition writes exactly one hook event in the same transaction. If that
     /// write fails, the transition is committed alone and the failure is returned in
     /// [`ApprovalCommit::event_error`].
@@ -233,28 +245,26 @@ impl Store {
             waited_ms,
         };
         match self.try_resolve(&update, true)? {
-            Ok(resolved) => Ok(ApprovalCommit {
-                resolved,
-                event_error: None,
-            }),
+            Ok(commit) => Ok(commit),
             Err(event_error) => {
-                let resolved = self.try_resolve(&update, false)??;
+                let commit = self.try_resolve(&update, false)??;
                 Ok(ApprovalCommit {
-                    resolved,
                     event_error: Some(event_error),
+                    ..commit
                 })
             }
         }
     }
 
-    /// Runs one CAS transaction. The outer error means the transition failed; the inner one
-    /// means the hook event spoiled the transaction, which was rolled back.
+    /// Runs one CAS transaction. The outer error means the transition failed. The inner one
+    /// means the event write took the whole transaction with it (aborted or failed `COMMIT`),
+    /// so the caller retries without the event.
     fn try_resolve(
         &self,
         update: &CasUpdate<'_>,
         with_event: bool,
-    ) -> Result<Result<usize, StoreError>, StoreError> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+    ) -> Result<Result<ApprovalCommit, StoreError>, StoreError> {
+        let mut tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let resolved = {
             let mut stmt = tx.prepare_cached(
                 "UPDATE approvals
@@ -271,33 +281,57 @@ impl Store {
                 update.expected_payload_sha256.as_slice(),
             ])?
         };
+        let mut event_error = None;
         if resolved == 0 {
-            return Ok(Ok(0));
+            return Ok(Ok(ApprovalCommit {
+                resolved,
+                event_error,
+            }));
         }
         if with_event
             && let Err(err) =
-                self.insert_approval_hook_event(&tx, update.approval_id, update.waited_ms)
+                self.write_approval_event(&mut tx, update.approval_id, update.waited_ms)
         {
-            return Ok(Err(err));
+            if tx.is_autocommit() {
+                return Ok(Err(err));
+            }
+            event_error = Some(err);
         }
         tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?
             .execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
         match tx.commit() {
-            Ok(()) => Ok(Ok(resolved)),
+            Ok(()) => Ok(Ok(ApprovalCommit {
+                resolved,
+                event_error,
+            })),
             Err(err) if with_event => Ok(Err(err.into())),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Inserts and prunes the approval event inside a savepoint, so a failure undoes only the
+    /// event and `tx` keeps its transition and write lock.
+    fn write_approval_event(
+        &self,
+        tx: &mut Transaction<'_>,
+        approval_id: i64,
+        waited_ms: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let savepoint = tx.savepoint()?;
+        self.insert_approval_hook_event(&savepoint, approval_id, waited_ms)?;
+        savepoint.commit()?;
+        Ok(())
     }
 
     /// Writes the hook event describing an approval that just reached its final state, built
     /// only from the already-redacted approval row.
     fn insert_approval_hook_event(
         &self,
-        tx: &Transaction<'_>,
+        conn: &Connection,
         approval_id: i64,
         waited_ms: Option<u64>,
     ) -> Result<(), StoreError> {
-        let (pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms) = tx
+        let (pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms) = conn
             .prepare_cached(
                 "SELECT pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms
                  FROM approvals
@@ -314,7 +348,7 @@ impl Store {
                 ))
             })?;
         self.insert_hook_event(
-            tx,
+            conn,
             &NewHookEventRecord {
                 pane_id: pane_id
                     .map(|id| i64_to_u64(id, "approvals", "pane_id"))
@@ -380,15 +414,12 @@ impl Store {
         }
 
         match self.try_supersede(resolved_at_ms, true)? {
-            Ok(resolved) => Ok(ApprovalCommit {
-                resolved,
-                event_error: None,
-            }),
+            Ok(commit) => Ok(commit),
             Err(event_error) => {
-                let resolved = self.try_supersede(resolved_at_ms, false)??;
+                let commit = self.try_supersede(resolved_at_ms, false)??;
                 Ok(ApprovalCommit {
-                    resolved,
                     event_error: Some(event_error),
+                    ..commit
                 })
             }
         }
@@ -399,14 +430,18 @@ impl Store {
         &self,
         resolved_at_ms: i64,
         with_event: bool,
-    ) -> Result<Result<usize, StoreError>, StoreError> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+    ) -> Result<Result<ApprovalCommit, StoreError>, StoreError> {
+        let mut tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let pending_ids = tx
             .prepare_cached("SELECT approval_id FROM approvals WHERE outcome IS NULL")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut event_error = None;
         if pending_ids.is_empty() {
-            return Ok(Ok(0));
+            return Ok(Ok(ApprovalCommit {
+                resolved: 0,
+                event_error,
+            }));
         }
         let updated = tx
             .prepare_cached(
@@ -420,17 +455,23 @@ impl Store {
                 resolved_at_ms,
             ])?;
         if with_event {
-            // The process that started these waits is gone, so their length is unknown.
+            // This process did not see these waits begin, so their length is unknown.
             for approval_id in pending_ids {
-                if let Err(err) = self.insert_approval_hook_event(&tx, approval_id, None) {
-                    return Ok(Err(err));
+                if let Err(err) = self.write_approval_event(&mut tx, approval_id, None) {
+                    if tx.is_autocommit() {
+                        return Ok(Err(err));
+                    }
+                    event_error.get_or_insert(err);
                 }
             }
         }
         tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?
             .execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
         match tx.commit() {
-            Ok(()) => Ok(Ok(updated)),
+            Ok(()) => Ok(Ok(ApprovalCommit {
+                resolved: updated,
+                event_error,
+            })),
             Err(err) if with_event => Ok(Err(err.into())),
             Err(err) => Err(err.into()),
         }
@@ -590,8 +631,8 @@ impl Store {
 
     /// Persists a redacted hook execution event and enforces automatic bounded retention.
     ///
-    /// Oldest rows beyond the configured hook-event retention cap are pruned atomically in the
-    /// same transaction.
+    /// Rows of the same class (approval or external) beyond the retention cap are pruned in
+    /// insertion order, atomically in the same transaction. Timestamps never decide eviction.
     pub fn record_hook_event(&self, record: &NewHookEventRecord) -> Result<(), StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         self.insert_hook_event(&tx, record)?;
@@ -601,7 +642,7 @@ impl Store {
 
     fn insert_hook_event(
         &self,
-        tx: &Transaction<'_>,
+        conn: &Connection,
         record: &NewHookEventRecord,
     ) -> Result<(), StoreError> {
         let pane_id = record
@@ -628,7 +669,7 @@ impl Store {
             .map(|text| redact_text(&self.redactor, text, MAX_TAG_BYTES, true));
 
         {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO hook_events (
                      pane_id, agent_kind, hook_name, detail,
                      exit_code, duration_ms, outcome, timestamp_ms
@@ -645,17 +686,11 @@ impl Store {
                 timestamp_ms,
             ])?;
         }
-        {
-            let mut prune_stmt = tx.prepare_cached(
-                "DELETE FROM hook_events
-                 WHERE seq IN (
-                     SELECT seq FROM hook_events
-                     ORDER BY timestamp_ms DESC, seq DESC
-                     LIMIT -1 OFFSET ?1
-                 )",
-            )?;
-            prune_stmt.execute(params![clamp_limit(self.max_stored_hook_events)])?;
-        }
+        conn.prepare_cached(PRUNE_HOOK_EVENTS_SQL)?
+            .execute(params![
+                record.outcome.is_some(),
+                clamp_limit(self.max_stored_hook_events)
+            ])?;
         Ok(())
     }
 
@@ -680,17 +715,14 @@ impl Store {
         Ok(events)
     }
 
-    /// Retains at most `max_rows` newest hook events overall, deleting older rows.
+    /// Retains at most `max_rows` last inserted hook events per class (approval and external),
+    /// deleting the rest.
     pub fn prune_hook_events(&self, max_rows: usize) -> Result<usize, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "DELETE FROM hook_events
-             WHERE seq IN (
-                 SELECT seq FROM hook_events
-                 ORDER BY timestamp_ms DESC, seq DESC
-                 LIMIT -1 OFFSET ?1
-             )",
-        )?;
-        let deleted = stmt.execute(params![clamp_limit(max_rows)])?;
+        let mut stmt = self.conn.prepare_cached(PRUNE_HOOK_EVENTS_SQL)?;
+        let mut deleted = 0;
+        for approval_events in [false, true] {
+            deleted += stmt.execute(params![approval_events, clamp_limit(max_rows)])?;
+        }
         Ok(deleted)
     }
 }

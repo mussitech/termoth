@@ -133,7 +133,7 @@ fn hook_outcome_chip(
             theme.colors.luz
         } else if lower.contains("den") || lower.contains("err") || lower.contains("fail") {
             theme.colors.erro
-        } else if lower.contains("timeout") || lower.contains("supersed") {
+        } else if lower.contains("timed_out") || lower.contains("supersed") {
             theme.colors.cursor
         } else {
             theme.colors.apagado

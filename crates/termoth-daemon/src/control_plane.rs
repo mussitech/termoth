@@ -1767,10 +1767,11 @@ impl ControlPlane {
         let detail =
             self.redactor
                 .redact_and_sanitize(&notice.detail, false, MAX_PROTOCOL_TEXT_BYTES);
-        let timestamp_ms = if notice.timestamp_ms == 0 {
-            now_unix_u64()
-        } else {
-            notice.timestamp_ms
+        // A client may not date an event ahead of the daemon clock.
+        let now_ms = now_unix_u64();
+        let timestamp_ms = match notice.timestamp_ms {
+            0 => now_ms,
+            sent => sent.min(now_ms),
         };
         let pane_opt = (notice.pane_id.0 != 0).then_some(notice.pane_id);
         let (agent_kind, actor) = parse_hook_agent_and_actor(&hook_name);

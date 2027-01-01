@@ -174,7 +174,8 @@ impl Store {
         })
     }
 
-    /// Configures automatic bounded retention caps for `timeline_events` and `hook_events`.
+    /// Configures automatic bounded retention caps for `timeline_events` and `hook_events`. The
+    /// hook cap applies separately to approval events and to external events.
     ///
     /// Both limits must be at least `1`.
     pub fn with_retention_limits(
