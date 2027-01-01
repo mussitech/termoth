@@ -376,19 +376,20 @@ impl RiskClassifier {
     /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
     /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
     ///
-    /// A line reading rates the line as if it were a command and matches SQL on the whole of it,
-    /// whatever its first word is, and on its segments and words, with no exception for SQL. It may
-    /// as well be prose or an argument, so what only these readings find is at most `Elevated` and
-    /// its reason names the line, numbered as shown: leading blank lines dropped and a lone CR
-    /// ending a line. Redaction that folds several lines into one is not known here. Findings only
+    /// A line reading rates the line as if it were a command, whatever its first word is, and
+    /// matches SQL on its segments and words as the reading of the whole text does. It may as well
+    /// be prose or an argument, so what only these readings find is at most `Elevated` and its
+    /// reason names the line, numbered as shown: leading blank lines dropped and a lone CR ending a
+    /// line. Redaction that folds several lines into one is not known here. Findings only
     /// accumulate, so the level never drops.
     ///
     /// Accepted false alarms: text that looks like a dangerous command on a line of a multi-line
-    /// request, such as a commit message, a description, a YAML entry or a heredoc. That includes
-    /// prose with "truncate" or "drop table", such as "truncate long titles", and a `DELETE FROM`
-    /// whose `WHERE` is on a later line. The only exception: a line that is just a quoted JSON key
-    /// and value is no deploy command. A continued command that cannot be joined whole counts as
-    /// not fully read, see [`continued_lines`].
+    /// request, such as the body of a commit message, a description, a YAML entry or a heredoc.
+    /// That includes prose with "truncate" or "drop table", such as "truncate long titles", and a
+    /// `DELETE FROM` whose `WHERE` is on a later line. The exceptions: SQL in the arguments of a git
+    /// metadata command, such as a one-line `git commit -m`, is not matched, and a line that is just
+    /// a quoted JSON key and value is no deploy command. A continued command that cannot be joined
+    /// whole counts as not fully read, see [`continued_lines`].
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
     /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
@@ -484,10 +485,6 @@ impl RiskClassifier {
             if let Some(rule) = SHELL_PIPE_RULES.get(matched.pattern().as_usize()) {
                 push_finding(findings, highest, rule.level, rule.category, rule.reason);
             }
-        }
-
-        if budget.extra {
-            self.match_sql(&preprocessed, findings, highest);
         }
 
         let (segments, open_quote) =

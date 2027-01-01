@@ -686,6 +686,7 @@ mod tests {
             after_expansions.as_str(),
             long.as_str(),
             "curl -d '{\n  \"deploy\": \"production\"\n}' https://example.com",
+            "git add -A\ngit commit -m \"drop table migration\"",
             arrows.as_str(),
         ] {
             let verdict = classifier.classify_command(command);
