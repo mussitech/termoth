@@ -8,11 +8,16 @@
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
 mod frame;
+mod hooks;
 mod messages;
 
 pub use frame::{
     ENVELOPE_HEADER_LEN, Envelope, EnvelopeHeader, FRAME_HEADER_LEN, FrameHeader, Lane, MAGIC,
     MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, decode_payload, encode_frame,
+};
+pub use hooks::{
+    ClientRequest, HOOK_HISTORY_MIN_MINOR, HookDetail, HookDetailKind, HookEventCursor,
+    HookHistory, HookHistoryEntry, HookHistoryQuery, ToolLabel,
 };
 pub use messages::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
@@ -644,6 +649,32 @@ mod tests {
             timeline_msg.default_lane(),
             timeline_msg,
         )?;
+
+        // An older client sends the message alone; an older daemon skips the detail of a newer
+        // one.
+        let submit = ClientMessage::EmitHookEvent(HookEventNotice {
+            pane_id: PaneId(7),
+            hook_name: "claude:PostToolUse".to_owned(),
+            detail: "done".to_owned(),
+            timestamp_ms: 1,
+        });
+        let old = encode_frame(Lane::EventsHooks, &Envelope::new(1, submit.clone()))?;
+        let (_, env) = decode_frame::<ClientRequest>(&old)?;
+        assert_eq!(env.payload.hook_detail, None);
+        let request = ClientRequest {
+            message: submit.clone(),
+            hook_detail: Some(HookDetail {
+                kind: HookDetailKind::Command,
+                tool: Some("Bash".to_owned()),
+            }),
+        };
+        let mut new = encode_frame(Lane::EventsHooks, &Envelope::new(1, request.clone()))?;
+        assert_eq!(decode_frame::<ClientRequest>(&new)?.1.payload, request);
+        let minor_at = FRAME_HEADER_LEN + MAGIC.len() + 2;
+        new.get_mut(minor_at..minor_at + 2)
+            .ok_or("frame too short")?
+            .copy_from_slice(&(PROTOCOL_MINOR + 1).to_le_bytes());
+        assert_eq!(decode_frame::<ClientMessage>(&new)?.1.payload, submit);
 
         let list_hooks = ClientMessage::ListHookEvents { limit: Some(25) };
         assert_v13_round_trip(

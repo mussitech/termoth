@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ClientMessage, DaemonMessage, Envelope, HookEventNotice,
-    MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
+    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope, HookDetail,
+    HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
 };
 
 /// Upper bound on unsolicited broadcast frames (`req_id == 0`) skipped while awaiting a correlated
@@ -63,6 +63,7 @@ pub enum HookIpcError {
 pub async fn submit_approval(
     endpoint: &IpcEndpoint,
     request: SubmitApprovalRequest,
+    hook_detail: Option<HookDetail>,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
     let clamped_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
@@ -74,7 +75,13 @@ pub async fn submit_approval(
     let request_id: u64 = 1;
     let msg = ClientMessage::SubmitApproval(request);
     let lane = msg.default_lane();
-    let envelope = Envelope::new(request_id, msg);
+    let envelope = Envelope::new(
+        request_id,
+        ClientRequest {
+            message: msg,
+            hook_detail,
+        },
+    );
 
     tokio::time::timeout_at(deadline, write_framed(&mut stream, lane, &envelope))
         .await
@@ -127,6 +134,7 @@ pub async fn submit_approval(
 pub async fn emit_hook_event(
     endpoint: &IpcEndpoint,
     notice: HookEventNotice,
+    hook_detail: Option<HookDetail>,
     timeout: Duration,
 ) -> Result<(), HookIpcError> {
     let capped = timeout.min(MAX_INFO_HOOK_TIMEOUT);
@@ -139,7 +147,13 @@ pub async fn emit_hook_event(
     let request_id: u64 = 1;
     let msg = ClientMessage::EmitHookEvent(notice);
     let lane = msg.default_lane();
-    let envelope = Envelope::new(request_id, msg);
+    let envelope = Envelope::new(
+        request_id,
+        ClientRequest {
+            message: msg,
+            hook_detail,
+        },
+    );
 
     tokio::time::timeout_at(deadline, write_framed(&mut stream, lane, &envelope))
         .await

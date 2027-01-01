@@ -11,18 +11,20 @@ use termoth_adapters::{
     read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage,
-    HookEventNotice, HookEventSummary, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary,
-    PackStatus, PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, HookDetail,
+    HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
+    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PackStatus, PackSummary,
+    PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, ToolLabel,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    HookEventRecord, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, StoreError,
-    TimelineActor as StoreTimelineActor, TimelineDiffOrigin as StoreTimelineDiffOrigin,
-    TimelineEventRecord,
+    AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
+    EventPrefix, HookEventQuery, HookEventRecord, HookPoint, HookSource, NewApprovalRecord,
+    NewHookEventRecord, NewTimelineEventRecord, StoreError, TimelineActor as StoreTimelineActor,
+    TimelineBody, TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId,
+    TimelineEventRecord, TimelineKind, TimelineLabel, ToolName,
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
@@ -32,6 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot,
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
+use crate::live_text::{LiveHookMeta, LiveHookText};
 use crate::pane_actor::ClientId;
 use crate::scan_monitor::{
     Claim, FIRST_SCAN_WAIT, SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting,
@@ -539,6 +542,7 @@ impl Drop for ClientRegistrationGuard {
 struct SubmitDropGuard {
     control_plane: Arc<ControlPlane>,
     approval_id: ApprovalId,
+    pane_id: Option<PaneId>,
     payload_sha256: [u8; 32],
     armed: bool,
 }
@@ -592,18 +596,38 @@ impl Drop for SubmitDropGuard {
                     let approval_id = self.approval_id;
                     let digest = self.payload_sha256;
                     let now_ms = now_unix_u64();
+                    let control_plane = Arc::clone(&self.control_plane);
+                    // Pane ids start at 1: zero stands for a request without a pane.
+                    let pane_id = self.pane_id.unwrap_or(PaneId(0));
                     handle.spawn(async move {
                         let _permit = permit;
-                        let _ = store
+                        let resolved = store
                             .resolve_approval_cas(
                                 approval_id.0,
                                 digest,
                                 StoreApprovalOutcome::TimedOut,
-                                Some("approval request cancelled".to_owned()),
                                 now_ms,
                             )
                             .await;
+                        // The request is already rolled back: nothing retries this write.
+                        match resolved {
+                            // An approval event was recorded: tell the clients to read the
+                            // history again. Not as a resolution, which a client would report
+                            // to a person who was never asked.
+                            Ok(true) => control_plane.broadcast(DaemonMessage::HookEventNotice(
+                                HookEventNotice {
+                                    pane_id,
+                                    hook_name: String::new(),
+                                    detail: String::new(),
+                                    timestamp_ms: now_ms,
+                                },
+                            )),
+                            Ok(false) => {}
+                            Err(_) => store.forget_wait(approval_id.0),
+                        }
                     });
+                } else {
+                    self.control_plane.store.forget_wait(self.approval_id.0);
                 }
             }
             CleanupAction::ExpirePending => {
@@ -783,10 +807,10 @@ struct ClaimedTransition {
 }
 
 struct TimelineEntryParams<'a> {
-    prefix: &'a str,
+    prefix: EventPrefix,
+    stored_body: TimelineBody,
     pane_id: Option<PaneId>,
     actor: TimelineActor,
-    kind: TimelineEventKind,
     title: &'a str,
     body: &'a str,
     timestamp_ms: u64,
@@ -1022,6 +1046,7 @@ impl ControlPlane {
         mut request: SubmitApprovalRequest,
         mut disconnect_rx: watch::Receiver<bool>,
         _pending_permit: OwnedSemaphorePermit,
+        hook_detail: Option<HookDetail>,
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1083,6 +1108,8 @@ impl ControlPlane {
             };
         }
 
+        let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
+
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
                 code: "client_disconnected".to_owned(),
@@ -1103,7 +1130,7 @@ impl ControlPlane {
             };
         }
 
-        let (approval_id, wire_request, new_record) = {
+        let (approval_id, wire_request, new_record, live_text) = {
             let now_ms = now_unix_u64();
             let mut inner = self.lock_broker();
             if inner.shutting_down {
@@ -1141,17 +1168,24 @@ impl ControlPlane {
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
                 pane_id: pending.pane_id.map(|id| id.0),
-                agent_kind: pending.agent_kind,
-                hook_event: pending.hook_event,
-                summary: pending.summary,
-                redacted_command: pending.redacted_command,
+                agent: AgentTag::parse(&pending.agent_kind),
+                hook_point: HookPoint::parse(&pending.hook_event),
+                tool: ToolName::from_summary(&pending.summary),
                 payload_sha256: pending.payload_sha256,
                 risk_level: map_store_risk_level(pending.risk_level),
-                reason: pending.reason,
                 created_at_ms: pending.created_at_ms,
                 deadline_ms: pending.deadline_ms,
             };
-            (approval_id, wire_request, new_record)
+            let live_text = LiveHookText {
+                hook_name: format!("{}:{}", pending.agent_kind, pending.hook_event),
+                agent_kind: pending.agent_kind,
+                detail: pending.summary,
+                meta: LiveHookMeta {
+                    hook: hook_detail,
+                    risk_level: Some(pending.risk_level),
+                },
+            };
+            (approval_id, wire_request, new_record, live_text)
         };
 
         let payload_sha256 = wire_request.payload_sha256;
@@ -1161,14 +1195,15 @@ impl ControlPlane {
         let mut drop_guard = SubmitDropGuard {
             control_plane: Arc::clone(self),
             approval_id,
+            pane_id: request.pane_id,
             payload_sha256,
             armed: true,
         };
 
         let persist_pane_id = request.pane_id;
-        let persist_agent = new_record.agent_kind.clone();
+        let persist_agent = live_text.agent_kind.clone();
         let persist_created_ms = new_record.created_at_ms;
-        if let Err(err) = self.store.record_approval(new_record).await {
+        if let Err(err) = self.store.record_approval(new_record, live_text).await {
             drop_guard.armed = false;
             {
                 let mut inner = self.lock_broker();
@@ -1241,10 +1276,10 @@ impl ControlPlane {
         }
 
         self.record_timeline_best_effort(TimelineEntryParams {
-            prefix: "approval-req",
+            prefix: EventPrefix::ApprovalRequest,
+            stored_body: TimelineBody::NotKept,
             pane_id: persist_pane_id,
             actor: actor_from_agent_tag(&persist_agent),
-            kind: TimelineEventKind::Approval,
             title: &wire_request.summary,
             body: &wire_request.redacted_command,
             timestamp_ms: persist_created_ms,
@@ -1355,7 +1390,6 @@ impl ControlPlane {
                 approval_id.0,
                 payload_sha256,
                 map_store_outcome(outcome),
-                resolution.reason.clone(),
                 now_ms,
             )
             .await
@@ -1480,7 +1514,6 @@ impl ControlPlane {
                 approval_id.0,
                 payload_sha256,
                 StoreApprovalOutcome::TimedOut,
-                fallback_timeout.reason.clone(),
                 now_ms,
             )
             .await
@@ -1649,7 +1682,6 @@ impl ControlPlane {
                         approval_id.0,
                         payload_sha256,
                         StoreApprovalOutcome::TimedOut,
-                        expired_reason.clone(),
                         now_ms,
                     )
                     .await
@@ -1727,7 +1759,6 @@ impl ControlPlane {
                         approval_id.0,
                         expected_payload_sha256,
                         map_store_outcome(resolution.outcome),
-                        resolution.reason.clone(),
                         resolution.resolved_at_ms,
                     )
                     .await;
@@ -1784,6 +1815,11 @@ impl ControlPlane {
                         .then(|| "approval requester already timed out or disconnected".to_owned())
                 });
 
+                let stored_body = if delivered {
+                    TimelineBody::Resolved(map_store_outcome(resolution.outcome))
+                } else {
+                    TimelineBody::NotDelivered
+                };
                 let outcome_label = if delivered {
                     match resolution.outcome {
                         ApprovalOutcome::Approved => "approved",
@@ -1799,10 +1835,10 @@ impl ControlPlane {
                     _ => outcome_label.to_owned(),
                 };
                 self.record_timeline_best_effort(TimelineEntryParams {
-                    prefix: "approval-res",
+                    prefix: EventPrefix::ApprovalResolution,
+                    stored_body,
                     pane_id,
                     actor: TimelineActor::User,
-                    kind: TimelineEventKind::Approval,
                     title: &summary,
                     body: &body,
                     timestamp_ms: resolution.resolved_at_ms,
@@ -1923,7 +1959,6 @@ impl ControlPlane {
                     claim.approval_id.0,
                     claim.payload_sha256,
                     map_store_outcome(claim.resolution.outcome),
-                    claim.resolution.reason.clone(),
                     claim.resolution.resolved_at_ms,
                 )
                 .await
@@ -2028,9 +2063,14 @@ impl ControlPlane {
         self.commit_claimed_transitions(claims).await;
     }
 
-    /// Redacts, persists (`hook_events` + `timeline_events`), updates the in-memory
-    /// [`TimelineRing`], and broadcasts an external or shell hook event.
-    pub(crate) async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
+    /// Redacts an external or shell hook event, records it (`hook_events` + `timeline_events`)
+    /// without its text, keeps the text in memory ([`TimelineRing`] and the hook text cache), and
+    /// broadcasts it.
+    pub(crate) async fn emit_hook_event(
+        &self,
+        notice: HookEventNotice,
+        hook_detail: Option<HookDetail>,
+    ) -> Result<(), DaemonError> {
         if notice.hook_name.len() > MAX_CONTROL_PLANE_INPUT_BYTES
             || notice.detail.len() > MAX_CONTROL_PLANE_INPUT_BYTES
         {
@@ -2057,36 +2097,12 @@ impl ControlPlane {
         let pane_opt = (notice.pane_id.0 != 0).then_some(notice.pane_id);
         let (agent_kind, actor) = parse_hook_agent_and_actor(&hook_name);
 
-        self.store
-            .record_hook_event(NewHookEventRecord {
-                pane_id: pane_opt.map(|id| id.0),
-                agent_kind,
-                hook_name: hook_name.clone(),
-                detail: detail.clone(),
-                exit_code: None,
-                duration_ms: None,
-                outcome: None,
-                timestamp_ms,
-            })
-            .await?;
+        let source = HookSource::parse(&hook_name);
+        let stored_id = self.next_event_id(EventPrefix::Hook, timestamp_ms);
+        let event_id = stored_id.to_string();
 
-        let event_id = self.next_event_id("hook", timestamp_ms);
-        self.store
-            .insert_timeline_event(NewTimelineEventRecord {
-                event_id: event_id.clone(),
-                pane_id: pane_opt.map(|id| id.0),
-                actor: map_store_actor(actor),
-                kind: TimelineEventKind::Hook.as_str().to_owned(),
-                title: hook_name.clone(),
-                body: detail.clone(),
-                diff_origin: None,
-                diff_path: None,
-                diff_additions: 0,
-                diff_deletions: 0,
-                timestamp_ms,
-            })
-            .await?;
-
+        // The ring gets the text before any store await: a list never finds the row without it,
+        // even if this future is cancelled.
         let timeline_event = TimelineEvent::new_redacted(
             &self.redactor,
             RawTimelineEvent {
@@ -2105,6 +2121,47 @@ impl ControlPlane {
             ring.push(timeline_event);
         }
 
+        self.store
+            .record_hook_event(
+                NewHookEventRecord {
+                    pane_id: pane_opt.map(|id| id.0),
+                    source,
+                    tool: source
+                        .is_tool_hook()
+                        .then(|| ToolName::known_in_summary(&detail))
+                        .flatten(),
+                    exit_code: None,
+                    duration_ms: None,
+                    outcome: None,
+                    timestamp_ms,
+                },
+                LiveHookText {
+                    agent_kind,
+                    hook_name: hook_name.clone(),
+                    detail: detail.clone(),
+                    meta: LiveHookMeta {
+                        hook: sanitize_hook_detail(&self.redactor, hook_detail),
+                        risk_level: None,
+                    },
+                },
+            )
+            .await?;
+
+        self.store
+            .insert_timeline_event(NewTimelineEventRecord {
+                event_id: stored_id,
+                pane_id: pane_opt.map(|id| id.0),
+                actor: map_store_actor(actor),
+                kind: TimelineKind::Hook,
+                title: TimelineLabel::Hook(source),
+                body: TimelineBody::NotKept,
+                diff_origin: None,
+                diff_additions: 0,
+                diff_deletions: 0,
+                timestamp_ms,
+            })
+            .await?;
+
         self.broadcast(DaemonMessage::HookEventNotice(HookEventNotice {
             pane_id: notice.pane_id,
             hook_name,
@@ -2115,40 +2172,66 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Lists recent redacted hook execution events directly from SQLite's `hook_events` table
-    /// (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below `MAX_FRAME_BYTES`).
+    /// The events of [`Self::hook_history`] without what only newer clients read.
     pub(crate) async fn list_hook_events(
         &self,
         limit: Option<u32>,
     ) -> Result<Vec<HookEventSummary>, DaemonError> {
-        let requested = limit.map_or(MAX_HOOK_EVENTS, |n| {
+        let query = HookHistoryQuery {
+            limit,
+            ..HookHistoryQuery::default()
+        };
+        let history = self.hook_history(query, 0).await?;
+        Ok(history
+            .events
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    /// Lists hook execution events from SQLite's `hook_events` table, with the text this process
+    /// still holds in memory (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below
+    /// `MAX_FRAME_BYTES`). `instance_id` is this daemon's.
+    pub(crate) async fn hook_history(
+        &self,
+        query: HookHistoryQuery,
+        instance_id: u64,
+    ) -> Result<HookHistory, DaemonError> {
+        let limit = query.limit.map_or(MAX_HOOK_EVENTS, |n| {
             usize::try_from(n)
                 .unwrap_or(MAX_HOOK_EVENTS)
                 .min(MAX_HOOK_EVENTS)
         });
-        if requested == 0 {
-            return Ok(Vec::new());
-        }
-
-        let stored = self.store.list_hook_events(requested).await?;
-        let mut out = Vec::with_capacity(stored.len());
-        let mut approx_bytes = 0usize;
-        for record in stored {
-            let summary = hook_record_to_summary(&self.redactor, record);
-            let entry_bytes = summary.hook_name.len()
-                + summary.agent_kind.len()
-                + summary.detail.len()
-                + summary.outcome.as_ref().map_or(0, String::len)
-                + 64;
-            if !out.is_empty()
-                && approx_bytes.saturating_add(entry_bytes) > MAX_HOOK_LIST_PAYLOAD_BYTES
-            {
-                break;
+        let after_seq = query
+            .after
+            .filter(|cursor| cursor.instance_id == instance_id)
+            .and_then(|cursor| i64::try_from(cursor.hook_event_id).ok());
+        let page = self
+            .store
+            .list_hook_events(HookEventQuery {
+                limit,
+                approvals_only: query.approvals_only,
+                after_seq,
+            })
+            .await?;
+        let entries = page.rows.into_iter().map(|(record, meta)| {
+            let recorded_by = meta.is_some().then_some(instance_id);
+            let meta = meta.unwrap_or_default();
+            HookHistoryEntry {
+                event: hook_record_to_summary(&self.redactor, record),
+                instance_id: recorded_by,
+                tool: meta.hook.tool.map(ToolLabel),
+                risk_level: meta.risk_level,
+                detail_kind: meta.hook.kind,
             }
-            approx_bytes = approx_bytes.saturating_add(entry_bytes);
-            out.push(summary);
-        }
-        Ok(out)
+        });
+        let (events, cut) = take_within_bytes(entries, MAX_HOOK_LIST_PAYLOAD_BYTES);
+        Ok(HookHistory {
+            instance_id,
+            events,
+            truncated: page.more || cut,
+            reset: page.after_lost || (query.after.is_some() && after_seq.is_none()),
+        })
     }
 
     /// Collects and deterministically merges all pending asks across P0..P3:
@@ -2247,9 +2330,21 @@ impl ControlPlane {
             .store
             .list_timeline_events(pane_id.map(|id| id.0), bounded)
             .await?;
-        let in_mem_events = {
+        // The ring holds the text, so its events are taken first: the newest ones and every one
+        // the store also returned.
+        let stored_ids: HashSet<&str> = stored.iter().map(|r| r.event_id.as_str()).collect();
+        let in_mem_events: Vec<TimelineEvent> = {
             let ring = self.lock_timeline();
-            ring.snapshot_cloned(pane_id, bounded)
+            let events = ring.list(pane_id, ring.capacity());
+            let newest_from = events.len().saturating_sub(bounded);
+            events
+                .into_iter()
+                .enumerate()
+                .filter(|(index, event)| {
+                    *index >= newest_from || stored_ids.contains(event.event_id.as_str())
+                })
+                .map(|(_, event)| event.clone())
+                .collect()
         };
         let in_mem: Vec<TimelineEventSummary> = in_mem_events
             .into_iter()
@@ -2259,13 +2354,13 @@ impl ControlPlane {
         let mut seen: HashSet<String> = HashSet::with_capacity(stored.len() + in_mem.len());
         let mut merged: Vec<TimelineEventSummary> = Vec::with_capacity(stored.len() + in_mem.len());
 
-        for record in stored {
-            let summary = timeline_record_to_summary(&self.redactor, record);
+        for summary in in_mem {
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
         }
-        for summary in in_mem {
+        for record in stored {
+            let summary = timeline_record_to_summary(&self.redactor, record);
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
@@ -2347,13 +2442,17 @@ impl ControlPlane {
         roots.into_iter().collect()
     }
 
-    fn next_event_id(&self, prefix: &str, timestamp_ms: u64) -> String {
-        let seq = self.next_timeline_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{timestamp_ms}-{seq}")
+    fn next_event_id(&self, prefix: EventPrefix, timestamp_ms: u64) -> TimelineEventId {
+        TimelineEventId {
+            prefix,
+            timestamp_ms,
+            seq: self.next_timeline_seq.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     async fn record_timeline_best_effort(&self, entry: TimelineEntryParams<'_>) {
-        let event_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
+        let stored_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
+        let event_id = stored_id.to_string();
         let safe_title =
             self.redactor
                 .redact_and_sanitize(entry.title, true, MAX_PROTOCOL_TEXT_BYTES);
@@ -2366,7 +2465,7 @@ impl ControlPlane {
                 event_id: &event_id,
                 pane_id: entry.pane_id,
                 actor: entry.actor,
-                kind: entry.kind,
+                kind: TimelineEventKind::Approval,
                 title: &safe_title,
                 body: &safe_body,
                 diff: None,
@@ -2381,14 +2480,13 @@ impl ControlPlane {
         if let Err(err) = self
             .store
             .insert_timeline_event(NewTimelineEventRecord {
-                event_id,
+                event_id: stored_id,
                 pane_id: entry.pane_id.map(|id| id.0),
                 actor: map_store_actor(entry.actor),
-                kind: entry.kind.as_str().to_owned(),
-                title: safe_title,
-                body: safe_body,
+                kind: TimelineKind::Approval,
+                title: TimelineLabel::Tool(ToolName::from_summary(entry.title)),
+                body: entry.stored_body,
                 diff_origin: None,
-                diff_path: None,
                 diff_additions: 0,
                 diff_deletions: 0,
                 timestamp_ms: entry.timestamp_ms,
@@ -2599,6 +2697,42 @@ fn timeline_record_to_summary(
     }
 }
 
+/// Redacts and bounds the tool name a hook client sent.
+fn sanitize_hook_detail(redactor: &Redactor, detail: Option<HookDetail>) -> HookDetail {
+    let mut detail = detail.unwrap_or_default();
+    detail.tool = detail
+        .tool
+        .filter(|tool| tool.len() <= MAX_CONTROL_PLANE_INPUT_BYTES)
+        .map(|tool| redactor.redact_and_sanitize(&tool, true, MAX_PROTOCOL_TAG_BYTES))
+        .filter(|tool| !tool.trim().is_empty());
+    detail
+}
+
+/// Takes entries up to about `max_bytes` of text, and at least one. The flag says whether any
+/// were left out.
+fn take_within_bytes(
+    entries: impl Iterator<Item = HookHistoryEntry>,
+    max_bytes: usize,
+) -> (Vec<HookHistoryEntry>, bool) {
+    let mut out = Vec::new();
+    let mut approx_bytes = 0usize;
+    for entry in entries {
+        let event = &entry.event;
+        let entry_bytes = event.hook_name.len()
+            + event.agent_kind.len()
+            + event.detail.len()
+            + event.outcome.as_ref().map_or(0, String::len)
+            + entry.tool.as_ref().map_or(0, |tool| tool.0.len())
+            + 80;
+        if !out.is_empty() && approx_bytes.saturating_add(entry_bytes) > max_bytes {
+            return (out, true);
+        }
+        approx_bytes = approx_bytes.saturating_add(entry_bytes);
+        out.push(entry);
+    }
+    (out, false)
+}
+
 fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookEventSummary {
     HookEventSummary {
         hook_event_id: u64::try_from(record.seq).unwrap_or(0),
@@ -2621,10 +2755,35 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
+    use std::task::{Context, Waker};
+
     use termoth_adapters::PackAsk;
 
     use super::*;
-    use crate::StoreConfig;
+    use crate::{StoreConfig, read_framed};
+
+    #[test]
+    fn a_hook_history_cut_by_size_says_so() {
+        let entry = HookHistoryEntry {
+            event: HookEventSummary {
+                hook_event_id: 1,
+                pane_id: None,
+                hook_name: String::new(),
+                agent_kind: String::new(),
+                detail: "x".repeat(100),
+                outcome: None,
+                exit_code: None,
+                duration_ms: None,
+                created_at_ms: 0,
+            },
+            instance_id: None,
+            tool: None,
+            risk_level: None,
+            detail_kind: Default::default(),
+        };
+        let (kept, cut) = take_within_bytes(vec![entry; 3].into_iter(), 400);
+        assert_eq!((kept.len(), cut), (2, true));
+    }
 
     #[tokio::test]
     async fn a_decision_read_that_never_returns_holds_back_nothing() -> Result<(), Box<dyn Error>> {
@@ -2669,7 +2828,7 @@ mod tests {
                 timeout_ms: 30_000,
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit)
+                .submit_approval(request, disconnect_rx, permit, None)
                 .await
         });
 
@@ -2706,6 +2865,64 @@ mod tests {
         assert_eq!(stalled_reads.load(Ordering::SeqCst), 1);
 
         drop(release);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submission_dropped_while_it_is_stored_sends_the_history_notice()
+    -> Result<(), Box<dyn Error>> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let store = StoreHandle::open(&StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(store, redactor, None, Vec::new())?);
+        let (_disconnect, disconnect_rx) = watch::channel(false);
+
+        // One poll stops at the store write. Repeated in case the write had already finished.
+        loop {
+            let request = SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "codex".to_owned(),
+                hook_event: "PreToolUse".to_owned(),
+                summary: "Inspect status".to_owned(),
+                redacted_command: "git status".to_owned(),
+                payload_sha256: [7; 32],
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "routine check".to_owned(),
+                timeout_ms: 30_000,
+            };
+            let permit = control_plane.try_acquire_pending_slot()?;
+            let mut submit = Box::pin(control_plane.submit_approval(
+                request,
+                disconnect_rx.clone(),
+                permit,
+                None,
+            ));
+            let _ = submit
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let storing = !control_plane.lock_broker().persisting.is_empty();
+            drop(submit);
+            if storing {
+                break;
+            }
+            // Refills the task budget, without which a poll can stop before the write.
+            tokio::task::yield_now().await;
+        }
+
+        let (outbound, receiver) = ClientOutbound::channel();
+        let _registration = control_plane.register_client(1, outbound);
+        let (writer, mut reader) = tokio::io::duplex(4096);
+        tokio::spawn(receiver.run_writer(writer));
+        let notice = tokio::time::timeout(LIMIT, async {
+            while let Some((_, frame)) = read_framed::<_, DaemonMessage>(&mut reader).await? {
+                if let DaemonMessage::HookEventNotice(notice) = frame.payload {
+                    return Ok(Some(notice));
+                }
+            }
+            Ok::<_, DaemonError>(None)
+        })
+        .await??;
+        assert_eq!(notice.map(|notice| notice.pane_id), Some(PaneId(0)));
         Ok(())
     }
 

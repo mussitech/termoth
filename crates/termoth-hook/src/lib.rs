@@ -82,7 +82,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
         }
     };
 
-    let prepared = match prepare_hook_action(
+    let (prepared, detail) = match payload::prepare_with_detail(
         raw_stdin,
         options.agent,
         options.event_override.as_ref(),
@@ -117,7 +117,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
             if let Some(notice) = notice {
                 let timeout =
                     Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
-                if let Err(err) = emit_hook_event(&endpoint, notice, timeout).await {
+                if let Err(err) = emit_hook_event(&endpoint, notice, Some(detail), timeout).await {
                     tracing::debug!(
                         error = %err,
                         "informational hook event delivery failed; returning passthrough"
@@ -130,7 +130,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
             agent,
             event,
             request,
-        } => match submit_approval(&endpoint, request).await {
+        } => match submit_approval(&endpoint, request, Some(detail)).await {
             Ok(result) => format_decision_json_with_redactor(
                 agent,
                 &event,

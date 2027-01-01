@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage, Envelope,
-    HookEventNotice, HookEventSummary, LIST_PACKS_MIN_MINOR, MthopPeerSummary, PackSummary, PaneId,
-    PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
+    LIST_PACKS_MIN_MINOR, MthopPeerSummary, PackSummary, PaneId, PanePidInfo, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
+    encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -631,6 +632,22 @@ impl DaemonClient {
         }
     }
 
+    /// Queries hook events with their tool, risk and detail kind. `None` from a daemon too old
+    /// to answer, where [`Self::list_hook_events`] is what is left.
+    pub async fn list_hook_history(
+        &self,
+        query: HookHistoryQuery,
+    ) -> Result<Option<HookHistory>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < HOOK_HISTORY_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::ListHookHistory(query)).await? {
+            DaemonMessage::HookHistoryList(history) => Ok(Some(history)),
+            other => Err(unexpected_reply("HookHistoryList", &other)),
+        }
+    }
+
     /// Receives the next asynchronous daemon-pushed event, or `None` once disconnected or after
     /// [`Self::take_events`] has been called.
     pub async fn recv_event(&mut self) -> Option<DaemonEvent> {
@@ -693,6 +710,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopPeersList { .. }
         | DaemonMessage::TimelineList { .. }
         | DaemonMessage::HookEventsList { .. }
+        | DaemonMessage::HookHistoryList(_)
         | DaemonMessage::DaemonInfo { .. }
         | DaemonMessage::PacksList { .. } => None,
     }
@@ -721,6 +739,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
         DaemonMessage::TimelineList { .. } => "TimelineList",
         DaemonMessage::HookEventsList { .. } => "HookEventsList",
+        DaemonMessage::HookHistoryList(_) => "HookHistoryList",
         DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
         DaemonMessage::PacksList { .. } => "PacksList",
     };

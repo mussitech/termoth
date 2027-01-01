@@ -19,14 +19,14 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PackStatus, PaneId,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
+    ClientMessage, DaemonMessage, Envelope, HookEventCursor, HookEventNotice, HookHistoryQuery,
+    MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    NewApprovalRecord, Store,
+    AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
+    HookPoint, NOT_KEPT, NewApprovalRecord, Store, ToolName,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
@@ -430,34 +430,30 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
         .await
         .map_err(|_| "timed out waiting for server shutdown")???;
 
-    // Verify durable SQLite rows carry exact outcomes, monotonic risk, and zero raw secrets.
+    // Durable SQLite rows carry exact outcomes and monotonic risk, and no command text.
     let store = Store::open(&db_path)?;
     let row1 = store
         .get_approval(req.approval_id.0)?
         .ok_or("missing persisted approval #1")?;
     assert_eq!(row1.risk_level, StoreApprovalRiskLevel::Critical);
     assert_eq!(row1.outcome, Some(StoreApprovalOutcome::Approved));
-    assert!(!row1.redacted_command.contains(&fake_aws));
-    assert!(row1.redacted_command.contains(&expected_aws_tag));
+    assert_eq!(row1.summary, format!("Bash: {NOT_KEPT}"));
+    assert_eq!(row1.redacted_command, NOT_KEPT);
 
     let row2 = store
         .get_approval(deny_req.approval_id.0)?
         .ok_or("missing persisted approval #2")?;
     assert_eq!(row2.outcome, Some(StoreApprovalOutcome::Denied));
-    let stored_deny_reason = row2
-        .resolution_reason
-        .as_deref()
-        .ok_or("missing persisted denial reason")?;
-    assert!(!stored_deny_reason.contains(&fake_gh));
-    assert!(stored_deny_reason.contains(&expected_gh_tag));
+    assert_eq!(row2.resolution_reason, None);
 
     let row3 = store
         .get_approval(escalated_req.approval_id.0)?
         .ok_or("missing persisted approval #3")?;
     assert_eq!(row3.risk_level, StoreApprovalRiskLevel::Critical);
     assert_eq!(row3.outcome, Some(StoreApprovalOutcome::Denied));
-    assert!(!row3.summary.contains(&fake_aws));
-    assert!(!row3.redacted_command.contains(&fake_aws));
+    assert_eq!(row3.summary, format!("other: {NOT_KEPT}"));
+    assert_eq!(row3.redacted_command, NOT_KEPT);
+    assert_eq!(row3.reason, NOT_KEPT);
 
     Ok(())
 }
@@ -896,13 +892,11 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         store.record_approval(&NewApprovalRecord {
             approval_id: 3,
             pane_id: None,
-            agent_kind: "claude".to_owned(),
-            hook_event: "PermissionRequest".to_owned(),
-            summary: "Orphaned pending approval".to_owned(),
-            redacted_command: "echo orphan".to_owned(),
+            agent: AgentTag::Claude,
+            hook_point: HookPoint::PermissionRequest,
+            tool: ToolName::OTHER,
             payload_sha256: compute_payload_sha256(b"orphaned-approval"),
             risk_level: StoreApprovalRiskLevel::Normal,
-            reason: "prior crash".to_owned(),
             created_at_ms: 1_767_158_400_000,
             deadline_ms: 1_767_158_460_000,
         })?;
@@ -1038,15 +1032,12 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
     let hook_rows = store.list_hook_events(10)?;
     assert_eq!(hook_rows.len(), 1);
     assert_eq!(hook_rows[0].agent_kind, "claude");
-    assert!(!hook_rows[0].detail.contains(&fake_aws));
-    assert!(!hook_rows[0].detail.contains(&fake_gh));
-    assert!(hook_rows[0].detail.contains(&expected_aws_tag));
-    assert!(hook_rows[0].detail.contains(&expected_gh_tag));
+    assert_eq!(hook_rows[0].hook_name, "claude:PostToolUse");
+    assert_eq!(hook_rows[0].detail, NOT_KEPT);
 
     let timeline_rows = store.list_timeline_events(Some(7), 10)?;
     assert_eq!(timeline_rows.len(), 1);
-    assert!(!timeline_rows[0].body.contains(&fake_aws));
-    assert!(!timeline_rows[0].body.contains(&fake_gh));
+    assert_eq!(timeline_rows[0].body, NOT_KEPT);
 
     Ok(())
 }
@@ -1286,7 +1277,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         ),
         ("csi-rm", "r\x1b[31mm -rf /".to_owned(), false, true),
     ];
-    let mut persisted_hook_cases: Vec<(&str, ApprovalId, bool, bool)> =
+    let mut persisted_hook_cases: Vec<(&str, ApprovalId, bool)> =
         Vec::with_capacity(hook_cases.len());
 
     for (label, cmd, expects_secret_tag, expects_critical) in hook_cases {
@@ -1388,12 +1379,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
             "case {label}"
         );
 
-        persisted_hook_cases.push((
-            label,
-            hook_req.approval_id,
-            expects_secret_tag,
-            expects_critical,
-        ));
+        persisted_hook_cases.push((label, hook_req.approval_id, expects_critical));
     }
 
     // 3. EmitHookEvent with U+00AD/U+200B split secret surfaces newest-first in ListHookEvents
@@ -1436,6 +1422,74 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         assert!(!ev.detail.contains('\u{00AD}'));
     }
 
+    let all = observer
+        .list_hook_history(HookHistoryQuery::default())
+        .await?
+        .ok_or("expected hook history")?;
+    assert!(!all.truncated && !all.reset);
+    let total = all.events.len();
+    let last_id = all
+        .events
+        .iter()
+        .map(|entry| entry.event.hook_event_id)
+        .max()
+        .ok_or("expected events")?;
+    let cursor = |instance_id, hook_event_id| {
+        Some(HookEventCursor {
+            instance_id,
+            hook_event_id,
+        })
+    };
+    let here = all.instance_id;
+    // (case, query, events, truncated, reset)
+    let cases = [
+        ("row limit", Some(1), false, None, 1, true, false),
+        ("approvals only", None, true, None, total - 2, false, false),
+        (
+            "after an id",
+            None,
+            false,
+            cursor(here, last_id - 1),
+            1,
+            false,
+            false,
+        ),
+        (
+            "after an id that is gone",
+            None,
+            false,
+            cursor(here, last_id + 100),
+            total,
+            false,
+            true,
+        ),
+        (
+            "after an id of another daemon",
+            None,
+            false,
+            cursor(here ^ 1, last_id),
+            total,
+            false,
+            true,
+        ),
+    ];
+    for (case, limit, approvals_only, after, events, truncated, reset) in cases {
+        let query = HookHistoryQuery {
+            limit,
+            approvals_only,
+            after,
+        };
+        let history = observer
+            .list_hook_history(query)
+            .await?
+            .ok_or("expected hook history")?;
+        assert_eq!(
+            (history.events.len(), history.truncated, history.reset),
+            (events, truncated, reset),
+            "case {case}"
+        );
+    }
+
     let timeline = observer.list_timeline(None, 50).await?;
     assert!(timeline.len() >= 4);
     for ev in &timeline {
@@ -1453,38 +1507,16 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         .map_err(|_| "timed out waiting for server shutdown")???;
 
     let store = Store::open(&db_path)?;
-    for (label, approval_id, expects_secret_tag, expects_critical) in persisted_hook_cases {
+    for (label, approval_id, expects_critical) in persisted_hook_cases {
         let row = store
             .get_approval(approval_id.0)?
             .ok_or_else(|| format!("case {label}: missing persisted approval row"))?;
-        if expects_secret_tag {
-            assert!(
-                row.redacted_command.contains(&expected_hook_aws_tag),
-                "case {label} missing tag in SQLite command: {}",
-                row.redacted_command
-            );
-            assert!(
-                row.summary.contains(&expected_hook_aws_tag),
-                "case {label} missing tag in SQLite summary: {}",
-                row.summary
-            );
-        }
         if expects_critical {
             assert_eq!(row.risk_level, StoreApprovalRiskLevel::Critical);
-            assert_eq!(row.redacted_command, "rm -rf /", "case {label}");
         }
-        for field in [
-            row.summary.as_str(),
-            row.redacted_command.as_str(),
-            row.reason.as_str(),
-        ] {
-            for bad in hook_forbidden {
-                assert!(
-                    !field.contains(bad),
-                    "case {label} leaked {bad:?} in SQLite approvals field: {field:?}"
-                );
-            }
-        }
+        assert_eq!(row.summary, format!("Bash: {NOT_KEPT}"), "case {label}");
+        assert_eq!(row.redacted_command, NOT_KEPT, "case {label}");
+        assert_eq!(row.reason, NOT_KEPT, "case {label}");
     }
 
     Ok(())

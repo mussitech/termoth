@@ -1,14 +1,16 @@
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{
-    CommandBlock, NewCommandBlock, NewNotification, Notification, NotificationSeverity, Pane,
-    PaneStatus, Project, Store, StoreError, Workspace,
+    CommandBlock, NOT_KEPT, NewCommandBlock, NewNotification, NewPane, NewProject, NewWorkspace,
+    Notification, NotificationSeverity, Pane, PaneStatus, Project, RowId, Store, StoreError,
+    Workspace,
 };
 
 impl Store {
     /// Inserts or updates a project in place without triggering cascade deletes.
-    pub fn upsert_project(&self, project: &Project) -> Result<(), StoreError> {
-        require_non_empty(&project.id, "project id must not be empty")?;
+    pub fn upsert_project(&self, project: &NewProject) -> Result<(), StoreError> {
+        let id = project.id.to_string();
+        require_non_empty(&id, "project id must not be empty")?;
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO projects (
                  id, name, root_path, default_shell, sort_order, created_at_ms, updated_at_ms
@@ -21,7 +23,7 @@ impl Store {
                  updated_at_ms = excluded.updated_at_ms",
         )?;
         stmt.execute(params![
-            project.id,
+            id,
             project.name,
             project.root_path,
             project.default_shell,
@@ -68,12 +70,11 @@ impl Store {
     }
 
     /// Inserts or updates a workspace in place without triggering cascade deletes.
-    pub fn upsert_workspace(&self, workspace: &Workspace) -> Result<(), StoreError> {
-        require_non_empty(&workspace.id, "workspace id must not be empty")?;
-        require_non_empty(
-            &workspace.project_id,
-            "workspace project_id must not be empty",
-        )?;
+    pub fn upsert_workspace(&self, workspace: &NewWorkspace) -> Result<(), StoreError> {
+        let id = workspace.id.to_string();
+        let project_id = workspace.project_id.to_string();
+        require_non_empty(&id, "workspace id must not be empty")?;
+        require_non_empty(&project_id, "workspace project_id must not be empty")?;
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO workspaces (
                  id, project_id, name, layout_json, active_pane_id, created_at_ms, updated_at_ms
@@ -86,11 +87,11 @@ impl Store {
                  updated_at_ms = excluded.updated_at_ms",
         )?;
         stmt.execute(params![
-            workspace.id,
-            workspace.project_id,
+            id,
+            project_id,
             workspace.name,
             workspace.layout_json,
-            workspace.active_pane_id,
+            workspace.active_pane_id.map(|pane| pane.to_string()),
             workspace.created_at_ms,
             workspace.updated_at_ms,
         ])?;
@@ -128,7 +129,7 @@ impl Store {
     pub fn set_workspace_active_pane(
         &self,
         workspace_id: &str,
-        active_pane_id: Option<&str>,
+        active_pane_id: Option<RowId>,
         updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let mut stmt = self.conn.prepare_cached(
@@ -136,7 +137,11 @@ impl Store {
              SET active_pane_id = ?2, updated_at_ms = ?3
              WHERE id = ?1",
         )?;
-        let updated = stmt.execute(params![workspace_id, active_pane_id, updated_at_ms])?;
+        let updated = stmt.execute(params![
+            workspace_id,
+            active_pane_id.map(|pane| pane.to_string()),
+            updated_at_ms
+        ])?;
         Ok(updated > 0)
     }
 
@@ -151,15 +156,15 @@ impl Store {
 
     /// Inserts or updates a pane in place without triggering cascade deletes.
     ///
-    /// Unconditionally passes `title` and `cwd` through `termoth-redact` before
-    /// writing to SQLite. If an existing pane moves to a different workspace,
-    /// any stale `active_pane_id` pointer on another workspace is cleared
+    /// A new row stores [`NOT_KEPT`] for title, working directory and shell; an update stores
+    /// it too, so a reused pane id never keeps an older pane's text. If an existing pane moves to a
+    /// different workspace, any stale `active_pane_id` pointer on another workspace is cleared
     /// atomically within the same transaction.
-    pub fn upsert_pane(&self, pane: &Pane) -> Result<(), StoreError> {
-        require_non_empty(&pane.id, "pane id must not be empty")?;
-        require_non_empty(&pane.workspace_id, "pane workspace_id must not be empty")?;
-        let title_redacted = self.redactor.redact(&pane.title);
-        let cwd_redacted = self.redactor.redact(&pane.cwd);
+    pub fn upsert_pane(&self, pane: &NewPane) -> Result<(), StoreError> {
+        let id = pane.id.to_string();
+        let workspace_id = pane.workspace_id.to_string();
+        require_non_empty(&id, "pane id must not be empty")?;
+        require_non_empty(&workspace_id, "pane workspace_id must not be empty")?;
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
@@ -170,20 +175,20 @@ impl Store {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                      workspace_id = excluded.workspace_id,
+                     status = excluded.status,
+                     exit_code = excluded.exit_code,
                      title = excluded.title,
                      cwd = excluded.cwd,
                      shell = excluded.shell,
-                     status = excluded.status,
-                     exit_code = excluded.exit_code,
                      updated_at_ms = excluded.updated_at_ms,
                      closed_at_ms = excluded.closed_at_ms",
             )?;
             stmt.execute(params![
-                pane.id,
-                pane.workspace_id,
-                title_redacted.as_ref(),
-                cwd_redacted.as_ref(),
-                pane.shell,
+                id,
+                workspace_id,
+                NOT_KEPT,
+                NOT_KEPT,
+                NOT_KEPT,
                 pane.status.as_str(),
                 pane.exit_code,
                 pane.created_at_ms,
@@ -197,7 +202,7 @@ impl Store {
                  SET active_pane_id = NULL
                  WHERE active_pane_id = ?1 AND id != ?2",
             )?;
-            clear_stmt.execute(params![pane.id, pane.workspace_id])?;
+            clear_stmt.execute(params![id, workspace_id])?;
         }
         tx.commit()?;
         Ok(())
@@ -276,23 +281,22 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Records a command block metadata entry after unconditionally redacting `command` and `cwd`.
+    /// Records a command block, storing [`NOT_KEPT`] for its command and working directory.
     pub fn insert_command_block(
         &self,
         block: &NewCommandBlock,
     ) -> Result<CommandBlock, StoreError> {
-        require_non_empty(&block.pane_id, "command block pane_id must not be empty")?;
-        let command_redacted = self.redactor.redact(&block.command).into_owned();
-        let cwd_redacted = self.redactor.redact(&block.cwd).into_owned();
+        let pane_id = block.pane_id.to_string();
+        require_non_empty(&pane_id, "command block pane_id must not be empty")?;
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO command_blocks (
                  pane_id, command_redacted, cwd, exit_code, started_at_ms, finished_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         stmt.execute(params![
-            block.pane_id,
-            command_redacted,
-            cwd_redacted,
+            pane_id,
+            NOT_KEPT,
+            NOT_KEPT,
             block.exit_code,
             block.started_at_ms,
             block.finished_at_ms,
@@ -300,9 +304,9 @@ impl Store {
         let id = self.conn.last_insert_rowid();
         Ok(CommandBlock {
             id,
-            pane_id: block.pane_id.clone(),
-            command_redacted,
-            cwd: cwd_redacted,
+            pane_id,
+            command_redacted: NOT_KEPT.to_owned(),
+            cwd: NOT_KEPT.to_owned(),
             exit_code: block.exit_code,
             started_at_ms: block.started_at_ms,
             finished_at_ms: block.finished_at_ms,
@@ -369,18 +373,13 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Records a notification after unconditionally redacting `source`, `title`, and `body`.
+    /// Records a notification, storing [`NOT_KEPT`] for its title and body.
     pub fn insert_notification(
         &self,
         notification: &NewNotification,
     ) -> Result<Notification, StoreError> {
-        require_non_empty(
-            &notification.source,
-            "notification source must not be empty",
-        )?;
-        let source_redacted = self.redactor.redact(&notification.source).into_owned();
-        let title_redacted = self.redactor.redact(&notification.title).into_owned();
-        let body_redacted = self.redactor.redact(&notification.body).into_owned();
+        let pane_id = notification.pane_id.map(|pane| pane.to_string());
+        let source = notification.source.as_str();
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO notifications (
                  pane_id, source, severity, title_redacted, body_redacted,
@@ -388,21 +387,21 @@ impl Store {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
         )?;
         stmt.execute(params![
-            notification.pane_id,
-            source_redacted,
+            pane_id,
+            source,
             notification.severity.as_str(),
-            title_redacted,
-            body_redacted,
+            NOT_KEPT,
+            NOT_KEPT,
             notification.created_at_ms,
         ])?;
         let id = self.conn.last_insert_rowid();
         Ok(Notification {
             id,
-            pane_id: notification.pane_id.clone(),
-            source: source_redacted,
+            pane_id,
+            source: source.to_owned(),
             severity: notification.severity,
-            title_redacted,
-            body_redacted,
+            title_redacted: NOT_KEPT.to_owned(),
+            body_redacted: NOT_KEPT.to_owned(),
             created_at_ms: notification.created_at_ms,
             read_at_ms: None,
             resolved_at_ms: None,

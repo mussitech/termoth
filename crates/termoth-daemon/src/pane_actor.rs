@@ -11,7 +11,8 @@ use termoth_protocol::{
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
 use termoth_store::{
-    NewNotification, NotificationSeverity, Pane as StorePane, PaneStatus as StorePaneStatus,
+    NewNotification, NewPane, NotificationSeverity, NotificationSource,
+    PaneStatus as StorePaneStatus, RowId,
 };
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
@@ -212,12 +213,6 @@ impl PaneHandle {
         let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
         let initial_key_mode = vt.key_mode_state()?;
 
-        let shell_label = params
-            .request
-            .shell
-            .as_deref()
-            .map(|s| redact_and_bound(&params.redactor, s))
-            .unwrap_or_else(|| "default".to_owned());
         let initial_title = params
             .initial_title
             .as_deref()
@@ -248,12 +243,9 @@ impl PaneHandle {
         let pty_writer = pty.writer();
 
         let now = now_unix_ms();
-        params.store.upsert_pane(StorePane {
-            id: params.pane_id.to_string(),
-            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
-            title: initial_title.clone().unwrap_or_default(),
-            cwd: initial_cwd.clone().unwrap_or_default(),
-            shell: shell_label.clone(),
+        params.store.upsert_pane(NewPane {
+            id: RowId::Pane(params.pane_id.0),
+            workspace_id: RowId::Fixed(DEFAULT_WORKSPACE_ID),
             status: StorePaneStatus::Working,
             exit_code: None,
             created_at_ms: now,
@@ -321,7 +313,6 @@ impl PaneHandle {
             max_subscribers: params.max_subscribers.max(1),
             _pane_slot_permit: params.pane_slot_permit,
             size,
-            shell_label,
             title: initial_title,
             cwd: initial_cwd,
             status: PaneStatus::Working,
@@ -710,7 +701,6 @@ struct PaneActor {
     max_subscribers: usize,
     _pane_slot_permit: OwnedSemaphorePermit,
     size: TerminalSize,
-    shell_label: String,
     title: Option<String>,
     cwd: Option<String>,
     status: PaneStatus,
@@ -1438,12 +1428,9 @@ impl PaneActor {
 
     fn persist_pane_metadata(&self) {
         let now = now_unix_ms();
-        self.store.upsert_pane(StorePane {
-            id: self.pane_id.to_string(),
-            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
-            title: self.title.clone().unwrap_or_default(),
-            cwd: self.cwd.clone().unwrap_or_default(),
-            shell: self.shell_label.clone(),
+        self.store.upsert_pane(NewPane {
+            id: RowId::Pane(self.pane_id.0),
+            workspace_id: RowId::Fixed(DEFAULT_WORKSPACE_ID),
             status: protocol_to_store_status(self.status),
             exit_code: self.last_exit_code,
             created_at_ms: self.created_at_ms,
@@ -1490,8 +1477,9 @@ pub struct VtEffectOutcome {
     pub metadata_changed: bool,
 }
 
-/// Processes drained [`VtEffect`]s from a pane, applying secret redaction and persisting
-/// OSC 133 command blocks and OSC 9/777 desktop notifications into [`StoreHandle`].
+/// Processes drained [`VtEffect`]s from a pane, applying secret redaction to live metadata and
+/// recording OSC 133 command blocks and OSC 9/777 desktop notifications in [`StoreHandle`],
+/// without their text.
 pub fn process_vt_effects_to_store(
     pane_id: PaneId,
     effects: &[VtEffect],
@@ -1500,7 +1488,6 @@ pub fn process_vt_effects_to_store(
     state: &mut PaneEffectState<'_>,
 ) -> VtEffectOutcome {
     let mut outcome = VtEffectOutcome::default();
-    let pane_id_str = pane_id.to_string();
 
     for effect in effects {
         match effect {
@@ -1524,16 +1511,18 @@ pub fn process_vt_effects_to_store(
                 }
             }
             VtEffect::DesktopNotification { title, body } => {
-                let source = if title.is_empty() { "osc9" } else { "osc777" }.to_owned();
+                let source = if title.is_empty() {
+                    NotificationSource::Osc9
+                } else {
+                    NotificationSource::Osc777
+                };
                 let now = now_unix_ms();
                 let title_redacted = redact_and_bound(redactor, title);
                 let body_redacted = redact_and_bound(redactor, body);
                 store.insert_notification(NewNotification {
-                    pane_id: Some(pane_id_str.clone()),
-                    source: source.clone(),
+                    pane_id: Some(RowId::Pane(pane_id.0)),
+                    source,
                     severity: NotificationSeverity::Info,
-                    title: title_redacted.clone(),
-                    body: body_redacted.clone(),
                     created_at_ms: now,
                 });
                 let detail = if title_redacted.is_empty() {
@@ -1545,19 +1534,15 @@ pub fn process_vt_effects_to_store(
                 };
                 outcome.hook_notices.push(HookEventNotice {
                     pane_id,
-                    hook_name: source,
+                    hook_name: source.as_str().to_owned(),
                     detail,
                     timestamp_ms: u64::try_from(now).unwrap_or(0),
                 });
             }
             VtEffect::SemanticPrompt {
-                kind,
-                exit_code,
-                command,
-                ..
+                kind, exit_code, ..
             } => {
                 let now = now_unix_ms();
-                let cwd = state.cwd.clone().unwrap_or_default();
                 match kind {
                     SemanticEventKind::PromptStart | SemanticEventKind::InputStart => {
                         if !matches!(*state.status, PaneStatus::Idle | PaneStatus::Exited { .. }) {
@@ -1566,11 +1551,7 @@ pub fn process_vt_effects_to_store(
                         }
                     }
                     SemanticEventKind::OutputStart => {
-                        let cmd = command
-                            .as_deref()
-                            .map(|c| redact_and_bound(redactor, c))
-                            .unwrap_or_default();
-                        store.start_command_block(pane_id_str.clone(), cmd, cwd, now);
+                        store.start_command_block(pane_id.0, now);
                         if !matches!(
                             *state.status,
                             PaneStatus::Working | PaneStatus::Exited { .. }
@@ -1580,7 +1561,7 @@ pub fn process_vt_effects_to_store(
                         }
                     }
                     SemanticEventKind::CommandEnd => {
-                        store.finish_command_block(pane_id_str.clone(), cwd, *exit_code, now);
+                        store.finish_command_block(pane_id.0, *exit_code, now);
                         if *state.last_exit_code != *exit_code {
                             *state.last_exit_code = *exit_code;
                             outcome.metadata_changed = true;

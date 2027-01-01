@@ -1,17 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, HookEventRecord, NewApprovalRecord, NewCommandBlock,
-    NewHookEventRecord, NewNotification, NewTimelineEventRecord, Pane,
-    PaneStatus as StorePaneStatus, Project, Store, StoreError, TimelineEventRecord, Workspace,
-    default_db_path,
+    ApprovalOutcome as StoreApprovalOutcome, HookEventQuery, HookEventRecord, NewApprovalRecord,
+    NewCommandBlock, NewHookEventRecord, NewNotification, NewPane, NewProject,
+    NewTimelineEventRecord, NewWorkspace, PaneStatus as StorePaneStatus, RowId, Store, StoreError,
+    TimelineEventRecord, default_db_path,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::control_plane::sanitize_ipc_error_message;
+use crate::live_text::{LiveHookCache, LiveHookMeta, LiveHookText};
 use crate::lock_file::LockFile;
 use crate::{DaemonError, StoreConfig};
 
@@ -23,8 +24,32 @@ pub(crate) const DEFAULT_WORKSPACE_ID: &str = "default";
 
 const STORE_QUEUE_CAPACITY: usize = 512;
 
+/// Most pending approvals whose text is held for their hook event; twice what the broker admits.
+const MAX_LIVE_PENDING: usize = 512;
+
+/// An approval wait this process saw begin: its monotonic start and its live text.
+struct PendingWait {
+    started_at: Instant,
+    text: LiveHookText,
+}
+
+/// State owned by the writer thread.
+#[derive(Default)]
+struct WorkerState {
+    active_blocks: HashMap<u64, i64>,
+    pending_waits: BTreeMap<u64, PendingWait>,
+    live_hooks: LiveHookCache,
+}
+
+/// Stored hook events with what memory still holds about each.
+pub(crate) struct StoredHookPage {
+    pub(crate) rows: Vec<(HookEventRecord, Option<LiveHookMeta>)>,
+    pub(crate) more: bool,
+    pub(crate) after_lost: bool,
+}
+
 enum StoreOp {
-    UpsertPane(Pane),
+    UpsertPane(NewPane),
     UpdatePaneStatus {
         pane_id: String,
         status: StorePaneStatus,
@@ -33,28 +58,27 @@ enum StoreOp {
         closed_at_ms: Option<i64>,
     },
     StartCommandBlock {
-        pane_id: String,
-        command: String,
-        cwd: String,
+        pane_id: u64,
         started_at_ms: i64,
     },
+    ForgetWait {
+        approval_id: u64,
+    },
     FinishCommandBlock {
-        pane_id: String,
-        cwd: String,
+        pane_id: u64,
         exit_code: Option<i32>,
         finished_at_ms: i64,
     },
     InsertNotification(NewNotification),
     RecordApproval {
         record: NewApprovalRecord,
-        started_at: Instant,
+        wait: PendingWait,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     ResolveApprovalCas {
         approval_id: u64,
         expected_payload_sha256: [u8; 32],
         outcome: StoreApprovalOutcome,
-        resolution_reason: Option<String>,
         resolved_at_ms: u64,
         decided_at: Instant,
         reply: oneshot::Sender<Result<bool, StoreError>>,
@@ -70,11 +94,12 @@ enum StoreOp {
     },
     RecordHookEvent {
         record: NewHookEventRecord,
+        text: LiveHookText,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     ListHookEvents {
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<HookEventRecord>, StoreError>>,
+        query: HookEventQuery,
+        reply: oneshot::Sender<Result<StoredHookPage, StoreError>>,
     },
     Flush(oneshot::Sender<()>),
     Close(oneshot::Sender<()>),
@@ -156,16 +181,14 @@ impl StoreHandle {
         std::thread::Builder::new()
             .name("termoth-store-worker".to_owned())
             .spawn(move || {
-                let mut active_blocks: HashMap<String, i64> = HashMap::new();
-                // Monotonic start of every approval wait this process has seen begin.
-                let mut approval_starts: HashMap<u64, Instant> = HashMap::new();
+                let mut state = WorkerState::default();
                 let mut closed = None;
                 while let Some(op) = rx.blocking_recv() {
                     if let StoreOp::Close(reply) = op {
                         closed = Some(reply);
                         break;
                     }
-                    execute_store_op(&owned.store, &mut active_blocks, &mut approval_starts, op);
+                    execute_store_op(&owned.store, &mut state, op);
                 }
                 // SQLite closes before another daemon may open the database.
                 drop(owned);
@@ -186,8 +209,8 @@ impl StoreHandle {
         self.initial_max_approval_id
     }
 
-    /// Enqueues a pane upsert (titles and cwds are redacted unconditionally inside [`Store`]).
-    pub(crate) fn upsert_pane(&self, pane: Pane) {
+    /// Enqueues a pane upsert.
+    pub(crate) fn upsert_pane(&self, pane: NewPane) {
         if self.tx.try_send(StoreOp::UpsertPane(pane)).is_err() {
             tracing::warn!("store queue full or closed; dropping pane upsert");
         }
@@ -214,18 +237,10 @@ impl StoreHandle {
         }
     }
 
-    /// Records the start of an OSC 133 command block (command and cwd redacted by [`Store`]).
-    pub(crate) fn start_command_block(
-        &self,
-        pane_id: String,
-        command: String,
-        cwd: String,
-        started_at_ms: i64,
-    ) {
+    /// Records the start of an OSC 133 command block; the command itself is never stored.
+    pub(crate) fn start_command_block(&self, pane_id: u64, started_at_ms: i64) {
         let op = StoreOp::StartCommandBlock {
             pane_id,
-            command,
-            cwd,
             started_at_ms,
         };
         if self.tx.try_send(op).is_err() {
@@ -236,14 +251,12 @@ impl StoreHandle {
     /// Completes the active OSC 133 command block for `pane_id` (or inserts a completed entry).
     pub(crate) fn finish_command_block(
         &self,
-        pane_id: String,
-        cwd: String,
+        pane_id: u64,
         exit_code: Option<i32>,
         finished_at_ms: i64,
     ) {
         let op = StoreOp::FinishCommandBlock {
             pane_id,
-            cwd,
             exit_code,
             finished_at_ms,
         };
@@ -252,7 +265,7 @@ impl StoreHandle {
         }
     }
 
-    /// Enqueues a desktop notification (source, title, and body redacted by [`Store`]).
+    /// Enqueues a desktop notification (its title and body are never stored).
     pub(crate) fn insert_notification(&self, notification: NewNotification) {
         if self
             .tx
@@ -267,12 +280,16 @@ impl StoreHandle {
     pub(crate) async fn record_approval(
         &self,
         record: NewApprovalRecord,
+        text: LiveHookText,
     ) -> Result<(), DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(StoreOp::RecordApproval {
                 record,
-                started_at: Instant::now(),
+                wait: PendingWait {
+                    started_at: Instant::now(),
+                    text,
+                },
                 reply: reply_tx,
             })
             .await
@@ -281,13 +298,27 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
+    /// Drops the text held for an approval that will never be resolved. A full queue skips it:
+    /// [`MAX_LIVE_PENDING`] still bounds the map.
+    pub(crate) fn forget_wait(&self, approval_id: u64) {
+        if self
+            .tx
+            .try_send(StoreOp::ForgetWait { approval_id })
+            .is_err()
+        {
+            tracing::debug!(
+                approval_id,
+                "store queue unavailable; live approval text kept"
+            );
+        }
+    }
+
     /// Atomically resolves a pending approval using SQL CAS on `expected_payload_sha256`.
     pub(crate) async fn resolve_approval_cas(
         &self,
         approval_id: u64,
         expected_payload_sha256: [u8; 32],
         outcome: StoreApprovalOutcome,
-        resolution_reason: Option<String>,
         resolved_at_ms: u64,
     ) -> Result<bool, DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -296,7 +327,6 @@ impl StoreHandle {
                 approval_id,
                 expected_payload_sha256,
                 outcome,
-                resolution_reason,
                 resolved_at_ms,
                 decided_at: Instant::now(),
                 reply: reply_tx,
@@ -307,7 +337,7 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
-    /// Persists a deduplicated redacted timeline event.
+    /// Persists a deduplicated timeline event.
     pub(crate) async fn insert_timeline_event(
         &self,
         record: NewTimelineEventRecord,
@@ -343,15 +373,17 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
-    /// Persists a redacted hook execution event.
+    /// Persists a hook execution event and holds `text` in memory for later listings.
     pub(crate) async fn record_hook_event(
         &self,
         record: NewHookEventRecord,
+        text: LiveHookText,
     ) -> Result<(), DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(StoreOp::RecordHookEvent {
                 record,
+                text,
                 reply: reply_tx,
             })
             .await
@@ -360,15 +392,15 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
-    /// Lists up to `limit` most recent persisted hook execution events, newest first.
+    /// Lists persisted hook execution events, newest first, with the text still held in memory.
     pub(crate) async fn list_hook_events(
         &self,
-        limit: usize,
-    ) -> Result<Vec<HookEventRecord>, DaemonError> {
+        query: HookEventQuery,
+    ) -> Result<StoredHookPage, DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(StoreOp::ListHookEvents {
-                limit,
+                query,
                 reply: reply_tx,
             })
             .await
@@ -421,10 +453,10 @@ fn lock_database(path: &Path) -> Result<LockFile, DaemonError> {
 fn ensure_default_hierarchy(store: &Store) -> Result<(), DaemonError> {
     let now = now_unix_ms();
     if store.get_project(DEFAULT_PROJECT_ID)?.is_none() {
-        store.upsert_project(&Project {
-            id: DEFAULT_PROJECT_ID.to_owned(),
-            name: "Default".to_owned(),
-            root_path: ".".to_owned(),
+        store.upsert_project(&NewProject {
+            id: RowId::Fixed(DEFAULT_PROJECT_ID),
+            name: "Default",
+            root_path: ".",
             default_shell: None,
             sort_order: 0,
             created_at_ms: now,
@@ -432,11 +464,11 @@ fn ensure_default_hierarchy(store: &Store) -> Result<(), DaemonError> {
         })?;
     }
     if store.get_workspace(DEFAULT_WORKSPACE_ID)?.is_none() {
-        store.upsert_workspace(&Workspace {
-            id: DEFAULT_WORKSPACE_ID.to_owned(),
-            project_id: DEFAULT_PROJECT_ID.to_owned(),
-            name: "Default".to_owned(),
-            layout_json: "{}".to_owned(),
+        store.upsert_workspace(&NewWorkspace {
+            id: RowId::Fixed(DEFAULT_WORKSPACE_ID),
+            project_id: RowId::Fixed(DEFAULT_PROJECT_ID),
+            name: "Default",
+            layout_json: "{}",
             active_pane_id: None,
             created_at_ms: now,
             updated_at_ms: now,
@@ -445,12 +477,7 @@ fn ensure_default_hierarchy(store: &Store) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn execute_store_op(
-    store: &Store,
-    active_blocks: &mut HashMap<String, i64>,
-    approval_starts: &mut HashMap<u64, Instant>,
-    op: StoreOp,
-) {
+fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
     match op {
         StoreOp::UpsertPane(pane) => {
             if let Err(err) = store.upsert_pane(&pane) {
@@ -470,86 +497,86 @@ fn execute_store_op(
                 tracing::warn!(pane_id = %pane_id, error = %err, "failed to persist pane status");
             }
             if matches!(status, StorePaneStatus::Exited) {
-                active_blocks.remove(&pane_id);
+                state
+                    .active_blocks
+                    .retain(|id, _| RowId::Pane(*id).to_string() != pane_id);
             }
         }
         StoreOp::StartCommandBlock {
             pane_id,
-            command,
-            cwd,
             started_at_ms,
         } => {
             let block = NewCommandBlock {
-                pane_id: pane_id.clone(),
-                command,
-                cwd,
+                pane_id: RowId::Pane(pane_id),
                 exit_code: None,
                 started_at_ms,
                 finished_at_ms: None,
             };
             match store.insert_command_block(&block) {
                 Ok(inserted) => {
-                    active_blocks.insert(pane_id, inserted.id);
+                    state.active_blocks.insert(pane_id, inserted.id);
                 }
                 Err(err) => {
-                    tracing::warn!(pane_id = %pane_id, error = %err, "failed to persist command block start");
+                    tracing::warn!(pane_id, error = %err, "failed to persist command block start");
                 }
             }
         }
         StoreOp::FinishCommandBlock {
             pane_id,
-            cwd,
             exit_code,
             finished_at_ms,
         } => {
-            if let Some(block_id) = active_blocks.remove(&pane_id) {
+            if let Some(block_id) = state.active_blocks.remove(&pane_id) {
                 if let Err(err) = store.finish_command_block(block_id, exit_code, finished_at_ms) {
-                    tracing::warn!(pane_id = %pane_id, error = %err, "failed to finish command block");
+                    tracing::warn!(pane_id, error = %err, "failed to finish command block");
                 }
             } else {
                 let block = NewCommandBlock {
-                    pane_id: pane_id.clone(),
-                    command: String::new(),
-                    cwd,
+                    pane_id: RowId::Pane(pane_id),
                     exit_code,
                     started_at_ms: finished_at_ms,
                     finished_at_ms: Some(finished_at_ms),
                 };
                 if let Err(err) = store.insert_command_block(&block) {
-                    tracing::warn!(pane_id = %pane_id, error = %err, "failed to persist finished command block");
+                    tracing::warn!(pane_id, error = %err, "failed to persist finished command block");
                 }
             }
         }
         StoreOp::InsertNotification(notification) => {
-            let pane_id = notification.pane_id.clone();
+            let pane_id = notification.pane_id;
             if let Err(err) = store.insert_notification(&notification) {
                 tracing::warn!(?pane_id, error = %err, "failed to persist notification");
             }
         }
         StoreOp::RecordApproval {
             record,
-            started_at,
+            wait,
             reply,
         } => {
             let res = store.record_approval(&record);
             if res.is_ok() {
-                approval_starts.insert(record.approval_id, started_at);
+                state.pending_waits.insert(record.approval_id, wait);
+                while state.pending_waits.len() > MAX_LIVE_PENDING {
+                    state.pending_waits.pop_first();
+                }
             }
             let _ = reply.send(res);
+        }
+        StoreOp::ForgetWait { approval_id } => {
+            state.pending_waits.remove(&approval_id);
         }
         StoreOp::ResolveApprovalCas {
             approval_id,
             expected_payload_sha256,
             outcome,
-            resolution_reason,
             resolved_at_ms,
             decided_at,
             reply,
         } => {
-            let waited_ms = approval_starts.get(&approval_id).and_then(|started_at| {
+            let waited_ms = state.pending_waits.get(&approval_id).and_then(|wait| {
                 u64::try_from(
                     decided_at
-                        .saturating_duration_since(*started_at)
+                        .saturating_duration_since(wait.started_at)
                         .as_millis(),
                 )
                 .ok()
@@ -559,7 +586,6 @@ fn execute_store_op(
                     approval_id,
                     &expected_payload_sha256,
                     outcome,
-                    resolution_reason.as_deref(),
                     resolved_at_ms,
                     waited_ms,
                 )
@@ -571,11 +597,16 @@ fn execute_store_op(
                             "failed to record approval hook event"
                         );
                     }
+                    if let Some(seq) = commit.event_seq
+                        && let Some(wait) = state.pending_waits.remove(&approval_id)
+                    {
+                        state.live_hooks.insert(true, seq, wait.text);
+                    }
                     commit.resolved == 1
                 });
             // `Ok(false)` also means resolved: the daemon only sends the recorded digest.
             if res.is_ok() {
-                approval_starts.remove(&approval_id);
+                state.pending_waits.remove(&approval_id);
             }
             let _ = reply.send(res);
         }
@@ -591,12 +622,29 @@ fn execute_store_op(
             let res = store.list_timeline_events(pane_id, limit);
             let _ = reply.send(res);
         }
-        StoreOp::RecordHookEvent { record, reply } => {
-            let res = store.record_hook_event(&record);
+        StoreOp::RecordHookEvent {
+            record,
+            text,
+            reply,
+        } => {
+            let res = store.record_hook_event(&record).map(|seq| {
+                state.live_hooks.insert(record.outcome.is_some(), seq, text);
+            });
             let _ = reply.send(res);
         }
-        StoreOp::ListHookEvents { limit, reply } => {
-            let res = store.list_hook_events(limit);
+        StoreOp::ListHookEvents { query, reply } => {
+            let res = store.query_hook_events(query).map(|page| StoredHookPage {
+                rows: page
+                    .events
+                    .into_iter()
+                    .map(|mut record| {
+                        let meta = state.live_hooks.restore(&mut record);
+                        (record, meta)
+                    })
+                    .collect(),
+                more: page.more,
+                after_lost: page.after_lost,
+            });
             let _ = reply.send(res);
         }
         StoreOp::Flush(reply) | StoreOp::Close(reply) => {

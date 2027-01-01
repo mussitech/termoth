@@ -2,7 +2,7 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Lane;
+use crate::{HookHistory, HookHistoryQuery, Lane};
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
 ///
@@ -301,6 +301,9 @@ impl fmt::Debug for ApprovalRequest {
 }
 
 /// External or shell-integration hook event emitted into a pane timeline.
+///
+/// One with an empty `hook_name` and `detail` only says that the hook history changed; its
+/// `pane_id` is zero when no pane is involved.
 ///
 /// Free-text fields (`hook_name`, `detail`) are redacted in [`fmt::Debug`] output (printing
 /// byte lengths only) so structured logs never leak hook payloads.
@@ -673,6 +676,9 @@ pub enum ClientMessage {
     /// Query the workflow packs and their load status. Send only when the daemon's `Pong` reports
     /// at least [`LIST_PACKS_MIN_MINOR`].
     ListPacks,
+    /// Query hook events with their tool, risk and detail kind. Send only when the daemon's
+    /// `Pong` reports at least [`crate::HOOK_HISTORY_MIN_MINOR`].
+    ListHookHistory(HookHistoryQuery),
 }
 
 impl fmt::Debug for ClientMessage {
@@ -772,6 +778,7 @@ impl fmt::Debug for ClientMessage {
                 .field("decision", decision)
                 .field("reason_len", &reason.as_ref().map(String::len))
                 .finish(),
+            Self::ListHookHistory(query) => f.debug_tuple("ListHookHistory").field(query).finish(),
             Self::ListHookEvents { limit } => f
                 .debug_struct("ListHookEvents")
                 .field("limit", limit)
@@ -789,7 +796,8 @@ impl ClientMessage {
             | Self::ResolveApprovalWithReason { .. }
             | Self::EmitHookEvent(_)
             | Self::SubmitApproval(_)
-            | Self::ListHookEvents { .. } => Lane::EventsHooks,
+            | Self::ListHookEvents { .. }
+            | Self::ListHookHistory(_) => Lane::EventsHooks,
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }
@@ -903,6 +911,8 @@ pub enum DaemonMessage {
     PacksList {
         packs: Vec<PackSummary>,
     },
+    /// Reply to [`ClientMessage::ListHookHistory`].
+    HookHistoryList(HookHistory),
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1014,6 +1024,9 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("TimelineList")
                 .field("events_len", &events.len())
                 .finish(),
+            Self::HookHistoryList(history) => {
+                f.debug_tuple("HookHistoryList").field(history).finish()
+            }
             Self::HookEventsList { events } => f
                 .debug_struct("HookEventsList")
                 .field("events_len", &events.len())
@@ -1042,6 +1055,7 @@ impl DaemonMessage {
             | Self::ApprovalSubmissionOutcome { .. }
             | Self::HookEventNotice(_)
             | Self::HookEventsList { .. }
+            | Self::HookHistoryList(_)
             | Self::KeyModeChanged { .. } => Lane::EventsHooks,
             Self::PaneSpawned { .. }
             | Self::PaneDetached { .. }

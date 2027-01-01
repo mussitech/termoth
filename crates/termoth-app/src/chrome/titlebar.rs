@@ -455,9 +455,10 @@ pub fn render_titlebar(
             .flex_shrink_1()
             .max_w(px(left_zone_max_w.max(layout.left_controls_min_w)));
     } else if !state.sidebar_open {
-        let breadcrumb_budget = layout
-            .compact_command_pill_available
-            .map_or(0.0, |avail| (avail - 180.0).clamp(0.0, 140.0));
+        // Past the pill's `240px` maximum the room is free, so the breadcrumb takes it.
+        let breadcrumb_budget = layout.compact_command_pill_available.map_or(0.0, |avail| {
+            (avail - 180.0).clamp(0.0, 140.0).max(avail - 240.0)
+        });
         left_zone = left_zone
             .flex_shrink_1()
             .max_w(px(layout.left_controls_min_w + breadcrumb_budget));
@@ -480,9 +481,11 @@ pub fn render_titlebar(
 
         if let Some(ws) = state.active_workspace.as_ref() {
             crumb = crumb.child(
+                // Never flex-shrunk, so a long title cannot cut a short name: the name is
+                // truncated only when it alone is wider than the breadcrumb.
                 div()
-                    .flex_shrink_1()
-                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .max_w_full()
                     .truncate()
                     .text_color(theme.colors.apagado)
                     .child(ws.clone()),

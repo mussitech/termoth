@@ -1,14 +1,16 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use termoth_protocol::{
-    ApprovalRiskLevel, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
+    ApprovalRiskLevel, HookDetail, HookDetailKind, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
 };
 use termoth_redact::{
     RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel,
@@ -20,6 +22,268 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 
 /// Default approval wait timeout in milliseconds when `--timeout-ms` is omitted (2 minutes).
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 120_000;
+
+const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "script", "bash_command", "shell_command"];
+const PATH_KEYS: [&str; 7] = [
+    "file_path",
+    "filePath",
+    "path",
+    "target_path",
+    "targetPath",
+    "filename",
+    "destination",
+];
+/// Root-level path keys; the other [`PATH_KEYS`] are only read inside the tool input.
+const ROOT_PATH_KEY_COUNT: usize = 5;
+const INPUT_KEYS: [&str; 3] = ["tool_input", "toolInput", "input"];
+/// Keys whose values are arguments of the command and are displayed and classified with it.
+const ARG_KEYS: [&str; 7] = [
+    "args",
+    "argv",
+    "arguments",
+    "command_args",
+    "commandArgs",
+    "cmd_args",
+    "script_args",
+];
+/// Fields of one group of built-in agent tools that never change what runs or where it writes.
+/// Any other undisplayed field is shown after the target if [`is_shown_option`] allows it, and else
+/// announced, raising the risk as [`field_effect`] decides.
+struct KnownTool {
+    names: &'static [&'static str],
+    /// Search, read and permission-prompt options: not shown and not announced.
+    options: &'static [&'static str],
+    /// Like `options`, only while the value is a number or a boolean.
+    switches: &'static [&'static str],
+    /// Only searches or reads: its options are not quiet once the call carries a command.
+    read_only: bool,
+}
+const KNOWN_TOOLS: [KnownTool; 5] = [
+    KnownTool {
+        names: &[
+            "Bash",
+            "PowerShell",
+            "Monitor",
+            "shell",
+            "local_shell",
+            "shell_command",
+            "exec_command",
+            "apply_patch",
+            "run_command",
+        ],
+        options: &[],
+        switches: &["persistent", "tty", "login"],
+        read_only: false,
+    },
+    KnownTool {
+        names: &["Read"],
+        options: &["pages"],
+        switches: &["allow_large"],
+        read_only: true,
+    },
+    KnownTool {
+        names: &["Grep", "Glob"],
+        options: &["output_mode"],
+        switches: &[
+            "-n",
+            "-i",
+            "-o",
+            "-A",
+            "-B",
+            "-C",
+            "context",
+            "head_limit",
+            "multiline",
+        ],
+        read_only: true,
+    },
+    KnownTool {
+        names: &["LS"],
+        options: &["ignore"],
+        switches: &[],
+        read_only: true,
+    },
+    KnownTool {
+        names: &["Write", "Edit", "MultiEdit"],
+        options: &[],
+        switches: &[],
+        read_only: false,
+    },
+];
+/// What a file tool writes: announced, without raising risk if there is a path and no command.
+const BULK_KEYS: [&str; 8] = [
+    "content",
+    "contents",
+    "old_string",
+    "new_string",
+    "oldString",
+    "newString",
+    "replace_all",
+    "edits",
+];
+/// Parts of a key, folded, whose value is never shown as an option.
+const SECRET_KEY_PARTS: [&str; 17] = [
+    "passcode",
+    "cookie",
+    "signingkey",
+    "encryptionkey",
+    "sshkey",
+    "passphrase",
+    "password",
+    "passwd",
+    "pwd",
+    "credential",
+    "token",
+    "secret",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "authorization",
+    "bearer",
+];
+/// Names of a secret that count only as a whole word of a key, unlike in `mapping` or `author`.
+const SECRET_KEY_WORDS: [&str; 13] = [
+    "pass",
+    "pin",
+    "pincode",
+    "otp",
+    "totp",
+    "mfa",
+    "cvv",
+    "cvc",
+    "auth",
+    "oauth",
+    "jwt",
+    "session",
+    "sessionid",
+];
+/// Keys, folded, that select the files read: shown at any length and rated with their braces.
+const FILTER_KEYS: [&str; 6] = [
+    "glob",
+    "globpattern",
+    "include",
+    "includepattern",
+    "filepattern",
+    "fileglob",
+];
+/// Longest glob, and most alternatives, whose brace group is written out. Both bound the work per
+/// input byte.
+const MAX_BRACE_GLOB_BYTES: usize = 256;
+const MAX_BRACE_ALTERNATIVES: usize = 32;
+/// Last words of a key that holds prose, which is never shown as an option or rated as a path.
+const PROSE_WORDS: [&str; 10] = [
+    "message",
+    "body",
+    "text",
+    "comment",
+    "description",
+    "content",
+    "contents",
+    "prompt",
+    "title",
+    "summary",
+];
+/// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
+const TEXT_KEYS: [&str; 7] = [
+    "description",
+    "summary",
+    "title",
+    "message",
+    "justification",
+    "toolAction",
+    "toolSummary",
+];
+/// Bounds on waiting and output, quiet for any tool while the value is a number or a boolean.
+const SCALAR_KEYS: [&str; 8] = [
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+    "yield_time_ms",
+    "max_output_tokens",
+    "offset",
+    "limit",
+    "WaitMsBeforeAsync",
+];
+/// Search terms, shown at any length after the target of a call without a command.
+const SEARCH_KEYS: [&str; 2] = ["pattern", "query"];
+/// Parts of a key that names content, something to run, a path or more rights, whose string is never an option.
+const GUARDED_KEY_PARTS: [&str; 16] = [
+    "path",
+    "file",
+    "dir",
+    "dest",
+    "content",
+    "body",
+    "text",
+    "data",
+    "code",
+    "script",
+    "shell",
+    "string",
+    "value",
+    "sandbox",
+    "permission",
+    "sudo",
+];
+/// `shell` values that name a standard shell.
+const STANDARD_SHELLS: [&str; 21] = [
+    "bash",
+    "zsh",
+    "sh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "/bin/bash",
+    "/bin/zsh",
+    "/bin/sh",
+    "/bin/fish",
+    "/usr/bin/bash",
+    "/usr/bin/zsh",
+    "/usr/bin/fish",
+    "/usr/local/bin/fish",
+    "/opt/homebrew/bin/fish",
+    r"C:\Program Files\PowerShell\7\pwsh.exe",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    r"C:\Windows\System32\cmd.exe",
+];
+/// Root keys that describe the hook call itself. In the flat shape, where the command sits at the
+/// root, every other root key is a field of the call.
+/// Accepted limit: a rare shape, such as root fields beside an empty input, may hide one unannounced.
+const ENVELOPE_KEYS: [&str; 18] = [
+    "hook_event_name",
+    "hookEventName",
+    "event",
+    "tool_name",
+    "toolName",
+    "tool",
+    "toolCall",
+    "tool_call",
+    "session_id",
+    "sessionId",
+    "transcript_path",
+    "cwd",
+    "permission_mode",
+    "tool_use_id",
+    "turn_id",
+    "model",
+    "notification",
+    "stop_reason",
+];
+/// Working folder keys, compared without case, `_` or `-`.
+const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
+const MAX_SHOWN_DIRS: usize = 2;
+const MAX_SHOWN_DIR_BYTES: usize = 200;
+/// Folder bytes kept in the one-line summary, from the end, so the command stays in view.
+const MAX_SUMMARY_DIR_BYTES: usize = 40;
+const MAX_SHOWN_CONFLICTS: usize = 3;
+/// Openers of the notice line after `[`, without whitespace. Untrusted text has them escaped, so an
+/// unescaped one is Termoth's.
+const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
+const MAX_ANNOUNCED_NAMES: usize = 6;
+const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
 /// Supported external coding agent CLIs invoking `termoth-hook`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
@@ -191,9 +455,19 @@ impl fmt::Debug for PreparedHook {
 }
 
 /// Extracted command preserving raw `argv` elements when supplied as a JSON array.
+#[derive(Clone, PartialEq, Eq)]
 enum ExtractedCommand {
     ShellString(String),
     Argv(Vec<String>),
+    /// A shell string followed by separately supplied arguments.
+    ShellWithArgs(String, Vec<String>),
+}
+
+/// Value of one argument field.
+#[derive(PartialEq, Eq)]
+enum ArgTail {
+    Text(String),
+    List(Vec<String>),
 }
 
 impl ExtractedCommand {
@@ -201,13 +475,25 @@ impl ExtractedCommand {
         match self {
             Self::ShellString(s) => s.len(),
             Self::Argv(args) => args.iter().map(String::len).sum(),
+            Self::ShellWithArgs(s, args) => s.len() + args.iter().map(String::len).sum::<usize>(),
         }
+    }
+
+    /// Every string of the command.
+    fn words(&self) -> impl Iterator<Item = &String> {
+        let (first, rest): (Option<&String>, &[String]) = match self {
+            Self::ShellString(s) => (Some(s), &[]),
+            Self::Argv(args) => (None, args),
+            Self::ShellWithArgs(s, args) => (Some(s), args),
+        };
+        first.into_iter().chain(rest)
     }
 
     const fn argc(&self) -> Option<usize> {
         match self {
             Self::ShellString(_) => None,
             Self::Argv(args) => Some(args.len()),
+            Self::ShellWithArgs(_, args) => Some(args.len()),
         }
     }
 
@@ -226,7 +512,82 @@ impl ExtractedCommand {
                 let formatted = format_posix_argv(&redacted_args);
                 redactor.redact_and_sanitize(&formatted, false, usize::MAX)
             }
+            Self::ShellWithArgs(s, args) => {
+                let mut redacted = redact_argv_cross_arg(&shell_argv(s, args), redactor);
+                let tail = redacted.split_off(1);
+                let formatted = format!("{} {}", redacted.concat(), format_posix_argv(&tail));
+                redactor.redact_and_sanitize(&formatted, false, usize::MAX)
+            }
         }
+    }
+
+    /// The argv joined with spaces, as a shell would read it.
+    fn spaced(&self) -> Option<Self> {
+        match self {
+            Self::ShellString(_) => None,
+            Self::Argv(args) => Some(Self::ShellString(args.join(" "))),
+            Self::ShellWithArgs(s, args) => Some(Self::ShellString(shell_argv(s, args).join(" "))),
+        }
+    }
+
+    fn with_tail(self, tail: &ArgTail) -> Self {
+        match (self, tail) {
+            (Self::ShellString(s), ArgTail::Text(t)) => Self::ShellString(format!("{s} {t}")),
+            (Self::ShellString(s), ArgTail::List(list)) => Self::ShellWithArgs(s, list.clone()),
+            (Self::Argv(mut args), ArgTail::Text(t)) => {
+                args.push(t.clone());
+                Self::Argv(args)
+            }
+            (Self::Argv(mut args), ArgTail::List(list)) => {
+                args.extend_from_slice(list);
+                Self::Argv(args)
+            }
+            (Self::ShellWithArgs(s, mut args), ArgTail::Text(t)) => {
+                args.push(t.clone());
+                Self::ShellWithArgs(s, args)
+            }
+            (Self::ShellWithArgs(s, mut args), ArgTail::List(list)) => {
+                args.extend_from_slice(list);
+                Self::ShellWithArgs(s, args)
+            }
+        }
+    }
+}
+
+fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
+    std::iter::once(shell.to_owned())
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+/// What the approval text does not present as one plain command and target.
+#[derive(Default)]
+struct Omissions {
+    /// Commands that differ from the primary one, each displayed under its key.
+    conflicting: Vec<(&'static str, ExtractedCommand)>,
+    /// Working folders to display, other than the request's own, each with its field name.
+    dirs: Vec<(String, String)>,
+    /// Raw names of fields whose values are not displayed.
+    hidden: Vec<String>,
+    /// Names of `hidden` fields with a blank value, which the notice lists last.
+    blank: Vec<String>,
+    /// Set when a hidden field could change what runs.
+    risky: bool,
+    /// Other views of what runs, rated and never shown: space-joined commands with separately
+    /// supplied arguments, and a whole input before redaction.
+    rated: Vec<ExtractedCommand>,
+    /// `key=value` options displayed after the target of a call without a command.
+    shown: Vec<String>,
+    /// Values rated as a path, shown or not: prose, search terms and file filters are left out.
+    shown_values: Vec<String>,
+    /// File filters of the tool input, which select the files read: rated as paths.
+    filters: Vec<String>,
+}
+
+impl Omissions {
+    fn hide(&mut self, name: impl Into<String>) {
+        self.hidden.push(name.into());
+        self.risky = true;
     }
 }
 
@@ -238,9 +599,15 @@ struct ExtractedPayload {
     json_event_name: Option<String>,
     tool_name: Option<String>,
     command: Option<ExtractedCommand>,
+    /// `command` is the text or list input of a tool that is not a shell, so it may not be one.
+    command_unconfirmed: bool,
+    /// The command without separately supplied arguments.
+    bare_command: Option<ExtractedCommand>,
     target_path: Option<String>,
     explicit_summary: Option<String>,
-    fallback_input: Option<String>,
+    /// The whole tool input, displayed when it holds neither a command nor a path.
+    fallback_input: Option<Value>,
+    omissions: Omissions,
 }
 
 impl fmt::Debug for ExtractedPayload {
@@ -267,10 +634,9 @@ impl fmt::Debug for ExtractedPayload {
                 "explicit_summary_len",
                 &self.explicit_summary.as_ref().map(String::len),
             )
-            .field(
-                "fallback_input_len",
-                &self.fallback_input.as_ref().map(String::len),
-            )
+            .field("has_fallback_input", &self.fallback_input.is_some())
+            .field("conflicting_count", &self.omissions.conflicting.len())
+            .field("hidden_count", &self.omissions.hidden.len())
             .finish()
     }
 }
@@ -341,14 +707,6 @@ fn collapse_single_line_whitespace(input: &str) -> String {
     out
 }
 
-/// Sanitizes text into a clean single line free of ANSI escape sequences, C0/C1 control
-/// characters, and Unicode BiDi/invisible format characters.
-#[must_use]
-pub(crate) fn sanitize_single_line(input: &str) -> String {
-    let stripped = strip_terminal_escapes_and_invisibles(input, true);
-    collapse_single_line_whitespace(&stripped)
-}
-
 /// Redacts, single-line sanitizes, and UTF-8 truncates text AFTER redaction so secrets spanning a
 /// truncation boundary are never partially exposed.
 #[must_use]
@@ -410,9 +768,69 @@ fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String
     }
 }
 
-fn redact_sanitize_and_bound_command(input: &str, redactor: &Redactor, max_bytes: usize) -> String {
-    let redacted = redactor.redact_and_sanitize(input, false, usize::MAX);
-    truncate_utf8_bytes(redacted.trim(), max_bytes)
+fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
+    redactor
+        .redact_and_sanitize(input, false, usize::MAX)
+        .trim()
+        .to_owned()
+}
+
+fn redact_text(redactor: &Redactor, text: &str) -> String {
+    redactor.redact_and_sanitize(text, false, usize::MAX)
+}
+
+// The daemon redacts each approval text whole, so a "secret" opened in one part could close in a
+// later one and swallow what lies between. Every text composed of several parts is compared, as
+// sent, with the same text built from parts redacted alone.
+
+/// The check for parts joined by `separator`.
+fn joins_cleanly(redactor: &Redactor, parts: &[&str], separator: &str) -> bool {
+    let alone: Vec<String> = parts
+        .iter()
+        .map(|part| redact_text(redactor, part))
+        .collect();
+    redact_text(redactor, &parts.join(separator)) == alone.join(separator)
+}
+
+/// `value` serialized with every key and scalar redacted alone, for the same check on JSON.
+fn redact_json_parts(redactor: &Redactor, value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(key, item)| {
+                    let key = redact_text(redactor, &Value::from(key.as_str()).to_string());
+                    format!("{key}:{}", redact_json_parts(redactor, item))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| redact_json_parts(redactor, item))
+                .collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => redact_text(redactor, &value.to_string()),
+    }
+}
+
+/// Drops the rule name of each redaction marker, keeping what was hidden: its place and hash. One
+/// token can match one rule inside the whole input and another alone.
+fn without_marker_kinds(text: &str) -> String {
+    let mut pieces = text.split("[REDACTED:");
+    let mut out = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        out.push_str("[REDACTED:");
+        out.push_str(match piece.split_once(':') {
+            Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                rest
+            }
+            _ => piece,
+        });
+    }
+    out
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -427,6 +845,28 @@ pub fn prepare_hook_action(
     redactor: &Redactor,
     classifier: &RiskClassifier,
 ) -> Result<PreparedHook, HookPayloadError> {
+    prepare_with_detail(
+        raw_stdin,
+        agent,
+        event_override,
+        pane_id,
+        timeout_ms,
+        redactor,
+        classifier,
+    )
+    .map(|(prepared, _)| prepared)
+}
+
+/// [`prepare_hook_action`] with the tool name and what the summary holds.
+pub(crate) fn prepare_with_detail(
+    raw_stdin: &[u8],
+    agent: HookAgent,
+    event_override: Option<&HookEventKind>,
+    pane_id: Option<PaneId>,
+    timeout_ms: u64,
+    redactor: &Redactor,
+    classifier: &RiskClassifier,
+) -> Result<(PreparedHook, HookDetail), HookPayloadError> {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         return Err(HookPayloadError::StdinTooLarge {
             max_bytes: MAX_HOOK_STDIN_BYTES,
@@ -440,7 +880,10 @@ pub fn prepare_hook_action(
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
 
-    let extracted = extract_fields(root);
+    let mut extracted = extract_fields(root);
+    if serde_json::from_slice::<RepeatedKeys>(raw_stdin).is_ok_and(|found| found.0) {
+        extracted.omissions.hide("duplicate keys");
+    }
     let event = match event_override {
         Some(ev) => ev.clone(),
         None => match extracted.json_event_name.as_deref() {
@@ -449,31 +892,78 @@ pub fn prepare_hook_action(
         },
     };
 
+    // The command text with nothing dropped, cut or announced. Rated below if the sent one differs,
+    // so that the daemon, which rates only what it receives, is never the only one to have seen it.
+    let bare_display = extracted
+        .bare_command
+        .as_ref()
+        .map(|cmd| cmd.format_redacted_display(redactor));
+    let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
+
+    // A whole input is rated before redaction. It is dropped if redacting it as one text differs
+    // from redacting its parts, or if redacting the shown text again would change it.
+    if extracted.command.is_none()
+        && extracted.target_path.is_none()
+        && let Some(input) = &extracted.fallback_input
+    {
+        let text = input.to_string();
+        let whole = redact_text(redactor, &text);
+        let shown = escape_untrusted(&whole, redactor);
+        let joins = without_marker_kinds(&whole)
+            == without_marker_kinds(&redact_json_parts(redactor, input))
+            && redact_text(redactor, &shown) == shown;
+        if names_something_to_run(input) {
+            extracted
+                .omissions
+                .rated
+                .push(ExtractedCommand::ShellString(text));
+        }
+        if !joins {
+            extracted.fallback_input = None;
+            extracted.omissions.hide("input");
+        }
+    }
+
     let redacted_cmd_display = extracted
         .command
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
-    let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
-    let redacted_command = build_redacted_command(
+    let (summary, kind, summary_dropped) = build_summary(
+        agent,
+        &event,
         &extracted,
         redacted_cmd_display.as_deref(),
         redactor,
-        MAX_PROTOCOL_TEXT_BYTES,
     );
+    let tool = extracted
+        .tool_name
+        .as_deref()
+        .map(|tool| redact_sanitize_and_bound_line(tool, redactor, MAX_PROTOCOL_TAG_BYTES));
+    let detail = HookDetail { kind, tool };
+    // The summary never carries Termoth's own target prefix.
+    let mut summary = escape_target_imitation(summary, redactor);
+    let (mut redacted_command, command_dropped) =
+        build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
+    if !extracted.omissions.shown.is_empty() {
+        let options = ExtractedCommand::Argv(extracted.omissions.shown.clone())
+            .format_redacted_display(redactor);
+        let line = collapse_single_line_whitespace(&options);
+        if joins_cleanly(redactor, &[&summary, &line], " ")
+            && joins_cleanly(redactor, &[&redacted_command, &options], " ")
+        {
+            summary = format!("{summary} {line}");
+            redacted_command = format!("{redacted_command} {options}");
+        } else {
+            extracted.omissions.hide("options");
+        }
+    }
 
     if !event.requires_approval() {
         let notice = pane_id.map(|pane_id| {
             let raw_hook_name = format!("{}:{}", agent.as_str(), event.as_str());
             let hook_name =
                 redact_sanitize_and_bound_line(&raw_hook_name, redactor, MAX_PROTOCOL_TAG_BYTES);
-            let detail = if raw_summary.is_empty() {
-                truncate_utf8_bytes(
-                    &sanitize_single_line(&redacted_command),
-                    MAX_PROTOCOL_TEXT_BYTES,
-                )
-            } else {
-                redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES)
-            };
+            let detail = truncate_utf8_bytes(&summary, MAX_PROTOCOL_TEXT_BYTES);
             HookEventNotice {
                 pane_id,
                 hook_name,
@@ -481,21 +971,101 @@ pub fn prepare_hook_action(
                 timestamp_ms: current_unix_timestamp_ms(),
             }
         });
-        return Ok(PreparedHook::Informational {
+        let prepared = PreparedHook::Informational {
             agent,
             event,
             notice,
-        });
+        };
+        return Ok((prepared, detail));
     }
 
-    let cmd_assessment = extracted
+    let mut omissions = std::mem::take(&mut extracted.omissions);
+    let agent_kind =
+        redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
+    let hook_event =
+        redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
+    let dropped_too = summary_dropped.filter(|name| command_dropped != Some(*name));
+    for name in command_dropped.into_iter().chain(dropped_too) {
+        omissions.hide(name);
+    }
+    // A path shown with part of it redacted is not fully shown; the marker stands in the text.
+    omissions.risky |= extracted.target_path.as_deref().is_some_and(|path| {
+        redactor
+            .redact_and_sanitize_with_count(path, true, usize::MAX)
+            .1
+            > 0
+    });
+    // The shell still runs what sanitizing removes from the text.
+    let whole_input = (extracted.command.is_none() && extracted.target_path.is_none())
+        .then(|| extracted.fallback_input.as_ref().map(Value::to_string))
+        .flatten();
+    let removes_text = extracted
         .command
-        .as_ref()
-        .map(|cmd| classify_extracted_command(cmd, classifier));
-    let path_assessment = extracted
-        .target_path
-        .as_deref()
-        .map(|path| classify_target_path(path, classifier));
+        .iter()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+        .flat_map(ExtractedCommand::words)
+        .chain(
+            [
+                &extracted.tool_name,
+                &extracted.target_path,
+                &extracted.explicit_summary,
+                &whole_input,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .chain(&omissions.shown)
+        .chain(&omissions.hidden)
+        .any(|part| strips_printable_text(part));
+    let texts = compose_texts(
+        &mut omissions,
+        escape_untrusted(&redacted_command, redactor),
+        &escape_untrusted(&summary, redactor),
+        redactor,
+    );
+    if texts.command != whole_text {
+        omissions
+            .rated
+            .push(ExtractedCommand::ShellString(whole_text));
+    }
+    // The highest assessment wins; the order keeps the primary command's reason on a tie.
+    let cmd_assessment = omissions
+        .rated
+        .iter()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd).rev())
+        .chain(extracted.command.as_ref())
+        .map(|cmd| classify_extracted_command(cmd, classifier))
+        .max_by_key(|assessment| assessment.level);
+    // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
+    let mut filtered = Vec::new();
+    for glob in omissions
+        .filters
+        .iter()
+        .flat_map(|filter| split_globs(filter))
+    {
+        match expand_braces(glob) {
+            Some(paths) if !glob.starts_with('!') => {
+                filtered.extend(paths.iter().map(|path| path.replace('*', "")));
+            }
+            Some(_) => {}
+            // Not written out, so the request is not fully checked. Its literal pieces still are.
+            None => {
+                omissions.risky = true;
+                filtered.extend(
+                    glob.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+                        .filter(|piece| !piece.is_empty() && !piece.starts_with('!'))
+                        .map(|piece| piece.replace('*', "")),
+                );
+            }
+        }
+    }
+    let path_assessment = filtered
+        .iter()
+        .chain(&omissions.shown_values)
+        .map(String::as_str)
+        .chain(extracted.target_path.as_deref())
+        .map(|path| classify_target_path(path, classifier))
+        .max_by_key(|assessment| assessment.level);
 
     let cmd_level = cmd_assessment
         .as_ref()
@@ -503,9 +1073,9 @@ pub fn prepare_hook_action(
     let path_level = path_assessment
         .as_ref()
         .map_or(RiskLevel::Normal, |a| a.level);
-    let highest_level = cmd_level.max(path_level);
+    let mut highest_level = cmd_level.max(path_level);
 
-    let raw_reason = combine_risk_reasons(
+    let mut raw_reason = combine_risk_reasons(
         agent,
         &event,
         cmd_assessment.as_ref().and_then(|a| a.primary_reason()),
@@ -514,11 +1084,21 @@ pub fn prepare_hook_action(
         path_level,
     );
 
-    let agent_kind =
-        redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    let hook_event =
-        redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    let summary = redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
+    if removes_text && highest_level < RiskLevel::Critical {
+        highest_level = RiskLevel::Elevated;
+        "terminal control sequences remove text from the request shown".clone_into(&mut raw_reason);
+    }
+    // A cut patch, file or whole input is only announced. A cut command or option is also raised.
+    let command_cut = texts.command_cut
+        && (!omissions.shown.is_empty()
+            || extracted.command.is_some()
+                && extracted.tool_name.as_deref() != Some("apply_patch"));
+    if highest_level < RiskLevel::Elevated
+        && (omissions.risky || command_cut || !omissions.conflicting.is_empty())
+    {
+        highest_level = RiskLevel::Elevated;
+        "tool input is not fully or unambiguously shown".clone_into(&mut raw_reason);
+    }
     let reason = redact_sanitize_and_bound_line(&raw_reason, redactor, MAX_PROTOCOL_TEXT_BYTES);
     let clamped_timeout_ms = timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
 
@@ -526,29 +1106,28 @@ pub fn prepare_hook_action(
         pane_id,
         agent_kind,
         hook_event,
-        summary,
-        redacted_command,
+        summary: texts.summary,
+        redacted_command: texts.command,
         payload_sha256,
         risk_level: map_risk_level(highest_level),
         reason,
         timeout_ms: clamped_timeout_ms,
     };
 
-    Ok(PreparedHook::Approval {
+    let prepared = PreparedHook::Approval {
         agent,
         event,
         request,
-    })
+    };
+    Ok((prepared, detail))
 }
 
 fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     let json_event_name = first_non_empty_str(root, &["hook_event_name", "hookEventName", "event"]);
     let tool_name = first_non_empty_str(root, &["tool_name", "toolName", "tool"]);
 
-    let tool_input_val = root
-        .get("tool_input")
-        .or_else(|| root.get("toolInput"))
-        .or_else(|| root.get("input"));
+    let input_key = INPUT_KEYS.into_iter().find(|key| root.contains_key(*key));
+    let tool_input_val = input_key.and_then(|key| root.get(key));
 
     let mut command = None;
     let mut target_path = None;
@@ -558,30 +1137,12 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     if let Some(input_val) = tool_input_val {
         match input_val {
             Value::Object(input_map) => {
-                command = first_command_value(
-                    input_map,
-                    &["command", "cmd", "script", "bash_command", "shell_command"],
-                );
-                target_path = first_non_empty_str(
-                    input_map,
-                    &[
-                        "file_path",
-                        "filePath",
-                        "path",
-                        "target_path",
-                        "targetPath",
-                        "filename",
-                        "destination",
-                    ],
-                );
+                command = first_command_value(input_map, &COMMAND_KEYS);
+                target_path = first_non_empty_str(input_map, &PATH_KEYS);
                 explicit_summary =
                     first_non_empty_str(input_map, &["description", "summary", "title", "message"]);
-                if command.is_none()
-                    && target_path.is_none()
-                    && let Ok(serialized) = serde_json::to_string(input_val)
-                    && serialized != "{}"
-                {
-                    fallback_input = Some(serialized);
+                if command.is_none() && target_path.is_none() && !input_map.is_empty() {
+                    fallback_input = Some(input_val.clone());
                 }
             }
             Value::String(s) if !s.trim().is_empty() => {
@@ -594,17 +1155,13 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
-    if command.is_none() {
-        command = first_command_value(
-            root,
-            &["command", "cmd", "script", "bash_command", "shell_command"],
-        );
+    let command_from_root = command.is_none();
+    if command_from_root {
+        command = first_command_value(root, &COMMAND_KEYS);
     }
     if target_path.is_none() {
-        target_path = first_non_empty_str(
-            root,
-            &["file_path", "filePath", "path", "target_path", "targetPath"],
-        );
+        let root_path_keys = PATH_KEYS.get(..ROOT_PATH_KEY_COUNT).unwrap_or_default();
+        target_path = first_non_empty_str(root, root_path_keys);
     }
     if explicit_summary.is_none() {
         explicit_summary = first_non_empty_str(
@@ -620,13 +1177,670 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         );
     }
 
+    let command_unconfirmed = !command_from_root
+        && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
+        && !tool_name.as_deref().is_some_and(is_shell_tool);
+
+    // With neither command nor path, the display is the whole serialized input.
+    let input_shown_whole = command.is_none() && target_path.is_none() && fallback_input.is_some();
+    let bare_command = command.clone();
+    let mut omissions = Omissions::default();
+    note_other_inputs(root, input_key, &mut omissions);
+    if !input_shown_whole {
+        let input_map = tool_input_val.and_then(Value::as_object);
+        let call = Call {
+            tool: tool_name
+                .as_deref()
+                .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
+            target_path: target_path.as_deref(),
+            summary: explicit_summary.as_deref(),
+        };
+        command = note_omissions(
+            root,
+            input_map,
+            command,
+            command_from_root,
+            &call,
+            &mut omissions,
+        );
+        if tool_input_val.is_some_and(has_nested_items) {
+            omissions.hide("input (nested)");
+        }
+    }
+
+    // A glob tool selects files by its `pattern`; elsewhere a `pattern` searches content.
+    let glob_tool = tool_name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("glob"));
+    omissions.filters = tool_input_val
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| is_filter_key(key) || glob_tool && key.as_str() == "pattern")
+        .filter_map(|(_, value)| value.as_str().map(str::to_owned))
+        .collect();
+
     ExtractedPayload {
         json_event_name,
         tool_name,
         command,
+        command_unconfirmed,
+        bare_command,
         target_path,
         explicit_summary,
         fallback_input,
+        omissions,
+    }
+}
+
+/// Whether a tool runs commands: the first group of [`KNOWN_TOOLS`], without the patch tool.
+fn is_shell_tool(name: &str) -> bool {
+    name != "apply_patch"
+        && KNOWN_TOOLS
+            .first()
+            .is_some_and(|shells| shells.names.contains(&name))
+}
+
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn has_nested_items(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| matches!(item, Value::Null | Value::Array(_) | Value::Object(_)))
+    })
+}
+
+/// Records tool input the parser never reads: a second input field, or an unsupported shape.
+fn note_other_inputs(
+    root: &Map<String, Value>,
+    input_key: Option<&str>,
+    omissions: &mut Omissions,
+) {
+    let chosen = input_key.and_then(|key| root.get(key));
+    let unsupported = match chosen {
+        Some(Value::Bool(_) | Value::Number(_)) => true,
+        // An array with no string in it yields no command, so nothing of it is displayed.
+        Some(Value::Array(items)) => !items.is_empty() && extract_argv_command(items).is_none(),
+        _ => false,
+    };
+    if let Some(key) = input_key
+        && unsupported
+    {
+        omissions.hide(key);
+    }
+    for key in INPUT_KEYS.iter().chain(&["toolCall", "tool_call"]) {
+        if let Some(value) = root.get(*key)
+            && Some(*key) != input_key
+            && Some(value) != chosen
+            && !is_blank(value)
+        {
+            omissions.hide(*key);
+        }
+    }
+}
+
+/// What decides whether an undisplayed field of one tool call is quiet.
+struct Call<'a> {
+    tool: Option<&'static KnownTool>,
+    target_path: Option<&'a str>,
+    summary: Option<&'a str>,
+}
+
+/// How an undisplayed field is reported.
+enum FieldEffect {
+    Quiet,
+    Show,
+    Announce,
+    Raise,
+}
+
+fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) -> FieldEffect {
+    let default_value = match key {
+        "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
+            value.as_bool() == Some(false)
+        }
+        "sandbox_permissions" => value.as_str() == Some("use_default"),
+        "shell" => value
+            .as_str()
+            .is_some_and(|shell| STANDARD_SHELLS.contains(&shell)),
+        _ => false,
+    };
+    let scalar = !value.is_object() && !value.is_array();
+    let number_or_flag = match value {
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => s.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    let bound = SCALAR_KEYS.contains(&key) && number_or_flag;
+    // The agent's own claim that the command needs no approval.
+    if key == "SafeToAutoRun" && number_or_flag {
+        return FieldEffect::Announce;
+    }
+    let text = TEXT_KEYS.contains(&key);
+    let summary_text =
+        text && call.summary.is_some() && value.as_str().map(str::trim) == call.summary;
+    // Said, but the request itself is unchanged: descriptive text and a proposed lasting permission.
+    if !summary_text && call.tool.is_some() && (text && scalar || key == "prefix_rule") {
+        return FieldEffect::Announce;
+    }
+    // Nothing of a read-only tool is quiet or harmless as such once the call carries a command.
+    let option = call
+        .tool
+        .filter(|tool| !(tool.read_only && has_command))
+        .is_some_and(|tool| {
+            tool.options.contains(&key) && !value.is_object()
+                || tool.switches.contains(&key) && number_or_flag
+        });
+    if default_value || bound || summary_text || option {
+        return FieldEffect::Quiet;
+    }
+    // Beside a command, or as anything but one string, another path is never harmless.
+    if PATH_KEYS.contains(&key) && (has_command || !value.is_string()) {
+        return FieldEffect::Raise;
+    }
+    let escalates = matches!(
+        key,
+        "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
+    );
+    let written = BULK_KEYS.contains(&key);
+    if !has_command && scalar && !escalates && !written {
+        if !is_secret_key(key) {
+            if is_shown_option(key, value) {
+                return FieldEffect::Show;
+            }
+        } else if !value.is_string() {
+            return FieldEffect::Announce;
+        }
+    }
+    // Beside a path and no command, one unshown string is rated instead of raising by itself.
+    let harmless = !has_command
+        && call.target_path.is_some()
+        && if value.is_string() {
+            !names_runner(key)
+        } else {
+            written
+        };
+    if harmless {
+        FieldEffect::Announce
+    } else {
+        FieldEffect::Raise
+    }
+}
+
+fn names_command(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    folded.contains("command") || folded.contains("cmd")
+}
+
+/// Whether a key names something that runs, or the rights it runs with.
+fn names_runner(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    ARG_KEYS.contains(&key)
+        || names_command(key)
+        || ["shell", "sandbox", "permission"]
+            .iter()
+            .any(|part| folded.contains(part))
+        || fold_key(key) == "entrypoint"
+        || key_words(key).iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "code" | "sql" | "sudo" | "expression" | "function" | "fn" | "program" | "entrypoint"
+            ) || word.starts_with("exec")
+                || word.starts_with("eval")
+                // Not `description`, which only contains it.
+                || word.ends_with("script")
+                || word.ends_with("scripts")
+        })
+}
+
+/// Whether a key holds what is written or said, not what is read or run.
+fn is_prose(key: &str) -> bool {
+    TEXT_KEYS.contains(&key)
+        || BULK_KEYS.contains(&key)
+        || key_words(key)
+            .last()
+            .is_some_and(|word| PROSE_WORDS.contains(&word.as_str()))
+}
+
+/// Queues a value to be rated as a path, unless it is prose.
+fn rate_as_path(key: &str, text: &str, omissions: &mut Omissions) {
+    if !is_prose(key) {
+        omissions.shown_values.push(text.to_owned());
+    }
+}
+
+fn is_filter_key(key: &str) -> bool {
+    FILTER_KEYS.contains(&fold_key(key).as_str())
+}
+
+/// The globs of a filter: split at commas and whitespace outside braces.
+fn split_globs(filter: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    filter
+        .split(move |c: char| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && (c == ',' || c.is_whitespace())
+        })
+        .filter(|glob| !glob.is_empty())
+}
+
+/// The paths of a glob, its one brace group written out. `None` for a glob with nested, unclosed or
+/// several groups, or one over the caps.
+fn expand_braces(glob: &str) -> Option<Vec<String>> {
+    if !glob.contains(['{', '}']) {
+        return Some(vec![glob.to_owned()]);
+    }
+    if glob.len() > MAX_BRACE_GLOB_BYTES {
+        return None;
+    }
+    let (prefix, rest) = glob.split_once('{')?;
+    let (inner, suffix) = rest.split_once('}')?;
+    if prefix.contains('}')
+        || inner.contains('{')
+        || suffix.contains(['{', '}'])
+        || inner.split(',').count() > MAX_BRACE_ALTERNATIVES
+    {
+        return None;
+    }
+    Some(
+        inner
+            .split(',')
+            .map(|alternative| format!("{prefix}{}{suffix}", alternative.trim()))
+            .collect(),
+    )
+}
+
+/// Whether a whole input is also rated as a command: one of its keys names something to run. The
+/// text of any other tool, such as a prompt or a search, is prose.
+fn names_something_to_run(input: &Value) -> bool {
+    input.as_object().is_some_and(|map| {
+        map.keys()
+            .any(|key| names_command(key) || key.eq_ignore_ascii_case("sql"))
+    })
+}
+
+/// Whether a scalar field of a call without a command is shown as `key=value`: a search term, a
+/// file filter, a number or flag, or a short plain string whose key does not name anything guarded.
+fn is_shown_option(key: &str, value: &Value) -> bool {
+    if SEARCH_KEYS.contains(&key) || is_filter_key(key) || fold_key(key) == "exclude" {
+        return true;
+    }
+    let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
+    let Some(text) = value.as_str() else {
+        return short(key);
+    };
+    if is_prose(key) {
+        return false;
+    }
+    let folded = key.to_ascii_lowercase();
+    let guarded = ARG_KEYS.contains(&key)
+        || names_command(key)
+        || GUARDED_KEY_PARTS.iter().any(|part| folded.contains(part));
+    let number = text.bytes().all(|b| b.is_ascii_digit());
+    let plain = || text.chars().all(is_plain);
+    short(key) && short(text) && (number || !guarded && plain())
+}
+
+/// Appends argument fields to the command and records every tool input field left undisplayed.
+fn note_omissions(
+    root: &Map<String, Value>,
+    input_map: Option<&Map<String, Value>>,
+    command: Option<ExtractedCommand>,
+    command_from_root: bool,
+    call: &Call<'_>,
+    omissions: &mut Omissions,
+) -> Option<ExtractedCommand> {
+    let has_command = command.is_some();
+    let mut tails: Vec<ArgTail> = Vec::new();
+
+    if has_command {
+        for (map, is_root) in input_map
+            .map(|map| (map, false))
+            .into_iter()
+            .chain([(root, true)])
+        {
+            for key in COMMAND_KEYS {
+                let Some(value) = map.get(key) else {
+                    continue;
+                };
+                let Some(other) = command_value(value) else {
+                    continue;
+                };
+                if has_nested_items(value) {
+                    omissions.hide(format!("{key} (nested)"));
+                }
+                if Some(&other) != command.as_ref()
+                    && !omissions.conflicting.iter().any(|(_, seen)| *seen == other)
+                {
+                    omissions.conflicting.push((key, other));
+                }
+            }
+            for key in ARG_KEYS {
+                let Some(value) = map.get(key).filter(|value| !is_blank(value)) else {
+                    continue;
+                };
+                let tail = match value {
+                    Value::String(s) => ArgTail::Text(s.clone()),
+                    Value::Array(items) => ArgTail::List(items.iter().map(argv_item).collect()),
+                    Value::Bool(_) | Value::Number(_) => ArgTail::List(vec![value.to_string()]),
+                    Value::Null | Value::Object(_) => {
+                        if is_root {
+                            omissions.hide(key);
+                        }
+                        continue;
+                    }
+                };
+                // Before the duplicate check: a nested item reads like its literal placeholder.
+                if has_nested_items(value) {
+                    omissions.hide(format!("{key} (nested)"));
+                }
+                if tails.contains(&tail) {
+                    continue;
+                }
+                if is_root && !command_from_root {
+                    omissions.hide(key);
+                    continue;
+                }
+                tails.push(tail);
+            }
+        }
+    }
+
+    let root_path_keys = PATH_KEYS.get(..ROOT_PATH_KEY_COUNT).unwrap_or_default();
+    for key in root_path_keys {
+        if let Some(path) = root.get(*key).and_then(Value::as_str)
+            && !path.trim().is_empty()
+            && Some(path.trim()) != call.target_path
+        {
+            omissions.hide(*key);
+        }
+    }
+
+    let mut folders: Vec<(&str, &Value)> = Vec::new();
+    // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
+    let flat_fields = (command_from_root && has_command)
+        .then_some(root)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            let key = key.as_str();
+            !ENVELOPE_KEYS.contains(&key)
+                && !INPUT_KEYS.contains(&key)
+                && !root_path_keys.contains(&key)
+        });
+    // A fixed order: the map's own depends on the `serde_json` features the build turns on.
+    let mut fields: Vec<(&String, &Value)> =
+        input_map.into_iter().flatten().chain(flat_fields).collect();
+    fields.sort_by_key(|&(key, _)| key);
+    for (key, value) in fields {
+        let key = key.as_str();
+        if is_dir_key(key) && !is_blank(value) {
+            folders.push((key, value));
+            continue;
+        }
+        let displayed =
+            (has_command && COMMAND_KEYS.contains(&key) && command_value(value).is_some())
+                || (has_command && ARG_KEYS.contains(&key) && !value.is_object())
+                || (PATH_KEYS.contains(&key)
+                    && value
+                        .as_str()
+                        .is_some_and(|p| Some(p.trim()) == call.target_path));
+        // An empty string written to a file empties it.
+        let empties = !has_command && value.is_string() && is_prose(key);
+        if displayed || is_blank(value) && !empties {
+            continue;
+        }
+        if is_blank(value) {
+            omissions.blank.push(key.to_owned());
+            // Outside the bulk keys a blank value is only said, so that it never moves the level.
+            if !BULK_KEYS.contains(&key) {
+                omissions.hidden.push(key.to_owned());
+                continue;
+            }
+        }
+        let effect = field_effect(call, has_command, key, value);
+        // What is announced instead of shown is still rated.
+        if matches!(effect, FieldEffect::Announce | FieldEffect::Raise)
+            && (!has_command || is_secret_key(key))
+            && let Some(text) = value.as_str()
+        {
+            rate_as_path(key, text, omissions);
+        }
+        match effect {
+            FieldEffect::Quiet => {}
+            FieldEffect::Show => {
+                let read = SEARCH_KEYS.contains(&key) || is_filter_key(key);
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                omissions.shown.push(format!("{key}={value}"));
+                if !read && fold_key(key) != "exclude" {
+                    rate_as_path(key, &value, omissions);
+                }
+            }
+            FieldEffect::Announce => omissions.hidden.push(key.to_owned()),
+            FieldEffect::Raise => omissions.hide(key),
+        }
+    }
+
+    // Folders that are all the request's own add nothing; two different ones are ambiguous.
+    let own_dir = root.get("cwd").and_then(Value::as_str);
+    if folders
+        .iter()
+        .any(|(_, value)| own_dir.is_none() || value.as_str() != own_dir)
+    {
+        for (key, value) in folders {
+            note_dir(key, value, omissions);
+        }
+    }
+    omissions.risky |= omissions.dirs.len() > 1;
+
+    // Arguments can also talk the classifier down, so each command is rated without them too.
+    if !tails.is_empty() {
+        let alone = command
+            .iter()
+            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd));
+        omissions.rated.extend(alone.cloned());
+    }
+
+    let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
+    omissions.conflicting = std::mem::take(&mut omissions.conflicting)
+        .into_iter()
+        .map(|(key, cmd)| (key, with_tails(cmd)))
+        .collect();
+    let command = command.map(with_tails);
+    if !tails.is_empty() {
+        omissions.rated.extend(
+            command
+                .iter()
+                .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+                .filter_map(ExtractedCommand::spaced),
+        );
+    }
+    command
+}
+
+/// A key without case, `_` or `-`.
+fn fold_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_dir_key(key: &str) -> bool {
+    DIR_KEYS.contains(&fold_key(key).as_str())
+}
+
+/// The words of a key, lowercased: split at punctuation and where lower case turns to upper.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = String::with_capacity(key.len());
+    let mut after_lower = false;
+    for c in key.chars() {
+        if after_lower && c.is_ascii_uppercase() {
+            words.push('_');
+        }
+        after_lower = c.is_ascii_lowercase();
+        words.push(c.to_ascii_lowercase());
+    }
+    words
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a key names a secret. A last word `key` counts after another word: `key` alone is mostly
+/// an ordinary option, such as a key press or an issue key.
+fn is_secret_key(key: &str) -> bool {
+    let folded = fold_key(key);
+    let words = key_words(key);
+    SECRET_KEY_PARTS.iter().any(|part| folded.contains(part))
+        || words
+            .iter()
+            .any(|word| SECRET_KEY_WORDS.contains(&word.as_str()))
+        || words.len() > 1 && words.last().is_some_and(|word| word == "key")
+}
+
+/// Queues a working folder for display, or hides one that is not a string or is too long.
+fn note_dir(key: &str, value: &Value, omissions: &mut Omissions) {
+    match value
+        .as_str()
+        .filter(|dir| dir.len() <= MAX_SHOWN_DIR_BYTES)
+    {
+        Some(dir) if omissions.dirs.iter().any(|(_, seen)| seen == dir) => {}
+        Some(dir) if omissions.dirs.len() < MAX_SHOWN_DIRS => {
+            omissions.dirs.push((key.to_owned(), dir.to_owned()));
+        }
+        _ => omissions.hide(key),
+    }
+}
+
+/// Characters a folder or field name may show in the notice line: none of them quotes or assigns.
+fn is_plain(c: char) -> bool {
+    !is_unsafe_invisible_or_control(c)
+        && (c.is_alphanumeric()
+            || matches!(c, '\u{0300}'..='\u{036f}')
+            || matches!(c, '/' | '\\' | ':' | '.' | '_' | '-' | '~' | ' '))
+}
+
+/// Whether `text`, without whitespace or case, starts with one of `openers`.
+fn opens_with(text: &str, openers: &[&str]) -> bool {
+    let head: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .take(12)
+        .collect();
+    openers.iter().any(|opener| head.starts_with(opener))
+}
+
+/// Escapes a leading `[target:` in text that does not start with Termoth's own target prefix.
+fn escape_target_imitation(text: String, redactor: &Redactor) -> String {
+    let imitates = text
+        .strip_prefix('[')
+        .is_some_and(|rest| opens_with(rest, &["target:"]));
+    if imitates {
+        redact_text(redactor, &format!("\\{text}"))
+    } else {
+        text
+    }
+}
+
+/// Escapes notice openers in untrusted text with a leading backslash, whatever their spacing.
+fn escape_notice_openers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, ch) in text.char_indices() {
+        if ch == '[' && opens_with(text.get(idx + 1..).unwrap_or_default(), &NOTICE_OPENERS) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Escapes notice openers. The backslash can complete a secret the daemon would redact, so a
+/// changed text is redacted again here, before the cut.
+fn escape_untrusted(text: &str, redactor: &Redactor) -> String {
+    let escaped = escape_notice_openers(text);
+    if escaped == text {
+        escaped
+    } else {
+        redact_text(redactor, &escaped)
+    }
+}
+
+/// Whether any object of the payload repeats a key, of which parsing keeps only the last value.
+struct RepeatedKeys(bool);
+
+impl<'de> Deserialize<'de> for RepeatedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RepeatedKeysVisitor)
+    }
+}
+
+struct RepeatedKeysVisitor;
+
+impl<'de> Visitor<'de> for RepeatedKeysVisitor {
+    type Value = RepeatedKeys;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_unit<E>(self) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RepeatedKeys, A::Error> {
+        let mut repeated = false;
+        while let Some(item) = seq.next_element::<RepeatedKeys>()? {
+            repeated |= item.0;
+        }
+        Ok(RepeatedKeys(repeated))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RepeatedKeys, A::Error> {
+        let mut seen = HashSet::new();
+        let mut repeated = false;
+        while let Some(key) = map.next_key::<String>()? {
+            repeated |= !seen.insert(key);
+            repeated |= map.next_value::<RepeatedKeys>()?.0;
+        }
+        Ok(RepeatedKeys(repeated))
     }
 }
 
@@ -643,47 +1857,32 @@ fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String
 }
 
 fn first_command_value(map: &Map<String, Value>, keys: &[&str]) -> Option<ExtractedCommand> {
-    for key in keys {
-        let Some(val) = map.get(*key) else {
-            continue;
-        };
-        match val {
-            Value::String(s) if !s.trim().is_empty() => {
-                return Some(ExtractedCommand::ShellString(s.clone()));
-            }
-            Value::Array(items) => {
-                if let Some(cmd) = extract_argv_command(items) {
-                    return Some(cmd);
-                }
-            }
-            _ => {}
-        }
+    keys.iter()
+        .find_map(|key| map.get(*key).and_then(command_value))
+}
+
+fn command_value(value: &Value) -> Option<ExtractedCommand> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(ExtractedCommand::ShellString(s.clone())),
+        Value::Array(items) => extract_argv_command(items),
+        _ => None,
     }
-    None
+}
+
+fn argv_item(item: &Value) -> String {
+    match item {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => "<arg>".to_owned(),
+    }
 }
 
 fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
-    let mut parts = Vec::with_capacity(items.len());
-    let mut has_non_empty_string = false;
-
-    for item in items {
-        match item {
-            Value::String(s) => {
-                if !s.trim().is_empty() {
-                    has_non_empty_string = true;
-                }
-                parts.push(s.clone());
-            }
-            Value::Number(n) => parts.push(n.to_string()),
-            Value::Bool(b) => parts.push(b.to_string()),
-            Value::Null | Value::Array(_) | Value::Object(_) => parts.push("<arg>".to_owned()),
-        }
-    }
-
-    if !has_non_empty_string {
-        return None;
-    }
-    Some(ExtractedCommand::Argv(parts))
+    let has_non_empty_string = items
+        .iter()
+        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()));
+    has_non_empty_string.then(|| ExtractedCommand::Argv(items.iter().map(argv_item).collect()))
 }
 
 fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
@@ -1035,6 +2234,17 @@ fn classify_extracted_command(
                 raw
             }
         }
+        ExtractedCommand::ShellWithArgs(s, args) => {
+            let joined = ExtractedCommand::ShellString(format!("{s} {}", format_posix_argv(args)));
+            let joined = classify_extracted_command(&joined, classifier);
+            let argv = ExtractedCommand::Argv(shell_argv(s, args));
+            let argv = classify_extracted_command(&argv, classifier);
+            if argv.level > joined.level {
+                argv
+            } else {
+                joined
+            }
+        }
         ExtractedCommand::Argv(argv) => {
             let raw = classifier.classify_argv(argv);
             let stripped_argv: Vec<String> = argv
@@ -1068,69 +2278,384 @@ fn classify_target_path(path: &str, classifier: &RiskClassifier) -> RiskAssessme
     }
 }
 
-fn build_raw_summary(
+/// Whether sanitizing `text` for display removes printable characters, as an escape sequence with a
+/// body does. Colour codes made of digits and `:` are exempt unless a `#` follows, and so are
+/// invisible characters removed one by one. A `;` ends a shell command, so it is not exempt.
+fn strips_printable_text(text: &str) -> bool {
+    fn printable(text: &str) -> impl Iterator<Item = char> {
+        text.chars().filter(|&c| {
+            !is_unsafe_invisible_or_control(c) && !matches!(c, '\u{2028}' | '\u{2029}')
+        })
+    }
+    let seven_bit = text.replace('\u{9b}', "\u{1b}[");
+    let mut pieces = seven_bit.split("\u{1b}[");
+    let mut uncoloured = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        let code_end = piece.trim_start_matches(|c: char| c.is_ascii_digit() || c == ':');
+        match code_end.strip_prefix('m') {
+            Some(rest)
+                if !rest
+                    .trim_start_matches(is_unsafe_invisible_or_control)
+                    .starts_with('#') =>
+            {
+                uncoloured.push_str(rest);
+            }
+            _ => {
+                uncoloured.push('[');
+                uncoloured.push_str(piece);
+            }
+        }
+    }
+    let stripped = strip_terminal_escapes_and_invisibles(text, false);
+    !printable(&stripped).eq(printable(&uncoloured))
+}
+
+/// The one-line summary, what its text is and, when it had to be dropped, the part left out of it.
+fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
-) -> String {
-    match (
+    redactor: &Redactor,
+) -> (String, HookDetailKind, Option<&'static str>) {
+    let command_kind = if extracted.command_unconfirmed {
+        HookDetailKind::Unknown
+    } else {
+        HookDetailKind::Command
+    };
+    let (head, subject, kind) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
         redacted_cmd_display,
         extracted.target_path.as_deref(),
     ) {
-        (Some(tool), Some(desc), _, _) => format!("{tool}: {desc}"),
-        (Some(tool), None, None, Some(path)) => format!("{tool} {path}"),
-        (Some(tool), None, Some(cmd), _) => format!("{tool}: {cmd}"),
-        (None, Some(desc), _, _) => desc.to_owned(),
-        (None, None, Some(cmd), _) => cmd.to_owned(),
-        (None, None, None, Some(path)) => format!("{} {path}", event.as_str()),
-        (Some(tool), None, None, None) => format!("{} {tool}", event.as_str()),
-        (None, None, None, None) => format!("{} {}", agent.as_str(), event.as_str()),
+        (Some(tool), Some(desc), _, _) => {
+            (Some(format!("{tool}:")), desc, HookDetailKind::Description)
+        }
+        (Some(tool), None, None, Some(path)) => {
+            (Some(tool.to_owned()), path, HookDetailKind::Unknown)
+        }
+        (Some(tool), None, Some(cmd), _) => (Some(format!("{tool}:")), cmd, command_kind),
+        (None, Some(desc), _, _) => (None, desc, HookDetailKind::Description),
+        (None, None, Some(cmd), _) => (None, cmd, command_kind),
+        (None, None, None, Some(path)) => (
+            Some(event.as_str().to_owned()),
+            path,
+            HookDetailKind::Unknown,
+        ),
+        (Some(tool), None, None, None) => (
+            Some(event.as_str().to_owned()),
+            tool,
+            HookDetailKind::Unknown,
+        ),
+        (None, None, None, None) => (
+            Some(agent.as_str().to_owned()),
+            event.as_str(),
+            HookDetailKind::Unknown,
+        ),
+    };
+    let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
+    let mut subject = line(subject);
+    if extracted.explicit_summary.is_none() && redacted_cmd_display.is_none() {
+        subject = quote_before_options(subject, extracted);
+    }
+    let Some(head) = head.map(|head| line(&head)) else {
+        return (subject, kind, None);
+    };
+    if subject.is_empty() {
+        (head, kind, None)
+    } else if joins_cleanly(redactor, &[&head, &subject], " ") {
+        (format!("{head} {subject}"), kind, None)
+    } else {
+        (subject, kind, Some("tool name"))
     }
 }
 
-fn build_redacted_command(
+/// Quotes a redacted path with spaces when options follow it, so that they stay apart.
+fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
+    if extracted.target_path.is_none()
+        || extracted.omissions.shown.is_empty()
+        || !path.contains(' ')
+    {
+        return path;
+    }
+    let mut quoted = String::new();
+    append_posix_quoted_arg(&mut quoted, &path);
+    quoted
+}
+
+/// The command text in two parts: what leads it, with its name if it can be left out, and the rest.
+fn command_parts(
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
-    max_bytes: usize,
-) -> String {
+) -> (Option<(String, &'static str)>, String) {
+    let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
     match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
-            let safe_cmd_full = redactor.redact_and_sanitize(cmd, false, usize::MAX);
-            let safe_cmd = safe_cmd_full.trim();
-            let combined = if safe_cmd.is_empty() {
-                format!("[target: {safe_path}]")
-            } else {
-                format!("[target: {safe_path}] {safe_cmd}")
-            };
-            truncate_utf8_bytes(&combined, max_bytes)
+            let prefix = format!("[target: {safe_path}]");
+            (Some((prefix, "target path")), redact_trimmed(cmd, redactor))
         }
-        (Some(cmd), None) => redact_sanitize_and_bound_command(cmd, redactor, max_bytes),
+        (Some(cmd), None) => (None, redact_trimmed(cmd, redactor)),
         (None, Some(path)) => {
-            let safe_path = redact_sanitize_and_bound_line(path, redactor, usize::MAX);
-            let combined = match extracted.tool_name.as_deref() {
-                Some(tool) => {
-                    let safe_tool = redact_sanitize_and_bound_line(tool, redactor, usize::MAX);
-                    format!("{safe_tool} {safe_path}")
-                }
-                None => safe_path,
-            };
-            truncate_utf8_bytes(&combined, max_bytes)
+            let tool = extracted.tool_name.as_deref();
+            (tool.map(|tool| (line(tool), "tool name")), line(path))
         }
         (None, None) => {
-            let fallback = extracted
-                .fallback_input
+            let input = extracted.fallback_input.as_ref().map(Value::to_string);
+            let fallback = input
                 .as_deref()
                 .or(extracted.explicit_summary.as_deref())
                 .or(extracted.tool_name.as_deref())
                 .unwrap_or_default();
-            redact_sanitize_and_bound_command(fallback, redactor, max_bytes)
+            (None, redact_trimmed(fallback, redactor))
         }
     }
+}
+
+/// The command text with both parts, as long as the protocol carries it.
+fn whole_command_text(
+    extracted: &ExtractedPayload,
+    redacted_cmd_display: Option<&str>,
+    redactor: &Redactor,
+) -> String {
+    let text = match command_parts(extracted, redacted_cmd_display, redactor) {
+        (Some((head, _)), rest) if rest.is_empty() => head,
+        (Some((head, _)), rest) => format!("{head} {rest}"),
+        (None, rest) => rest,
+    };
+    truncate_utf8_bytes(&text, MAX_PROTOCOL_TEXT_BYTES)
+}
+
+/// The command text and, when it had to be dropped, the part left out of it.
+fn build_redacted_command(
+    extracted: &ExtractedPayload,
+    redacted_cmd_display: Option<&str>,
+    redactor: &Redactor,
+) -> (String, Option<&'static str>) {
+    let (head, mut rest) = command_parts(extracted, redacted_cmd_display, redactor);
+    if redacted_cmd_display.is_none() {
+        rest = quote_before_options(rest, extracted);
+    }
+    let escaped = |text| escape_target_imitation(text, redactor);
+    let Some((head, name)) = head else {
+        return (escaped(rest), None);
+    };
+    // Only a command with a path is led by Termoth's own target prefix.
+    let own_prefix = redacted_cmd_display.is_some();
+    let text = if rest.is_empty() {
+        head
+    } else if joins_cleanly(redactor, &[&head, &rest], " ") {
+        format!("{head} {rest}")
+    } else {
+        return (escaped(rest), Some(name));
+    };
+    (if own_prefix { text } else { escaped(text) }, None)
+}
+
+/// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
+///
+/// It is always the first line of the command text and the start of the summary.
+fn announcement(
+    omissions: &Omissions,
+    cut: bool,
+    dir_bytes: usize,
+    redactor: &Redactor,
+) -> Vec<String> {
+    let label = |name: &str| {
+        let safe: String = redactor
+            .redact_and_sanitize(name, true, usize::MAX)
+            .chars()
+            .map(|c| {
+                if is_plain(c) || matches!(c, '(' | ')') {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        let safe = collapse_single_line_whitespace(&safe);
+        if safe.is_empty() {
+            "?".to_owned()
+        } else if safe.len() > MAX_ANNOUNCED_NAME_BYTES {
+            format!(
+                "{}...",
+                truncate_utf8_bytes(&safe, MAX_ANNOUNCED_NAME_BYTES)
+            )
+        } else {
+            safe
+        }
+    };
+    let mut parts = Vec::new();
+    if !omissions.conflicting.is_empty() {
+        let keys: Vec<&str> = omissions.conflicting.iter().map(|(key, _)| *key).collect();
+        parts.push(format!("[conflicting: {}]", keys.join(", ")));
+    }
+    parts.extend(omissions.dirs.iter().map(|(_, dir)| {
+        if dir.len() > dir_bytes {
+            let tail = suffix_utf8_bytes(dir, dir_bytes);
+            // A cut can leave a `]` that would close the notice early.
+            if brackets_balanced(tail) {
+                format!("[in: ...{tail}]")
+            } else {
+                format!("[in: ...{}]", tail.replace(['[', ']'], "?"))
+            }
+        } else {
+            format!("[in: {dir}]")
+        }
+    }));
+    // Blank fields go last, so that a cut list keeps the names of fields with a value.
+    let mut ordered: Vec<&String> = omissions.hidden.iter().collect();
+    ordered.sort_by_key(|&name| omissions.blank.contains(name));
+    let mut names: Vec<String> = ordered
+        .into_iter()
+        .take(MAX_ANNOUNCED_NAMES)
+        .map(|name| label(name))
+        .collect();
+    let more = omissions.hidden.len().saturating_sub(MAX_ANNOUNCED_NAMES);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    if cut {
+        names.push("rest of text".to_owned());
+    }
+    if !names.is_empty() {
+        parts.push(format!("[not shown: {}]", names.join(", ")));
+    }
+    parts
+}
+
+/// A notice line, its parts, and the part of its text that fits after it.
+struct Fitted {
+    parts: Vec<String>,
+    notice: String,
+    kept: String,
+    cut: bool,
+}
+
+fn fit(omissions: &Omissions, text: &str, dir_bytes: usize, redactor: &Redactor) -> Fitted {
+    let mut parts = announcement(omissions, false, dir_bytes, redactor);
+    let cut = text.len() > room_after(&parts.join(" "));
+    if cut {
+        parts = announcement(omissions, true, dir_bytes, redactor);
+    }
+    let notice = parts.join(" ");
+    let kept = truncate_utf8_bytes(text, room_after(&notice));
+    Fitted {
+        parts,
+        notice,
+        kept,
+        cut,
+    }
+}
+
+/// A folder the notice line may name: it cannot quote, assign, or close or forge a notice.
+fn is_shown_dir(dir: &str, redactor: &Redactor) -> bool {
+    dir.chars().all(|c| is_plain(c) || "@()+[]&,#".contains(c))
+        && brackets_balanced(dir)
+        && escape_notice_openers(dir) == dir
+        && redactor.redact_and_sanitize(dir, true, usize::MAX) == dir
+}
+
+fn brackets_balanced(text: &str) -> bool {
+    text.chars().try_fold(0usize, |depth, c| match c {
+        '[' => Some(depth + 1),
+        ']' => depth.checked_sub(1),
+        _ => Some(depth),
+    }) == Some(0)
+}
+
+/// The two approval texts as sent to the daemon.
+struct ApprovalTexts {
+    command: String,
+    summary: String,
+    command_cut: bool,
+}
+
+/// Lays out the command and summary behind the notice line.
+fn compose_texts(
+    omissions: &mut Omissions,
+    mut command: String,
+    summary: &str,
+    redactor: &Redactor,
+) -> ApprovalTexts {
+    for (key, dir) in std::mem::take(&mut omissions.dirs) {
+        if is_shown_dir(&dir, redactor) {
+            omissions.dirs.push((key, dir));
+        } else {
+            omissions.hide(key);
+        }
+    }
+
+    let mut unshown = Vec::new();
+    let mut shown = 0usize;
+    for (key, cmd) in &omissions.conflicting {
+        let display = cmd.format_redacted_display(redactor);
+        let line = format!("{key}: {}", escape_untrusted(display.trim(), redactor));
+        // The second separator stops a match left open by the text above from taking the label.
+        let separator = ["\n", "\n| "]
+            .into_iter()
+            .filter(|_| shown < MAX_SHOWN_CONFLICTS)
+            .find(|separator| joins_cleanly(redactor, &[&command, &line], separator));
+        if let Some(separator) = separator {
+            command.push_str(separator);
+            command.push_str(&line);
+            shown += 1;
+        } else {
+            unshown.push(*key);
+        }
+    }
+    for key in unshown {
+        omissions.hide(key);
+    }
+
+    let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
+    let mut line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
+    let clean = |fitted: &Fitted, separator: &str| {
+        let parts: Vec<&str> = fitted.parts.iter().map(String::as_str).collect();
+        parts.is_empty()
+            || joins_cleanly(redactor, &parts, " ")
+                && joins_cleanly(redactor, &[&fitted.notice, &fitted.kept], separator)
+    };
+    if !clean(&body, "\n") || !clean(&line, " ") {
+        // Name nothing taken from the request.
+        let had_fields = !omissions.hidden.is_empty();
+        omissions.hidden.clear();
+        if !omissions.dirs.is_empty() {
+            omissions.dirs.clear();
+            omissions.hide("folder");
+        }
+        if had_fields {
+            omissions.hide("other fields");
+        }
+        body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
+        line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
+    }
+
+    ApprovalTexts {
+        command: if body.notice.is_empty() {
+            body.kept
+        } else {
+            format!("{}\n{}", body.notice, body.kept)
+        },
+        summary: if line.notice.is_empty() {
+            line.kept
+        } else {
+            format!("{} {}", line.notice, line.kept)
+        },
+        command_cut: body.cut,
+    }
+}
+
+/// Bytes left for a text field once `notice` and its separator are reserved.
+fn room_after(notice: &str) -> usize {
+    let reserved = if notice.is_empty() {
+        0
+    } else {
+        notice.len() + 1
+    };
+    MAX_PROTOCOL_TEXT_BYTES.saturating_sub(reserved)
 }
 
 fn combine_risk_reasons(

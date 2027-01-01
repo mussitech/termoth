@@ -2172,6 +2172,8 @@ mod tests {
             format!("key={aws_left}\u{009B}31m{aws_right}\u{009B}0m"),
             format!("key={aws_left}\x1b]0;title\x07{aws_right}"),
             format!("key={aws_left}\u{202E}{aws_right}"),
+            format!("key={aws_left}\0{aws_right}"),
+            format!("key={aws_left}\u{3164}{aws_right}"),
         ] {
             let out = redactor.redact_and_sanitize(&payload, true, 1024);
             assert_eq!(out, format!("key={expected_tag}"), "input: {payload:?}");
@@ -2187,11 +2189,15 @@ mod tests {
             "key=[REDACTED:aws_key:{}]",
             sha256_prefix4(lf_secret.as_bytes())
         );
-        for single_line in [true, false] {
-            let out = redactor.redact_and_sanitize(&format!("key={lf_secret}"), single_line, 1024);
-            assert_eq!(out, lf_expected, "single_line={single_line}");
-            assert!(!out.contains(&aws_left));
-            assert!(!out.contains(aws_right));
+        // CR and U+2028 are normalized to `\n` first, so they redact to the same marker.
+        for separator in ["\n", "\r", "\u{2028}"] {
+            for single_line in [true, false] {
+                let input = format!("key={aws_left}{separator}{aws_right}");
+                let out = redactor.redact_and_sanitize(&input, single_line, 1024);
+                assert_eq!(out, lf_expected, "{input:?} single_line={single_line}");
+                assert!(!out.contains(&aws_left));
+                assert!(!out.contains(aws_right));
+            }
         }
 
         // Line normalization (including NEL U+0085) and C1/BiDi stripping on clean text.
