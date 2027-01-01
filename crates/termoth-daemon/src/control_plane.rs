@@ -983,7 +983,7 @@ impl ControlPlane {
             let cp = Arc::clone(self);
             handle.spawn(async move {
                 let _permit = permit;
-                let _ = cp.expire_pending_approval(approval_id, reason).await;
+                cp.expire_pending_approval(approval_id, reason).await;
             });
         }
     }
@@ -1370,30 +1370,44 @@ impl ControlPlane {
         enum WaitOutcome {
             Resolved(ApprovalResolution),
             ChannelClosed,
-            TimedOut,
-            ClientDisconnected,
+            GivenUp(&'static str),
         }
+        const TIMED_OUT: &str = "approval request timed out";
+        const DISCONNECTED: &str = "approval requester disconnected";
 
         let wait_outcome = match waiter_rx.try_recv() {
             Ok(resolution) => WaitOutcome::Resolved(resolution),
             Err(oneshot::error::TryRecvError::Closed) => WaitOutcome::ChannelClosed,
             Err(oneshot::error::TryRecvError::Empty) => {
                 if *disconnect_rx.borrow() {
-                    WaitOutcome::ClientDisconnected
+                    WaitOutcome::GivenUp(DISCONNECTED)
                 } else {
                     let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
                     tokio::pin!(sleep);
                     tokio::select! {
                         biased;
-                        res = waiter_rx => match res {
+                        res = &mut waiter_rx => match res {
                             Ok(resolution) => WaitOutcome::Resolved(resolution),
                             Err(_) => WaitOutcome::ChannelClosed,
                         },
-                        _ = disconnect_rx.changed() => WaitOutcome::ClientDisconnected,
-                        () = &mut sleep => WaitOutcome::TimedOut,
+                        _ = disconnect_rx.changed() => WaitOutcome::GivenUp(DISCONNECTED),
+                        () = &mut sleep => WaitOutcome::GivenUp(TIMED_OUT),
                     }
                 }
             }
+        };
+
+        // The channel alone decides who won. Once it is closed a send fails, and the sender
+        // records the decision as not delivered; one sent before that is what the hook gets.
+        let wait_outcome = match wait_outcome {
+            WaitOutcome::GivenUp(reason) => {
+                waiter_rx.close();
+                match waiter_rx.try_recv() {
+                    Ok(resolution) => WaitOutcome::Resolved(resolution),
+                    Err(_) => WaitOutcome::GivenUp(reason),
+                }
+            }
+            other => other,
         };
 
         match wait_outcome {
@@ -1405,26 +1419,14 @@ impl ControlPlane {
                     reason: resolution.reason,
                 }
             }
-            WaitOutcome::TimedOut => {
-                let resolution = self
-                    .expire_pending_approval(approval_id, "approval request timed out")
-                    .await;
+            WaitOutcome::GivenUp(reason) => {
+                self.expire_pending_approval(approval_id, reason).await;
                 drop_guard.armed = false;
+                // Never the saved decision, even when one was committed in the meantime.
                 DaemonMessage::ApprovalSubmissionOutcome {
                     approval_id,
-                    outcome: resolution.outcome,
-                    reason: resolution.reason,
-                }
-            }
-            WaitOutcome::ClientDisconnected => {
-                let resolution = self
-                    .expire_pending_approval(approval_id, "approval requester disconnected")
-                    .await;
-                drop_guard.armed = false;
-                DaemonMessage::ApprovalSubmissionOutcome {
-                    approval_id,
-                    outcome: resolution.outcome,
-                    reason: resolution.reason,
+                    outcome: ApprovalOutcome::TimedOut,
+                    reason: Some(reason.to_owned()),
                 }
             }
             WaitOutcome::ChannelClosed => {
@@ -1512,11 +1514,9 @@ impl ControlPlane {
         }
     }
 
-    async fn expire_pending_approval(
-        self: &Arc<Self>,
-        approval_id: ApprovalId,
-        reason: &str,
-    ) -> ApprovalResolution {
+    /// Saves the expiry of an approval its requester no longer waits for. It answers nobody who
+    /// gave up: that answer is always `TimedOut`, whatever is committed here or elsewhere.
+    async fn expire_pending_approval(self: &Arc<Self>, approval_id: ApprovalId, reason: &str) {
         let now_ms = now_unix_u64();
         let fallback_timeout = ApprovalResolution {
             outcome: ApprovalOutcome::TimedOut,
@@ -1524,52 +1524,33 @@ impl ControlPlane {
             resolved_at_ms: now_ms,
         };
 
-        enum ExpireClaim {
-            Claimed { payload_sha256: [u8; 32] },
-            AlreadyCommitted(ApprovalResolution),
-            FailClosed,
-        }
-
         let claim = {
             let mut inner = self.lock_broker();
             if inner.persisting.contains(&approval_id) {
-                ExpireClaim::FailClosed
+                None
             } else if inner.resolving.contains(&approval_id) {
                 // Another task is mid-SQLite-CAS resolution: mark `expired_while_resolving`
-                // and remove the waiter immediately so `termoth-hook` fails closed with
-                // `TimedOut` (never observing an uncommitted `Approved` outcome), while the
-                // resolving task either reports `applied: false` on `Ok(true)` or spawns
-                // bounded cleanup on `Err`/cancellation.
+                // and remove the waiter, so the resolving task either reports `applied: false`
+                // on `Ok(true)` or spawns bounded cleanup on `Err`/cancellation.
                 inner.expired_while_resolving.insert(approval_id);
                 inner.waiters.remove(&approval_id);
-                ExpireClaim::FailClosed
+                None
             } else {
                 match inner.state.get(approval_id) {
-                    Some(entry) => match &entry.state {
-                        ApprovalState::Pending => {
-                            let digest = entry.payload_sha256;
-                            inner.resolving.insert(approval_id);
-                            ExpireClaim::Claimed {
-                                payload_sha256: digest,
-                            }
-                        }
-                        ApprovalState::Resolved(existing) => {
-                            // `inner.state` only transitions to `Resolved` AFTER SQLite commits.
-                            ExpireClaim::AlreadyCommitted(existing.clone())
-                        }
-                    },
-                    None => ExpireClaim::FailClosed,
+                    Some(entry) if matches!(entry.state, ApprovalState::Pending) => {
+                        let digest = entry.payload_sha256;
+                        inner.resolving.insert(approval_id);
+                        Some(digest)
+                    }
+                    _ => None,
                 }
             }
         };
 
-        let payload_sha256 = match claim {
-            ExpireClaim::Claimed { payload_sha256 } => payload_sha256,
-            ExpireClaim::AlreadyCommitted(existing) => return existing,
-            ExpireClaim::FailClosed => {
-                self.record_undelivered(approval_id);
-                return fallback_timeout;
-            }
+        // Nothing to save here. Only an approval still being saved gets recorded as undelivered.
+        let Some(payload_sha256) = claim else {
+            self.record_undelivered(approval_id);
+            return;
         };
 
         let mut resolving_guard = ResolvingGuard {
@@ -1605,9 +1586,8 @@ impl ControlPlane {
                 self.broadcast(DaemonMessage::ApprovalResolved {
                     approval_id,
                     applied: false,
-                    reason: fallback_timeout.reason.clone(),
+                    reason: fallback_timeout.reason,
                 });
-                fallback_timeout
             }
             Ok(false) => {
                 let reconciled = {
@@ -1622,7 +1602,6 @@ impl ControlPlane {
                         reason: Some(CAS_RECONCILED_REASON.to_owned()),
                     });
                 }
-                fallback_timeout
             }
             Err(err) => {
                 tracing::warn!(
@@ -1633,7 +1612,6 @@ impl ControlPlane {
                 let mut inner = self.lock_broker();
                 resolving_guard.armed = false;
                 inner.release_unsaved(approval_id);
-                fallback_timeout
             }
         }
     }
@@ -2059,6 +2037,10 @@ impl ControlPlane {
                 })
                 .collect()
         };
+        // Waiting for the store can take the whole limit on a locked database.
+        if claims.is_empty() {
+            return;
+        }
 
         let claimed: Vec<ApprovalId> = claims.iter().map(|claim| claim.approval_id).collect();
         // Giving up drops the commit. A claim it has not saved stays held.
@@ -3070,6 +3052,71 @@ mod tests {
         assert_eq!(stalled_reads.load(Ordering::SeqCst), 1);
 
         drop(release);
+        Ok(())
+    }
+
+    /// A decision is committed first and sent after. A requester that gives up in between must
+    /// not get it: the send fails, and the decision is recorded as not delivered.
+    #[tokio::test]
+    async fn a_requester_that_gave_up_never_gets_a_decision_committed_in_the_meantime()
+    -> Result<(), Box<dyn Error>> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let store = StoreHandle::open(&StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(store, redactor, None, Vec::new())?);
+        let (disconnect, disconnect_rx) = watch::channel(false);
+        let permit = control_plane.try_acquire_pending_slot()?;
+        let submitter = Arc::clone(&control_plane);
+        let submit = tokio::spawn(async move {
+            let request = SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "codex".to_owned(),
+                hook_event: "PreToolUse".to_owned(),
+                summary: "Inspect status".to_owned(),
+                redacted_command: "git status".to_owned(),
+                payload_sha256: [7; 32],
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "routine check".to_owned(),
+                timeout_ms: 30_000,
+            };
+            submitter
+                .submit_approval(request, disconnect_rx, permit, None, None)
+                .await
+        });
+
+        let approved = ApprovalResolution {
+            outcome: ApprovalOutcome::Approved,
+            reason: None,
+            resolved_at_ms: now_unix_u64(),
+        };
+        let deadline = Instant::now() + LIMIT;
+        // What `resolve_approval` does under one lock, with the send still to come.
+        let waiter = loop {
+            {
+                let mut inner = control_plane.lock_broker();
+                if let Some(id) = inner.waiters.keys().next().copied() {
+                    let waiter = inner.waiters.remove(&id);
+                    inner.state.commit_resolved(id, approved.clone());
+                    break waiter.ok_or("no waiter")?;
+                }
+            }
+            assert!(Instant::now() < deadline, "the submission never waited");
+            tokio::task::yield_now().await;
+        };
+        disconnect.send(true)?;
+
+        let reply = submit.await?;
+        assert!(
+            matches!(
+                reply,
+                DaemonMessage::ApprovalSubmissionOutcome {
+                    outcome: ApprovalOutcome::TimedOut,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        assert!(waiter.send(approved).is_err());
         Ok(())
     }
 
