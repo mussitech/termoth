@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, Bounds, BoxShadow, FontWeight, InteractiveElement, IntoElement,
-    LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, Point,
-    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, canvas, div, fill, point, px,
-    size,
+    AnyElement, AppContext as _, Bounds, BoxShadow, DispatchPhase, FontWeight, InteractiveElement,
+    IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, ParentElement, PathBuilder,
+    PathStyle, Pixels, Point, SharedString, StatefulInteractiveElement, StrokeOptions, Styled,
+    canvas, div, fill, point, px, size,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -12,6 +13,7 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::accordion::Accordion;
+use crate::chrome::click_sequence::{ClickSequence, ClickTarget, PressClaim};
 use crate::chrome::drag_preview::{
     DragPreviewView, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
     MAX_WORKSPACE_DRAG_PREVIEW_TABS, is_in_center_drop_band,
@@ -93,8 +95,12 @@ pub struct SidebarActions {
     pub on_start_drag_workspace: UiCallback<ProjectId>,
     pub on_drag_move_workspace: UiCallback<SidebarWorkspaceDragMove>,
     pub on_drag_workspace_to_end: UiCallback<ProjectId>,
-    /// Second click on a workspace name; the first one bubbles to the header.
-    pub on_double_click_workspace_name: UiCallback<ProjectId>,
+    /// Click sequence shared across renders, see [`ClickSequence`].
+    pub clicks: Rc<Cell<ClickSequence>>,
+    /// Every press on the sidebar, before the element under the pointer handles it.
+    pub on_press: UiAction,
+    /// Double-click that began on a workspace name; `true` reverses the first click's toggle.
+    pub on_double_click_workspace_name: UiCallback2<ProjectId, bool>,
     pub on_open_workspace_menu: UiCallback2<ProjectId, Point<Pixels>>,
     pub on_hover_project: UiCallback2<ProjectId, bool>,
     pub on_select_tab: UiCallback2<ProjectId, TabId>,
@@ -237,8 +243,8 @@ const ACTION_SIZE: f32 = 20.0;
 /// Half the drawn width of the header `+`.
 const ADD_GLYPH_ARM: f32 = 3.75;
 const GIT_ICON_SLOT: f32 = 12.0;
-/// The git subline follows the header spine: icon centered under the color dot, text on the
-/// name's x, and its end on the right edge of the `+`.
+/// The git subline follows the header spine: icon centered under the color dot and text on the
+/// name's x. It is left-packed and never runs past the right edge of the `+`.
 const COLOR_DOT_CENTER: f32 = HEADER_PAD_LEFT + CHEVRON_SIZE + HEADER_GAP + COLOR_DOT_SIZE / 2.0;
 const NAME_X: f32 = COLOR_DOT_CENTER + COLOR_DOT_SIZE / 2.0 + HEADER_GAP;
 const GIT_PAD_LEFT: f32 = COLOR_DOT_CENTER - GIT_ICON_SLOT / 2.0;
@@ -250,12 +256,16 @@ const RAIL_GAP: f32 = 4.0;
 /// Right seam of the sidebar drawer, taken out of the configured sidebar width.
 pub const SIDEBAR_HAIRLINE_WIDTH: f32 = 1.0;
 
+/// Laid-out width of a workspace section, shared with its drag preview.
+#[must_use]
+pub fn sidebar_section_width(theme: &TermothTheme) -> Pixels {
+    theme.geometry.sidebar_width - theme.geometry.spacing_sm * 2.0 - px(SIDEBAR_HAIRLINE_WIDTH)
+}
+
 /// Laid-out width of a tab row, shared with its drag preview.
 #[must_use]
 pub fn sidebar_tab_row_width(theme: &TermothTheme) -> Pixels {
-    theme.geometry.sidebar_width
-        - theme.geometry.spacing_sm * 2.0
-        - px(SIDEBAR_HAIRLINE_WIDTH + SECTION_BORDER_WIDTH * 2.0 + RAIL_WIDTH + RAIL_GAP)
+    sidebar_section_width(theme) - px(SECTION_BORDER_WIDTH * 2.0 + RAIL_WIDTH + RAIL_GAP)
 }
 
 /// Laid-out height of a section's tab list, including split sub-pane rows.
@@ -296,6 +306,7 @@ pub fn render_sidebar(
     inline_rename: Option<&InlineRenameState>,
     dragging_workspace: Option<ProjectId>,
     dragging_tab: Option<TabId>,
+    animate_accordion: bool,
     actions: &SidebarActions,
 ) -> AnyElement {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
@@ -303,10 +314,6 @@ pub fn render_sidebar(
     let (label_font, _, _) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
-
-    // Drags snap the accordions so drop-target geometry never moves under the pointer.
-    let animate_accordion =
-        !theme.source.reduced_motion && dragging_workspace.is_none() && dragging_tab.is_none();
 
     let right_slot_width = if cfg!(target_os = "macos") {
         px(52.0)
@@ -374,6 +381,7 @@ pub fn render_sidebar(
 
     let on_quick_term_bg = Rc::clone(&actions.on_quick_terminal);
     let on_dismiss_list_bg = Rc::clone(&actions.on_dismiss_rename);
+    let clicks_bg = Rc::clone(&actions.clicks);
     let mut project_list = div()
         .id("sidebar-project-list")
         .flex_1()
@@ -387,7 +395,12 @@ pub fn render_sidebar(
         .gap(theme.geometry.spacing_sm)
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             on_dismiss_list_bg(window, cx);
-            if ev.click_count == 2 {
+            clicks_bg.set(
+                clicks_bg
+                    .get()
+                    .press(ev.click_count, ClickTarget::Background),
+            );
+            if ev.click_count == 2 && clicks_bg.get().began_on(ClickTarget::Background) {
                 on_quick_term_bg(window, cx);
             }
         });
@@ -525,7 +538,7 @@ pub fn render_sidebar(
         // Single-row accordion header: chevron, color dot, editable name, tab count, attention dot
         // and the fixed-width `[× ⋮ +]` action cluster. The whole row toggles the section.
         let on_toggle_collapse = Rc::clone(&actions.on_toggle_collapse_project);
-        let on_double_click_name = Rc::clone(&actions.on_double_click_workspace_name);
+        let clicks_name = Rc::clone(&actions.clicks);
         let on_new_tab_ws = Rc::clone(&actions.on_new_tab_in_project);
         let on_open_ws_menu_btn = Rc::clone(&actions.on_open_workspace_menu);
         let on_open_ws_menu_ctx = Rc::clone(&actions.on_open_workspace_menu);
@@ -559,22 +572,17 @@ pub fn render_sidebar(
                 ))
                 .into_any_element()
         } else {
-            // Shrink-wrapped so only the text itself is the rename double-click target.
+            // Shrink-wrapped so only the text itself is the rename double-click target. The
+            // press bubbles on, so a single click still reaches the header.
             div()
-                .id(SharedString::from(format!(
-                    "sidebar-ws-name-{}",
-                    project_id.0
-                )))
                 .min_w(px(0.0))
                 .h_full()
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .on_click(move |ev, window, cx| {
-                    if ev.click_count() >= 2 {
-                        cx.stop_propagation();
-                        on_double_click_name(project_id, window, cx);
-                    }
+                .on_mouse_down(MouseButton::Left, move |ev, _, _| {
+                    let target = ClickTarget::WorkspaceName(project_id);
+                    clicks_name.set(clicks_name.get().press(ev.click_count, target));
                 })
                 .child(
                     div()
@@ -1040,6 +1048,8 @@ pub fn render_sidebar(
             let on_toggle_pin = Rc::clone(&actions.on_toggle_pin_tab);
             let on_hover_tab = Rc::clone(&actions.on_hover_tab);
             let on_dismiss_tab = Rc::clone(&actions.on_dismiss_rename);
+            let clicks_tab_press = Rc::clone(&actions.clicks);
+            let clicks_tab = Rc::clone(&actions.clicks);
 
             let mut tab_row = div()
                 .id(SharedString::from(format!("sidebar-tab-row-{}", tab_id.0)))
@@ -1061,8 +1071,10 @@ pub fn render_sidebar(
                 .on_hover(move |&is_hovered, window, cx| {
                     on_hover_tab(tab_id, is_hovered, window, cx);
                 })
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cx.stop_propagation();
+                    let target = ClickTarget::Tab(tab_id);
+                    clicks_tab_press.set(clicks_tab_press.get().press(ev.click_count, target));
                     on_dismiss_tab(window, cx);
                 })
                 .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
@@ -1071,7 +1083,8 @@ pub fn render_sidebar(
                 })
                 .on_click(move |ev, window, cx| {
                     cx.stop_propagation();
-                    if ev.click_count() >= 2 {
+                    if ev.click_count() >= 2 && clicks_tab.get().began_on(ClickTarget::Tab(tab_id))
+                    {
                         on_start_rename_tab(tab_id, window, cx);
                     } else {
                         on_select_tab(project_id, tab_id, window, cx);
@@ -1424,6 +1437,8 @@ pub fn render_sidebar(
                     let on_rename_pane = Rc::clone(&actions.on_start_rename_pane);
                     let on_pane_menu = Rc::clone(&actions.on_open_pane_menu);
                     let on_dismiss_pane = Rc::clone(&actions.on_dismiss_rename);
+                    let clicks_pane_press = Rc::clone(&actions.clicks);
+                    let clicks_pane = Rc::clone(&actions.clicks);
                     let is_renaming_pane = inline_rename.is_some_and(|r| {
                         r.matches(RenameTarget::Pane(pane_id), RenameSurface::Sidebar)
                     });
@@ -1475,8 +1490,11 @@ pub fn render_sidebar(
                         .text_size(px(11.5))
                         .line_height(px(15.0))
                         .hover(move |s| s.bg(hover_surface))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                             cx.stop_propagation();
+                            let target = ClickTarget::Pane(pane_id);
+                            clicks_pane_press
+                                .set(clicks_pane_press.get().press(ev.click_count, target));
                             on_dismiss_pane(window, cx);
                         })
                         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
@@ -1485,7 +1503,9 @@ pub fn render_sidebar(
                         })
                         .on_click(move |ev, window, cx| {
                             cx.stop_propagation();
-                            if ev.click_count() >= 2 {
+                            if ev.click_count() >= 2
+                                && clicks_pane.get().began_on(ClickTarget::Pane(pane_id))
+                            {
                                 on_rename_pane(pane_id, window, cx);
                             } else {
                                 on_select_pane(pane_id, window, cx);
@@ -1579,6 +1599,26 @@ pub fn render_sidebar(
             }),
     );
 
+    // A press that starts a new sequence forgets the previous origin. Registered on the window so
+    // it also sees presses outside the sidebar and on occluding overlays.
+    let clicks_reset = Rc::clone(&actions.clicks);
+    let sequence_reset = canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && ev.click_count <= 1 {
+                    clicks_reset.set(ClickSequence::default());
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0();
+
+    let clicks = Rc::clone(&actions.clicks);
+    let on_press = Rc::clone(&actions.on_press);
+    let on_double_click_name = Rc::clone(&actions.on_double_click_workspace_name);
+
     div()
         .id("termoth-sidebar")
         .w_full()
@@ -1587,6 +1627,26 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .bg(theme.colors.carvao)
+        // Runs before any row. A workspace double-click completes here wherever click 2 lands,
+        // and stopping propagation keeps the element under the pointer out of it.
+        .capture_any_mouse_down(move |ev, window, cx| {
+            on_press(window, cx);
+            if ev.button != MouseButton::Left {
+                return;
+            }
+            match clicks.get().claim(ev.click_count) {
+                PressClaim::Pass => {}
+                PressClaim::RenameWorkspace {
+                    project_id,
+                    reverse_toggle,
+                } => {
+                    cx.stop_propagation();
+                    on_double_click_name(project_id, reverse_toggle, window, cx);
+                }
+                PressClaim::Swallow => cx.stop_propagation(),
+            }
+        })
+        .child(sequence_reset)
         .child(header)
         .child(project_list)
         .into_any_element()

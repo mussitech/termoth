@@ -104,7 +104,7 @@ pub struct PersistedTab {
     pub pane_titles: BTreeMap<u64, String>,
 }
 
-/// Persisted customization for a single sidebar workspace card.
+/// Persisted customization for a single sidebar workspace section.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PersistedWorkspace {
     pub name: String,

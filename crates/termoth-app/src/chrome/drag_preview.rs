@@ -7,7 +7,7 @@ use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::sidebar::sidebar_tab_row_width;
+use crate::chrome::sidebar::{sidebar_section_width, sidebar_tab_row_width};
 use crate::chrome::{
     caption_font, mono_metric_font, quiet_session_badge_with_status, session_glyph_with_status,
     ui_body_font, ui_label_font, ui_semibold_font, workspace_accent, workspace_active_surface,
@@ -213,7 +213,7 @@ impl Render for DragPreviewView {
                 let (metric_font, _, _) = mono_metric_font(&theme);
 
                 let mut card = div()
-                    .w(px(228.0))
+                    .w(sidebar_section_width(&theme))
                     .p(px(4.0))
                     .flex()
                     .flex_col()

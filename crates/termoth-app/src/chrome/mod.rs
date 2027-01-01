@@ -1,6 +1,7 @@
 pub mod accordion;
 pub mod agent_view;
 pub mod asks_hub;
+pub mod click_sequence;
 pub mod context_menu;
 pub mod drag_preview;
 pub mod find_bar;
@@ -610,7 +611,7 @@ pub fn mono_medium_font() -> gpui::Font {
     mono_font(FontWeight::MEDIUM)
 }
 
-/// Builds a canonical `Figtree` Semibold heading font helper for workspace card headers.
+/// Builds a canonical `Figtree` Semibold heading font helper for workspace section headers.
 #[must_use]
 pub fn ui_semibold_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pixels) {
     let style = theme.source.typography.ui_label;
