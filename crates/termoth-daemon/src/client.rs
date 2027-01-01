@@ -7,8 +7,9 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
     HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState, MthopForgetRequest,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
+    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
     PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
@@ -671,6 +672,35 @@ impl DaemonClient {
         }
     }
 
+    /// Whether open questions can be closed. `None` from a daemon too old to say.
+    pub async fn mthop_dismiss_support(&self) -> Result<Option<MthopDismissSupport>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_DISMISS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::ReadMthopDismissSupport).await? {
+            DaemonMessage::MthopDismissSupport { support } => Ok(Some(support)),
+            other => Err(unexpected_reply("MthopDismissSupport", &other)),
+        }
+    }
+
+    /// Has `mthop` close open questions. `None` from a daemon too old to. The reply can take the
+    /// better part of a minute.
+    pub async fn dismiss_mthop_questions(
+        &self,
+        questions: Vec<MthopDismissRequest>,
+    ) -> Result<Option<MthopDismissReply>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_DISMISS_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::DismissMthopQuestions { questions };
+        match self.request(msg).await? {
+            DaemonMessage::MthopQuestionsDismissed { reply } => Ok(Some(reply)),
+            other => Err(unexpected_reply("MthopQuestionsDismissed", &other)),
+        }
+    }
+
     /// Which closed `mthop` sessions can be resumed. `None` from a daemon too old to say.
     pub async fn list_mthop_resumable(&self) -> Result<Option<Vec<MthopResumable>>, DaemonError> {
         let (_, proto_minor) = self.ping().await?;
@@ -863,7 +893,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopSessionsForgotten { .. }
         | DaemonMessage::MthopResumableSessions { .. }
         | DaemonMessage::MthopSessionResumed { .. }
-        | DaemonMessage::MthopQuota { .. } => None,
+        | DaemonMessage::MthopQuota { .. }
+        | DaemonMessage::MthopDismissSupport { .. }
+        | DaemonMessage::MthopQuestionsDismissed { .. } => None,
     }
 }
 
@@ -888,6 +920,8 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::ApprovalSubmissionOutcome { .. } => "ApprovalSubmissionOutcome",
         DaemonMessage::PendingAsksList { .. } => "PendingAsksList",
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
+        DaemonMessage::MthopDismissSupport { .. } => "MthopDismissSupport",
+        DaemonMessage::MthopQuestionsDismissed { .. } => "MthopQuestionsDismissed",
         DaemonMessage::TimelineList { .. } => "TimelineList",
         DaemonMessage::HookEventsList { .. } => "HookEventsList",
         DaemonMessage::HookHistoryList(_) => "HookHistoryList",

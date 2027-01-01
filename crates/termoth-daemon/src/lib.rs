@@ -25,6 +25,7 @@ mod cwd_probe;
 mod live_text;
 mod lock_file;
 mod mthop_command;
+mod mthop_dismiss;
 mod mthop_forget;
 mod mthop_quota;
 mod mthop_resume;
