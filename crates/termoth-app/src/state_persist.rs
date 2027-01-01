@@ -18,6 +18,7 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
+use crate::runtime::{DaemonStamp, same_daemon};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -142,6 +143,9 @@ pub struct PersistedUiState {
     /// Daemon instance the saved pane ids belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_instance: Option<u64>,
+    /// Process id of that daemon, only when it reports no instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
 }
 
 fn default_schema_version() -> u32 {
@@ -154,6 +158,7 @@ impl Default for PersistedUiState {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces: Vec::new(),
             daemon_instance: None,
+            daemon_pid: None,
         }
     }
 }
@@ -224,7 +229,23 @@ impl PersistedUiState {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces,
             daemon_instance: None,
+            daemon_pid: None,
         }
+    }
+
+    /// The daemon the saved pane ids belong to.
+    #[must_use]
+    pub fn daemon_stamp(&self) -> DaemonStamp {
+        DaemonStamp {
+            instance_id: self.daemon_instance,
+            pid: self.daemon_pid,
+        }
+    }
+
+    /// Records the daemon the pane ids belong to.
+    pub fn set_daemon_stamp(&mut self, stamp: DaemonStamp) {
+        self.daemon_instance = stamp.instance_id;
+        self.daemon_pid = stamp.pid;
     }
 
     /// Drops every saved tab, and with it every pane id. Workspaces stay.
@@ -305,6 +326,27 @@ impl PersistedUiState {
         let key = root_path.to_string_lossy();
         self.workspaces.iter().find(|ws| ws.root_path == key)
     }
+}
+
+/// The layout a new connection is restored from.
+///
+/// `saved` is the newest written one and wins over `mine`: every window writes the same file, so
+/// what a window holds may be older. Tabs holding another daemon's pane ids are dropped.
+#[must_use]
+pub fn layout_for_connection(
+    mine: PersistedUiState,
+    saved: Option<&PersistedUiState>,
+    connected: DaemonStamp,
+    restarted: bool,
+) -> PersistedUiState {
+    let mut layout = saved.cloned().unwrap_or(mine);
+    // With an instance id, a file already written for the new daemon is recognized.
+    let restarted_blind = restarted && connected.instance_id.is_none();
+    if !same_daemon(layout.daemon_stamp(), connected, restarted_blind) {
+        layout.forget_tabs();
+    }
+    layout.set_daemon_stamp(connected);
+    layout
 }
 
 fn sanitize_persisted_label(redactor: Option<&Redactor>, raw: &str) -> String {
@@ -625,6 +667,19 @@ impl UiStateSaver {
             })?;
 
         Ok(Self { shared, path })
+    }
+
+    /// The newest layout: one still waiting to be written, otherwise the file if it is valid.
+    #[must_use]
+    pub fn latest(&self) -> Option<PersistedUiState> {
+        let pending = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .clone();
+        pending.or_else(|| load_ui_state(&self.path).ok())
     }
 
     /// Schedules an atomic background write of `state` without blocking the UI thread.
@@ -1098,5 +1153,39 @@ mod platform_fs {
         _file: &File,
     ) -> Result<(), StatePersistError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_in_memory_layout_does_not_replace_a_newer_file() {
+        let layout = |name: &str, instance| PersistedUiState {
+            workspaces: vec![PersistedWorkspace {
+                name: name.to_owned(),
+                tabs: vec![PersistedTab::default()],
+                ..PersistedWorkspace::default()
+            }],
+            daemon_instance: Some(instance),
+            ..PersistedUiState::default()
+        };
+        let connected = DaemonStamp {
+            instance_id: Some(2),
+            pid: None,
+        };
+        // Another window renamed the workspace and restarted the daemon.
+        let newer = layout("renamed", 2);
+        let restored = layout_for_connection(layout("old", 1), Some(&newer), connected, false);
+        assert_eq!(restored, newer);
+        // Its file still names the dead daemon: the name stays, the dead tabs go.
+        let dead = layout("renamed", 1);
+        let restored = layout_for_connection(layout("old", 1), Some(&dead), connected, true);
+        assert_eq!(
+            restored.workspaces.first().map(|ws| ws.name.as_str()),
+            Some("renamed")
+        );
+        assert!(restored.workspaces.iter().all(|ws| ws.tabs.is_empty()));
     }
 }

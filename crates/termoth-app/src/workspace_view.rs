@@ -92,11 +92,12 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonBuild, DaemonUiEvent, RESTART_DAEMON_FAILED, SIDEBAR_TOGGLE_RESIZE_SETTLE,
-    SpawnPurpose, TokioRuntimeGlobal, same_daemon,
+    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED,
+    SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    PersistedUiState, UiStateSaver, default_ui_state_path, load_ui_state_or_default,
+    PersistedUiState, UiStateSaver, default_ui_state_path, layout_for_connection,
+    load_ui_state_or_default,
 };
 
 const DEFAULT_COLS: u16 = 80;
@@ -347,8 +348,8 @@ pub struct WorkspaceView {
     daemon_restart_dialog: Option<DaemonRestartDialog>,
     /// Latest non-fatal daemon error; one slot, so repeats never pile up.
     daemon_notice: Option<DaemonNotice>,
-    /// Daemon instance the pane ids in `workspace` and `persisted_ui` belong to.
-    layout_instance: Option<u64>,
+    /// Daemon the pane ids in `workspace` and `persisted_ui` belong to.
+    layout_daemon: DaemonStamp,
     control_plane: ControlPlaneState,
     asks_hub_generation: u64,
     asks_hub_deny_reason_editing: Option<String>,
@@ -625,7 +626,7 @@ impl WorkspaceView {
             daemon_build: DaemonBuild::Current,
             daemon_restart_dialog: None,
             daemon_notice: None,
-            layout_instance: persisted_ui.daemon_instance,
+            layout_daemon: persisted_ui.daemon_stamp(),
             control_plane: ControlPlaneState::default(),
             asks_hub_generation: 0,
             asks_hub_deny_reason_editing: None,
@@ -695,18 +696,24 @@ impl WorkspaceView {
         id
     }
 
+    fn layout_snapshot(&self) -> Option<PersistedUiState> {
+        let redactor = self.redactor.as_ref()?;
+        let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
+        snapshot.set_daemon_stamp(self.layout_daemon);
+        Some(snapshot)
+    }
+
     fn schedule_ui_state_save(&self) {
-        let (Some(saver), Some(redactor)) = (self.ui_state_saver.as_ref(), self.redactor.as_ref())
-        else {
+        let Some(saver) = self.ui_state_saver.as_ref() else {
             return;
         };
         // An empty layout still waiting for its panes must not replace the saved one.
         if !self.persisted_hydrated && self.workspace.projects().is_empty() {
             return;
         }
-        let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
-        snapshot.daemon_instance = self.layout_instance;
-        saver.schedule(snapshot);
+        if let Some(snapshot) = self.layout_snapshot() {
+            saver.schedule(snapshot);
+        }
     }
 
     fn sanitize(&self, raw: &str) -> String {
@@ -2334,10 +2341,11 @@ impl WorkspaceView {
 
     /// Runs only from the confirmation dialog. The layout stays until another daemon answers.
     fn confirm_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.daemon_restart_dialog.take().is_none()
-            || self.daemon_embedded
-            || !matches!(self.daemon_state, DaemonConnectionState::Connected)
-        {
+        if self.daemon_restart_dialog.take().is_none() {
+            return;
+        }
+        if self.daemon_embedded || !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            self.sync_focus(window, cx);
             return;
         }
         self.daemon_state = DaemonConnectionState::Reconnecting;
@@ -2356,24 +2364,67 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
-    /// Drops every tab and pane id of a daemon that is gone. Workspaces keep their names, colors
-    /// and order.
-    fn forget_dead_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.workspace.projects().is_empty() {
+    /// Discards the tree so hydration rebuilds it from the newest saved layout: a window that
+    /// was away must not bring back an older one. Returns what is saved now.
+    fn reload_layout(
+        &mut self,
+        daemon: DaemonStamp,
+        restarted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PersistedUiState> {
+        let mine = if self.workspace.projects().is_empty() {
+            self.persisted_ui.clone()
+        } else {
             self.close_transient_overlays(cx);
             self.live_drag = None;
-            if let Some(redactor) = self.redactor.as_ref() {
-                self.persisted_ui = PersistedUiState::capture(&self.workspace, Some(redactor));
-            }
-        }
-        self.persisted_ui.forget_tabs();
+            let mut mine = PersistedUiState::capture(&self.workspace, self.redactor.as_ref());
+            mine.set_daemon_stamp(self.layout_daemon);
+            mine
+        };
+        let saved = self.ui_state_saver.as_ref().and_then(UiStateSaver::latest);
+        self.persisted_ui = layout_for_connection(mine, saved.as_ref(), daemon, restarted);
+        self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
-        self.workspace.drop_all_tabs();
+        self.workspace = WorkspaceTree::new();
         self.section_motion.clear();
+        self.hovered_sidebar_project = None;
+        self.hovered_sidebar_tab = None;
+        saved
+    }
+
+    /// Selects the workspace this window had active, matched by folder and preferably name.
+    fn reselect_workspace(&mut self, name: &str, root_path: &Path) -> bool {
+        let projects = self.workspace.projects();
+        let found = projects
+            .iter()
+            .find(|p| p.root_path == root_path && p.name == name)
+            .or_else(|| projects.iter().find(|p| p.root_path == root_path))
+            .map(|p| p.id);
+        found.is_some_and(|id| self.workspace.select_project(id).is_ok())
+    }
+
+    /// Moves off a workspace with no terminal when another one has some.
+    fn select_workspace_with_tabs(&mut self) {
+        if self
+            .workspace
+            .active_project()
+            .is_some_and(|p| !p.tabs.is_empty())
+        {
+            return;
+        }
+        let with_tabs = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| !p.tabs.is_empty());
+        if let Some(id) = with_tabs.map(|p| p.id) {
+            let _ = self.workspace.select_project(id);
+        }
     }
 
     fn reset_connection_tracking(&mut self, cx: &mut Context<Self>) {
@@ -2509,10 +2560,13 @@ impl WorkspaceView {
                 existing_panes,
                 embedded,
                 daemon_build,
-                daemon_instance,
+                daemon,
                 restarted,
                 connection_generation,
             } => {
+                if !self.daemon.accept_connection(connection_generation) {
+                    return;
+                }
                 tracing::info!(
                     existing_panes = existing_panes.len(),
                     embedded,
@@ -2533,16 +2587,27 @@ impl WorkspaceView {
                 self.control_plane.on_connected(connection_generation);
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
-                let changed = !same_daemon(self.layout_instance, daemon_instance, restarted);
-                let previous = self.workspace.active_project_id();
-                if changed {
-                    self.forget_dead_panes(window, cx);
-                }
-                self.layout_instance = daemon_instance;
+                let changed = !same_daemon(self.layout_daemon, daemon, restarted);
                 let none_live = existing_panes.is_empty();
+                // A tree with live terminals on the same daemon is kept as it is, and unsaved:
+                // another window may have written a newer layout since.
+                let rebuild = changed || none_live || !self.persisted_hydrated;
+                let previous = self
+                    .workspace
+                    .active_project()
+                    .map(|p| (p.name.clone(), p.root_path.clone()));
+                let saved = rebuild
+                    .then(|| self.reload_layout(daemon, restarted, window, cx))
+                    .flatten();
+                self.layout_daemon = daemon;
                 self.sync_existing_panes(existing_panes, window, cx);
-                if changed && let Some(project_id) = previous {
-                    let _ = self.workspace.select_project(project_id);
+                if rebuild {
+                    let reselected =
+                        previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
+                    if !reselected && !changed {
+                        self.select_workspace_with_tabs();
+                    }
+                    self.sync_focus(window, cx);
                 }
                 if (changed || none_live)
                     && let Some(project) = self.workspace.active_project()
@@ -2551,7 +2616,12 @@ impl WorkspaceView {
                     let project_id = project.id;
                     self.action_new_tab_in_project(project_id, cx);
                 }
-                self.schedule_ui_state_save();
+                if rebuild
+                    && !self.workspace.projects().is_empty()
+                    && self.layout_snapshot() != saved
+                {
+                    self.schedule_ui_state_save();
+                }
                 self.daemon.list_pane_pids();
                 self.sync_control_plane_active();
             }
@@ -2630,7 +2700,13 @@ impl WorkspaceView {
                 }
                 self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
             }
-            DaemonUiEvent::PaneAttached(attached) => {
+            DaemonUiEvent::PaneAttached {
+                attached,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let pane_id = attached.pane_id;
                 if !self.workspace.contains_pane(pane_id) {
                     tracing::debug!(
@@ -2721,7 +2797,11 @@ impl WorkspaceView {
                 pane_id,
                 seq,
                 delta,
+                connection_generation,
             } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let canvas = {
                     let Some(entry) = self.panes.get_mut(&pane_id) else {
                         if !self.workspace.contains_pane(pane_id) {
@@ -2745,7 +2825,14 @@ impl WorkspaceView {
                     self.sync_find_summary_from_active_canvas(cx);
                 }
             }
-            DaemonUiEvent::KeyModeChanged { pane_id, key_mode } => {
+            DaemonUiEvent::KeyModeChanged {
+                pane_id,
+                key_mode,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 if let Some(canvas) = self.panes.get(&pane_id).map(|e| e.canvas.clone()) {
                     canvas.update(cx, |canvas, cx| {
                         if let Err(err) = canvas.sync_key_modes(key_mode, cx) {
@@ -2754,10 +2841,23 @@ impl WorkspaceView {
                     });
                 }
             }
-            DaemonUiEvent::PaneStatusUpdate(update) => {
+            DaemonUiEvent::PaneStatusUpdate {
+                update,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 self.apply_pane_status_update(update, cx);
             }
-            DaemonUiEvent::PaneClosed { pane_id, .. } => {
+            DaemonUiEvent::PaneClosed {
+                pane_id,
+                connection_generation,
+                ..
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let prev_pane = self.workspace.active_pane();
                 self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
                 if let Some(removed) = self.panes.remove(&pane_id) {
@@ -3739,7 +3839,7 @@ impl WorkspaceView {
             return;
         };
         // Protect pinned tabs from accidental close until explicitly unpinned.
-        if is_pinned {
+        if is_pinned || !self.daemon.accepts_pane_ops() {
             return;
         }
 
@@ -3774,6 +3874,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A workspace without terminals asks nothing of the daemon.
+        let has_panes = self
+            .workspace
+            .projects()
+            .iter()
+            .any(|p| p.id == project_id && !p.tabs.is_empty());
+        if has_panes && !self.daemon.accepts_pane_ops() {
+            return;
+        }
         self.cancel_or_commit_rename_before_close(Some(project_id), None, None, window, cx);
         if self.hovered_sidebar_project == Some(project_id) {
             self.hovered_sidebar_project = None;
@@ -3807,6 +3916,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.daemon.accepts_pane_ops() {
+            return;
+        }
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.workspace.active_pane();
         let close_outcome = self.workspace.close_pane(pane_id);

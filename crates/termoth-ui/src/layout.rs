@@ -1023,14 +1023,6 @@ impl WorkspaceTree {
         Ok(())
     }
 
-    /// Removes every tab and keeps the projects, their order, looks and the active one.
-    pub fn drop_all_tabs(&mut self) {
-        for project in &mut self.projects {
-            project.tabs.clear();
-            project.active_tab = TabId(0);
-        }
-    }
-
     /// Adds a new single-pane tab to `project_id` and makes it active.
     pub fn add_tab(
         &mut self,
@@ -1744,24 +1736,4 @@ pub(crate) fn sanitize_label_text(raw: &str, max_chars: usize) -> Option<String>
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
     if out.is_empty() { None } else { Some(out) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dropping_tabs_keeps_the_arrangement() -> Result<(), LayoutError> {
-        let mut tree = WorkspaceTree::new();
-        tree.add_project(ProjectId(1), "api", "/srv/api", TabId(1), "a", PaneId(1))?;
-        tree.add_project(ProjectId(2), "web", "/srv/web", TabId(2), "b", PaneId(2))?;
-        tree.select_project(ProjectId(1))?;
-        tree.drop_all_tabs();
-        let names: Vec<&str> = tree.projects().iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["api", "web"]);
-        assert_eq!(tree.active_project_id(), Some(ProjectId(1)));
-        assert!(tree.projects().iter().all(|p| p.tabs.is_empty()));
-        assert!(tree.add_tab(ProjectId(1), TabId(3), "c", PaneId(1)).is_ok());
-        Ok(())
-    }
 }

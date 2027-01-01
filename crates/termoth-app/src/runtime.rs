@@ -176,8 +176,12 @@ impl DaemonBuild {
             return Self::Current;
         }
         match (version_key(version), version_key(app)) {
-            (Some(daemon), Some(app)) if daemon < app => Self::Older(version.to_owned()),
-            (Some(daemon), Some(app)) if daemon > app => Self::Newer(version.to_owned()),
+            (Some(daemon), Some(app)) => match daemon.cmp(&app) {
+                std::cmp::Ordering::Less => Self::Older(version.to_owned()),
+                std::cmp::Ordering::Greater => Self::Newer(version.to_owned()),
+                // Only build metadata differs, which has no order: nothing to offer.
+                std::cmp::Ordering::Equal => Self::Current,
+            },
             _ => Self::Unknown,
         }
     }
@@ -189,25 +193,75 @@ impl DaemonBuild {
     }
 }
 
-/// `major.minor.patch`, with a pre-release ordered before its release.
-fn version_key(version: &str) -> Option<([u64; 3], bool)> {
+/// A SemVer pre-release identifier; numbers order below text.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreRelease<'a> {
+    Numeric(u64),
+    Text(&'a str),
+}
+
+/// SemVer precedence: the core, then release above pre-release, then the identifiers.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey<'a> {
+    core: [u64; 3],
+    release: bool,
+    pre: Vec<PreRelease<'a>>,
+}
+
+fn numeric_identifier(raw: &str) -> Option<u64> {
+    let canonical = raw == "0" || !raw.starts_with('0');
+    (canonical && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse().ok())
+        .flatten()
+}
+
+fn version_key(version: &str) -> Option<VersionKey<'_>> {
     let version = version.split('+').next()?;
-    let (core, release) = match version.split_once('-') {
-        Some((core, _)) => (core, false),
-        None => (version, true),
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
     };
-    let mut parts = core.split('.').map(|part| part.parse().ok());
-    let key = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some((key, release))
+    let mut parts = core.split('.').map(numeric_identifier);
+    let core = [parts.next()??, parts.next()??, parts.next()??];
+    if parts.next().is_some() {
+        return None;
+    }
+    let release = pre.is_none();
+    let mut identifiers = Vec::new();
+    for raw in pre.into_iter().flat_map(|pre| pre.split('.')) {
+        if raw.is_empty() {
+            return None;
+        }
+        identifiers.push(if raw.bytes().all(|b| b.is_ascii_digit()) {
+            PreRelease::Numeric(numeric_identifier(raw)?)
+        } else {
+            PreRelease::Text(raw)
+        });
+    }
+    Some(VersionKey {
+        core,
+        release,
+        pre: identifiers,
+    })
+}
+
+/// Which daemon a set of pane ids belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonStamp {
+    pub instance_id: Option<u64>,
+    /// Process id, kept only for a daemon that reports no instance id.
+    pub pid: Option<u32>,
 }
 
 /// Whether pane ids held for `layout` still name the same terminals on the connected daemon.
 ///
-/// Pane ids restart at 1 in every daemon. Daemons too old to report an instance compare equal,
-/// except right after a restart this app asked for.
+/// Pane ids restart at 1 in every daemon. Daemons too old to report an instance are told apart by
+/// process id when both are known, and after a restart this app asked for.
 #[must_use]
-pub fn same_daemon(layout: Option<u64>, connected: Option<u64>, restarted: bool) -> bool {
-    !restarted && layout == connected
+pub fn same_daemon(layout: DaemonStamp, connected: DaemonStamp, restarted: bool) -> bool {
+    !restarted
+        && layout.instance_id == connected.instance_id
+        && !matches!((layout.pid, connected.pid), (Some(a), Some(b)) if a != b)
 }
 
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
@@ -217,7 +271,7 @@ pub enum DaemonUiEvent {
         existing_panes: Vec<PaneSummary>,
         embedded: bool,
         daemon_build: DaemonBuild,
-        daemon_instance: Option<u64>,
+        daemon: DaemonStamp,
         /// A restart this app asked for stopped the previous daemon.
         restarted: bool,
         connection_generation: u64,
@@ -248,24 +302,33 @@ pub enum DaemonUiEvent {
         connection_generation: u64,
     },
     /// Pane attachment succeeded with an authoritative full viewport snapshot.
-    PaneAttached(Box<AttachedPane>),
+    PaneAttached {
+        attached: Box<AttachedPane>,
+        connection_generation: u64,
+    },
     /// Incremental VSync-paced viewport delta from `termothd`.
     RenderDelta {
         pane_id: PaneId,
         seq: u64,
         delta: Box<RenderFrameDelta>,
+        connection_generation: u64,
     },
     /// Updated keyboard mode flags synced into the local 0-RTT [`termoth_vt::KeyEncoder`].
     KeyModeChanged {
         pane_id: PaneId,
         key_mode: KeyModeState,
+        connection_generation: u64,
     },
     /// Pane status, title, working directory, or exit code update.
-    PaneStatusUpdate(PaneStatusUpdate),
+    PaneStatusUpdate {
+        update: PaneStatusUpdate,
+        connection_generation: u64,
+    },
     /// Pane process exited or was closed.
     PaneClosed {
         pane_id: PaneId,
         exit_code: Option<i32>,
+        connection_generation: u64,
     },
     /// Pending approval request emitted by `termothd`, stamped with a per-connection sequence.
     ApprovalRequest {
@@ -378,7 +441,7 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("purpose", purpose)
                 .field("initial_size", initial_size)
                 .finish(),
-            Self::PaneAttached(attached) => f
+            Self::PaneAttached { attached, .. } => f
                 .debug_struct("PaneAttached")
                 .field("pane_id", &attached.pane_id)
                 .field("seq", &attached.seq)
@@ -388,19 +451,23 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("seq", seq)
                 .finish(),
-            Self::KeyModeChanged { pane_id, key_mode } => f
+            Self::KeyModeChanged {
+                pane_id, key_mode, ..
+            } => f
                 .debug_struct("KeyModeChanged")
                 .field("pane_id", pane_id)
                 .field("key_mode", key_mode)
                 .finish(),
-            Self::PaneStatusUpdate(update) => f
+            Self::PaneStatusUpdate { update, .. } => f
                 .debug_struct("PaneStatusUpdate")
                 .field("pane_id", &update.pane_id)
                 .field("status", &update.status)
                 .field("has_title", &update.title.is_some())
                 .field("has_cwd", &update.cwd.is_some())
                 .finish(),
-            Self::PaneClosed { pane_id, exit_code } => f
+            Self::PaneClosed {
+                pane_id, exit_code, ..
+            } => f
                 .debug_struct("PaneClosed")
                 .field("pane_id", pane_id)
                 .field("exit_code", exit_code)
@@ -967,6 +1034,8 @@ impl ControlPlaneRefreshState {
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
+    /// Latest generation whose `Connected` the UI has handled.
+    accepted_generation: u64,
     /// A requested restart stopped a daemon and no `Connected` has reported it yet.
     daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
@@ -1095,8 +1164,11 @@ impl DaemonBridge {
 
         let task = self.rt.spawn(async move {
             let mut restart_failed = false;
+            let mut retired = None;
             if let Some(old) = retiring {
-                if shut_down_daemon(old).await {
+                let shutdown = shut_down_daemon(old).await;
+                retired = shutdown.daemon;
+                if shutdown.stopped {
                     // Survives a failed connect, so the next one still drops the dead pane ids.
                     state
                         .lock()
@@ -1131,7 +1203,7 @@ impl DaemonBridge {
             let client = Arc::new(client);
 
             // Read before the client is installed, so no pane id reaches an unidentified daemon.
-            let (identity, existing_panes) = match read_daemon_state(&client).await {
+            let (identity, daemon, existing_panes) = match read_daemon_state(&client).await {
                 Ok(read) => read,
                 Err(err) => {
                     tracing::warn!(
@@ -1152,6 +1224,14 @@ impl DaemonBridge {
                     return;
                 }
             };
+            // It outlived the wait and left since: the restart worked after all.
+            if restart_failed && retired.is_some_and(|old| !same_daemon(old, daemon, false)) {
+                restart_failed = false;
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .daemon_stopped = true;
+            }
             let daemon_build = if is_embedded {
                 DaemonBuild::Current
             } else {
@@ -1320,7 +1400,7 @@ impl DaemonBridge {
                     existing_panes,
                     embedded: is_embedded,
                     daemon_build,
-                    daemon_instance: identity.instance_id,
+                    daemon,
                     restarted,
                     connection_generation: my_generation,
                 })
@@ -1422,7 +1502,46 @@ impl DaemonBridge {
         is_connection_generation_current(&self.state, generation)
     }
 
-    fn current_client_and_generation(&self) -> Option<(Arc<DaemonClient>, u64)> {
+    /// Takes the connection announced by `Connected`, opening it to pane operations. Returns
+    /// `false` for a connection that has since been replaced.
+    pub fn accept_connection(&self, generation: u64) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != generation {
+            return false;
+        }
+        guard.accepted_generation = generation;
+        true
+    }
+
+    /// The only way to the connection for anything naming a pane id. `None` until the UI has
+    /// accepted it: before that, the ids the UI holds may belong to another daemon.
+    fn pane_connection(&self) -> Option<std::sync::MutexGuard<'_, ConnectionState>> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.accepted_generation == guard.generation).then_some(guard)
+    }
+
+    /// Whether a pane operation would be forwarded now.
+    #[must_use]
+    pub fn accepts_pane_ops(&self) -> bool {
+        self.pane_connection()
+            .is_some_and(|guard| guard.client.is_some())
+    }
+
+    /// Whether a pane event tagged with `generation` is about the panes the UI holds.
+    #[must_use]
+    pub fn is_accepted_generation(&self, generation: u64) -> bool {
+        self.pane_connection()
+            .is_some_and(|guard| guard.generation == generation)
+    }
+
+    /// The client for requests that name no pane id.
+    fn unaddressed_client(&self) -> Option<(Arc<DaemonClient>, u64)> {
         let guard = self
             .state
             .lock()
@@ -1431,14 +1550,6 @@ impl DaemonBridge {
             .client
             .clone()
             .map(|client| (client, guard.generation))
-    }
-
-    fn current_client(&self) -> Option<Arc<DaemonClient>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .client
-            .clone()
     }
 
     fn current_control_plane_connection(&self) -> Option<(Arc<DaemonClient>, u64, Arc<AtomicU64>)> {
@@ -1453,7 +1564,7 @@ impl DaemonBridge {
 
     /// Queries the daemon for all currently live panes.
     pub fn list_panes(&self) {
-        let Some((client, connection_generation)) = self.current_client_and_generation() else {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
             return;
         };
         let event_tx = self.event_tx.clone();
@@ -1482,7 +1593,7 @@ impl DaemonBridge {
 
     /// Queries the daemon for its PID and spawned shell PIDs of all currently live panes.
     pub fn list_pane_pids(&self) {
-        let Some(client) = self.current_client() else {
+        let Some((client, _)) = self.unaddressed_client() else {
             return;
         };
         let event_tx = self.event_tx.clone();
@@ -1508,7 +1619,14 @@ impl DaemonBridge {
         title: Option<String>,
         purpose: SpawnPurpose,
     ) {
-        let Some((client, connection_generation)) = self.current_client_and_generation() else {
+        let names_a_pane = matches!(
+            purpose,
+            SpawnPurpose::Split { .. } | SpawnPurpose::Restart { .. }
+        );
+        if names_a_pane && !self.accepts_pane_ops() {
+            return;
+        }
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
             return;
         };
         let initial_size = request.size;
@@ -1542,7 +1660,10 @@ impl DaemonBridge {
 
     /// Attaches the UI to `pane_id` at `size`, receiving an authoritative viewport snapshot.
     pub fn attach_pane(&self, pane_id: PaneId, size: TerminalSize) {
-        let Some(client) = self.current_client() else {
+        let Some((client, connection_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
             return;
         };
         let event_tx = self.event_tx.clone();
@@ -1550,7 +1671,10 @@ impl DaemonBridge {
             match run_rpc(client.attach_pane(pane_id, size)).await {
                 Ok(attached) => {
                     let _ = event_tx
-                        .send(DaemonUiEvent::PaneAttached(Box::new(attached)))
+                        .send(DaemonUiEvent::PaneAttached {
+                            attached: Box::new(attached),
+                            connection_generation,
+                        })
                         .await;
                 }
                 Err(err) => {
@@ -1568,11 +1692,8 @@ impl DaemonBridge {
 
     fn cancel_pending_resize(&self, pane_id: PaneId) {
         let pending_resizes = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_resizes
-            .clone();
+            .pane_connection()
+            .and_then(|guard| guard.pending_resizes.clone());
         if let Some(resizes) = pending_resizes {
             resizes.cancel_pane(pane_id);
         }
@@ -1581,7 +1702,10 @@ impl DaemonBridge {
     /// Detaches UI subscriptions from `pane_id` without closing its underlying shell process.
     pub fn detach_pane(&self, pane_id: PaneId) {
         self.cancel_pending_resize(pane_id);
-        let Some(client) = self.current_client() else {
+        let Some(client) = self
+            .pane_connection()
+            .and_then(|guard| guard.client.clone())
+        else {
             return;
         };
         self.rt.spawn(async move {
@@ -1600,11 +1724,8 @@ impl DaemonBridge {
             return false;
         }
         let input_tx = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .input_tx
-            .clone();
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone());
         let Some(tx) = input_tx else {
             return false;
         };
@@ -1626,11 +1747,8 @@ impl DaemonBridge {
     /// resizes so bursts coalesce behind a trailing-edge debounce window.
     pub fn resize_pane(&self, pane_id: PaneId, size: TerminalSize, immediate: bool) {
         let pending_resizes = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_resizes
-            .clone();
+            .pane_connection()
+            .and_then(|guard| guard.pending_resizes.clone());
         if let Some(resizes) = pending_resizes {
             resizes.record(pane_id, size, immediate);
         }
@@ -1663,11 +1781,8 @@ impl DaemonBridge {
     /// the next VSync delta without ever being dropped by an input burst.
     pub fn frame_ack(&self, pane_id: PaneId, seq: u64) {
         let pending_acks = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_acks
-            .clone();
+            .pane_connection()
+            .and_then(|guard| guard.pending_acks.clone());
         if let Some(acks) = pending_acks {
             acks.record(pane_id, seq);
         }
@@ -1676,7 +1791,10 @@ impl DaemonBridge {
     /// Closes `pane_id` through the daemon's Drain-on-Close lifecycle.
     pub fn close_pane(&self, pane_id: PaneId, force: bool) {
         self.cancel_pending_resize(pane_id);
-        let Some((client, expected_generation, _)) = self.current_control_plane_connection() else {
+        let Some((client, expected_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
             return;
         };
         let event_tx = self.event_tx.clone();
@@ -1689,7 +1807,11 @@ impl DaemonBridge {
                         return;
                     }
                     let _ = event_tx
-                        .send(DaemonUiEvent::PaneClosed { pane_id, exit_code })
+                        .send(DaemonUiEvent::PaneClosed {
+                            pane_id,
+                            exit_code,
+                            connection_generation: expected_generation,
+                        })
                         .await;
                     if is_connection_generation_current(&state, expected_generation) {
                         cp_refresh.request(ControlPlaneRefreshMask::ASKS_ONLY);
@@ -1903,10 +2025,20 @@ impl Drop for DaemonBridge {
     }
 }
 
-/// Requests shutdown and waits until the daemon is gone. Returns `false` if it may still be
-/// running. Never signals a process.
-async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
-    let retiring = run_rpc(client.daemon_info()).await.ok();
+struct Shutdown {
+    /// `false` if the daemon may still be running.
+    stopped: bool,
+    /// Who was asked to stop, when it could be read.
+    daemon: Option<DaemonStamp>,
+}
+
+/// Requests shutdown and waits until the daemon is gone. Never signals a process.
+async fn shut_down_daemon(client: Arc<DaemonClient>) -> Shutdown {
+    let retiring = identify(&client).await.ok().map(|(_, stamp)| stamp);
+    let outcome = |stopped| Shutdown {
+        stopped,
+        daemon: retiring,
+    };
     match run_rpc(client.shutdown()).await {
         Ok(()) | Err(DaemonError::Disconnected) => {}
         Err(err) => {
@@ -1914,7 +2046,7 @@ async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
                 kind = safe_daemon_error_kind(&err),
                 "daemon did not accept the shutdown request"
             );
-            return false;
+            return outcome(false);
         }
     }
     drop(client);
@@ -1926,30 +2058,47 @@ async fn shut_down_daemon(client: Arc<DaemonClient>) -> bool {
             match DaemonClient::connect_default().await {
                 Err(err) => is_no_listener_error(&err),
                 // Still listening: only another daemon's identity proves the old one left.
-                Ok(next) => match (next.daemon_info().await, retiring.as_ref()) {
-                    (Ok(identity), Some(old)) => identity != *old,
+                Ok(next) => match (identify(&next).await, retiring) {
+                    (Ok((_, now)), Some(old)) => !same_daemon(old, now, false),
                     _ => false,
                 },
             }
         })
         .await;
         if matches!(gone, Ok(true)) {
-            return true;
+            return outcome(true);
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return outcome(false);
         }
         tokio::time::sleep(DAEMON_EXIT_POLL_INTERVAL).await;
     }
 }
 
+/// Who the connected daemon is.
+async fn identify(client: &DaemonClient) -> Result<(DaemonIdentity, DaemonStamp), DaemonError> {
+    let identity = run_rpc(client.daemon_info()).await?;
+    let pid = match identity.instance_id {
+        Some(_) => None,
+        None => run_rpc(client.list_pane_pids())
+            .await
+            .ok()
+            .map(|(pid, _)| pid),
+    };
+    let stamp = DaemonStamp {
+        instance_id: identity.instance_id,
+        pid,
+    };
+    Ok((identity, stamp))
+}
+
 /// Identity and live panes of a freshly connected daemon. A failure is never an empty list.
 async fn read_daemon_state(
     client: &DaemonClient,
-) -> Result<(DaemonIdentity, Vec<PaneSummary>), DaemonError> {
-    let identity = run_rpc(client.daemon_info()).await?;
+) -> Result<(DaemonIdentity, DaemonStamp, Vec<PaneSummary>), DaemonError> {
+    let (identity, stamp) = identify(client).await?;
     let panes = run_rpc(client.list_panes()).await?;
-    Ok((identity, panes))
+    Ok((identity, stamp, panes))
 }
 
 async fn report_connection_failure(
@@ -2069,15 +2218,24 @@ fn safe_daemon_error_kind(err: &DaemonError) -> &'static str {
     }
 }
 
-/// Connection failure text for the UI. Endpoint and lock errors drop the local paths they carry.
+/// Connection failure text for the UI, never carrying a local path.
 fn connection_failure_message(err: &DaemonError) -> String {
     match err {
-        DaemonError::AlreadyRunning(_)
+        // The sanitizer drops the paths these carry.
+        DaemonError::Io(_)
+        | DaemonError::AlreadyRunning(_)
         | DaemonError::DatabaseInUse(_)
         | DaemonError::UnsafeLockFile { .. }
         | DaemonError::LockFailed { .. }
-        | DaemonError::ListenFailed { .. } => sanitize_ipc_error_message(err),
-        other => other.to_string(),
+        | DaemonError::ListenFailed { .. }
+        | DaemonError::UnsafeSocketPath { .. }
+        | DaemonError::InsecurePermissions { .. }
+        | DaemonError::InvalidEndpoint { .. } => sanitize_ipc_error_message(err),
+        DaemonError::Store(_) => "could not open the state store".to_owned(),
+        DaemonError::MissingRuntimeDir => "no runtime directory for the daemon".to_owned(),
+        DaemonError::Protocol(_) => "the daemon reply could not be read".to_owned(),
+        DaemonError::Disconnected => "the daemon closed the connection".to_owned(),
+        _ => "could not connect to the daemon".to_owned(),
     }
 }
 
@@ -2394,21 +2552,33 @@ fn map_daemon_event(
                 pane_id,
                 seq,
                 delta: Box::new(delta),
+                connection_generation,
             },
             ControlPlaneEventTrigger::None,
         ),
         DaemonEvent::KeyModeChanged { pane_id, key_mode } => (
-            DaemonUiEvent::KeyModeChanged { pane_id, key_mode },
+            DaemonUiEvent::KeyModeChanged {
+                pane_id,
+                key_mode,
+                connection_generation,
+            },
             ControlPlaneEventTrigger::None,
         ),
         DaemonEvent::PaneStatusUpdate(update) => (
-            DaemonUiEvent::PaneStatusUpdate(update),
+            DaemonUiEvent::PaneStatusUpdate {
+                update,
+                connection_generation,
+            },
             ControlPlaneEventTrigger::None,
         ),
         DaemonEvent::PaneClosed { pane_id, exit_code } => {
             pending_resizes.cancel_pane(pane_id);
             (
-                DaemonUiEvent::PaneClosed { pane_id, exit_code },
+                DaemonUiEvent::PaneClosed {
+                    pane_id,
+                    exit_code,
+                    connection_generation,
+                },
                 ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_ONLY),
             )
         }
@@ -2847,13 +3017,58 @@ mod tests {
 
     #[test]
     fn pane_ids_are_trusted_only_for_the_same_daemon_instance() {
-        assert!(same_daemon(Some(1), Some(1), false));
-        assert!(!same_daemon(Some(1), Some(2), false));
+        let id = |instance_id| DaemonStamp {
+            instance_id,
+            pid: None,
+        };
+        assert!(same_daemon(id(Some(1)), id(Some(1)), false));
+        assert!(!same_daemon(id(Some(1)), id(Some(2)), false));
         // A layout saved before instance ids, against a daemon that has one.
-        assert!(!same_daemon(None, Some(2), false));
+        assert!(!same_daemon(id(None), id(Some(2)), false));
         // Two daemons without ids: unchanged, unless this app just restarted it.
-        assert!(same_daemon(None, None, false));
-        assert!(!same_daemon(None, None, true));
+        assert!(same_daemon(id(None), id(None), false));
+        assert!(!same_daemon(id(None), id(None), true));
+        let old = |pid| DaemonStamp {
+            instance_id: None,
+            pid: Some(pid),
+        };
+        assert!(!same_daemon(old(10), old(11), false));
+        assert!(same_daemon(id(None), old(11), false));
+    }
+
+    #[test]
+    fn reused_pane_id_is_unreachable_until_the_connection_is_accepted() -> io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let (event_tx, _event_rx) = async_channel::bounded(1);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let bridge = DaemonBridge {
+            rt: rt.handle().clone(),
+            event_tx,
+            state: Arc::new(StdMutex::new(ConnectionState {
+                generation: 1,
+                input_tx: Some(input_tx),
+                ..ConnectionState::default()
+            })),
+            control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
+            redactor: None,
+        };
+        let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
+
+        assert!(bridge.accept_connection(1));
+        assert!(type_into_pane_1());
+        // A new daemon is installed and has its own pane 1; the UI still holds the old one.
+        bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation = 2;
+        assert!(!type_into_pane_1());
+        assert!(!bridge.accept_connection(1));
+        assert!(!type_into_pane_1());
+        assert!(bridge.accept_connection(2));
+        assert!(type_into_pane_1());
+        assert_eq!(std::iter::from_fn(|| input_rx.try_recv().ok()).count(), 2);
+        Ok(())
     }
 
     #[test]
@@ -3138,13 +3353,16 @@ mod tests {
         );
         let status_debug = format!(
             "{:?}",
-            DaemonUiEvent::PaneStatusUpdate(PaneStatusUpdate {
-                pane_id: PaneId(3),
-                status: PaneStatus::Working,
-                title: Some(canary_title.to_owned()),
-                cwd: Some(canary_cwd.to_owned()),
-                last_exit_code: None,
-            })
+            DaemonUiEvent::PaneStatusUpdate {
+                connection_generation: 1,
+                update: PaneStatusUpdate {
+                    pane_id: PaneId(3),
+                    status: PaneStatus::Working,
+                    title: Some(canary_title.to_owned()),
+                    cwd: Some(canary_cwd.to_owned()),
+                    last_exit_code: None,
+                }
+            }
         );
 
         assert!(!err_debug.contains(canary_err));
