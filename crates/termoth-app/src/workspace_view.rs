@@ -30,9 +30,9 @@ use termoth_ui::layout::{
     WorkspaceTree,
 };
 use termoth_ui::{
-    DEFAULT_TERMINAL_FONT_SIZE, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent,
-    TerminalViewport, TermothTheme, detect_session_badge, mono_font, pointer_tracker,
-    sanitize_hyperlink_uri, smart_session_title,
+    DEFAULT_TERMINAL_FONT_SIZE, ScrollCommand, SessionBadgeKind, TerminalCanvas,
+    TerminalCanvasEvent, TerminalViewport, TermothTheme, detect_session_badge, mono_font,
+    pointer_tracker, sanitize_hyperlink_uri, scroll_shortcut, smart_session_title,
 };
 
 use crate::chrome::about;
@@ -3697,10 +3697,11 @@ impl WorkspaceView {
                 }
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
+            TerminalCanvasEvent::Scroll(to) => self.daemon.scroll_pane(pane_id, *to),
         }
     }
 
-    fn handle_canvas_scroll(&self, pane_id: PaneId, lines: i32, cx: &App) {
+    fn handle_canvas_scroll(&self, pane_id: PaneId, lines: i32, cx: &mut Context<Self>) {
         if lines == 0 {
             return;
         }
@@ -3709,6 +3710,10 @@ impl WorkspaceView {
         };
         let viewport = entry.canvas.read(cx).viewport();
         if !viewport.alt_screen() {
+            let canvas = entry.canvas.clone();
+            canvas.update(cx, |canvas, cx| {
+                canvas.scroll_by(lines.saturating_neg(), cx)
+            });
             return;
         }
         let steps = lines.unsigned_abs().min(5) as usize;
@@ -5414,6 +5419,18 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
+    fn scroll_active_pane(&self, command: ScrollCommand, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = self
+            .workspace
+            .active_pane()
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .map(|entry| entry.canvas.clone())
+        else {
+            return false;
+        };
+        canvas.update(cx, |canvas, cx| canvas.scroll_command(command, cx))
+    }
+
     fn action_copy_active_selection(&self, cx: &mut Context<Self>) -> bool {
         let Some(canvas) = self
             .workspace
@@ -6221,6 +6238,14 @@ impl WorkspaceView {
         {
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if !in_agent_view
+            && let Some(command) = scroll_shortcut(mods, key)
+            && self.scroll_active_pane(command, cx)
+        {
+            cx.stop_propagation();
             return;
         }
 

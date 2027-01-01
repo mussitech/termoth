@@ -27,8 +27,10 @@
 pub mod badges;
 pub mod canvas;
 pub mod fonts;
+mod held_selection;
 pub mod layout;
 pub mod links;
+pub mod scroll;
 pub mod selection;
 pub mod theme;
 pub mod viewport;
@@ -54,6 +56,7 @@ pub use layout::{
     SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
 pub use links::{LinkCard, LinkTarget, ViewportLink, link_at, link_card};
+pub use scroll::{ScrollCommand, scroll_shortcut};
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SELECTION_EXTRACT_BYTES, SearchMatch,

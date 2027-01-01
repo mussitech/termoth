@@ -282,6 +282,15 @@ pub fn render_find_bar(
         })
         .child(query_box)
         .child(counter)
+        .child(
+            // The search reads the screen, not the history.
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(11.0))
+                .text_color(theme.colors.apagado)
+                .child("visible rows"),
+        )
         .child(case_btn)
         .child(icon_btn("find-bar-prev", "↑", on_prev))
         .child(icon_btn("find-bar-next", "↓", on_next))

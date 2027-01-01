@@ -1167,6 +1167,18 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         ("Focus Pane Down", format_primary_alt_shortcut("↓")),
     ];
 
+    let scroll_entries: [(&'static str, SharedString); 2] = [
+        ("Scroll One Page", "⇧PgUp  ⇧PgDn".into()),
+        (
+            "Scroll to Top or Bottom",
+            if cfg!(target_os = "macos") {
+                "⇧Home  ⇧End  ⌘↑  ⌘↓".into()
+            } else {
+                "⇧Home  ⇧End".into()
+            },
+        ),
+    ];
+
     let rows = |entries: &[(&'static str, SharedString)]| {
         entries
             .iter()
@@ -1189,5 +1201,6 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         .gap(theme.geometry.spacing_md)
         .child(settings_section(theme, "WORKSPACE", rows(&entries)))
         .child(settings_section(theme, "PANE FOCUS", rows(&nav_entries)))
+        .child(settings_section(theme, "HISTORY", rows(&scroll_entries)))
         .into_any_element()
 }

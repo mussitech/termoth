@@ -126,6 +126,16 @@ An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as 
 - **Leaving:** it goes when the pointer leaves the link or the window, on scroll, on output that moves the link, on typing or a shortcut, and when something covers it. Nothing shows while the pointer is outside the window. After typing, the modifier brings the card back under a resting pointer.
 - **Opening:** modifier click opens once, on release, only if the card of that link is on screen at the press and the release is on the same link. When output rewrote what is under the pointer, the card must have been on screen for `300ms`. A double click never opens it twice. A plain click, drag, double click and triple click select as before.
 
+### Scrolling the history
+
+The wheel, the trackpad (momentum included) and `Shift+PageUp` / `PageDown` / `Home` / `End` (on macOS also `⌘↑` `⌘↓` `⌘Home` `⌘End`) move the normal screen over its history; the alternate screen keeps its arrow keys, and plain keys always reach the program. Input returns to the bottom.
+
+- **Scroll bar:** `4px` (`6px` held), in the right padding, never over text. It shows while scrolling or under the pointer, drags and jumps on a press, and fades after `900ms`. There is none without history or with a daemon too old to scroll.
+- **Jump to bottom:** an opaque `grafite` control at the bottom right while scrolled back; it reads `New output · Jump to bottom` once output arrives below.
+- **Selection:** it stays on its text, and copies what was highlighted. It is dropped when that text can no longer be told apart. A drag past the top or bottom edge scrolls on.
+- **Command rails:** an exit code is drawn only on the command it belongs to; one that finishes while scrolled back shows none.
+- **Find:** searches the visible rows only, and the bar says so.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

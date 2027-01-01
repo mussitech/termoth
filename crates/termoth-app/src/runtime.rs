@@ -20,7 +20,7 @@ use termoth_protocol::{
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
     MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopResumeOutcome,
     MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -700,7 +700,13 @@ impl fmt::Debug for DaemonUiEvent {
 
 struct InputCommand {
     pane_id: PaneId,
-    bytes: Vec<u8>,
+    action: InputAction,
+}
+
+/// One lane for both, so that input typed after a scroll returns the pane to the bottom.
+enum InputAction {
+    Bytes(Vec<u8>),
+    Scroll(ScrollTo),
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1433,9 +1439,19 @@ impl DaemonBridge {
                     let input_task = rt.spawn(async move {
                         while let Some(cmd) = input_rx.recv().await {
                             // Never log raw input bytes (security invariant).
-                            if let Err(err) =
-                                input_client.send_input_async(cmd.pane_id, cmd.bytes).await
-                            {
+                            let sent = match cmd.action {
+                                InputAction::Bytes(bytes) => {
+                                    input_client.send_input_async(cmd.pane_id, bytes).await
+                                }
+                                // `false` is a daemon too old to scroll, whose frames carry no
+                                // position either.
+                                InputAction::Scroll(to) => {
+                                    run_rpc(input_client.scroll_pane(cmd.pane_id, to))
+                                        .await
+                                        .map(|_| ())
+                                }
+                            };
+                            if let Err(err) = sent {
                                 tracing::debug!(
                                     pane_id = %cmd.pane_id,
                                     error = %err,
@@ -1900,7 +1916,8 @@ impl DaemonBridge {
         let Some(tx) = input_tx else {
             return false;
         };
-        if tx.try_send(InputCommand { pane_id, bytes }).is_ok() {
+        let action = InputAction::Bytes(bytes);
+        if tx.try_send(InputCommand { pane_id, action }).is_ok() {
             true
         } else {
             tracing::debug!(
@@ -1908,6 +1925,19 @@ impl DaemonBridge {
                 "dropping terminal input because fast-lane queue is full or closed"
             );
             false
+        }
+    }
+
+    /// Moves the view of `pane_id` over its history without waiting for a reply.
+    pub fn scroll_pane(&self, pane_id: PaneId, to: ScrollTo) {
+        let input_tx = self
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone());
+        let action = InputAction::Scroll(to);
+        if let Some(tx) = input_tx
+            && tx.try_send(InputCommand { pane_id, action }).is_err()
+        {
+            tracing::debug!(%pane_id, "dropping a scroll because the fast-lane queue is full or closed");
         }
     }
 

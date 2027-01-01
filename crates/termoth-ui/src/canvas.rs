@@ -17,7 +17,7 @@ use gpui::{
     transparent_black,
 };
 use smallvec::smallvec;
-use termoth_protocol::{PaneId, PaneStatus, TerminalSize};
+use termoth_protocol::{PaneId, PaneStatus, ScrollTo, TerminalSize};
 use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
@@ -25,7 +25,11 @@ use termoth_vt::{
     UnderlineStyle as VtUnderlineStyle,
 };
 
+mod scrolling;
+
+use self::scrolling::Scrolling;
 use crate::fonts::{mono_font, ui_font};
+use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
 use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
@@ -149,9 +153,6 @@ fn grid_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(grid_origin(bounds), grid_size(bounds))
 }
 
-const MAX_SCROLL_LINES_PER_EVENT: i32 = 256;
-const MAX_SCROLL_LINES_F32: f32 = MAX_SCROLL_LINES_PER_EVENT as f32;
-
 fn terminal_line_height(font_size: f32) -> f32 {
     (font_size * DEFAULT_TERMINAL_LINE_HEIGHT / DEFAULT_TERMINAL_FONT_SIZE)
         .round()
@@ -171,6 +172,8 @@ pub enum TerminalCanvasEvent {
     Focused(PaneId),
     /// Signed scroll delta in terminal lines (positive = up into scrollback, negative = down).
     ScrollLines(i32),
+    /// Move this pane's view over its history.
+    Scroll(ScrollTo),
 }
 
 impl fmt::Debug for TerminalCanvasEvent {
@@ -187,6 +190,7 @@ impl fmt::Debug for TerminalCanvasEvent {
                 .finish(),
             Self::Focused(pane_id) => f.debug_tuple("Focused").field(pane_id).finish(),
             Self::ScrollLines(lines) => f.debug_tuple("ScrollLines").field(lines).finish(),
+            Self::Scroll(to) => f.debug_tuple("Scroll").field(to).finish(),
         }
     }
 }
@@ -203,10 +207,9 @@ pub struct TerminalCanvas {
     viewport: TerminalViewport,
     pane_status: PaneStatus,
     focus_handle: FocusHandle,
-    selection: Option<TerminalSelection>,
+    selection: Option<HeldSelection>,
     selection_dragging: bool,
-    drag_anchor: Option<GridPoint>,
-    drag_anchor_word_span: Option<(GridPoint, GridPoint)>,
+    scrolling: Scrolling,
     search: ViewportSearch,
     link_hover: Option<LinkHover>,
     /// The link a modified press landed on; it opens if the release lands on it too.
@@ -231,7 +234,6 @@ pub struct TerminalCanvas {
     last_reported_size: Option<TerminalSize>,
     last_bounds: Option<Bounds<Pixels>>,
     last_cell_size: Size<Pixels>,
-    scroll_pixel_remainder: f32,
     was_focused: bool,
 }
 
@@ -242,7 +244,10 @@ impl fmt::Debug for TerminalCanvas {
             .field("cols", &self.viewport.cols())
             .field("rows", &self.viewport.rows())
             .field("pane_status", &self.pane_status)
-            .field("selection", &self.selection)
+            .field(
+                "has_selection",
+                &self.selection.as_ref().is_some_and(|held| held.active),
+            )
             .field("search_matches", &self.search.matches().len())
             .field("has_hovered_link", &self.link_hover.is_some())
             .field(
@@ -302,8 +307,7 @@ impl TerminalCanvas {
             focus_handle: cx.focus_handle(),
             selection: None,
             selection_dragging: false,
-            drag_anchor: None,
-            drag_anchor_word_span: None,
+            scrolling: Scrolling::default(),
             search: ViewportSearch::new(),
             link_hover: None,
             link_press: None,
@@ -321,7 +325,6 @@ impl TerminalCanvas {
             last_reported_size: None,
             last_bounds: None,
             last_cell_size: size(px(default_cell_w), px(default_line_h)),
-            scroll_pixel_remainder: 0.0,
             was_focused: false,
         }
     }
@@ -542,9 +545,11 @@ impl TerminalCanvas {
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
+        let prev_scroll = self.viewport.scroll();
         self.viewport.apply_delta(delta)?;
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
+        self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
         cx.notify();
         Ok(())
     }
@@ -560,9 +565,11 @@ impl TerminalCanvas {
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
+        let prev_scroll = self.viewport.scroll();
         self.viewport.apply_delta_with_modes(delta, modes)?;
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
+        self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
         cx.notify();
         Ok(())
     }
@@ -624,12 +631,6 @@ impl TerminalCanvas {
         self.search.match_summary()
     }
 
-    /// Returns the active text selection, if any.
-    #[must_use]
-    pub const fn selection(&self) -> Option<TerminalSelection> {
-        self.selection
-    }
-
     /// Clears any active text selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         if self.clear_selection_state() {
@@ -638,10 +639,8 @@ impl TerminalCanvas {
     }
 
     fn clear_selection_state(&mut self) -> bool {
-        let had_selection = self.selection.take().is_some();
+        let had_selection = self.selection.take().is_some_and(|held| held.active);
         self.selection_dragging = false;
-        self.drag_anchor = None;
-        self.drag_anchor_word_span = None;
         had_selection
     }
 
@@ -649,10 +648,13 @@ impl TerminalCanvas {
     ///
     /// Returns `true` when non-empty selected text was written to the clipboard.
     pub fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some(selection) = self.selection else {
+        let Some(text) = self
+            .selection
+            .as_ref()
+            .and_then(|held| held.text(self.viewport.cols()))
+        else {
             return false;
         };
-        let text = selection.extract_text(&self.viewport);
         if text.is_empty() {
             return false;
         }
@@ -668,7 +670,7 @@ impl TerminalCanvas {
         if !bytes.is_empty() {
             self.link_hover = None;
             self.clear_selection_state();
-            cx.emit(TerminalCanvasEvent::Input(bytes));
+            self.emit_input(bytes, cx);
             cx.notify();
         }
     }
@@ -976,7 +978,7 @@ impl TerminalCanvas {
 
         if !bytes.is_empty() {
             self.clear_selection_state();
-            cx.emit(TerminalCanvasEvent::Input(bytes));
+            self.emit_input(bytes, cx);
             cx.stop_propagation();
             cx.notify();
         }
@@ -997,6 +999,11 @@ impl TerminalCanvas {
         self.dismiss_link_hover(cx);
         self.link_press = None;
         let opened = self.link_opened.take();
+
+        if self.press_scroll_bar(event.position, cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         // A modified click on a link that may be opened (never from the padding gutter) does not
         // start a selection. It opens on release, and only the link whose card is on screen, so
@@ -1026,38 +1033,104 @@ impl TerminalCanvas {
             return;
         };
 
-        match event.click_count {
+        self.press_selection(grid_pt, event.click_count, event.modifiers.shift);
+        self.scrolling.pointer = event.position;
+        cx.notify();
+    }
+
+    fn screen(&self) -> Screen<'_> {
+        let rows = self.viewport.rows();
+        Screen {
+            first: self.viewport.scroll().map_or(0, |scroll| {
+                i64::from(crate::scroll::first_row(scroll, rows))
+            }),
+            rows: self.viewport.grid_rows(),
+        }
+    }
+
+    fn press_selection(&mut self, at: GridPoint, clicks: usize, extend: bool) {
+        let screen = self.screen();
+        let next = match clicks {
             0 | 1 => {
-                if event.modifiers.shift
-                    && let Some(mut existing) = self.selection
+                let at = screen.point(at);
+                if extend
+                    && let Some(mut held) = self.selection.clone().filter(|held| held.active)
+                    && held.set(held.anchor, at, screen)
                 {
-                    existing.head = grid_pt;
-                    self.selection = Some(existing);
-                    self.selection_dragging = true;
+                    Some(held)
                 } else {
-                    self.selection = None;
-                    self.drag_anchor = Some(grid_pt);
-                    self.drag_anchor_word_span = None;
-                    self.selection_dragging = true;
+                    HeldSelection::new(at, at, SelectionMode::Normal, screen)
                 }
             }
-            2 => {
-                let word_sel = TerminalSelection::word_at(&self.viewport, grid_pt);
-                self.drag_anchor = Some(grid_pt);
-                self.drag_anchor_word_span = Some(word_sel.normalized());
-                self.selection = Some(word_sel);
-                self.selection_dragging = true;
+            clicks => {
+                let taken = if clicks == 2 {
+                    TerminalSelection::word_at(&self.viewport, at)
+                } else {
+                    TerminalSelection::line_at(&self.viewport, at.row)
+                };
+                let span = taken.normalized();
+                let mut held = HeldSelection::new(
+                    screen.point(taken.anchor),
+                    screen.point(taken.head),
+                    taken.mode,
+                    screen,
+                );
+                if let Some(held) = held.as_mut() {
+                    held.active = true;
+                    held.word = (clicks == 2).then(|| (screen.point(span.0), screen.point(span.1)));
+                }
+                held
             }
-            _ => {
-                let line_sel = TerminalSelection::line_at(&self.viewport, grid_pt.row);
-                self.drag_anchor = Some(grid_pt);
-                self.drag_anchor_word_span = None;
-                self.selection = Some(line_sel);
-                self.selection_dragging = true;
-            }
-        }
+        };
+        self.selection_dragging = next.is_some();
+        self.selection = next;
+    }
 
-        cx.notify();
+    /// Takes the selection being dragged to the cell nearest `position`. It stays as it is when
+    /// rows between were never on screen, since their text is unknown.
+    fn drag_selection(&mut self, position: Point<Pixels>) -> bool {
+        let Some(grid_pt) = self.point_to_grid(position) else {
+            return false;
+        };
+        let Some(mut held) = self.selection.take() else {
+            return false;
+        };
+        let screen = self.screen();
+        let at = screen.point(grid_pt);
+        let (anchor, head) = match held.mode {
+            SelectionMode::Normal => (held.anchor, at),
+            SelectionMode::Word => {
+                let (start, end) = TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
+                let word = held.word.unwrap_or((held.anchor, held.head));
+                if screen.point(start) >= word.0 {
+                    (word.0, screen.point(end))
+                } else {
+                    (word.1, screen.point(start))
+                }
+            }
+            SelectionMode::Line => {
+                let max_col = self.viewport.cols().saturating_sub(1);
+                let down = at.row >= held.anchor.row;
+                let cols = if down { (0, max_col) } else { (max_col, 0) };
+                (
+                    HistoryPoint {
+                        row: held.anchor.row,
+                        col: cols.0,
+                    },
+                    HistoryPoint {
+                        row: at.row,
+                        col: cols.1,
+                    },
+                )
+            }
+        };
+        let before = (held.anchor, held.head, held.active);
+        if held.set(anchor, head, screen) {
+            held.active |= anchor != head;
+        }
+        let changed = before != (held.anchor, held.head, held.active);
+        self.selection = Some(held);
+        changed
     }
 
     fn handle_mouse_move(
@@ -1075,57 +1148,8 @@ impl TerminalCanvas {
             dirty = true;
         }
 
-        if self.selection_dragging {
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.selection_dragging = false;
-            } else if let Some(grid_pt) = self.point_to_grid(event.position) {
-                if let Some(mut sel) = self.selection {
-                    match sel.mode {
-                        SelectionMode::Normal => {
-                            sel.head = grid_pt;
-                        }
-                        SelectionMode::Word => {
-                            let target_span =
-                                TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
-                            let anchor_span = self
-                                .drag_anchor_word_span
-                                .unwrap_or_else(|| sel.normalized());
-                            if target_span.0 >= anchor_span.0 {
-                                sel.anchor = anchor_span.0;
-                                sel.head = target_span.1;
-                            } else {
-                                sel.anchor = anchor_span.1;
-                                sel.head = target_span.0;
-                            }
-                        }
-                        SelectionMode::Line => {
-                            let anchor_row = self.drag_anchor.map_or(sel.anchor.row, |pt| pt.row);
-                            let max_col = self.viewport.cols().saturating_sub(1);
-                            if grid_pt.row >= anchor_row {
-                                sel.anchor = GridPoint::new(anchor_row, 0);
-                                sel.head = GridPoint::new(grid_pt.row, max_col);
-                            } else {
-                                sel.anchor = GridPoint::new(anchor_row, max_col);
-                                sel.head = GridPoint::new(grid_pt.row, 0);
-                            }
-                        }
-                    }
-                    if self.selection != Some(sel) {
-                        self.selection = Some(sel);
-                        dirty = true;
-                    }
-                } else if let Some(anchor) = self.drag_anchor
-                    && grid_pt != anchor
-                {
-                    self.selection = Some(TerminalSelection::new(
-                        anchor,
-                        grid_pt,
-                        SelectionMode::Normal,
-                    ));
-                    dirty = true;
-                }
-            }
-        }
+        dirty |= self.hover_scroll_bar(event.position);
+        dirty |= self.drag_to(event.position, event.pressed_button, cx);
 
         if dirty {
             cx.notify();
@@ -1138,7 +1162,7 @@ impl TerminalCanvas {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selection_dragging = false;
+        self.end_drag();
         if let Some(pressed) = self.link_press.take()
             && let Some(pt) = self.point_in_grid(event.position)
             && link_at(&self.viewport, pt.row, pt.col).as_ref() == Some(&pressed)
@@ -1154,39 +1178,21 @@ impl TerminalCanvas {
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => {
-                if !delta.y.is_finite() {
-                    return;
-                }
-                self.scroll_pixel_remainder = 0.0;
-                delta
-                    .y
-                    .round()
-                    .clamp(-MAX_SCROLL_LINES_F32, MAX_SCROLL_LINES_F32) as i32
-            }
+        let rows = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
             ScrollDelta::Pixels(delta) => {
-                let delta_y = delta.y.as_f32();
                 let line_h = self.last_cell_size.height.as_f32();
-                if !delta_y.is_finite() || !line_h.is_finite() || line_h < 1.0 {
+                if !line_h.is_finite() || line_h < 1.0 {
                     return;
                 }
-                let next_remainder = self.scroll_pixel_remainder + delta_y;
-                if !next_remainder.is_finite() {
-                    self.scroll_pixel_remainder = 0.0;
-                    return;
-                }
-                let whole = (next_remainder / line_h).trunc();
-                let residual = next_remainder - whole * line_h;
-                self.scroll_pixel_remainder = if residual.is_finite() { residual } else { 0.0 };
-                whole.clamp(-MAX_SCROLL_LINES_F32, MAX_SCROLL_LINES_F32) as i32
+                delta.y.as_f32() / line_h
             }
         };
 
-        let clamped = lines.clamp(-MAX_SCROLL_LINES_PER_EVENT, MAX_SCROLL_LINES_PER_EVENT);
-        if clamped != 0 {
+        let lines = self.scrolling.wheel.add(rows);
+        if lines != 0 {
             self.dismiss_link_hover(cx);
-            cx.emit(TerminalCanvasEvent::ScrollLines(clamped));
+            cx.emit(TerminalCanvasEvent::ScrollLines(lines));
             cx.stop_propagation();
         }
     }
@@ -1280,7 +1286,7 @@ impl EntityInputHandler for TerminalCanvas {
         if !text.is_empty() {
             self.link_hover = None;
             self.clear_selection_state();
-            cx.emit(TerminalCanvasEvent::Input(text.as_bytes().to_vec()));
+            self.emit_input(text.as_bytes().to_vec(), cx);
         }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1304,6 +1310,10 @@ impl EntityInputHandler for TerminalCanvas {
             self.ime_marked_text = None;
             self.ime_selected_utf16 = None;
         } else {
+            // Accents are composed at the cursor, which is at the bottom.
+            if self.viewport.scrolled_back() {
+                self.request_scroll(ScrollTo::Bottom, cx);
+            }
             let len_utf16 = bounded.encode_utf16().count();
             self.ime_marked_text = Some(bounded.to_owned());
             self.ime_selected_utf16 = Some(new_selected_range.map_or(len_utf16..len_utf16, |r| {
@@ -1368,6 +1378,7 @@ impl Render for TerminalCanvas {
             hover.tooltip = true;
         }
         let tooltip = self.link_tooltip(window, cx);
+        let jump = self.jump_to_bottom(cx);
         let previous = self.link_card.take();
         self.link_card = tooltip.as_ref().and(self.link_hover.as_ref()).map(|hover| {
             let since = previous
@@ -1376,6 +1387,7 @@ impl Render for TerminalCanvas {
             (hover.link.clone(), since)
         });
         div()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -1384,10 +1396,14 @@ impl Render for TerminalCanvas {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|canvas, _, _, _| canvas.link_press = None),
+                cx.listener(|canvas, _, _, _| {
+                    canvas.link_press = None;
+                    canvas.end_drag();
+                }),
             )
             .on_scroll(cx.listener(Self::handle_scroll))
             .child(TerminalGridElement::new(entity))
+            .when_some(jump, |root, jump| root.child(jump))
             .when_some(tooltip, |root, tooltip| root.child(tooltip))
     }
 }
@@ -1417,6 +1433,8 @@ impl TerminalGridElement {
 #[derive(Debug)]
 pub struct TerminalGridPrepaintState {
     hitbox: Hitbox,
+    /// The scroll bar's strip, when there is history to scroll.
+    bar_hitbox: Option<Hitbox>,
     cell_size: Size<Pixels>,
     font_size: Pixels,
     theme: TermothTheme,
@@ -1496,6 +1514,7 @@ impl Element for TerminalGridElement {
             .try_global::<TermothTheme>()
             .cloned()
             .unwrap_or_else(TermothTheme::dark);
+        let bar_hitbox = scrolling::bar_hitbox(&self.canvas, bounds, window, cx);
 
         let font_size_f32 = self.canvas.read(cx).font_size;
         let font_size = px(font_size_f32);
@@ -1512,6 +1531,7 @@ impl Element for TerminalGridElement {
 
         TerminalGridPrepaintState {
             hitbox,
+            bar_hitbox,
             cell_size: size(cell_width, line_height),
             font_size,
             theme,
@@ -1626,7 +1646,12 @@ impl Element for TerminalGridElement {
                 if !viewport.alt_screen() {
                     paint_command_block_rails(
                         viewport.command_blocks(),
-                        canvas.pane_status,
+                        // Scrolled back, the last block on screen is not the running one.
+                        if viewport.scrolled_back() {
+                            PaneStatus::Idle
+                        } else {
+                            canvas.pane_status
+                        },
                         metrics,
                         theme,
                         window,
@@ -1640,11 +1665,9 @@ impl Element for TerminalGridElement {
                 paint_search_highlights(&canvas.search, viewport.rows(), metrics, theme, window);
 
                 // 6. Active selection highlight (#4a7a40 soft tint).
-                if let Some(selection) = canvas.selection {
+                if let Some(held) = &canvas.selection {
                     paint_selection_highlight(
-                        selection,
-                        viewport.cols(),
-                        viewport.rows(),
+                        held.highlight(canvas.screen(), viewport.cols()),
                         metrics,
                         theme,
                         window,
@@ -1692,7 +1715,7 @@ impl Element for TerminalGridElement {
                 let ime_plan = canvas
                     .ime_marked_text
                     .as_deref()
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.is_empty() && viewport.cursor().in_viewport)
                     .and_then(|marked| {
                         build_ime_preedit_plan(marked, viewport.cursor(), metrics, theme, window)
                     });
@@ -1747,6 +1770,8 @@ impl Element for TerminalGridElement {
                 );
             }
         });
+
+        scrolling::paint_scroll_bar(&self.canvas, bounds, prepaint, over_canvas, window, cx);
 
         if !painted_image_ids.is_empty() {
             self.canvas.update(cx, |canvas, _cx| {
@@ -2111,37 +2136,16 @@ fn paint_search_highlights(
 }
 
 fn paint_selection_highlight(
-    selection: TerminalSelection,
-    cols: u16,
-    rows: u16,
+    spans: impl Iterator<Item = (u16, u16, u16)>,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
 ) {
-    if cols == 0 || rows == 0 {
-        return;
-    }
-    let max_col = cols.saturating_sub(1);
-    let max_row = rows.saturating_sub(1);
-    let (start, end) = selection.normalized();
-    let start_row = start.row.min(max_row);
-    let end_row = end.row.min(max_row);
     let tint = theme.colors.dobra.alpha(0.38);
     let cell_w_f = metrics.cell_w.as_f32();
     let line_h_f = metrics.line_h.as_f32();
 
-    for row in start_row..=end_row {
-        let (col_lo, col_hi) = if selection.mode == SelectionMode::Line {
-            (0, max_col)
-        } else if start_row == end_row {
-            (start.col.min(max_col), end.col.min(max_col))
-        } else if row == start_row {
-            (start.col.min(max_col), max_col)
-        } else if row == end_row {
-            (0, end.col.min(max_col))
-        } else {
-            (0, max_col)
-        };
+    for (row, col_lo, col_hi) in spans {
         let span_cols = col_hi.saturating_sub(col_lo).saturating_add(1);
         let rect = Bounds::new(
             point(
