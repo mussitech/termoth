@@ -714,7 +714,9 @@ fn parse_ui_state(raw: &[u8]) -> Result<PersistedUiState, StatePersistError> {
 
 /// [`read_state_file`], tried again a few times when another window replaced the file mid-read.
 /// `None` means there is no file.
-fn read_state_file_if_present(path: &Path) -> Result<Option<Vec<u8>>, StatePersistError> {
+pub(crate) fn read_state_file_if_present(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, StatePersistError> {
     let mut result = read_state_file(path);
     for _ in 1..CHANGED_READ_ATTEMPTS {
         if !matches!(result, Err(StatePersistError::ChangedDuringRead { .. })) {
@@ -771,7 +773,7 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
 }
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
-fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;
@@ -815,6 +817,18 @@ fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistErr
     }
 
     Ok(())
+}
+
+/// Makes `dir` the owner's only, as the folder of the layout file.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StatePersistError> {
+    platform_fs::ensure_owner_only_dir(dir)
+}
+
+/// Opens, creating it, a file that is only ever locked. On Unix nobody can open it to read it,
+/// so a program that may only read the disk cannot lock it either.
+pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, StatePersistError> {
+    platform_fs::reject_unsafe_target_before_write(path)?;
+    platform_fs::open_write_only(path)
 }
 
 /// The saved "Check for updates" switch.
@@ -1231,6 +1245,7 @@ mod platform_fs {
 
     const DIR_MODE_OWNER_ONLY: u32 = 0o700;
     const FILE_MODE_OWNER_ONLY: u32 = 0o600;
+    const LOCK_FILE_MODE: u32 = 0o200;
     const MODE_BITS_MASK: u32 = 0o7777;
     const DIR_DISALLOWED_BITS: u32 = 0o7077;
     const FILE_DISALLOWED_BITS: u32 = 0o7177;
@@ -1475,6 +1490,29 @@ mod platform_fs {
         Ok(())
     }
 
+    pub(super) fn open_write_only(path: &Path) -> Result<File, StatePersistError> {
+        let failed = |source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(LOCK_FILE_MODE)
+            .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK)
+            .open(path)
+            .map_err(failed)?;
+        let meta = file.metadata().map_err(failed)?;
+        reject_unsafe_file_meta(path, &meta, termoth_daemon::current_effective_uid(), false)?;
+        // One that was there before may be readable.
+        if meta.permissions().mode() & MODE_BITS_MASK != LOCK_FILE_MODE {
+            file.set_permissions(Permissions::from_mode(LOCK_FILE_MODE))
+                .map_err(failed)?;
+        }
+        Ok(file)
+    }
+
     pub(super) fn open_new_owner_only_file(path: &Path) -> io::Result<File> {
         OpenOptions::new()
             .write(true)
@@ -1629,6 +1667,18 @@ mod platform_fs {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn open_write_only(path: &Path) -> Result<File, StatePersistError> {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|source| StatePersistError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
     }
 
     pub(super) fn open_new_owner_only_file(path: &Path) -> io::Result<File> {

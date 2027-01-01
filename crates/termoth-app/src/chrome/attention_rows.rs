@@ -30,6 +30,8 @@ pub enum AttentionCommand {
 #[derive(Debug, Clone)]
 pub struct AttentionModel {
     pub notify: bool,
+    /// The choice holds in this window but could not be saved.
+    pub unsaved: bool,
     /// `None` until the system was asked.
     pub permission: Option<Permission>,
     pub focus: Option<AttentionControl>,
@@ -63,7 +65,7 @@ pub(crate) fn notify_row(
     model: &AttentionModel,
     on_command: &UiCallback<AttentionCommand>,
 ) -> Div {
-    let problem = match model.permission.filter(|_| model.notify) {
+    let refused = match model.permission.filter(|_| model.notify) {
         Some(Permission::Refused) => Some(
             "macOS refuses notifications from Termoth. Allow them in System Settings, \
              Notifications.",
@@ -72,6 +74,11 @@ pub(crate) fn notify_row(
             Some("Not available in this copy of Termoth, which is not an app bundle.")
         }
         Some(Permission::Allowed) | None => None,
+    };
+    let problem = if model.unsaved {
+        Some("Could not save the choice. It holds in this window only.")
+    } else {
+        refused
     };
     let track = segmented_track(theme, model.focus == Some(AttentionControl::Notify))
         .child(choice(

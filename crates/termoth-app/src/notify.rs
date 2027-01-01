@@ -4,6 +4,7 @@
 //! workspace and nothing else: never a command, a question, a path or any terminal text.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gpui::{SharedString, SystemNotification};
 use serde::{Deserialize, Serialize};
@@ -17,16 +18,23 @@ const OWN_PER_WINDOW: usize = 3;
 const RATE_WINDOW_MS: u64 = 60_000;
 /// After a new connection, a wait known from before has this long to show up again: what the
 /// agents say and which process is an agent arrive after the list of asks.
-const REJOIN_MS: u64 = 10_000;
+const REJOIN: Duration = Duration::from_secs(10);
 /// A wait that an approval covered is looked at this long after the approval ends, as the
 /// agent's report of it is read again only every few seconds.
-const UNCOVERED_MS: u64 = 5_000;
+const UNCOVERED: Duration = Duration::from_secs(5);
 /// How often a wait held back by the limit is tried again.
-const RETRY_MS: u64 = 1_000;
+const RETRY: Duration = Duration::from_secs(1);
 /// Characters of a workspace name a notification shows.
 const MAX_BODY_CHARS: usize = 60;
 
-const TAG_SUMMARY: &str = "termoth.more";
+/// The moment of a decision.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    /// For the deadlines of one window.
+    pub at: Instant,
+    /// For the ledger, which the windows share: Unix milliseconds.
+    pub unix_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaitKey {
@@ -79,7 +87,7 @@ pub enum Notice {
 }
 
 /// When notifications were sent, by any window, for the limit of each minute.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     own: Vec<u64>,
     shared: Option<u64>,
@@ -124,7 +132,7 @@ enum Posted {
     /// Seen in front, or told by another window: never told here.
     Seen,
     /// To be told from this time on.
-    Pending(u64),
+    Pending(Instant),
     /// An approval in its terminal says more.
     Covered,
     Own,
@@ -143,21 +151,22 @@ struct Known {
 type Identity = (u64, WaitKey);
 
 /// The waits that go on, so that none is told twice. One that ends is forgotten, so the next in
-/// the same terminal is a new one. Times are wall clock milliseconds.
+/// the same terminal is a new one.
 #[derive(Debug, Default)]
 pub struct Notifier {
     known: HashMap<Identity, Known>,
     connection: Option<u64>,
-    rejoin_until: u64,
-    /// When the shared notification on screen was sent.
-    summary: Option<u64>,
+    /// `None` until a connection is known.
+    rejoin_until: Option<Instant>,
+    /// The daemon run of the shared notification on screen, and when it was sent.
+    summary: Option<(u64, Instant)>,
 }
 
 impl Notifier {
     /// Takes every wait of now, from a connection that has listed its asks.
     pub fn update(
         &mut self,
-        now: u64,
+        now: Now,
         run: u64,
         connection: u64,
         waits: &[Wait],
@@ -166,13 +175,13 @@ impl Notifier {
         let mut notices = Vec::new();
         if self.connection != Some(connection) {
             self.connection = Some(connection);
-            self.rejoin_until = now + REJOIN_MS;
+            self.rejoin_until = Some(now.at + REJOIN);
             for known in self.known.values_mut() {
                 known.carried = true;
             }
         }
         let present: HashSet<WaitKey> = waits.iter().map(|wait| wait.key).collect();
-        let rejoining = now < self.rejoin_until;
+        let rejoining = self.rejoin_until.is_some_and(|until| now.at < until);
         self.known.retain(|&(of, key), known| {
             let stays = of == run && (present.contains(&key) || (known.carried && rejoining));
             if !stays {
@@ -180,6 +189,10 @@ impl Notifier {
             }
             stays
         });
+        // The shared one of a daemon run that is over.
+        if self.summary.is_some_and(|(of, _)| of != run) {
+            self.end_summary(judge, &mut notices);
+        }
         // An approval says more than the wait it causes in its own terminal.
         let approving: HashSet<PaneId> = waits
             .iter()
@@ -190,7 +203,7 @@ impl Notifier {
             let identity = (run, wait.key);
             let mut known = self.known.remove(&identity).unwrap_or(Known {
                 pane: wait.pane,
-                posted: Posted::Pending(now),
+                posted: Posted::Pending(now.at),
                 carried: false,
             });
             known.carried = false;
@@ -202,7 +215,7 @@ impl Notifier {
                 }
             } else {
                 if known.posted == Posted::Covered {
-                    known.posted = Posted::Pending(now + UNCOVERED_MS);
+                    known.posted = Posted::Pending(now.at + UNCOVERED);
                 }
                 if let Posted::Pending(from) = known.posted {
                     known.posted = self.tell(now, from, run, wait, judge, &mut notices);
@@ -210,56 +223,63 @@ impl Notifier {
             }
             self.known.insert(identity, known);
         }
-        if self.summary.is_some() && !self.known.values().any(|k| k.posted == Posted::Joined) {
-            self.summary = None;
-            judge.release(TAG_SUMMARY);
-            notices.push(Notice::Dismiss(TAG_SUMMARY.into()));
+        if !self.known.values().any(|k| k.posted == Posted::Joined) {
+            self.end_summary(judge, &mut notices);
         }
         notices
+    }
+
+    /// Takes back the shared notification, if this window sent one.
+    fn end_summary(&mut self, judge: &mut impl Judge, notices: &mut Vec<Notice>) {
+        if let Some((run, _)) = self.summary.take() {
+            let tag = summary_tag(run);
+            judge.release(&tag);
+            notices.push(Notice::Dismiss(tag));
+        }
     }
 
     /// What becomes of a wait to be told from `from` on.
     fn tell(
         &mut self,
-        now: u64,
-        from: u64,
+        now: Now,
+        from: Instant,
         run: u64,
         wait: &Wait,
         judge: &mut impl Judge,
         notices: &mut Vec<Notice>,
     ) -> Posted {
         // Not asked before its time: asking reads files, and this runs for each daemon event.
-        if now < from {
+        if now.at < from {
             return Posted::Pending(from);
         }
-        if !judge.may_send() {
-            return Posted::Seen;
-        }
+        // Claimed also when only seen, so that a window that learns of it later keeps quiet.
         let tag = tag(run, wait.key, wait.pane);
-        if !judge.claim(&tag) {
+        let claimed = judge.claim(&tag);
+        if !judge.may_send() || !claimed {
             return Posted::Seen;
         }
-        if judge.ledger().take_own(now) {
+        if judge.ledger().take_own(now.unix_ms) {
             notices.push(Notice::Show(one(tag, wait)));
             return Posted::Own;
         }
         // Those that go over the limit together share the one sent for them.
-        if self.summary == Some(now) {
+        if self.summary.is_some_and(|(_, sent)| sent == now.at) {
             return Posted::Joined;
         }
-        if judge.claim(TAG_SUMMARY) {
-            if judge.ledger().take_shared(now) {
-                self.summary = Some(now);
-                notices.push(Notice::Show(summary()));
+        let more = summary_tag(run);
+        if judge.claim(&more) {
+            if judge.ledger().take_shared(now.unix_ms) {
+                self.summary = Some((run, now.at));
+                notices.push(Notice::Show(summary(more)));
                 return Posted::Joined;
             }
             if self.summary.is_none() {
-                judge.release(TAG_SUMMARY);
+                judge.release(&more);
             }
         }
         // Told when the minute has passed, if it still waits.
         judge.release(&tag);
-        Posted::Pending(now + RETRY_MS)
+        Posted::Pending(now.at + RETRY)
     }
 
     /// Forgets everything and takes back what is shown.
@@ -268,29 +288,27 @@ impl Notifier {
         for (identity, known) in self.known.drain() {
             withdraw(identity, &known, judge, &mut notices);
         }
-        if self.summary.take().is_some() {
-            judge.release(TAG_SUMMARY);
-            notices.push(Notice::Dismiss(TAG_SUMMARY.into()));
-        }
+        self.end_summary(judge, &mut notices);
         notices
     }
 }
 
-/// Only the window that told a wait takes it back.
+/// Lets go of the wait. Only the window that told it takes it back.
 fn withdraw(
     (run, key): Identity,
     known: &Known,
     judge: &mut impl Judge,
     notices: &mut Vec<Notice>,
 ) {
-    if !matches!(known.posted, Posted::Own | Posted::Joined) {
-        return;
-    }
     let tag = tag(run, key, known.pane);
     judge.release(&tag);
     if known.posted == Posted::Own {
         notices.push(Notice::Dismiss(tag));
     }
+}
+
+fn summary_tag(run: u64) -> SharedString {
+    format!("termoth.more.{run}").into()
 }
 
 fn tag(run: u64, key: WaitKey, pane: Option<PaneId>) -> SharedString {
@@ -305,7 +323,7 @@ fn tag(run: u64, key: WaitKey, pane: Option<PaneId>) -> SharedString {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clicked {
     /// The shared one.
-    More,
+    More { run: u64 },
     Wait {
         run: u64,
         pane: Option<PaneId>,
@@ -316,10 +334,10 @@ pub enum Clicked {
 /// `None` for a tag this version did not write.
 #[must_use]
 pub fn clicked(tag: &str) -> Option<Clicked> {
-    if tag == TAG_SUMMARY {
-        return Some(Clicked::More);
-    }
     let parts: Vec<&str> = tag.split('.').collect();
+    if let ["termoth", "more", run] = parts.as_slice() {
+        return run.parse().ok().map(|run| Clicked::More { run });
+    }
     let (run, pane, approval) = match parts.as_slice() {
         ["termoth", "approval", run, _, pane] => (run, pane, true),
         ["termoth", "wait", run, pane] => (run, pane, false),
@@ -359,9 +377,9 @@ fn one(tag: SharedString, wait: &Wait) -> SystemNotification {
     notification(tag, title.into(), body.into())
 }
 
-fn summary() -> SystemNotification {
+fn summary(tag: SharedString) -> SystemNotification {
     notification(
-        TAG_SUMMARY.into(),
+        tag,
         "More agents need you".into(),
         "Open Termoth to see them.".into(),
     )
@@ -402,6 +420,13 @@ mod tests {
         }
     }
 
+    fn at(start: Instant, ms: u64) -> Now {
+        Now {
+            at: start + Duration::from_millis(ms),
+            unix_ms: ms,
+        }
+    }
+
     fn answering(panes: &[u64]) -> Vec<Wait> {
         let panes: Vec<PaneId> = panes.iter().copied().map(PaneId).collect();
         waits(&[], &panes, |_| (None, "api".to_owned()))
@@ -420,21 +445,34 @@ mod tests {
     #[test]
     fn a_reconnect_neither_loses_nor_repeats_an_open_wait() {
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
+        let start = Instant::now();
         let open = answering(&[1]);
-        assert_eq!(shown(&notifier.update(0, 7, 1, &open, &mut judge)).len(), 1);
+        assert_eq!(
+            shown(&notifier.update(at(start, 0), 7, 1, &open, &mut judge)).len(),
+            1
+        );
         // The new connection lists its asks before it knows of the report.
-        assert!(notifier.update(100_000, 7, 2, &[], &mut judge).is_empty());
-        assert!(notifier.update(102_000, 7, 2, &open, &mut judge).is_empty());
+        assert!(
+            notifier
+                .update(at(start, 100_000), 7, 2, &[], &mut judge)
+                .is_empty()
+        );
+        assert!(
+            notifier
+                .update(at(start, 102_000), 7, 2, &open, &mut judge)
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_second_wait_in_a_terminal_is_told_at_once() {
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
+        let start = Instant::now();
         let open = answering(&[1]);
-        notifier.update(0, 7, 1, &open, &mut judge);
-        notifier.update(1_000, 7, 1, &[], &mut judge);
+        notifier.update(at(start, 0), 7, 1, &open, &mut judge);
+        notifier.update(at(start, 1_000), 7, 1, &[], &mut judge);
         assert_eq!(
-            shown(&notifier.update(2_000, 7, 1, &open, &mut judge)).len(),
+            shown(&notifier.update(at(start, 2_000), 7, 1, &open, &mut judge)).len(),
             1
         );
     }
@@ -442,13 +480,14 @@ mod tests {
     #[test]
     fn the_limit_covers_the_shared_one_and_a_later_wait_is_still_told() {
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
+        let start = Instant::now();
         let first = answering(&[1, 2, 3, 4, 5]);
-        let sent = notifier.update(0, 7, 1, &first, &mut judge);
+        let sent = notifier.update(at(start, 0), 7, 1, &first, &mut judge);
         assert_eq!(shown(&sent).len(), 4);
-        notifier.update(1_000, 7, 1, &[], &mut judge);
+        notifier.update(at(start, 1_000), 7, 1, &[], &mut judge);
         let later = answering(&[6, 7, 8, 9]);
-        assert!(shown(&notifier.update(2_000, 7, 1, &later, &mut judge)).is_empty());
-        let sent = notifier.update(61_000, 7, 1, &later, &mut judge);
+        assert!(shown(&notifier.update(at(start, 2_000), 7, 1, &later, &mut judge)).is_empty());
+        let sent = notifier.update(at(start, 61_000), 7, 1, &later, &mut judge);
         assert_eq!(shown(&sent).len(), 4);
     }
 
@@ -468,7 +507,8 @@ mod tests {
             created_at_ms: 1,
         };
         let waits = waits(&[ask], &[PaneId(4)], |_| (None, "api".to_owned()));
-        let notices = Notifier::default().update(0, 7, 1, &waits, &mut Alone::default());
+        let notices =
+            Notifier::default().update(at(Instant::now(), 0), 7, 1, &waits, &mut Alone::default());
         assert_eq!(notices.len(), 2);
         for notice in notices {
             let text = format!("{notice:?}");

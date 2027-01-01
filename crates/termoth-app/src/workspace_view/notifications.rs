@@ -2,7 +2,7 @@
 //! [`crate::chrome::attention_rows`].
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
 use termoth_protocol::PaneId;
@@ -13,11 +13,14 @@ use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, Attentio
 use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::control_plane_state::SettingsSection;
-use crate::notify::{Clicked, Notice, Notifier, clicked, waits};
+use crate::notify::{Clicked, Notice, Notifier, Now, clicked, waits};
 use crate::notify_windows::SharedWindows;
 use crate::reduced_motion::MotionChoice;
 use crate::state_persist::default_ui_state_path;
 use crate::system::{Permission, ask_notification_permission};
+
+/// How long a click waits for the daemon to say what waits.
+const CLICK_KEPT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(super) struct Notifications {
@@ -28,8 +31,8 @@ pub(super) struct Notifications {
     /// The window a click comes to, once it is drawn.
     window: Option<AnyWindowHandle>,
     listening: bool,
-    /// A click that came before the daemon had said what waits.
-    clicked: Option<String>,
+    /// A click that came before the daemon had said what waits, and when.
+    clicked: Option<(String, Instant)>,
     permission: Option<Permission>,
     focus: Option<AttentionControl>,
     row: ScrollHandle,
@@ -67,6 +70,7 @@ impl Notifications {
     pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
         AttentionModel {
             notify: self.on,
+            unsaved: self.windows.unsaved(),
             permission: self.permission,
             focus: self.focus,
             notify_row: self.row.clone(),
@@ -124,7 +128,9 @@ impl WorkspaceView {
     fn open_notification(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
         cx.activate(true);
         window.activate_window();
-        self.notifications.clicked = Some(tag);
+        // The system may have opened it with `Enter` or `Space`, still held.
+        self.enter_repeat_guard.arm_opening(Instant::now());
+        self.notifications.clicked = Some((tag, Instant::now()));
         self.open_clicked_notification(window, cx);
     }
 
@@ -144,12 +150,15 @@ impl WorkspaceView {
             .notifications
             .clicked
             .take()
-            .and_then(|tag| clicked(&tag))
+            .filter(|(_, at)| at.elapsed() < CLICK_KEPT)
+            .and_then(|(tag, _)| clicked(&tag))
         else {
             return;
         };
         let (pane, list) = match target {
-            Clicked::Wait { run, .. } if run != self.daemon_run() => return,
+            Clicked::More { run } | Clicked::Wait { run, .. } if run != self.daemon_run() => {
+                return;
+            }
             Clicked::Wait {
                 pane: Some(pane), ..
             } if self.workspace.contains_pane(pane) => (Some(pane), false),
@@ -159,7 +168,7 @@ impl WorkspaceView {
                 ..
             } => (None, true),
             Clicked::Wait { .. } => return,
-            Clicked::More => (
+            Clicked::More { .. } => (
                 None,
                 !self
                     .panes
@@ -177,7 +186,7 @@ impl WorkspaceView {
             None if list => self.open_asks_hub(window, cx),
             None => self.go_to_next_waiting(None, JumpTrigger::Enter, window, cx),
         }
-        // The system may have opened it with `Enter` or `Space`, still held.
+        // Again, as the jump counts only `Enter`.
         self.enter_repeat_guard.arm_opening(Instant::now());
         cx.notify();
     }
@@ -223,7 +232,10 @@ impl WorkspaceView {
         });
         let run = self.daemon_run();
         let notices = self.notifications.notifier.update(
-            unix_now_ms(),
+            Now {
+                at: Instant::now(),
+                unix_ms: unix_now_ms(),
+            },
             run,
             connection,
             &waits,
@@ -264,11 +276,13 @@ impl WorkspaceView {
 
     fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
-        if on == self.notifications.on {
+        // Choosing again what could not be saved tries again.
+        if on == self.notifications.on && !self.notifications.windows.unsaved() {
             return;
         }
         self.notifications.windows.choose(on);
         self.refresh_notification_choice(cx);
+        cx.notify();
         if on {
             self.ask_to_notify(cx);
             self.sync_notifications(cx);
