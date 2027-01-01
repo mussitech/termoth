@@ -15,9 +15,10 @@ use termoth_vt_sys::{
     GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME, GHOSTTY_CELL_DATA_CODEPOINT,
     GHOSTTY_CELL_DATA_CONTENT_TAG, GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_WIDE_SPACER_HEAD,
     GHOSTTY_CELL_WIDE_SPACER_TAIL, GHOSTTY_CELL_WIDE_WIDE, GHOSTTY_POINT_TAG_SCREEN,
-    GHOSTTY_ROW_DATA_WRAP, GHOSTTY_SUCCESS, GhosttyCell, GhosttyCellContentTag, GhosttyCellWide,
-    GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyRow,
-    ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_row, ghostty_row_get,
+    GHOSTTY_ROW_DATA_WRAP, GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_ROWS,
+    GhosttyCell, GhosttyCellContentTag, GhosttyCellWide, GhosttyGridRef, GhosttyPoint,
+    GhosttyPointCoordinate, GhosttyPointValue, GhosttyRow, GhosttyTerminalData, ghostty_cell_get,
+    ghostty_grid_ref_cell, ghostty_grid_ref_row, ghostty_row_get, ghostty_terminal_get,
     ghostty_terminal_grid_ref,
 };
 
@@ -31,6 +32,9 @@ const SLICE_CELLS: u32 = 16 * 1024;
 /// shortcut: a match across a cut of a line longer than this is missed, until the matcher keeps
 /// its state from one slice to the next.
 const LINE_SLICES: u32 = 3;
+/// Slices one request spends on rows that arrive while it reads, and on starting over. Output
+/// that never stops is answered then, as not complete.
+const MAX_EXTRA_SLICES: u32 = 256;
 
 /// A match, on rows numbered from where the search began.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,7 @@ struct Anchor {
 /// What the terminal holds now, in rows counted from the oldest retained one.
 struct View {
     cols: u16,
+    rows: u16,
     total: u32,
     /// First row that is not settled history: the screen, and the line that runs into it.
     settled: u32,
@@ -75,8 +80,8 @@ pub(crate) struct Search {
     /// History rows `lo..hi` are read.
     lo: u64,
     hi: u64,
-    /// Where the rows that arrived while reading end, once all older ones are read.
-    catch_up: Option<u64>,
+    /// Spent of [`MAX_EXTRA_SLICES`] by this request.
+    extra_slices: u32,
     hits: VecDeque<Hit>,
     /// Row of the newest match left out by [`MAX_FIND_MATCHES`]: older history is not read while
     /// it is retained.
@@ -84,11 +89,17 @@ pub(crate) struct Search {
     selected: Option<(u64, u16)>,
 }
 
+/// Lower case, with the Greek final sigma as the other sigma.
+fn lower(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase()
+        .map(|ch| if ch == '\u{3c2}' { '\u{3c3}' } else { ch })
+}
+
 fn fold(text: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         text.to_owned()
     } else {
-        text.chars().flat_map(char::to_lowercase).collect()
+        text.chars().flat_map(lower).collect()
     }
 }
 
@@ -103,7 +114,7 @@ impl GhosttyPane {
         let needle = fold(query, case_sensitive);
         match &mut self.search {
             Some(search) if search.needle == needle && search.case_sensitive == case_sensitive => {
-                search.catch_up = None;
+                search.extra_slices = 0;
             }
             _ => self.search = Some(Search::new(needle, case_sensitive)),
         }
@@ -134,6 +145,18 @@ impl GhosttyPane {
         self.search = None;
     }
 
+    /// The columns or rows the terminal has now. A program changes the columns by itself (modes 40
+    /// and 3), so the size last asked for is not it.
+    fn terminal_size(&self, data: GhosttyTerminalData) -> Result<u16, VtError> {
+        let mut size: u16 = 0;
+        // SAFETY: the terminal is live, and `COLS` and `ROWS` write a `u16`.
+        let res =
+            unsafe { ghostty_terminal_get(self.raw_terminal(), data, (&raw mut size).cast()) };
+        check_result(res, "terminal_get(COLS/ROWS)")?;
+        Ok(size)
+    }
+
+    /// `None` when the screen has no such cell.
     fn grid_ref(&self, col: u16, row: u32) -> Option<GhosttyGridRef> {
         let point = GhosttyPoint {
             tag: GHOSTTY_POINT_TAG_SCREEN,
@@ -185,18 +208,18 @@ impl GhosttyPane {
         codepoints: &mut Vec<u32>,
         mut each: impl FnMut(u16, u16, char),
     ) -> Result<(), VtError> {
-        // One lookup for the row: each one walks the history's pages.
-        let Some(mut at) = self.grid_ref(0, row) else {
-            return Ok(());
-        };
         for col in 0..cols {
-            at.x = col;
+            // A lookup for each cell, although it walks the history's pages: a page may be narrower
+            // than the terminal, only the lookup checks that, and a reference is read-only.
+            let Some(at) = self.grid_ref(col, row) else {
+                break;
+            };
             let mut cell: GhosttyCell = 0;
             let mut wide: GhosttyCellWide = 0;
             let mut tag: GhosttyCellContentTag = 0;
             let mut codepoint: u32 = 0;
-            // SAFETY: `at` is a cell of this row, as every page is `cols` wide and `col < cols`;
-            // the terminal is not updated while it is used, and the outputs match the data.
+            // SAFETY: `at` comes from a lookup, the terminal is not updated while it is used, and
+            // the outputs match the data.
             unsafe {
                 check_result(
                     ghostty_grid_ref_cell(&raw const at, &raw mut cell),
@@ -247,7 +270,7 @@ impl Search {
             base: 0,
             lo: 0,
             hi: 0,
-            catch_up: None,
+            extra_slices: 0,
             hits: VecDeque::new(),
             dropped: None,
             selected: None,
@@ -256,18 +279,20 @@ impl Search {
 
     /// Puts the numbers right after output, discarded history or a new layout, which starts over.
     fn sync(&mut self, pane: &GhosttyPane) -> Result<View, VtError> {
-        let size = pane.grid_size();
+        let cols = pane.terminal_size(GHOSTTY_TERMINAL_DATA_COLS)?;
+        let rows = pane.terminal_size(GHOSTTY_TERMINAL_DATA_ROWS)?;
         let total = pane.scroll_position()?.total_rows;
         let shape = Shape {
             layout: pane.layout,
-            cols: size.cols,
-            rows: size.rows,
+            cols,
+            rows,
             alt: pane.alt_screen_active()?,
         };
-        let slice = (SLICE_CELLS / u32::from(size.cols.max(1))).max(1);
-        let history = total.saturating_sub(u32::from(size.rows));
+        let slice = (SLICE_CELLS / u32::from(cols.max(1))).max(1);
+        let history = total.saturating_sub(u32::from(rows));
         let view = View {
-            cols: size.cols,
+            cols,
+            rows,
             total,
             settled: pane.line_start(history, slice * LINE_SLICES)?,
             slice,
@@ -297,7 +322,7 @@ impl Search {
                 self.base = 0;
                 self.lo = u64::from(view.settled);
                 self.hi = self.lo;
-                self.catch_up = None;
+                self.extra_slices = self.extra_slices.saturating_add(1);
                 self.hits.clear();
                 self.dropped = None;
                 self.selected = None;
@@ -317,6 +342,9 @@ impl Search {
 
     fn step(&mut self, pane: &GhosttyPane) -> Result<bool, VtError> {
         let view = self.sync(pane)?;
+        if self.extra_slices >= MAX_EXTRA_SLICES {
+            return Ok(true);
+        }
         // Both fit: every number here is at most `base + settled`.
         let row_of = |number: u64, base: u64| u32::try_from(number - base).unwrap_or(u32::MAX);
         if self.lo > self.base && self.dropped.is_none() {
@@ -328,19 +356,13 @@ impl Search {
             }
             self.lo = self.base + u64::from(start);
         } else {
-            let target = *self
-                .catch_up
-                .get_or_insert(self.base + u64::from(view.settled));
-            if self.hi >= target {
-                return Ok(true);
-            }
             let from = row_of(self.hi, self.base);
-            let to = row_of(target, self.base)
-                .min(from.saturating_add(view.slice))
-                .min(view.settled);
-            if to <= from {
+            // What is left fits in the last step, which reads it with the screen.
+            if view.settled.saturating_sub(from) <= view.slice {
                 return Ok(true);
             }
+            self.extra_slices += 1;
+            let to = from.saturating_add(view.slice);
             let whole = pane.line_start(to, view.slice * LINE_SLICES)?;
             let end = if whole > from { whole } else { to };
             let found = self.scan(pane, &view, from..end)?;
@@ -370,7 +392,7 @@ impl Search {
                 if self.case_sensitive {
                     push(ch);
                 } else {
-                    ch.to_lowercase().for_each(push);
+                    lower(ch).for_each(push);
                 }
             })?;
             if row + 1 < rows.end && pane.row_wraps(row)? {
@@ -418,17 +440,19 @@ impl Search {
 
     fn select(&mut self, pane: &mut GhosttyPane, step: FindStep) -> Result<FindOutcome, VtError> {
         let view = self.sync(pane)?;
-        // Rows that came since the last slice are read too, up to one slice of them.
+        // Rows not read by a slice are read with the screen, up to one slice of them.
         let unread = u32::try_from(self.hi - self.base).unwrap_or(view.settled);
         let from = unread.max(view.settled.saturating_sub(view.slice));
         let live = self.scan(pane, &view, from..view.total)?;
         let mut all: Vec<Hit> = self.hits.iter().copied().chain(live).collect();
         let over = all.len().saturating_sub(MAX_FIND_MATCHES as usize);
         all.drain(..over);
-        let more = self.dropped.is_some() || over > 0;
+        // Also when `MAX_EXTRA_SLICES` left rows out: the next request reads on from there.
+        let unfinished = from > unread || self.lo > self.base;
+        let more = self.dropped.is_some() || over > 0 || unfinished;
 
         let position = pane.scroll_position()?;
-        let rows = u32::from(pane.grid_size().rows);
+        let rows = u32::from(view.rows);
         let top = position
             .total_rows
             .saturating_sub(rows)

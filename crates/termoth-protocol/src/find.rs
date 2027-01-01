@@ -9,7 +9,7 @@ pub const FIND_MIN_MINOR: u16 = 19;
 /// Longest query, in bytes.
 pub const MAX_FIND_QUERY_BYTES: usize = 4096;
 
-/// Most matches counted. Past it the newest are kept and [`FindOutcome::Found`] says there are more.
+/// Most matches counted. Past it the newest are kept and [`FindOutcome::Found`] sets `more`.
 pub const MAX_FIND_MATCHES: u32 = 10_000;
 
 /// Which match to select. Matches are in reading order, oldest first; both ends wrap around.
@@ -41,7 +41,8 @@ pub struct FindMatch {
 pub enum FindOutcome {
     Found {
         total: u32,
-        /// There are more matches than `total`.
+        /// There are more matches than `total`, or may be: output kept part of the history from
+        /// being read, and the next request reads on from there.
         more: bool,
         /// `None` only when `total` is 0.
         selected: Option<FindMatch>,

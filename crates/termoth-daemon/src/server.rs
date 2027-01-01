@@ -1132,8 +1132,10 @@ async fn dispatch_client_message(
                     // The search takes its time, and this connection's other requests do not wait.
                     let outbound = outbound.clone();
                     tokio::spawn(async move {
-                        let outcome = answer.await.unwrap_or(FindOutcome::Stopped);
-                        let reply = DaemonMessage::FindResult { pane_id, outcome };
+                        let reply = match answer.await.unwrap_or(Ok(FindOutcome::Stopped)) {
+                            Ok(outcome) => DaemonMessage::FindResult { pane_id, outcome },
+                            Err(err) => error_reply("find_failed", &err),
+                        };
                         if req_id != 0 {
                             let _ = outbound.send_reply(req_id, reply).await;
                         }

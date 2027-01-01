@@ -158,13 +158,14 @@ pub(crate) enum PaneCmd {
         input: MouseInput,
         reply: oneshot::Sender<()>,
     },
-    /// A search of the history. Dropping `reply` answers [`FindOutcome::Stopped`].
+    /// A search of the history. Dropping `reply` answers [`FindOutcome::Stopped`]; an engine error
+    /// is sent on it.
     Find {
         client_id: ClientId,
         query: String,
         case_sensitive: bool,
         step: FindStep,
-        reply: oneshot::Sender<FindOutcome>,
+        reply: FindReply,
     },
     SetTitle {
         title: String,
@@ -178,6 +179,8 @@ pub(crate) enum PaneCmd {
         reply: oneshot::Sender<Result<Option<i32>, DaemonError>>,
     },
 }
+
+type FindReply = oneshot::Sender<Result<FindOutcome, DaemonError>>;
 
 /// Handle stored in the daemon registry for interacting with a live [`PaneActor`].
 #[derive(Clone)]
@@ -495,7 +498,7 @@ impl PaneHandle {
         query: String,
         case_sensitive: bool,
         step: FindStep,
-    ) -> Result<oneshot::Receiver<FindOutcome>, DaemonError> {
+    ) -> Result<oneshot::Receiver<Result<FindOutcome, DaemonError>>, DaemonError> {
         let (reply, answer) = oneshot::channel();
         self.cmd_tx
             .send(PaneCmd::Find {
@@ -858,7 +861,7 @@ struct PaneActor {
 
 struct FindJob {
     client_id: ClientId,
-    waiting: Option<(FindStep, oneshot::Sender<FindOutcome>)>,
+    waiting: Option<(FindStep, FindReply)>,
 }
 
 /// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
@@ -1440,7 +1443,7 @@ impl PaneActor {
         query: &str,
         case_sensitive: bool,
         step: FindStep,
-        reply: oneshot::Sender<FindOutcome>,
+        reply: FindReply,
     ) {
         // Only who opened the search closes it.
         let others = |job: &FindJob| job.client_id != client_id;
@@ -1473,7 +1476,7 @@ impl PaneActor {
         let before = self.vt.scroll_position().ok();
         match ready.and_then(|_| self.vt.find_select(step)) {
             Ok(outcome) => {
-                let _ = reply.send(outcome);
+                let _ = reply.send(Ok(outcome));
                 // The other screen has no history, and the primary one's place is kept.
                 if !self.vt.alt_screen_active().unwrap_or(true) {
                     self.viewport_may_have_moved(before);
@@ -1481,6 +1484,7 @@ impl PaneActor {
             }
             Err(err) => {
                 tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search error");
+                let _ = reply.send(Err(err.into()));
             }
         }
     }
@@ -2462,5 +2466,65 @@ mod tests {
         assert!(bounded_rx.try_recv().is_ok());
         reply_coalesced_resizes(bounded.superseded_replies, bounded.latest_reply, Ok(()));
         assert!(matches!(first_rx.try_recv(), Ok(Ok(()))));
+    }
+
+    /// Both requests are queued before the actor runs, on the one thread of the test, so the first
+    /// is replaced before it reads a slice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_search_still_reading_is_stopped_by_the_next_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = StoreHandle::open(&crate::StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(
+            store.clone(),
+            Arc::clone(&redactor),
+            None,
+            Vec::new(),
+        )?);
+        let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
+        let params = PaneSpawnParams {
+            pane_id: PaneId(1),
+            request: SpawnPaneRequest {
+                shell: Some("/bin/sh".to_owned()),
+                args: vec!["-c".to_owned(), "exec sleep 600".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                size: TerminalSize {
+                    cols: 80,
+                    rows: 24,
+                    pixel_width: 800,
+                    pixel_height: 480,
+                },
+            },
+            cwd: None,
+            initial_title: None,
+            pane_config: PaneConfig::default(),
+            pty_grace_period_ms: FORCE_CLOSE_GRACE_MS,
+            idle_compress_after: Duration::from_secs(600),
+            dec2026_max_hold: Duration::from_secs(1),
+            max_subscribers: 1,
+            pane_slot_permit: Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
+            store,
+            control_plane,
+            redactor,
+            exited_tx,
+        };
+        let handle = PaneHandle::spawn(params, &PaneStarts::default()).await?;
+        let client: ClientId = 1;
+        let find = |query: &str| handle.find(client, query.to_owned(), true, FindStep::Nearest);
+
+        let first = find("first").await?;
+        let second = find("second").await?;
+        assert!(first.await.is_err());
+        assert!(matches!(second.await?, Ok(FindOutcome::Found { .. })));
+
+        let open = find("open").await?;
+        let closed = find("").await?;
+        assert!(open.await.is_err());
+        assert!(closed.await.is_err());
+
+        handle.close(true).await?;
+        Ok(())
     }
 }

@@ -747,6 +747,29 @@ fn vt_find_never_points_at_other_text_after_history_moves() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A program changes the columns by itself, and a row read at the size asked for would go past its
+/// end.
+#[test]
+fn vt_find_reads_the_columns_the_program_set() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx {
+        cols: 100,
+        rows: 4,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    })?;
+    // Modes 40 and 3: 132 columns, wider than asked for.
+    pane.feed(b"\x1b[?40h\x1b[?3h")?;
+    pane.feed(format!("{}needle{}", " ".repeat(120), "\r\n".repeat(8)).as_bytes())?;
+    let (total, _, found) = find(&mut pane, "needle", true, FindStep::Nearest)?;
+    assert_eq!((total, found.map(|found| found.col)), (1, Some(120)));
+
+    // 80 columns, narrower than asked for.
+    pane.feed(b"\x1b[?3l")?;
+    let (total, _, found) = find(&mut pane, "needle", true, FindStep::Nearest)?;
+    assert_eq!((total, found.map(|found| found.col)), (1, Some(40)));
+    Ok(())
+}
+
 #[test]
 fn vt_find_past_the_cap_keeps_the_newest_and_says_there_are_more() -> Result<(), Box<dyn Error>> {
     let mut pane = GhosttyPane::new(default_grid())?;
