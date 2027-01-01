@@ -96,7 +96,7 @@ use crate::runtime::{
     SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
+    LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
     layout_for_connection, load_ui_state_or_default,
 };
 
@@ -350,7 +350,7 @@ pub struct WorkspaceView {
     daemon_notice: Option<DaemonNotice>,
     /// Daemon the pane ids in `workspace` and `persisted_ui` belong to.
     layout_daemon: DaemonStamp,
-    /// The saved layout could not be read, so the automatic first terminal is not saved.
+    /// A connection must not write the layout, so its automatic first terminal is not saved.
     hold_spawn_save: bool,
     control_plane: ControlPlaneState,
     asks_hub_generation: u64,
@@ -403,6 +403,7 @@ pub struct WorkspaceView {
     _focus_sub: Subscription,
     _focus_lost_sub: Subscription,
     _window_activation_sub: Subscription,
+    _app_quit_sub: Subscription,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
     _monitor_pump: Option<Task<()>>,
@@ -482,6 +483,14 @@ impl WorkspaceView {
                 this.sync_focus(window, cx);
             }
             cx.notify();
+        });
+
+        // Quitting does not always drop the view, so the saver is finished here too.
+        let app_quit_sub = cx.on_app_quit(|this, _| {
+            if let Some(saver) = this.ui_state_saver.as_ref() {
+                saver.finish();
+            }
+            std::future::ready(())
         });
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
@@ -680,6 +689,7 @@ impl WorkspaceView {
             _focus_sub: focus_sub,
             _focus_lost_sub: focus_lost_sub,
             _window_activation_sub: window_activation_sub,
+            _app_quit_sub: app_quit_sub,
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
@@ -767,7 +777,24 @@ impl WorkspaceView {
         self.agent_composer_notice = None;
     }
 
+    /// Keeps a draft through a reconnect to the same daemon, on the terminal it was written for.
+    fn keep_agent_composer_draft(&mut self, live: &[PaneSummary]) {
+        self.blur_agent_composer();
+        let kept = !self.agent_composer_draft.is_empty()
+            && self.agent_composer_target.is_some_and(|target| {
+                live.iter().any(|pane| pane.pane_id == target)
+                    && self.workspace.select_pane(target).is_ok()
+            });
+        if !kept {
+            self.clear_agent_composer();
+        }
+    }
+
     fn reconcile_agent_composer_target(&mut self) {
+        // Nothing can be sent until a daemon answers, which decides what happens to the draft.
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            return;
+        }
         let current_resolved = self.resolve_agent_composer_target_pane();
         if self
             .agent_composer_target
@@ -1995,7 +2022,7 @@ impl WorkspaceView {
         }
         if !matches!(self.daemon_state, DaemonConnectionState::Connected) || self.redactor.is_none()
         {
-            self.clear_agent_composer();
+            self.blur_agent_composer();
             return true;
         }
         let current_resolved = self.resolve_agent_composer_target_pane();
@@ -2377,7 +2404,7 @@ impl WorkspaceView {
         restarted: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Option<PersistedUiState>, StatePersistError> {
+    ) -> Result<LatestLayout, StatePersistError> {
         let mine = if self.workspace.projects().is_empty() {
             self.persisted_ui.clone()
         } else {
@@ -2387,11 +2414,14 @@ impl WorkspaceView {
             mine.set_daemon_stamp(self.layout_daemon);
             mine
         };
-        let saved = self
-            .ui_state_saver
-            .as_ref()
-            .map_or(Ok(None), UiStateSaver::latest);
-        let file = saved.as_ref().ok().and_then(Option::as_ref);
+        let saved = self.ui_state_saver.as_ref().map_or(
+            Ok(LatestLayout {
+                state: None,
+                superseded: false,
+            }),
+            UiStateSaver::latest,
+        );
+        let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
@@ -2596,11 +2626,6 @@ impl WorkspaceView {
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 let changed = !same_daemon(self.layout_daemon, daemon, restarted);
-                if changed {
-                    self.clear_agent_composer();
-                } else {
-                    self.blur_agent_composer();
-                }
                 let none_live = existing_panes.is_empty();
                 // A tree with live terminals on the same daemon is kept as it is, and unsaved:
                 // another window may have written a newer layout since.
@@ -2610,9 +2635,10 @@ impl WorkspaceView {
                     .active_project()
                     .map(|p| (p.name.clone(), p.root_path.clone()));
                 let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
-                // A failed read is no reason to write: another window's file may be newer.
-                let (saved, unread) = match reloaded {
-                    Some(Ok(saved)) => (saved, false),
+                // A failed read or a dropped layout is no reason to write: another window's file
+                // may be, or is, newer.
+                let (saved, hold_save) = match reloaded {
+                    Some(Ok(latest)) => (latest.state, latest.superseded),
                     Some(Err(err)) => {
                         tracing::warn!(
                             kind = err.kind(),
@@ -2623,6 +2649,11 @@ impl WorkspaceView {
                     None => (None, false),
                 };
                 self.layout_daemon = daemon;
+                if changed {
+                    self.clear_agent_composer();
+                } else {
+                    self.keep_agent_composer_draft(&existing_panes);
+                }
                 self.sync_existing_panes(existing_panes, window, cx);
                 if rebuild {
                     let reselected =
@@ -2642,13 +2673,13 @@ impl WorkspaceView {
                     self.action_new_tab_in_project(project_id, cx);
                     auto_spawn = true;
                 }
-                self.hold_spawn_save = unread && auto_spawn;
+                self.hold_spawn_save = hold_save && auto_spawn;
                 let unsaved = self
                     .ui_state_saver
                     .as_ref()
                     .is_some_and(UiStateSaver::has_unsaved);
                 if rebuild
-                    && !unread
+                    && !hold_save
                     && !self.workspace.projects().is_empty()
                     && (unsaved || self.layout_snapshot() != saved)
                 {
@@ -2676,7 +2707,7 @@ impl WorkspaceView {
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
                 self.agent_view_expanded_ask_id = None;
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
@@ -2699,7 +2730,7 @@ impl WorkspaceView {
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
                 self.agent_view_expanded_ask_id = None;
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
                 self.sync_all_pane_attention(cx);
@@ -3148,6 +3179,10 @@ impl WorkspaceView {
             } => {
                 let safe_message = self.sanitize(&message);
                 tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
+                // No first terminal is coming, so the next tab opened by hand is saved.
+                if context == "spawn_pane" {
+                    self.hold_spawn_save = false;
+                }
                 let notice = DaemonNotice {
                     text: daemon_error_notice(context, reason),
                     important: context == "restart_daemon",
@@ -5088,7 +5123,7 @@ impl WorkspaceView {
             if self.redactor.is_none()
                 || !matches!(self.daemon_state, DaemonConnectionState::Connected)
             {
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 if !ks.is_modifier_key() {
                     cx.stop_propagation();
                 }
