@@ -177,6 +177,8 @@ struct QuestionText {
 enum JumpTrigger {
     Enter,
     Pointer,
+    /// A shortcut or a sidebar control: no key or click of it can repeat into the terminal.
+    Direct,
 }
 
 /// Keeps the `Enter` that made a jump from reaching the terminal while it auto-repeats. It
@@ -512,6 +514,8 @@ fn unix_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+mod waiting;
+
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
 /// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
 /// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
@@ -579,6 +583,11 @@ pub struct WorkspaceView {
     /// A press went to a pane: the rest of its click sequence must not reach that terminal.
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
+    /// When each waiting pane was seen to start waiting.
+    waiting_seen_ms: HashMap<PaneId, u64>,
+    sidebar_scroll: ScrollHandle,
+    /// A jumped-to pane whose sidebar row still has to scroll into view.
+    sidebar_reveal: Option<PaneId>,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
@@ -904,6 +913,9 @@ impl WorkspaceView {
             keyless_pane: None,
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
+            waiting_seen_ms: HashMap::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_reveal: None,
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
@@ -1122,6 +1134,7 @@ impl WorkspaceView {
         self.prune_agent_view_expanded_ask();
         self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
         let _ = self.sync_asks_hub_deny_reason_editing();
+        self.waiting_seen_ms.remove(&pane_id);
     }
 
     fn sanitize_path(&self, raw: &str) -> String {
@@ -2709,6 +2722,7 @@ impl WorkspaceView {
         match trigger {
             JumpTrigger::Enter => self.enter_repeat_guard.arm(Instant::now()),
             JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
+            JumpTrigger::Direct => {}
         }
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
@@ -3783,6 +3797,8 @@ impl WorkspaceView {
                 self.agent_view_expanded_ask_id = None;
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
+                // A wait that went on while disconnected has no known start.
+                self.waiting_seen_ms.clear();
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -3817,6 +3833,7 @@ impl WorkspaceView {
                 let pinned = self.agent_composer_target.take();
                 let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
                 self.sync_existing_panes(existing_panes, window, cx);
+                self.drop_dead_pane_status(&live, cx);
                 if rebuild {
                     let reselected =
                         previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
@@ -4175,6 +4192,8 @@ impl WorkspaceView {
                     reason: self
                         .sanitize_control_plane_text(&request.reason, MAX_PROTOCOL_TEXT_BYTES),
                 };
+                let was_waiting =
+                    target_pane.is_some_and(|pane_id| self.pane_waiting(pane_id).is_some());
                 if self
                     .control_plane
                     .on_approval_request(&sanitized, event_seq)
@@ -4191,6 +4210,9 @@ impl WorkspaceView {
                     self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     if let Some(pane_id) = target_pane {
+                        if !was_waiting {
+                            self.note_waiting_started(pane_id);
+                        }
                         self.sync_pane_attention(pane_id, cx);
                     }
                 }
@@ -4916,6 +4938,9 @@ impl WorkspaceView {
         let status = update.status;
         let last_exit_code = update.last_exit_code;
         let new_cwd = update.cwd.clone();
+        // A pane that already waited keeps its start, known or not.
+        let started_waiting =
+            status == PaneStatus::NeedsYou && self.pane_waiting(pane_id).is_none();
         let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
             entry.status = status;
             if update.title.is_some() {
@@ -4931,6 +4956,9 @@ impl WorkspaceView {
         } else {
             None
         };
+        if started_waiting {
+            self.note_waiting_started(pane_id);
+        }
         let effective_status = self.effective_pane_status(pane_id);
         if let Some(canvas) = target_canvas {
             canvas.update(cx, |canvas, cx| {
@@ -4980,6 +5008,7 @@ impl WorkspaceView {
     }
 
     fn refresh_tab_metadata_for_pane(&mut self, pane_id: PaneId) {
+        self.forget_ended_wait(pane_id);
         let target_tab = self
             .workspace
             .projects()
@@ -5743,6 +5772,9 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::NextWaitingTab => {
+                self.go_to_next_waiting(None, JumpTrigger::Enter, window, cx);
+            }
             PaletteCommand::PendingAsksHub => {
                 self.open_asks_hub(window, cx);
                 cx.notify();
@@ -6318,6 +6350,14 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
+                "u" => {
+                    if !event.is_held {
+                        self.go_to_next_waiting(None, JumpTrigger::Direct, window, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 "m" => {
                     self.toggle_monitor_modal(window, cx);
                     cx.stop_propagation();
@@ -6839,6 +6879,7 @@ impl WorkspaceView {
         };
         TitlebarState {
             sidebar_open: self.sidebar_open,
+            waiting: self.any_pane_waiting(),
             is_fullscreen,
             window_width,
             active_workspace,
@@ -7305,6 +7346,7 @@ impl WorkspaceView {
                             active: tab.id == project.active_tab,
                             hovered: self.hovered_sidebar_tab == Some(tab.id),
                             cursor_state: tab.cursor_state,
+                            waiting: self.sidebar_waiting(tab),
                             panes,
                         }
                     })
@@ -8566,6 +8608,38 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_next_waiting: {
+                    let view = view.clone();
+                    Rc::new(move |project_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.go_to_next_waiting(
+                                Some(project_id),
+                                JumpTrigger::Direct,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    })
+                },
+                on_jump_waiting: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_inline_rename_if_active(window, cx);
+                            this.jump_to_waiting(pane_id, JumpTrigger::Direct, window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                list_scroll: self.sidebar_scroll.clone(),
+                on_scroll_list: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, _| this.sidebar_reveal = None);
+                    })
+                },
                 on_new_workspace: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {
@@ -8590,6 +8664,7 @@ impl Render for WorkspaceView {
                 },
                 on_dismiss_rename: Rc::clone(&on_dismiss_rename),
             };
+            self.reveal_sidebar_row(&theme, &sidebar_projects, window);
             render_sidebar(
                 &theme,
                 &sidebar_projects,

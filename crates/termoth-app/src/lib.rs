@@ -22,6 +22,7 @@
 //! - [`workspace_view`]: root GPUI [`WorkspaceView`] entity orchestrating workspace state,
 //!   keyboard shortcuts, drag-and-drop, and live 120Hz `termoth_ui::TerminalCanvas` panes.
 
+pub mod attention;
 pub mod chrome;
 pub mod control_plane_state;
 pub mod exact_view;
