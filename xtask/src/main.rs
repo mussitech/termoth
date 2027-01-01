@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod package;
+
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +121,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "bundle-macos" => cmd_bundle_macos(&rest),
         "stage-dlls" => cmd_stage_dlls(&rest),
         "stage-conpty" => cmd_stage_conpty(&rest),
+        "package" => package::cmd_package(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -140,12 +143,16 @@ fn print_usage() {
            cargo xtask verify-icons\n\
            cargo xtask bundle-macos [--release|--debug|--profile <name>] [--target-dir <dir>] [--out <dir>] [--install]\n\
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
-           cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n"
+           cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n\
+           cargo xtask package [--profile <name>] [--target-dir <dir>] [--out <dir>]\n"
     );
 }
 
 fn workspace_root() -> Result<PathBuf, Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // `cargo run`/`cargo test` set this at run time. Prefer it: a binary reused from a shared target
+    // directory may have been compiled in a checkout that no longer exists.
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
     manifest_dir
         .parent()
         .map(Path::to_path_buf)
@@ -1076,6 +1083,24 @@ fn normalize_conpty_arch(raw: &str) -> Result<&'static str, Box<dyn Error>> {
     }
 }
 
+/// Pinned ConPTY package URL and digest, or the explicit environment override.
+fn conpty_source() -> Result<(String, String), Box<dyn Error>> {
+    let Some(override_url) = non_empty_env("TERMOTH_CONPTY_NUPKG_URL") else {
+        return Ok((CONPTY_NUPKG_URL.to_owned(), CONPTY_NUPKG_SHA256.to_owned()));
+    };
+    let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
+        "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
+    )?;
+    Ok((override_url, override_sha.trim().to_ascii_lowercase()))
+}
+
+fn conpty_archive_name(expected_sha: &str) -> String {
+    format!(
+        "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
+        &expected_sha[..16.min(expected_sha.len())]
+    )
+}
+
 fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut profile = "debug".to_owned();
     let mut target_dir: Option<PathBuf> = None;
@@ -1134,15 +1159,7 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let (url, expected_sha) = if let Some(override_url) = non_empty_env("TERMOTH_CONPTY_NUPKG_URL")
-    {
-        let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
-            "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
-        )?;
-        (override_url, override_sha.trim().to_ascii_lowercase())
-    } else {
-        (CONPTY_NUPKG_URL.to_owned(), CONPTY_NUPKG_SHA256.to_owned())
-    };
+    let (url, expected_sha) = conpty_source()?;
 
     validate_https_url(&url)?;
     validate_sha256_lowercase(&expected_sha)?;
@@ -1151,10 +1168,7 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
     let version_dir = cache_root.join(CONPTY_VERSION);
     // Store the verified NuGet package with a `.zip` suffix so Windows `Expand-Archive`
     // fallback works identically to `tar.exe` and Unix `unzip`.
-    let archive_name = format!(
-        "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
-        &expected_sha[..16]
-    );
+    let archive_name = conpty_archive_name(&expected_sha);
     let label = format!("Microsoft.Windows.Console.ConPTY {CONPTY_VERSION}");
     let extract_dir = fetch_and_extract_verified_archive(&VerifiedArchiveRequest {
         label: &label,
