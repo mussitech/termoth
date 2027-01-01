@@ -1,4 +1,4 @@
-//! Runs `mthop forget` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
+//! Runs `mthop forget`, `mthop close` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
 //! Termoth changes what is on the bus. The commands run here are a fixed list, and the program gets its arguments
 //! directly, never through a shell string. `mthop resume` is not run here: it needs a terminal, so
 //! `mthop_resume` starts it in a new pane.
@@ -11,7 +11,7 @@ use std::time::Duration;
 use termoth_pty::{default_shell, is_executable_file, is_scrubbed_nested_agent_env_key};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, watch};
 
 /// Long enough for a login shell with a slow profile.
 const SHELL_LIMIT: Duration = Duration::from_secs(10);
@@ -36,15 +36,80 @@ const PRINT_PATH: &str = r#"printf '\n__TERMOTH_PATH__%s__TERMOTH_PATH__\n' "$PA
 pub(crate) enum MthopCommand<'a> {
     /// `mthop forget -- <names>`.
     Forget(&'a [String]),
+    /// `mthop close -- <ids>`.
+    Close(&'a [String]),
+    /// `mthop --version`.
+    Version,
 }
 
 impl<'a> MthopCommand<'a> {
     fn args(self) -> impl Iterator<Item = &'a str> {
-        let Self::Forget(names) = self;
-        ["forget", "--"]
-            .into_iter()
-            .chain(names.iter().map(String::as_str))
+        let (fixed, values): (&[&str], &[String]) = match self {
+            Self::Forget(names) => (&["forget", "--"], names),
+            Self::Close(ids) => (&["close", "--"], ids),
+            Self::Version => (&["--version"], &[]),
+        };
+        fixed
+            .iter()
+            .copied()
+            .chain(values.iter().map(String::as_str))
     }
+}
+
+/// `major.minor.patch`, and whether it is the release: a pre-release sorts before it.
+pub(crate) type Version = (u32, u32, u32, bool);
+
+/// Of `mthop --version`, `major.minor.patch` with an optional pre-release; `None` for anything
+/// else.
+pub(crate) fn version(output: &Output) -> Option<Version> {
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let mut parts = core.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    let version = (next()?, next()?, next()?, pre.is_none());
+    (parts.next().is_none() && pre != Some("")).then_some(version)
+}
+
+/// A run going on, whose answer goes to all who wait for it.
+pub(crate) type Waiting<T> = watch::Receiver<Option<T>>;
+
+/// At most one run at a time of something asked of `mthop`.
+#[derive(Debug)]
+pub(crate) struct SharedRun<T>(Option<Waiting<T>>);
+
+impl<T> Default for SharedRun<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Send + Sync + 'static> SharedRun<T> {
+    /// The run going on, if any. A closed channel is a run that ended.
+    pub(crate) fn join(&self) -> Option<Waiting<T>> {
+        self.0.clone().filter(|run| run.has_changed().is_ok())
+    }
+
+    /// Starts `run` in a task of its own: a client that leaves does not stop what others wait
+    /// for.
+    pub(crate) fn start(&mut self, run: impl Future<Output = T> + Send + 'static) -> Waiting<T> {
+        let (send, receive) = watch::channel(None);
+        self.0 = Some(receive.clone());
+        tokio::spawn(async move {
+            let _ = send.send(Some(run.await));
+        });
+        receive
+    }
+}
+
+/// `None` when the run ended without an answer.
+pub(crate) async fn answer_of<T: Clone>(mut run: Waiting<T>) -> Option<T> {
+    run.wait_for(Option::is_some).await.ok()?.clone()
 }
 
 /// Why `mthop` gave no result. The texts are shown to the person.
@@ -271,6 +336,11 @@ impl MthopRunner {
 }
 
 impl Turn<'_> {
+    /// Has the next run look `mthop` up again.
+    pub(crate) fn look_again(&mut self) {
+        *self.program = None;
+    }
+
     /// Finds `mthop`, and keeps it until a run fails. A miss is looked up again next time, as it
     /// may get installed.
     pub(crate) async fn locate(&mut self) -> Result<(), RunError> {
@@ -300,6 +370,32 @@ impl Turn<'_> {
             *self.program = None;
         }
         result
+    }
+}
+
+/// For the tests that make up a shell and an `mthop`.
+#[cfg(all(test, unix))]
+pub(crate) mod testing {
+    use std::error::Error;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Written by a child, so no thread of this process ever holds it open for writing while
+    /// another forks, which would make running it fail.
+    pub(crate) fn script(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = writer.stdin.take().ok_or("no stdin")?;
+        writeln!(input, "#!/bin/sh\n{body}")?;
+        drop(input);
+        if !writer.wait()?.success() {
+            return Err("could not write a script".into());
+        }
+        Ok(())
     }
 }
 

@@ -21,6 +21,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
 use crate::cwd_probe::{CwdProbes, Unused};
+use crate::mthop_dismiss::MthopDismisser;
 use crate::mthop_forget::MthopForgetter;
 use crate::mthop_quota::MthopQuotaReader;
 use crate::mthop_resume::MthopResumer;
@@ -39,10 +40,12 @@ use crate::{DaemonConfig, DaemonError};
 
 const MAX_KEY_EVENT_LEN: usize = 64;
 const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
-/// One runs at a time; the rest wait for it, briefly.
+/// Shared by forget, resume and close requests, which start programs.
 const MAX_INFLIGHT_FORGETS_PER_CONN: usize = 4;
 /// Apart from the other `mthop` requests: a quota read is slow and must not hold them up.
 const MAX_INFLIGHT_QUOTA_PER_CONN: usize = 2;
+/// Apart too: asking whether questions can be closed must not use up the slots that close them.
+const MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN: usize = 2;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about
@@ -71,6 +74,7 @@ struct DaemonState {
     mthop_forgetter: Arc<MthopForgetter>,
     mthop_resumer: Arc<MthopResumer>,
     mthop_quota: MthopQuotaReader,
+    mthop_dismisser: Arc<MthopDismisser>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     instance_id: u64,
@@ -284,6 +288,10 @@ impl DaemonServer {
         let mthop_resumer = Arc::new(MthopResumer::new(config.mthop_db_path.clone()));
         let mthop_quota =
             MthopQuotaReader::new(config.mthop_db_path.clone(), Arc::clone(&redactor));
+        let mthop_dismisser = Arc::new(MthopDismisser::new(
+            config.mthop_db_path.clone(),
+            Arc::clone(&redactor),
+        ));
         let mthop_forgetter = Arc::new(MthopForgetter::new(
             config.mthop_db_path.clone(),
             Arc::clone(&redactor),
@@ -302,6 +310,7 @@ impl DaemonServer {
             mthop_forgetter,
             mthop_resumer,
             mthop_quota,
+            mthop_dismisser,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
@@ -586,6 +595,7 @@ async fn handle_connection(
     let mut pending_submits: JoinSet<()> = JoinSet::new();
     let conn_forget_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_FORGETS_PER_CONN));
     let conn_quota_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_QUOTA_PER_CONN));
+    let conn_support_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN));
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
@@ -747,10 +757,14 @@ async fn handle_connection(
                     }
                     msg @ (ClientMessage::ResumeMthopSession { .. }
                     | ClientMessage::ResumeMthopSessionOn { .. }
-                    | ClientMessage::ReadMthopQuota { .. }) => {
-                        // Resuming shares the forget requests' limit: both run the user's shell.
+                    | ClientMessage::ReadMthopQuota { .. }
+                    | ClientMessage::ReadMthopDismissSupport
+                    | ClientMessage::DismissMthopQuestions { .. }) => {
+                        // The quota and the close support have limits of their own; the rest share
+                        // the forget requests'.
                         let slots = match msg {
                             ClientMessage::ReadMthopQuota { .. } => &conn_quota_slots,
+                            ClientMessage::ReadMthopDismissSupport => &conn_support_slots,
                             _ => &conn_forget_slots,
                         };
                         let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
@@ -871,6 +885,14 @@ async fn handle_connection(
 /// The requests that run programs; `None` for any other.
 async fn run_mthop_request(state: &Arc<DaemonState>, msg: ClientMessage) -> Option<DaemonMessage> {
     let (session, size, account) = match msg {
+        ClientMessage::ReadMthopDismissSupport => {
+            let support = state.mthop_dismisser.support().await;
+            return Some(DaemonMessage::MthopDismissSupport { support });
+        }
+        ClientMessage::DismissMthopQuestions { questions } => {
+            let reply = state.mthop_dismisser.dismiss(questions).await;
+            return Some(DaemonMessage::MthopQuestionsDismissed { reply });
+        }
         ClientMessage::ReadMthopQuota { refresh } => {
             let quota = state.mthop_quota.read(refresh).await;
             return Some(DaemonMessage::MthopQuota { quota });
@@ -1106,7 +1128,9 @@ async fn dispatch_client_message(
         | ClientMessage::ForgetMthopSessions { .. }
         | ClientMessage::ResumeMthopSession { .. }
         | ClientMessage::ResumeMthopSessionOn { .. }
-        | ClientMessage::ReadMthopQuota { .. } => DispatchOutcome::Handled,
+        | ClientMessage::ReadMthopQuota { .. }
+        | ClientMessage::ReadMthopDismissSupport
+        | ClientMessage::DismissMthopQuestions { .. } => DispatchOutcome::Handled,
         ClientMessage::ListMthopResumable => {
             let sessions = state.mthop_resumer.resumable().await;
             DispatchOutcome::Reply(DaemonMessage::MthopResumableSessions { sessions })

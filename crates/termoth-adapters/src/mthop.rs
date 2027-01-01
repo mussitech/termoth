@@ -58,22 +58,37 @@ macro_rules! select_listed_sessions {
     };
 }
 
+/// Whether someone replied to the question `m`: a notice from `mthop` itself answers nothing.
+macro_rules! question_answered {
+    () => {
+        "EXISTS (SELECT 1 FROM messages AS r WHERE r.reply_to = m.id AND r.sender <> 'mthop')"
+    };
+}
+
+/// Whether the question `m`, put to the session `s`, is between sessions that are listed.
+macro_rules! question_listed {
+    () => {
+        "LOWER(s.name) NOT LIKE '% (forgotten)' \
+         AND s.name NOT IN ('cli', 'mthop', 'all') \
+         AND LOWER(m.sender) NOT LIKE '% (forgotten)'"
+    };
+}
+
 /// The open questions `m` put to the listed sessions `s`, shared by the count and the list so that
 /// they cannot disagree. The rule is `mthop`'s: a question carries `reply_by` until it is closed
-/// without an answer, and a notice from `mthop` itself answers nothing.
+/// without an answer.
 macro_rules! from_open_questions {
     () => {
-        "FROM messages AS m \
-         INNER JOIN sessions AS s ON s.name = m.recipient \
-         WHERE m.needs_reply = 1 \
-           AND m.reply_by IS NOT NULL \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM messages AS r \
-               WHERE r.reply_to = m.id AND r.sender <> 'mthop' \
-           ) \
-           AND LOWER(s.name) NOT LIKE '% (forgotten)' \
-           AND s.name NOT IN ('cli', 'mthop', 'all') \
-           AND LOWER(m.sender) NOT LIKE '% (forgotten)'"
+        concat!(
+            "FROM messages AS m \
+             INNER JOIN sessions AS s ON s.name = m.recipient \
+             WHERE m.needs_reply = 1 \
+               AND m.reply_by IS NOT NULL \
+               AND NOT ",
+            question_answered!(),
+            " AND ",
+            question_listed!()
+        )
     };
 }
 
@@ -106,6 +121,47 @@ pub struct MthopSessionRow {
     /// Messages not delivered to it yet.
     pub pending_messages: u32,
     pub open: bool,
+}
+
+const ASK_ID_PREFIX: &str = "mthop-msg-";
+
+/// The message id an `ask_id` of the pending list stands for; `None` for any other ask, and for
+/// any other spelling of the id, which also bounds its length.
+pub fn mthop_question_id(ask_id: &str) -> Option<i64> {
+    let digits = ask_id.strip_prefix(ASK_ID_PREFIX)?;
+    let id: i64 = digits.parse().ok()?;
+    (id > 0 && id.to_string() == digits).then_some(id)
+}
+
+fn question_title(sender: &str, recipient: &str, redactor: &Redactor) -> String {
+    let sender = redact_single_line(sender, redactor, MAX_PROTOCOL_TAG_BYTES);
+    let recipient = redact_single_line(recipient, redactor, MAX_PROTOCOL_TAG_BYTES);
+    let title = format!("{sender} -> {recipient}");
+    redact_single_line(&title, redactor, MAX_PROTOCOL_TEXT_BYTES)
+}
+
+/// One question as it is now, whether or not it is still open. Never its text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MthopQuestion {
+    /// [`PendingAskSummary::title`] of the same question.
+    pub title: String,
+    pub sent_at_ms: u64,
+    /// A sender other than `mthop` itself replied.
+    pub answered: bool,
+    /// No reply is expected any more.
+    pub closed: bool,
+    /// Its sessions are ones the pending list shows questions of.
+    pub listed: bool,
+}
+
+impl fmt::Debug for MthopQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopQuestion")
+            .field("answered", &self.answered)
+            .field("closed", &self.closed)
+            .field("listed", &self.listed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The longest session folder that is read.
@@ -366,6 +422,35 @@ impl MthopBridge {
             [name],
         )?;
         Ok(rows.into_iter().next())
+    }
+
+    /// The question with this message id; `None` when no message with it asks for a reply.
+    pub fn question(
+        &self,
+        id: i64,
+        redactor: &Redactor,
+    ) -> Result<Option<MthopQuestion>, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT m.sender, m.recipient, m.sent_at, m.reply_by IS NULL, ",
+            question_answered!(),
+            ", EXISTS (SELECT 1 FROM sessions AS s WHERE s.name = m.recipient AND ",
+            question_listed!(),
+            ") FROM messages AS m WHERE m.id = ?1 AND m.needs_reply = 1"
+        ))?;
+        let mut rows = stmt.query_map([id], |row| {
+            let sender: String = row.get(0)?;
+            let recipient: String = row.get(1)?;
+            Ok(MthopQuestion {
+                title: question_title(&sender, &recipient, redactor),
+                sent_at_ms: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                closed: row.get(3)?,
+                answered: row.get(4)?,
+                listed: row.get(5)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     fn session_rows(
@@ -715,10 +800,7 @@ fn query_open_reply_asks(
     let mut asks = Vec::new();
     for entry in rows {
         let (id, raw_sender, raw_recipient, raw_body, sent_at, reply_by) = entry?;
-        let sender = redact_single_line(&raw_sender, redactor, MAX_PROTOCOL_TAG_BYTES);
-        let recipient = redact_single_line(&raw_recipient, redactor, MAX_PROTOCOL_TAG_BYTES);
-        let title_raw = format!("{sender} -> {recipient}");
-        let title = redact_single_line(&title_raw, redactor, MAX_PROTOCOL_TEXT_BYTES);
+        let title = question_title(&raw_sender, &raw_recipient, redactor);
         let detail = redact_text_bounded(&raw_body, redactor, MAX_PROTOCOL_TEXT_BYTES);
 
         let risk_level = if reply_by < now_i64 {
@@ -728,7 +810,7 @@ fn query_open_reply_asks(
         };
 
         asks.push(PendingAskSummary {
-            ask_id: format!("mthop-msg-{id}"),
+            ask_id: format!("{ASK_ID_PREFIX}{id}"),
             priority: PendingAskPriority::P2Reply,
             source: PendingAskSource::MthopMessage,
             pane_id: None,
