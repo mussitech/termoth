@@ -248,7 +248,6 @@ struct PaneEntry {
     status: PaneStatus,
     title: Option<String>,
     cwd: Option<String>,
-    active_command: Option<String>,
     last_exit_code: Option<i32>,
     last_applied_seq: Option<u64>,
 }
@@ -1195,9 +1194,8 @@ impl WorkspaceView {
     fn pane_badge(&self, pane_id: PaneId) -> SessionBadgeKind {
         let entry = self.panes.get(&pane_id);
         let osc_title = entry.and_then(|e| e.title.as_deref());
-        let command = entry.and_then(|e| e.active_command.as_deref());
         let proc_name = self.monitor_state.foreground_process(pane_id);
-        detect_session_badge(osc_title, command, proc_name)
+        detect_session_badge(osc_title, proc_name)
     }
 
     fn tab_badge(&self, tab: &TabState) -> SessionBadgeKind {
@@ -4086,20 +4084,8 @@ impl WorkspaceView {
                     }
                 }
             }
-            DaemonUiEvent::HookEventNotice {
-                notice,
-                connection_generation,
-            } => {
-                if !self.control_plane.accepts_generation(connection_generation) {
-                    return;
-                }
-                let safe_cmd = self.sanitize(&notice.hook_name);
-                if let Some(entry) = self.panes.get_mut(&notice.pane_id)
-                    && !safe_cmd.trim().is_empty()
-                {
-                    entry.active_command = Some(safe_cmd);
-                }
-            }
+            // The control plane refresh this notice triggers happens in the runtime.
+            DaemonUiEvent::HookEventNotice { .. } => {}
             DaemonUiEvent::ApprovalResolved {
                 approval_id,
                 applied,
@@ -4614,7 +4600,6 @@ impl WorkspaceView {
                     status: PaneStatus::Idle,
                     title: None,
                     cwd: None,
-                    active_command: None,
                     last_exit_code: None,
                     last_applied_seq: None,
                 }))
@@ -4812,9 +4797,6 @@ impl WorkspaceView {
         let new_cwd = update.cwd.clone();
         let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
             entry.status = status;
-            if matches!(status, PaneStatus::Idle | PaneStatus::Exited { .. }) {
-                entry.active_command = None;
-            }
             if update.title.is_some() {
                 entry.title = update.title;
             }

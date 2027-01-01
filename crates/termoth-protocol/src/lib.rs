@@ -11,6 +11,7 @@ mod exact;
 mod frame;
 mod hooks;
 mod messages;
+mod process_names;
 
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
@@ -42,6 +43,7 @@ pub use messages::{
     TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
     encode_sha256_hex,
 };
+pub use process_names::{CodingAgent, is_shell_or_wrapper};
 
 /// Errors returned while encoding, framing, or validating IPC messages.
 #[derive(Debug, thiserror::Error)]
