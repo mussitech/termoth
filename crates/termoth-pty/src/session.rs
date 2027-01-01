@@ -19,6 +19,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
@@ -936,6 +937,32 @@ fn resolve_program(config: &PtyConfig) -> String {
         "cmd.exe".to_owned()
     } else {
         "/bin/sh".to_owned()
+    }
+}
+
+/// Where a session without a [`PtyConfig::cwd`] starts, told the way `portable-pty` picks it from
+/// the environment the child gets, `env` being [`PtyConfig::env`]. `None` when it cannot be told.
+#[must_use]
+pub fn default_working_dir(env: &[(String, String)]) -> Option<PathBuf> {
+    let mut cmd = CommandBuilder::new("");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    #[cfg(not(windows))]
+    {
+        match cmd.get_env("HOME") {
+            Some(home) => home.to_str().map(PathBuf::from),
+            // Without `HOME` both go to the password database.
+            None => std::env::home_dir(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Without a usable profile the child inherits this process's directory.
+        cmd.get_env("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .or_else(|| std::env::current_dir().ok())
     }
 }
 

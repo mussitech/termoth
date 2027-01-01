@@ -8,7 +8,7 @@ use termoth_protocol::{
     DaemonMessage, HookEventNotice, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
     RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
 };
-use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
+use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter, default_working_dir};
 use termoth_redact::Redactor;
 use termoth_store::{
     NewNotification, NotificationSeverity, Pane as StorePane, PaneStatus as StorePaneStatus,
@@ -183,6 +183,8 @@ impl fmt::Debug for PaneHandle {
 pub(crate) struct PaneSpawnParams {
     pub(crate) pane_id: PaneId,
     pub(crate) request: SpawnPaneRequest,
+    /// The requested directory, once found to exist. Looking it up may stall, so the caller does.
+    pub(crate) cwd: Option<PathBuf>,
     pub(crate) initial_title: Option<String>,
     pub(crate) pane_config: PaneConfig,
     pub(crate) pty_grace_period_ms: u64,
@@ -211,21 +213,13 @@ impl PaneHandle {
             .as_deref()
             .map(|s| redact_and_bound(&params.redactor, s))
             .unwrap_or_else(|| "default".to_owned());
-        let validated_cwd = params
-            .request
-            .cwd
-            .as_deref()
-            .and_then(normalize_local_cwd)
-            .map(PathBuf::from)
-            .filter(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()));
-        if params.request.cwd.is_some() && validated_cwd.is_none() {
-            tracing::debug!(
-                pane_id = %params.pane_id,
-                "ignoring invalid or nonexistent spawn cwd; falling back to default directory"
-            );
-        }
-
-        let initial_cwd = validated_cwd
+        // The pane reports where its process starts, also when that is not what was asked for.
+        let start_dir = match &params.cwd {
+            Some(dir) => Some(dir.clone()),
+            None if params.request.cwd.is_some() => default_working_dir(&params.request.env),
+            None => None,
+        };
+        let initial_cwd = start_dir
             .as_deref()
             .map(|c| redact_and_bound(&params.redactor, &c.to_string_lossy()));
         let initial_title = params
@@ -236,7 +230,7 @@ impl PaneHandle {
         let pty_cfg = PtyConfig {
             program: params.request.shell,
             args: params.request.args,
-            cwd: validated_cwd,
+            cwd: params.cwd,
             env: params.request.env,
             size: PtySize {
                 cols: size.cols,

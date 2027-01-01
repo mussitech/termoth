@@ -21,6 +21,7 @@
 
 mod client;
 mod control_plane;
+mod cwd_probe;
 mod lock_file;
 mod pane_actor;
 mod scan_monitor;

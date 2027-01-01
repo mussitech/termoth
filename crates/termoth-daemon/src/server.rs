@@ -19,8 +19,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
+use crate::cwd_probe::{CwdProbes, Unused};
 use crate::pane_actor::{
-    ClientId, PaneHandle, PaneSpawnParams, validate_spawn_request, validate_terminal_size,
+    ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
+    validate_terminal_size,
 };
 use crate::store_worker::StoreHandle;
 use crate::transport::{
@@ -46,6 +48,7 @@ struct DaemonState {
     store: StoreHandle,
     redactor: Arc<Redactor>,
     control_plane: Arc<ControlPlane>,
+    cwd_probes: CwdProbes,
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     connection_slots: Arc<Semaphore>,
@@ -94,10 +97,29 @@ impl DaemonState {
             .try_acquire_owned()
             .map_err(|_| DaemonError::LimitExceeded("maximum live pane limit reached"))?;
 
+        let requested = match request.cwd.as_deref().map(normalize_local_cwd) {
+            Some(Some(dir)) => Some(self.cwd_probes.find_dir(PathBuf::from(dir)).await),
+            Some(None) => Some(Err(Unused::Invalid)),
+            None => None,
+        };
+        // The daemon may have been told to stop during that wait.
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(DaemonError::ShuttingDown);
+        }
+
         let pane_id = PaneId(self.next_pane_id.fetch_add(1, Ordering::Relaxed));
+        if let Some(Err(cause)) = &requested {
+            tracing::info!(
+                %pane_id,
+                ?cause,
+                "spawn cwd not used; starting in the default directory"
+            );
+        }
+        let cwd = requested.and_then(Result::ok);
         let handle = PaneHandle::spawn(PaneSpawnParams {
             pane_id,
             request,
+            cwd,
             initial_title,
             pane_config: self.config.pane_config,
             pty_grace_period_ms: self.config.pty_grace_period_ms,
@@ -233,6 +255,7 @@ impl DaemonServer {
             store,
             redactor,
             control_plane,
+            cwd_probes: CwdProbes::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             connection_slots,
