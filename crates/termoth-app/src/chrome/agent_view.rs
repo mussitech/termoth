@@ -3,9 +3,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, Bounds, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, TextRun, WindowTextSystem, canvas, div, point, px,
+    Styled, TextRun, Window, WindowTextSystem, canvas, div, point, px,
 };
 use termoth_protocol::{
     MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, MthopResumeRefusal, MthopResumeRequest,
@@ -21,11 +21,9 @@ use crate::chrome::asks_hub::{
     is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
     render_cas_action_buttons, render_feedback_banner,
 };
-use crate::chrome::daemon_restart::name_chip;
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
-use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport};
-use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
+use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport, ForgetSummary};
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
@@ -46,7 +44,6 @@ pub const MAX_COMPOSER_DRAFT_BYTES: usize = 4096;
 /// vertical scroll container so narrow `640×420` windows never clip or stack competing scroll boxes.
 pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 
-const PEER_REPORT_MAX_HEIGHT_PX: f32 = 160.0;
 /// The border of a peer row, as `border_1` draws it.
 const ROW_BORDER_PX: f32 = 1.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
@@ -475,17 +472,31 @@ pub fn forgettable_shown_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> V
         .collect()
 }
 
-/// The scroll of the forget report; two are equal when they show the same part.
-#[derive(Debug, Clone, Default)]
-pub struct ReportScroll(pub ScrollHandle);
+/// Where the peer list is on screen, as last drawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerListArea(Rc<Cell<Bounds<Pixels>>>);
 
-impl PartialEq for ReportScroll {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.offset() == other.0.offset() && self.0.max_offset() == other.0.max_offset()
+impl PeerListArea {
+    /// Whether the pointer is over the list.
+    #[must_use]
+    pub fn holds_pointer(&self, window: &Window) -> bool {
+        window.is_window_hovered() && self.0.get().contains(&window.mouse_position())
+    }
+
+    /// Notes where its parent lands.
+    fn probe(&self) -> AnyElement {
+        let area = self.0.clone();
+        canvas(
+            move |bounds, window, _| area.set(bounds.intersect(&window.content_mask().bounds)),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .into_any_element()
     }
 }
-
-impl Eq for ReportScroll {}
 
 /// Where the arrow-key selection is on screen, as last drawn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -684,8 +695,8 @@ pub struct AgentViewModel {
     pub forgetting: Option<ForgetPlan>,
     /// How the last request to forget ended.
     pub peer_report: Option<ForgetReport>,
-    /// Where the report above is scrolled.
-    pub report_scroll: ReportScroll,
+    /// Where the list was last drawn.
+    pub peer_list_area: PeerListArea,
     /// A dialog is over the view, so no tooltip shows.
     pub dialog_open: bool,
     pub cursor_view: PeerCursorView,
@@ -1481,8 +1492,8 @@ fn render_roster_sections(
                                 .text_color(theme.colors.apagado)
                                 .child("MTHOP PEERS"),
                         )
-                        // The notice takes the chip's place, so no row moves.
-                        .child(if let Some(notice) = model.peer_notice.clone() {
+                        // In the header's own height, so no row moves.
+                        .children(model.peer_notice.clone().map(|notice| {
                             let mut said = div()
                                 .id("agent-view-peer-notice")
                                 .flex_1()
@@ -1497,26 +1508,8 @@ fn render_roster_sections(
                             if !model.dialog_open {
                                 said = said.tooltip(text_tooltip(theme, vec![notice]));
                             }
-                            said.into_any_element()
-                        } else {
-                            div()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(theme.geometry.radius_compact)
-                                .bg(theme.colors.noite)
-                                .border_1()
-                                .border_color(chrome_hairline(theme))
-                                .font(metric_font.clone())
-                                .text_size(px(9.5))
-                                .line_height(px(12.0))
-                                .text_color(theme.colors.apagado)
-                                .child(if model.can_forget {
-                                    "v5"
-                                } else {
-                                    "v5 · read-only"
-                                })
-                                .into_any_element()
-                        }),
+                            said
+                        })),
                 )
                 .child(
                     div()
@@ -1532,6 +1525,7 @@ fn render_roster_sections(
     if model.forgetting.is_some() || model.peer_report.is_some() {
         peers_section = peers_section.child(render_peer_report(theme, model, actions));
     }
+    peers_section = peers_section.relative().child(model.peer_list_area.probe());
 
     if model.peers.is_empty() {
         peers_section = peers_section.child(
@@ -2182,61 +2176,41 @@ fn forget_button(
         })
 }
 
-/// Answers wrap and scroll, so none is cut; names sit in their own boxes. Dismiss leads, and is
-/// missing while the request runs. Its line also says when there is more to scroll to.
+/// One line in the place of a row: what is being forgotten, or how it ended. A success is cut to
+/// its line; anything else takes two at most, whole in the tooltip.
 fn render_peer_report(
     theme: &TermothTheme,
     model: &AgentViewModel,
     actions: &AgentViewActions,
-) -> Div {
-    let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let hover_fg = theme.colors.papel;
-    let line = |sentence: SharedString, names: &[&str]| {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(2.0))
-            .child(div().w_full().child(sentence))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .children(
-                        names
-                            .iter()
-                            .map(|name| name_chip(theme, SharedString::from((*name).to_owned()))),
-                    ),
-            )
-    };
-    let mut lines = Vec::new();
-    if let Some(plan) = &model.forgetting {
+) -> Stateful<Div> {
+    let (label_font, _, _) = ui_label_font(theme);
+    let (line, tooltip, success, done) = if let Some(plan) = &model.forgetting {
         let (sentence, name) = plan.progress();
-        lines.push(line(sentence.into(), name.as_slice()));
-    }
-    if let Some(report) = &model.peer_report {
-        if let Some(notice) = &report.notice {
-            lines.push(line(SharedString::from(notice.text().to_owned()), &[]));
-        }
-        if !report.forgotten.is_empty() {
-            let names: Vec<&str> = report.forgotten.iter().map(String::as_str).collect();
-            lines.push(line("Forgotten:".into(), &names));
-        }
-        for (sentence, names) in &report.kept {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            lines.push(line(SharedString::from(sentence.clone()), &names));
-        }
-    }
-    let dismiss = model.forgetting.is_none().then(|| {
+        let line = match name {
+            Some(name) => format!("Forgetting {name}…"),
+            None => sentence.clone(),
+        };
+        let tooltip = std::iter::once(sentence)
+            .chain(name.map(str::to_owned))
+            .collect();
+        (line, tooltip, true, false)
+    } else {
+        let report = model.peer_report.clone().unwrap_or_default();
+        let ForgetSummary { line, tooltip } = report.summary();
+        (line, tooltip, report.leaves_by_itself(), true)
+    };
+    let tooltip: Vec<SharedString> = tooltip.into_iter().map(SharedString::from).collect();
+    let hover_fg = theme.colors.papel;
+    let dismiss = done.then(|| {
         let dismiss = Rc::clone(&actions.on_dismiss_peer_report);
         div()
             .id("agent-view-peer-report-dismiss")
-            .ml_auto()
+            .flex_shrink_0()
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .text_color(theme.colors.apagado)
             .cursor_pointer()
             .hover(move |s| s.text_color(hover_fg))
@@ -2247,55 +2221,46 @@ fn render_peer_report(
                 cx.stop_propagation();
                 dismiss(window, cx);
             })
-            .child("Dismiss")
+            .child("×")
     });
-    let scroll = &model.report_scroll.0;
-    let shown_hint = scroll_hint(scroll);
-    let hint = shown_hint.map(|hint| match hint {
-        ScrollHint::Below => div()
-            .text_color(theme.colors.cursor)
-            .child("More below, scroll to read"),
-        ScrollHint::Above => div().text_color(theme.colors.apagado).child("More above"),
-    });
-    let header = (hint.is_some() || dismiss.is_some()).then(|| {
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .children(hint)
-            .children(dismiss)
-    });
-    div()
+    let said = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(SharedString::from(line));
+    let said = if success {
+        said.truncate()
+    } else {
+        said.line_clamp(2).text_ellipsis()
+    };
+    let mut notice = div()
+        .id("agent-view-peer-report")
         .w_full()
         .flex_shrink_0()
         .px(px(8.0))
-        .py(px(6.0))
+        .py(px(5.0))
         .flex()
-        .flex_col()
-        .gap(px(3.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
         .rounded(px(6.0))
         .bg(theme.colors.noite)
         .border_1()
-        .border_color(overlay_hairline(theme))
-        .font(cap_font)
-        .text_size(cap_size)
-        .line_height(cap_lh)
-        .text_color(theme.colors.texto)
-        // The wheel over the report moves only the report, not the list behind it.
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .children(header)
-        .child(
-            div()
-                .id("agent-view-peer-report-lines")
-                .max_h(px(PEER_REPORT_MAX_HEIGHT_PX))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .children(lines),
-        )
-        .child(watch_scroll_hint(scroll, shown_hint))
+        .border_color(chrome_hairline(theme))
+        .font(label_font)
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(if success {
+            theme.colors.apagado
+        } else {
+            theme.colors.texto
+        })
+        .child(said)
+        .children(dismiss);
+    // Holds the names and reasons the line has no room for.
+    if !model.dialog_open {
+        notice = notice.tooltip(text_tooltip(theme, tooltip));
+    }
+    notice
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
@@ -3783,7 +3748,7 @@ mod tests {
             forgetting: None,
             peer_report: Some(ForgetReport::unknown(format!("report-{canary}"))),
             cursor_view: PeerCursorView::default(),
-            report_scroll: ReportScroll::default(),
+            peer_list_area: PeerListArea::default(),
             dialog_open: false,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
