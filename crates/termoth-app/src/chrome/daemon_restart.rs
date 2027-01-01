@@ -5,12 +5,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div,
+    ease_out_quint, px,
 };
 use termoth_ui::TermothTheme;
 
 use crate::chrome::asks_hub::badge_chip;
-use crate::chrome::{UiAction, chrome_hairline, overlay_hairline, ui_body_font, ui_label_font};
+use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
+use crate::chrome::{
+    UiAction, caption_font, chrome_hairline, overlay_hairline, ui_body_font, ui_label_font,
+};
 use crate::workspace_view::ASKS_HUB_REORDER_ACTION_GUARD;
 
 /// Which pointer presses a confirmation acts on, so that the click that opened it cannot also
@@ -80,6 +84,7 @@ impl std::fmt::Debug for DaemonRestartActions {
 pub fn render_daemon_restart(
     theme: &TermothTheme,
     dialog: &DaemonRestartDialog,
+    scroll: &ScrollHandle,
     actions: &DaemonRestartActions,
 ) -> AnyElement {
     let text = ConfirmationText {
@@ -98,6 +103,7 @@ pub fn render_daemon_restart(
         text,
         dialog.restart_focused,
         &dialog.presses,
+        scroll,
         actions,
     )
 }
@@ -157,16 +163,33 @@ pub(crate) fn name_chip(theme: &TermothTheme, name: SharedString) -> gpui::Div {
     .min_w(px(0.0))
 }
 
-/// The app's confirmation of a destructive action: a scrim, Cancel and the action in red.
+/// The app's confirmation of a destructive action: a scrim, Cancel and the action in red. The
+/// title and the buttons stay on screen; what is between them scrolls with `scroll`.
 #[must_use]
 pub fn render_confirmation(
     theme: &TermothTheme,
     text: ConfirmationText,
     confirm_focused: bool,
     presses: &PressGuard,
+    scroll: &ScrollHandle,
     actions: &DaemonRestartActions,
 ) -> AnyElement {
     let id = text.id;
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let shown_hint = scroll_hint(scroll);
+    let hint = shown_hint.map(|hint| {
+        let (label, color) = match hint {
+            ScrollHint::Below => ("More below, scroll to read · PgDn", theme.colors.cursor),
+            ScrollHint::Above => ("More above · PgUp", theme.colors.apagado),
+        };
+        div()
+            .flex_shrink_0()
+            .font(cap_font)
+            .text_size(cap_size)
+            .line_height(cap_lh)
+            .text_color(color)
+            .child(label)
+    });
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
 
@@ -206,6 +229,7 @@ pub fn render_confirmation(
     let card = div()
         .w(px(380.0))
         .max_w_full()
+        .max_h_full()
         .p(theme.geometry.spacing_lg)
         .flex()
         .flex_col()
@@ -220,6 +244,7 @@ pub fn render_confirmation(
         })
         .child(
             div()
+                .flex_shrink_0()
                 .font(label_font.clone())
                 .text_size(label_size)
                 .line_height(label_lh)
@@ -228,35 +253,45 @@ pub fn render_confirmation(
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(theme.geometry.spacing_xs)
-                .font(body_font)
-                .text_size(body_size)
-                .line_height(body_lh)
-                .text_color(theme.colors.texto)
-                .child(text.body)
-                .children(text.names.into_iter().map(|listed| {
+                .id(SharedString::from(format!("{id}-text")))
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme.geometry.spacing_sm)
-                        .child(name_chip(theme, listed.name))
-                        .children(listed.note.map(|note| {
+                        .flex_col()
+                        .gap(theme.geometry.spacing_xs)
+                        .font(body_font)
+                        .text_size(body_size)
+                        .line_height(body_lh)
+                        .text_color(theme.colors.texto)
+                        .child(text.body)
+                        .children(text.names.into_iter().map(|listed| {
                             div()
-                                .flex_shrink_0()
-                                .text_color(theme.colors.apagado)
-                                .child(note)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(theme.geometry.spacing_sm)
+                                .child(name_chip(theme, listed.name))
+                                .children(listed.note.map(|note| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(theme.colors.apagado)
+                                        .child(note)
+                                }))
                         }))
-                }))
-                .children(text.more)
-                .children(text.after),
+                        .children(text.more)
+                        .children(text.after),
+                ),
         )
+        .child(watch_scroll_hint(scroll, shown_hint))
+        .children(hint)
         .child(
             div()
                 .mt(theme.geometry.spacing_xs)
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .justify_end()

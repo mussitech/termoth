@@ -164,28 +164,28 @@ impl ForgetPlan {
         let results = match reply {
             MthopForgetReply::Answered(results) => results,
             MthopForgetReply::Unsupported => {
-                return ForgetReport::notice(
+                return ForgetReport::nothing_forgotten(
                     "Nothing was forgotten: this daemon is too old to forget sessions.",
                 );
             }
             MthopForgetReply::TooManySessions => {
-                return ForgetReport::notice(
+                return ForgetReport::nothing_forgotten(
                     "Nothing was forgotten: too many sessions in one request.",
                 );
             }
             MthopForgetReply::TooManyPending => {
-                return ForgetReport::notice(
+                return ForgetReport::nothing_forgotten(
                     "Nothing was forgotten: earlier forget requests are still running.",
                 );
             }
             MthopForgetReply::NoAnswer => {
-                return ForgetReport::notice(
+                return ForgetReport::unknown(
                     "Forget sessions: the daemon did not answer in time, so the result is \
                      unknown. Check the list.",
                 );
             }
             MthopForgetReply::Failed(raw) => {
-                return ForgetReport::notice(format!(
+                return ForgetReport::unknown(format!(
                     "Forget sessions: the result is unknown ({}). Check the list.",
                     reason(raw)
                 ));
@@ -220,9 +220,43 @@ impl ForgetPlan {
                 }
                 None => "The daemon gave no answer for:".to_owned(),
             };
-            report.kept.push((sentence, target.name.clone()));
+            let name = target.name.clone();
+            match report.kept.iter_mut().find(|(said, _)| *said == sentence) {
+                Some((_, names)) => names.push(name),
+                None => report.kept.push((sentence, vec![name])),
+            }
         }
         report
+    }
+}
+
+/// What is said when there was no answer per session.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ForgetNotice {
+    /// The request was not run.
+    NothingForgotten(String),
+    /// It may have run: the person has to look.
+    ResultUnknown(String),
+}
+
+impl fmt::Debug for ForgetNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::NothingForgotten(_) => "NothingForgotten",
+            Self::ResultUnknown(_) => "ResultUnknown",
+        };
+        f.debug_struct(kind)
+            .field("text_len", &self.text().len())
+            .finish()
+    }
+}
+
+impl ForgetNotice {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::NothingForgotten(text) | Self::ResultUnknown(text) => text,
+        }
     }
 }
 
@@ -231,17 +265,26 @@ impl ForgetPlan {
 pub struct ForgetReport {
     /// The names the daemon reports as forgotten, and no others.
     pub forgotten: Vec<String>,
-    /// A sentence and the name it is about, for every other session of an answer.
-    pub kept: Vec<(String, String)>,
+    /// Every other session of an answer: each sentence once, with the names it is about.
+    pub kept: Vec<(String, Vec<String>)>,
     /// Set, with no names, when there was no answer per session.
-    pub notice: Option<String>,
+    pub notice: Option<ForgetNotice>,
 }
 
 impl ForgetReport {
     #[must_use]
-    pub fn notice(text: impl Into<String>) -> Self {
+    pub fn nothing_forgotten(text: impl Into<String>) -> Self {
+        Self::notice(ForgetNotice::NothingForgotten(text.into()))
+    }
+
+    #[must_use]
+    pub fn unknown(text: impl Into<String>) -> Self {
+        Self::notice(ForgetNotice::ResultUnknown(text.into()))
+    }
+
+    fn notice(notice: ForgetNotice) -> Self {
         Self {
-            notice: Some(text.into()),
+            notice: Some(notice),
             ..Self::default()
         }
     }
@@ -252,7 +295,10 @@ impl fmt::Debug for ForgetReport {
         f.debug_struct("ForgetReport")
             .field("forgotten_len", &self.forgotten.len())
             .field("kept_len", &self.kept.len())
-            .field("notice_len", &self.notice.as_deref().map(str::len))
+            .field(
+                "notice_len",
+                &self.notice.as_ref().map(|notice| notice.text().len()),
+            )
             .finish()
     }
 }
@@ -352,7 +398,11 @@ mod tests {
             .collect();
         let report = plan.report(&MthopForgetReply::Answered(results), str::to_owned);
         assert_eq!(report.forgotten, ["peer-1"]);
-        let kept: Vec<_> = report.kept.iter().map(|(_, name)| name.clone()).collect();
+        let kept: Vec<_> = report
+            .kept
+            .iter()
+            .flat_map(|(_, names)| names.clone())
+            .collect();
         let others: Vec<_> = (2..=7).map(|key| format!("peer-{key}")).collect();
         assert_eq!(kept, others);
         for reply in [
@@ -364,7 +414,15 @@ mod tests {
         ] {
             let report = plan.report(&reply, str::to_owned);
             assert!(report.forgotten.is_empty() && report.kept.is_empty());
-            assert!(report.notice.is_some());
+            let unknown = matches!(
+                reply,
+                MthopForgetReply::NoAnswer | MthopForgetReply::Failed(_)
+            );
+            assert!(matches!(
+                (report.notice, unknown),
+                (Some(ForgetNotice::ResultUnknown(_)), true)
+                    | (Some(ForgetNotice::NothingForgotten(_)), false)
+            ));
         }
     }
 }
