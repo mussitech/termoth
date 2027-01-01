@@ -853,23 +853,8 @@ impl Redactor {
         single_line: bool,
         max_bytes: usize,
     ) -> (String, usize) {
-        let (text, count, _) =
-            self.redact_and_sanitize_noting_shell_syntax(raw, single_line, max_bytes);
-        (text, count)
-    }
-
-    /// Like [`Self::redact_and_sanitize_with_count`], also saying whether the part of `raw` that
-    /// the markers replaced may be shell syntax: see [`has_shell_syntax`], or a blank between an
-    /// assignment sign and the hidden text.
-    #[must_use]
-    pub fn redact_and_sanitize_noting_shell_syntax(
-        &self,
-        raw: &str,
-        single_line: bool,
-        max_bytes: usize,
-    ) -> (String, usize, bool) {
         if raw.is_empty() {
-            return (String::new(), 0, false);
+            return (String::new(), 0);
         }
 
         let report_raw = self.redact_with_report(raw);
@@ -949,7 +934,6 @@ impl Redactor {
             return (
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
                 0,
-                false,
             );
         }
 
@@ -1000,7 +984,6 @@ impl Redactor {
             return (
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
                 0,
-                false,
             );
         }
 
@@ -1009,9 +992,6 @@ impl Redactor {
         let mut redacted = String::with_capacity(pre_cleaned.len());
         let mut cursor = 0usize;
         let mut emitted_count = 0usize;
-        // The markers replace `pre_cleaned`, which has lost some of the controls `raw` holds.
-        let raw_to_pre = has_pre_clean.then(|| build_raw_to_pre_offsets(raw));
-        let mut hides_shell_syntax = false;
         for (start, end, _priority, kind) in merged {
             if start < cursor || end > pre_cleaned.len() || start >= end {
                 continue;
@@ -1027,7 +1007,6 @@ impl Redactor {
                 redacted.push_str(&hash_prefix);
                 redacted.push(']');
                 emitted_count += 1;
-                hides_shell_syntax |= removed_shell_syntax(raw, raw_to_pre.as_deref(), start..end);
             }
             cursor = end;
         }
@@ -1038,7 +1017,6 @@ impl Redactor {
         (
             truncate_utf8(&redacted, max_bytes).to_owned(),
             emitted_count,
-            hides_shell_syntax,
         )
     }
 
@@ -1657,33 +1635,6 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
         }
     });
     map
-}
-
-/// Whether `text` holds a character that can end one shell command and start another, or a line
-/// break or control blank. A plain character test, whatever the quoting, tool or shell.
-#[must_use]
-pub fn has_shell_syntax(text: &str) -> bool {
-    text.contains([
-        ';', '&', '|', '<', '>', '(', ')', '`', '\n', '\t', '\r', '\x0b', '\x0c', '\u{85}',
-        '\u{2028}', '\u{2029}',
-    ])
-}
-
-/// [`has_shell_syntax`] on the original text behind `hidden`, a span of the pre-cleaned view, and
-/// on the blanks that keep it apart from an assignment sign.
-fn removed_shell_syntax(raw: &str, raw_to_pre: Option<&[usize]>, hidden: Range<usize>) -> bool {
-    let (start, end) = raw_to_pre.map_or((hidden.start, hidden.end), |map| {
-        let start = map.partition_point(|&pre| pre <= hidden.start);
-        let end = map.partition_point(|&pre| pre < hidden.end);
-        (raw.floor_char_boundary(start.saturating_sub(1)), end)
-    });
-    let before = raw
-        .get(..start)
-        .unwrap_or_default()
-        .trim_end_matches(['"', '\'']);
-    let unblanked = before.trim_end_matches(|c: char| c.is_whitespace() || c.is_control());
-    raw.get(start..end).is_some_and(has_shell_syntax)
-        || unblanked.len() < before.len() && unblanked.ends_with('=')
 }
 
 fn is_collapsed_control(ch: char, keep_lf: bool) -> bool {
