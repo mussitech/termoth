@@ -163,6 +163,10 @@ impl fmt::Debug for ConfirmationText {
 /// A name and what is said about it.
 pub struct ListedName {
     pub name: SharedString,
+    /// The app's word and a second name, each apart so that neither name can pass for it.
+    pub asked: Option<(SharedString, SharedString)>,
+    /// Text from outside the app, on its own line.
+    pub quote: Option<SharedString>,
     pub note: Option<SharedString>,
 }
 
@@ -338,18 +342,41 @@ pub fn render_confirmation(
                         .text_color(theme.colors.texto)
                         .child(text.body)
                         .children(text.names.into_iter().map(|listed| {
-                            div()
+                            let mut names = div()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.geometry.spacing_xs)
+                                .child(name_chip(theme, listed.name));
+                            if let Some((word, asked)) = listed.asked {
+                                names = names
+                                    .child(div().flex_shrink_0().child(word))
+                                    .child(name_chip(theme, asked));
+                            }
+                            let row = div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap(theme.geometry.spacing_sm)
-                                .child(name_chip(theme, listed.name))
+                                .child(names)
                                 .children(listed.note.map(|note| {
                                     div()
                                         .flex_shrink_0()
                                         .text_color(theme.colors.apagado)
                                         .child(note)
+                                }));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(theme.geometry.spacing_xs)
+                                .child(row)
+                                .children(listed.quote.map(|quote| {
+                                    div()
+                                        .w_full()
+                                        .text_color(theme.colors.apagado)
+                                        .child(div().w_full().line_clamp(2).child(quote))
                                 }))
                         }))
                         .children(text.after),

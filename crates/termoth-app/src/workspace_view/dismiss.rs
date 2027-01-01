@@ -1,0 +1,389 @@
+//! The view's side of [`crate::chrome::ask_dismiss`]. The state belongs to the window, so a
+//! result is kept when the asks list closes while a request runs.
+
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::{AnyElement, Context, ScrollHandle, SharedString, WeakEntity};
+use termoth_protocol::{MthopDismissSupport, PendingAskSummary};
+use termoth_ui::TermothTheme;
+
+use super::{WorkspaceView, unix_now_ms};
+use crate::chrome::ask_dismiss::{
+    DismissDialog, DismissReport, DismissTarget, dismiss_report, dismiss_targets, has_old_questions,
+};
+use crate::chrome::asks_hub::{AsksHubFeedback, DismissView};
+use crate::chrome::daemon_restart::{
+    ConfirmationChoice, DaemonRestartActions, PressGuard, render_confirmation,
+};
+use crate::chrome::peer_actions::{DialogFocus, ForgetAge};
+use crate::chrome::scroll_hint::scroll_by_key;
+use crate::control_plane_state::agent_question_parties;
+use crate::runtime::{DismissRun, DismissStop, DismissSupportAnswer};
+
+/// The dismissal of one window.
+#[derive(Debug, Default)]
+pub(super) struct QuestionDismiss {
+    /// The latest answer on this connection.
+    support: Option<DismissSupportAnswer>,
+    checking: bool,
+    /// Changes with the connection, so that an answer of an earlier one is dropped.
+    connection: u64,
+    dialog: Option<DismissDialog>,
+    /// What the request running sent.
+    running: Option<Vec<DismissTarget>>,
+    report: Option<DismissReport>,
+    /// The report has been on screen, so the next opening of the list starts without it.
+    report_seen: bool,
+}
+
+impl QuestionDismiss {
+    /// Only one confirmation or sheet is open at a time.
+    pub(super) fn close_dialog(&mut self) {
+        self.dialog = None;
+    }
+}
+
+impl WorkspaceView {
+    /// Asks, off the UI thread, whether questions can be dismissed.
+    pub(super) fn check_dismiss_support(&mut self, cx: &mut Context<Self>) {
+        if cfg!(windows) || self.question_dismiss.checking {
+            return;
+        }
+        let Some(answer) = self.daemon.read_mthop_dismiss_support() else {
+            return;
+        };
+        self.question_dismiss.checking = true;
+        let connection = self.question_dismiss.connection;
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let answer = answer
+                .await
+                .unwrap_or_else(|_| Err("the check stopped".to_owned()));
+            let _ = this.update(cx, |view, cx| {
+                if view.question_dismiss.connection != connection {
+                    return;
+                }
+                view.question_dismiss.checking = false;
+                view.question_dismiss.support = Some(answer);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn dismiss_on_hub_opened(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.question_dismiss;
+        if std::mem::take(&mut state.report_seen) {
+            state.report = None;
+        } else {
+            state.report_seen = state.report.is_some();
+        }
+        self.check_dismiss_support(cx);
+    }
+
+    /// A confirmation and an answer about support never carry over to another connection.
+    pub(super) fn dismiss_on_connection_change(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.question_dismiss;
+        state.dialog = None;
+        state.support = None;
+        state.checking = false;
+        state.connection = state.connection.wrapping_add(1);
+        if self.control_plane.asks_hub.open {
+            self.check_dismiss_support(cx);
+        }
+    }
+
+    /// The open confirmation. It goes with the opening of the asks list it was asked from.
+    fn dismiss_dialog(&self) -> Option<&DismissDialog> {
+        self.question_dismiss.dialog.as_ref().filter(|dialog| {
+            self.control_plane.asks_hub.open && dialog.opened_in == self.asks_hub_generation
+        })
+    }
+
+    pub(super) fn dismiss_dialog_open(&self) -> bool {
+        self.dismiss_dialog().is_some()
+    }
+
+    fn can_dismiss(&self) -> bool {
+        self.question_dismiss.running.is_none()
+            && matches!(
+                self.question_dismiss.support,
+                Some(Ok(Some(MthopDismissSupport::Available)))
+            )
+    }
+
+    /// A question as the confirmation shows it, cleaned. Its text is cleaned only for the
+    /// dialog that shows it.
+    fn question_target(&self, ask: &PendingAskSummary, quoted: bool) -> DismissTarget {
+        let (name, asked) = match agent_question_parties(ask, &self.control_plane.mthop_peers) {
+            Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
+            None => (self.sanitize(&ask.title), None),
+        };
+        let question = if quoted {
+            self.sanitize(&ask.detail)
+        } else {
+            String::new()
+        };
+        DismissTarget::new(ask, name, asked, &question)
+    }
+
+    /// Opens the confirmation about one question, or, without an id, about the old ones.
+    pub(super) fn ask_dismiss_questions(&mut self, ask_id: Option<&str>) {
+        if !self.can_dismiss() || !self.control_plane.asks_hub.open {
+            return;
+        }
+        let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
+            self.question_target(ask, ask_id == Some(ask.ask_id.as_str()))
+        });
+        let presses = PressGuard::new(Instant::now());
+        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
+        let dialog = match ask_id {
+            Some(ask_id) => DismissDialog::one(targets, ask_id, now, opened_in, presses),
+            None => DismissDialog::old(targets, now, opened_in, presses),
+        };
+        if dialog.is_some() {
+            self.confirmation_scroll = ScrollHandle::new();
+            self.question_dismiss.dialog = dialog;
+        }
+    }
+
+    /// Runs only from the confirmation, and sends what it listed.
+    fn confirm_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.dismiss_dialog().is_none() {
+            return;
+        }
+        let Some(dialog) = self.question_dismiss.dialog.take() else {
+            return;
+        };
+        let sent = dialog.picked();
+        if sent.is_empty() || self.question_dismiss.running.is_some() {
+            return;
+        }
+        self.question_dismiss.report = None;
+        let requests = sent.iter().map(|target| target.request.clone()).collect();
+        let Some(run) = self.daemon.dismiss_mthop_questions(requests) else {
+            let run = DismissRun {
+                results: Vec::new(),
+                stopped: Some(DismissStop::NotConnected),
+            };
+            self.finish_dismiss(&sent, &run, cx);
+            return;
+        };
+        self.question_dismiss.running = Some(sent);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let run = run.await.unwrap_or_else(|_| DismissRun {
+                results: Vec::new(),
+                stopped: Some(DismissStop::Unknown),
+            });
+            let _ = this.update(cx, |view, cx| {
+                if let Some(sent) = view.question_dismiss.running.take() {
+                    view.finish_dismiss(&sent, &run, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_dismiss(&mut self, sent: &[DismissTarget], run: &DismissRun, cx: &mut Context<Self>) {
+        let report = dismiss_report(sent, run, |raw| self.sanitize(raw));
+        // No button is left that can only fail again.
+        match run.stopped {
+            Some(DismissStop::NotInstalled) => {
+                self.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::NotInstalled)));
+            }
+            Some(DismissStop::TooOld) => {
+                self.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::TooOld)));
+            }
+            _ => {}
+        }
+        self.control_plane.drop_dismissed_questions(&report.closed);
+        self.question_dismiss.report = Some(report);
+        self.question_dismiss.report_seen = self.control_plane.asks_hub.open;
+        self.sync_all_pane_attention(cx);
+        self.daemon
+            .refresh_control_plane(self.control_plane.timeline_filter_pane);
+    }
+
+    pub(super) fn clear_dismiss_report(&mut self) {
+        self.question_dismiss.report = None;
+        self.question_dismiss.report_seen = false;
+    }
+
+    /// An open confirmation captures every key, with the guards of the other confirmations.
+    /// `false` with none open.
+    pub(super) fn handle_dismiss_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.dismiss_dialog() else {
+            return false;
+        };
+        let (focus, has_age) = (dialog.focus, dialog.age.is_some());
+        let confirm = match key {
+            "escape" => false,
+            "enter" | "space" if !held => {
+                // On the age they answer nothing.
+                if focus == DialogFocus::Age {
+                    return true;
+                }
+                focus == DialogFocus::Confirm
+            }
+            "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
+                scroll_by_key(&self.confirmation_scroll, key);
+                return true;
+            }
+            _ => {
+                if let Some(dialog) = self.question_dismiss.dialog.as_mut() {
+                    match key {
+                        "left" | "right" if focus == DialogFocus::Age => {
+                            dialog.step_age(key == "right");
+                        }
+                        "left" | "right" => {
+                            dialog.focus = match focus {
+                                DialogFocus::Cancel => DialogFocus::Confirm,
+                                _ => DialogFocus::Cancel,
+                            };
+                        }
+                        "tab" if shift => dialog.focus = focus.previous(true, has_age),
+                        "tab" => dialog.focus = focus.next(true, has_age),
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+        };
+        if confirm {
+            self.confirm_dismiss(cx);
+        } else {
+            self.question_dismiss.dialog = None;
+        }
+        true
+    }
+
+    pub(super) fn render_dismiss_confirmation(
+        &self,
+        theme: &TermothTheme,
+        view: WeakEntity<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.dismiss_dialog()?;
+        let actions = DaemonRestartActions {
+            on_confirm: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.confirm_dismiss(cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_cancel: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.question_dismiss.dialog = None;
+                        cx.notify();
+                    });
+                })
+            },
+        };
+        let choice = dialog.age.map(|age| {
+            let choices = dialog.choices();
+            let ages: Vec<ForgetAge> = choices.iter().map(|(age, _)| *age).collect();
+            ConfirmationChoice {
+                label: "Older than:".into(),
+                options: choices
+                    .iter()
+                    .map(|(age, count)| format!("{} · {count}", age.label()).into())
+                    .collect(),
+                selected: ages
+                    .iter()
+                    .position(|option| *option == age)
+                    .unwrap_or_default(),
+                focused: dialog.focus == DialogFocus::Age,
+                on_select: Rc::new(move |index, _, cx| {
+                    let Some(age) = ages.get(index).copied() else {
+                        return;
+                    };
+                    let _ = view.update(cx, |this, cx| {
+                        if let Some(dialog) = this.question_dismiss.dialog.as_mut() {
+                            dialog.set_age(age);
+                        }
+                        cx.notify();
+                    });
+                }),
+            }
+        });
+        Some(render_confirmation(
+            theme,
+            dialog.confirmation(),
+            dialog.focus == DialogFocus::Confirm,
+            &dialog.presses,
+            &self.confirmation_scroll,
+            &actions,
+            choice,
+        ))
+    }
+
+    /// What the asks list shows about dismissing.
+    pub(super) fn dismiss_view(&self) -> DismissView {
+        let state = &self.question_dismiss;
+        let offered = matches!(
+            state.support,
+            Some(Ok(Some(MthopDismissSupport::Available)))
+        );
+        let status: Option<SharedString> = if let Some(sent) = &state.running {
+            let what = match sent.len() {
+                1 => "1 question".to_owned(),
+                n => format!("{n} questions"),
+            };
+            Some(format!("Dismissing {what}, this can take a couple of minutes.").into())
+        } else if cfg!(windows) {
+            Some("Dismissing questions is not available on Windows yet.".into())
+        } else {
+            match &state.support {
+                None | Some(Ok(Some(MthopDismissSupport::Available))) => None,
+                Some(Ok(None)) => Some(
+                    "To dismiss questions, restart the daemon, which closes every terminal.".into(),
+                ),
+                Some(Ok(Some(MthopDismissSupport::NotInstalled))) => {
+                    Some("To dismiss questions here, install mthop.".into())
+                }
+                Some(Ok(Some(MthopDismissSupport::TooOld))) => {
+                    Some("To dismiss questions here, run `mthop update` yourself.".into())
+                }
+                Some(Ok(Some(MthopDismissSupport::Failed(why)))) | Some(Err(why)) => Some(
+                    format!(
+                        "Cannot dismiss now ({}). Refresh to check again.",
+                        self.sanitize(why)
+                    )
+                    .into(),
+                ),
+            }
+        };
+        DismissView {
+            offered,
+            running: state
+                .running
+                .iter()
+                .flatten()
+                .map(|target| target.request.ask_id.clone())
+                .collect(),
+            old: offered && has_old_questions(&self.control_plane.pending_asks, unix_now_ms()),
+            status,
+            notes: state
+                .report
+                .iter()
+                .flat_map(|report| &report.notes)
+                .map(|(id, note)| (id.clone(), note.clone().into()))
+                .collect(),
+            summary: state.report.as_ref().map(|report| AsksHubFeedback {
+                kind: report.kind,
+                message: report.line.clone().into(),
+            }),
+        }
+    }
+}

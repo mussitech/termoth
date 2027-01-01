@@ -782,8 +782,8 @@ impl DaemonClient {
         }
     }
 
-    /// Has `mthop` close open questions. `None` from a daemon too old to. The reply can take the
-    /// better part of a minute.
+    /// Has `mthop` close open questions. `None` from a daemon too old to. The reply can take up to
+    /// about 127 seconds.
     pub async fn dismiss_mthop_questions(
         &self,
         questions: Vec<MthopDismissRequest>,

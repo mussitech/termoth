@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -348,6 +348,10 @@ pub struct ControlPlaneState {
     latest_event_seq: u64,
     last_snapshot_seq: Option<u64>,
     optimistic_approvals: BTreeMap<ApprovalId, (u64, PendingAskSummary)>,
+    /// Id and time of questions the daemon reported closed, which a list read earlier may still
+    /// carry.
+    /// In the order they were closed.
+    dismissed_questions: VecDeque<(String, u64)>,
     resolved_tombstones: BTreeMap<ApprovalId, ResolvedTombstone>,
     /// Approvals this connection has shown as pending.
     listed_approvals: BTreeSet<ApprovalId>,
@@ -443,6 +447,12 @@ impl ControlPlaneState {
         }
     }
 
+    /// Whether this connection has listed the pending asks yet.
+    #[must_use]
+    pub const fn has_snapshot(&self) -> bool {
+        self.last_snapshot_seq.is_some()
+    }
+
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
     /// `snapshot_seq`, ignoring strictly older out-of-order snapshots, preserving daemon
     /// intra-tier ordering, blocking stale-snapshot resurrection of newer resolutions,
@@ -463,6 +473,7 @@ impl ControlPlaneState {
 
         let mut merged: Vec<PendingAskSummary> = asks
             .into_iter()
+            .filter(|ask| !self.is_dismissed_question(ask))
             .filter(|ask| {
                 !ask.approval_id.is_some_and(|id| {
                     self.resolved_tombstones
@@ -507,6 +518,59 @@ impl ControlPlaneState {
         self.pending_asks = merged;
         self.bump_generation();
         self.reconcile_selection_only();
+    }
+
+    fn is_dismissed_question(&self, ask: &PendingAskSummary) -> bool {
+        ask.source == PendingAskSource::MthopMessage
+            && !self.dismissed_questions.is_empty()
+            && self
+                .dismissed_questions
+                .contains(&(ask.ask_id.clone(), ask.created_at_ms))
+    }
+
+    /// Takes the questions the daemon reported closed, by id and time, off the list.
+    pub fn drop_dismissed_questions(&mut self, closed: &[(String, u64)]) {
+        for question in closed {
+            if !self.dismissed_questions.contains(question) {
+                self.dismissed_questions.push_back(question.clone());
+            }
+        }
+        while self.dismissed_questions.len() > MAX_PENDING_ASKS {
+            self.dismissed_questions.pop_front();
+        }
+        let next = self.question_nearest_a_leaving_selection();
+        let mut asks = std::mem::take(&mut self.pending_asks);
+        asks.retain(|ask| !self.is_dismissed_question(ask));
+        self.pending_asks = asks;
+        self.bump_generation();
+        self.reconcile_selection_only();
+        if let Some(next) = next {
+            self.asks_hub.selected_ask_id = next;
+            self.collapse_inspect_off_selection();
+        }
+    }
+
+    /// `Some` when the selected ask is one that is leaving: the question nearest to it, or
+    /// nothing. Never an approval, which the approve key would then act on.
+    fn question_nearest_a_leaving_selection(&self) -> Option<Option<String>> {
+        let selected = self.asks_hub.selected_ask_id.as_deref()?;
+        let from = self
+            .pending_asks
+            .iter()
+            .position(|ask| ask.ask_id == selected)?;
+        if !self.is_dismissed_question(self.pending_asks.get(from)?) {
+            return None;
+        }
+        let nearest = self
+            .pending_asks
+            .iter()
+            .enumerate()
+            .filter(|(_, ask)| {
+                ask.source == PendingAskSource::MthopMessage && !self.is_dismissed_question(ask)
+            })
+            // The one after, when two are as near.
+            .min_by_key(|&(at, _)| (at.abs_diff(from), at < from));
+        Some(nearest.map(|(_, ask)| ask.ask_id.clone()))
     }
 
     /// Replaces the discovered `mthop` peer list from an authoritative daemon snapshot,
@@ -958,6 +1022,7 @@ impl ControlPlaneState {
         self.timeline_filter_pane = None;
         self.pending_asks.clear();
         self.optimistic_approvals.clear();
+        self.dismissed_questions.clear();
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
         self.mthop_places.clear();
