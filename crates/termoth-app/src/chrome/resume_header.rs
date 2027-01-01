@@ -18,6 +18,8 @@ pub enum ResumeButton {
     None,
     Resume,
     Resuming,
+    /// Open in another terminal.
+    GoThere,
     /// The daemon is not connected.
     Offline,
 }
@@ -120,14 +122,20 @@ pub fn render_resume_items(
         ResumeButton::None => None,
         ResumeButton::Resume => Some(("Resume", Some(&actions.on_resume))),
         ResumeButton::Resuming => Some(("Resuming…", None)),
+        ResumeButton::GoThere => Some(("Go to it", Some(&actions.on_resume))),
         ResumeButton::Offline => Some(("Resume", None)),
     };
     if let Some((label, action)) = resume {
+        let hint = if header.button == ResumeButton::GoThere {
+            "Show the terminal where this session is open"
+        } else {
+            "Open this session here (also in the command palette)"
+        };
         row = row.child(button(
             theme,
             format!("resume-{id}"),
             label,
-            "Open this session here (also in the command palette)",
+            hint,
             pane_id,
             action,
         ));

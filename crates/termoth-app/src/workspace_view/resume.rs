@@ -13,7 +13,9 @@ use termoth_protocol::{
 use termoth_ui::SessionBadgeKind;
 use termoth_ui::layout::{ProjectId, TabId};
 
-use super::{ATTACH_WITHOUT_RESIZE, PendingResume, Selection, WorkspaceView, sanitize_local_cwd};
+use super::{
+    ATTACH_WITHOUT_RESIZE, JumpTrigger, PendingResume, Selection, WorkspaceView, sanitize_local_cwd,
+};
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
 use crate::runtime::{ResumedPane, SpawnPurpose};
@@ -444,7 +446,7 @@ impl WorkspaceView {
     fn request_for(&self, pane_id: PaneId) -> Option<MthopResumeRequest> {
         match self.offer_for(pane_id)?.1? {
             Offer::Resume(request) => Some(request),
-            Offer::Blocked(_) | Offer::Forgotten => None,
+            Offer::Blocked(_) | Offer::Forgotten | Offer::Elsewhere(_) => None,
         }
     }
 
@@ -489,6 +491,15 @@ impl WorkspaceView {
                 ResumeButton::None,
             ),
             Some(Offer::Forgotten) => (format!("mthop no longer knows {name}"), ResumeButton::None),
+            Some(Offer::Elsewhere(there))
+                if there != pane_id && self.workspace.contains_pane(there) =>
+            {
+                (
+                    format!("{name} is open in another terminal"),
+                    ResumeButton::GoThere,
+                )
+            }
+            Some(Offer::Elsewhere(_)) => return None,
             None if !self.daemon.accepts_pane_ops() => (was_running(), ResumeButton::Offline),
             None => return None,
         };
@@ -505,6 +516,21 @@ impl WorkspaceView {
                 && resumable.first() == Some(&pane_id)
                 && self.resume.queue.is_empty(),
         })
+    }
+
+    /// The header's button: to where the session is open, or else resume it here.
+    pub(super) fn resume_or_go(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.offer_for(pane_id).and_then(|(_, offer)| offer) {
+            Some(Offer::Elsewhere(there)) => {
+                self.open_peer_pane(there, JumpTrigger::Pointer, window, cx);
+            }
+            _ => self.resume_here(pane_id, cx),
+        }
     }
 
     /// Resumes the session a terminal was running, into that terminal's place.

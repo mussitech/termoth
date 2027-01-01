@@ -273,6 +273,7 @@ A terminal that was running an mthop session also offers to bring it back. It is
 - No session starts without a click. The same actions are in the command palette.
 - `Resume` puts the session in the place of the empty shell. A shell that was used stays, and the session opens in a new tab.
 - While resuming the button reads `Resuming…` and does nothing. A refusal is written after the name and the button stays. A session that cannot be resumed, or that mthop no longer knows, is said in one line with no `Resume`.
-- The offer leaves once the session is open somewhere else or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
+- A session open in another Termoth terminal reads "`name` is open in another terminal", with `Go to it`, which only moves the focus.
+- The offer leaves once the session is open outside Termoth or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
 - Which session a terminal runs is read from the daemon every `10s`, every `60s` while the window is not on screen, and when it comes back. The daemon reads the bus file and process ancestry; no program is started.
 - Closing a session on purpose is told from a shutdown by time: it is forgotten only after a connected daemon has shown the terminal alive without it for 15 seconds.

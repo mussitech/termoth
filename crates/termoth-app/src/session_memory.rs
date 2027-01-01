@@ -72,6 +72,8 @@ pub enum Offer {
     Resume(MthopResumeRequest),
     Blocked(MthopResumeRefusal),
     Forgotten,
+    /// Open in that terminal of Termoth.
+    Elsewhere(PaneId),
 }
 
 /// What the latest peer list says about `name`. `None` shows no strip.
@@ -84,8 +86,10 @@ pub fn offer(name: &str, peers: &[MthopPeerSummary], places: &[PeerPlace]) -> Op
     let Some((peer, place)) = peers.iter().zip(places).find(|(peer, _)| peer.name == name) else {
         return Some(Offer::Forgotten);
     };
-    if place.location != MthopPeerLocation::Closed {
-        return None;
+    match place.location {
+        MthopPeerLocation::Closed => {}
+        MthopPeerLocation::InPane(pane) => return Some(Offer::Elsewhere(pane)),
+        _ => return None,
     }
     let resumable = place.resume?;
     Some(match resumable.blocked {
@@ -191,14 +195,15 @@ impl SessionMemory {
                 MthopPeerLocation::InPane(pane) if live.contains(&pane) => Some(pane),
                 _ => None,
             };
-            // Open somewhere: no other terminal offers it.
+            // Open outside Termoth: nothing here offers it. Open in a terminal: the offers stay
+            // to point there, and other terminals drop what they last saw of it.
             let elsewhere: Vec<PaneId> = self
                 .panes
                 .iter()
                 .filter(|(pane, session)| {
                     Some(**pane) != here
                         && session.name == peer.name
-                        && (session.offered || here.is_some())
+                        && session.offered != here.is_some()
                 })
                 .map(|(pane, _)| *pane)
                 .collect();

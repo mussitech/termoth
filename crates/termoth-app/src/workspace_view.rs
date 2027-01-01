@@ -8788,8 +8788,10 @@ impl Render for WorkspaceView {
                 resume: ResumeActions {
                     on_resume: {
                         let view = view.clone();
-                        Rc::new(move |pane_id, _, cx| {
-                            let _ = view.update(cx, |this, cx| this.resume_here(pane_id, cx));
+                        Rc::new(move |pane_id, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.resume_or_go(pane_id, window, cx);
+                            });
                         })
                     },
                     on_resume_all: {
