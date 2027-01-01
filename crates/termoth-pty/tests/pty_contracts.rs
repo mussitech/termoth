@@ -455,6 +455,54 @@ fn pty_unix_grandchild_holding_slave_does_not_hang_close() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Linux does not end a blocked PTY write when the child dies, so the close has to.
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_linux_close_ends_a_write_blocked_on_a_full_input_buffer() -> Result<(), Box<dyn Error>> {
+    /// Kills the process that keeps the terminal open, also when an assertion fails.
+    struct Survivor(String);
+    impl Drop for Survivor {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("kill").arg(&self.0).status();
+        }
+    }
+
+    // The child never reads. `setsid` puts the survivor out of reach of the close's signals.
+    let script = "stty raw -echo; setsid sleep 30 & printf 'survivor=%s;' \"$!\"; exec sleep 30";
+    let cfg = PtyConfig {
+        program: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        grace_period_ms: 200,
+        ..PtyConfig::default()
+    };
+    let session = PtySession::spawn(cfg)?;
+    let output = read_until_contains(&session, &mut Vec::new(), ";", Duration::from_secs(5))?;
+    let pid = output
+        .split_once("survivor=")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map(|(pid, _)| pid.parse::<u32>())
+        .ok_or("no survivor pid in PTY output")??;
+    let _survivor = Survivor(pid.to_string());
+
+    let writer = session.writer();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || done_tx.send(writer.write_all(&vec![b'x'; 1 << 20])));
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a megabyte fit in the input buffer of a child that does not read"
+    );
+
+    session.close()?;
+    let written = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "write_all was still blocked after close")?;
+    assert!(
+        written.is_err(),
+        "unread input cannot all have been written"
+    );
+    Ok(())
+}
+
 #[test]
 fn pty_drain_on_close_stress_and_double_close_idempotency() -> Result<(), Box<dyn Error>> {
     const CYCLES: usize = 20;
