@@ -65,18 +65,28 @@ fn started_at_us(info: &libc::proc_bsdinfo) -> u64 {
 pub struct ProcessUsage {
     pub parent_pid: Option<u32>,
     /// Unix time in microseconds: tells a process from a later one with the same id.
-    pub started_at_us: u64,
+    pub started_at_us: Option<u64>,
     /// User and system time used so far.
     pub cpu_time_ns: u64,
     pub rss_bytes: u64,
 }
 
-/// `None` when the OS will not tell (no such process, or another user's). CPU time and memory are
-/// `0` when only those are refused.
+/// `None` when the OS will not tell (such as no such process). Of another user's it tells only the
+/// parent: no start time, and CPU time and memory are `0`, as when only those are refused.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
-    let info = bsd_info(pid)?;
+    let Some(info) = bsd_info(pid) else {
+        // SAFETY: `PROC_PIDT_SHORTBSDINFO` writes a `proc_bsdshortinfo`.
+        let short: libc::proc_bsdshortinfo =
+            unsafe { pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+        return Some(ProcessUsage {
+            parent_pid: Some(short.pbsi_ppid).filter(|parent| *parent != 0),
+            started_at_us: None,
+            cpu_time_ns: 0,
+            rss_bytes: 0,
+        });
+    };
     // SAFETY: `PROC_PIDTASKINFO` writes a `proc_taskinfo`.
     let task: Option<libc::proc_taskinfo> = unsafe { pid_info(pid, libc::PROC_PIDTASKINFO) };
     let (ticks, rss_bytes) = task.map_or((0, 0), |task| {
@@ -87,7 +97,7 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
     });
     Some(ProcessUsage {
         parent_pid: Some(info.pbi_ppid).filter(|parent| *parent != 0),
-        started_at_us: started_at_us(&info),
+        started_at_us: Some(started_at_us(&info)),
         cpu_time_ns: mach_ticks_to_ns(ticks),
         rss_bytes,
     })

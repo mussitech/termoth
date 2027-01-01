@@ -47,6 +47,10 @@ mod macos {
             let mut records = Vec::with_capacity(pids.len());
             for pid in pids {
                 let usage = process_usage(pid);
+                // Gone, most likely: with no record, a pane that starts with it counts as unknown.
+                if usage.is_none() && process_path(pid).is_none() {
+                    continue;
+                }
                 let read_at = Instant::now();
                 // A refused CPU time reads as `0`.
                 let cpu_time_ns = usage
@@ -54,11 +58,12 @@ mod macos {
                     .filter(|time| *time > 0);
                 // Another start time means the id now names another process. A failed reading
                 // does not: what is known of it stays.
-                let last = self.seen.remove(&pid).filter(|last| {
-                    usage.is_none_or(|usage| usage.started_at_us == last.started_at_us)
-                });
-                let started_at_us = usage
-                    .map(|usage| usage.started_at_us)
+                let new_start = usage.and_then(|usage| usage.started_at_us);
+                let last = self
+                    .seen
+                    .remove(&pid)
+                    .filter(|last| new_start.is_none_or(|start| start == last.started_at_us));
+                let started_at_us = new_start
                     .or_else(|| last.as_ref().map(|last| last.started_at_us))
                     .unwrap_or(0);
                 let cpu_percent = last
@@ -127,7 +132,7 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod other {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, ThreadKind};
 
     use crate::ProcessRecord;
 
@@ -147,6 +152,9 @@ mod other {
             system
                 .processes()
                 .iter()
+                // Linux lists each thread as a child of its process, with the memory of the whole
+                // process and CPU time that the process total already has.
+                .filter(|(_, process)| process.thread_kind() != Some(ThreadKind::Userland))
                 .map(|(pid, process)| ProcessRecord {
                     pid: pid.as_u32(),
                     parent_pid: process.parent().map(Pid::as_u32),
