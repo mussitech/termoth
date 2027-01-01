@@ -22,6 +22,7 @@
 mod client;
 mod control_plane;
 mod cwd_probe;
+mod live_text;
 mod lock_file;
 mod offload;
 mod pane_actor;

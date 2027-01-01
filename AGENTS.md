@@ -11,7 +11,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-protocol`: Binary IPC frame headers, lane routing, versioned `Envelope<T>`, and message schemas (`ClientMessage`, `DaemonMessage`, `CtlRequest`, `CtlResponse`). `#![forbid(unsafe_code)]`. Enforce `MAGIC`, `PROTOCOL_MAJOR`, and `MAX_FRAME_BYTES` (16 MiB) before allocating payload buffers.
 - `crates/termoth-vt-sys`: Low-level FFI bindings to `libghostty-vt` with SHA-256 verified artifacts.
 - `crates/termoth-vt`: Safe Rust facade over `termoth-vt-sys`. All `unsafe` interactions are encapsulated here with explicit `// SAFETY:` comments.
-- `crates/termoth-store`: SQLite persistence with schema migrations and redaction of the text fields listed in its crate doc through `termoth-redact`. Database files are `0600` in a `0700` directory on Unix; on Windows, at the default path, they inherit the user profile's ACLs. `#![forbid(unsafe_code)]`.
+- `crates/termoth-store`: SQLite persistence with schema migrations that stores no text from an agent or a shell: the write types in `closed.rs` carry only closed values, and a new column or writer goes through them. Database files are `0600` in a `0700` directory on Unix; on Windows, at the default path, they inherit the user profile's ACLs. `#![forbid(unsafe_code)]`.
 - `crates/termoth-pty`: Cross-platform PTY session lifecycle, bounded output backpressure, Drain-on-Close FSM, and non-blocking shell discovery. Minimal OS process-control `unsafe` is strictly isolated to `crates/termoth-pty/src/sys.rs` with explicit `// SAFETY:` comments.
 - `crates/termoth-git`: Pure-Rust git status, worktree health, bounded redacted unified diff, and coalesced filesystem watcher. `#![forbid(unsafe_code)]`.
 - `crates/termoth-monitor`: Cross-platform real-time host CPU/RAM, Termoth core (`app` + `daemon`), and per-pane process-tree telemetry without reading process `argv` or `environ`. `#![forbid(unsafe_code)]`.
@@ -63,6 +63,7 @@ Every test must earn its maintenance cost:
 
 ## 5. Security Invariants
 
+- **No command text on disk:** The daemon never writes text an agent or a shell sends (commands, paths, titles, reasons, tool input) to the database; it holds it in bounded memory only. Logs may hold a redacted folder path and Termoth's own socket and binary paths, never command text.
 - **Redaction first:** Any command, terminal excerpt, or diagnostic crossing an approval prompt, log, or export boundary passes through `termoth-redact`.
 - **CAS approvals:** Approval resolution must carry `expected_payload_sha256` so an approved action cannot be silently substituted before execution.
 - **OSC 52 read denied by default:** Untrusted terminal output must never read the host clipboard unless explicitly enabled by the user.

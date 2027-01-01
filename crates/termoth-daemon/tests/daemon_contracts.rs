@@ -28,8 +28,7 @@ use termoth_protocol::{
     ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
-use termoth_redact::sha256_prefix4;
-use termoth_store::Store;
+use termoth_store::{NOT_KEPT, Store};
 use termoth_vt::{RenderDirtyKind, RenderFrameDelta};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -594,19 +593,22 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
     // Healthy client must remain completely unaffected after hostile frames.
     assert_eq!(healthy.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
 
-    // (c) Synthetic secrets emitted via OSC 9 notification must be redacted in termoth-store
-    //     with zero raw secret bytes stored on disk.
+    // (c) Synthetic secrets emitted via OSC 9 notification must be redacted live, and the
+    //     notification text must not be stored.
     // Assemble synthetic fixtures dynamically so hygiene scanners never mistake them for live keys.
     let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
     let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
-    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
-    let expected_gh_tag = format!(
-        "[REDACTED:github_token:{}]",
-        sha256_prefix4(fake_gh.as_bytes())
-    );
 
     #[cfg(unix)]
     {
+        use termoth_redact::sha256_prefix4;
+
+        let expected_aws_tag =
+            format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+        let expected_gh_tag = format!(
+            "[REDACTED:github_token:{}]",
+            sha256_prefix4(fake_gh.as_bytes())
+        );
         let size = TerminalSize {
             cols: 80,
             rows: 24,
@@ -664,7 +666,7 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
         .map_err(|_| "timed out waiting for DaemonServer shutdown")???;
 
     // On Windows, inbox ConPTY strips iTerm2 OSC 9 text notifications on the PTY wire; verify the
-    // exact GhosttyPane -> daemon effect processor -> SQLite store redaction boundary directly.
+    // exact GhosttyPane -> daemon effect processor -> SQLite store boundary directly.
     #[cfg(not(unix))]
     {
         use termoth_daemon::{PaneEffectState, StoreHandle, process_vt_effects_to_store};
@@ -705,8 +707,7 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
         store_handle.flush().await?;
     }
 
-    // Reopen SQLite directly and assert the stored OSC 9 notification is redacted with zero raw
-    // secret bytes persisted.
+    // Reopen SQLite directly: the OSC 9 notification is recorded without its text.
     let store = Store::open(&db_path)?;
     let notifications = store.list_notifications(20)?;
     let osc9_row = notifications
@@ -715,21 +716,8 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
         .ok_or_else(|| {
             format!("expected persisted osc9 notification in store, got {notifications:?}")
         })?;
-
-    assert!(
-        osc9_row.body_redacted.contains(&expected_aws_tag),
-        "expected AWS redaction tag in stored body: {:?}",
-        osc9_row.body_redacted
-    );
-    assert!(
-        osc9_row.body_redacted.contains(&expected_gh_tag),
-        "expected GitHub redaction tag in stored body: {:?}",
-        osc9_row.body_redacted
-    );
-    assert!(!osc9_row.body_redacted.contains(&fake_aws));
-    assert!(!osc9_row.body_redacted.contains(&fake_gh));
-    assert!(!osc9_row.title_redacted.contains(&fake_aws));
-    assert!(!osc9_row.title_redacted.contains(&fake_gh));
+    assert_eq!(osc9_row.body_redacted, NOT_KEPT);
+    assert_eq!(osc9_row.title_redacted, NOT_KEPT);
 
     Ok(())
 }

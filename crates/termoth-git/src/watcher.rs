@@ -725,7 +725,8 @@ fn debounce_loop(ctx: DebounceContext) {
                     }
                 }
                 ControlMsg::WatchError(err) => {
-                    warn!(error = %err, "filesystem watcher reported error");
+                    let (error_kind, io_kind) = loggable_watch_error(&err.kind);
+                    warn!(error_kind, ?io_kind, "filesystem watcher reported error");
                     let path = err
                         .paths
                         .first()
@@ -836,6 +837,20 @@ fn mark_dirty(pending: &mut HashMap<PathBuf, PendingDirty>, root: &Path, now: In
             first_seen: now,
             last_seen: now,
         });
+}
+
+/// A watcher error as logged: its kind, never its message or paths.
+fn loggable_watch_error(kind: &notify::ErrorKind) -> (&'static str, Option<std::io::ErrorKind>) {
+    match kind {
+        notify::ErrorKind::Io(err) => ("io error", Some(err.kind())),
+        notify::ErrorKind::PathNotFound => ("path not found", None),
+        notify::ErrorKind::WatchNotFound => ("watch not found", None),
+        notify::ErrorKind::InvalidConfig(_) => ("invalid watcher configuration", None),
+        notify::ErrorKind::MaxFilesWatch => ("OS file watch limit reached", None),
+        notify::ErrorKind::WatchStartFailed => ("failed to start watching", None),
+        notify::ErrorKind::Generic(_) => ("generic watcher error", None),
+        _ => ("unknown watcher error", None),
+    }
 }
 
 fn submit_to_pool(workers: &Mutex<Option<WorkerPool>>, root: PathBuf) {

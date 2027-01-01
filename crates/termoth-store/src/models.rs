@@ -105,10 +105,8 @@ pub struct Workspace {
 
 /// Persisted terminal pane record belonging to a [`Workspace`].
 ///
-/// [`crate::Store::upsert_pane`] unconditionally passes `title` and `cwd`
-/// through `termoth-redact` before writing to SQLite. Raw `title` and `cwd`
-/// values are omitted from [`fmt::Debug`] output (only byte lengths are logged)
-/// so callers logging an unredacted [`Pane`] before persistence cannot leak secrets.
+/// Rows written by older versions may hold redacted title and `cwd` text, so both are omitted
+/// from [`fmt::Debug`] output (only byte lengths are logged).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pane {
     pub id: String,
@@ -140,34 +138,6 @@ impl fmt::Debug for Pane {
     }
 }
 
-/// Unredacted input for recording a new command block metadata entry.
-///
-/// [`crate::Store::insert_command_block`] unconditionally passes `command` and
-/// `cwd` through `termoth-redact` before writing to SQLite. Raw command text and
-/// `cwd` are also omitted from [`fmt::Debug`] output so structured logs never leak secrets.
-#[derive(Clone, PartialEq, Eq)]
-pub struct NewCommandBlock {
-    pub pane_id: String,
-    pub command: String,
-    pub cwd: String,
-    pub exit_code: Option<i32>,
-    pub started_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-}
-
-impl fmt::Debug for NewCommandBlock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewCommandBlock")
-            .field("pane_id", &self.pane_id)
-            .field("command_len", &self.command.len())
-            .field("cwd_len", &self.cwd.len())
-            .field("exit_code", &self.exit_code)
-            .field("started_at_ms", &self.started_at_ms)
-            .field("finished_at_ms", &self.finished_at_ms)
-            .finish()
-    }
-}
-
 /// Persisted command block metadata record (index only; never stores raw stdout blobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandBlock {
@@ -180,35 +150,7 @@ pub struct CommandBlock {
     pub finished_at_ms: Option<i64>,
 }
 
-/// Unredacted input for recording a new notification.
-///
-/// [`crate::Store::insert_notification`] unconditionally passes `source`, `title`,
-/// and `body` through `termoth-redact` before writing to SQLite. Raw text is also
-/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
-#[derive(Clone, PartialEq, Eq)]
-pub struct NewNotification {
-    pub pane_id: Option<String>,
-    pub source: String,
-    pub severity: NotificationSeverity,
-    pub title: String,
-    pub body: String,
-    pub created_at_ms: i64,
-}
-
-impl fmt::Debug for NewNotification {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewNotification")
-            .field("pane_id", &self.pane_id)
-            .field("source_len", &self.source.len())
-            .field("severity", &self.severity)
-            .field("title_len", &self.title.len())
-            .field("body_len", &self.body.len())
-            .field("created_at_ms", &self.created_at_ms)
-            .finish()
-    }
-}
-
-/// Persisted notification record with redacted title and body.
+/// Persisted notification record. Only rows from older versions hold agent or shell text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
     pub id: i64,
@@ -366,47 +308,7 @@ impl TimelineDiffOrigin {
     }
 }
 
-/// Unredacted input for persisting a pending compare-and-swap approval request.
-///
-/// [`crate::Store::record_approval`] unconditionally redacts all free-form text
-/// fields (over raw, pre-cleaned, boundary-normalized, and control-collapsed forms)
-/// before UTF-8 truncation and SQLite binding. Free-form text and `payload_sha256`
-/// bytes are omitted from [`fmt::Debug`] output so structured logs never leak
-/// secrets or digests.
-#[derive(Clone, PartialEq, Eq)]
-pub struct NewApprovalRecord {
-    pub approval_id: u64,
-    pub pane_id: Option<u64>,
-    pub agent_kind: String,
-    pub hook_event: String,
-    pub summary: String,
-    pub redacted_command: String,
-    pub payload_sha256: [u8; 32],
-    pub risk_level: ApprovalRiskLevel,
-    pub reason: String,
-    pub created_at_ms: u64,
-    pub deadline_ms: u64,
-}
-
-impl fmt::Debug for NewApprovalRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewApprovalRecord")
-            .field("approval_id", &self.approval_id)
-            .field("pane_id", &self.pane_id)
-            .field("agent_kind_len", &self.agent_kind.len())
-            .field("hook_event_len", &self.hook_event.len())
-            .field("summary_len", &self.summary.len())
-            .field("redacted_command_len", &self.redacted_command.len())
-            .field("payload_sha256_len", &self.payload_sha256.len())
-            .field("risk_level", &self.risk_level)
-            .field("reason_len", &self.reason.len())
-            .field("created_at_ms", &self.created_at_ms)
-            .field("deadline_ms", &self.deadline_ms)
-            .finish()
-    }
-}
-
-/// Persisted compare-and-swap approval record with redacted text fields.
+/// Persisted compare-and-swap approval record. Only rows from older versions hold agent or shell text.
 ///
 /// Free-form text fields and `payload_sha256` bytes are omitted from [`fmt::Debug`]
 /// output so structured logs never leak prompt text, commands, or digests.
@@ -452,45 +354,7 @@ impl fmt::Debug for ApprovalRecord {
     }
 }
 
-/// Unredacted input for persisting a deduplicated timeline activity event.
-///
-/// [`crate::Store::insert_timeline_event`] unconditionally redacts all free-form
-/// text fields before UTF-8 truncation and SQLite binding. Free-form strings are
-/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
-#[derive(Clone, PartialEq, Eq)]
-pub struct NewTimelineEventRecord {
-    pub event_id: String,
-    pub pane_id: Option<u64>,
-    pub actor: TimelineActor,
-    pub kind: String,
-    pub title: String,
-    pub body: String,
-    pub diff_origin: Option<TimelineDiffOrigin>,
-    pub diff_path: Option<String>,
-    pub diff_additions: u32,
-    pub diff_deletions: u32,
-    pub timestamp_ms: u64,
-}
-
-impl fmt::Debug for NewTimelineEventRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewTimelineEventRecord")
-            .field("event_id_len", &self.event_id.len())
-            .field("pane_id", &self.pane_id)
-            .field("actor", &self.actor)
-            .field("kind_len", &self.kind.len())
-            .field("title_len", &self.title.len())
-            .field("body_len", &self.body.len())
-            .field("diff_origin", &self.diff_origin)
-            .field("diff_path_len", &self.diff_path.as_ref().map(String::len))
-            .field("diff_additions", &self.diff_additions)
-            .field("diff_deletions", &self.diff_deletions)
-            .field("timestamp_ms", &self.timestamp_ms)
-            .finish()
-    }
-}
-
-/// Persisted timeline activity event with redacted text fields.
+/// Persisted timeline activity event. Only rows from older versions hold agent or shell text.
 ///
 /// Free-form strings are omitted from [`fmt::Debug`] output so structured logs
 /// never expose timeline excerpts or file paths.
@@ -529,39 +393,7 @@ impl fmt::Debug for TimelineEventRecord {
     }
 }
 
-/// Unredacted input for persisting an external or shell hook execution event.
-///
-/// [`crate::Store::record_hook_event`] unconditionally redacts all free-form
-/// text fields before UTF-8 truncation and SQLite binding. Free-form strings are
-/// omitted from [`fmt::Debug`] output so structured logs never leak secrets.
-#[derive(Clone, PartialEq, Eq)]
-pub struct NewHookEventRecord {
-    pub pane_id: Option<u64>,
-    pub agent_kind: String,
-    pub hook_name: String,
-    pub detail: String,
-    pub exit_code: Option<i32>,
-    pub duration_ms: Option<u64>,
-    pub outcome: Option<String>,
-    pub timestamp_ms: u64,
-}
-
-impl fmt::Debug for NewHookEventRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewHookEventRecord")
-            .field("pane_id", &self.pane_id)
-            .field("agent_kind_len", &self.agent_kind.len())
-            .field("hook_name_len", &self.hook_name.len())
-            .field("detail_len", &self.detail.len())
-            .field("exit_code", &self.exit_code)
-            .field("duration_ms", &self.duration_ms)
-            .field("outcome_len", &self.outcome.as_ref().map(String::len))
-            .field("timestamp_ms", &self.timestamp_ms)
-            .finish()
-    }
-}
-
-/// Persisted external or shell hook execution event with redacted text fields.
+/// Persisted external or shell hook execution event. Only rows from older versions hold agent or shell text.
 ///
 /// Free-form strings are omitted from [`fmt::Debug`] output so structured logs
 /// never expose hook names, details, or outcomes.
