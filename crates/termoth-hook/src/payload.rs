@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
+use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -582,6 +583,10 @@ struct Omissions {
     shown_values: Vec<String>,
     /// File filters of the tool input, which select the files read: rated as paths.
     filters: Vec<String>,
+    /// A `CommandLine` field is shown only inside the printed tool input.
+    command_line_printed: bool,
+    /// Name of a `CommandLine` field whose value is not shown.
+    command_line_unshown: Option<String>,
 }
 
 impl Omissions {
@@ -1155,7 +1160,7 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
-    let command_from_root = command.is_none();
+    let mut command_from_root = command.is_none();
     if command_from_root {
         command = first_command_value(root, &COMMAND_KEYS);
     }
@@ -1177,6 +1182,22 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         );
     }
 
+    // A lone `CommandLine` string is the command when there is no other command and no path.
+    let mut command_line = None;
+    let mut input_rating = None;
+    if command.is_none() && target_path.is_none() {
+        let source = tool_input_val.map_or(Some(root), Value::as_object);
+        if let Some((value, found)) = source.and_then(lone_command_line) {
+            command = Some(found);
+            command_line = Some(value);
+            command_from_root = input_key.is_none();
+            // The whole input stays rated, so that naming its command lowers no level.
+            input_rating = fallback_input
+                .take()
+                .map(|input| ExtractedCommand::ShellString(input.to_string()));
+        }
+    }
+
     let command_unconfirmed = !command_from_root
         && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
         && !tool_name.as_deref().is_some_and(is_shell_tool);
@@ -1185,7 +1206,16 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     let input_shown_whole = command.is_none() && target_path.is_none() && fallback_input.is_some();
     let bare_command = command.clone();
     let mut omissions = Omissions::default();
+    omissions.rated.extend(input_rating);
     note_other_inputs(root, input_key, &mut omissions);
+    let command_lines = CommandLines {
+        command: command_line,
+        printed: tool_input_val.filter(|_| input_shown_whole),
+    };
+    command_lines.walk_map(root, false, false, &mut omissions);
+    if let Some(name) = omissions.command_line_unshown.take() {
+        omissions.hide(name);
+    }
     if !input_shown_whole {
         let input_map = tool_input_val.and_then(Value::as_object);
         let call = Call {
@@ -1230,6 +1260,79 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         explicit_summary,
         fallback_input,
         omissions,
+    }
+}
+
+/// Antigravity's name for the command field, in any letter case.
+fn is_command_line_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("CommandLine")
+}
+
+/// The value and command of the only `CommandLine` field of `map`, if it is a non-blank string.
+fn lone_command_line(map: &Map<String, Value>) -> Option<(&Value, ExtractedCommand)> {
+    let mut fields = map.iter().filter(|(key, _)| is_command_line_key(key));
+    let (_, value) = fields.next()?;
+    if fields.next().is_some() || !value.is_string() {
+        return None;
+    }
+    command_value(value).map(|command| (value, command))
+}
+
+/// Walks the whole request once: every `CommandLine` value is rated as a command, and is shown only
+/// if it is the command of the request or part of the printed tool input. It is never compared with
+/// what is shown, which can read the same for different values.
+struct CommandLines<'a> {
+    /// The value that became the command of the request.
+    command: Option<&'a Value>,
+    /// The tool input, when it is printed whole.
+    printed: Option<&'a Value>,
+}
+
+impl CommandLines<'_> {
+    /// `under` is set inside a `CommandLine` value, `printed` inside the printed tool input.
+    fn walk_map(
+        &self,
+        map: &Map<String, Value>,
+        under: bool,
+        printed: bool,
+        omissions: &mut Omissions,
+    ) {
+        for (key, value) in map {
+            let named = is_command_line_key(key);
+            if named && printed {
+                omissions.command_line_printed = true;
+            } else if named
+                && omissions.command_line_unshown.is_none()
+                && self.command.is_none_or(|command| !ptr::eq(command, value))
+            {
+                omissions.command_line_unshown = Some(key.clone());
+            }
+            self.walk(value, under || named, printed, false, omissions);
+        }
+    }
+
+    fn walk(
+        &self,
+        value: &Value,
+        under: bool,
+        printed: bool,
+        listed: bool,
+        omissions: &mut Omissions,
+    ) {
+        let printed = printed || self.printed.is_some_and(|input| ptr::eq(input, value));
+        // A string in a list is rated with its list.
+        if under && !(listed && value.is_string()) {
+            omissions.rated.extend(command_value(value));
+        }
+        match value {
+            Value::Object(map) => self.walk_map(map, under, printed, omissions),
+            Value::Array(items) => {
+                for item in items {
+                    self.walk(item, under, printed, true, omissions);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
     }
 }
 
@@ -1587,6 +1690,13 @@ fn note_omissions(
     fields.sort_by_key(|&(key, _)| key);
     for (key, value) in fields {
         let key = key.as_str();
+        // `CommandLines` rates it as a command and announces it if not shown.
+        if is_command_line_key(key) {
+            if !has_command && let Some(text) = value.as_str() {
+                rate_as_path(key, text, omissions);
+            }
+            continue;
+        }
         if is_dir_key(key) && !is_blank(value) {
             folders.push((key, value));
             continue;
@@ -2505,9 +2615,10 @@ fn announcement(
             format!("[in: {dir}]")
         }
     }));
-    // Blank fields go last, so that a cut list keeps the names of fields with a value.
+    // A `CommandLine` goes first and blank fields last, so that a cut list keeps the names that
+    // matter most.
     let mut ordered: Vec<&String> = omissions.hidden.iter().collect();
-    ordered.sort_by_key(|&name| omissions.blank.contains(name));
+    ordered.sort_by_key(|&name| (!is_command_line_key(name), omissions.blank.contains(name)));
     let mut names: Vec<String> = ordered
         .into_iter()
         .take(MAX_ANNOUNCED_NAMES)
@@ -2608,6 +2719,12 @@ fn compose_texts(
     }
     for key in unshown {
         omissions.hide(key);
+    }
+
+    // A `CommandLine` inside a printed input is not shown in full once that text is cut.
+    if omissions.command_line_printed && fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor).cut
+    {
+        omissions.hide("CommandLine");
     }
 
     let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
