@@ -262,8 +262,9 @@ impl TerminalSelection {
 ///
 /// Enforces a strict scheme allowlist (`http://`, `https://`, `mailto:` only),
 /// rejects C0/C1 control characters, backslashes, Unicode whitespace, zero-width
-/// and Bidi override/isolate characters, validates HTTP(S) authorities (including
-/// bracketed IPv6 hosts) and `mailto:` targets, and enforces [`MAX_HYPERLINK_URI_BYTES`].
+/// and Bidi override/isolate characters, and enforces [`MAX_HYPERLINK_URI_BYTES`] and the DNS
+/// limits. Refuses a host that reads otherwise than it is written, what the card of a link
+/// could not name whole, and a `mailto:` address with more than one recipient.
 #[must_use]
 pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_HYPERLINK_URI_BYTES {
@@ -284,54 +285,16 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
         ("mailto:", strip_ascii_prefix(raw, "mailto:")?)
     };
 
-    match scheme {
-        "http://" | "https://" => {
-            if !has_valid_http_authority(rest) {
-                return None;
-            }
-        }
-        "mailto:" => {
-            if !has_valid_mailto_target(rest) {
-                return None;
-            }
-        }
-        _ => return None,
+    if scheme == "mailto:" && !has_one_mail_recipient(rest) {
+        return None;
     }
 
     let mut normalized = String::with_capacity(scheme.len().saturating_add(rest.len()));
     normalized.push_str(scheme);
     normalized.push_str(rest);
-    Some(normalized)
-}
-
-/// Returns `true` when `raw` normalizes to an already-sanitized URI `sanitized`,
-/// avoiding per-frame allocations during hover highlighting.
-pub(crate) fn hyperlink_matches_sanitized(raw: &str, sanitized: &str) -> bool {
-    if raw.len() != sanitized.len() {
-        return false;
-    }
-    if raw == sanitized {
-        return true;
-    }
-    for scheme in ["https://", "http://", "mailto:"] {
-        if let Some(sanitized_rest) = sanitized.strip_prefix(scheme) {
-            return strip_ascii_prefix(raw, scheme) == Some(sanitized_rest);
-        }
-    }
-    false
-}
-
-/// Looks up and sanitizes any OSC 8 hyperlink covering `(row, col)` in `viewport`.
-#[must_use]
-pub fn hyperlink_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<String> {
-    let vp_row = viewport.row(row)?;
-    for run in &vp_row.runs {
-        let end_col = run.start_col.saturating_add(run.cell_span);
-        if col >= run.start_col && col < end_col {
-            return run.hyperlink.as_deref().and_then(sanitize_hyperlink_uri);
-        }
-    }
-    None
+    crate::links::destination(&normalized)
+        .is_some_and(|to| fits_dns(&to.host))
+        .then_some(normalized)
 }
 
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
@@ -751,7 +714,7 @@ fn row_column_chars(row: &ViewportRow, cols: u16) -> Vec<char> {
     line
 }
 
-fn strip_ascii_prefix<'a>(input: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_ascii_prefix<'a>(input: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
     let prefix_len = ascii_lower_prefix.len();
     let head = input.get(..prefix_len)?;
     if head.eq_ignore_ascii_case(ascii_lower_prefix) {
@@ -780,65 +743,82 @@ fn is_forbidden_uri_char(ch: char) -> bool {
         )
 }
 
-fn has_valid_http_authority(rest: &str) -> bool {
-    if rest.is_empty() {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return false;
-    }
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if host_port.is_empty() || host_port.contains('%') {
-        return false;
-    }
+/// DNS limits, on the ASCII form of a host. A longer name reaches no one.
+const MAX_HOST_BYTES: usize = 253;
+const MAX_HOST_LABEL_BYTES: usize = 63;
 
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
-            return false;
-        };
-        if ipv6_host.is_empty()
-            || !ipv6_host.contains(':')
-            || !ipv6_host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return false;
-        }
-        return validate_optional_port(suffix);
-    }
-
-    if host_port.contains('[') || host_port.contains(']') {
-        return false;
-    }
-
-    let (host, port_suffix) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
-        return false;
-    }
-    port_suffix.is_none_or(is_valid_port)
+fn fits_dns(host: &str) -> bool {
+    host.len() <= MAX_HOST_BYTES
+        && host
+            .split('.')
+            .all(|label| label.len() <= MAX_HOST_LABEL_BYTES)
 }
 
-fn validate_optional_port(suffix: &str) -> bool {
-    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(is_valid_port)
+/// A mail program reads `%62cc` as `bcc`, so the parts of an address are read decoded.
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escaped =
+            after
+                .split_at_checked(2)
+                .filter(|_| byte == b'%')
+                .and_then(|(hex, after)| {
+                    let hex = core::str::from_utf8(hex).ok()?;
+                    Some((u8::from_str_radix(hex, 16).ok()?, after))
+                });
+        let (byte, after) = escaped.unwrap_or((byte, after));
+        bytes.push(byte);
+        rest = after;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+/// The headers after the `?` of a mail address, decoded.
+pub(crate) fn mail_fields(query: &str) -> impl Iterator<Item = (String, String)> {
+    query.split('&').map(|field| {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        (percent_decoded(name), percent_decoded(value))
+    })
 }
 
-fn has_valid_mailto_target(rest: &str) -> bool {
-    if rest.contains(['\\', '#']) {
+/// A header name as a lenient mail program could read it.
+pub(crate) fn mail_name(name: &str) -> String {
+    name.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '+')
+        .to_lowercase()
+}
+
+fn breaks_line(text: &str) -> bool {
+    text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+}
+
+/// One recipient: no list, nothing a mail program would decode into one, no header that adds
+/// one, and no line break outside the body, which could start another header.
+fn has_one_mail_recipient(rest: &str) -> bool {
+    if rest.contains('#') {
         return false;
     }
-    let address = rest.split('?').next().unwrap_or("");
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let decoded_later = address.to_ascii_lowercase();
+    if address.contains([',', ';'])
+        || ["%40", "%2c", "%3b"]
+            .iter()
+            .any(|code| decoded_later.contains(code))
+        || breaks_line(&percent_decoded(address))
+    {
+        return false;
+    }
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
-    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    !local.is_empty()
+        && !domain.contains(['@', '%'])
+        && mail_fields(query).all(|(name, value)| {
+            let field = mail_name(&name);
+            !matches!(field.as_str(), "to" | "cc" | "bcc")
+                && !breaks_line(&name)
+                && (field == "body" || !breaks_line(&value))
+        })
 }
 
 fn strip_bracketed_paste_escapes(input: &str) -> String {
