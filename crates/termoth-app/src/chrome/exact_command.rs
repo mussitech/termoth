@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, FontFeatures,
@@ -26,10 +27,10 @@ const MAX_HEIGHT_PX: f32 = 280.0;
 /// Window height left to the rest of the card and the modal around it.
 const HEIGHT_KEPT_FOR_CARD_PX: f32 = 300.0;
 const STATUS_LINE_PX: f32 = 14.0;
-/// Padding, border and the gap under the status lines.
-const FRAME_PX: f32 = 22.0;
-/// The part of the frame under the rows.
-const FRAME_BOTTOM_PX: f32 = 9.0;
+const BORDER_PX: f32 = 1.0;
+const PADDING_PX: f32 = 8.0;
+/// Under the status lines.
+const GAP_PX: f32 = 4.0;
 /// Padding and border on both sides.
 const SIDES_PX: f32 = 18.0;
 const NUMBER_GUTTER_PX: f32 = 34.0;
@@ -129,7 +130,7 @@ impl BlockStyle {
             .h(px(height))
             .flex_shrink_0()
             .overflow_hidden()
-            .p(px(8.0))
+            .p(px(PADDING_PX))
             .rounded(px(6.0))
             .bg(self.ground)
             .border_1()
@@ -160,14 +161,14 @@ struct ExactBlock {
     style: BlockStyle,
 }
 
-/// Where a block was in its list, kept from one frame to the next while the card stays open.
+/// Where a block was in its list the last time the list was adjusted to it.
 #[derive(Clone, Copy)]
 struct Seat {
     /// From the top of the list's content, which scrolling does not change.
     top: f32,
     height: f32,
     list_height: f32,
-    /// As much of the block as fits was on screen.
+    /// As much of the block as fits was on screen in the last frame.
     seated: bool,
 }
 
@@ -210,24 +211,45 @@ fn keep_in_view(
             }
         }
         let on_screen = (top + y + height).min(list_height) - (top + y).max(0.0);
-        let seat = Seat {
-            top,
-            height,
-            list_height,
-            seated: on_screen >= height.min(list_height) - 1.0,
+        let seated = on_screen >= height.min(list_height) - 1.0;
+        let seat = match last {
+            // Small changes add up against the same geometry until they are worth an adjustment.
+            Some(last) if !moved && seated => Seat { seated, ..last },
+            _ => Seat {
+                top,
+                height,
+                list_height,
+                seated,
+            },
         };
         ((), seat)
     });
 }
 
+/// A length as layout draws it, on whole device pixels. Everything counted below is measured with
+/// this, at the scale of the display the window is on now.
+fn snapped(window: &Window, length: f32) -> f32 {
+    f32::from(window.pixel_snap(px(length)))
+}
+
+/// The frame under the rows.
+fn frame_bottom(window: &Window) -> f32 {
+    snapped(window, BORDER_PX) + snapped(window, PADDING_PX)
+}
+
+/// The frame on both sides and the gap under the status lines.
+fn frame_height(window: &Window) -> f32 {
+    2.0 * frame_bottom(window) + snapped(window, GAP_PX)
+}
+
 /// Everything above the command: the frame and the status lines.
-fn chrome_height(lines: &ExactLines) -> f32 {
+fn chrome_height(lines: &ExactLines, window: &Window) -> f32 {
     let notice = if lines.missing_notice().is_some() {
-        2.0
+        snapped(window, 2.0 * STATUS_LINE_PX)
     } else {
         0.0
     };
-    FRAME_PX + (2.0 + notice) * STATUS_LINE_PX
+    frame_height(window) + notice + 2.0 * snapped(window, STATUS_LINE_PX)
 }
 
 fn wrapped_rows(
@@ -255,15 +277,16 @@ fn block_height(
     width: Pixels,
     window: &Window,
 ) -> f32 {
-    let row_height = f32::from(style.row_height);
+    let row_height = f32::from(window.pixel_snap(style.row_height));
     let (wanted, least) = match content {
         ExactContent::Ready(lines) => {
             let rows = wrapped_rows(lines, surface, style, width, window);
-            let chrome = chrome_height(lines);
+            let chrome = chrome_height(lines, window);
             (chrome + rows.len() as f32 * row_height, chrome + row_height)
         }
         ExactContent::Loading | ExactContent::Unavailable | ExactContent::Failed => {
-            (MIN_HEIGHT_PX, FRAME_PX + 2.0 * STATUS_LINE_PX)
+            let status = snapped(window, STATUS_LINE_PX);
+            (MIN_HEIGHT_PX, frame_height(window) + 2.0 * status)
         }
     };
     let most = (f32::from(window.viewport_size().height) - HEIGHT_KEPT_FOR_CARD_PX)
@@ -326,7 +349,9 @@ impl Element for ExactBlock {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let style = self.style.clone();
+        let mut style = self.style.clone();
+        // The list snaps the row it measures, so rows are drawn and counted at that height.
+        style.row_height = window.pixel_snap(style.row_height);
         if let Some(id) = id {
             keep_in_view(id, &self.list, bounds, window);
         }
@@ -350,9 +375,12 @@ impl Element for ExactBlock {
         };
         let rows = wrapped_rows(lines, self.surface, &style, bounds.size.width, window);
         let row_height = f32::from(style.row_height);
-        let chrome = chrome_height(lines);
+        let chrome = chrome_height(lines, window);
         let room = f32::from(bounds.size.height) - chrome;
-        let shown = ((room / row_height).floor().max(1.0) as usize).min(rows.len());
+        // `room` is whole device pixels but for float error, which half of one absorbs.
+        let slack = 0.5 / window.scale_factor();
+        let fits = ((room + slack) / row_height).floor().max(1.0);
+        let shown = (fits as usize).min(rows.len());
         let viewport = shown as f32 * row_height;
 
         let handle = lines.scroll_handle(self.surface);
@@ -361,7 +389,7 @@ impl Element for ExactBlock {
         let offset = scrolled
             .max(viewport - rows.len() as f32 * row_height)
             .min(0.0);
-        let rows_top = f32::from(bounds.origin.y) + chrome - FRAME_BOTTOM_PX;
+        let rows_top = f32::from(bounds.origin.y) + chrome - frame_bottom(window);
         let mask = window.content_mask().bounds.intersect(&bounds);
         let band_top = (f32::from(mask.top()) - rows_top).clamp(0.0, viewport);
         let band_bottom = (f32::from(mask.bottom()) - rows_top).clamp(band_top, viewport);
@@ -372,6 +400,18 @@ impl Element for ExactBlock {
             offset,
             band_top..band_bottom,
         );
+        // The first frame of the command may be taller or shorter than the loading block was,
+        // which moves what is under it.
+        let loading = block_height(
+            &ExactContent::Loading,
+            self.surface,
+            &style,
+            &self.list,
+            bounds.size.width,
+            window,
+        );
+        let resized = (f32::from(bounds.size.height) - loading).abs() > 1.0;
+        lines.note_drawn(self.surface, resized.then(Instant::now));
         lines.set_paging(
             self.surface,
             Paging {
@@ -380,19 +420,16 @@ impl Element for ExactBlock {
                 visible: band_bottom - band_top,
                 hidden_above: band_top,
                 hidden_below: viewport - band_bottom,
+                used: false,
             },
         );
 
         let hidden = on_screen.below + on_screen.clipped;
         let unit = if hidden == 1 { "line" } else { "lines" };
         let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
-            let key = if on_screen.below > 0 || band_bottom < viewport - 0.5 {
-                "PgDn"
-            } else {
-                "PgUp"
-            };
+            // Rows cut off at the top only take these lines off screen with them.
             (
-                format!("{hidden} {unit} outside the visible area · {key}"),
+                format!("{hidden} {unit} outside the visible area · PgDn"),
                 style.warning,
             )
         } else if hidden > 0 {
@@ -417,13 +454,18 @@ impl Element for ExactBlock {
             block = block.child(
                 style
                     .status(notice.to_owned().into(), style.warning)
-                    .h(px(2.0 * STATUS_LINE_PX))
+                    .h(px(snapped(window, 2.0 * STATUS_LINE_PX)))
                     .overflow_hidden(),
             );
         }
         let count = rows.len();
         let total = if count == 1 { "line" } else { "lines" };
-        let mut scroll_status = style.status(scroll_line.into(), scroll_color).truncate();
+        // Set, not measured: text measured by layout is rounded up.
+        let status_height = px(snapped(window, STATUS_LINE_PX));
+        let mut scroll_status = style
+            .status(scroll_line.into(), scroll_color)
+            .h(status_height)
+            .truncate();
         if hidden > 0 {
             scroll_status = scroll_status.bg(style.warning.alpha(0.16));
         }
@@ -451,10 +493,11 @@ impl Element for ExactBlock {
                             .into(),
                         style.dim,
                     )
+                    .h(status_height)
                     .truncate(),
             )
             .child(scroll_status)
-            .child(div().h(px(4.0)).flex_shrink_0())
+            .child(div().h(px(GAP_PX)).flex_shrink_0())
             .child(list)
             .into_any_element();
         block.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);

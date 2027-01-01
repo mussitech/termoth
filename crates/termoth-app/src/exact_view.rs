@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{ScrollHandle, UniformListScrollHandle, point, px};
 use termoth_protocol::{ApprovalId, ExactCommand};
@@ -99,6 +100,10 @@ struct Surface {
     widths: HashMap<char, f32>,
     /// How the last frame showed the block, for the paging keys.
     paging: Option<Paging>,
+    /// The command was drawn here at least once.
+    drawn: bool,
+    /// When drawing it first changed the block's height.
+    resized_at: Option<Instant>,
 }
 
 /// Where the rows of a drawn block are, against the list around it.
@@ -111,6 +116,8 @@ pub(crate) struct Paging {
     /// Height of the row area cut off by the list, above and below.
     pub hidden_above: f32,
     pub hidden_below: f32,
+    /// A page key already moved something by these numbers.
+    pub used: bool,
 }
 
 /// A command prepared for drawing.
@@ -177,6 +184,15 @@ impl ExactLines {
 
     pub(crate) fn set_paging(&self, surface: ExactSurface, paging: Paging) {
         self.surface(surface).borrow_mut().paging = Some(paging);
+    }
+
+    /// Records a frame of the command; `resized` counts only on the first one.
+    pub(crate) fn note_drawn(&self, surface: ExactSurface, resized: Option<Instant>) {
+        let mut state = self.surface(surface).borrow_mut();
+        if !state.drawn {
+            state.drawn = true;
+            state.resized_at = resized;
+        }
     }
 
     /// The rows for `width`, wrapped again only when the width changed.
@@ -507,16 +523,20 @@ impl ExactViewState {
     }
 
     /// Pages the held command on `surface`: first the block's own rows, then the list around it
-    /// while rows are still off screen. `false` when there is nothing to scroll.
+    /// while rows are still off screen. One step per drawn frame: a press before the next one is
+    /// swallowed. `false` when there is nothing to scroll.
     pub fn scroll_page(&self, surface: ExactSurface, down: bool) -> bool {
         let Some((_, ExactContent::Ready(lines))) = &self.held else {
             return false;
         };
-        let state = lines.surface(surface).borrow();
-        let Some(paging) = &state.paging else {
+        let mut state = lines.surface(surface).borrow_mut();
+        let block = state.scroll.0.borrow().base_handle.clone();
+        let Some(paging) = &mut state.paging else {
             return false;
         };
-        let block = state.scroll.0.borrow().base_handle.clone();
+        if paging.used {
+            return true;
+        }
         let max = block.max_offset().y;
         let offset = block.offset();
         let row = paging.row_height;
@@ -531,6 +551,7 @@ impl ExactViewState {
             let page = (((paging.visible + 0.5) / row).floor() - 1.0).max(1.0) * row;
             let next = offset.y + px(sign * page);
             block.set_offset(point(offset.x, next.max(-max).min(px(0.0))));
+            paging.used = true;
             return true;
         }
         let hidden = if down {
@@ -544,9 +565,22 @@ impl ExactViewState {
             let offset = list.offset();
             let next = offset.y + px(sign * hidden.min(page));
             list.set_offset(point(offset.x, next.max(-list.max_offset().y).min(px(0.0))));
+            paging.used = true;
             return true;
         }
         max > px(0.0)
+    }
+
+    /// Whether the command, on being drawn, resized its block less than `window` ago.
+    #[must_use]
+    pub fn resized_within(&self, window: Duration) -> bool {
+        let Some((_, ExactContent::Ready(lines))) = &self.held else {
+            return false;
+        };
+        lines.surfaces.iter().any(|surface| {
+            let at = surface.borrow().resized_at;
+            at.is_some_and(|at| at.elapsed() < window)
+        })
     }
 
     /// The content for `approval_id`, if it is the one held.
@@ -638,18 +672,26 @@ mod tests {
 
     #[test]
     fn a_row_off_screen_is_never_counted_as_shown() {
-        // Rows of 16 in a view of 10: offset, visible band, rows to scroll to, rows clipped.
-        for (case, rows, offset, band, below, clipped) in [
-            ("whole block visible", 10, 0.0, 0.0..160.0, 0, 0),
-            ("bottom clipped", 10, 0.0, 0.0..64.0, 0, 6),
-            ("top clipped", 10, 0.0, 64.0..160.0, 0, 4),
-            ("scrolled to the end, clipped", 20, -160.0, 0.0..64.0, 0, 6),
-            ("more to scroll, clipped", 20, 0.0, 0.0..64.0, 10, 6),
-            ("outside, under the list", 10, 0.0, 0.0..0.0, 0, 10),
-            ("outside, over the list", 10, 0.0, 160.0..160.0, 0, 10),
+        // A row of 16 as snapped at 100%, 110% and 115%.
+        let (full, at_110, at_115) = (16.0, 18.0 / 1.1, 18.0 / 1.15);
+        // In a view of 10 rows: rows scrolled past, visible band in rows, rows to scroll to,
+        // rows clipped.
+        for (case, row, rows, past, top, bottom, below, clipped) in [
+            ("whole block visible", full, 10, 0, 0, 10, 0, 0),
+            ("bottom clipped", full, 10, 0, 0, 4, 0, 6),
+            ("top clipped", full, 10, 0, 4, 10, 0, 4),
+            ("scrolled to the end, clipped", full, 20, 10, 0, 4, 0, 6),
+            ("more to scroll, clipped", full, 20, 0, 0, 4, 10, 6),
+            ("outside, under the list", full, 10, 0, 0, 0, 0, 10),
+            ("outside, over the list", full, 10, 0, 10, 10, 0, 10),
+            ("110%, long, three rows left", at_110, 200, 187, 0, 10, 3, 0),
+            ("110%, long, at the end", at_110, 200, 190, 0, 10, 0, 0),
+            ("115%, long, three rows left", at_115, 200, 187, 0, 10, 3, 0),
+            ("115%, long, at the end", at_115, 200, 190, 0, 10, 0, 0),
         ] {
+            let at = |rows: u16| f32::from(rows) * row;
             assert_eq!(
-                rows_on_screen(rows, 16.0, 160.0, offset, band),
+                rows_on_screen(rows, row, at(10), -at(past), at(top)..at(bottom)),
                 RowsOnScreen { below, clipped },
                 "{case}"
             );

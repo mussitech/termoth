@@ -2390,9 +2390,13 @@ impl WorkspaceView {
     }
 
     fn resolve_ask_decision(&mut self, ask_id: &str, decision: ApprovalDecision) {
+        // The exact command arriving can resize its card under the pointer, like a reorder.
         if self
             .asks_hub_action_guard_until
             .is_some_and(|until| Instant::now() < until)
+            || self
+                .exact_view
+                .resized_within(ASKS_HUB_REORDER_ACTION_GUARD)
         {
             return;
         }
