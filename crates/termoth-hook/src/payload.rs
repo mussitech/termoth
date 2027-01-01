@@ -204,7 +204,7 @@ const SCALAR_KEYS: [&str; 8] = [
     "WaitMsBeforeAsync",
 ];
 /// Search terms, shown at any length after the target of a call without a command.
-const SEARCH_KEYS: [&str; 3] = ["pattern", "query", "glob"];
+const SEARCH_KEYS: [&str; 2] = ["pattern", "query"];
 /// Parts of a key that names content, something to run, a path or more rights, whose string is never an option.
 const GUARDED_KEY_PARTS: [&str; 16] = [
     "path",
@@ -1552,8 +1552,13 @@ fn note_omissions(
                         .as_str()
                         .is_some_and(|p| Some(p.trim()) == call.target_path));
         // An empty string written to a file empties it.
-        let empties = !has_command && value.is_string() && BULK_KEYS.contains(&key);
+        let empties = !has_command && value.is_string() && is_prose(key);
         if displayed || is_blank(value) && !empties {
+            continue;
+        }
+        // Outside the bulk keys a blank value is only said, so that it never moves the level.
+        if is_blank(value) && !BULK_KEYS.contains(&key) {
+            omissions.hidden.push(key.to_owned());
             continue;
         }
         let effect = field_effect(call, has_command, key, value);

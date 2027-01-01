@@ -1848,9 +1848,9 @@ bash_command: d"#,
         (
             HookAgent::Generic,
             "mcp__docs__write",
-            r#"{"comment":".env","content":"","path":"a"}"#,
-            "[not shown: comment, content] mcp__docs__write a",
-            "[not shown: comment, content]\nmcp__docs__write a",
+            r#"{"comment":".env","new_content":"","path":"a"}"#,
+            "[not shown: comment, new_content] mcp__docs__write a",
+            "[not shown: comment, new_content]\nmcp__docs__write a",
             Normal,
         ),
         (
