@@ -22,27 +22,174 @@ pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
 
 #[cfg(target_os = "macos")]
 fn process_lineage(pid: u32) -> Option<ProcessLineage> {
-    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
-    // SAFETY: `proc_bsdinfo` is a plain C struct of integers, for which all zeroes is valid.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
-    // SAFETY: `info` is a valid output buffer of exactly `size` bytes.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            std::ptr::from_mut(&mut info).cast(),
-            size,
-        )
-    };
-    (read == size).then(|| ProcessLineage {
+    let info = bsd_info(pid)?;
+    Some(ProcessLineage {
         parent_pid: info.pbi_ppid,
-        started_at_ms: info
-            .pbi_start_tvsec
-            .saturating_mul(1_000)
-            .saturating_add(info.pbi_start_tvusec / 1_000),
+        started_at_ms: started_at_us(&info) / 1_000,
     })
+}
+
+/// One fixed-size record of `proc_pidinfo`, or `None` unless the kernel filled all of it.
+///
+/// # Safety
+///
+/// `T` must be the plain C struct of integers that `flavor` writes.
+#[cfg(target_os = "macos")]
+unsafe fn pid_info<T>(pid: u32, flavor: libc::c_int) -> Option<T> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: the caller gives a plain C struct of integers, for which all zeroes is valid.
+    let mut info: T = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<T>()).ok()?;
+    // SAFETY: `info` is a valid output buffer of exactly `size` bytes.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, flavor, 0, std::ptr::from_mut(&mut info).cast(), size) };
+    (read == size).then_some(info)
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: `PROC_PIDTBSDINFO` writes a `proc_bsdinfo`.
+    unsafe { pid_info(pid, libc::PROC_PIDTBSDINFO) }
+}
+
+#[cfg(target_os = "macos")]
+fn started_at_us(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec)
+}
+
+/// What a resource monitor reads of one process on macOS: never its arguments or environment.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessUsage {
+    pub parent_pid: Option<u32>,
+    /// Unix time in microseconds: tells a process from a later one with the same id.
+    pub started_at_us: Option<u64>,
+    /// User and system time used so far.
+    pub cpu_time_ns: u64,
+    pub rss_bytes: u64,
+}
+
+/// `None` when the OS will not tell (such as no such process). Of another user's it tells only the
+/// parent: no start time, and CPU time and memory are `0`, as when only those are refused.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    let Some(info) = bsd_info(pid) else {
+        // SAFETY: `PROC_PIDT_SHORTBSDINFO` writes a `proc_bsdshortinfo`.
+        let short: libc::proc_bsdshortinfo =
+            unsafe { pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+        return Some(ProcessUsage {
+            parent_pid: Some(short.pbsi_ppid).filter(|parent| *parent != 0),
+            started_at_us: None,
+            cpu_time_ns: 0,
+            rss_bytes: 0,
+        });
+    };
+    // SAFETY: `PROC_PIDTASKINFO` writes a `proc_taskinfo`.
+    let task: Option<libc::proc_taskinfo> = unsafe { pid_info(pid, libc::PROC_PIDTASKINFO) };
+    let (ticks, rss_bytes) = task.map_or((0, 0), |task| {
+        (
+            task.pti_total_user.saturating_add(task.pti_total_system),
+            task.pti_resident_size,
+        )
+    });
+    Some(ProcessUsage {
+        parent_pid: Some(info.pbi_ppid).filter(|parent| *parent != 0),
+        started_at_us: Some(started_at_us(&info)),
+        cpu_time_ns: mach_ticks_to_ns(ticks),
+        rss_bytes,
+    })
+}
+
+/// Task times are in Mach absolute time units, which are not nanoseconds on Apple silicon.
+#[cfg(target_os = "macos")]
+fn mach_ticks_to_ns(ticks: u64) -> u64 {
+    /// `mach_timebase_info_data_t`, declared here because `libc` deprecates its own.
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    // SAFETY: the signature is that of `<mach/mach_time.h>`.
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+    static TIMEBASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut base = Timebase { numer: 0, denom: 0 };
+        // SAFETY: `base` is a valid output buffer for one `mach_timebase_info_data_t`.
+        let status = unsafe { mach_timebase_info(&mut base) };
+        if status == 0 && base.numer != 0 && base.denom != 0 {
+            (base.numer, base.denom)
+        } else {
+            (1, 1)
+        }
+    });
+    u64::try_from(u128::from(ticks) * u128::from(numer) / u128::from(denom)).unwrap_or(u64::MAX)
+}
+
+/// The ids of all processes. Empty when the OS will not list them.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_ids() -> Vec<u32> {
+    // SAFETY: a null buffer of size 0 only asks how many processes there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut capacity = usize::try_from(count).unwrap_or(0).saturating_add(64);
+    // A list that fills the buffer may have been cut short by processes started meanwhile.
+    for _ in 0..8 {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+            break;
+        };
+        // SAFETY: `pids` is a writable buffer of exactly `size` bytes.
+        let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+        let Ok(filled) = usize::try_from(filled) else {
+            break;
+        };
+        if filled < pids.len() {
+            pids.truncate(filled);
+            return pids
+                .into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok())
+                .collect();
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    Vec::new()
+}
+
+/// The path of the executable a process runs now, with symlinks already followed. It answers for
+/// other users' processes too, but not once the file is gone from the disk.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let mut buffer = vec![0_u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+    let size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: `buffer` is a writable buffer of exactly `size` bytes.
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), size) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    Some(std::ffi::OsString::from_vec(buffer).into())
+}
+
+/// The name the kernel holds for a process, cut at 32 bytes.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_kernel_name(pid: u32) -> Option<String> {
+    let info = bsd_info(pid)?;
+    let name: Vec<u8> = info
+        .pbi_name
+        .iter()
+        .map(|&byte| byte.cast_unsigned())
+        .take_while(|&byte| byte != 0)
+        .collect();
+    (!name.is_empty()).then(|| String::from_utf8_lossy(&name).into_owned())
 }
 
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
@@ -76,13 +223,7 @@ fn boot_time_ms() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn process_lineage(pid: u32, boot_ms: u64) -> Option<ProcessLineage> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let stat = String::from_utf8_lossy(&stat);
-    // The process name sits in parentheses and may itself hold spaces and parentheses.
-    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
-    // Fields 4 (parent) and 22 (start, in clock ticks since boot) of proc(5).
-    let parent_pid = fields.nth(1)?.parse().ok()?;
-    let ticks: u64 = fields.nth(17)?.parse().ok()?;
+    let (parent_pid, ticks) = parent_and_start_ticks(pid)?;
     // SAFETY: `sysconf` takes a plain value and has no preconditions.
     let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
         .ok()
@@ -91,6 +232,26 @@ fn process_lineage(pid: u32, boot_ms: u64) -> Option<ProcessLineage> {
         parent_pid,
         started_at_ms: boot_ms.saturating_add(ticks.saturating_mul(1_000) / per_second),
     })
+}
+
+/// When a process started, in the kernel's clock ticks since boot. Unlike a Unix time worked out
+/// from it, this does not move when the clock is set.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_start_ticks(pid: u32) -> Option<u64> {
+    parent_and_start_ticks(pid).map(|(_, ticks)| ticks)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_and_start_ticks(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    // The process name sits in parentheses and may itself hold spaces and parentheses.
+    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
+    // Fields 4 (parent) and 22 (start, in clock ticks since boot) of proc(5).
+    let parent_pid = fields.nth(1)?.parse().ok()?;
+    let ticks: u64 = fields.nth(17)?.parse().ok()?;
+    Some((parent_pid, ticks))
 }
 
 /// No way to ask about a single process here.

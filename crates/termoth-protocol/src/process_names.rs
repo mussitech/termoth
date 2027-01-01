@@ -47,8 +47,15 @@ impl CodingAgent {
 /// in it may not be one of this machine. `tmux` and its like hide what runs inside them.
 #[must_use]
 pub fn shows_another_place(name: &str) -> bool {
+    let base = base_name(name);
+    // Some installs link the usual name to a file with a version in its own (`screen-5.0.0`,
+    // `socat1`), and the file's name may be the one read.
+    let versioned = |stem: &str| {
+        base.strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
     matches!(
-        base_name(name).as_str(),
+        base.as_str(),
         "ssh"
             | "slogin"
             | "autossh"
@@ -95,6 +102,10 @@ pub fn shows_another_place(name: &str) -> bool {
             | "minicom"
             | "picocom"
             | "nc"
+            | "nc.openbsd"
+            | "nc.traditional"
+            | "netcat"
+            | "gnetcat"
             | "ncat"
             | "socat"
             | "tmux"
@@ -102,7 +113,9 @@ pub fn shows_another_place(name: &str) -> bool {
             | "zellij"
             | "dtach"
             | "abduco"
-    ) || base_name(name).starts_with("tmux:")
+    ) || base.starts_with("tmux:")
+        || versioned("screen-")
+        || versioned("socat")
 }
 
 /// Returns `true` if `name` identifies a generic shell or terminal wrapper rather than a
