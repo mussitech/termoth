@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termoth_monitor::{
     DEFAULT_POLL_INTERVAL, MAX_TRACKED_PANES, MonitorService, PaneResourceUsage, PaneTarget,
@@ -60,6 +60,7 @@ pub fn classify_pressure(cpu_percent: f32, memory_percent: f32) -> TelemetrySeve
 #[derive(Debug, Default, Clone)]
 pub struct MonitorState {
     latest: Option<SystemMonitorSnapshot>,
+    applied_at: Option<Instant>,
     by_pane: HashMap<PaneId, PaneResourceUsage>,
 }
 
@@ -75,6 +76,13 @@ impl MonitorState {
             self.by_pane.insert(usage.pane_id, usage.clone());
         }
         self.latest = Some(snapshot);
+        self.applied_at = Some(Instant::now());
+    }
+
+    /// Time since the latest snapshot arrived, if one did.
+    #[must_use]
+    pub fn sample_age(&self) -> Option<Duration> {
+        self.applied_at.map(|at| at.elapsed())
     }
 
     /// Returns the most recent telemetry snapshot, if at least one sample has arrived.
