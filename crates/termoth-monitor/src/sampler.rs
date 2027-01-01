@@ -442,7 +442,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut after = pane();
         while after.as_ref().is_none_or(|pane| {
-            pane.foreground_process.as_deref() != Some("yes") || pane.cpu_percent <= 0.0
+            pane.foreground_process.as_deref() != Some("yes")
+                || pane.cpu_percent <= 0.0
+                // macOS can report no memory for a moment right after the exec.
+                || pane.rss_bytes == 0
         }) && Instant::now() < deadline
         {
             thread::yield_now();
