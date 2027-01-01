@@ -48,6 +48,8 @@ pub struct FooterModel {
     pub daemon_notice: Option<SharedString>,
     /// Whether acting on `daemon_notice` offers a restart.
     pub daemon_restart_offered: bool,
+    /// A resumed session has a tab that was opened behind what the person is doing.
+    pub resumed_behind: bool,
     /// Latest daemon error, shown in place of the working directory until dismissed.
     pub error_notice: Option<SharedString>,
 }
@@ -65,6 +67,7 @@ pub struct FooterActions {
     pub on_toggle_monitor: UiAction,
     pub on_restart_daemon: UiAction,
     pub on_dismiss_error: UiAction,
+    pub on_go_to_resumed: UiAction,
 }
 
 impl std::fmt::Debug for FooterActions {
@@ -178,6 +181,25 @@ pub fn render_footer(
                 });
         }
         left = left.child(sep()).child(segment);
+    }
+
+    if model.resumed_behind {
+        let on_go = Rc::clone(&actions.on_go_to_resumed);
+        let hover_fg = theme.colors.papel;
+        left = left.child(sep()).child(
+            div()
+                .id("footer-resumed-session")
+                .min_w(px(0.0))
+                .truncate()
+                .cursor_pointer()
+                .text_color(theme.colors.cursor)
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_go(window, cx);
+                })
+                .child("Session resumed in a new tab · Go to it"),
+        );
     }
 
     if let Some(error) = model.error_notice.as_ref() {

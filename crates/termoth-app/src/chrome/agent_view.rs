@@ -488,7 +488,28 @@ pub const fn resume_refusal_text(why: MthopResumeRefusal) -> &'static str {
         MthopResumeRefusal::Changed => "That session changed",
         MthopResumeRefusal::NoConversation => "No saved conversation",
         MthopResumeRefusal::FolderMissing => "Its folder is missing",
-        MthopResumeRefusal::AlreadyResuming => "Already resumed in a tab",
+        MthopResumeRefusal::AlreadyResuming(_) => "Already opening",
+    }
+}
+
+/// What a click or `Enter` on a peer row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAction {
+    Go(PaneId),
+    Resume(MthopResumeRequest),
+}
+
+/// `None` for a row that goes nowhere, which a closed one is while a resume is pending.
+#[must_use]
+pub fn peer_action(peer: &AgentPeerItem, resume_pending: bool) -> Option<PeerAction> {
+    match peer.link {
+        PeerLink::InPane { pane_id, .. } => Some(PeerAction::Go(pane_id)),
+        // As shown: a session used since is refused.
+        PeerLink::Resumable if !resume_pending => Some(PeerAction::Resume(MthopResumeRequest {
+            key: peer.key,
+            last_used_at_ms: peer.last_used_at_ms,
+        })),
+        _ => None,
     }
 }
 
@@ -576,7 +597,6 @@ pub struct AgentViewModel {
     pub offline_expanded: bool,
     /// The peer the arrow keys are on.
     pub peer_cursor: Option<u64>,
-    /// The last click found its pane closed.
     /// Said in the section header: why a click did not go through.
     pub peer_notice: Option<SharedString>,
     /// The session whose pane is being opened.
@@ -667,8 +687,10 @@ pub struct AgentViewActions {
     pub on_send_composer: UiCallback<PaneId>,
     pub on_focus_peer_filter: UiAction,
     pub on_toggle_offline_peers: UiAction,
-    pub on_open_peer: UiCallback<PaneId>,
-    pub on_resume_peer: UiCallback<MthopResumeRequest>,
+    /// The mouse went down on a row that showed this.
+    pub on_press_peer: UiCallback<PeerAction>,
+    /// A click on a row, with what it shows now.
+    pub on_click_peer: UiCallback<PeerAction>,
     /// Opens the confirmation for the closed sessions with these keys.
     pub on_ask_forget: UiCallback<Vec<u64>>,
     pub on_dismiss_peer_report: UiAction,
@@ -1377,14 +1399,20 @@ fn render_roster_sections(
                         )
                         // The notice takes the chip's place, so no row moves.
                         .child(if let Some(notice) = model.peer_notice.clone() {
-                            div()
+                            let mut said = div()
+                                .id("agent-view-peer-notice")
                                 .min_w(px(0.0))
                                 .truncate()
                                 .font(cap_font.clone())
                                 .text_size(px(10.5))
                                 .line_height(px(14.0))
                                 .text_color(theme.colors.texto)
-                                .child(notice)
+                                .child(notice.clone());
+                            // The header keeps its height: a cut notice is read whole here.
+                            if !model.dialog_open {
+                                said = said.tooltip(text_tooltip(theme, vec![notice]));
+                            }
+                            said.into_any_element()
                         } else {
                             div()
                                 .px(px(4.0))
@@ -1402,6 +1430,7 @@ fn render_roster_sections(
                                 } else {
                                     "v5 · read-only"
                                 })
+                                .into_any_element()
                         }),
                 )
                 .child(
@@ -1868,23 +1897,9 @@ fn render_peer_row(
         row = row.tooltip(text_tooltip(theme, details));
     }
 
-    let open: Option<UiAction> = match peer.link {
-        PeerLink::InPane { pane_id, .. } => {
-            let on_open = Rc::clone(&actions.on_open_peer);
-            Some(Rc::new(move |window, cx| on_open(pane_id, window, cx)))
-        }
-        PeerLink::Resumable => {
-            let on_resume = Rc::clone(&actions.on_resume_peer);
-            // As shown: a session used since is refused.
-            let request = MthopResumeRequest {
-                key: peer.key,
-                last_used_at_ms: peer.last_used_at_ms,
-            };
-            Some(Rc::new(move |window, cx| on_resume(request, window, cx)))
-        }
-        _ => None,
-    };
-    if let Some(open) = open {
+    if let Some(action) = peer_action(peer, model.resuming.is_some()) {
+        let on_press = Rc::clone(&actions.on_press_peer);
+        let on_click = Rc::clone(&actions.on_click_peer);
         let on_blur = Rc::clone(&actions.on_blur_composer);
         let hover_bg = srgb(0x23, 0x25, 0x28);
         row = row
@@ -1892,10 +1907,11 @@ fn render_peer_row(
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_blur(window, cx);
+                on_press(action, window, cx);
             })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                open(window, cx);
+                on_click(action, window, cx);
             });
         if !selected {
             row = row.hover(move |s| s.bg(hover_bg));
@@ -1926,6 +1942,10 @@ fn render_peer_place(
         PeerLink::Closed => ("Closed".into(), None, theme.colors.apagado),
         PeerLink::Resumable if model.resuming == Some(peer.key) => {
             ("Opening…".into(), None, theme.colors.apagado)
+        }
+        // One resume at a time.
+        PeerLink::Resumable if model.resuming.is_some() => {
+            ("Resume in a new tab".into(), None, theme.colors.apagado)
         }
         PeerLink::Resumable => ("Resume in a new tab".into(), Some("↵"), theme.colors.texto),
         PeerLink::Unresumable(why) => (
@@ -2005,7 +2025,10 @@ fn forget_button(
         .line_height(px(13.0))
         .child(label);
     let Some(keys) = keys else {
-        return button.text_color(theme.colors.apagado);
+        // The press must not reach the row under it, which may resume this very session.
+        return button
+            .text_color(theme.colors.apagado)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     };
     let on_ask = Rc::clone(&actions.on_ask_forget);
     let on_blur = Rc::clone(&actions.on_blur_composer);
@@ -2124,6 +2147,8 @@ fn render_peer_report(
         .text_size(cap_size)
         .line_height(cap_lh)
         .text_color(theme.colors.texto)
+        // The wheel over the report moves only the report, not the list behind it.
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .children(header)
         .child(
             div()

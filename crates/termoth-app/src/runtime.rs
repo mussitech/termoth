@@ -19,8 +19,8 @@ use termoth_protocol::{
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
     MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopResumeOutcome,
-    MthopResumeRequest, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary, PendingAskSummary,
-    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -434,9 +434,13 @@ pub enum DaemonUiEvent {
     /// The answer to [`DaemonBridge::resume_mthop_session`]; the error is sanitised.
     MthopResumeFinished {
         outcome: Result<MthopResumeOutcome, String>,
-        initial_size: TerminalSize,
+        /// The pane the outcome names, if it names one. For a new one that the daemon did not
+        /// list, what is known of it.
+        pane: Option<PaneSummary>,
         connection_generation: u64,
     },
+    /// The resume is taking long; [`DaemonUiEvent::MthopResumeFinished`] still follows.
+    MthopResumeSlow { connection_generation: u64 },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
     TimelineSnapshot {
         pane_id: Option<PaneId>,
@@ -599,6 +603,12 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("PendingAsksSnapshot")
                 .field("count", &asks.len())
                 .field("snapshot_seq", snapshot_seq)
+                .field("connection_generation", connection_generation)
+                .finish(),
+            Self::MthopResumeSlow {
+                connection_generation,
+            } => f
+                .debug_struct("MthopResumeSlow")
                 .field("connection_generation", connection_generation)
                 .finish(),
             Self::MthopResumeFinished { outcome, .. } => f
@@ -2037,16 +2047,51 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             let request = client.resume_mthop_session(session, size);
-            let outcome = match tokio::time::timeout(FORGET_TIMEOUT, request).await {
-                Ok(Ok(Some(outcome))) => Ok(outcome),
-                Ok(Ok(None)) => Err("The daemon is too old to resume".to_owned()),
-                Ok(Err(err)) => Err(sanitize_ipc_error_message(&err)),
-                Err(_) => Err("The daemon did not answer".to_owned()),
+            tokio::pin!(request);
+            let answer = match tokio::time::timeout(FORGET_TIMEOUT, &mut request).await {
+                Ok(answer) => answer,
+                // Not given up: a pane opened late must still get its tab.
+                Err(_) => {
+                    let _ = event_tx
+                        .send(DaemonUiEvent::MthopResumeSlow {
+                            connection_generation,
+                        })
+                        .await;
+                    request.await
+                }
+            };
+            let outcome = match answer {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => Err("The daemon is too old to resume".to_owned()),
+                Err(err) => Err(sanitize_ipc_error_message(&err)),
+            };
+            let named = match outcome {
+                Ok(MthopResumeOutcome::Started(pane_id)) => Some((pane_id, true)),
+                Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(pane))) => {
+                    pane.map(|pane_id| (pane_id, false))
+                }
+                _ => None,
+            };
+            let pane = match named {
+                Some((pane_id, new)) => run_rpc(client.list_panes())
+                    .await
+                    .ok()
+                    .and_then(|panes| panes.into_iter().find(|pane| pane.pane_id == pane_id))
+                    .or_else(|| {
+                        new.then_some(PaneSummary {
+                            pane_id,
+                            status: PaneStatus::Idle,
+                            title: None,
+                            cwd: None,
+                            size,
+                        })
+                    }),
+                None => None,
             };
             let _ = event_tx
                 .send(DaemonUiEvent::MthopResumeFinished {
                     outcome,
-                    initial_size: size,
+                    pane,
                     connection_generation,
                 })
                 .await;
@@ -2593,7 +2638,15 @@ async fn read_peers(
         .iter()
         .any(|located| located.location == MthopPeerLocation::Closed);
     let resumable = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
-        client.list_mthop_resumable().await?.unwrap_or_default()
+        // Failing or hanging, it costs the resume rows only, never the list.
+        match tokio::time::timeout(RPC_TIMEOUT / 2, client.list_mthop_resumable()).await {
+            Ok(answer) => answer
+                .inspect_err(|err| log_control_plane_rpc_error("list_mthop_resumable", err))
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
