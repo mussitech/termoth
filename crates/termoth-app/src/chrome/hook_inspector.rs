@@ -30,6 +30,7 @@ pub const HOOK_INSPECTOR_KEY: &str = "H";
 
 /// Shown when the daemon kept no command text for an event.
 const COMMAND_NOT_KEPT: &str = "Command not kept";
+const LINE_BREAKS_NOT_KEPT: &str = "Line breaks are not kept.";
 const NOT_RECORDED: &str = "\u{2014}";
 const MAX_QUERY_CHARS: usize = 128;
 const ROW_HEIGHT: f32 = 28.0;
@@ -1160,12 +1161,12 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
             .text_size(metric_size)
             .line_height(metric_lh);
     }
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(heading)
-        .child(text)
+    let mut kept = div().flex().flex_col().gap(px(2.0)).child(heading);
+    // The hook sends one line; say so, or it reads as what was run.
+    if !row.detail.contains('\n') {
+        kept = kept.child(LINE_BREAKS_NOT_KEPT);
+    }
+    kept.child(text)
 }
 
 fn render_detail(
@@ -1391,12 +1392,16 @@ fn render_table(
         let pane = PaneRef::of(row, &labels, instance);
         let (_, month, day) = civil_date(row.created_at_ms / 86_400_000);
         let time = format!("{month:02}-{day:02} {}", clock(row.created_at_ms));
-        let decision = match row.decision {
-            Decision::None => div().text_color(theme.colors.apagado).child(NOT_RECORDED),
-            decision => div()
-                .text_color(decision.ink(theme))
-                .child(decision.label()),
+        // No decision colour reaches 4.5:1 on the selection fill; `papel` does.
+        let decision_ink = if selected == Some(id) {
+            theme.colors.papel
+        } else {
+            row.decision.ink(theme)
         };
+        let decision = div().text_color(decision_ink).child(match row.decision {
+            Decision::None => NOT_RECORDED,
+            decision => decision.label(),
+        });
         let hover = theme.colors.papel.alpha(0.06);
         let on_toggle = Rc::clone(&on_toggle);
         let mut line = table_line(
