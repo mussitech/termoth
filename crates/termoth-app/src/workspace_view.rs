@@ -820,32 +820,33 @@ impl WorkspaceView {
         self.agent_composer_notice = None;
     }
 
-    /// Keeps a draft through a reconnect to the same daemon, on the terminal it was written for.
-    fn keep_agent_composer_draft(&mut self, live: &[PaneSummary]) {
+    /// A reconnect never discards the draft. It stays on its terminal while the same daemon
+    /// still has it. Otherwise it follows the active terminal, and cannot be sent until the
+    /// user focuses the composer again.
+    fn carry_agent_composer_draft(&mut self, same_daemon: bool, live: &[PaneSummary]) {
         self.blur_agent_composer();
-        let kept = !self.agent_composer_draft.is_empty()
+        // Another daemon reuses pane ids, so an old one is never looked up there.
+        let kept = same_daemon
+            && !self.agent_composer_draft.is_empty()
             && self.agent_composer_target.is_some_and(|target| {
                 live.iter().any(|pane| pane.pane_id == target)
                     && self.workspace.select_pane(target).is_ok()
             });
         if !kept {
-            self.clear_agent_composer();
+            self.agent_composer_target = None;
         }
     }
 
     fn reconcile_agent_composer_target(&mut self) {
-        // Nothing can be sent until a daemon answers, which decides what happens to the draft.
+        // Nothing can be sent until a daemon answers, which decides where the draft goes.
         if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
             return;
         }
         let current_resolved = self.resolve_agent_composer_target_pane();
+        // A draft with no terminal, left by a reconnect, waits for the user.
         if self
             .agent_composer_target
             .is_some_and(|pinned| Some(pinned) != current_resolved)
-            || (current_resolved.is_none()
-                && (self.agent_composer_focused
-                    || !self.agent_composer_draft.is_empty()
-                    || self.agent_composer_notice.is_some()))
         {
             self.clear_agent_composer();
         }
@@ -2089,7 +2090,7 @@ impl WorkspaceView {
             return;
         }
         let Some(target) = self.resolve_agent_composer_target_pane() else {
-            self.clear_agent_composer();
+            self.agent_composer_focused = false;
             return;
         };
         if self
@@ -2159,6 +2160,10 @@ impl WorkspaceView {
         {
             self.blur_agent_composer();
             return true;
+        }
+        // A send drawn before a reconnect: the draft has no terminal until focused again.
+        if self.agent_composer_target.is_none() {
+            return false;
         }
         let current_resolved = self.resolve_agent_composer_target_pane();
         let pane_exists = self.workspace.contains_pane(expected_target);
@@ -2774,7 +2779,7 @@ impl WorkspaceView {
         self.asks_hub_action_guard_until = None;
         self.truncated_ask_ids.clear();
         self.agent_view_expanded_ask_id = None;
-        // The draft stays until another daemon answers: the shutdown may be refused.
+        // Blurred only: the draft outlives the restart.
         self.blur_agent_composer();
         self.expanded_timeline_events.clear();
         self.control_plane.on_disconnected();
@@ -3043,11 +3048,7 @@ impl WorkspaceView {
                     None => (None, false),
                 };
                 self.layout_daemon = daemon;
-                if changed {
-                    self.clear_agent_composer();
-                } else {
-                    self.keep_agent_composer_draft(&existing_panes);
-                }
+                self.carry_agent_composer_draft(!changed, &existing_panes);
                 self.sync_existing_panes(existing_panes, window, cx);
                 if rebuild {
                     let reselected =
