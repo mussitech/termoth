@@ -287,12 +287,12 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
         // Unanswered asks targeting uppercase-forgotten or reserved recipients must be excluded.
         conn.execute(
             "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
-             VALUES ('alpha', 'older-peer (FORGOTTEN)', 'Stale ask', 1767158491000, NULL, 1, NULL, NULL)",
+             VALUES ('alpha', 'older-peer (FORGOTTEN)', 'Stale ask', 1767158491000, NULL, 1, NULL, 1767158900000)",
             [],
         )?;
         conn.execute(
             "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
-             VALUES ('alpha', 'cli', 'Reserved ask', 1767158492000, NULL, 1, NULL, NULL)",
+             VALUES ('alpha', 'cli', 'Reserved ask', 1767158492000, NULL, 1, NULL, 1767158900000)",
             [],
         )?;
     }
@@ -502,7 +502,7 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         )?;
     }
 
-    // Ask 1: earlier sent_at, future reply_by, replied to ONLY by third party `gamma` (not recipient `beta`).
+    // Ask 1: earlier sent_at, future reply_by, followed ONLY by a notice of the bus.
     writer.execute(
         "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
          VALUES ('alpha', 'beta', 'Needs beta reply', 1767158400000, NULL, 1, NULL, 1767158900000)",
@@ -510,7 +510,7 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
     )?;
     writer.execute(
         "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
-         VALUES ('gamma', 'alpha', 'Third-party comment', 1767158410000, 1767158411000, 0, 1, NULL)",
+         VALUES ('mthop', 'alpha', 'Notice of the bus', 1767158410000, 1767158411000, 0, 1, NULL)",
         [],
     )?;
     // Ask 2: later sent_at, already overdue reply_by at now_ms -> must sort first.
@@ -520,21 +520,37 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         [],
     )?;
 
+    // Ask 4 is open, ask 5 was closed without an answer (no reply_by), ask 6 is answered by 7.
+    writer.execute_batch(
+        "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) VALUES \
+         ('alpha', 'beta', 'Open ask', 1767158460000, NULL, 1, NULL, 1767158950000), \
+         ('alpha', 'beta', 'Closed ask', 1767158461000, 1767158462000, 1, NULL, NULL), \
+         ('alpha', 'beta', 'Answered ask', 1767158463000, 1767158464000, 1, NULL, 1767158960000), \
+         ('beta', 'alpha', 'Answer', 1767158465000, 1767158466000, 0, 6, NULL)",
+    )?;
+
     let bridge = MthopBridge::open(&db_path)?;
     let now_ms = 1_767_158_600_000_u64;
     let snap = bridge.snapshot(now_ms, &redactor)?;
-    assert_eq!(snap.pending_asks.len(), 2);
-    assert_eq!(snap.pending_asks[0].ask_id, "mthop-msg-3");
-    assert_eq!(snap.pending_asks[0].risk_level, ApprovalRiskLevel::Elevated);
-    assert_eq!(snap.pending_asks[1].ask_id, "mthop-msg-1");
-    assert_eq!(snap.pending_asks[1].risk_level, ApprovalRiskLevel::Normal);
-
-    let beta = snap
+    let listed: Vec<_> = snap
+        .pending_asks
+        .iter()
+        .map(|ask| (ask.ask_id.as_str(), ask.risk_level))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("mthop-msg-3", ApprovalRiskLevel::Elevated),
+            ("mthop-msg-1", ApprovalRiskLevel::Normal),
+            ("mthop-msg-4", ApprovalRiskLevel::Normal),
+        ]
+    );
+    let counts: Vec<_> = snap
         .peers
         .iter()
-        .find(|p| p.name == "beta")
-        .ok_or("missing beta peer")?;
-    assert_eq!(beta.needs_reply_count, 1);
+        .map(|peer| (peer.name.as_str(), peer.needs_reply_count))
+        .collect();
+    assert_eq!(counts, [("alpha", 0), ("beta", 2), ("gamma", 1)]);
 
     // Once recipient `beta` itself replies, Ask 1 is answered and disappears on the next WAL snapshot.
     writer.execute(
@@ -543,14 +559,15 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         [],
     )?;
     let after_reply = bridge.snapshot(now_ms, &redactor)?;
-    assert_eq!(after_reply.pending_asks.len(), 1);
+    assert_eq!(after_reply.pending_asks.len(), 2);
     assert_eq!(after_reply.pending_asks[0].ask_id, "mthop-msg-3");
+    assert_eq!(after_reply.pending_asks[1].ask_id, "mthop-msg-4");
     let beta_after = after_reply
         .peers
         .iter()
         .find(|p| p.name == "beta")
         .ok_or("missing beta peer after reply")?;
-    assert_eq!(beta_after.needs_reply_count, 0);
+    assert_eq!(beta_after.needs_reply_count, 1);
 
     drop(bridge);
     drop(writer);
@@ -568,7 +585,7 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         )?;
         let mut stmt = conn.prepare(
             "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
-             VALUES ('alpha', ?1, 'stale', 1767158400000, NULL, 1, NULL, NULL)",
+             VALUES ('alpha', ?1, 'stale', 1767158400000, NULL, 1, NULL, 1767158900000)",
         )?;
         for idx in 0..1030_u32 {
             stmt.execute([format!("0000-departed-{idx:04}")])?;
@@ -576,7 +593,7 @@ fn mthop_wal_mode_reply_matching_and_sidecar_guards() -> Result<(), Box<dyn Erro
         drop(stmt);
         conn.execute(
             "INSERT INTO messages (sender, recipient, body, sent_at, delivered_at, needs_reply, reply_to, reply_by) \
-             VALUES ('alpha', 'zeta', 'live ask', 1767158400000, NULL, 1, NULL, NULL)",
+             VALUES ('alpha', 'zeta', 'live ask', 1767158400000, NULL, 1, NULL, 1767158900000)",
             [],
         )?;
         conn.execute_batch("COMMIT")?;
