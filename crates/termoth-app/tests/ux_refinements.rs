@@ -139,6 +139,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
     direct_pane_titles.insert(7, format!("pane {direct_secret}"));
     let raw_state = PersistedUiState {
         panels: Default::default(),
+        forget_age: Default::default(),
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,

@@ -18,6 +18,7 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
 use crate::chrome::panel_resize::PanelWidths;
+use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
 
@@ -178,6 +179,9 @@ pub struct PersistedUiState {
     /// Panel widths chosen by dragging their borders.
     #[serde(flatten)]
     pub panels: PanelWidths,
+    /// Age "Forget N closed" starts at.
+    #[serde(default)]
+    pub forget_age: ForgetAge,
 }
 
 fn default_schema_version() -> u32 {
@@ -193,6 +197,7 @@ impl Default for PersistedUiState {
             daemon_pid: None,
             daemon_stamped: true,
             panels: PanelWidths::default(),
+            forget_age: ForgetAge::default(),
         }
     }
 }
@@ -266,6 +271,7 @@ impl PersistedUiState {
             daemon_pid: None,
             daemon_stamped: true,
             panels: PanelWidths::default(),
+            forget_age: ForgetAge::default(),
         }
     }
 

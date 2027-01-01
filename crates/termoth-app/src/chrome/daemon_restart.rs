@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
     ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div,
-    ease_out_quint, px,
+    ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use termoth_ui::TermothTheme;
 
 use crate::chrome::asks_hub::badge_chip;
 use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
+use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
-    UiAction, caption_font, chrome_hairline, overlay_hairline, ui_body_font, ui_label_font,
+    UiAction, UiCallback, caption_font, chrome_hairline, overlay_hairline, ui_body_font,
+    ui_label_font,
 };
 use crate::workspace_view::ASKS_HUB_REORDER_ACTION_GUARD;
 
@@ -94,9 +96,9 @@ pub fn render_daemon_restart(
                ends. Pending approvals are cancelled. Workspaces are kept."
             .into(),
         names: Vec::new(),
-        more: None,
         after: None,
         confirm: "Restart daemon".into(),
+        confirm_enabled: true,
     };
     render_confirmation(
         theme,
@@ -105,6 +107,7 @@ pub fn render_daemon_restart(
         &dialog.presses,
         scroll,
         actions,
+        None,
     )
 }
 
@@ -115,10 +118,28 @@ pub struct ConfirmationText {
     pub body: SharedString,
     /// What the action is about, one line each, apart from the app's own sentences.
     pub names: Vec<ListedName>,
-    /// Says how many names are not listed.
-    pub more: Option<SharedString>,
     pub after: Option<SharedString>,
     pub confirm: SharedString,
+    /// `false` when there is nothing to act on.
+    pub confirm_enabled: bool,
+}
+
+/// A segmented choice that changes what a confirmation is about.
+pub struct ConfirmationChoice {
+    pub label: SharedString,
+    pub options: Vec<SharedString>,
+    pub selected: usize,
+    pub focused: bool,
+    pub on_select: UiCallback<usize>,
+}
+
+impl fmt::Debug for ConfirmationChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmationChoice")
+            .field("selected", &self.selected)
+            .field("focused", &self.focused)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ConfirmationText {
@@ -128,9 +149,9 @@ impl fmt::Debug for ConfirmationText {
             .field("title_len", &self.title.len())
             .field("body_len", &self.body.len())
             .field("names_len", &self.names.len())
-            .field("more_len", &self.more.as_deref().map(str::len))
             .field("after_len", &self.after.as_deref().map(str::len))
             .field("confirm_len", &self.confirm.len())
+            .field("confirm_enabled", &self.confirm_enabled)
             .finish()
     }
 }
@@ -163,8 +184,11 @@ pub(crate) fn name_chip(theme: &TermothTheme, name: SharedString) -> gpui::Div {
     .min_w(px(0.0))
 }
 
+/// Height of a confirmation with a choice, which therefore does not move as the choice changes.
+const CHOICE_CARD_HEIGHT_PX: f32 = 380.0;
+
 /// The app's confirmation of a destructive action: a scrim, Cancel and the action in red. The
-/// title and the buttons stay on screen; what is between them scrolls with `scroll`.
+/// title, the choice and the buttons stay on screen; what is between them scrolls with `scroll`.
 #[must_use]
 pub fn render_confirmation(
     theme: &TermothTheme,
@@ -173,8 +197,10 @@ pub fn render_confirmation(
     presses: &PressGuard,
     scroll: &ScrollHandle,
     actions: &DaemonRestartActions,
+    choice: Option<ConfirmationChoice>,
 ) -> AnyElement {
     let id = text.id;
+    let choice_focused = choice.as_ref().is_some_and(|choice| choice.focused);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let shown_hint = scroll_hint(scroll);
     let hint = shown_hint.map(|hint| {
@@ -226,7 +252,45 @@ pub fn render_confirmation(
             .child(label)
     };
 
-    let card = div()
+    let choice = choice.map(|choice| {
+        let track = choice.options.into_iter().enumerate().fold(
+            segmented_track(theme, choice.focused),
+            |track, (index, option)| {
+                let on_select = Rc::clone(&choice.on_select);
+                let presses = presses.clone();
+                let id = SharedString::from(format!("{id}-choice-{index}"));
+                track.child(
+                    segment(theme, id, option, index == choice.selected).on_mouse_down(
+                        MouseButton::Left,
+                        move |event, window, cx| {
+                            cx.stop_propagation();
+                            if presses.press(event.click_count, Instant::now()) {
+                                on_select(index, window, cx);
+                            }
+                        },
+                    ),
+                )
+            },
+        );
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(theme.geometry.spacing_xs)
+            .child(
+                div()
+                    .font(caption_font(theme).0)
+                    .text_size(cap_size)
+                    .line_height(cap_lh)
+                    .text_color(theme.colors.apagado)
+                    .child(choice.label),
+            )
+            .child(track)
+    });
+    let has_choice = choice.is_some();
+
+    let mut card = div()
         .w(px(380.0))
         .max_w_full()
         .max_h_full()
@@ -251,9 +315,11 @@ pub fn render_confirmation(
                 .text_color(theme.colors.papel)
                 .child(text.title),
         )
+        .children(choice)
         .child(
             div()
                 .id(SharedString::from(format!("{id}-text")))
+                .when(has_choice, |el| el.flex_1())
                 .min_h(px(0.0))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
@@ -282,7 +348,6 @@ pub fn render_confirmation(
                                         .child(note)
                                 }))
                         }))
-                        .children(text.more)
                         .children(text.after),
                 ),
         )
@@ -300,21 +365,39 @@ pub fn render_confirmation(
                     button(
                         format!("{id}-cancel").into(),
                         "Cancel".into(),
-                        !confirm_focused,
+                        !confirm_focused && !choice_focused,
                         &actions.on_cancel,
                     )
                     .text_color(theme.colors.papel),
                 )
-                .child(
+                .child(if text.confirm_enabled {
                     button(
                         format!("{id}-confirm").into(),
                         text.confirm,
                         confirm_focused,
                         &actions.on_confirm,
                     )
-                    .text_color(theme.colors.erro),
-                ),
+                    .text_color(theme.colors.erro)
+                    .into_any_element()
+                } else {
+                    div()
+                        .px(theme.geometry.spacing_md)
+                        .py(px(6.0))
+                        .rounded(theme.geometry.radius_control)
+                        .bg(theme.colors.noite)
+                        .border_1()
+                        .border_color(chrome_hairline(theme))
+                        .font(label_font.clone())
+                        .text_size(label_size)
+                        .line_height(label_lh)
+                        .text_color(theme.colors.apagado)
+                        .child(text.confirm)
+                        .into_any_element()
+                }),
         );
+    if has_choice {
+        card = card.h(px(CHOICE_CARD_HEIGHT_PX));
+    }
 
     let card: AnyElement = if theme.source.reduced_motion {
         card.into_any_element()

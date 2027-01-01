@@ -15,6 +15,7 @@ pub mod palette;
 pub mod panel_resize;
 pub mod peer_actions;
 pub mod scroll_hint;
+pub mod segmented;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
@@ -28,7 +29,7 @@ use std::rc::Rc;
 use gpui::{
     AnyView, App, AppContext as _, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString, Stateful, Styled, Window,
-    div, px,
+    div, prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -38,7 +39,8 @@ use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_
 
 use crate::monitor_bridge::TelemetrySeverity;
 
-/// Hover text for what a narrow row has no room for, one line per entry.
+/// Hover text for what a narrow row has no room for, at most two lines per entry. A lone entry
+/// is a cut text, shown whole.
 struct TextTooltip {
     theme: TermothTheme,
     lines: Vec<SharedString>,
@@ -54,14 +56,17 @@ impl fmt::Debug for TextTooltip {
 }
 
 impl Render for TextTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let (cap_font, cap_size, cap_lh) = caption_font(&self.theme);
+        // A block, never a flex column: GPUI lays a tooltip out at min-content, where a column
+        // takes each child's height before its width is known and a wrapped line then prints
+        // over the next. A block lays its children out at the final width first.
         div()
             .max_w(px(320.0))
+            .max_h(window.viewport_size().height)
+            .overflow_hidden()
             .px(px(8.0))
             .py(px(5.0))
-            .flex()
-            .flex_col()
             .rounded(px(6.0))
             .bg(self.theme.colors.grafite)
             .border_1()
@@ -70,7 +75,14 @@ impl Render for TextTooltip {
             .text_size(cap_size)
             .line_height(cap_lh)
             .text_color(self.theme.colors.texto)
-            .children(self.lines.iter().cloned())
+            // Two lines an entry, so that a long list still fits the smallest window.
+            .children(self.lines.iter().map(|line| {
+                div()
+                    .when(self.lines.len() > 1, |entry| {
+                        entry.line_clamp(2).text_ellipsis()
+                    })
+                    .child(line.clone())
+            }))
     }
 }
 

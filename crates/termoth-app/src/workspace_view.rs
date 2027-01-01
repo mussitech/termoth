@@ -37,12 +37,12 @@ use termoth_ui::{
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
-    AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction, PeerCursorView, PeerLink,
-    ReportScroll, append_composer_input, append_composer_paste, clickable_peer_keys,
-    effective_peer_filter, filter_inline_approvals, group_peers, offline_group_shown, peer_action,
-    render_agent_view, resume_refusal_text, sanitize_composer_input, step_peer_cursor,
-    validate_composer_send_target,
+    AgentViewModel, AskedQuestion, ComposerInputOutcome, ComposerPasteError,
+    MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction,
+    PeerCursorView, PeerLink, ReportScroll, append_composer_input, append_composer_paste,
+    clickable_peer_keys, effective_peer_filter, filter_inline_approvals, group_peers,
+    offline_group_shown, peer_action, render_agent_view, resume_refusal_text,
+    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -55,7 +55,7 @@ use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
 use crate::chrome::daemon_restart::{
-    DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
+    ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
 use crate::chrome::drag_preview::{
@@ -78,7 +78,8 @@ use crate::chrome::panel_resize::{
     AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize,
 };
 use crate::chrome::peer_actions::{
-    ForgetDialog, ForgetPlan, ForgetReport, ForgetTarget, PeerForget, is_forgettable_name,
+    DialogFocus, ForgetAge, ForgetDialog, ForgetReport, ForgetTarget, PeerForget, SavedForgetAge,
+    is_forgettable_name,
 };
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::chrome::settings_sheet::{
@@ -133,6 +134,8 @@ const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
 };
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
 const MAX_GIT_EVENT_BATCH: usize = 16;
+/// The first line of an agent's question, as a peer row tooltip shows it.
+const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const MIN_ZOOM_FONT_SIZE: f32 = 10.0;
@@ -153,6 +156,12 @@ pub(crate) const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis
 const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
 /// How long "That pane has closed" stays once the new list is in.
 const PEER_CLOSED_NOTICE_LINGER: Duration = Duration::from_secs(4);
+
+/// What a tooltip says about one question between agents, redacted.
+struct QuestionText {
+    asked: SharedString,
+    first_line: SharedString,
+}
 
 /// What asked for a jump to a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +473,8 @@ pub struct WorkspaceView {
     asks_hub_scroll_handle: ScrollHandle,
     asks_hub_action_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
+    /// By ask id, made once per refresh: redacting on every draw is too slow.
+    question_texts: HashMap<String, QuestionText>,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
@@ -514,6 +525,7 @@ pub struct WorkspaceView {
     persisted_ui: PersistedUiState,
     persisted_hydrated: bool,
     panels: PanelResize,
+    forget_age: SavedForgetAge,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -788,6 +800,7 @@ impl WorkspaceView {
             asks_hub_scroll_handle: ScrollHandle::default(),
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
+            question_texts: HashMap::new(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
@@ -825,6 +838,7 @@ impl WorkspaceView {
             monitor_modal_generation: 0,
             ui_state_saver,
             panels: PanelResize::new(persisted_ui.panels),
+            forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -876,6 +890,7 @@ impl WorkspaceView {
         let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         snapshot.set_daemon_stamp(self.layout_daemon);
         snapshot.panels = self.panels.widths;
+        snapshot.forget_age = self.forget_age.age;
         Some(snapshot)
     }
 
@@ -1869,6 +1884,22 @@ impl WorkspaceView {
     fn save_panel_widths(&mut self) {
         if self.layout_pending() {
             self.panels.keep_over_load();
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Saves the age chosen in Settings or in the open confirmation, which follows it.
+    fn choose_forget_age(&mut self, age: ForgetAge) {
+        if let Some(dialog) = self.peer_forget.dialog.as_mut()
+            && dialog.age.is_some()
+        {
+            dialog.set_age(age);
+            self.confirmation_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.forget_age.age = age;
+        if self.layout_pending() {
+            self.forget_age.keep_over_load();
         }
         self.schedule_ui_state_save();
     }
@@ -3175,31 +3206,54 @@ impl WorkspaceView {
     fn handle_confirmation_key(
         &mut self,
         key: &str,
+        shift: bool,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let restart = self.daemon_restart_dialog.is_some();
-        let focused = match (
-            self.daemon_restart_dialog.as_mut(),
-            self.peer_forget.dialog.as_mut(),
-        ) {
-            (Some(dialog), _) => &mut dialog.restart_focused,
-            (None, Some(dialog)) => &mut dialog.confirm_focused,
+        let forget = self.peer_forget.dialog.as_ref().filter(|_| !restart);
+        let age = forget.and_then(|dialog| dialog.age);
+        let can_confirm = forget.is_none_or(|dialog| dialog.plan().is_some());
+        let focus = match (&self.daemon_restart_dialog, forget) {
+            (Some(dialog), _) if dialog.restart_focused => DialogFocus::Confirm,
+            (Some(_), _) => DialogFocus::Cancel,
+            (None, Some(dialog)) => dialog.focus,
             (None, None) => return false,
         };
         let confirm = match key {
             "escape" => false,
             "enter" | "space" if !held => {
-                let confirm = *focused;
+                // On the age they answer nothing.
+                if focus == DialogFocus::Age {
+                    return true;
+                }
                 // Its auto-repeat must not reach what is behind the dialog.
                 if key == "enter" {
                     self.enter_repeat_guard.arm(Instant::now());
                 }
-                confirm
+                focus == DialogFocus::Confirm
             }
-            "tab" | "left" | "right" => {
-                *focused = !*focused;
+            "left" | "right" if focus == DialogFocus::Age => {
+                if let Some(age) = age {
+                    self.choose_forget_age(age.step(key == "right"));
+                }
+                return true;
+            }
+            "tab" => {
+                let step = if shift {
+                    DialogFocus::previous
+                } else {
+                    DialogFocus::next
+                };
+                self.focus_confirmation(step(focus, can_confirm, age.is_some()));
+                return true;
+            }
+            "left" | "right" => {
+                self.focus_confirmation(match focus {
+                    DialogFocus::Cancel if can_confirm => DialogFocus::Confirm,
+                    _ => DialogFocus::Cancel,
+                });
                 return true;
             }
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
@@ -3217,7 +3271,22 @@ impl WorkspaceView {
         true
     }
 
-    fn ask_forget_peers(&mut self, keys: &[u64], window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_confirmation(&mut self, focus: DialogFocus) {
+        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
+            dialog.restart_focused = focus == DialogFocus::Confirm;
+        } else if let Some(dialog) = self.peer_forget.dialog.as_mut() {
+            dialog.focus = focus;
+        }
+    }
+
+    /// `age` is `None` for one row, which is asked about whatever its age.
+    fn ask_forget_peers(
+        &mut self,
+        keys: &[u64],
+        age: Option<ForgetAge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.peer_forget.running.is_some() || !self.control_plane.mthop_can_forget {
             return;
         }
@@ -3238,16 +3307,13 @@ impl WorkspaceView {
                 },
             })
             .collect();
-        let Some(plan) = ForgetPlan::new(targets) else {
+        let presses = PressGuard::new(Instant::now());
+        let Some(dialog) = ForgetDialog::new(targets, age, unix_now_ms(), presses) else {
             return;
         };
         self.close_transient_overlays(cx);
         self.confirmation_scroll = ScrollHandle::new();
-        self.peer_forget.dialog = Some(ForgetDialog {
-            plan,
-            confirm_focused: false,
-            presses: PressGuard::new(Instant::now()),
-        });
+        self.peer_forget.dialog = Some(dialog);
         self.sync_focus(window, cx);
     }
 
@@ -3258,17 +3324,23 @@ impl WorkspaceView {
 
     /// Runs only from the confirmation dialog.
     fn confirm_forget_peers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.peer_forget.dialog.take() else {
+        let Some(plan) = self
+            .peer_forget
+            .dialog
+            .as_ref()
+            .and_then(ForgetDialog::plan)
+        else {
             return;
         };
+        self.peer_forget.dialog = None;
         self.sync_focus(window, cx);
         if self.peer_forget.running.is_some() {
             return;
         }
         self.peer_report_scroll = ReportScroll::default();
-        if self.daemon.forget_mthop_sessions(dialog.plan.requests()) {
+        if self.daemon.forget_mthop_sessions(plan.requests()) {
             self.peer_forget.report = None;
-            self.peer_forget.running = Some(dialog.plan);
+            self.peer_forget.running = Some(plan);
         } else {
             self.peer_forget.report = Some(ForgetReport::nothing_forgotten(
                 "Nothing was forgotten: the daemon is not connected.",
@@ -3311,6 +3383,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.expanded_timeline_events.clear();
         self.control_plane.on_disconnected();
+        self.question_texts.clear();
         self.refresh_hook_inspector_rows();
         self.sync_all_pane_attention(cx);
         self.reset_connection_tracking(cx);
@@ -3338,6 +3411,7 @@ impl WorkspaceView {
             mine
         };
         mine.panels = self.panels.widths;
+        mine.forget_age = self.forget_age.age;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3348,6 +3422,7 @@ impl WorkspaceView {
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
+        self.persisted_ui.forget_age = self.forget_age.load(self.persisted_ui.forget_age);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -3647,6 +3722,7 @@ impl WorkspaceView {
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
                     self.control_plane.on_disconnected();
+                    self.question_texts.clear();
                     self.refresh_hook_inspector_rows();
                 }
                 self.sync_all_pane_attention(cx);
@@ -3672,6 +3748,7 @@ impl WorkspaceView {
                 self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
+                self.question_texts.clear();
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -4034,6 +4111,7 @@ impl WorkspaceView {
                     self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     self.sync_all_pane_attention(cx);
+                    self.refresh_question_texts();
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -4056,6 +4134,8 @@ impl WorkspaceView {
                 }
                 self.control_plane.mthop_bus = bus;
                 self.control_plane.apply_mthop_peers(peers);
+                // The peers settle who a question's title names.
+                self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
                 self.control_plane.mthop_can_forget = can_forget;
                 self.expire_peer_notice(cx);
@@ -5571,7 +5651,7 @@ impl WorkspaceView {
             return;
         }
 
-        if self.handle_confirmation_key(key, event.is_held, window, cx) {
+        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -6394,12 +6474,55 @@ impl WorkspaceView {
         // untouched to the focused `TerminalCanvas`.
     }
 
+    /// Whether the peer of that name is open; `None` when it is not in the list.
+    fn peer_open(&self, name: &str) -> Option<bool> {
+        self.control_plane
+            .mthop_peers
+            .iter()
+            .find(|peer| peer.name == name)
+            .map(|peer| peer.status != MthopPeerStatus::Offline)
+    }
+
+    fn refresh_question_texts(&mut self) {
+        let texts = self
+            .control_plane
+            .pending_asks
+            .iter()
+            .filter_map(|ask| {
+                let (_, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
+                let line = ask.detail.lines().find(|line| !line.trim().is_empty());
+                // Redacted whole, then cut: a cut could split a secret past recognising.
+                let line = self.sanitize(line.unwrap_or_default().trim());
+                let cut = bounded_utf8_prefix(&line, MAX_QUESTION_LINE_BYTES);
+                let first_line = if cut.len() < line.len() {
+                    format!("{cut}…")
+                } else {
+                    line
+                };
+                let text = QuestionText {
+                    asked: SharedString::from(self.sanitize(asked)),
+                    first_line: SharedString::from(first_line),
+                };
+                Some((ask.ask_id.clone(), text))
+            })
+            .collect();
+        self.question_texts = texts;
+    }
+
     /// The peers as the Agent View shows them, sanitised.
     fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
-        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
+        let mut questions: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         for ask in &self.control_plane.pending_asks {
-            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
-                *awaiting_replies.entry(asker).or_default() += 1;
+            if let Some((asker, asked)) =
+                agent_question_parties(ask, &self.control_plane.mthop_peers)
+            {
+                let text = self.question_texts.get(&ask.ask_id);
+                questions.entry(asker).or_default().push(AskedQuestion {
+                    asked: text.map(|text| text.asked.clone()).unwrap_or_default(),
+                    asked_open: self.peer_open(asked),
+                    sent_at_ms: ask.created_at_ms,
+                    first_line: text.map(|text| text.first_line.clone()).unwrap_or_default(),
+                });
             }
         }
 
@@ -6445,6 +6568,8 @@ impl WorkspaceView {
                     PeerLink::Closed | PeerLink::Resumable | PeerLink::Unresumable(_)
                 ) && name.as_ref() == peer.name
                     && is_forgettable_name(&peer.name);
+                let asked = questions.get(peer.name.as_str()).cloned();
+                let asked = asked.unwrap_or_default();
                 AgentPeerItem {
                     forgettable,
                     key: place.map_or(0, |place| place.key),
@@ -6454,10 +6579,8 @@ impl WorkspaceView {
                     status: peer.status,
                     pending_messages: peer.pending_messages,
                     needs_reply_count: peer.needs_reply_count,
-                    awaiting_reply_count: awaiting_replies
-                        .get(peer.name.as_str())
-                        .copied()
-                        .unwrap_or(0),
+                    awaiting_reply_count: u32::try_from(asked.len()).unwrap_or(u32::MAX),
+                    asked,
                     last_used_at_ms: peer.last_used_at_ms,
                 }
             })
@@ -6532,12 +6655,7 @@ impl WorkspaceView {
         let question = parties.map(|(asker, asked)| AgentQuestion {
             asker: SharedString::from(self.sanitize(asker)),
             asked: SharedString::from(self.sanitize(asked)),
-            asked_open: self
-                .control_plane
-                .mthop_peers
-                .iter()
-                .find(|peer| peer.name == asked)
-                .map(|peer| peer.status != MthopPeerStatus::Offline),
+            asked_open: self.peer_open(asked),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
         let expanded = expanded_id == Some(ask.ask_id.as_str());
@@ -6819,6 +6937,7 @@ impl WorkspaceView {
             peer_notice: self.peer_notice.as_ref().map(|notice| notice.text.clone()),
             resuming: self.peer_resume.map(|pending| pending.key),
             can_forget: self.control_plane.mthop_can_forget,
+            forget_age: self.forget_age.age,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
             report_scroll: self.peer_report_scroll.clone(),
@@ -6900,6 +7019,7 @@ impl WorkspaceView {
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
+            forget_age: self.forget_age.age,
             hook_events,
         }
     }
@@ -7611,7 +7731,17 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |keys, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.ask_forget_peers(&keys, window, cx);
+                        this.ask_forget_peers(&keys, None, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_ask_forget_closed: {
+                let view = view.clone();
+                Rc::new(move |keys, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let age = Some(this.forget_age.age);
+                        this.ask_forget_peers(&keys, age, window, cx);
                         cx.notify();
                     });
                 })
@@ -8997,6 +9127,15 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_select_forget_age: {
+                    let view = view.clone();
+                    Rc::new(move |age, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.choose_forget_age(age);
+                            cx.notify();
+                        });
+                    })
+                },
                 on_open_asks_hub: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {
@@ -9134,13 +9273,38 @@ impl Render for WorkspaceView {
                     })
                 },
             };
+            let choice = dialog.age.map(|age| ConfirmationChoice {
+                label: "Not used for more than:".into(),
+                options: ForgetAge::ALL
+                    .iter()
+                    .map(|age| age.label().into())
+                    .collect(),
+                selected: ForgetAge::ALL
+                    .iter()
+                    .position(|option| *option == age)
+                    .unwrap_or_default(),
+                focused: dialog.focus == DialogFocus::Age,
+                on_select: {
+                    let view = view.clone();
+                    Rc::new(move |index, _, cx| {
+                        let Some(age) = ForgetAge::ALL.get(index).copied() else {
+                            return;
+                        };
+                        let _ = view.update(cx, |this, cx| {
+                            this.choose_forget_age(age);
+                            cx.notify();
+                        });
+                    })
+                },
+            });
             root = root.child(render_confirmation(
                 &theme,
-                dialog.plan.confirmation(),
-                dialog.confirm_focused,
+                dialog.confirmation(),
+                dialog.focus == DialogFocus::Confirm,
                 &dialog.presses,
                 &self.confirmation_scroll,
                 &forget_actions,
+                choice,
             ));
         }
 
