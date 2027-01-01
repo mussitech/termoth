@@ -7,9 +7,9 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
     HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MthopBusState, MthopPeerSummary, PackSummary, PaneId, PanePidInfo,
-    PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
-    TimelineEventSummary, encode_frame,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MthopBusState, MthopPeerLocated,
+    MthopPeerSummary, PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -636,6 +636,21 @@ impl DaemonClient {
         }
     }
 
+    /// Queries the `mthop` peers with the pane each one runs in. `None` from a daemon too old to
+    /// answer.
+    pub async fn list_mthop_peer_locations(
+        &self,
+    ) -> Result<Option<Vec<MthopPeerLocated>>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_PEER_LOCATIONS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::ListMthopPeerLocations).await? {
+            DaemonMessage::MthopPeerLocations { peers } => Ok(Some(peers)),
+            other => Err(unexpected_reply("MthopPeerLocations", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -755,7 +770,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::DaemonInfo { .. }
         | DaemonMessage::PacksList { .. }
         | DaemonMessage::MthopBusState { .. }
-        | DaemonMessage::ExactCommand { .. } => None,
+        | DaemonMessage::ExactCommand { .. }
+        | DaemonMessage::MthopPeerLocations { .. } => None,
     }
 }
 
@@ -787,6 +803,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::PacksList { .. } => "PacksList",
         DaemonMessage::MthopBusState { .. } => "MthopBusState",
         DaemonMessage::ExactCommand { .. } => "ExactCommand",
+        DaemonMessage::MthopPeerLocations { .. } => "MthopPeerLocations",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
