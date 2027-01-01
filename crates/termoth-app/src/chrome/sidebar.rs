@@ -101,6 +101,8 @@ pub struct SidebarProjectItem {
     pub hovered: bool,
     pub git: Option<SanitizedGitSummary>,
     pub tabs: Vec<SidebarTabItem>,
+    /// Its processes are being read before it closes.
+    pub closing: bool,
 }
 
 /// Callbacks wired from the sidebar back into `WorkspaceView`.
@@ -919,6 +921,8 @@ pub fn render_sidebar(
         let mut section_content = div().relative().w_full().flex().flex_col();
         if is_dragged_ws {
             section_content = section_content.opacity(0.22);
+        } else if project.closing {
+            section_content = section_content.opacity(0.5);
         }
 
         // Single-row accordion header: chevron, color dot, editable name, tab count, the collapsed
