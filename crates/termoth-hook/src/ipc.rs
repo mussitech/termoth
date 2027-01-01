@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope, HookDetail,
-    HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
+    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope,
+    ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
 };
 
 /// Upper bound on unsolicited broadcast frames (`req_id == 0`) skipped while awaiting a correlated
@@ -64,6 +64,7 @@ pub async fn submit_approval(
     endpoint: &IpcEndpoint,
     request: SubmitApprovalRequest,
     hook_detail: Option<HookDetail>,
+    exact: Option<ExactCommand>,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
     let clamped_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
@@ -80,6 +81,7 @@ pub async fn submit_approval(
         ClientRequest {
             message: msg,
             hook_detail,
+            exact,
         },
     );
 
@@ -152,6 +154,7 @@ pub async fn emit_hook_event(
         ClientRequest {
             message: msg,
             hook_detail,
+            exact: None,
         },
     );
 

@@ -582,6 +582,7 @@ async fn handle_connection(
                 let ClientRequest {
                     message,
                     hook_detail,
+                    exact,
                 } = env.payload;
                 match message {
                     ClientMessage::Shutdown => {
@@ -639,7 +640,7 @@ async fn handle_connection(
                         pending_submits.spawn(async move {
                             let _conn_permit = conn_permit;
                             let reply = cp
-                                .submit_approval(request, disc, pending_permit, hook_detail)
+                                .submit_approval(request, disc, pending_permit, hook_detail, exact)
                                 .await;
                             let _ = out.send_reply(req_id, reply).await;
                         });
@@ -933,6 +934,20 @@ async fn dispatch_client_message(
             Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
         },
         ClientMessage::SubmitApproval(_) => DispatchOutcome::Handled,
+        ClientMessage::GetExactCommand {
+            approval_id,
+            expected_payload_sha256,
+        } => match state
+            .control_plane
+            .exact_command(approval_id, expected_payload_sha256)
+        {
+            Ok(command) => DispatchOutcome::Reply(DaemonMessage::ExactCommand {
+                approval_id,
+                payload_sha256: expected_payload_sha256,
+                command,
+            }),
+            Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
+        },
         ClientMessage::ListPendingAsks => {
             let panes = active_pane_cwds(state).await;
             let asks = state.control_plane.list_pending_asks(panes).await;

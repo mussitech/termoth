@@ -24,7 +24,8 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 /// Default approval wait timeout in milliseconds when `--timeout-ms` is omitted (2 minutes).
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 120_000;
 
-const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "script", "bash_command", "shell_command"];
+pub(crate) const COMMAND_KEYS: [&str; 5] =
+    ["command", "cmd", "script", "bash_command", "shell_command"];
 const PATH_KEYS: [&str; 7] = [
     "file_path",
     "filePath",
@@ -36,9 +37,9 @@ const PATH_KEYS: [&str; 7] = [
 ];
 /// Root-level path keys; the other [`PATH_KEYS`] are only read inside the tool input.
 const ROOT_PATH_KEY_COUNT: usize = 5;
-const INPUT_KEYS: [&str; 3] = ["tool_input", "toolInput", "input"];
+pub(crate) const INPUT_KEYS: [&str; 3] = ["tool_input", "toolInput", "input"];
 /// Keys whose values are arguments of the command and are displayed and classified with it.
-const ARG_KEYS: [&str; 7] = [
+pub(crate) const ARG_KEYS: [&str; 7] = [
     "args",
     "argv",
     "arguments",
@@ -185,7 +186,7 @@ const PROSE_WORDS: [&str; 10] = [
     "summary",
 ];
 /// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
-const TEXT_KEYS: [&str; 7] = [
+pub(crate) const TEXT_KEYS: [&str; 7] = [
     "description",
     "summary",
     "title",
@@ -195,7 +196,7 @@ const TEXT_KEYS: [&str; 7] = [
     "toolSummary",
 ];
 /// Bounds on waiting and output, quiet for any tool while the value is a number or a boolean.
-const SCALAR_KEYS: [&str; 8] = [
+pub(crate) const SCALAR_KEYS: [&str; 8] = [
     "timeout",
     "timeout_ms",
     "run_in_background",
@@ -227,7 +228,7 @@ const GUARDED_KEY_PARTS: [&str; 16] = [
     "sudo",
 ];
 /// `shell` values that name a standard shell.
-const STANDARD_SHELLS: [&str; 21] = [
+pub(crate) const STANDARD_SHELLS: [&str; 21] = [
     "bash",
     "zsh",
     "sh",
@@ -253,7 +254,7 @@ const STANDARD_SHELLS: [&str; 21] = [
 /// Root keys that describe the hook call itself. In the flat shape, where the command sits at the
 /// root, every other root key is a field of the call.
 /// Accepted limit: a rare shape, such as root fields beside an empty input, may hide one unannounced.
-const ENVELOPE_KEYS: [&str; 18] = [
+pub(crate) const ENVELOPE_KEYS: [&str; 18] = [
     "hook_event_name",
     "hookEventName",
     "event",
@@ -274,7 +275,7 @@ const ENVELOPE_KEYS: [&str; 18] = [
     "stop_reason",
 ];
 /// Working folder keys, compared without case, `_` or `-`.
-const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
+pub(crate) const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
 const MAX_SHOWN_DIRS: usize = 2;
 const MAX_SHOWN_DIR_BYTES: usize = 200;
 /// Folder bytes kept in the one-line summary, from the end, so the command stays in view.
@@ -1326,7 +1327,7 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
 }
 
 /// Antigravity's name for the command field, in any letter case.
-fn is_command_line_key(key: &str) -> bool {
+pub(crate) fn is_command_line_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("CommandLine")
 }
 
@@ -1475,14 +1476,14 @@ fn arg_tail(value: &Value) -> Option<ArgTail> {
 }
 
 /// Whether a tool runs commands: the first group of [`KNOWN_TOOLS`], without the patch tool.
-fn is_shell_tool(name: &str) -> bool {
+pub(crate) fn is_shell_tool(name: &str) -> bool {
     name != "apply_patch"
         && KNOWN_TOOLS
             .first()
             .is_some_and(|shells| shells.names.contains(&name))
 }
 
-fn is_blank(value: &Value) -> bool {
+pub(crate) fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => s.trim().is_empty(),
@@ -1619,7 +1620,7 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     }
 }
 
-fn names_command(key: &str) -> bool {
+pub(crate) fn names_command(key: &str) -> bool {
     let folded = key.to_ascii_lowercase();
     folded.contains("command") || folded.contains("cmd")
 }
@@ -2029,7 +2030,7 @@ fn escape_untrusted(text: &str, redactor: &Redactor) -> String {
 }
 
 /// Whether any object of the payload repeats a key, of which parsing keeps only the last value.
-struct RepeatedKeys(bool);
+pub(crate) struct RepeatedKeys(pub(crate) bool);
 
 impl<'de> Deserialize<'de> for RepeatedKeys {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -2089,7 +2090,7 @@ impl<'de> Visitor<'de> for RepeatedKeysVisitor {
     }
 }
 
-fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+pub(crate) fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(val) = map.get(*key).and_then(Value::as_str) {
             let trimmed = val.trim();

@@ -11,8 +11,8 @@ use termoth_adapters::{
     notice_ask, read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, HookDetail,
-    HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, ExactCommand,
+    HookDetail, HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
     MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus,
     PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
@@ -86,6 +86,9 @@ struct BrokerInner {
     resolving: HashSet<ApprovalId>,
     expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
+    /// Unredacted commands of open approvals: memory only, dropped with their submission. No entry
+    /// means the command may no longer be asked for; `None` means the hook sent none.
+    exact: HashMap<ApprovalId, Option<ExactCommand>>,
     waiters: HashMap<ApprovalId, oneshot::Sender<ApprovalResolution>>,
     shutting_down: bool,
 }
@@ -544,6 +547,11 @@ struct SubmitDropGuard {
 
 impl Drop for SubmitDropGuard {
     fn drop(&mut self) {
+        // The submission ends here however it ended, and the exact command with it.
+        self.control_plane
+            .lock_broker()
+            .exact
+            .remove(&self.approval_id);
         if !self.armed {
             return;
         }
@@ -881,6 +889,7 @@ impl ControlPlane {
                 resolving: HashSet::new(),
                 expired_while_resolving: HashSet::new(),
                 superseded_during_persist: HashMap::new(),
+                exact: HashMap::new(),
                 waiters: HashMap::new(),
                 shutting_down: false,
             })),
@@ -1042,6 +1051,7 @@ impl ControlPlane {
         mut disconnect_rx: watch::Receiver<bool>,
         _pending_permit: OwnedSemaphorePermit,
         hook_detail: Option<HookDetail>,
+        exact: Option<ExactCommand>,
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1104,6 +1114,7 @@ impl ControlPlane {
         }
 
         let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
+        let exact = exact.and_then(ExactCommand::bounded);
 
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1159,6 +1170,7 @@ impl ControlPlane {
             };
 
             inner.persisting.insert(approval_id);
+            inner.exact.insert(approval_id, exact);
 
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
@@ -1564,6 +1576,35 @@ impl ControlPlane {
         }
     }
 
+    /// The exact command of the approval that is still open under this id and digest. `None`
+    /// when the hook sent none. Not found once a resolution has started or the text was dropped.
+    pub(crate) fn exact_command(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+    ) -> Result<Option<ExactCommand>, ResolveFailure> {
+        let inner = self.lock_broker();
+        if inner.persisting.contains(&approval_id) || inner.resolving.contains(&approval_id) {
+            return Err(ResolveFailure::Cas(CasRejectReason::NotFound));
+        }
+        inner
+            .state
+            .check_pending_cas(approval_id, expected_payload_sha256, now_unix_u64())
+            .map_err(ResolveFailure::Cas)?;
+        if !inner
+            .waiters
+            .get(&approval_id)
+            .is_some_and(|tx| !tx.is_closed())
+        {
+            return Err(ResolveFailure::Cas(CasRejectReason::NotFound));
+        }
+        inner
+            .exact
+            .get(&approval_id)
+            .cloned()
+            .ok_or(ResolveFailure::Cas(CasRejectReason::NotFound))
+    }
+
     /// Resolves a pending approval with atomic compare-and-swap SHA-256 verification across
     /// durable SQLite storage first, committing in-memory state and waking waiters ONLY after
     /// SQLite confirms `Ok(true)`.
@@ -1871,6 +1912,7 @@ impl ControlPlane {
             let candidates = inner.state.pending_ids_for_pane(pane_id);
             let mut out = Vec::with_capacity(candidates.len());
             for id in candidates {
+                inner.exact.remove(&id);
                 if inner.persisting.contains(&id) {
                     inner
                         .superseded_during_persist
@@ -1906,6 +1948,7 @@ impl ControlPlane {
         let claims = {
             let mut inner = self.lock_broker();
             inner.shutting_down = true;
+            inner.exact.clear();
             let candidates = inner.state.all_pending_ids();
             let mut out = Vec::with_capacity(candidates.len());
             for id in candidates {
@@ -2828,7 +2871,7 @@ mod tests {
                 timeout_ms: 30_000,
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit, None)
+                .submit_approval(request, disconnect_rx, permit, None, None)
                 .await
         });
 
@@ -2895,6 +2938,7 @@ mod tests {
                 request,
                 disconnect_rx.clone(),
                 permit,
+                None,
                 None,
             ));
             let _ = submit

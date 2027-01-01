@@ -2,7 +2,7 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HookHistory, HookHistoryQuery, Lane};
+use crate::{ExactCommand, HookHistory, HookHistoryQuery, Lane};
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
 ///
@@ -695,6 +695,14 @@ pub enum ClientMessage {
     /// Query why the `mthop` peer list may be empty. Send only when the daemon's `Pong` reports
     /// at least [`MTHOP_BUS_STATE_MIN_MINOR`].
     MthopBusState,
+    /// Ask for the exact command of one open approval. Any client that may resolve approvals may
+    /// ask: the daemon checks the peer's user only, so it cannot tell the app from a process
+    /// inside a pane. Send only when the daemon's `Pong` reports at least
+    /// [`crate::EXACT_COMMAND_MIN_MINOR`].
+    GetExactCommand {
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -796,6 +804,10 @@ impl fmt::Debug for ClientMessage {
                 .field("reason_len", &reason.as_ref().map(String::len))
                 .finish(),
             Self::ListHookHistory(query) => f.debug_tuple("ListHookHistory").field(query).finish(),
+            Self::GetExactCommand { approval_id, .. } => f
+                .debug_struct("GetExactCommand")
+                .field("approval_id", approval_id)
+                .finish_non_exhaustive(),
             Self::ListHookEvents { limit } => f
                 .debug_struct("ListHookEvents")
                 .field("limit", limit)
@@ -814,7 +826,8 @@ impl ClientMessage {
             | Self::EmitHookEvent(_)
             | Self::SubmitApproval(_)
             | Self::ListHookEvents { .. }
-            | Self::ListHookHistory(_) => Lane::EventsHooks,
+            | Self::ListHookHistory(_)
+            | Self::GetExactCommand { .. } => Lane::EventsHooks,
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
             | Self::AttachPane { .. }
@@ -935,6 +948,13 @@ pub enum DaemonMessage {
     MthopBusState {
         state: MthopBusState,
     },
+    /// Reply to [`ClientMessage::GetExactCommand`], naming the approval it belongs to. Never
+    /// broadcast. `command` is `None` when it is not available.
+    ExactCommand {
+        approval_id: ApprovalId,
+        payload_sha256: [u8; 32],
+        command: Option<ExactCommand>,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1049,6 +1069,15 @@ impl fmt::Debug for DaemonMessage {
             Self::HookHistoryList(history) => {
                 f.debug_tuple("HookHistoryList").field(history).finish()
             }
+            Self::ExactCommand {
+                approval_id,
+                command,
+                ..
+            } => f
+                .debug_struct("ExactCommand")
+                .field("approval_id", approval_id)
+                .field("command", command)
+                .finish_non_exhaustive(),
             Self::HookEventsList { events } => f
                 .debug_struct("HookEventsList")
                 .field("events_len", &events.len())
@@ -1082,6 +1111,7 @@ impl DaemonMessage {
             | Self::HookEventNotice(_)
             | Self::HookEventsList { .. }
             | Self::HookHistoryList(_)
+            | Self::ExactCommand { .. }
             | Self::KeyModeChanged { .. } => Lane::EventsHooks,
             Self::PaneSpawned { .. }
             | Self::PaneDetached { .. }
