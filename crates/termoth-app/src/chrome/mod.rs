@@ -34,10 +34,18 @@ use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_
 use crate::monitor_bridge::TelemetrySeverity;
 
 /// Hover text for what a narrow row has no room for, one line per entry.
-#[derive(Debug)]
 struct TextTooltip {
     theme: TermothTheme,
     lines: Vec<SharedString>,
+}
+
+/// Prints the line count only: the lines carry peer names.
+impl fmt::Debug for TextTooltip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextTooltip")
+            .field("lines_len", &self.lines.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Render for TextTooltip {

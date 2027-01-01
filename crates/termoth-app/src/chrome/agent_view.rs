@@ -2,9 +2,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, div,
-    px,
+    AnyElement, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement,
+    Styled, TextRun, WindowTextSystem, div, px,
 };
 use termoth_protocol::{
     MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
@@ -881,6 +881,7 @@ fn render_roster_sections(
     theme: &TermothTheme,
     model: &AgentViewModel,
     roster_width: f32,
+    text_system: &WindowTextSystem,
     actions: &AgentViewActions,
 ) -> (Div, Div) {
     let (label_font, _, _) = ui_label_font(theme);
@@ -1204,7 +1205,14 @@ fn render_roster_sections(
                 ),
         );
     } else {
-        peers_section = render_peer_groups(theme, model, roster_width, peers_section, actions);
+        peers_section = render_peer_groups(
+            theme,
+            model,
+            roster_width,
+            text_system,
+            peers_section,
+            actions,
+        );
     }
 
     (sessions_section, peers_section)
@@ -1214,6 +1222,7 @@ fn render_peer_groups(
     theme: &TermothTheme,
     model: &AgentViewModel,
     roster_width: f32,
+    text_system: &WindowTextSystem,
     mut section: Div,
     actions: &AgentViewActions,
 ) -> Div {
@@ -1266,6 +1275,7 @@ fn render_peer_groups(
                 peer,
                 model.now_ms,
                 roster_width,
+                text_system,
             ));
         }
     }
@@ -1310,6 +1320,7 @@ fn render_peer_groups(
                     peer,
                     model.now_ms,
                     roster_width,
+                    text_system,
                 ));
             }
         }
@@ -1336,30 +1347,31 @@ struct PeerRowFit {
     status_word: bool,
 }
 
-fn fit_peer_row(
-    roster_width: f32,
-    name_chars: usize,
-    word_chars: usize,
-    badge_chars: Option<usize>,
-) -> PeerRowFit {
-    // Column and row padding, borders, the dot and its gap.
-    let room = roster_width - 51.0;
-    let name = (name_chars as f32 * 6.3).min(PEER_NAME_MIN_WIDTH_PX);
-    // Each item with the gap before it.
-    let word = word_chars as f32 * 6.0 + 6.0;
-    let chip = |chars: usize| chars as f32 * 5.7 + 16.0;
-    let badge = badge_chars.map_or(0.0, chip);
-    let age = name + badge + word + 30.0 <= room;
-    let compact_badge = !age && name + badge + word > room;
+/// Row items other than the name, each measured with the gap before it.
+#[derive(Clone, Copy)]
+struct PeerRowWidths {
+    name: f32,
+    word: f32,
+    badge: f32,
+    compact_badge: f32,
+}
+
+/// The age column and the gap before it.
+const PEER_AGE_WIDTH_PX: f32 = 30.0;
+
+fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
+    let name = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
+    let age = name + widths.badge + widths.word + PEER_AGE_WIDTH_PX <= room;
+    let compact_badge = !age && name + widths.badge + widths.word > room;
     let badge = if compact_badge {
-        badge_chars.map_or(0.0, |_| chip(2))
+        widths.compact_badge
     } else {
-        badge
+        widths.badge
     };
     PeerRowFit {
         age,
         compact_badge,
-        status_word: age || name + badge + word <= room,
+        status_word: age || name + badge + widths.word <= room,
     }
 }
 
@@ -1372,14 +1384,28 @@ fn render_peer_row(
     peer: &AgentPeerItem,
     now_ms: u64,
     roster_width: f32,
+    text_system: &WindowTextSystem,
 ) -> Stateful<Div> {
     let (label_font, _, _) = ui_label_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
     let word = peer_status_label(peer.status);
     let age = format_age(now_ms, peer.last_used_at_ms);
-    // Rough glyph widths of the two fonts, enough to decide what fits.
-    let text_width = |text: &str, glyph: f32| text.chars().count() as f32 * glyph;
-    let chip_width = |text: &str| text_width(text, 6.0) + 16.0;
+    // Real widths in the fonts the row draws with; GPUI caches the shaped lines.
+    let text_width = |text: &SharedString, font: &Font, size: f32| {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: theme.colors.texto,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = text_system.shape_line(text.clone(), px(size), &[run], None);
+        f32::from(line.width).ceil()
+    };
+    // Chip padding, border and the gap before it.
+    let chip_width =
+        |text: &str| text_width(&SharedString::from(text.to_owned()), &metric_font, 9.5) + 16.0;
 
     // `(full, compact)` text of the pending badge.
     let pending_badge = if peer.needs_reply_count > 0 {
@@ -1391,12 +1417,19 @@ fn render_peer_row(
     } else {
         None
     };
-    let fit = fit_peer_row(
-        roster_width,
-        peer.name.chars().count(),
-        word.len(),
-        pending_badge.as_ref().map(|(full, _)| full.len()),
-    );
+    let widths = PeerRowWidths {
+        name: text_width(&peer.name, &label_font, 12.0),
+        word: text_width(&SharedString::from(word), &metric_font, 10.0) + 6.0,
+        badge: pending_badge
+            .as_ref()
+            .map_or(0.0, |(full, _)| chip_width(full)),
+        compact_badge: pending_badge
+            .as_ref()
+            .map_or(0.0, |(_, compact)| chip_width(compact)),
+    };
+    // Column and row padding, borders, the dot and its gap.
+    let room = roster_width - 55.0;
+    let fit = fit_peer_row(room, widths);
 
     let mut details = vec![peer.name.clone()];
     details.extend(peer.agent.clone());
@@ -1419,16 +1452,23 @@ fn render_peer_row(
         let text = if fit.compact_badge { compact } else { full };
         (text, true)
     });
-    // Column padding, row padding, dot, status word, age and the gaps between them.
-    let mut room = roster_width
-        - 75.0
-        - text_width(word, 6.0)
-        - text_width(&peer.name, 7.0)
-        - badge.as_ref().map_or(0.0, |(text, _)| chip_width(text));
+    // What the full name and the items kept by `fit` leave for the tag and the unread count.
+    let mut left = room - widths.name;
+    left -= if fit.compact_badge {
+        widths.compact_badge
+    } else {
+        widths.badge
+    };
+    if fit.status_word {
+        left -= widths.word;
+    }
+    if fit.age {
+        left -= PEER_AGE_WIDTH_PX;
+    }
     let mut fits = |width: f32| {
-        let fits = width <= room;
+        let fits = width <= left;
         if fits {
-            room -= width;
+            left -= width;
         }
         fits
     };
@@ -1460,6 +1500,8 @@ fn render_peer_row(
             .child(text)
     };
 
+    let name_keep = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
+
     div()
         .id(SharedString::from(format!(
             "agent-view-peer-{}-{}",
@@ -1490,9 +1532,7 @@ fn render_peer_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(
-                    (peer.name.chars().count() as f32 * 6.3).min(PEER_NAME_MIN_WIDTH_PX)
-                ))
+                .min_w(px(name_keep))
                 .truncate()
                 .font(label_font)
                 .text_size(px(12.0))
@@ -1580,12 +1620,13 @@ fn render_mthop_install(theme: &TermothTheme, copied: bool, actions: &AgentViewA
 fn render_wide_roster_column(
     theme: &TermothTheme,
     model: &AgentViewModel,
+    text_system: &WindowTextSystem,
     border: &PanelBorder,
     scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> Div {
     let (sessions_section, peers_section) =
-        render_roster_sections(theme, model, border.width, actions);
+        render_roster_sections(theme, model, border.width, text_system, actions);
     let scroll_list = div()
         .id("agent-view-roster-scroll")
         .size_full()
@@ -2588,6 +2629,21 @@ fn render_bottom_composer(
     }
 }
 
+/// Where Agent View draws: the region it fills and the window's text system, which measures the
+/// peer rows.
+pub struct AgentViewFrame<'a> {
+    pub size: Size<Pixels>,
+    pub text_system: &'a WindowTextSystem,
+}
+
+impl fmt::Debug for AgentViewFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentViewFrame")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Renders the Page 2 **Agent View** surface inside the main workspace region (sharing Termoth's
 /// `40px` command header, collapsible, resizable sidebar, and `26px` status footer with zero
 /// duplicate chrome).
@@ -2595,13 +2651,13 @@ fn render_bottom_composer(
 pub fn render_agent_view(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    content_size: Size<Pixels>,
+    frame: AgentViewFrame<'_>,
     roster_scroll_handle: &ScrollHandle,
     stream_scroll_handle: &ScrollHandle,
     roster_border: &PanelBorder,
     actions: &AgentViewActions,
 ) -> AnyElement {
-    let content_w = f32::from(content_size.width);
+    let content_w = f32::from(frame.size.width);
     let is_wide = !content_w.is_finite() || content_w >= AGENT_VIEW_WIDE_BREAKPOINT_PX;
 
     let context_bar = render_context_bar(theme, model, content_w, actions);
@@ -2621,8 +2677,14 @@ pub fn render_agent_view(
     let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {
-        let roster_col =
-            render_wide_roster_column(theme, model, roster_border, roster_scroll_handle, actions);
+        let roster_col = render_wide_roster_column(
+            theme,
+            model,
+            frame.text_system,
+            roster_border,
+            roster_scroll_handle,
+            actions,
+        );
 
         let mut stream_inner = div()
             .id("agent-view-stream-scroll")
@@ -2668,7 +2730,7 @@ pub fn render_agent_view(
         roster_border.track(columns)
     } else {
         let (sessions_section, peers_section) =
-            render_roster_sections(theme, model, content_w, actions);
+            render_roster_sections(theme, model, content_w, frame.text_system, actions);
 
         let mut stacked_scroll = div()
             .id("agent-view-stream-scroll")

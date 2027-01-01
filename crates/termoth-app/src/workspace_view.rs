@@ -35,10 +35,11 @@ use termoth_ui::{
 
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
-    AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel,
-    ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND,
-    PEER_FILTER_MIN_PEERS, append_composer_input, append_composer_paste, filter_inline_approvals,
-    render_agent_view, sanitize_composer_input, validate_composer_send_target,
+    AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
+    AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
+    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, append_composer_input, append_composer_paste,
+    filter_inline_approvals, render_agent_view, sanitize_composer_input,
+    validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
     AgentQuestion, AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
@@ -7593,7 +7594,10 @@ impl Render for WorkspaceView {
             render_agent_view(
                 &theme,
                 &agent_model,
-                agent_content_size,
+                AgentViewFrame {
+                    size: agent_content_size,
+                    text_system: window.text_system(),
+                },
                 &self.agent_roster_scroll_handle,
                 &self.agent_stream_scroll_handle,
                 &roster_border,
