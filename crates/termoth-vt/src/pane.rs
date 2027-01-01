@@ -274,6 +274,10 @@ impl Drop for OwnedImageIter {
 /// `row_cells` -> `row_iter` -> `image_iter` -> `render_state` -> `formatter` ->
 /// `terminal` -> `effect_sink` -> `allocator`.
 pub struct GhosttyPane {
+    /// Before the terminal and the allocator: it holds a tracked reference.
+    pub(crate) search: Option<crate::find::Search>,
+    /// Changes whenever the rows are laid out again.
+    pub(crate) layout: u64,
     row_cells: OwnedRowCells,
     row_iter: OwnedRowIter,
     image_iter: OwnedImageIter,
@@ -397,6 +401,8 @@ impl GhosttyPane {
         let image_iter = OwnedImageIter(raw_image_iter);
 
         Ok(Self {
+            search: None,
+            layout: 0,
             row_cells,
             row_iter,
             image_iter,
@@ -1044,6 +1050,9 @@ impl VtEngine for GhosttyPane {
             let _ = self.effect_sink.drain_effects();
             return Err(err);
         }
+        if (prev_size.cols, prev_size.rows) != (size.cols, size.rows) {
+            self.layout += 1;
+        }
         let effects = self.effect_sink.drain_effects();
         // A reflow can leave a scrolled viewport on the last rows.
         self.follow_if_at_bottom()?;
@@ -1053,6 +1062,7 @@ impl VtEngine for GhosttyPane {
     fn reset(&mut self) -> Result<(), VtError> {
         // SAFETY: `self.terminal.0` is live.
         unsafe { ghostty_terminal_reset(self.terminal.0) };
+        self.layout += 1;
         self.effect_sink.clear_state_for_reset();
         let _ = self.effect_sink.drain_effects();
         self.kitty_bridge.reset();
@@ -1878,7 +1888,7 @@ fn read_grid_ref_hyperlink(
     Ok(Some(uri))
 }
 
-fn read_grid_ref_grapheme_string(
+pub(crate) fn read_grid_ref_grapheme_string(
     grid_ref: &GhosttyGridRef,
     cp_buf: &mut Vec<u32>,
 ) -> Result<String, VtError> {

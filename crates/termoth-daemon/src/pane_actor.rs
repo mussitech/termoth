@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
-    AgentActivity, DaemonMessage, HookEventNotice, MouseInput, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    AgentActivity, DaemonMessage, FindOutcome, FindStep, HookEventNotice, MouseInput, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -156,6 +157,14 @@ pub(crate) enum PaneCmd {
         client_id: ClientId,
         input: MouseInput,
         reply: oneshot::Sender<()>,
+    },
+    /// A search of the history. Dropping `reply` answers [`FindOutcome::Stopped`].
+    Find {
+        client_id: ClientId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+        reply: oneshot::Sender<FindOutcome>,
     },
     SetTitle {
         title: String,
@@ -352,6 +361,7 @@ impl PaneHandle {
             pending_mouse: Arc::clone(&pending_mouse),
             mouse,
             bottom_after_alt: false,
+            find: None,
         };
 
         tokio::spawn(actor.run());
@@ -476,6 +486,28 @@ impl PaneHandle {
         }
         self.scrolls.push(client_id, to);
         Ok(())
+    }
+
+    /// Asks for a search of the history. The receiver fails once it will not be answered.
+    pub(crate) async fn find(
+        &self,
+        client_id: ClientId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+    ) -> Result<oneshot::Receiver<FindOutcome>, DaemonError> {
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Find {
+                client_id,
+                query,
+                case_sensitive,
+                step,
+                reply,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        Ok(answer)
     }
 
     /// Takes what `client_id` did with the mouse. Motion and the wheel only join those still on the
@@ -820,6 +852,13 @@ struct PaneActor {
     mouse: MouseReporter,
     /// The primary screen must return to the bottom once the alternate one closes.
     bottom_after_alt: bool,
+    /// The one search of the pane: its client, and the request still to answer.
+    find: Option<FindJob>,
+}
+
+struct FindJob {
+    client_id: ClientId,
+    waiting: Option<(FindStep, oneshot::Sender<FindOutcome>)>,
 }
 
 /// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
@@ -871,6 +910,7 @@ impl PaneActor {
             };
 
             let pointer_first = !std::mem::take(&mut pointer_last);
+            let finding = self.find.as_ref().is_some_and(|job| job.waiting.is_some());
 
             tokio::select! {
                 biased;
@@ -905,6 +945,8 @@ impl PaneActor {
                                 self.handle_natural_eof().await;
                                 break;
                             }
+                            // Output that does not stop must not hold the search.
+                            self.find_slice();
                         }
                         Some(PtyBridgeEvent::Eof) | None => {
                             self.handle_natural_eof().await;
@@ -938,6 +980,9 @@ impl PaneActor {
                     self.handle_pointer(work);
                     pointer_last = true;
                 }
+
+                // Last, and one slice at a time: everything else goes first.
+                () = tokio::task::yield_now(), if finding => self.find_slice(),
             }
         }
 
@@ -1065,6 +1110,16 @@ impl PaneActor {
 
     fn handle_command(&mut self, cmd: PaneCmd) -> Option<PaneCmd> {
         match cmd {
+            PaneCmd::Find {
+                client_id,
+                query,
+                case_sensitive,
+                step,
+                reply,
+            } => {
+                self.handle_find(client_id, &query, case_sensitive, step, reply);
+                None
+            }
             PaneCmd::Attach {
                 req_id,
                 client_id,
@@ -1309,6 +1364,14 @@ impl PaneActor {
 
     /// A client that leaves lets go of the buttons it held.
     fn remove_subscriber(&mut self, client_id: ClientId) {
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id)
+        {
+            self.find = None;
+            self.vt.find_close();
+        }
         self.subscribers.remove(&client_id);
         self.pending_mouse.take_from(client_id);
         if let Some(input) = &self.input {
@@ -1344,12 +1407,16 @@ impl PaneActor {
                 self.scroll_vt(ScrollTo::Rows(request.rows()));
             }
         }
+        self.viewport_may_have_moved(before.ok());
+    }
+
+    fn viewport_may_have_moved(&mut self, before: Option<ScrollPosition>) {
         let now = self.vt.scroll_position();
         self.scrolls.set_scrolled(
             now.as_ref()
                 .map_or(true, |position| position.offset_from_bottom > 0),
         );
-        if before.is_ok_and(|before| now.is_ok_and(|now| now == before)) {
+        if before.is_some_and(|before| now.is_ok_and(|now| now == before)) {
             return;
         }
         self.has_vt_dirty = true;
@@ -1363,6 +1430,58 @@ impl PaneActor {
                 .any(|sub| sub.in_flight_seq.is_none())
         {
             self.flush_render_deltas();
+        }
+    }
+
+    /// Takes the place of the search before, whose request is answered as stopped.
+    fn handle_find(
+        &mut self,
+        client_id: ClientId,
+        query: &str,
+        case_sensitive: bool,
+        step: FindStep,
+        reply: oneshot::Sender<FindOutcome>,
+    ) {
+        // Only who opened the search closes it.
+        let others = |job: &FindJob| job.client_id != client_id;
+        if query.is_empty() && self.find.as_ref().is_some_and(others) {
+            return;
+        }
+        self.find = self.vt.find_start(query, case_sensitive).then(|| FindJob {
+            client_id,
+            waiting: Some((step, reply)),
+        });
+    }
+
+    fn find_slice(&mut self) {
+        let Some(job) = &mut self.find else {
+            return;
+        };
+        if job.waiting.is_none() {
+            return;
+        }
+        let ready = self.vt.find_step();
+        // The history read may have been unpacked, and is packed again once the pane is idle.
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+        if matches!(ready, Ok(false)) {
+            return;
+        }
+        let Some((step, reply)) = job.waiting.take() else {
+            return;
+        };
+        let before = self.vt.scroll_position().ok();
+        match ready.and_then(|_| self.vt.find_select(step)) {
+            Ok(outcome) => {
+                let _ = reply.send(outcome);
+                // The other screen has no history, and the primary one's place is kept.
+                if !self.vt.alt_screen_active().unwrap_or(true) {
+                    self.viewport_may_have_moved(before);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search error");
+            }
         }
     }
 

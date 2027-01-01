@@ -11,6 +11,7 @@ mod allocator;
 mod capabilities;
 mod effects;
 mod error;
+mod find;
 mod key_encoder;
 mod kitty;
 mod mouse_encoder;

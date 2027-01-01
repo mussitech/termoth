@@ -1,0 +1,494 @@
+//! Search over a pane's whole history, a slice at a time.
+//!
+//! The engine has its own search (`ghostty_search_*`), not used: it has no case-sensitive mode,
+//! folds ASCII only, keeps every match with no limit and reads all new history in one call.
+//!
+//! Rows above the screen do not change, so they are read once, newest first. Their matches are
+//! numbered from where the search began, and a tracked reference on the newest of them keeps the
+//! numbers right while old rows are discarded. The screen is read again for every answer.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use termoth_protocol::{FindMatch, FindOutcome, FindStep, MAX_FIND_MATCHES, MAX_FIND_QUERY_BYTES};
+use termoth_vt_sys::{
+    GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME, GHOSTTY_CELL_DATA_CODEPOINT,
+    GHOSTTY_CELL_DATA_CONTENT_TAG, GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_WIDE_SPACER_HEAD,
+    GHOSTTY_CELL_WIDE_SPACER_TAIL, GHOSTTY_CELL_WIDE_WIDE, GHOSTTY_POINT_TAG_SCREEN,
+    GHOSTTY_ROW_DATA_WRAP, GHOSTTY_SUCCESS, GhosttyCell, GhosttyCellContentTag, GhosttyCellWide,
+    GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyRow,
+    ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_row, ghostty_row_get,
+    ghostty_terminal_grid_ref,
+};
+
+use crate::error::{VtError, check_result};
+use crate::pane::{GhosttyPane, VtEngine, read_grid_ref_grapheme_string};
+use crate::prompt_marks::TrackedRow;
+
+/// Cells read by one [`GhosttyPane::find_step`], not counting the rest of a wrapped line.
+const SLICE_CELLS: u32 = 16 * 1024;
+/// Slices of one wrapped line read together.
+/// shortcut: a match across a cut of a line longer than this is missed, until the matcher keeps
+/// its state from one slice to the next.
+const LINE_SLICES: u32 = 3;
+
+/// A match, on rows numbered from where the search began.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hit {
+    row: u64,
+    col: u16,
+    end_row: u64,
+    end_col: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    layout: u64,
+    cols: u16,
+    rows: u16,
+    alt: bool,
+}
+
+struct Anchor {
+    row: TrackedRow,
+    number: u64,
+    text: String,
+}
+
+/// What the terminal holds now, in rows counted from the oldest retained one.
+struct View {
+    cols: u16,
+    total: u32,
+    /// First row that is not settled history: the screen, and the line that runs into it.
+    settled: u32,
+    slice: u32,
+}
+
+/// One search of a pane. Holds the query, so it has no `Debug`.
+pub(crate) struct Search {
+    needle: String,
+    case_sensitive: bool,
+    shape: Option<Shape>,
+    anchor: Option<Anchor>,
+    /// Number of the oldest retained row.
+    base: u64,
+    /// History rows `lo..hi` are read.
+    lo: u64,
+    hi: u64,
+    /// Where the rows that arrived while reading end, once all older ones are read.
+    catch_up: Option<u64>,
+    hits: VecDeque<Hit>,
+    /// Row of the newest match left out by [`MAX_FIND_MATCHES`]: older history is not read while
+    /// it is retained.
+    dropped: Option<u64>,
+    selected: Option<(u64, u16)>,
+}
+
+fn fold(text: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        text.to_owned()
+    } else {
+        text.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
+impl GhosttyPane {
+    /// Starts a search, or asks again for the one open with the same query. `false` closes it: the
+    /// query is empty or longer than [`MAX_FIND_QUERY_BYTES`].
+    pub fn find_start(&mut self, query: &str, case_sensitive: bool) -> bool {
+        if query.is_empty() || query.len() > MAX_FIND_QUERY_BYTES {
+            self.search = None;
+            return false;
+        }
+        let needle = fold(query, case_sensitive);
+        match &mut self.search {
+            Some(search) if search.needle == needle && search.case_sensitive == case_sensitive => {
+                search.catch_up = None;
+            }
+            _ => self.search = Some(Search::new(needle, case_sensitive)),
+        }
+        true
+    }
+
+    /// Reads one slice. `true` once [`Self::find_select`] can answer.
+    pub fn find_step(&mut self) -> Result<bool, VtError> {
+        let Some(mut search) = self.search.take() else {
+            return Ok(true);
+        };
+        let done = search.step(self);
+        self.search = Some(search);
+        done
+    }
+
+    /// Selects a match, scrolls to it if it is out of sight, and counts the matches.
+    pub fn find_select(&mut self, step: FindStep) -> Result<FindOutcome, VtError> {
+        let Some(mut search) = self.search.take() else {
+            return Ok(FindOutcome::Stopped);
+        };
+        let outcome = search.select(self, step);
+        self.search = Some(search);
+        outcome
+    }
+
+    pub fn find_close(&mut self) {
+        self.search = None;
+    }
+
+    fn grid_ref(&self, col: u16, row: u32) -> Option<GhosttyGridRef> {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x: col, y: row },
+            },
+        };
+        let mut at = GhosttyGridRef::default();
+        // SAFETY: the terminal is live; `at` is read before any terminal update.
+        let res = unsafe { ghostty_terminal_grid_ref(self.raw_terminal(), point, &raw mut at) };
+        (res == GHOSTTY_SUCCESS).then_some(at)
+    }
+
+    /// Whether screen row `row` goes on in the next one.
+    fn row_wraps(&self, row: u32) -> Result<bool, VtError> {
+        let Some(at) = self.grid_ref(0, row) else {
+            return Ok(false);
+        };
+        let mut raw: GhosttyRow = 0;
+        let mut wraps = false;
+        // SAFETY: `at` is valid and the outputs match the queried data.
+        unsafe {
+            check_result(
+                ghostty_grid_ref_row(&raw const at, &raw mut raw),
+                "grid_ref_row",
+            )?;
+            check_result(
+                ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, (&raw mut wraps).cast()),
+                "row_get(WRAP)",
+            )?;
+        }
+        Ok(wraps)
+    }
+
+    /// First row of the wrapped line of `row`, looking back at most `limit` rows.
+    fn line_start(&self, row: u32, limit: u32) -> Result<u32, VtError> {
+        let mut start = row;
+        while start > 0 && row - start < limit && self.row_wraps(start - 1)? {
+            start -= 1;
+        }
+        Ok(start)
+    }
+
+    /// Calls `each` with the column, width and characters of every cell of screen row `row`.
+    fn read_row(
+        &self,
+        row: u32,
+        cols: u16,
+        codepoints: &mut Vec<u32>,
+        mut each: impl FnMut(u16, u16, char),
+    ) -> Result<(), VtError> {
+        // One lookup for the row: each one walks the history's pages.
+        let Some(mut at) = self.grid_ref(0, row) else {
+            return Ok(());
+        };
+        for col in 0..cols {
+            at.x = col;
+            let mut cell: GhosttyCell = 0;
+            let mut wide: GhosttyCellWide = 0;
+            let mut tag: GhosttyCellContentTag = 0;
+            let mut codepoint: u32 = 0;
+            // SAFETY: `at` is a cell of this row, as every page is `cols` wide and `col < cols`;
+            // the terminal is not updated while it is used, and the outputs match the data.
+            unsafe {
+                check_result(
+                    ghostty_grid_ref_cell(&raw const at, &raw mut cell),
+                    "grid_ref_cell",
+                )?;
+                check_result(
+                    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, (&raw mut wide).cast()),
+                    "cell_get(WIDE)",
+                )?;
+                check_result(
+                    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, (&raw mut tag).cast()),
+                    "cell_get(CONTENT_TAG)",
+                )?;
+                check_result(
+                    ghostty_cell_get(
+                        cell,
+                        GHOSTTY_CELL_DATA_CODEPOINT,
+                        (&raw mut codepoint).cast(),
+                    ),
+                    "cell_get(CODEPOINT)",
+                )?;
+            }
+            let span = match wide {
+                GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD => continue,
+                GHOSTTY_CELL_WIDE_WIDE => 2,
+                _ => 1,
+            };
+            if tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
+                for ch in read_grid_ref_grapheme_string(&at, codepoints)?.chars() {
+                    each(col, span, ch);
+                }
+            } else {
+                let ch = char::from_u32(codepoint).filter(|ch| *ch != '\0');
+                each(col, span, ch.unwrap_or(' '));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Search {
+    const fn new(needle: String, case_sensitive: bool) -> Self {
+        Self {
+            needle,
+            case_sensitive,
+            shape: None,
+            anchor: None,
+            base: 0,
+            lo: 0,
+            hi: 0,
+            catch_up: None,
+            hits: VecDeque::new(),
+            dropped: None,
+            selected: None,
+        }
+    }
+
+    /// Puts the numbers right after output, discarded history or a new layout, which starts over.
+    fn sync(&mut self, pane: &GhosttyPane) -> Result<View, VtError> {
+        let size = pane.grid_size();
+        let total = pane.scroll_position()?.total_rows;
+        let shape = Shape {
+            layout: pane.layout,
+            cols: size.cols,
+            rows: size.rows,
+            alt: pane.alt_screen_active()?,
+        };
+        let slice = (SLICE_CELLS / u32::from(size.cols.max(1))).max(1);
+        let history = total.saturating_sub(u32::from(size.rows));
+        let view = View {
+            cols: size.cols,
+            total,
+            settled: pane.line_start(history, slice * LINE_SLICES)?,
+            slice,
+        };
+        let mut codepoints = Vec::new();
+        let base = match &self.anchor {
+            _ if self.shape != Some(shape) => None,
+            // There was no history, so there is nothing to lose.
+            None => Some(self.base),
+            Some(anchor) => match anchor.row.screen_row() {
+                Some(row) if row_text(pane, row, view.cols, &mut codepoints)? == anchor.text => {
+                    anchor.number.checked_sub(u64::from(row))
+                }
+                _ => None,
+            },
+        };
+        match base {
+            Some(base) if base + u64::from(view.settled) >= self.hi => {
+                self.base = base;
+                self.lo = self.lo.max(base);
+                self.hi = self.hi.max(base);
+                self.hits.retain(|hit| hit.row >= base);
+                self.dropped = self.dropped.filter(|row| *row >= base);
+            }
+            _ => {
+                self.shape = Some(shape);
+                self.base = 0;
+                self.lo = u64::from(view.settled);
+                self.hi = self.lo;
+                self.catch_up = None;
+                self.hits.clear();
+                self.dropped = None;
+                self.selected = None;
+            }
+        }
+        self.anchor = match view.settled.checked_sub(1) {
+            Some(row) => Some(Anchor {
+                // SAFETY: the terminal is live and the search is dropped before its allocator.
+                row: unsafe { TrackedRow::at(pane.raw_terminal(), GHOSTTY_POINT_TAG_SCREEN, row) },
+                number: self.base + u64::from(row),
+                text: row_text(pane, row, view.cols, &mut codepoints)?,
+            }),
+            None => None,
+        };
+        Ok(view)
+    }
+
+    fn step(&mut self, pane: &GhosttyPane) -> Result<bool, VtError> {
+        let view = self.sync(pane)?;
+        // Both fit: every number here is at most `base + settled`.
+        let row_of = |number: u64, base: u64| u32::try_from(number - base).unwrap_or(u32::MAX);
+        if self.lo > self.base && self.dropped.is_none() {
+            let end = row_of(self.lo, self.base);
+            let start =
+                pane.line_start(end.saturating_sub(view.slice), view.slice * LINE_SLICES)?;
+            for hit in self.scan(pane, &view, start..end)?.into_iter().rev() {
+                self.hits.push_front(hit);
+            }
+            self.lo = self.base + u64::from(start);
+        } else {
+            let target = *self
+                .catch_up
+                .get_or_insert(self.base + u64::from(view.settled));
+            if self.hi >= target {
+                return Ok(true);
+            }
+            let from = row_of(self.hi, self.base);
+            let to = row_of(target, self.base)
+                .min(from.saturating_add(view.slice))
+                .min(view.settled);
+            if to <= from {
+                return Ok(true);
+            }
+            let whole = pane.line_start(to, view.slice * LINE_SLICES)?;
+            let end = if whole > from { whole } else { to };
+            let found = self.scan(pane, &view, from..end)?;
+            self.hits.extend(found);
+            self.hi = self.base + u64::from(end);
+        }
+        while self.hits.len() > MAX_FIND_MATCHES as usize {
+            self.dropped = self.hits.pop_front().map(|hit| hit.row);
+        }
+        Ok(false)
+    }
+
+    /// The matches in `rows`, which start and end where a line does.
+    fn scan(&self, pane: &GhosttyPane, view: &View, rows: Range<u32>) -> Result<Vec<Hit>, VtError> {
+        let mut hits = Vec::new();
+        let mut line = String::new();
+        // Where each character of `line` starts, and its cell.
+        let mut cells: Vec<(usize, u64, u16, u16)> = Vec::new();
+        let mut codepoints = Vec::new();
+        for row in rows.clone() {
+            let number = self.base + u64::from(row);
+            pane.read_row(row, view.cols, &mut codepoints, |col, span, ch| {
+                let mut push = |ch: char| {
+                    cells.push((line.len(), number, col, col + span));
+                    line.push(ch);
+                };
+                if self.case_sensitive {
+                    push(ch);
+                } else {
+                    ch.to_lowercase().for_each(push);
+                }
+            })?;
+            if row + 1 < rows.end && pane.row_wraps(row)? {
+                continue;
+            }
+            let cell_at = |byte: usize| {
+                let after = cells.partition_point(|cell| cell.0 <= byte);
+                after.checked_sub(1).and_then(|index| cells.get(index))
+            };
+            for (start, found) in line.match_indices(&self.needle) {
+                if let (Some(first), Some(last)) =
+                    (cell_at(start), cell_at(start + found.len() - 1))
+                {
+                    hits.push(Hit {
+                        row: first.1,
+                        col: first.2,
+                        end_row: last.1,
+                        end_col: last.3,
+                    });
+                }
+            }
+            line.clear();
+            cells.clear();
+        }
+        Ok(hits)
+    }
+
+    /// Whether the text of `hit` is still the query.
+    fn still_there(&self, pane: &GhosttyPane, view: &View, hit: Hit) -> Result<bool, VtError> {
+        let mut text = String::new();
+        let mut codepoints = Vec::new();
+        for number in hit.row..=hit.end_row {
+            let Ok(row) = u32::try_from(number - self.base) else {
+                return Ok(false);
+            };
+            pane.read_row(row, view.cols, &mut codepoints, |col, _, ch| {
+                if (number, col) >= (hit.row, hit.col) && (number, col) < (hit.end_row, hit.end_col)
+                {
+                    text.push(ch);
+                }
+            })?;
+        }
+        Ok(fold(&text, self.case_sensitive).contains(&self.needle))
+    }
+
+    fn select(&mut self, pane: &mut GhosttyPane, step: FindStep) -> Result<FindOutcome, VtError> {
+        let view = self.sync(pane)?;
+        // Rows that came since the last slice are read too, up to one slice of them.
+        let unread = u32::try_from(self.hi - self.base).unwrap_or(view.settled);
+        let from = unread.max(view.settled.saturating_sub(view.slice));
+        let live = self.scan(pane, &view, from..view.total)?;
+        let mut all: Vec<Hit> = self.hits.iter().copied().chain(live).collect();
+        let over = all.len().saturating_sub(MAX_FIND_MATCHES as usize);
+        all.drain(..over);
+        let more = self.dropped.is_some() || over > 0;
+
+        let position = pane.scroll_position()?;
+        let rows = u32::from(pane.grid_size().rows);
+        let top = position
+            .total_rows
+            .saturating_sub(rows)
+            .saturating_sub(position.offset_from_bottom);
+        let top_number = self.base + u64::from(top);
+        let (index, hit) = loop {
+            let key = |hit: &Hit| (hit.row, hit.col);
+            let picked = match (step, self.selected) {
+                (FindStep::Next, Some(at)) => all.iter().position(|hit| key(hit) > at).or(Some(0)),
+                (FindStep::Previous, Some(at)) => all
+                    .iter()
+                    .rposition(|hit| key(hit) < at)
+                    .or_else(|| all.len().checked_sub(1)),
+                _ => all
+                    .iter()
+                    .position(|hit| hit.row >= top_number)
+                    .or_else(|| all.len().checked_sub(1)),
+            };
+            let Some((index, hit)) = picked.and_then(|index| Some((index, *all.get(index)?)))
+            else {
+                return Ok(FindOutcome::Found {
+                    total: 0,
+                    more,
+                    selected: None,
+                });
+            };
+            if self.still_there(pane, &view, hit)? {
+                break (index, hit);
+            }
+            all.remove(index);
+            self.hits.retain(|other| *other != hit);
+        };
+        self.selected = Some((hit.row, hit.col));
+
+        let row = u32::try_from(hit.row - self.base).unwrap_or(u32::MAX);
+        let end_row = u32::try_from(hit.end_row - self.base).unwrap_or(u32::MAX);
+        if !self.shape.is_some_and(|shape| shape.alt) && (row < top || end_row >= top + rows) {
+            pane.scroll_to_row(row.saturating_sub(rows / 2))?;
+        }
+        Ok(FindOutcome::Found {
+            total: u32::try_from(all.len()).unwrap_or(MAX_FIND_MATCHES),
+            more,
+            selected: Some(FindMatch {
+                index: u32::try_from(index + 1).unwrap_or(MAX_FIND_MATCHES),
+                row,
+                col: hit.col,
+                end_row,
+                end_col: hit.end_col,
+            }),
+        })
+    }
+}
+
+fn row_text(
+    pane: &GhosttyPane,
+    row: u32,
+    cols: u16,
+    codepoints: &mut Vec<u32>,
+) -> Result<String, VtError> {
+    let mut text = String::new();
+    pane.read_row(row, cols, codepoints, |_, _, ch| text.push(ch))?;
+    Ok(text)
+}

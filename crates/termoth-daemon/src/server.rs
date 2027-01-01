@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    AgentReport, ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent,
-    MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    PaneId, PanePidInfo, PaneStatus, SpawnPaneRequest,
+    AgentReport, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent,
+    MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -1105,6 +1105,42 @@ async fn dispatch_client_message(
             match handle.scroll(client_id, to) {
                 Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
+            }
+        }
+        ClientMessage::FindInPane {
+            pane_id,
+            query,
+            case_sensitive,
+            step,
+        } => {
+            if query.len() > MAX_FIND_QUERY_BYTES {
+                return optional_reply(
+                    req_id,
+                    DaemonMessage::Error {
+                        code: "invalid_query".to_owned(),
+                        message: "search query is too long".to_owned(),
+                    },
+                );
+            }
+            // Only who sees the pane searches it.
+            let handle = state.get_pane(pane_id);
+            let Some(handle) = handle.filter(|_| attached_panes.contains(&pane_id)) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.find(client_id, query, case_sensitive, step).await {
+                Ok(answer) => {
+                    // The search takes its time, and this connection's other requests do not wait.
+                    let outbound = outbound.clone();
+                    tokio::spawn(async move {
+                        let outcome = answer.await.unwrap_or(FindOutcome::Stopped);
+                        let reply = DaemonMessage::FindResult { pane_id, outcome };
+                        if req_id != 0 {
+                            let _ = outbound.send_reply(req_id, reply).await;
+                        }
+                    });
+                    DispatchOutcome::Handled
+                }
+                Err(err) => optional_reply(req_id, error_reply("find_failed", &err)),
             }
         }
         ClientMessage::MouseInput { pane_id, input } => {
