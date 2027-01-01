@@ -1,46 +1,159 @@
 # Termoth
 
-Cross-platform GPU-accelerated terminal for Windows, macOS, and Linux, powered by `libghostty-vt`, Rust, and GPUI.
+Termoth is a terminal app written in Rust, with a GPUI desktop window and `libghostty-vt` for terminal emulation. A background daemon (`termothd`) owns the shells, so they can outlive the window. It is pre-1.0, Apache-2.0 and has no telemetry.
 
-- **License:** Apache-2.0
-- **Telemetry:** None. Zero background analytics, crash uploads, or phone-home checks.
-- **Paywall:** None. Every feature is open source.
+There are **no published downloads yet**: you build it from source.
 
-## Why Termoth
+## What works today
 
-Termoth combines a standards-compliant VT emulator core (`libghostty-vt`), a resilient local daemon protocol for persistent multi-pane sessions, and a keyboard-first GPU interface designed for high-density shell and AI-assisted workflows.
+No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README names them, run them by their full path, such as `target/release/termoth` (`target\release\termoth.exe` on Windows).
 
-## Architecture
+- **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down.
+- **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
+  - A daemon that is already running does not pick up a rebuild. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again. On Windows, close the app and shut the daemon down before you rebuild, because running programs cannot be replaced.
+  - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
+  - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
+  - Terminals do not survive a reboot or the end of the daemon. `termoth ctl shutdown` stops the daemon and closes every terminal.
+- **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`: `asks approve` and `asks deny` need the ID and the `--sha256` value shown by `termoth asks list`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
 
-Termoth is organized as a modular Rust workspace with strict crate boundaries:
+  ```sh
+  /path/to/termoth/target/release/termoth-hook --agent claude --event PermissionRequest
+  ```
 
-| Crate | Purpose |
+  Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
+- **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run.
+
+**Check every request in the agent's own terminal before you approve it.** That terminal has the full request; Termoth's approval screen shows only a summary:
+
+- The title can be the description the agent wrote, not the command.
+- A request with a recognised file path and no command shows the tool name and the path, not the file content.
+- Secrets that match known patterns (common API keys and tokens, private keys, passwords in database URLs, `NAME=value` settings whose name ends in a known word, such as `..._TOKEN` or `..._PASSWORD`) are redacted; others, such as a password passed as `--password hunter2`, are shown. Some characters are removed and long text is cut. If Termoth finds no command or file path in the request, it shows the tool's input, which can include file content and secrets; otherwise other fields are not shown.
+
+The risk level is only a hint. If anything is unclear, deny the request.
+
+| Action | macOS | Linux and Windows |
+| --- | --- | --- |
+| New tab | `⌘T` | `Ctrl+Shift+T` |
+| Split right | `⌘D` | `Ctrl+Shift+D` |
+| Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
+| Command palette | `⌘K` | `Ctrl+Shift+K` |
+| Pending approvals | `⌘J` | `Ctrl+Shift+J` |
+
+`termoth --help` lists the command-line commands.
+
+## Platforms
+
+CI runs `cargo test --workspace` on macOS, Windows and Linux, and runs Clippy on Linux. For Linux, CI builds `libghostty-vt` from the pinned sources in its own step and links that copy; it does not go through `TERMOTH_VT_FROM_SOURCE`. A separate workflow, started by hand, runs `cargo xtask package` on all three systems (on Linux with `TERMOTH_VT_FROM_SOURCE=1`) and starts the packaged daemon and command line. It publishes nothing. There is **no automated check of the window itself** on any platform.
+
+| Platform | State |
 | --- | --- |
-| `crates/termoth-theme` | Pure-Rust visual tokens: dark palette, 4 cursor attention states, elevation, spacing, radii, motion curves, chrome geometry, and typography scale (`Figtree` + `JetBrains Mono`). |
-| `crates/termoth-redact` | Linear-time, ReDoS-immune secret redactor (`regex-automata` + `aho-corasick`) with 4-hex SHA-256 correlation tags, plus destructive command and sensitive path risk classification. |
-| `crates/termoth-protocol` | Versioned binary IPC framing (`TMTH` magic, 4 priority lanes, 16 MiB frame ceiling, `postcard` serialization) and compare-and-swap approval protocol schemas. |
-| `crates/termoth-vt-sys` | Raw FFI bindings and SHA-256 verified artifact integration for `libghostty-vt`. |
-| `crates/termoth-vt` | Safe Rust wrapper isolating all `unsafe` VT calls behind a sound terminal grid and state API. |
-| `xtask` | Workspace maintenance and verification automation. |
+| macOS, Apple silicon | Tested in CI. The app bundle declares macOS 13 or later. Local install command available. |
+| Windows, x86_64 | Tested in CI. No installer. |
+| Linux, x86_64 | Tested in CI. `libghostty-vt` has to be built from source. No installer. |
+| Intel Mac, Windows ARM64, Linux ARM64 | Targets are listed in the build manifest, but CI does not test them. |
 
-## Security Posture
+## Build from source
 
-- **Secret redaction boundary:** API keys, tokens, PEM private keys, bearer headers, database URLs, and `.env` assignments are redacted in linear time before leaving local boundaries.
-- **Clipboard isolation:** OSC 52 clipboard reads are denied by default.
-- **Owner-only local IPC:** Daemon sockets and named pipes are restricted to the local owning user, with strict framing limits and CAS SHA-256 verification on interactive approvals.
-- **Verified native artifacts:** Native VT dependencies are validated against pinned SHA-256 checksums.
+You need:
 
-See [SECURITY.md](./SECURITY.md) for reporting guidelines and full details.
+- [rustup](https://rustup.rs/). The toolchain (1.101.0) is pinned in `rust-toolchain.toml`.
+- `git`, `curl` and network access. The build downloads `libghostty-vt` and checks its SHA-256.
+- A C toolchain: Xcode Command Line Tools on macOS, the MSVC build tools on Windows.
+- On Linux, [Zig](https://ziglang.org/download/) 0.17.1 and these packages (Debian and Ubuntu names). The build accepts Zig 0.17.0 or later, but the source build is tested only with 0.17.1. Put `zig` on your `PATH`, or set `TERMOTH_VT_ZIG` to its full path (`ZIG` also works).
 
-## Status
+  ```sh
+  sudo apt-get install build-essential pkg-config libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+  ```
 
-Termoth is in early active development (**Milestone M0 — Workspace Scaffold & Core Crates**). Core theme, redaction, protocol, and VT binding crates are being built first ahead of the daemon, PTY host, and GPUI desktop frontend.
+  Running the window also needs a Vulkan driver.
 
-## Documentation
+Clone, then build the four binaries. Linux only: first run `export TERMOTH_VT_FROM_SOURCE=1`, in the same shell as the build.
 
-- [UI Design Specification](./docs/design-spec.md)
-- [Contributing Guide](./CONTRIBUTING.md)
-- [Engineering Standards](./AGENTS.md)
-- [Security Policy](./SECURITY.md)
-- [Third-Party Notices](./THIRD_PARTY_NOTICES.md)
-- [License](./LICENSE)
+```sh
+git clone https://github.com/mussitech/termoth.git
+cd termoth
+cargo build --release -p termoth-app -p termoth-daemon -p termoth-cli -p termoth-hook
+```
+
+Run the app:
+
+```sh
+./target/release/termoth-app
+```
+
+On Windows, run `target\release\termoth-app.exe`. To use the same ConPTY files that `package` ships, also run `cargo xtask stage-conpty --profile release`.
+
+On macOS and Linux, the app will not start a `termothd` that is group- or world-writable, or that sits in such a folder (a umask of `002` causes this); the daemon then runs inside the app. To fix it, run `chmod go-w target/release target/release/termothd`.
+
+**Do not share binaries built this way.** They contain local paths from your machine.
+
+### Install on macOS
+
+After the release build:
+
+```sh
+cargo xtask bundle-macos --release --install
+```
+
+This writes `target/release/Termoth.app` and installs a copy in `~/Applications`. It refuses to install if `~/Applications` is a symlink or is group- or world-writable. The command-line tools are inside the bundle, in `Termoth.app/Contents/Resources/bin/` (`termoth` and `termoth-hook`). The bundle has an ad-hoc signature only: it is not certificate-signed or notarized. It is for your own machine, because it contains the local paths mentioned above.
+
+### Package
+
+`cargo xtask package` makes a clean release build for the host and archives it. It has run on Apple silicon macOS, x86_64 Windows and x86_64 Linux. Cargo runs offline in it, so fetch the inputs first.
+
+It stops if a cargo config file (in the checkout, a parent folder or the cargo home) sets something it cannot override, such as `[env]`, `[source]` or `[profile.release]`. Remove that setting for the run.
+
+macOS:
+
+```sh
+cargo fetch --locked
+cargo xtask fetch-vt
+cargo xtask package
+```
+
+Windows:
+
+```sh
+cargo fetch --locked
+cargo xtask fetch-vt
+cargo xtask stage-conpty
+cargo xtask package
+```
+
+Linux:
+
+```sh
+cargo fetch --locked
+cargo xtask package
+```
+
+On Linux, keep `TERMOTH_VT_FROM_SOURCE=1` exported in that shell and have `readelf` (binutils) installed. The build there downloads the `libghostty-vt` sources on every run, so it still needs network access, `curl` and Zig.
+
+The result is a folder, `target/package/termoth-<version>-<os>-<arch>/` (change the parent with `--out <dir>`), holding a `.tar.gz` (`.zip` on Windows) and `SHA256SUMS`. The archive contains:
+
+- macOS: `Termoth.app`
+- Windows: the four executables, the terminal libraries, Microsoft's `OpenConsole.exe` and the icon
+- Linux: `bin/`, a desktop entry and icons under `share/`, and `RUNTIME_LIBRARIES.txt`
+- all platforms: license files and `SOURCE.txt` (commit and whether the tree was clean)
+
+The command remaps local build paths and refuses to produce an archive if it still finds them. The result is not certificate-signed or notarized.
+
+## Data and settings
+
+| What | macOS and Linux | Windows |
+| --- | --- | --- |
+| Daemon database (`state.db`) and window layout (`workspace-ui.json`) | `$XDG_STATE_HOME/termoth/`, else `~/.termoth/` | `%LOCALAPPDATA%\termoth\` |
+| Workflow packs | `$XDG_CONFIG_HOME/termoth/packs/`, else `~/.config/termoth/packs/` | `%APPDATA%\termoth\packs\` |
+| Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
+| Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
+
+`state.db` also keeps recent agent requests, including their commands, whether approved or not: up to 5,000 resolved requests, plus an activity timeline of up to 10,000 events that repeats the commands. It also stores other agent hook events (up to 5,000) and terminal activity, which has no limit: pane titles, folders, command times and exit codes, notifications, and command text when the shell reports it. Only secrets that match the known patterns are redacted there.
+
+## More
+
+- [Security policy](./SECURITY.md): how to report a vulnerability, and the security boundaries
+- [Engineering rules](./AGENTS.md): crate layout and invariants
+- [Contributing](./CONTRIBUTING.md)
+- [UI design specification](./docs/design-spec.md)
+- [Third-party notices](./THIRD_PARTY_NOTICES.md)
+- License: [Apache-2.0](./LICENSE)
