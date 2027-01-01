@@ -239,18 +239,27 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 
 ---
 
-## 15. Settings & About
+## 15. Update notice
 
-- **Surface:** opaque sheet at most `600px` wide with one height for every tab (the window height less `88px`, at most `520px`), so nothing moves on a tab switch. Each tab scrolls inside, from the top, and a line under it says `More below` or `More above`.
+- **Pill:** in the window header, left of the bell, only while there is something to say: a rounded pill on a soft `asa` fill and border with a `luz` glyph. The dock is anchored at the right and compact headers keep the pill's slot empty, so nothing else moves when it comes. It grows in over `220ms`, at once with Reduced Motion. It shows its label when the room beside the search pill holds it, else the glyph alone (always on compact headers), and nothing under `26px`; the tooltip says the rest.
+- **Restart to update:** the app on disk, at the path this process started from, is a newer build than the running one (`CFBundleShortVersionString`, then the `TermothBuildTime` that `cargo xtask bundle-macos` writes). Read from `Info.plist` off the UI thread when the window takes focus and every `5` minutes; nothing there is run. A bundle counts only when two reads `3s` apart see the same build and the same executable size and time, and it belongs to root or the current user. About says `Restart to update` too. macOS bundles only. This case wins over the release one.
+- **Confirmation:** `Restart to update?`, focus on Cancel. When this process hosts the daemon, reconnected or not, it says that every terminal closes, and the action is red; connected to a separate daemon it says that terminals stay and the daemon keeps its version until restarted; not connected, it says that it cannot tell. It closes when the connection changes. On confirm the bundle must still be the newer one seen, else the notice clears and the footer says why. A helper waits for the app to end and opens the bundle; the app quits the usual way.
+- **Update `<version>`:** GitHub has a newer release. A click opens its page, built from the parsed version. The app downloads and installs nothing.
+- **Check:** an anonymous `GET` of `api.github.com/repos/mussitech/termoth/releases/latest` through the system's `curl`, with no token or identifier, `User-Agent: Termoth`, no redirect, `10s` and `1 MiB` at most. First `15s` after launch, then every `6` hours, without retries and silent on failure. `curl` gets no environment but the proxy variables. The switch is its own owner-only file, written on toggle and read before every scheduled request: no file means on, an unreadable one sends nothing, and a failed save is said at the switch. Turning it off stops the request in flight. `404` means no release; drafts and pre-releases are ignored; a tag that is not `vX.Y.Z` or `X.Y.Z` is not shown. With the switch off nothing is sent unless `Check now` is pressed.
+
+## 16. Settings & About
+
+- **Surface:** opaque sheet at most `600px` wide with one height for every tab (the window height less `88px`, at most `520px`), so nothing moves on a tab switch. Each tab scrolls inside, from the top. An edge with more behind it fades into the sheet over `28px`; there is no line of text, and the fade takes no room and is there from the first frame of a tab.
 - **Tabs:** `General`, `Hooks`, `Shortcuts`, `About`.
 - **Rows:** `General`, `Shortcuts` and `About` group rows on a `carvao` card under a caption; `Hooks` keeps its own layout. A row is a title, an optional note under it, and one value or control on the right.
 - **Reduced Motion:** saved with the layout once the person chooses.
-- **General:** `SETTINGS` (what can be changed), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
+- **General:** `SETTINGS` (what can be changed, including `Check for updates`, on by default), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
 - **About:** icon, name and one line on what Termoth is; `THIS BUILD` (version with the short commit, the daemon's version, `Copy details`); `CREDITS`; `LINKS`.
 - **Build:** the commit is set when the app is compiled. A build outside a git checkout shows the version alone. A commit does not say whether the tree had uncommitted changes.
 - **Daemon version:** only version numbers are compared. A difference is said in words, in the accent color.
 - **Copy details:** version, commit, daemon version, operating system and architecture, nothing else.
 - **Credits:** read from `THIRD_PARTY_NOTICES.md` at compile time; there is no second list. An entry's `Also includes` line is shown under its name.
-- **Links:** only pages of the public repository, opened in the browser. There is no update check.
+- **Links:** only pages of the public repository, opened in the browser.
+- **Update state:** under `Version`, one of `Not checked yet`, `Checking`, `Up to date`, `Update <version>` (accent), `Could not check`, `Off` or `Restart to update` (which wins, as the pill does), with a `Check now` link beside it that works with the switch off too.
 - **Opening:** `About Termoth` in the macOS application menu and in the command palette; both open this tab.
 

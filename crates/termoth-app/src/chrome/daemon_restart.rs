@@ -99,6 +99,7 @@ pub fn render_daemon_restart(
         after: None,
         confirm: "Restart daemon".into(),
         confirm_enabled: true,
+        destructive: true,
     };
     render_confirmation(
         theme,
@@ -122,6 +123,8 @@ pub struct ConfirmationText {
     pub confirm: SharedString,
     /// `false` when there is nothing to act on.
     pub confirm_enabled: bool,
+    /// The action ends or deletes something: it is drawn in red.
+    pub destructive: bool,
 }
 
 /// A segmented choice that changes what a confirmation is about.
@@ -152,6 +155,7 @@ impl fmt::Debug for ConfirmationText {
             .field("after_len", &self.after.as_deref().map(str::len))
             .field("confirm_len", &self.confirm.len())
             .field("confirm_enabled", &self.confirm_enabled)
+            .field("destructive", &self.destructive)
             .finish()
     }
 }
@@ -377,7 +381,11 @@ pub fn render_confirmation(
                         confirm_focused,
                         &actions.on_confirm,
                     )
-                    .text_color(theme.colors.erro)
+                    .text_color(if text.destructive {
+                        theme.colors.erro
+                    } else {
+                        theme.colors.luz
+                    })
                     .into_any_element()
                 } else {
                     div()
