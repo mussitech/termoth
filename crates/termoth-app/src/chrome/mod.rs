@@ -18,6 +18,7 @@ pub mod scroll_hint;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
+pub mod steady_press;
 pub mod titlebar;
 
 use std::cmp::Reverse;
