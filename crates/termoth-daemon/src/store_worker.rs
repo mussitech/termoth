@@ -138,10 +138,18 @@ impl StoreHandle {
         };
         termoth_store::prepare_database_dir(&path)?;
         let lock = lock_database(&path)?;
-        Self::start(OwnedStore {
+        let owned = OwnedStore {
             store: Store::open(&path)?,
             _lock: Some(lock),
-        })
+        };
+        // Before any client can connect. A failure leaves the database usable.
+        if let Err(err) = owned.store.clear_stored_text() {
+            tracing::warn!(
+                error = %err,
+                "text stored by an older version is still on disk; retrying at the next start"
+            );
+        }
+        Self::start(owned)
     }
 
     /// Wraps an already-opened [`Store`] inside a dedicated background writer worker. Takes no

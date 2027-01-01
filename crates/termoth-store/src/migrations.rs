@@ -3,7 +3,13 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::StoreError;
 
 /// Current SQLite schema version managed via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+///
+/// Step 3 removes the text earlier versions stored. It is not applied here: it can fail without
+/// making the store unusable, so the daemon runs it with [`crate::Store::clear_stored_text`].
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+
+/// Version of a database that has every table.
+const TABLES_VERSION: i32 = 2;
 
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 
@@ -153,9 +159,8 @@ CREATE INDEX IF NOT EXISTS idx_hook_events_ts_seq
 ///
 /// Checks `PRAGMA user_version` read-only before changing `journal_mode` so a
 /// database written by a newer Termoth release is rejected fail-closed without
-/// mutating even a single header byte. When the database is already at
-/// `CURRENT_SCHEMA_VERSION`, returns immediately without taking a
-/// `BEGIN IMMEDIATE` write lock.
+/// mutating even a single header byte. When the database already has every table, returns
+/// immediately without taking a `BEGIN IMMEDIATE` write lock.
 pub(crate) fn configure_and_migrate(
     conn: &mut Connection,
     file_backed: bool,
@@ -183,7 +188,7 @@ pub(crate) fn configure_and_migrate(
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
 
-    if precheck_version == CURRENT_SCHEMA_VERSION {
+    if precheck_version >= TABLES_VERSION {
         return Ok(());
     }
 
@@ -191,14 +196,20 @@ pub(crate) fn configure_and_migrate(
     let version = read_user_version(&tx)?;
     validate_supported_version(version)?;
 
-    if version < CURRENT_SCHEMA_VERSION {
+    if version < TABLES_VERSION {
         if version < 1 {
             tx.execute_batch(MIGRATION_V1_SQL)?;
         }
         if version < 2 {
             tx.execute_batch(MIGRATION_V2_SQL)?;
         }
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        // A new database never held old text, so it has nothing left to do.
+        let reached = if version == 0 {
+            CURRENT_SCHEMA_VERSION
+        } else {
+            TABLES_VERSION
+        };
+        tx.pragma_update(None, "user_version", reached)?;
         tx.commit()?;
     }
 

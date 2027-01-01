@@ -432,7 +432,7 @@ impl Store {
             )?
             .execute(params![
                 ApprovalOutcome::Superseded.as_str(),
-                "superseded on daemon restart",
+                crate::clear_text::SUPERSEDED_ON_RESTART,
                 resolved_at_ms,
             ])?;
         if with_event {
