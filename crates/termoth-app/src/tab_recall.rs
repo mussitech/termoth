@@ -178,6 +178,7 @@ pub fn tabs_to_recall(
         tab.position = Some(position);
         // The terminals opened for it went with that daemon.
         tab.opened.clear();
+        tab.asked.clear();
         for session in tab.sessions.values_mut() {
             session.offered = true;
         }
@@ -195,23 +196,60 @@ pub fn folder_of(tab: &PersistedTab, old: u64, root: &Path) -> PathBuf {
 }
 
 /// The record rule: a live terminal belongs to a waiting tab only when that tab's `opened` names
-/// it. Drops every entry whose terminal is not `free` (live and without a tab) or is named twice,
-/// and returns the rest. Any other live terminal is to get a tab of its own.
+/// it, or when it has, among `tags`, the one that tab `asked` for. Drops every entry whose
+/// terminal is not `free` (live and without a tab) or is named twice, and returns the rest. Any
+/// other live terminal is to get a tab of its own.
 pub fn keep_recorded<'a>(
     waiting: impl IntoIterator<Item = &'a mut PersistedTab>,
+    tags: &[(PaneId, u64)],
     free: impl Fn(PaneId) -> bool,
 ) -> BTreeSet<PaneId> {
     let mut kept = BTreeSet::new();
     for tab in waiting {
         let PersistedTab {
-            pane_ids, opened, ..
+            pane_ids,
+            opened,
+            asked,
+            ..
         } = tab;
+        for (&old, tag) in asked.iter() {
+            if opened.get(&old).is_some_and(|&pane| free(PaneId(pane))) {
+                continue;
+            }
+            let found = tags.iter().find(|(pane, has)| has == tag && free(*pane));
+            if let Some((pane, _)) = found {
+                opened.insert(old, pane.0);
+            }
+        }
         opened.retain(|old, pane| {
             let pane = PaneId(*pane);
             pane_ids.contains(old) && free(pane) && kept.insert(pane)
         });
     }
     kept
+}
+
+/// Which `saved` workspace each of this window's (name and folder) is. Same name and folder go
+/// first for all of them, so that a renamed one never takes the place of another in its folder.
+#[must_use]
+pub fn match_workspaces(own: &[(&str, &Path)], saved: &[PersistedWorkspace]) -> Vec<Option<usize>> {
+    let mut taken = BTreeSet::new();
+    let mut pick = |name: Option<&str>, root: &Path| {
+        (0..saved.len()).find(|&at| {
+            saved.get(at).is_some_and(|ws| {
+                Path::new(&ws.root_path) == root && name.is_none_or(|name| ws.name == name)
+            }) && taken.insert(at)
+        })
+    };
+    let exact: Vec<Option<usize>> = own
+        .iter()
+        .map(|(name, root)| pick(Some(name), root))
+        .collect();
+    exact
+        .into_iter()
+        .zip(own)
+        .map(|(found, (_, root))| found.or_else(|| pick(None, root)))
+        .collect()
 }
 
 /// The tabs of a workspace, as another window saved it, that a window without them waits for: the
@@ -291,7 +329,7 @@ mod tests {
 
         // 12 has a tab already and 13 is gone. 15 is recorded for no terminal of the tab.
         let free = |pane| [11, 14, 15].map(PaneId).contains(&pane);
-        let kept = keep_recorded([&mut first, &mut second], free);
+        let kept = keep_recorded([&mut first, &mut second], &[], free);
         assert_eq!(kept, BTreeSet::from([PaneId(11), PaneId(14)]));
         assert_eq!(first.opened, BTreeMap::from([(1, 11)]));
         assert_eq!(second.opened, BTreeMap::from([(2, 14)]));
@@ -306,10 +344,45 @@ mod tests {
         split.opened = BTreeMap::from([(1, 11)]);
         let live = BTreeSet::from([PaneId(11), PaneId(12)]);
 
-        let kept = keep_recorded([&mut split], |pane| live.contains(&pane));
+        let kept = keep_recorded([&mut split], &[], |pane| live.contains(&pane));
         let own_tab: Vec<&PaneId> = live.difference(&kept).collect();
         assert_eq!(own_tab, [&PaneId(12)]);
         assert_eq!(split.opened, BTreeMap::from([(1, 11)]));
+    }
+
+    /// The app was killed after asking for shells and before the file named any of them.
+    #[test]
+    fn a_terminal_with_the_tag_asked_for_joins_its_tab() {
+        let mut saved = tab(&[1, 2, 3]);
+        saved.opened = BTreeMap::from([(1, 11)]);
+        saved.asked = BTreeMap::from([(1, 71), (2, 72), (3, u64::MAX)]);
+        let json = serde_json::to_string(&saved).unwrap_or_default();
+        let mut saved: PersistedTab = serde_json::from_str(&json).unwrap_or_default();
+
+        // 15 repeats the tag of a shell already found; 16 has one nobody asked for.
+        let tags = [(12, 72), (13, u64::MAX), (15, 72), (16, 99)];
+        let tags = tags.map(|(pane, tag)| (PaneId(pane), tag));
+        let live = BTreeSet::from([11, 12, 13, 15, 16].map(PaneId));
+        let kept = keep_recorded([&mut saved], &tags, |pane| live.contains(&pane));
+        assert_eq!(saved.opened, BTreeMap::from([(1, 11), (2, 12), (3, 13)]));
+        let own_tab: Vec<&PaneId> = live.difference(&kept).collect();
+        assert_eq!(own_tab, [&PaneId(15), &PaneId(16)]);
+    }
+
+    #[test]
+    fn two_workspaces_on_one_folder_are_told_by_name() {
+        let workspace = |name: &str| PersistedWorkspace {
+            name: name.to_owned(),
+            root_path: "work".to_owned(),
+            ..PersistedWorkspace::default()
+        };
+        let root = Path::new("work");
+        let saved = [workspace("api"), workspace("web")];
+        // `new` was `api` until it was renamed here.
+        let own = [("new", root), ("web", root), ("other", Path::new("else"))];
+        assert_eq!(match_workspaces(&own, &saved), [Some(0), Some(1), None]);
+        let own = [("new", root), ("api", root)];
+        assert_eq!(match_workspaces(&own, &saved), [Some(1), Some(0)]);
     }
 
     #[test]

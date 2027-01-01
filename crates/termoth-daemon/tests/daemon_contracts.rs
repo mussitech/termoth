@@ -252,6 +252,17 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     // Drop client 1 completely: pane MUST survive in termothd with its authoritative VT state.
     drop(client1);
 
+    // The next client tells a tagged pane from the others, until it is closed.
+    let client = DaemonClient::connect(&endpoint).await?;
+    let shell = interactive_shell_request(size);
+    let tagged = client.spawn_pane_tagged(shell, u64::MAX).await?;
+    drop(client);
+    let client = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client.list_pane_tags().await?, [(tagged, u64::MAX)]);
+    client.close_pane(tagged, true).await?;
+    assert_eq!(client.list_pane_tags().await?, []);
+    drop(client);
+
     // Client 2: reconnect, verify pane is still live, reattach, verify snapshot retained marker 1.
     let mut client2 = DaemonClient::connect(&endpoint).await?;
     let live_panes = client2.list_panes().await?;

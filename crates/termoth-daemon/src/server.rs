@@ -59,6 +59,8 @@ struct PaneRegistry {
     shutting_down: bool,
     live: BTreeMap<PaneId, PaneHandle>,
     closing: BTreeMap<PaneId, PaneHandle>,
+    /// What [`ClientMessage::SpawnPaneTagged`] called each live pane.
+    tags: BTreeMap<PaneId, u64>,
 }
 
 struct DaemonState {
@@ -109,6 +111,7 @@ impl DaemonState {
         &self,
         request: SpawnPaneRequest,
         initial_title: Option<String>,
+        tag: Option<u64>,
     ) -> Result<PaneId, DaemonError> {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return Err(DaemonError::ShuttingDown);
@@ -176,6 +179,10 @@ impl DaemonState {
                 Some(handle)
             } else {
                 reg.live.insert(pane_id, handle);
+                // Together with the pane: a list never shows one of them without the other.
+                if let Some(tag) = tag {
+                    reg.tags.insert(pane_id, tag);
+                }
                 None
             }
         };
@@ -194,6 +201,7 @@ impl DaemonState {
     fn begin_close_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
         let mut reg = self.lock_panes();
         let handle = reg.live.remove(&pane_id)?;
+        reg.tags.remove(&pane_id);
         reg.closing.insert(pane_id, handle.clone());
         Some(handle)
     }
@@ -378,6 +386,7 @@ impl DaemonServer {
                             let mut reg = self.state.lock_panes();
                             reg.live.remove(&pane_id);
                             reg.closing.remove(&pane_id);
+                            reg.tags.remove(&pane_id);
                         }
                         // A locked database holds this for seconds per ask. Shutdown does not
                         // wait: it refuses the asks left over and saves them itself, under one
@@ -919,7 +928,7 @@ async fn run_mthop_request(state: &Arc<DaemonState>, msg: ClientMessage) -> Opti
                     size,
                     &state.cwd_probes,
                     |pane_id| state.get_pane(pane_id).is_some(),
-                    async |request| state.spawn_pane(request, None).await,
+                    async |request| state.spawn_pane(request, None, None).await,
                 )
                 .await
         }
@@ -956,15 +965,25 @@ async fn dispatch_client_message(
                 panes,
             })
         }
-        ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None).await {
+        ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None, None).await {
             Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
             Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
         },
         ClientMessage::SpawnPaneWithTitle { request, title } => {
-            match state.spawn_pane(request, title).await {
+            match state.spawn_pane(request, title, None).await {
                 Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
                 Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
             }
+        }
+        ClientMessage::SpawnPaneTagged { request, tag } => {
+            match state.spawn_pane(request, None, Some(tag)).await {
+                Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
+                Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
+            }
+        }
+        ClientMessage::ListPaneTags => {
+            let tags = state.lock_panes().tags.clone().into_iter().collect();
+            DispatchOutcome::Reply(DaemonMessage::PaneTags { tags })
         }
         ClientMessage::AttachPane { pane_id, size } => {
             let Some(handle) = state.get_pane(pane_id) else {
@@ -982,6 +1001,10 @@ async fn dispatch_client_message(
                 }
                 Err(DaemonError::ClientBackpressure | DaemonError::Disconnected) => {
                     DispatchOutcome::Disconnect
+                }
+                // It ended after the look above.
+                Err(DaemonError::PaneNotFound(_)) => {
+                    DispatchOutcome::Reply(pane_not_found_reply(pane_id))
                 }
                 Err(err) => DispatchOutcome::Reply(error_reply("attach_failed", &err)),
             }

@@ -44,14 +44,13 @@ const CHAR_WIDTH: f32 = 6.6;
 const ALWAYS_SHOWN_WIDTH: f32 = 16.0 + 18.0 + 6.0 + 29.0;
 const GRIP_WIDTH: f32 = 16.0;
 const SPLIT_CONTROLS_WIDTH: f32 = 103.0;
-/// Under this a name says nothing.
-const MIN_NAME_WIDTH: f32 = 30.0;
+/// Under this a name says nothing. The detail gives way before it.
+const MIN_NAME_WIDTH: f32 = 48.0;
 
 /// What a [`ResumeHeader`] shows in the width it has. The tooltip always has the whole line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeFit {
     pub split_controls: bool,
-    name: bool,
     detail: bool,
     resume_all: bool,
 }
@@ -94,7 +93,6 @@ impl ResumeHeader {
         let show_detail = self.detail_matters || room >= whole;
         ResumeFit {
             split_controls: room >= whole + SPLIT_CONTROLS_WIDTH,
-            name: !self.detail_matters || room >= detail + MIN_NAME_WIDTH,
             detail: show_detail,
             resume_all: self.resume_all
                 && room >= name + all + if show_detail { detail } else { 0.0 },
@@ -190,14 +188,14 @@ pub fn render_resume_items(
                     theme.colors.apagado
                 })
                 .tooltip(text_tooltip(theme, vec![whole]))
-                .children(fit.name.then(|| {
-                    // The name gives way before a detail shown beside it.
+                .child(
+                    // Down to its least width, the name gives way before a detail beside it.
                     div()
-                        .min_w(px(0.0))
+                        .min_w(px(text_width(&header.name).min(MIN_NAME_WIDTH)))
                         .flex_shrink(100.0)
                         .truncate()
-                        .child(header.name.clone())
-                }))
+                        .child(header.name.clone()),
+                )
                 .children(
                     fit.detail
                         .then(|| div().min_w(px(0.0)).truncate().child(header.detail.clone())),
