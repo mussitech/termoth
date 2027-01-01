@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
     ApprovalOutcome as StoreApprovalOutcome, HookEventRecord, NewApprovalRecord, NewCommandBlock,
@@ -10,6 +10,7 @@ use termoth_store::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::control_plane::sanitize_ipc_error_message;
 use crate::{DaemonError, StoreConfig};
 
 /// Canonical default project ID ensured in SQLite for daemon-managed panes.
@@ -44,6 +45,7 @@ enum StoreOp {
     InsertNotification(NewNotification),
     RecordApproval {
         record: NewApprovalRecord,
+        started_at: Instant,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     ResolveApprovalCas {
@@ -52,6 +54,7 @@ enum StoreOp {
         outcome: StoreApprovalOutcome,
         resolution_reason: Option<String>,
         resolved_at_ms: u64,
+        decided_at: Instant,
         reply: oneshot::Sender<Result<bool, StoreError>>,
     },
     InsertTimelineEvent {
@@ -113,9 +116,16 @@ impl StoreHandle {
     pub fn from_store(store: Store) -> Result<Self, DaemonError> {
         ensure_default_hierarchy(&store)?;
         let superseded = store.supersede_stale_pending_approvals(now_unix_ms())?;
-        if superseded > 0 {
+        if let Some(err) = superseded.event_error {
+            tracing::warn!(
+                superseded_count = superseded.resolved,
+                error = %sanitize_ipc_error_message(&DaemonError::Store(err)),
+                "failed to record hook events for superseded approvals"
+            );
+        }
+        if superseded.resolved > 0 {
             tracing::info!(
-                superseded_count = superseded,
+                superseded_count = superseded.resolved,
                 "superseded orphaned pending approvals from prior daemon process on startup"
             );
         }
@@ -126,8 +136,10 @@ impl StoreHandle {
             .name("termoth-store-worker".to_owned())
             .spawn(move || {
                 let mut active_blocks: HashMap<String, i64> = HashMap::new();
+                // Monotonic start of every approval wait this process has seen begin.
+                let mut approval_starts: HashMap<u64, Instant> = HashMap::new();
                 while let Some(op) = rx.blocking_recv() {
-                    execute_store_op(&store, &mut active_blocks, op);
+                    execute_store_op(&store, &mut active_blocks, &mut approval_starts, op);
                 }
             })
             .map_err(DaemonError::Io)?;
@@ -229,6 +241,7 @@ impl StoreHandle {
         self.tx
             .send(StoreOp::RecordApproval {
                 record,
+                started_at: Instant::now(),
                 reply: reply_tx,
             })
             .await
@@ -254,6 +267,7 @@ impl StoreHandle {
                 outcome,
                 resolution_reason,
                 resolved_at_ms,
+                decided_at: Instant::now(),
                 reply: reply_tx,
             })
             .await
@@ -370,7 +384,12 @@ fn ensure_default_hierarchy(store: &Store) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn execute_store_op(store: &Store, active_blocks: &mut HashMap<String, i64>, op: StoreOp) {
+fn execute_store_op(
+    store: &Store,
+    active_blocks: &mut HashMap<String, i64>,
+    approval_starts: &mut HashMap<u64, Instant>,
+    op: StoreOp,
+) {
     match op {
         StoreOp::UpsertPane(pane) => {
             if let Err(err) = store.upsert_pane(&pane) {
@@ -446,8 +465,15 @@ fn execute_store_op(store: &Store, active_blocks: &mut HashMap<String, i64>, op:
                 tracing::warn!(?pane_id, error = %err, "failed to persist notification");
             }
         }
-        StoreOp::RecordApproval { record, reply } => {
+        StoreOp::RecordApproval {
+            record,
+            started_at,
+            reply,
+        } => {
             let res = store.record_approval(&record);
+            if res.is_ok() {
+                approval_starts.insert(record.approval_id, started_at);
+            }
             let _ = reply.send(res);
         }
         StoreOp::ResolveApprovalCas {
@@ -456,15 +482,40 @@ fn execute_store_op(store: &Store, active_blocks: &mut HashMap<String, i64>, op:
             outcome,
             resolution_reason,
             resolved_at_ms,
+            decided_at,
             reply,
         } => {
-            let res = store.resolve_approval_cas(
-                approval_id,
-                &expected_payload_sha256,
-                outcome,
-                resolution_reason.as_deref(),
-                resolved_at_ms,
-            );
+            let waited_ms = approval_starts.get(&approval_id).and_then(|started_at| {
+                u64::try_from(
+                    decided_at
+                        .saturating_duration_since(*started_at)
+                        .as_millis(),
+                )
+                .ok()
+            });
+            let res = store
+                .resolve_approval_cas_waited(
+                    approval_id,
+                    &expected_payload_sha256,
+                    outcome,
+                    resolution_reason.as_deref(),
+                    resolved_at_ms,
+                    waited_ms,
+                )
+                .map(|commit| {
+                    if let Some(err) = commit.event_error {
+                        tracing::warn!(
+                            approval_id,
+                            error = %sanitize_ipc_error_message(&DaemonError::Store(err)),
+                            "failed to record approval hook event"
+                        );
+                    }
+                    commit.resolved == 1
+                });
+            // `Ok(false)` also means resolved: the daemon only sends the recorded digest.
+            if res.is_ok() {
+                approval_starts.remove(&approval_id);
+            }
             let _ = reply.send(res);
         }
         StoreOp::InsertTimelineEvent { record, reply } => {

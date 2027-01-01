@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Read};
+mod pack;
+
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
@@ -16,7 +19,7 @@ use termoth_protocol::{
     PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
     TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
-use termoth_redact::strip_terminal_escapes_and_invisibles;
+use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 use tokio::sync::oneshot;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -46,6 +49,8 @@ enum TopCommand {
     Mthop(MthopArgs),
     /// List recent redacted activity timeline events.
     Timeline(TimelineArgs),
+    /// Inspect TOML workflow packs (read-only, no daemon needed).
+    Pack(pack::PackArgs),
 }
 
 #[derive(Debug, Args)]
@@ -252,8 +257,55 @@ fn format_sha256_hex(digest: &[u8; 32]) -> String {
     encode_sha256_hex(digest)
 }
 
+/// Failure of any subcommand, printed once on stderr by `main`.
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error(transparent)]
+    Daemon(#[from] DaemonError),
+    #[error(transparent)]
+    Pack(#[from] pack::PackError),
+}
+
+/// Prints a clap usage error, help or version and returns clap's exit code.
+///
+/// Usage errors quote the raw arguments (for example a hostile file name expanded
+/// by a shell glob). Help and version are printed by clap.
+fn report_parse_error(err: &clap::Error) -> ExitCode {
+    let is_help = err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    // A closed stdout or stderr leaves nowhere to report a write failure to, so
+    // it is discarded, as clap does, and the exit code still stands.
+    let _ = if err.use_stderr() && !is_help {
+        write!(io::stderr(), "{}", render_usage_error(err))
+    } else {
+        err.print()
+    };
+    u8::try_from(err.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// Renders a usage error with clap's layout but with no raw argument in it.
+///
+/// The command line is parsed again with every argument redacted and collapsed to
+/// one line, so a value cannot forge output lines or echo a token. If cleaning
+/// changes what is wrong with the command line, a generic message is used.
+fn render_usage_error(err: &clap::Error) -> String {
+    let cleaned = Redactor::new().ok().and_then(|redactor| {
+        let args = std::env::args_os()
+            .map(|arg| redactor.redact_and_sanitize(&arg.to_string_lossy(), true, usize::MAX));
+        Cli::try_parse_from(args).err()
+    });
+    match cleaned {
+        Some(cleaned) if cleaned.kind() == err.kind() => {
+            sanitize_json_text(&cleaned.render().to_string())
+        }
+        _ => "error: invalid arguments\n\nFor more information, try '--help'.\n".to_owned(),
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return report_parse_error(&err),
+    };
 
     if matches!(cli.command, TopCommand::Daemon(_)) {
         init_tracing();
@@ -274,7 +326,7 @@ fn main() -> ExitCode {
     };
 
     match runtime.block_on(dispatch(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
@@ -282,15 +334,17 @@ fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), DaemonError> {
+async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
+        TopCommand::Pack(args) => return Ok(pack::run(args)?),
         TopCommand::Daemon(args) => run_daemon(args).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
         TopCommand::Asks(args) => run_asks(args).await,
         TopCommand::Hooks(args) => run_hooks(args).await,
         TopCommand::Mthop(args) => run_mthop(args).await,
         TopCommand::Timeline(args) => run_timeline(args).await,
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {

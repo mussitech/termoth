@@ -1047,7 +1047,10 @@ fn v2_redaction_first_dedup_bounded_retention_and_redacted_debug() -> Result<(),
 
         store.record_hook_event(&new_hook)?;
         let listed_hooks = store.list_hook_events(10)?;
-        assert_eq!(listed_hooks.len(), 1);
+        // The approval resolved above has its own event, older than this one.
+        assert_eq!(listed_hooks.len(), 2);
+        assert_eq!(listed_hooks[1].outcome.as_deref(), Some("denied"));
+        assert!(listed_hooks[1].detail.contains("[REDACTED:github_token:"));
         let saved_hook = &listed_hooks[0];
         let saved_hook_dbg = format!("{saved_hook:?}");
         assert!(!saved_hook_dbg.contains("[REDACTED:"));
@@ -1105,11 +1108,14 @@ fn v2_redaction_first_dedup_bounded_retention_and_redacted_debug() -> Result<(),
                 ])
             },
         )?;
-        let hook_cells: Vec<String> = raw_conn.query_row(
-            "SELECT agent_kind, hook_name, detail, COALESCE(outcome, '') FROM hook_events",
-            [],
-            |row| Ok(vec![row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        let mut hook_stmt = raw_conn.prepare(
+            "SELECT agent_kind || ' ' || hook_name || ' ' || detail || ' ' || COALESCE(outcome, '')
+             FROM hook_events",
         )?;
+        let hook_cells = hook_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(hook_cells.len(), 2);
 
         for cell in approval_cells
             .iter()
@@ -1200,6 +1206,42 @@ fn v2_redaction_first_dedup_bounded_retention_and_redacted_debug() -> Result<(),
         .collect();
     assert_eq!(hook_names, ["Hook4", "Hook3"]);
     assert!(bounded.list_hook_events(0)?.is_empty());
+
+    // External events, however they are dated, never evict an approval event.
+    bounded.record_approval(&NewApprovalRecord {
+        approval_id: 1,
+        pane_id: None,
+        agent_kind: "claude".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: "approval".to_owned(),
+        redacted_command: "deploy".to_owned(),
+        payload_sha256: digest,
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "requested".to_owned(),
+        created_at_ms: 1,
+        deadline_ms: 2,
+    })?;
+    assert!(bounded.resolve_approval_cas(1, &digest, ApprovalOutcome::Approved, None, 2)?);
+    // Descending future dates: eviction follows insertion order.
+    for idx in 1..=3u64 {
+        bounded.record_hook_event(&NewHookEventRecord {
+            pane_id: None,
+            agent_kind: "claude".to_owned(),
+            hook_name: format!("Forged{idx}"),
+            detail: String::new(),
+            exit_code: None,
+            duration_ms: None,
+            outcome: None,
+            timestamp_ms: 9_000_000 - idx,
+        })?;
+    }
+    let names: Vec<String> = bounded
+        .list_hook_events(10)?
+        .into_iter()
+        .map(|ev| ev.hook_name)
+        .collect();
+    // The approval-class quota of 2 still holds `Hook4` beside the approval.
+    assert_eq!(names, ["Forged2", "Forged3", "Hook4", "claude:PreToolUse"]);
 
     Ok(())
 }
@@ -1542,6 +1584,121 @@ fn prune_resolved_approvals_removes_oldest_resolved_and_preserves_pending()
         deadline_ms: 5_000,
     })?;
     assert!(store.get_approval(14)?.is_some());
+
+    Ok(())
+}
+
+#[test]
+fn each_final_approval_state_writes_one_redacted_hook_event() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("approval-hook-events")?;
+    let db_path = temp.path().join("events").join("state.db");
+    let store = Store::open(&db_path)?;
+    let racer = Store::open(&db_path)?;
+    let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let digest = [0x11u8; 32];
+    let record = |approval_id: u64| NewApprovalRecord {
+        approval_id,
+        pane_id: Some(3),
+        agent_kind: "claude".to_owned(),
+        hook_event: "PreToolUse".to_owned(),
+        summary: format!("deploy with {aws_key}"),
+        redacted_command: "deploy".to_owned(),
+        payload_sha256: digest,
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "requested".to_owned(),
+        created_at_ms: 1_000,
+        deadline_ms: 60_000,
+    };
+
+    let outcomes = [
+        ApprovalOutcome::Approved,
+        ApprovalOutcome::Denied,
+        ApprovalOutcome::TimedOut,
+        ApprovalOutcome::Superseded,
+    ];
+    for (approval_id, outcome) in (1u64..).zip(outcomes) {
+        store.record_approval(&record(approval_id))?;
+        let first = store.resolve_approval_cas_waited(
+            approval_id,
+            &digest,
+            outcome,
+            None,
+            2_000 + approval_id,
+            Some(40 + approval_id),
+        )?;
+        assert_eq!(first.resolved, 1);
+        assert!(first.event_error.is_none());
+        // The losing resolver of the race writes nothing.
+        assert!(!racer.resolve_approval_cas(
+            approval_id,
+            &digest,
+            ApprovalOutcome::Approved,
+            None,
+            3_000,
+        )?);
+    }
+
+    // A restart closes the orphan once; its wait length is unknown.
+    store.record_approval(&record(5))?;
+    assert_eq!(store.supersede_stale_pending_approvals(4_000)?.resolved, 1);
+    assert_eq!(racer.supersede_stale_pending_approvals(5_000)?.resolved, 0);
+
+    let events = store.list_hook_events(10)?;
+    let seen: Vec<(Option<&str>, Option<u64>)> = events
+        .iter()
+        .map(|ev| (ev.outcome.as_deref(), ev.duration_ms))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some("superseded"), None),
+            (Some("superseded"), Some(44)),
+            (Some("timed_out"), Some(43)),
+            (Some("denied"), Some(42)),
+            (Some("approved"), Some(41)),
+        ]
+    );
+    for ev in &events {
+        assert_eq!(ev.exit_code, None);
+        assert!(!ev.detail.contains(&aws_key));
+    }
+
+    // A failing event write must not hold back the decision.
+    Connection::open(&db_path)?.execute_batch(
+        "CREATE TRIGGER refuse_hook_events BEFORE INSERT ON hook_events
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )?;
+    store.record_approval(&record(6))?;
+    let commit = store.resolve_approval_cas_waited(
+        6,
+        &digest,
+        ApprovalOutcome::Denied,
+        None,
+        6_000,
+        Some(1),
+    )?;
+    assert_eq!(commit.resolved, 1);
+    assert!(commit.event_error.is_some());
+    let stored = store.get_approval(6)?.ok_or("expected approval 6")?;
+    assert_eq!(stored.outcome, Some(ApprovalOutcome::Denied));
+
+    // Same when the failure aborts the whole transaction, not only the insert.
+    Connection::open(&db_path)?.execute_batch(
+        "DROP TRIGGER refuse_hook_events;
+         CREATE TRIGGER refuse_hook_events BEFORE INSERT ON hook_events
+         BEGIN SELECT RAISE(ROLLBACK, 'refused'); END;",
+    )?;
+    store.record_approval(&record(7))?;
+    let commit = store.resolve_approval_cas_waited(
+        7,
+        &digest,
+        ApprovalOutcome::Approved,
+        None,
+        7_000,
+        Some(1),
+    )?;
+    assert_eq!(commit.resolved, 1);
+    assert!(commit.event_error.is_some());
 
     Ok(())
 }

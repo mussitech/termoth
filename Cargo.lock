@@ -6365,6 +6365,7 @@ name = "termoth-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui",
  "serde",
  "serde_json",
@@ -6388,9 +6389,11 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "termoth-adapters",
  "termoth-daemon",
  "termoth-protocol",
  "termoth-redact",
+ "thiserror 2.0.28",
  "tokio",
 ]
 

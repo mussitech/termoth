@@ -13,12 +13,14 @@ name = "termoth"
 path = "src/main.rs"
 
 [dependencies]
+termoth-adapters = { path = "../termoth-adapters" }
 termoth-daemon = { path = "../termoth-daemon" }
 termoth-protocol = { path = "../termoth-protocol" }
 termoth-redact = { path = "../termoth-redact" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 
 [lints]
