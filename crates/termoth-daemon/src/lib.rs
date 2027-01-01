@@ -21,9 +21,12 @@
 
 mod client;
 mod control_plane;
+mod cwd_probe;
 mod lock_file;
-mod pack_monitor;
+mod offload;
 mod pane_actor;
+mod pane_start;
+mod scan_monitor;
 mod server;
 mod store_worker;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
@@ -37,7 +40,7 @@ use std::fmt;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
@@ -49,6 +52,7 @@ use termoth_redact::RedactError;
 use termoth_store::StoreError;
 use termoth_timeline::TimelineError;
 use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
+use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
@@ -60,6 +64,7 @@ pub use control_plane::{
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
 };
+pub use pane_start::{PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK};
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
 pub use transport::{
@@ -221,6 +226,8 @@ pub enum StoreConfig {
 }
 
 const DEFAULT_PACK_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a daemon process that is done waits for its blocking threads before it exits.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for binding and running [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -522,13 +529,41 @@ pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
     command
 }
 
+/// Runs a daemon process until it is told to stop: what `termothd` and `termoth daemon` share.
+///
+/// Must be called from within a Tokio runtime. A daemon hosted inside another program uses
+/// [`DaemonServer`] directly and leaves that program's signals alone.
+pub async fn run_daemon_process(config: DaemonConfig) -> Result<(), DaemonError> {
+    // Before binding, so that a terminal closing during startup is already survived.
+    survive_hangup_when_detached();
+    let server = DaemonServer::bind(config).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(wait_for_termination_signal(shutdown_tx));
+    server.serve_until(shutdown_rx).await
+}
+
+/// Shuts down the runtime of a daemon process, after [`run_daemon_process`] has returned.
+///
+/// Dropping a runtime waits for its blocking threads without a limit, and one may never return,
+/// such as a write to a pane that nothing reads or a read from a stalled mount. The process would
+/// then stay, with its socket already gone. Anything still running after a short wait is left to
+/// end with the process.
+pub fn shutdown_daemon_runtime(runtime: Runtime) {
+    let started = Instant::now();
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    // The runtime does not say whether it gave up, only the time taken does.
+    if started.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
+        tracing::warn!("exiting with blocking work still running");
+    }
+}
+
 /// Keeps the daemon alive through `SIGHUP` when no standard stream is a terminal.
 ///
 /// A terminal closing may signal every process still attached to it, including a background
 /// daemon. A daemon run by hand in a terminal keeps the default and stops. A handler is used
 /// rather than ignoring the signal, so that programs started by the daemon get the default back.
 /// Must be called from within a Tokio runtime. Does nothing outside Unix.
-pub fn survive_hangup_when_detached() {
+fn survive_hangup_when_detached() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -546,7 +581,7 @@ pub fn survive_hangup_when_detached() {
 }
 
 /// Waits for `Ctrl+C` (or `SIGTERM` on Unix) and signals graceful daemon shutdown on `shutdown_tx`.
-pub async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
+async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

@@ -48,7 +48,7 @@ jobs:
           key: vt-built-1.1.0-x86_64-linux-gnu.2.28-zig-0.17.1-e6bc7f12-a4165a3a
 
       # The cache holds the original archive. Its pinned digest is checked on every
-      # run, hit or miss. package.yml uses the same path and key.
+      # run, hit or miss.
       - name: Restore Zig archive (linux x86_64)
         if: steps.vt-cache.outputs.cache-hit != 'true'
         id: zig-cache
@@ -311,11 +311,14 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-macos
+          # Holds the test and the Clippy builds. An entry is never rewritten, so
+          # change this key when a step starts to build something new.
+          shared-key: test-clippy-macos
           cache-bin: false
 
       - name: Export TERMOTH_VT_PREBUILT_DIR
@@ -326,6 +329,10 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      # The lint job runs on Linux and never sees code behind cfg for macOS.
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test-windows:
     name: test-windows
@@ -385,11 +392,14 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-windows
+          # Holds the test and the Clippy builds. An entry is never rewritten, so
+          # change this key when a step starts to build something new.
+          shared-key: test-clippy-windows
           cache-bin: false
 
       - name: Export TERMOTH_VT_PREBUILT_DIR
@@ -412,6 +422,10 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      # The lint job runs on Linux and never sees code behind cfg for Windows.
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test-linux:
     name: test-linux

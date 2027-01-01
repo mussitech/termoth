@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use termoth_daemon::{
-    DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, StoreConfig, init_tracing,
-    survive_hangup_when_detached, wait_for_termination_signal,
+    DaemonConfig, DaemonError, IpcEndpoint, StoreConfig, init_tracing, run_daemon_process,
+    shutdown_daemon_runtime,
 };
-use tokio::sync::oneshot;
 
 fn main() -> ExitCode {
     init_tracing();
@@ -26,7 +25,9 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run_from_args()) {
+    let result = runtime.block_on(run_from_args());
+    shutdown_daemon_runtime(runtime);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let safe_err =
@@ -87,13 +88,8 @@ async fn run_from_args() -> Result<(), DaemonError> {
         None => StoreConfig::Default,
     };
 
-    survive_hangup_when_detached();
-
     let config = DaemonConfig::new(endpoint, store)
         .with_default_mthop()
         .with_default_packs();
-    let server = DaemonServer::bind(config).await?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    tokio::spawn(wait_for_termination_signal(shutdown_tx));
-    server.serve_until(shutdown_rx).await
+    run_daemon_process(config).await
 }

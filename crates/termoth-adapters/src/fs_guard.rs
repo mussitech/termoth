@@ -169,6 +169,11 @@ pub(crate) fn validate_regular_file_not_symlink(path: &Path) -> Result<Metadata,
 
 /// Verifies `dir` exists as a real non-symlink directory (and non-reparse-point on Windows).
 pub(crate) fn validate_real_dir_not_symlink(dir: &Path) -> Result<Metadata, AdapterError> {
+    // A trailing separator or `/.` would make the lookup follow a link. Windows looks up `dir` as
+    // given, since without the separator `ws \` would name `ws`; a link spelled with one is not
+    // proven to be refused there.
+    #[cfg(unix)]
+    let dir = dir.components().as_path();
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || is_reparse_point(&meta) {
         return Err(AdapterError::UnsafePath {

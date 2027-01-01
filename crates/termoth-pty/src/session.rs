@@ -4,6 +4,8 @@ use crate::shell::default_shell;
 use crate::shell_integration::prepare_shell_launch;
 #[cfg(unix)]
 use crate::sys;
+#[cfg(target_os = "linux")]
+use crate::sys::linux_writer::{LinuxPtyWriter, WriterGate};
 #[cfg(unix)]
 use crate::sys::unix_reader::{UnixPtyReader, UnixReaderWakeup};
 #[cfg(windows)]
@@ -19,6 +21,9 @@ use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
@@ -72,6 +77,9 @@ struct SessionShared {
     pid: Option<u32>,
     queue: Arc<BoundedOutputQueue>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// Weak, so that the writer alone keeps its descriptors open.
+    #[cfg(target_os = "linux")]
+    writer_gate: Weak<WriterGate>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Mutex<ChildSlot>,
     #[cfg(unix)]
@@ -161,6 +169,11 @@ impl SessionShared {
 
     fn signal_reader_stop(&self) {
         self.reader_stop.store(true, Ordering::Release);
+        // The child is dead or being given up on: stop waiting for it to take input.
+        #[cfg(target_os = "linux")]
+        if let Some(gate) = self.writer_gate.upgrade() {
+            gate.stop();
+        }
         #[cfg(unix)]
         if let Some(wakeup) = &self.reader_wakeup {
             wakeup.wake();
@@ -183,18 +196,41 @@ impl SessionShared {
 
         #[cfg(unix)]
         {
-            // `portable_pty`'s Unix writer drop writes `\n` + VEOF to the master PTY fd, which
-            // could block if the child stopped reading stdin and filled the input buffer.
-            // Drop off-thread so teardown never stalls before `SIGKILL`.
+            // Dropping the Unix writer (`portable_pty`'s, or `LinuxPtyWriter`) writes `\n` + VEOF
+            // to the master PTY fd (`LinuxPtyWriter` only when no write was cut). With the input
+            // buffer full, that blocks on macOS and is refused on Linux, where the thread first
+            // waits for room so the child can still get it during the grace period.
+            // Off-thread so teardown never stalls before `SIGKILL`.
+            #[cfg(target_os = "linux")]
+            let gate = self.writer_gate.upgrade();
             let _ = thread::Builder::new()
                 .name("termoth-pty-writer-drop".to_owned())
-                .spawn(move || drop(writer));
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(gate) = gate {
+                        let _ = gate.wait_for_room();
+                    }
+                    drop(writer);
+                });
         }
 
         #[cfg(not(unix))]
         {
             drop(writer);
         }
+    }
+
+    /// Drops a writer on this thread, first giving its closing `\n` + VEOF the chance to be
+    /// delivered that a blocking drop has. Only Linux needs the wait to be explicit.
+    fn drop_writer_when_room(&self, writer: Option<Box<dyn Write + Send>>) {
+        let Some(writer) = writer else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(gate) = self.writer_gate.upgrade() {
+            let _ = gate.wait_for_room();
+        }
+        drop(writer);
     }
 
     #[cfg(windows)]
@@ -638,7 +674,7 @@ impl PtyWriter {
         if self.shared.is_closing_or_writer_closed() {
             let stale = writer_guard.take();
             drop(writer_guard);
-            drop(stale);
+            self.shared.drop_writer_when_room(stale);
             return Err(PtyError::Closed);
         }
         let Some(writer) = writer_guard.as_mut() else {
@@ -648,7 +684,7 @@ impl PtyWriter {
         if self.shared.is_closing_or_writer_closed() {
             let stale = writer_guard.take();
             drop(writer_guard);
-            drop(stale);
+            self.shared.drop_writer_when_room(stale);
         }
         res?;
         Ok(())
@@ -740,10 +776,22 @@ impl PtySession {
                 .map_err(|err| PtyError::OpenFailed(err.to_string()))?,
         );
 
+        #[cfg(not(target_os = "linux"))]
         let writer = pair
             .master
             .take_writer()
             .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let (writer, writer_gate) = {
+            let master_fd = pair
+                .master
+                .as_raw_fd()
+                .ok_or_else(|| PtyError::OpenFailed("PTY master has no descriptor".to_owned()))?;
+            let (writer, gate) = LinuxPtyWriter::new(master_fd)
+                .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
+            let writer: Box<dyn Write + Send> = Box::new(writer);
+            (writer, Arc::downgrade(&gate))
+        };
 
         let child = pair
             .slave
@@ -784,6 +832,8 @@ impl PtySession {
             pid,
             queue,
             writer: Mutex::new(Some(writer)),
+            #[cfg(target_os = "linux")]
+            writer_gate,
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(ChildSlot {
                 handle: Some(child),
@@ -936,6 +986,37 @@ fn resolve_program(config: &PtyConfig) -> String {
         "cmd.exe".to_owned()
     } else {
         "/bin/sh".to_owned()
+    }
+}
+
+/// Where a session without a [`PtyConfig::cwd`] starts, told the way `portable-pty` picks it from
+/// the environment the child gets, `env` being [`PtyConfig::env`]. `None` when it cannot be told.
+#[must_use]
+pub fn default_working_dir(env: &[(String, String)]) -> Option<PathBuf> {
+    let mut cmd = CommandBuilder::new("");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    #[cfg(not(windows))]
+    {
+        let home = match cmd.get_env("HOME") {
+            // For one that is not UTF-8, `portable-pty` takes the password database's directory,
+            // which cannot be read from here.
+            Some(home) => PathBuf::from(home.to_str()?),
+            // Without `HOME` both go to the password database.
+            None => std::env::home_dir()?,
+        };
+        // A relative one is taken from this process's directory.
+        std::path::absolute(home).ok()
+    }
+    #[cfg(windows)]
+    {
+        // Without a usable profile the child inherits this process's directory.
+        cmd.get_env("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .and_then(|dir| std::path::absolute(dir).ok())
+            .or_else(|| std::env::current_dir().ok())
     }
 }
 
@@ -1093,19 +1174,15 @@ fn run_reader_loop(mut reader: PtyReaderStream, shared: Arc<SessionShared>, chun
 }
 
 fn is_eof_io_error(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-    ) {
-        return true;
-    }
-
     #[cfg(unix)]
     if matches!(err.raw_os_error(), Some(libc::EIO | libc::ENXIO)) {
         return true;
     }
 
-    false
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+    )
 }
 
 #[cfg(windows)]

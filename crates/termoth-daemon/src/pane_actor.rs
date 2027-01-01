@@ -21,6 +21,7 @@ use termoth_vt::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::pane_start::PaneStarts;
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
 use crate::transport::{ClientOutbound, OutboundStatus};
 use crate::{
@@ -36,7 +37,7 @@ const CMD_QUEUE_CAPACITY: usize = 256;
 const INPUT_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
-const FORCE_CLOSE_GRACE_MS: u64 = 50;
+pub(crate) const FORCE_CLOSE_GRACE_MS: u64 = 50;
 /// Brief anti-flash hold after a grid resize so an interactive shell's `SIGWINCH` prompt
 /// redraw lands inside the resized `Full` frame instead of flashing a blanked prompt.
 const POST_RESIZE_RENDER_HOLD: Duration = Duration::from_millis(24);
@@ -183,6 +184,8 @@ impl fmt::Debug for PaneHandle {
 pub(crate) struct PaneSpawnParams {
     pub(crate) pane_id: PaneId,
     pub(crate) request: SpawnPaneRequest,
+    /// The requested directory, once found to exist. Looking it up may stall, so the caller does.
+    pub(crate) cwd: Option<PathBuf>,
     pub(crate) initial_title: Option<String>,
     pub(crate) pane_config: PaneConfig,
     pub(crate) pty_grace_period_ms: u64,
@@ -196,7 +199,11 @@ pub(crate) struct PaneSpawnParams {
 }
 
 impl PaneHandle {
-    pub(crate) fn spawn(params: PaneSpawnParams) -> Result<Self, DaemonError> {
+    /// Dropped before it resolves, it leaves no pane behind: a process that still starts is closed.
+    pub(crate) async fn spawn(
+        params: PaneSpawnParams,
+        starts: &PaneStarts,
+    ) -> Result<Self, DaemonError> {
         validate_spawn_request(&params.request, params.initial_title.as_deref())?;
 
         let size = params.request.size;
@@ -211,23 +218,6 @@ impl PaneHandle {
             .as_deref()
             .map(|s| redact_and_bound(&params.redactor, s))
             .unwrap_or_else(|| "default".to_owned());
-        let validated_cwd = params
-            .request
-            .cwd
-            .as_deref()
-            .and_then(normalize_local_cwd)
-            .map(PathBuf::from)
-            .filter(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()));
-        if params.request.cwd.is_some() && validated_cwd.is_none() {
-            tracing::debug!(
-                pane_id = %params.pane_id,
-                "ignoring invalid or nonexistent spawn cwd; falling back to default directory"
-            );
-        }
-
-        let initial_cwd = validated_cwd
-            .as_deref()
-            .map(|c| redact_and_bound(&params.redactor, &c.to_string_lossy()));
         let initial_title = params
             .initial_title
             .as_deref()
@@ -236,7 +226,7 @@ impl PaneHandle {
         let pty_cfg = PtyConfig {
             program: params.request.shell,
             args: params.request.args,
-            cwd: validated_cwd,
+            cwd: params.cwd,
             env: params.request.env,
             size: PtySize {
                 cols: size.cols,
@@ -248,7 +238,12 @@ impl PaneHandle {
             ..PtyConfig::default()
         };
 
-        let pty = Arc::new(PtySession::spawn(pty_cfg)?);
+        // The pane reports where its process starts, also when that is not what was asked for.
+        let (pty, start_dir) = starts.start(pty_cfg, params.request.cwd.is_some()).await?;
+        let pty = Arc::new(pty);
+        let initial_cwd = start_dir
+            .as_deref()
+            .map(|c| redact_and_bound(&params.redactor, &c.to_string_lossy()));
         let shell_pid = pty.pid();
         let pty_writer = pty.writer();
 
