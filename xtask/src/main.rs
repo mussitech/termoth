@@ -144,7 +144,10 @@ fn print_usage() {
            cargo xtask bundle-macos [--release|--debug|--profile <name>] [--target-dir <dir>] [--out <dir>] [--install]\n\
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
            cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n\
-           cargo xtask package [--out <dir>]\n"
+           cargo xtask package [--out <dir>]\n\
+         \n\
+         package: --out itself must not be a symlink. Symlinked parent directories are followed,\n\
+         and the resolved location must be outside the package build directory.\n"
     );
 }
 
@@ -1585,16 +1588,17 @@ fn tar_command(tar: &Path) -> Command {
     command
 }
 
+/// Absolute, so that nothing found on `PATH` can stand in for a system tool.
+fn windows_system32() -> PathBuf {
+    non_empty_env("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+}
+
 fn windows_system_tar_exe() -> PathBuf {
-    let sysroot = non_empty_env("SystemRoot")
-        .or_else(|| non_empty_env("SYSTEMROOT"))
-        .unwrap_or_else(|| r"C:\Windows".to_owned());
-    let candidate = PathBuf::from(sysroot).join("System32").join("tar.exe");
-    if candidate.is_file() {
-        candidate
-    } else {
-        PathBuf::from("tar.exe")
-    }
+    windows_system32().join("tar.exe")
 }
 
 fn extract_and_verify_archive(
@@ -1640,7 +1644,11 @@ fn extract_archive(
                 } else {
                     "0"
                 };
-                let ps_status = Command::new("powershell")
+                let powershell = windows_system32()
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                let ps_status = Command::new(powershell)
                     .env("TERMOTH_ARCHIVE_SRC", archive_path)
                     .env("TERMOTH_ARCHIVE_DST", dst_dir)
                     .env("TERMOTH_FORBID_SYMLINKS", forbid_symlinks)

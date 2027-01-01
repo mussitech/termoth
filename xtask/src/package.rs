@@ -4,12 +4,20 @@
 //! produced, refuses binaries that still carry local build paths, and swaps a complete
 //! `<out>/termoth-<version>-<os>-<arch>/` folder (archive plus `SHA256SUMS`) into place.
 
+mod nested;
+mod scan;
+
 use super::*;
+use nested::{build_binaries, cargo_home, check_cargo_config, path_remaps};
+use scan::scan_for_prefixes;
 
 const SUMS_FILE: &str = "SHA256SUMS";
 const APP_ID: &str = "tech.mussi.termoth";
-/// Held while a directory is being written; also proves the directory belongs to this tool.
+/// Held while an output directory is being written.
 const LOCK_FILE: &str = ".termoth-package.lock";
+/// Held while building; also proves the build directory belongs to this tool, so its compiled
+/// output may be deleted. An output directory's lock must not count as that proof.
+const BUILD_LOCK_FILE: &str = ".termoth-package-build";
 const MARKER_FILE: &str = ".termoth-package";
 const MARKER_TEXT: &str = "created by cargo xtask package\n";
 const STAGE_PREFIX: &str = ".termoth-package.stage.";
@@ -74,22 +82,21 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     let version = workspace_version(&root)?;
     check_metadata_versions(&root, &version)?;
 
+    print_source_state(&root);
+
     let triple = default_host_target()?;
     let target_dir = std::path::absolute(
         non_empty_env("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from),
     )?;
     let out_dir = normalize_out_dir(&out_arg.unwrap_or_else(|| target_dir.join("package")))?;
     let build_dir = target_dir.join("package-build");
-    // Both directories are locked; nesting them would make this run wait on itself.
-    if out_dir.starts_with(&build_dir) {
-        return Err("--out must be outside the package build directory".into());
-    }
     let vt = cached_vt(&root, triple)?;
     let conpty = if cfg!(windows) {
         Some(cached_conpty()?)
     } else {
         None
     };
+    check_cargo_config(&root, &cargo_home(&root)?, triple)?;
     let package = Package {
         root,
         version,
@@ -99,10 +106,6 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
         conpty,
     };
 
-    // Held until the package is published, so a second run cannot rebuild under our feet.
-    let _build_lock = prepare_build_dir(&package)?;
-    build_binaries(&package)?;
-
     let name = format!(
         "termoth-{}-{}-{}",
         package.version,
@@ -111,15 +114,50 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
     let archive_name = format!("{name}.{extension}");
-    let archive = publish(&out_dir, &name, &archive_name, |work, archive| {
-        stage_and_archive(&package, &name, work, archive)
-    })?;
+
+    // Both locks are held until the package is published, so a second run cannot rebuild under
+    // our feet. The output is checked before anything in the build directory is deleted.
+    let _build_lock = lock_build_dir(&package.build_dir)?;
+    let output = Output::open(&out_dir, &package.build_dir, &name, &archive_name)?;
+    clean_build_dir(&package)?;
+    build_binaries(&package)?;
+
+    let archive =
+        output.publish(|work, archive| stage_and_archive(&package, &name, work, archive))?;
     println!("Packaged -> {}", archive.display());
     println!(
         "Checksums -> {}",
         archive.with_file_name(SUMS_FILE).display()
     );
     Ok(())
+}
+
+/// Says which source is being packaged. Informational: a dirty tree is not refused.
+fn print_source_state(root: &Path) {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "HEAD"]);
+    let state = git(&["status", "--porcelain"]).map(|changes| match changes.is_empty() {
+        true => "clean",
+        false => "dirty",
+    });
+    println!(
+        "Source: commit {} (tree {})",
+        commit.as_deref().unwrap_or("unknown"),
+        state.unwrap_or("unknown")
+    );
 }
 
 /// Strips trailing separators first: `symlink_metadata("link/")` would follow the link.
@@ -171,7 +209,13 @@ fn cached_vt(
         .ok_or_else(|| format!("target '{triple}' is not defined in artifacts.toml"))?;
     // Linux has no pinned archive yet, so `termoth-vt-sys` resolves the static library itself.
     if spec.sha256.is_empty() {
-        return Ok(None);
+        if triple.contains("-linux-") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "artifacts.toml pins no digest for '{triple}'; only Linux may build without one"
+        )
+        .into());
     }
     refuse_overrides(VT_OVERRIDES)?;
     validate_sha256_lowercase(&spec.sha256)?;
@@ -210,8 +254,8 @@ fn extract_cached(
     extract_and_verify_archive(&copy, kind, dst, policy)
 }
 
-fn lock_dir(dir: &Path) -> Result<File, Box<dyn Error>> {
-    let path = dir.join(LOCK_FILE);
+fn lock_dir(dir: &Path, name: &str) -> Result<File, Box<dyn Error>> {
+    let path = dir.join(name);
     refuse_symlink_path(&path, "package lock file")?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -222,13 +266,11 @@ fn lock_dir(dir: &Path) -> Result<File, Box<dyn Error>> {
     Ok(file)
 }
 
-/// Locks the dedicated build directory and empties its compiled output, so that nothing built
-/// earlier (or by another checkout sharing the target directory) can be shipped.
-fn prepare_build_dir(package: &Package) -> Result<File, Box<dyn Error>> {
-    let dir = &package.build_dir;
+/// Creates or reuses the dedicated build directory and locks it.
+fn lock_build_dir(dir: &Path) -> Result<File, Box<dyn Error>> {
     refuse_symlink_path(dir, "package build directory")?;
     if dir.exists()
-        && !is_regular_file_not_symlink(&dir.join(LOCK_FILE))
+        && !is_regular_file_not_symlink(&dir.join(BUILD_LOCK_FILE))
         && fs::read_dir(dir)?.next().is_some()
     {
         return Err(format!(
@@ -238,7 +280,13 @@ fn prepare_build_dir(package: &Package) -> Result<File, Box<dyn Error>> {
         .into());
     }
     fs::create_dir_all(dir)?;
-    let lock = lock_dir(dir)?;
+    lock_dir(dir, BUILD_LOCK_FILE)
+}
+
+/// Empties the compiled output, so that nothing built earlier (or by another checkout sharing the
+/// target directory) can be shipped.
+fn clean_build_dir(package: &Package) -> Result<(), Box<dyn Error>> {
+    let dir = &package.build_dir;
     for stale in [package.triple, "release", "vt-cache"] {
         remove_path_cleanly(&dir.join(stale))?;
     }
@@ -247,90 +295,6 @@ fn prepare_build_dir(package: &Package) -> Result<File, Box<dyn Error>> {
         let cache = dir.join("vt-cache").join(version);
         fs::create_dir_all(&cache)?;
         fs::copy(&archive.path, cache.join(&spec.filename))?;
-    }
-    Ok(lock)
-}
-
-/// Local directories that must not appear in shipped files, paired with their replacement.
-/// Sorted shortest first because `rustc` applies the last matching remap.
-fn path_remaps(package: &Package) -> Result<Vec<(String, &'static str)>, Box<dyn Error>> {
-    let home = non_empty_env("HOME")
-        .or_else(|| non_empty_env("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or("HOME/USERPROFILE is unset; cannot check binaries for local paths")?;
-    let cargo_home = non_empty_env("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
-    let mut remaps = Vec::new();
-    for (dir, replacement) in [
-        (home, "/user-home"),
-        (cargo_home, "/cargo"),
-        (package.root.clone(), "/termoth"),
-        (package.build_dir.clone(), "/build"),
-    ] {
-        // Both spellings: a symlinked checkout or target directory is seen either way.
-        let mut spellings = vec![std::path::absolute(&dir)?];
-        if let Ok(real) = fs::canonicalize(&dir) {
-            spellings.push(real);
-        }
-        for spelling in spellings {
-            let text = spelling
-                .to_str()
-                .ok_or("local build path is not valid UTF-8")?;
-            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-            let text = text.trim_end_matches(['/', '\\']);
-            if text.len() > 1 {
-                remaps.push((text.to_owned(), replacement));
-            }
-        }
-    }
-    remaps.sort_by_key(|(from, _)| from.len());
-    remaps.dedup_by(|a, b| a.0 == b.0);
-    Ok(remaps)
-}
-
-fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
-    let remaps = path_remaps(package)?;
-    let mut rustflags: Vec<String> = remaps
-        .iter()
-        .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
-        .collect();
-    if package.triple.ends_with("-msvc") {
-        rustflags.push("-Ctarget-feature=+crt-static".to_owned());
-        // Records the PDB file name only, not the build directory.
-        rustflags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_owned());
-    }
-
-    let mut cargo = Command::new(non_empty_env("CARGO").unwrap_or_else(|| "cargo".to_owned()));
-    cargo
-        .current_dir(&package.root)
-        .args(["build", "--release", "--locked", "--offline"])
-        .args(["--target", package.triple, "--target-dir"])
-        .arg(&package.build_dir)
-        .env("CARGO_ENCODED_RUSTFLAGS", rustflags.join("\x1f"))
-        .env_remove("TAR_OPTIONS");
-    for name in CRATES {
-        cargo.args(["-p", name]);
-    }
-    if package.vt.is_some() {
-        cargo.env("TERMOTH_VT_CACHE_DIR", package.build_dir.join("vt-cache"));
-    }
-    if !package.triple.ends_with("-msvc") {
-        // `__FILE__` in C code built by `cc`; the flags are shell-quoted so spaces survive.
-        let cflags = remaps
-            .iter()
-            .map(|(from, to)| {
-                let flag = format!("-ffile-prefix-map={from}={to}");
-                format!("'{}'", flag.replace('\'', r"'\''"))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        cargo
-            .env("CC_SHELL_ESCAPED_FLAGS", "1")
-            .env("CFLAGS", &cflags)
-            .env("CXXFLAGS", &cflags);
-    }
-    let status = cargo.status()?;
-    if !status.success() {
-        return Err(format!("release build failed with {status}").into());
     }
     Ok(())
 }
@@ -680,63 +644,6 @@ fn collect_entries(
     Ok(())
 }
 
-/// Fails if any file below `tree` contains one of `prefixes`. Errors name files, never values.
-fn scan_for_prefixes(tree: &Path, prefixes: &[String]) -> Result<(), Box<dyn Error>> {
-    // Windows paths are case-insensitive and may be spelled with either separator.
-    let fold = |bytes: &mut Vec<u8>| {
-        if cfg!(windows) {
-            bytes.make_ascii_lowercase();
-            for byte in bytes.iter_mut().filter(|byte| **byte == b'\\') {
-                *byte = b'/';
-            }
-        }
-    };
-    let mut needles = Vec::new();
-    let mut first_bytes = [false; 256];
-    for prefix in prefixes {
-        let mut needle = prefix.clone().into_bytes();
-        fold(&mut needle);
-        let Some(&first) = needle.first() else {
-            continue;
-        };
-        first_bytes[usize::from(first)] = true;
-        needles.push(needle);
-    }
-
-    let mut entries = Vec::new();
-    collect_entries(tree, "", &mut entries)?;
-    entries.sort();
-    let mut dirty = Vec::new();
-    for relative in entries {
-        let path = tree.join(&relative);
-        if is_real_dir_not_symlink(&path) {
-            continue;
-        }
-        if !is_regular_file_not_symlink(&path) {
-            return Err(format!("unexpected non-regular file in package: {relative}").into());
-        }
-        let mut bytes = fs::read(&path)?;
-        fold(&mut bytes);
-        let found = bytes.iter().enumerate().any(|(at, byte)| {
-            first_bytes[usize::from(*byte)]
-                && needles
-                    .iter()
-                    .any(|needle| bytes.get(at..).is_some_and(|rest| rest.starts_with(needle)))
-        });
-        if found {
-            dirty.push(relative);
-        }
-    }
-    if !dirty.is_empty() {
-        return Err(format!(
-            "refusing to package: local build paths found in {}",
-            dirty.join(", ")
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// Archives `tree` with an explicit sorted entry list and neutral ownership, so the order is
 /// stable and the builder's account name is not recorded.
 fn write_archive(work: &Path, tree: &Path, archive: &Path) -> Result<(), Box<dyn Error>> {
@@ -749,7 +656,7 @@ fn write_archive(work: &Path, tree: &Path, archive: &Path) -> Result<(), Box<dyn
     let tar = system_tar_exe();
     let mut command = tar_command(&tar);
     // Keeps macOS `tar` from adding `._*` AppleDouble entries.
-    command.env("COPYFILE_DISABLE", "1");
+    command.env("COPYFILE_DISABLE", "1").env_remove("GZIP");
     if cfg!(target_os = "linux") {
         command.args([
             "--owner=0",
@@ -826,98 +733,177 @@ fn remove_package_dir(dir: &Path, archive_name: &str) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Called with the output lock held, so every stage folder belongs to a run that has ended.
-fn remove_stale_stages(out_dir: &Path) -> Result<(), Box<dyn Error>> {
-    for entry in fs::read_dir(out_dir)? {
-        let path = entry?.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+#[cfg(unix)]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Identity, not spelling: macOS file systems usually ignore case.
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Windows canonical paths carry the on-disk case.
+#[cfg(not(unix))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+/// Whether `path`, which need not exist yet, resolves to `dir` or to somewhere inside it.
+fn is_within(path: &Path, dir: &Path) -> Result<bool, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let dir = fs::canonicalize(dir)?;
+    let Some(existing) = path.ancestors().find(|ancestor| ancestor.exists()) else {
+        return Ok(false);
+    };
+    let existing = fs::canonicalize(existing)?;
+    Ok(existing
+        .ancestors()
+        .any(|ancestor| same_dir(ancestor, &dir)))
+}
+
+/// A locked output directory and the package folder that will be swapped into it.
+#[derive(Debug)]
+struct Output {
+    dir: PathBuf,
+    build_dir: PathBuf,
+    name: String,
+    archive_name: String,
+    _lock: File,
+}
+
+impl Output {
+    /// Locks `dir`, restores what an interrupted run left aside and refuses, before any build, an
+    /// output that could not be published.
+    fn open(
+        dir: &Path,
+        build_dir: &Path,
+        name: &str,
+        archive_name: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        check_output_dir(dir, build_dir)?;
+        fs::create_dir_all(dir)?;
+        let output = Self {
+            dir: dir.to_path_buf(),
+            build_dir: build_dir.to_path_buf(),
+            name: name.to_owned(),
+            archive_name: archive_name.to_owned(),
+            _lock: lock_dir(dir, LOCK_FILE)?,
         };
-        if !has_marker(&path) {
-            continue;
-        }
-        if file_name.starts_with(STAGE_PREFIX) {
-            remove_path_cleanly(&path)?;
-        } else if let Some((name, _)) = file_name
-            .strip_prefix(OLD_PREFIX)
-            .and_then(|rest| rest.rsplit_once('.'))
-        {
-            // A run that stopped between the two renames left the only good copy here.
-            let target = out_dir.join(name);
-            if fs::symlink_metadata(&target).is_err() {
-                fs::rename(&path, &target)?;
-            } else {
-                let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-                remove_package_dir(&path, &format!("{name}.{extension}"));
-            }
+        output.remove_stale_stages()?;
+        output.check()?;
+        Ok(output)
+    }
+
+    fn target(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
+
+    fn check(&self) -> Result<(), Box<dyn Error>> {
+        check_output_dir(&self.dir, &self.build_dir)?;
+        let target = self.target();
+        match fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+            Ok(_) => ensure_replaceable(&target, &self.archive_name),
         }
     }
-    Ok(())
-}
 
-/// Lets `fill` write the archive inside a private stage folder, then swaps
-/// `<out_dir>/<name>/` (archive, `SHA256SUMS`, marker) into place as one unit.
-fn publish(
-    out_dir: &Path,
-    name: &str,
-    archive_name: &str,
-    fill: impl FnOnce(&Path, &Path) -> Result<(), Box<dyn Error>>,
-) -> Result<PathBuf, Box<dyn Error>> {
-    refuse_symlink_path(out_dir, "package output directory")?;
-    fs::create_dir_all(out_dir)?;
-    let _lock = lock_dir(out_dir)?;
-    remove_stale_stages(out_dir)?;
+    /// The output lock is held, so every stage folder belongs to a run that has ended.
+    fn remove_stale_stages(&self) -> Result<(), Box<dyn Error>> {
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !has_marker(&path) {
+                continue;
+            }
+            if file_name.starts_with(STAGE_PREFIX) {
+                remove_path_cleanly(&path)?;
+            } else if let Some((name, _)) = file_name
+                .strip_prefix(OLD_PREFIX)
+                .and_then(|rest| rest.rsplit_once('.'))
+            {
+                // A run that stopped between the two renames left the only good copy here.
+                let target = self.dir.join(name);
+                if fs::symlink_metadata(&target).is_err() {
+                    fs::rename(&path, &target)?;
+                } else {
+                    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+                    remove_package_dir(&path, &format!("{name}.{extension}"));
+                }
+            }
+        }
+        Ok(())
+    }
 
-    let stage = create_unique_sibling_dir(out_dir, "termoth-package", "stage")?;
-    let result = write_marker(&stage).and_then(|()| {
-        let archive = stage.join(archive_name);
-        fill(&stage, &archive)?;
+    /// Lets `fill` write the archive inside a private stage folder, then swaps
+    /// `<dir>/<name>/` (archive, `SHA256SUMS`, marker) into place as one unit.
+    fn publish(
+        &self,
+        fill: impl FnOnce(&Path, &Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let archive_name = &self.archive_name;
+        let stage = create_unique_sibling_dir(&self.dir, "termoth-package", "stage")?;
+        let result = write_marker(&stage).and_then(|()| {
+            let archive = stage.join(archive_name);
+            fill(&stage, &archive)?;
 
-        let payload = stage.join("payload");
-        make_dir(&payload)?;
-        write_marker(&payload)?;
-        let packaged = payload.join(archive_name);
-        fs::rename(&archive, &packaged)?;
-        set_unix_mode(&packaged, 0o644)?;
-        let sums = payload.join(SUMS_FILE);
-        fs::write(
-            &sums,
-            format!("{}  {archive_name}\n", sha256_file(&packaged)?),
-        )?;
-        set_unix_mode(&sums, 0o644)?;
-        swap_into_place(out_dir, name, archive_name, &payload)
-    });
-    let _ = remove_path_cleanly(&stage);
-    result.map(|()| out_dir.join(name).join(archive_name))
-}
+            let payload = stage.join("payload");
+            make_dir(&payload)?;
+            write_marker(&payload)?;
+            let packaged = payload.join(archive_name);
+            fs::rename(&archive, &packaged)?;
+            set_unix_mode(&packaged, 0o644)?;
+            let sums = payload.join(SUMS_FILE);
+            fs::write(
+                &sums,
+                format!("{}  {archive_name}\n", sha256_file(&packaged)?),
+            )?;
+            set_unix_mode(&sums, 0o644)?;
+            self.swap_into_place(&payload)
+        });
+        let _ = remove_path_cleanly(&stage);
+        result.map(|()| self.target().join(archive_name))
+    }
 
-fn swap_into_place(
-    out_dir: &Path,
-    name: &str,
-    archive_name: &str,
-    payload: &Path,
-) -> Result<(), Box<dyn Error>> {
-    let target = out_dir.join(name);
-    match fs::symlink_metadata(&target) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    fn swap_into_place(&self, payload: &Path) -> Result<(), Box<dyn Error>> {
+        // Checked again: the build took long enough for the output to have changed.
+        self.check()?;
+        let target = self.target();
+        if fs::symlink_metadata(&target).is_err() {
             fs::rename(payload, &target)?;
             return Ok(());
         }
-        Err(err) => return Err(err.into()),
-        Ok(_) => ensure_replaceable(&target, archive_name)?,
+        let old = self.dir.join(format!(
+            "{OLD_PREFIX}{}.{}",
+            self.name,
+            unpredictable_suffix()
+        ));
+        fs::rename(&target, &old)?;
+        if let Err(err) = fs::rename(payload, &target) {
+            fs::rename(&old, &target).map_err(|rollback| {
+                format!(
+                    "publish failed ({err}) and restoring failed ({rollback}); previous package is in {}",
+                    old.display()
+                )
+            })?;
+            return Err(err.into());
+        }
+        remove_package_dir(&old, &self.archive_name);
+        Ok(())
     }
-    let old = out_dir.join(format!("{OLD_PREFIX}{name}.{}", unpredictable_suffix()));
-    fs::rename(&target, &old)?;
-    if let Err(err) = fs::rename(payload, &target) {
-        fs::rename(&old, &target).map_err(|rollback| {
-            format!(
-                "publish failed ({err}) and restoring failed ({rollback}); previous package is in {}",
-                old.display()
-            )
-        })?;
-        return Err(err.into());
+}
+
+fn check_output_dir(dir: &Path, build_dir: &Path) -> Result<(), Box<dyn Error>> {
+    refuse_symlink_path(dir, "package output directory")?;
+    if is_within(dir, build_dir)? {
+        return Err("--out must be outside the package build directory".into());
     }
-    remove_package_dir(&old, archive_name);
     Ok(())
 }
 
@@ -934,6 +920,10 @@ mod tests {
         Ok(dir)
     }
 
+    fn open(out: &Path) -> Result<Output, Box<dyn Error>> {
+        Output::open(out, &out.join("no-build-dir"), "pkg", "pkg.tar.gz")
+    }
+
     #[test]
     fn package_refuses_version_mismatch() -> Result<(), Box<dyn Error>> {
         let Err(err) = check_metadata_versions(&workspace_root()?, "999.0.0") else {
@@ -946,8 +936,11 @@ mod tests {
     #[test]
     fn path_scan_refuses_planted_prefix_without_echoing_it() -> Result<(), Box<dyn Error>> {
         let tree = temp_dir("scan")?;
-        let prefixes = ["/planted-prefix/secret".to_owned()];
-        fs::write(tree.join("clean"), b"/planted-prefix/other")?;
+        let prefixes = ["/planted-prefix/secret".to_owned(), "/root".to_owned()];
+        fs::write(
+            tree.join("clean"),
+            b"/planted-prefix/other /org/a11y/atspi/accessible/root /rootfs",
+        )?;
         scan_for_prefixes(&tree, &prefixes)?;
 
         fs::write(
@@ -966,12 +959,10 @@ mod tests {
     #[test]
     fn failed_publish_keeps_previous_package_and_leaves_nothing() -> Result<(), Box<dyn Error>> {
         let out = temp_dir("publish")?;
-        let archive = publish(&out, "pkg", "pkg.tar.gz", |_, archive| {
-            Ok(fs::write(archive, b"good")?)
-        })?;
+        let archive = open(&out)?.publish(|_, archive| Ok(fs::write(archive, b"good")?))?;
         let sums = fs::read(archive.with_file_name(SUMS_FILE))?;
 
-        let failed = publish(&out, "pkg", "pkg.tar.gz", |work, archive| {
+        let failed = open(&out)?.publish(|work, archive| {
             fs::create_dir(work.join("tree"))?;
             fs::write(archive, b"half-written")?;
             Err("failure after staging".into())
@@ -985,6 +976,38 @@ mod tests {
             .collect::<Result<_, _>>()?;
         left.sort();
         assert_eq!(left, [LOCK_FILE, "pkg"]);
+        remove_path_cleanly(&out)
+    }
+
+    #[test]
+    fn interrupted_swap_is_recovered_when_the_output_is_opened() -> Result<(), Box<dyn Error>> {
+        let out = temp_dir("recover")?;
+        let aside = out.join(format!("{OLD_PREFIX}pkg.1"));
+        fs::create_dir(&aside)?;
+        write_marker(&aside)?;
+        fs::write(aside.join("pkg.tar.gz"), b"good")?;
+
+        let _output = open(&out)?;
+        assert_eq!(fs::read(out.join("pkg").join("pkg.tar.gz"))?, b"good");
+        assert!(!aside.exists());
+        remove_path_cleanly(&out)
+    }
+
+    #[test]
+    fn foreign_content_is_never_overwritten() -> Result<(), Box<dyn Error>> {
+        let out = temp_dir("foreign")?;
+        let output = open(&out)?;
+        let foreign = out.join("pkg").join("notes.txt");
+        fs::create_dir(out.join("pkg"))?;
+        fs::write(&foreign, b"mine")?;
+
+        // Appearing during the build: refused at the swap.
+        let swapped = output.publish(|_, archive| Ok(fs::write(archive, b"new")?));
+        assert!(swapped.is_err());
+        drop(output);
+        // Already there: refused before any build.
+        assert!(open(&out).is_err());
+        assert_eq!(fs::read(&foreign)?, b"mine");
         remove_path_cleanly(&out)
     }
 }
