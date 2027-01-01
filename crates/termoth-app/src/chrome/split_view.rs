@@ -3,9 +3,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, BoxShadow, Context, Empty, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Div, Empty, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::CursorState;
@@ -64,7 +64,7 @@ struct SplitDragPayload {
 
 /// Invisible drag ghost view so divider resizing updates the live split layout directly without
 /// floating a visual copy under the pointer.
-struct EmptyDragGhost;
+pub(crate) struct EmptyDragGhost;
 
 impl Render for EmptyDragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -635,69 +635,69 @@ fn build_divider_overlay(
     path: &[SplitBranch],
     path_key: &str,
 ) -> AnyElement {
-    let visual_px = theme.geometry.split_divider_visual;
-    let hitbox_px = theme.geometry.split_divider_hitbox;
-    let half_hitbox = px(f32::from(hitbox_px) * 0.5);
-    let overhang = px((f32::from(hitbox_px) - f32::from(visual_px)) * 0.5);
-    let hover_group = SharedString::from(format!("split-divider-group-{}-{path_key}", tab_id.0));
     let drag_payload = SplitDragPayload {
         tab_id,
         path: path.to_vec(),
         axis,
     };
-    let accent = theme.colors.asa;
-
-    match axis {
-        SplitAxis::Horizontal => div()
-            .id(SharedString::from(format!(
-                "split-hitbox-{}-{path_key}",
-                tab_id.0
-            )))
-            .group(hover_group.clone())
-            .absolute()
+    let id = SharedString::from(format!("split-hitbox-{}-{path_key}", tab_id.0));
+    let handle = divider_handle(theme, id, axis, false);
+    let handle = match axis {
+        SplitAxis::Horizontal => handle
             .top(px(0.0))
             .bottom(px(0.0))
-            .left(relative(clamped_ratio))
+            .left(relative(clamped_ratio)),
+        SplitAxis::Vertical => handle
+            .left(px(0.0))
+            .right(px(0.0))
+            .top(relative(clamped_ratio)),
+    };
+    handle
+        .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
+        .into_any_element()
+}
+
+/// The drag handle of a divider: a transparent hit area centered on the position the caller sets,
+/// with the accent line shown on hover and while `dragged`. [`SplitAxis::Horizontal`] separates
+/// left from right.
+pub(crate) fn divider_handle(
+    theme: &TermothTheme,
+    id: SharedString,
+    axis: SplitAxis,
+    dragged: bool,
+) -> Stateful<Div> {
+    let visual_px = theme.geometry.split_divider_visual;
+    let hitbox_px = theme.geometry.split_divider_hitbox;
+    let half_hitbox = px(f32::from(hitbox_px) * 0.5);
+    let overhang = px((f32::from(hitbox_px) - f32::from(visual_px)) * 0.5);
+    let accent = theme.colors.asa;
+    let line_color = if dragged {
+        accent
+    } else {
+        gpui::transparent_black()
+    };
+    let line = div()
+        .absolute()
+        .bg(line_color)
+        .group_hover(id.clone(), move |s| s.bg(accent));
+    let handle = div().id(id.clone()).group(id).absolute();
+
+    match axis {
+        SplitAxis::Horizontal => handle
             .ml(-half_hitbox)
             .w(hitbox_px)
             .cursor_col_resize()
-            .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
             .child(
-                div()
-                    .absolute()
-                    .top(px(0.0))
+                line.top(px(0.0))
                     .bottom(px(0.0))
                     .left(overhang)
-                    .w(visual_px)
-                    .bg(gpui::transparent_black())
-                    .group_hover(hover_group, move |s| s.bg(accent)),
-            )
-            .into_any_element(),
-        SplitAxis::Vertical => div()
-            .id(SharedString::from(format!(
-                "split-hitbox-{}-{path_key}",
-                tab_id.0
-            )))
-            .group(hover_group.clone())
-            .absolute()
-            .left(px(0.0))
-            .right(px(0.0))
-            .top(relative(clamped_ratio))
+                    .w(visual_px),
+            ),
+        SplitAxis::Vertical => handle
             .mt(-half_hitbox)
             .h(hitbox_px)
             .cursor_row_resize()
-            .on_drag(drag_payload, |_, _, _, cx| cx.new(|_| EmptyDragGhost))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .top(overhang)
-                    .h(visual_px)
-                    .bg(gpui::transparent_black())
-                    .group_hover(hover_group, move |s| s.bg(accent)),
-            )
-            .into_any_element(),
+            .child(line.left(px(0.0)).right(px(0.0)).top(overhang).h(visual_px)),
     }
 }
 

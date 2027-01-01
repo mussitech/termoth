@@ -59,10 +59,11 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | Region / Property | Value | Notes |
 | --- | --- | --- |
 | Window Command Header | `40px` height | Single-row header combining macOS fullscreen-aware traffic-light gutter, sidebar toggle (+ hidden-sidebar session breadcrumb), centered recessed Command/Search pill (`⌘K`), and minimalist right tool dock; session tabs live exclusively in the Sidebar. In the breadcrumb the tab title truncates before the workspace name |
-| Collapsible sidebar | `244px` width | Exclusive home for borderless workspace accordion sections (`30px` single-row header with fixed `× ⋮ +` actions) and `46px` session tab rows with `22px` circular badges and fixed-width actions |
+| Collapsible sidebar | `244px` default width, resizable | Exclusive home for borderless workspace accordion sections (`30px` single-row header with fixed `× ⋮ +` actions) and `46px` session tab rows with `22px` circular badges and fixed-width actions |
 | Status footer | `26px` height (`24–26px` band) | Active pane state, cwd/branch (hidden on compact `<= 760px` viewports), live CPU/RAM pill, `cols×rows`, consistent `·` separators, universal `tabular-nums` |
 | Split divider (visual) | `1px` | Rendered in `linha` (`#3a3d3e`) |
 | Split divider (hitbox) | `8px` | Transparent centered drag handle over the `1px` line |
+| Panel borders | sidebar `200–480px` (default `244px`), Agent View roster `220–560px` (default `268px`) | The right border of each drags with the split divider's handle and hover line; double-click restores the default. A narrow window limits the shown width so the sidebar leaves `390px` and the roster leaves `480px` to its right; the chosen width returns when the window grows |
 | OSC 133 command block rail | `2px` left rail | Flat vertical accent rail marking prompt/command/output blocks; no boxed cards |
 | Compact radius | `4px` | Keycaps, status badges, inline chips |
 | Control radius | `8px` | Buttons, tabs, inputs, pill dock controls |

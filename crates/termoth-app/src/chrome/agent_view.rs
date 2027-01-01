@@ -18,6 +18,7 @@ use crate::chrome::asks_hub::{
     render_ask_meta_badges, render_ask_summary_preview, render_cas_action_buttons,
     render_cas_inspect_box, render_feedback_banner,
 };
+use crate::chrome::panel_resize::{AGENT_ROSTER_WIDTH_PX, PanelBorder};
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
     UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, footer_font,
@@ -31,7 +32,7 @@ use crate::control_plane_state::is_ask_resolvable;
 pub const MAX_COMPOSER_DRAFT_BYTES: usize = 4096;
 
 /// Available content width threshold (in logical pixels) at or above which Agent View renders its
-/// two-column layout (`268px` roster + `flex_1` stream); below this threshold Agent View renders
+/// two-column layout (resizable roster, `268px` by default, + `flex_1` stream); below this threshold Agent View renders
 /// inline approvals, the sessions/peers roster, and the activity timeline inside a single unified
 /// vertical scroll container so narrow `640×420` windows never clip or stack competing scroll boxes.
 pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
@@ -39,7 +40,8 @@ pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
 const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
-const ROSTER_WIDE_WIDTH_PX: f32 = 268.0;
+/// Widest a peer's role tag gets in the default roster column.
+const PEER_TAG_MAX_WIDTH_PX: f32 = 88.0;
 
 /// Result of appending single-key typed input into the Agent View bottom composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,8 +803,12 @@ fn render_context_bar(
 fn render_roster_sections(
     theme: &TermothTheme,
     model: &AgentViewModel,
+    roster_width: f32,
     actions: &AgentViewActions,
 ) -> (Div, Div) {
+    // Half of the room gained goes to the role tag and the rest to the peer name.
+    let tag_max_width =
+        PEER_TAG_MAX_WIDTH_PX + ((roster_width - AGENT_ROSTER_WIDTH_PX) * 0.5).max(0.0);
     let (label_font, _, _) = ui_label_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
@@ -1159,7 +1165,7 @@ fn render_roster_sections(
             if let Some(agent) = peer.agent.as_ref().filter(|s| !s.trim().is_empty()) {
                 name_row = name_row.child(
                     div()
-                        .max_w(px(88.0))
+                        .max_w(px(tag_max_width))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .px(px(4.0))
@@ -1252,10 +1258,12 @@ fn render_roster_sections(
 fn render_wide_roster_column(
     theme: &TermothTheme,
     model: &AgentViewModel,
+    border: &PanelBorder,
     scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> Div {
-    let (sessions_section, peers_section) = render_roster_sections(theme, model, actions);
+    let (sessions_section, peers_section) =
+        render_roster_sections(theme, model, border.width, actions);
     let scroll_list = div()
         .id("agent-view-roster-scroll")
         .size_full()
@@ -1270,7 +1278,7 @@ fn render_wide_roster_column(
         .child(peers_section);
 
     div()
-        .w(px(ROSTER_WIDE_WIDTH_PX))
+        .w(px(border.width))
         .h_full()
         .min_h(px(0.0))
         .flex_shrink_0()
@@ -2259,7 +2267,7 @@ fn render_bottom_composer(
 }
 
 /// Renders the Page 2 **Agent View** surface inside the main workspace region (sharing Termoth's
-/// `40px` command header, `244px` collapsible sidebar, and `26px` status footer with zero
+/// `40px` command header, collapsible, resizable sidebar, and `26px` status footer with zero
 /// duplicate chrome).
 #[must_use]
 pub fn render_agent_view(
@@ -2268,6 +2276,7 @@ pub fn render_agent_view(
     content_size: Size<Pixels>,
     roster_scroll_handle: &ScrollHandle,
     stream_scroll_handle: &ScrollHandle,
+    roster_border: &PanelBorder,
     actions: &AgentViewActions,
 ) -> AnyElement {
     let content_w = f32::from(content_size.width);
@@ -2290,7 +2299,8 @@ pub fn render_agent_view(
     let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {
-        let roster_col = render_wide_roster_column(theme, model, roster_scroll_handle, actions);
+        let roster_col =
+            render_wide_roster_column(theme, model, roster_border, roster_scroll_handle, actions);
 
         let mut stream_inner = div()
             .id("agent-view-stream-scroll")
@@ -2321,7 +2331,8 @@ pub fn render_agent_view(
             .bg(theme.colors.noite)
             .child(stream_inner);
 
-        div()
+        let columns = div()
+            .relative()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
@@ -2331,8 +2342,11 @@ pub fn render_agent_view(
             .overflow_hidden()
             .child(roster_col)
             .child(stream_col)
+            .child(roster_border.handle(theme));
+        roster_border.track(columns)
     } else {
-        let (sessions_section, peers_section) = render_roster_sections(theme, model, actions);
+        let (sessions_section, peers_section) =
+            render_roster_sections(theme, model, content_w, actions);
 
         let mut stacked_scroll = div()
             .id("agent-view-stream-scroll")

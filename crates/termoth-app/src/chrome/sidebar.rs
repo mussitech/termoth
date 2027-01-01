@@ -75,7 +75,7 @@ pub struct SidebarTabItem {
     pub panes: Vec<SidebarPaneItem>,
 }
 
-/// Workspace accordion section rendered inside the `244px` collapsible sidebar.
+/// Workspace accordion section rendered inside the collapsible, resizable sidebar.
 #[derive(Debug, Clone)]
 pub struct SidebarProjectItem {
     pub id: ProjectId,
@@ -350,7 +350,7 @@ fn section_attention(project: &SidebarProjectItem) -> Option<CursorState> {
         .filter(|state| matches!(state, CursorState::Stuck | CursorState::NeedsYou))
 }
 
-/// Renders the collapsible `244px` Workspaces sidebar with borderless accordion sections, color
+/// Renders the collapsible resizable Workspaces sidebar with borderless accordion sections, color
 /// dot and rail identity, single-surface zero-CLS inline rename, quiet circular
 /// `SessionBadgeKind` tool/agent icons with cleanly inset status overlays, zero-CLS right
 /// shortcut/action slots, fluid live-reordering drag-and-drop with recessed ghost placeholder
@@ -370,6 +370,8 @@ pub fn render_sidebar(
     let (label_font, _, _) = ui_label_font(theme);
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
+    let workspace_preview_width = sidebar_section_width(theme);
+    let tab_preview_width = sidebar_tab_row_width(theme);
 
     let right_slot_width = if cfg!(target_os = "macos") {
         px(52.0)
@@ -547,7 +549,7 @@ pub fn render_sidebar(
             })
             .on_drag(ws_drag, move |drag, _, window, cx| {
                 on_start_drag_ws(project_id, window, cx);
-                cx.new(|_| DragPreviewView::workspace(drag))
+                cx.new(|_| DragPreviewView::workspace(drag, workspace_preview_width))
             })
             .on_drag_move::<DraggedWorkspace>(move |ev, window, cx| {
                 if !ev.bounds.contains(&ev.event.position) {
@@ -1134,7 +1136,7 @@ pub fn render_sidebar(
                 })
                 .on_drag(tab_drag, move |drag, _, window, cx| {
                     on_start_drag_tab(tab_id, window, cx);
-                    cx.new(|_| DragPreviewView::tab(drag))
+                    cx.new(|_| DragPreviewView::tab(drag, tab_preview_width))
                 });
             tab_row = sequenced_click(
                 tab_row,
