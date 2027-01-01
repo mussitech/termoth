@@ -1,4 +1,5 @@
 use crate::error::{VtError, check_result};
+use crate::prompt_marks::PromptMarks;
 use crate::types::{
     ClipboardEntry, ClipboardLocation, GridSizePx, ProgramStatusKind, ProgramStatusState,
     ProgressState, SemanticEventKind, SemanticKind, SemanticPromptKind, SemanticZone, VtEffect,
@@ -66,6 +67,7 @@ pub(crate) struct EffectSink {
     dropped_effects: u64,
     semantic_zones: Vec<SemanticZone>,
     semantic_zones_bytes: usize,
+    prompt_marks: PromptMarks,
     grid_size: GridSizePx,
     render_hold: bool,
     kitty_reset_pending: bool,
@@ -80,6 +82,7 @@ impl EffectSink {
             dropped_effects: 0,
             semantic_zones: Vec::new(),
             semantic_zones_bytes: 0,
+            prompt_marks: PromptMarks::default(),
             grid_size,
             render_hold: false,
             kitty_reset_pending: false,
@@ -332,6 +335,11 @@ impl OwnedEffectSink {
     pub(crate) fn semantic_zones(&self) -> &[SemanticZone] {
         // SAFETY: Shared `&self` guarantees no terminal mutation or callback is executing.
         unsafe { &(*self.raw).semantic_zones }
+    }
+
+    pub(crate) fn prompt_marks(&self) -> &PromptMarks {
+        // SAFETY: Shared `&self` guarantees no terminal mutation or callback is executing.
+        unsafe { &(*self.raw).prompt_marks }
     }
 
     pub(crate) fn clear_state_for_reset(&mut self) {
@@ -841,9 +849,20 @@ unsafe extern "C" fn on_semantic_prompt(
         let row = u32::try_from(scrollback_rows.saturating_add(usize::from(cursor_y)))
             .unwrap_or(u32::MAX);
 
+        let mut marks = PromptMarks::default();
+        // SAFETY: `userdata` points to `EffectSink`; the marks are taken out of it, so that the
+        // tracking calls run without borrowing it. `terminal` is live during its own callback.
+        unsafe {
+            with_sink_mut(userdata, |sink| {
+                marks = core::mem::take(&mut sink.prompt_marks)
+            });
+            marks.record(terminal, cursor_y, kind, prompt_kind, exit_code);
+        }
+
         // SAFETY: `userdata` points to `EffectSink`; no FFI calls occur inside closure.
         unsafe {
             with_sink_mut(userdata, |sink| {
+                sink.prompt_marks = marks;
                 sink.record_semantic_zone(
                     row,
                     kind,

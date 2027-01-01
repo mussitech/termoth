@@ -189,7 +189,9 @@ pub fn render_find_bar(
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
 
-    let query_box = render_query_box(theme, &state.query, "Find in terminal…", true).w(px(184.0));
+    let query_box = render_query_box(theme, &state.query, "Find in terminal…", true)
+        .w(px(184.0))
+        .min_w(px(0.0));
 
     let mut case_btn = div()
         .id("find-bar-toggle-case")
@@ -262,9 +264,7 @@ pub fn render_find_bar(
 
     let bar = div()
         .id("termoth-find-bar")
-        .absolute()
-        .top(top_inset)
-        .right(px(18.0))
+        .min_w(px(0.0))
         .h(px(38.0))
         .px(px(5.0))
         .flex()
@@ -287,7 +287,7 @@ pub fn render_find_bar(
         .child(icon_btn("find-bar-next", "↓", on_next))
         .child(icon_btn("find-bar-close", "×", on_close));
 
-    if theme.source.reduced_motion {
+    let bar = if theme.source.reduced_motion {
         bar.into_any_element()
     } else {
         bar.with_animation(
@@ -303,7 +303,17 @@ pub fn render_find_bar(
             },
         )
         .into_any_element()
-    }
+    };
+    // Held between both edges: in a narrow terminal only the query gives way.
+    div()
+        .absolute()
+        .top(top_inset)
+        .left(px(18.0))
+        .right(px(18.0))
+        .flex()
+        .justify_end()
+        .child(bar)
+        .into_any_element()
 }
 
 #[cfg(test)]

@@ -1004,6 +1004,15 @@ async fn dispatch_client_message(
                 Err(err) => DispatchOutcome::Reply(error_reply("resize_failed", &err)),
             }
         }
+        ClientMessage::ScrollPane { pane_id, to } => {
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.scroll(client_id, to) {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
+            }
+        }
         ClientMessage::ClosePane { pane_id, force } => {
             attached_panes.remove(&pane_id);
             let Some(handle) = state.begin_close_pane(pane_id) else {

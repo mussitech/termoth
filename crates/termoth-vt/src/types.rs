@@ -193,6 +193,25 @@ pub struct RenderColors {
     pub cursor: Option<RgbColor>,
 }
 
+/// Where the viewport sits in the history at the moment of a frame.
+///
+/// The first visible row is `total_rows - rows - offset_from_bottom`, counted from the oldest
+/// retained row, where `rows` is the frame's height.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScrollPosition {
+    /// Rows between the bottom of the viewport and the newest row; `0` follows the output.
+    pub offset_from_bottom: u32,
+    /// Retained history rows plus the visible ones.
+    pub total_rows: u32,
+}
+
+/// The exit code of the command typed at a prompt, by the prompt's first viewport row.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptExitCode {
+    pub row: u16,
+    pub code: i32,
+}
+
 /// Incremental render frame delta produced by [`crate::VtEngine::render_delta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderFrameDelta {
@@ -205,6 +224,14 @@ pub struct RenderFrameDelta {
     pub colors: RenderColors,
     pub dirty_rows: Vec<DirtyRow>,
     pub kitty: KittyDelta,
+    /// `None` from a daemon too old to scroll. Not part of this struct's encoding, which older
+    /// clients and daemons share: `termoth-daemon` carries it after the frame's bytes.
+    #[serde(skip)]
+    pub scroll: Option<ScrollPosition>,
+    /// Every known exit code of a visible prompt, not only the changed ones. A prompt missing here
+    /// has no known result. Travels like `scroll`.
+    #[serde(skip)]
+    pub exit_codes: Vec<PromptExitCode>,
 }
 
 /// Owned snapshot of one logical screen row (scrollback or active area).
