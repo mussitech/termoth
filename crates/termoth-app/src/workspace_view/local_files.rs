@@ -509,10 +509,13 @@ fn reads_as_text(head: &[u8], extension: &str) -> bool {
         !character.is_control() || matches!(character, '\t' | '\n' | '\r' | '\x0c' | '\x1b')
     });
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // A Windows program, an archive such as a JAR, and a script under another name.
+    // A Windows program, an archive such as a JAR, and a script under another name. `#![` opens a
+    // Rust attribute and names no interpreter.
     let other = text.starts_with("MZ")
         || text.starts_with("PK")
-        || (text.starts_with("#!") && !SHOWN_OFF_WINDOWS.contains(&extension));
+        || (text.starts_with("#!")
+            && !text.starts_with("#![")
+            && !SHOWN_OFF_WINDOWS.contains(&extension));
     // Blank lines and comments may come before the first group of a desktop entry.
     let desktop_entry = text
         .lines()
@@ -731,6 +734,7 @@ mod tests {
             (b"a\x01", "txt", false),
             (b"PK is text with no NUL", "txt", false),
             (b"#!/bin/sh\n", "txt", false),
+            (b"#![no_std]\n", "rs", true),
             (b"#!/usr/bin/env node\n", "js", true),
             (b"\xef\xbb\xbf\n# a\n\n[Desktop Entry]\n", "txt", false),
             (b"[KDE Desktop Entry]\n", "txt", false),
