@@ -67,7 +67,7 @@ jobs:
         id: zig-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}
+          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}/zig.tar.xz
           key: zig-archive-${{ env.ZIG_VERSION }}-x86_64-linux-${{ env.ZIG_LINUX_X64_SHA256 }}
 
       - name: Verify and unpack Zig
@@ -85,7 +85,6 @@ jobs:
           mkdir -p "$cache_dir"
           if [[ "$CACHE_HIT" != "true" || ! -f "$archive" ]]; then
             curl --proto '=https' --tlsv1.2 -fsSL "$ZIG_LINUX_X64_URL" -o "$tmp_dir/zig.tar.xz"
-            echo "${ZIG_LINUX_X64_SHA256}  $tmp_dir/zig.tar.xz" | sha256sum -c -
             mv "$tmp_dir/zig.tar.xz" "$archive"
           fi
           echo "${ZIG_LINUX_X64_SHA256}  $archive" | sha256sum -c -
@@ -97,7 +96,7 @@ jobs:
         if: runner.os == 'Linux' && steps.zig-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}
+          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}/zig.tar.xz
           key: zig-archive-${{ env.ZIG_VERSION }}-x86_64-linux-${{ env.ZIG_LINUX_X64_SHA256 }}
 
       - name: Install Rust toolchain
