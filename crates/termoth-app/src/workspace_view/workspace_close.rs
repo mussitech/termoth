@@ -241,13 +241,13 @@ impl WorkspaceView {
             let sample = read.await;
             // A closed window has nothing to close.
             let _ = this.update_in(cx, |view, window, cx| {
-                view.finish_workspace_check(&sample, window, cx);
+                view.watch_awaited_dialog(|view| view.finish_workspace_check(&sample, window, cx));
             });
         });
         let limit = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(SAMPLE_WAIT).await;
             let _ = this.update_in(cx, |view, window, cx| {
-                view.finish_workspace_check(&[], window, cx);
+                view.watch_awaited_dialog(|view| view.finish_workspace_check(&[], window, cx));
             });
         });
         self.workspace_close_check = Some(CloseCheck {
