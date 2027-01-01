@@ -88,13 +88,17 @@ fn configure_app_menus(cx: &mut App) {
         cx.on_action(|_: &About, cx| {
             // The menu dispatches from inside a window update, where the window cannot be taken.
             cx.defer(|cx| {
+                // Also when another app is in front or the window is minimised.
+                cx.activate(true);
                 let found = cx
                     .windows()
                     .into_iter()
                     .find_map(|window| window.downcast::<WorkspaceView>());
                 if let Some(window) = found
-                    && let Err(err) =
-                        window.update(cx, |view, window, cx| view.show_about(window, cx))
+                    && let Err(err) = window.update(cx, |view, window, cx| {
+                        window.activate_window();
+                        view.show_about(window, cx);
+                    })
                 {
                     tracing::warn!(error = %err, "could not open About");
                 }

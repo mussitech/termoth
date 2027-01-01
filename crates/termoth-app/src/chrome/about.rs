@@ -15,7 +15,7 @@ use crate::chrome::settings_sheet::{
     settings_value,
 };
 use crate::chrome::{copy_button, ui_body_font, ui_semibold_font};
-use crate::runtime::DaemonBuild;
+use crate::runtime::{DAEMON_VERSION_UNKNOWN, DaemonBuild};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Set by the build script; unset for a build outside a git checkout.
@@ -91,11 +91,7 @@ pub fn daemon_report(
     match build {
         DaemonBuild::Current if embedded => report(APP_VERSION, "Runs inside the app.", false),
         DaemonBuild::Current => report(APP_VERSION, "Same version number as the app.", false),
-        DaemonBuild::Unknown => report(
-            "unknown",
-            "No usable version reported: the daemon may differ from the app.",
-            true,
-        ),
+        DaemonBuild::Unknown => report("unknown", DAEMON_VERSION_UNKNOWN, true),
         DaemonBuild::Older(version) => report(
             plain_version(version),
             "Different versions: the daemon is older than the app.",
@@ -137,10 +133,18 @@ pub fn copy_details(daemon: &DaemonReport) -> String {
     )
 }
 
-/// `(project, license)` for each entry of the notices file, without the notes after the license.
-fn third_party(notices: &str) -> Vec<(String, &str)> {
+/// One entry of the notices file.
+struct Credit<'a> {
+    name: String,
+    /// Without the notes after it.
+    license: &'a str,
+    /// What the project carries under other licenses.
+    also: Option<&'a str>,
+}
+
+fn third_party(notices: &str) -> Vec<Credit<'_>> {
     let mut name = None;
-    let mut entries = Vec::new();
+    let mut entries: Vec<Credit<'_>> = Vec::new();
     for line in notices.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
             name = Some(heading.replace('`', ""));
@@ -148,7 +152,15 @@ fn third_party(notices: &str) -> Vec<(String, &str)> {
             && let Some(name) = name.take()
         {
             let license = license.split(" — ").next().unwrap_or(license);
-            entries.push((name, license));
+            entries.push(Credit {
+                name,
+                license,
+                also: None,
+            });
+        } else if let Some(also) = line.strip_prefix("- **Also includes:** ")
+            && let Some(entry) = entries.last_mut()
+        {
+            entry.also = Some(also);
         }
     }
     entries
@@ -240,23 +252,25 @@ pub(crate) fn render_about_tab(
 
     let mut credits = vec![
         settings_row(theme, "Made by", None).child(settings_value(theme, None, "MussiTech".into())),
-        settings_row(theme, "Termoth", None).child(settings_value(
+        settings_row(theme, "License", None).child(settings_value(
             theme,
             None,
             env!("CARGO_PKG_LICENSE").into(),
         )),
     ];
-    credits.extend(
-        third_party(THIRD_PARTY_NOTICES)
-            .into_iter()
-            .map(|(name, license)| {
-                settings_row(theme, name, None).child(settings_value(
-                    theme,
-                    None,
-                    SharedString::from(license.to_owned()),
-                ))
-            }),
-    );
+    credits.extend(third_party(THIRD_PARTY_NOTICES).into_iter().map(|credit| {
+        let also = credit.also.map(|also| {
+            (
+                SharedString::from(format!("Also includes {also}")),
+                theme.colors.apagado,
+            )
+        });
+        settings_row(theme, credit.name, also).child(settings_value(
+            theme,
+            None,
+            SharedString::from(credit.license.to_owned()),
+        ))
+    }));
 
     let links = LINKS
         .into_iter()
@@ -264,7 +278,7 @@ pub(crate) fn render_about_tab(
             let on_open = Rc::clone(&actions.on_open_link);
             let shown = url.trim_start_matches("https://");
             settings_row(theme, title, Some((shown.into(), theme.colors.apagado))).child(
-                row_button(theme, id, "Open")
+                row_button(theme, id, "Open", false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -278,6 +292,7 @@ pub(crate) fn render_about_tab(
 
     div()
         .id("settings-about-body")
+        .track_scroll(&model.scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -298,7 +313,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_details_drops_a_daemon_version_that_could_hold_a_path() {
+    fn about_drops_no_credit_and_copies_no_path() {
+        let headings = THIRD_PARTY_NOTICES
+            .lines()
+            .filter(|line| line.starts_with("## "))
+            .count();
+        assert_eq!(third_party(THIRD_PARTY_NOTICES).len(), headings);
+
         let build = DaemonBuild::Older("0.0.1-/srv/builder".to_owned());
         let details = copy_details(&daemon_report(
             &DaemonConnectionState::Connected,

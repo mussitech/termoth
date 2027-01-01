@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, div, ease_out_quint, px,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful,
+    StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
@@ -13,12 +13,13 @@ use crate::chrome::about::render_about_tab;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::peer_actions::ForgetAge;
+use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, ui_body_font,
-    ui_label_font,
+    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, text_tooltip,
+    ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
 use crate::runtime::DaemonBuild;
@@ -76,6 +77,8 @@ pub struct SettingsSheetModel {
     /// The saved age the list starts forgetting closed sessions at.
     pub forget_age: ForgetAge,
     pub hook_events: Vec<SettingsHookEventItem>,
+    /// Scroll position of the open tab.
+    pub scroll: ScrollHandle,
 }
 
 /// Interactive callbacks wired from the Settings & Tools sheet back into `WorkspaceView`.
@@ -280,7 +283,7 @@ pub fn render_settings_sheet(
     let body: AnyElement = match model.active_section {
         SettingsSection::General => render_general_tab(theme, model, actions),
         SettingsSection::Hooks => render_hooks_tab(theme, model, actions),
-        SettingsSection::Shortcuts => render_shortcuts_tab(theme),
+        SettingsSection::Shortcuts => render_shortcuts_tab(theme, &model.scroll),
         SettingsSection::About => render_about_tab(theme, model, actions),
     };
 
@@ -296,6 +299,27 @@ pub fn render_settings_sheet(
     } else {
         520.0
     };
+
+    let shown_hint = scroll_hint(&model.scroll);
+    let hint = shown_hint.map(|hint| {
+        let (text, color) = match hint {
+            ScrollHint::Below => ("More below, scroll to read", theme.colors.cursor),
+            ScrollHint::Above => ("More above", theme.colors.apagado),
+        };
+        let (cap_font, cap_size, cap_lh) = caption_font(theme);
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(theme.geometry.spacing_md)
+            .py(px(4.0))
+            .border_t_1()
+            .border_color(chrome_hairline(theme))
+            .font(cap_font)
+            .text_size(cap_size)
+            .line_height(cap_lh)
+            .text_color(color)
+            .child(text)
+    });
 
     let modal_card = div()
         .id("termoth-settings-sheet-card")
@@ -319,7 +343,9 @@ pub fn render_settings_sheet(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body);
+        .child(body)
+        .children(hint)
+        .child(watch_scroll_hint(&model.scroll, shown_hint));
 
     let modal_card: AnyElement = if theme.source.reduced_motion || !model.animate_enter {
         modal_card.into_any_element()
@@ -481,14 +507,30 @@ pub(crate) fn settings_value(theme: &TermothTheme, dot: Option<Hsla>, value: Sha
     )
 }
 
-/// A small button on the right of a row.
+/// A small button on the right of a row; `on` draws a toggle that is on. Every state is styled
+/// here: an element takes one hover style only, so a caller must not add its own.
 pub(crate) fn row_button(
     theme: &TermothTheme,
     id: &'static str,
     label: &'static str,
+    on: bool,
 ) -> Stateful<Div> {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let hover_bg = theme.colors.papel.alpha(0.10);
+    let (bg, border, fg, hover_bg) = if on {
+        (
+            theme.colors.dobra.alpha(0.80),
+            theme.colors.asa.alpha(0.65),
+            theme.colors.papel,
+            theme.colors.dobra,
+        )
+    } else {
+        (
+            theme.colors.grafite,
+            overlay_hairline(theme),
+            theme.colors.texto,
+            theme.colors.papel.alpha(0.10),
+        )
+    };
     let hover_fg = theme.colors.papel;
     div()
         .id(id)
@@ -499,13 +541,13 @@ pub(crate) fn row_button(
         .items_center()
         .justify_center()
         .rounded(px(6.0))
-        .bg(theme.colors.grafite)
+        .bg(bg)
         .border_1()
-        .border_color(overlay_hairline(theme))
+        .border_color(border)
         .font(cap_font)
         .text_size(cap_size)
         .line_height(cap_lh)
-        .text_color(theme.colors.texto)
+        .text_color(fg)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .child(label)
@@ -530,18 +572,19 @@ fn render_general_tab(
         "14px".to_owned()
     };
 
-    let shell = |active: &'static str| {
-        if daemon_ready {
-            (theme.colors.luz, SharedString::from(active))
-        } else {
-            (
-                theme.colors.apagado,
-                SharedString::from("Waiting for daemon"),
-            )
-        }
+    let (env_dot, env_label) = if daemon_ready {
+        (theme.colors.luz, SharedString::from("Active"))
+    } else {
+        (
+            theme.colors.apagado,
+            SharedString::from("Waiting for daemon"),
+        )
     };
-    let (shell_dot, shell_label) = shell("Active · OSC 133 + OSC 7");
-    let (agent_env_dot, agent_env_label) = shell("Active · nested session vars stripped");
+    let env_value = |id: &'static str, detail: &'static str| {
+        settings_value(theme, Some(env_dot), env_label.clone())
+            .id(id)
+            .tooltip(text_tooltip(theme, vec![detail.into()]))
+    };
 
     let status = settings_section(
         theme,
@@ -552,15 +595,13 @@ fn render_general_tab(
                 Some(daemon_dot),
                 daemon_text.into(),
             )),
-            settings_row(theme, "Shell Integration", None).child(settings_value(
-                theme,
-                Some(shell_dot),
-                shell_label,
+            settings_row(theme, "Shell Integration", None).child(env_value(
+                "settings-shell-integration",
+                "Follows prompts, commands and the current folder (OSC 133 and OSC 7)",
             )),
-            settings_row(theme, "Clean Agent Env", None).child(settings_value(
-                theme,
-                Some(agent_env_dot),
-                agent_env_label,
+            settings_row(theme, "Clean Agent Env", None).child(env_value(
+                "settings-agent-env",
+                "New shells do not inherit another agent session's variables",
             )),
             settings_row(theme, "Typography", None).child(settings_value(
                 theme,
@@ -575,17 +616,8 @@ fn render_general_tab(
         theme,
         "settings-toggle-reduced-motion",
         if model.reduced_motion { "On" } else { "Off" },
-    );
-    let motion_toggle = if model.reduced_motion {
-        let hover_bg = theme.colors.dobra;
-        motion_toggle
-            .bg(theme.colors.dobra.alpha(0.80))
-            .border_color(theme.colors.asa.alpha(0.65))
-            .text_color(theme.colors.papel)
-            .hover(move |s| s.bg(hover_bg))
-    } else {
-        motion_toggle
-    }
+        model.reduced_motion,
+    )
     .on_mouse_down(MouseButton::Left, |_, _, cx| {
         cx.stop_propagation();
     })
@@ -735,6 +767,7 @@ fn render_general_tab(
 
     div()
         .id("settings-general-body")
+        .track_scroll(&model.scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -1085,6 +1118,7 @@ fn render_hooks_tab(
 
     div()
         .id("settings-hooks-body")
+        .track_scroll(&model.scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -1099,7 +1133,7 @@ fn render_hooks_tab(
         .into_any_element()
 }
 
-fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
+fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyElement {
     let entries: [(&'static str, SharedString); 17] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
@@ -1144,6 +1178,7 @@ fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
 
     div()
         .id("settings-shortcuts-body")
+        .track_scroll(scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))

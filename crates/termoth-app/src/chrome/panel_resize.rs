@@ -337,11 +337,12 @@ mod tests {
         for bad in ["-300", "70000", "1e30", "300.5", "\"NaN\"", "null", "[]"] {
             let raw = format!(
                 "{{\"sidebar_width\":{bad},\"agent_roster_width\":{bad},\"forget_age\":{bad},\
-                 \"workspaces\":[{{\"name\":\"kept\",\"root_path\":\"/kept\"}}]}}"
+                 \"reduced_motion\":{bad},\"workspaces\":[{{\"name\":\"kept\",\"root_path\":\"/kept\"}}]}}"
             );
             let state: PersistedUiState = serde_json::from_str(&raw)?;
             assert_eq!(state.panels, PanelWidths::default(), "{bad}");
             assert_eq!(state.forget_age, Default::default(), "{bad}");
+            assert_eq!(state.reduced_motion, None, "{bad}");
             assert_eq!(state.workspaces.len(), 1, "{bad}");
         }
         Ok(())
