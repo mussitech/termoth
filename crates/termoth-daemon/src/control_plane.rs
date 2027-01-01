@@ -57,7 +57,7 @@ pub const MAX_BROKER_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 pub(crate) const MAX_CONTROL_PLANE_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_DECISION_ROOTS: usize = 64;
-/// A pane with this many scans still running starts none in a directory it moves to.
+/// A pane with this many scans still running starts no more.
 const MAX_LEFT_SCANS: usize = 4;
 /// Idle monitors kept for directories that were left, the most recently used first.
 const MAX_LEFT_MONITORS: usize = MAX_DECISION_ROOTS;
@@ -100,6 +100,8 @@ type DecisionTurn = (
     ScanView<Vec<PendingAskSummary>>,
     Option<Claim<Vec<PendingAskSummary>>>,
 );
+/// `Err` for a directory where no scan may start and none is running, with what it has to show.
+type Admitted = Result<DecisionTurn, DecisionResult>;
 
 /// What one request found when it started the scans.
 struct Started {
@@ -115,9 +117,7 @@ type PaneCwd = (PaneId, PathBuf);
 #[derive(Default)]
 struct Scanned {
     monitor: DecisionMonitor,
-    /// The panes that may start scans here: each has stayed since it was under the limit.
-    holders: Vec<PaneId>,
-    /// The panes charged with the latest scan: the holders when it started.
+    /// The panes charged with the latest scan.
     owners: Vec<PaneId>,
     /// The last request that had the directory among its roots.
     seen: u64,
@@ -219,9 +219,13 @@ impl DecisionScans {
         };
         let turns = self.admit(roots, panes);
         for (root_idx, (turn, result)) in turns.into_iter().zip(&mut started.results).enumerate() {
-            let Some((monitor, mut view, claim)) = turn else {
-                started.unread += 1;
-                continue;
+            let (monitor, mut view, claim) = match turn {
+                Ok(turn) => turn,
+                Err(old) => {
+                    *result = old;
+                    started.unread += 1;
+                    continue;
+                }
             };
             if let Some(claim) = claim {
                 let read = Arc::clone(&self.read);
@@ -248,14 +252,14 @@ impl DecisionScans {
         started
     }
 
-    /// The turn of each root, or `None` for one that has nothing to show and has to wait.
+    /// The turn of each root.
     ///
-    /// A pane may start scans in a directory if, when it was first seen there, fewer than
-    /// [`MAX_LEFT_SCANS`] running scans were charged to it, and from then on for as long as it
-    /// stays. A scan starts where such a pane is, in a workspace root or where no pane is;
-    /// elsewhere only a result that is still fresh is shown. Each scan is marked as running and
-    /// charged under the one lock, so concurrent requests cannot pass the limit together.
-    fn admit(&self, roots: &[PathBuf], panes: &[PaneCwd]) -> Vec<Option<DecisionTurn>> {
+    /// A scan starts in a workspace root, or where there is a pane with fewer than
+    /// [`MAX_LEFT_SCANS`] running scans charged to it, and is charged to those panes. Nothing
+    /// is added to a pane's count while it stays where it is, so a directory it was let into
+    /// goes on being scanned. Each scan is marked as running and charged under the one lock, so
+    /// concurrent requests cannot pass the limit together.
+    fn admit(&self, roots: &[PathBuf], panes: &[PaneCwd]) -> Vec<Admitted> {
         let mut book = self
             .book
             .lock()
@@ -263,10 +267,7 @@ impl DecisionScans {
         let Book { monitors, request } = &mut *book;
         *request += 1;
         let request = *request;
-        for (root, scanned) in monitors.iter_mut() {
-            scanned
-                .holders
-                .retain(|holder| panes.iter().any(|(p, cwd)| p == holder && cwd == root));
+        for scanned in monitors.values() {
             scanned.monitor.drop_stale(SCAN_STALE_AFTER);
         }
         for root in roots {
@@ -287,42 +288,41 @@ impl DecisionScans {
         roots
             .iter()
             .map(|root| {
-                let mut holders = monitors
-                    .get(root)
-                    .map(|scanned| scanned.holders.clone())
-                    .unwrap_or_default();
-                let mut has_pane = false;
-                for (pane, _) in panes.iter().filter(|(_, cwd)| cwd == root) {
-                    has_pane = true;
-                    let running = monitors.values().filter(|scanned| {
-                        scanned.owners.contains(pane) && scanned.monitor.is_overdue(Duration::ZERO)
-                    });
-                    if !holders.contains(pane) && running.count() < MAX_LEFT_SCANS {
-                        holders.push(*pane);
-                    }
-                }
-                let may_start =
-                    !holders.is_empty() || !has_pane || self.workspace_roots.contains(root);
+                let under_limit: Vec<PaneId> = panes
+                    .iter()
+                    .filter(|(_, cwd)| cwd == root)
+                    .map(|(pane, _)| *pane)
+                    .filter(|pane| {
+                        let running = monitors.values().filter(|scanned| {
+                            scanned.owners.contains(pane)
+                                && scanned.monitor.is_overdue(Duration::ZERO)
+                        });
+                        running.count() < MAX_LEFT_SCANS
+                    })
+                    .collect();
+                let may_start = !under_limit.is_empty() || self.workspace_roots.contains(root);
                 if !may_start && !monitors.contains_key(root) {
-                    return None;
+                    return Err(None);
                 }
                 let scanned = monitors.entry(root.clone()).or_default();
                 scanned.seen = request;
-                scanned.holders = holders;
                 let monitor = scanned.monitor.clone();
-                let (view, claim) = monitor.claim(
+                let (view, claim, running) = monitor.claim(
                     vec![root.clone()],
                     may_start,
                     Duration::ZERO,
                     SCAN_STALE_AFTER,
                 );
                 if claim.is_some() {
-                    scanned.owners.clone_from(&scanned.holders);
+                    scanned.owners = under_limit;
                 }
-                // Refused, with no recent result and no scan that could bring one.
-                let nothing_coming =
-                    matches!(view, ScanView::Pending(None)) && !monitor.is_overdue(Duration::ZERO);
-                (!nothing_coming).then_some((monitor, view, claim))
+                if !may_start && !running {
+                    return Err(match view {
+                        ScanView::Ready(old) => Some(old),
+                        _ => None,
+                    });
+                }
+                Ok((monitor, view, claim))
             })
             .collect()
     }
@@ -2778,7 +2778,8 @@ mod tests {
     #[tokio::test]
     async fn a_pane_walking_a_stalled_mount_holds_back_only_itself() -> Result<(), Box<dyn Error>> {
         let redactor = Arc::new(Redactor::new()?);
-        let (scans, stalled, release) = scans_with_a_mount();
+        let (mut scans, stalled, release) = scans_with_a_mount();
+        scans.workspace_roots.push(PathBuf::from("/data/me/ws"));
         // Read while the mount answers, so their monitors are kept.
         let visited: Vec<String> = (0..8).map(|dir| format!("/data/me/nas/{dir}")).collect();
         for cwd in &visited {
@@ -2817,6 +2818,8 @@ mod tests {
         // A third pane: the first two are at their limits.
         let both = ["/data/me/nas/new", "/data/me/nas/new", "/data/me/project"];
         wait_until_read(&scans, &redactor, &both, &["/data/me/project"]).await;
+        // A workspace root is read even when the only pane in it is at its limit.
+        wait_until_read(&scans, &redactor, &["/data/me/ws"], &["/data/me/ws"]).await;
 
         drop(release);
         Ok(())

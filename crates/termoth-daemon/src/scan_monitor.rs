@@ -177,7 +177,7 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
         stale_after: Duration,
         scan: impl FnOnce(&[PathBuf], Option<Arc<T>>) -> T + Send + 'static,
     ) -> ScanView<T> {
-        let (view, claim) = self.claim(roots, true, interval, stale_after);
+        let (view, claim, _) = self.claim(roots, true, interval, stale_after);
         match claim {
             Some(claim) => claim.start(thread_name, view, scan),
             None => view,
@@ -185,14 +185,15 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
     }
 
     /// [`Self::view`] up to the start of the thread: a due scan is marked as running, if
-    /// `may_start`, and handed to the caller to [`Claim::start`]. Starts no thread itself.
+    /// `may_start`, and handed to the caller to [`Claim::start`]. Starts no thread itself. The
+    /// flag says whether a scan is running, the claimed one included.
     pub(crate) fn claim(
         &self,
         roots: Vec<PathBuf>,
         may_start: bool,
         interval: Duration,
         stale_after: Duration,
-    ) -> (ScanView<T>, Option<Claim<T>>) {
+    ) -> (ScanView<T>, Option<Claim<T>>, bool) {
         let mut state = lock(&self.state);
         let recent = state
             .last
@@ -230,6 +231,7 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
                     done: run.done.clone(),
                 });
         }
+        let running = state.running.is_some();
         drop(state);
         let claim = sender.map(|sender| Claim {
             running: Running {
@@ -239,7 +241,7 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
             },
             roots,
         });
-        (view, claim)
+        (view, claim, running)
     }
 }
 
