@@ -21,6 +21,7 @@
 
 mod client;
 mod control_plane;
+mod lock_file;
 mod pane_actor;
 mod server;
 mod store_worker;
@@ -149,8 +150,18 @@ pub enum DaemonError {
         mode: u32,
         expected: u32,
     },
-    #[error("another termothd instance is already listening at `{0}`")]
+    #[error("another termothd instance already owns the IPC endpoint `{0}`")]
     AlreadyRunning(String),
+    #[error("another termothd instance already owns the database `{}`", .0.display())]
+    DatabaseInUse(PathBuf),
+    #[error("unsafe lock file `{}`: {reason}", .path.display())]
+    UnsafeLockFile { path: PathBuf, reason: &'static str },
+    #[error("failed to listen on IPC endpoint `{endpoint}`: {source}")]
+    ListenFailed {
+        endpoint: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid IPC endpoint `{endpoint}`: {reason}")]
     InvalidEndpoint {
         endpoint: String,

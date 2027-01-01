@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use termoth_redact::Redactor;
 
-pub use fs_security::default_db_path;
+pub use fs_security::{default_db_path, prepare_database_dir};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use models::{
     ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, CommandBlock, HookEventRecord,

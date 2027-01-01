@@ -443,7 +443,14 @@ pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
         DaemonError::Io(io_err) => format!("IPC I/O error ({:?})", io_err.kind()),
         DaemonError::Pty(_) => "PTY session error".to_owned(),
         DaemonError::AlreadyRunning(_) => {
-            "another termothd instance is already listening".to_owned()
+            "another termothd instance already owns the IPC endpoint".to_owned()
+        }
+        DaemonError::DatabaseInUse(_) => {
+            "another termothd instance already owns the database".to_owned()
+        }
+        DaemonError::UnsafeLockFile { reason, .. } => format!("unsafe lock file: {reason}"),
+        DaemonError::ListenFailed { source, .. } => {
+            format!("failed to listen on the IPC endpoint ({:?})", source.kind())
         }
         DaemonError::InvalidEndpoint { reason, .. } => format!("invalid IPC endpoint: {reason}"),
         DaemonError::Store(store_err) => match store_err {

@@ -49,6 +49,7 @@ pub const SIDEBAR_TOGGLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
 const MAX_RESIZE_HOLD: Duration = Duration::from_secs(2);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const OWNER_CONNECT_ATTEMPTS: usize = 100;
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
 const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1791,6 +1792,9 @@ fn safe_daemon_error_kind(err: &DaemonError) -> &'static str {
         DaemonError::UnsafeSocketPath { .. } => "unsafe_socket_path",
         DaemonError::InsecurePermissions { .. } => "insecure_permissions",
         DaemonError::AlreadyRunning(_) => "already_running",
+        DaemonError::DatabaseInUse(_) => "database_in_use",
+        DaemonError::UnsafeLockFile { .. } => "unsafe_lock_file",
+        DaemonError::ListenFailed { .. } => "listen_failed",
         DaemonError::InvalidEndpoint { .. } => "invalid_endpoint",
         DaemonError::Disconnected => "disconnected",
         DaemonError::Remote { .. } => "remote",
@@ -2515,12 +2519,23 @@ async fn connect_or_start_daemon(rt: &TokioHandle) -> Result<ConnectedDaemon, Da
             await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
             Err(last_err.unwrap_or(DaemonError::Disconnected))
         }
-        Err(DaemonError::AlreadyRunning(_)) => {
-            let client = DaemonClient::connect_default().await?;
-            Ok(ConnectedDaemon {
-                client,
-                embedded: None,
-            })
+        Err(owned @ DaemonError::AlreadyRunning(_)) => {
+            // The owner listens only once its store is open, so give it time to get there.
+            for _ in 0..OWNER_CONNECT_ATTEMPTS {
+                match DaemonClient::connect_default().await {
+                    Ok(client) => {
+                        return Ok(ConnectedDaemon {
+                            client,
+                            embedded: None,
+                        });
+                    }
+                    Err(err) if is_post_spawn_retryable_error(&err) => {
+                        tokio::time::sleep(SIBLING_CONNECT_RETRY_DELAY).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(owned)
         }
         Err(err) => Err(err),
     }
