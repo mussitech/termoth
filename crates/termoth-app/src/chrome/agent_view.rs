@@ -16,8 +16,8 @@ use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::asks_hub::{
     AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
-    is_ask_escalated, render_ask_meta_badges, render_ask_summary_preview,
-    render_cas_action_buttons, render_cas_inspect_box, render_feedback_banner,
+    is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
+    render_cas_action_buttons, render_feedback_banner,
 };
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
@@ -1804,7 +1804,7 @@ fn render_inline_approvals_strip(
             );
 
         if item.expanded {
-            content = content.child(render_cas_inspect_box(theme, item, "agent-view", 156.0));
+            content = content.child(render_ask_expanded(theme, item, "agent-view", 156.0));
         } else if !item.summary_detail.is_empty() {
             content = content.child(render_ask_summary_preview(theme, &item.summary_detail, 1));
         }
@@ -3017,6 +3017,7 @@ mod tests {
                 in_flight: false,
                 selected: false,
                 expanded: true,
+                exact: None,
                 question: None,
             }],
             feedback: Some(AsksHubFeedback {

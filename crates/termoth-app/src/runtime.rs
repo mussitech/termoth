@@ -35,6 +35,7 @@ use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate,
     ResolutionFeedbackKind,
 };
+use crate::exact_view::{ExactReply, ExactTarget};
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -405,6 +406,11 @@ pub enum DaemonUiEvent {
         event_seq: Option<u64>,
         connection_generation: u64,
     },
+    /// Answer to [`DaemonBridge::request_exact_command`].
+    ExactCommand {
+        target: ExactTarget,
+        reply: ExactReply,
+    },
     /// Non-fatal daemon RPC or decode error.
     Error {
         context: &'static str,
@@ -574,6 +580,11 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("HookEventsFailed")
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::ExactCommand { target, reply } => f
+                .debug_struct("ExactCommand")
+                .field("target", target)
+                .field("reply", reply)
                 .finish(),
             Self::ApprovalResolutionOutcome {
                 approval_id,
@@ -1924,6 +1935,39 @@ impl DaemonBridge {
     /// Pending Asks Hub, Hook Inspector, or Settings -> Hooks is open) and idle (`15s`, Terminal mode).
     pub fn set_control_plane_active(&self, active: bool) {
         self.control_plane_refresh.set_active(active);
+    }
+
+    /// Asks for the exact command of one open approval. Always answers with
+    /// [`DaemonUiEvent::ExactCommand`], unless the connection changed meanwhile.
+    pub fn request_exact_command(&self, target: ExactTarget) {
+        let event_tx = self.event_tx.clone();
+        let connection = self
+            .current_control_plane_connection()
+            .filter(|(_, generation, _)| *generation == target.connection_generation);
+        let state = Arc::clone(&self.state);
+        self.rt.spawn(async move {
+            let reply = match connection {
+                Some((client, generation, _)) => {
+                    let result =
+                        run_rpc(client.exact_command(target.approval_id, target.digest)).await;
+                    if !is_connection_generation_current(&state, generation) {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(command)) => ExactReply::Command(Box::new(command)),
+                        Ok(None) => ExactReply::Unavailable,
+                        Err(err) => {
+                            log_control_plane_rpc_error("exact_command", &err);
+                            ExactReply::Failed
+                        }
+                    }
+                }
+                None => ExactReply::Failed,
+            };
+            let _ = event_tx
+                .send(DaemonUiEvent::ExactCommand { target, reply })
+                .await;
+        });
     }
 
     /// Submits a CAS-verified `resolve_approval` RPC to `termothd` without blocking the UI thread.

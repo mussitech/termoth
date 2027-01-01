@@ -83,6 +83,15 @@ A row is one line: status dot, name, role tag, badge, status word and short age 
 
 Groups, never mixed: **Approvals**, then **Decisions**, then **Between agents**. A question between agents reads `X asks Y`, then its age and whether `Y` is open or closed, then up to three lines of the text, with no risk label. The shortcut line names only the keys that act on the selected item. Header buttons count what the person can act on; questions between agents are counted apart.
 
+### Exact command of an approval
+
+An expanded approval card (Pending Asks and Agent View) shows, above the redacted payload, a block of fixed height (`132px`) with the command as it will run. Inspecting an ask selects it; moving the selection closes it.
+
+- Status line, always in view: loading; `EXACT COMMAND` with a warning that it is not redacted; an incomplete command with the bytes and arguments missing (gold); not available (gold); request failed (`erro`). The redacted payload and its notices stay below.
+- Monospace, ligatures off, wrapped, scrolling inside the block. One row per field; an argument list is numbered, one argument a row, tinted so its spaces show.
+- A real line break ends in a dim `↵`. An empty argument reads `(empty)` in dim text. Control, invisible, bidirectional and right-to-left characters read `‹U+XXXX›` on an `erro` tint.
+- No tooltip, menu or copy reaches the text. The app holds it only while the card is open.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

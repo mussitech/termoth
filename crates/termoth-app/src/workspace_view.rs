@@ -97,6 +97,7 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     agent_question_parties, is_ask_resolvable,
 };
+use crate::exact_view::ExactViewState;
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
 };
@@ -383,6 +384,8 @@ pub struct WorkspaceView {
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
+    /// The unredacted command of the open approval card, held only while it is open.
+    exact_view: ExactViewState,
     expanded_timeline_events: BTreeSet<String>,
     agent_composer_focused: bool,
     /// Agent View peer list filter; only its query is used.
@@ -431,6 +434,7 @@ pub struct WorkspaceView {
     _focus_lost_sub: Subscription,
     _window_activation_sub: Subscription,
     _app_quit_sub: Subscription,
+    _exact_view_sub: Subscription,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
     _monitor_pump: Option<Task<()>>,
@@ -513,6 +517,9 @@ impl WorkspaceView {
             }
             cx.notify();
         });
+
+        // Runs on every change, drawn or not, so the exact command goes as soon as its card does.
+        let exact_view_sub = cx.observe_self(|this, _| this.sync_exact_command());
 
         // Quitting does not always drop the view, so the saver is finished here too.
         let app_quit_sub = cx.on_app_quit(|this, _| {
@@ -679,6 +686,7 @@ impl WorkspaceView {
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
+            exact_view: ExactViewState::default(),
             expanded_timeline_events: BTreeSet::new(),
             agent_composer_focused: false,
             agent_peer_filter: FindState::default(),
@@ -725,6 +733,7 @@ impl WorkspaceView {
             _focus_lost_sub: focus_lost_sub,
             _window_activation_sub: window_activation_sub,
             _app_quit_sub: app_quit_sub,
+            _exact_view_sub: exact_view_sub,
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
@@ -2015,6 +2024,16 @@ impl WorkspaceView {
             if !still_valid {
                 self.agent_view_expanded_ask_id = None;
             }
+        }
+    }
+
+    /// Requests the exact command of the card now open, and drops any other.
+    fn sync_exact_command(&mut self) {
+        let target = self
+            .control_plane
+            .exact_target(self.agent_view_expanded_ask_id.as_deref());
+        if let Some(target) = self.exact_view.sync(target) {
+            self.daemon.request_exact_command(target);
         }
     }
 
@@ -3579,6 +3598,10 @@ impl WorkspaceView {
                 } else {
                     self.sync_all_pane_attention(cx);
                 }
+            }
+            DaemonUiEvent::ExactCommand { target, reply } => {
+                self.exact_view.apply(target, reply);
+                cx.notify();
             }
             DaemonUiEvent::Error {
                 context,
@@ -5878,6 +5901,10 @@ impl WorkspaceView {
             in_flight,
             selected: selected_id == Some(ask.ask_id.as_str()),
             expanded,
+            exact: ask
+                .approval_id
+                .filter(|_| expanded && resolvable)
+                .and_then(|id| self.exact_view.content(id).cloned()),
             question,
         }
     }
@@ -6933,6 +6960,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_hook_pane_labels();
+        self.sync_exact_command();
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.live_drag.is_some() && !cx.has_active_drag() {

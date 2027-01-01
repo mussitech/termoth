@@ -12,6 +12,8 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
+use crate::exact_view::ExactTarget;
+
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
 pub type AskPriority = PendingAskPriority;
 
@@ -970,9 +972,39 @@ impl ControlPlaneState {
             self.asks_hub.expanded_ask_id = None;
             return;
         }
-        if self.pending_asks.iter().any(|ask| ask.ask_id == ask_id) {
+        // The approve key acts on the selection, so the inspected ask becomes the selected one.
+        if self.select_ask(ask_id) {
             self.asks_hub.expanded_ask_id = Some(ask_id.to_owned());
         }
+    }
+
+    /// An inspected card closes when the selection moves off it.
+    fn collapse_inspect_off_selection(&mut self) {
+        if self.asks_hub.expanded_ask_id != self.asks_hub.selected_ask_id {
+            self.asks_hub.expanded_ask_id = None;
+        }
+    }
+
+    /// The approval whose card is open on screen, whose exact command may be shown. The Pending
+    /// Asks Hub covers Agent View, so its card is the open one while it is up.
+    #[must_use]
+    pub fn exact_target(&self, agent_view_expanded: Option<&str>) -> Option<ExactTarget> {
+        let expanded = if self.asks_hub.open {
+            self.asks_hub.expanded_ask_id.as_deref()
+        } else if self.surface_mode == SurfaceMode::AgentView {
+            agent_view_expanded
+        } else {
+            None
+        }?;
+        let ask = self
+            .pending_asks
+            .iter()
+            .find(|ask| ask.ask_id == expanded && is_ask_resolvable(ask))?;
+        Some(ExactTarget {
+            approval_id: ask.approval_id?,
+            digest: ask.payload_sha256?,
+            connection_generation: self.active_connection_generation?,
+        })
     }
 
     /// Returns the currently selected [`PendingAskSummary`], if any.
@@ -994,6 +1026,7 @@ impl ControlPlaneState {
             self.asks_hub.selected_ask_id = Some(ask_id.to_owned());
             self.asks_hub.deny_reason_draft.clear();
         }
+        self.collapse_inspect_off_selection();
         true
     }
 
@@ -1017,6 +1050,7 @@ impl ControlPlaneState {
             self.asks_hub.selected_ask_id = Some(ask.ask_id.clone());
             self.asks_hub.deny_reason_draft.clear();
         }
+        self.collapse_inspect_off_selection();
     }
 
     /// Moves Pending Asks Hub selection to the previous ask (wrapping cleanly around the list).
@@ -1039,6 +1073,7 @@ impl ControlPlaneState {
             self.asks_hub.selected_ask_id = Some(ask.ask_id.clone());
             self.asks_hub.deny_reason_draft.clear();
         }
+        self.collapse_inspect_off_selection();
     }
 
     /// Opens the Pending Asks Hub.
