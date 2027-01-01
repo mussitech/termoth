@@ -6245,16 +6245,15 @@ impl WorkspaceView {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        // A dialog that awaits an answer closed the rest, so what is open now is newer.
-        let aimed = mods.control
-            || mods.alt
-            || mods.platform
-            || self.has_modal_or_inline_focus()
-            || self.agent_composer_target.is_some();
+        // A dialog that awaits an answer closed the rest, so what is open or focused now is
+        // newer.
+        let aimed = self.has_modal_or_inline_focus()
+            || self.agent_composer_focused
+            || self.agent_peer_filter_focused;
         // Aimed at a dialog that has just closed on its answer.
         if self
             .enter_repeat_guard
-            .late_for_answer(key, aimed, Instant::now())
+            .late_for_answer(key, mods, aimed, Instant::now())
         {
             self.enter_repeat_guard
                 .arm_pressed(key, Instant::now(), cx.compositor_name());

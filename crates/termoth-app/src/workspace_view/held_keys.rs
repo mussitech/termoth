@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use gpui::Modifiers;
+
 /// Longer than the usual delay before a held key repeats (X11 defaults to 660 ms).
 // shortcut: a longer custom delay gets through; read the system's setting if someone has one.
 const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
@@ -34,6 +36,15 @@ fn answer_key(key: &str) -> Option<&'static str> {
         "enter" => Some("enter"),
         "space" => Some("space"),
         _ => None,
+    }
+}
+
+/// The keys that move around a dialog on the way to the one that answers it.
+fn moves_in_dialog(key: &str, shift: bool) -> bool {
+    match key {
+        "tab" => true,
+        "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" => !shift,
+        _ => false,
     }
 }
 
@@ -81,11 +92,23 @@ impl EnterRepeatGuard {
     }
 
     /// Whether this press was meant for a dialog that closed on its answer a moment ago.
-    /// `aimed` says that it is a shortcut or for something opened since. A press that was not
-    /// meant for the dialog ends the wait for one.
-    pub(super) fn late_for_answer(&mut self, key: &str, aimed: bool, now: Instant) -> bool {
+    /// `aimed` says that it is for something opened since. With `Ctrl`, `Alt` or `Cmd` only
+    /// `Enter` is still the dialog's, as a dialog takes it with any of them. A press that was
+    /// not meant for the dialog ends the wait for one.
+    pub(super) fn late_for_answer(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        aimed: bool,
+        now: Instant,
+    ) -> bool {
+        let shortcut = mods.control || mods.alt || mods.platform;
+        let meant_for_dialog = match answer_key(key) {
+            Some(answer) => answer == "enter" || !shortcut,
+            None => !shortcut && moves_in_dialog(key, mods.shift),
+        };
         let late = !aimed
-            && answer_key(key).is_some()
+            && meant_for_dialog
             && self
                 .answered
                 .is_some_and(|answered| within_quiet_gap(answered, now));
@@ -233,15 +256,31 @@ mod tests {
         assert!(!guard.drops("escape", false, at(323_001)));
 
         // A press just after a dialog closed on its answer was meant for the dialog.
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            control: true,
+            ..plain
+        };
         guard.closed_on_answer(at(400_000));
-        assert!(guard.late_for_answer("enter", false, at(400_500)));
-        assert!(!guard.late_for_answer("enter", false, at(400_800)));
+        assert!(guard.late_for_answer("enter", plain, false, at(400_500)));
+        assert!(!guard.late_for_answer("enter", plain, false, at(400_800)));
+
+        // Moving to a button, or `Ctrl` with `Enter`, is still meant for the dialog.
+        for (key, mods) in [("tab", plain), ("down", plain), ("enter", ctrl)] {
+            guard.closed_on_answer(at(450_000));
+            assert!(guard.late_for_answer(key, mods, false, at(450_100)));
+            assert!(guard.late_for_answer("enter", plain, false, at(450_200)));
+        }
 
         // Typing, a shortcut or a key for something opened since ends that wait.
-        for (key, aimed) in [("a", false), ("enter", true)] {
+        for (key, mods, aimed) in [
+            ("a", plain, false),
+            ("space", ctrl, false),
+            ("enter", plain, true),
+        ] {
             guard.closed_on_answer(at(500_000));
-            assert!(!guard.late_for_answer(key, aimed, at(500_100)));
-            assert!(!guard.late_for_answer("space", false, at(500_200)));
+            assert!(!guard.late_for_answer(key, mods, aimed, at(500_100)));
+            assert!(!guard.late_for_answer("space", plain, false, at(500_200)));
         }
 
         // A click ends the guard of a key already let go, not of one still down.
