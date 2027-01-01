@@ -22,6 +22,33 @@ use crate::mthop_command::{LOOKUP_LIMIT, MthopRunner};
 use crate::mthop_forget::{is_forgettable_name, read_bus};
 use crate::pane_actor::normalize_local_cwd;
 
+/// The values move to positional parameters, which no child inherits, and the variables that
+/// brought them are unset: neither `mthop`, the agent nor the shell left after it sees them.
+macro_rules! posix_script {
+    ($what:expr) => {
+        concat!(
+            r#"set -- "$TERMOTH_RESUME_MTHOP" "$TERMOTH_RESUME_HOME" "$TERMOTH_RESUME_PATH" "$TERMOTH_RESUME_SESSION" "${TERMOTH_RESUME_ACCOUNT-}"; "#,
+            r#"unset TERMOTH_RESUME_MTHOP TERMOTH_RESUME_HOME TERMOTH_RESUME_PATH TERMOTH_RESUME_SESSION TERMOTH_RESUME_ACCOUNT; "#,
+            r#"set +m; trap : INT; MTHOP_HOME="$2" PATH="$3" "$1" resume "#,
+            $what,
+            r#"; exec "$0" -i -l"#
+        )
+    };
+}
+/// As `posix_script`, with local variables, which `fish` does not export.
+macro_rules! fish_script {
+    ($what:expr) => {
+        concat!(
+            r#"set -l mthop "$TERMOTH_RESUME_MTHOP"; set -l home "$TERMOTH_RESUME_HOME"; set -l search "$TERMOTH_RESUME_PATH"; "#,
+            r#"set -l session "$TERMOTH_RESUME_SESSION"; set -l account "$TERMOTH_RESUME_ACCOUNT"; "#,
+            r#"set -e TERMOTH_RESUME_MTHOP; set -e TERMOTH_RESUME_HOME; set -e TERMOTH_RESUME_PATH; "#,
+            r#"set -e TERMOTH_RESUME_SESSION; set -e TERMOTH_RESUME_ACCOUNT; "#,
+            r#"MTHOP_HOME="$home" PATH="$search" $mthop resume "#,
+            $what,
+            r#"; exec $argv[1] -i -l"#
+        )
+    };
+}
 /// Run by `/bin/sh`, which reads no profile: `$0` is the script for the user's shell, `$1` that
 /// shell, then the session, `mthop`, the bus folder and the `PATH` for `mthop`. The values go on
 /// as variables of our own, because `set --` in a `zsh` profile replaces the shell's arguments.
@@ -37,9 +64,15 @@ const HAND_OVER: &str = r#"TERMOTH_RESUME_SESSION=$2 TERMOTH_RESUME_MTHOP=$3 TER
 // shortcut: the shell left after the agent has no shell integration (no OSC 7/133), as staging it
 // needs arguments and variables set right before this `exec`; expose that from `termoth-pty` once
 // command blocks or the folder are wanted in a resumed pane.
-const POSIX_SCRIPT: &str = r#"set +m; trap : INT; MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" "$TERMOTH_RESUME_MTHOP" resume "$TERMOTH_RESUME_SESSION"; exec "$0" -i -l"#;
+const POSIX_SCRIPT: &str = posix_script!(r#""$4""#);
 /// `fish` gives what follows the script as `$argv`: the shell itself.
-const FISH_SCRIPT: &str = r#"MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" $TERMOTH_RESUME_MTHOP resume $TERMOTH_RESUME_SESSION; exec $argv[1] -i -l"#;
+const FISH_SCRIPT: &str = fish_script!("$session");
+/// On a chosen account, which only an `mthop` with `usage --json` has reported, so one that has
+/// the `--session=` form. Each quoted, so one argument whatever the value, in `fish` too.
+const POSIX_SCRIPT_ON: &str = posix_script!(r#""--session=$4" "--on=$5""#);
+const FISH_SCRIPT_ON: &str = fish_script!(r#""--session=$session" "--on=$account""#);
+/// Carries the account to the script, apart from the arguments, which are printed in `Debug`.
+const ACCOUNT_VAR: &str = "TERMOTH_RESUME_ACCOUNT";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Claim {
@@ -186,6 +219,8 @@ impl MthopResumer {
     pub(crate) async fn resume(
         &self,
         wanted: MthopResumeRequest,
+        // One the caller has checked, see `MthopQuotaReader::accepts`.
+        account: Option<String>,
         size: TerminalSize,
         folders: &CwdProbes,
         pane_lives: impl Fn(PaneId) -> bool,
@@ -249,6 +284,7 @@ impl MthopResumer {
             mthop,
             home,
             search_path,
+            account.is_some(),
         ) else {
             return failed("resume needs zsh, bash, fish or sh as your shell");
         };
@@ -257,7 +293,10 @@ impl MthopResumer {
             cwd: Some(folder),
             shell: Some("/bin/sh".to_owned()),
             args,
-            env: Vec::new(),
+            env: account
+                .into_iter()
+                .map(|account| (ACCOUNT_VAR.to_owned(), account))
+                .collect(),
             size,
         };
         let pane_id = match spawn(request).await {
@@ -295,9 +334,12 @@ fn launch_args(
     mthop: &str,
     home: &str,
     search_path: &str,
+    on_account: bool,
 ) -> Option<Vec<String>> {
     let script = match kind {
+        ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh if on_account => POSIX_SCRIPT_ON,
         ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh => POSIX_SCRIPT,
+        ShellKind::Fish if on_account => FISH_SCRIPT_ON,
         ShellKind::Fish => FISH_SCRIPT,
         _ => return None,
     };
@@ -425,6 +467,7 @@ mod tests {
             resumer
                 .resume(
                     wanted,
+                    None,
                     SIZE,
                     &folders,
                     |_| true,
@@ -476,8 +519,8 @@ mod tests {
         let opened = opened.lock().map_err(|_| "poisoned")?;
         assert_eq!(opened.len(), 1);
         for kind in [ShellKind::Zsh, ShellKind::Fish] {
-            let args =
-                launch_args(kind, "/bin/x", HOSTILE, "/m", "/h", "/p").ok_or("no arguments")?;
+            let args = launch_args(kind, "/bin/x", HOSTILE, "/m", "/h", "/p", true)
+                .ok_or("no arguments")?;
             assert_eq!(args.iter().filter(|arg| *arg == HOSTILE).count(), 1);
             assert!(
                 args.iter()
@@ -488,8 +531,38 @@ mod tests {
         let (home, mthop) = home.zip(mthop.to_str()).ok_or("unreadable folder")?;
         assert_eq!(
             opened.first().map(|request| request.args.as_slice()),
-            launch_args(ShellKind::Zsh, "/bin/zsh", "ok", mthop, home, home).as_deref()
+            launch_args(ShellKind::Zsh, "/bin/zsh", "ok", mthop, home, home, false).as_deref()
         );
+        // The scripts, run for real, give `mthop` each value as one argument, and leave none of
+        // the variables that carried them to it or to the shell after it.
+        let (pane_shell, echo) = (root.join("pane-shell"), root.join("echo-mthop"));
+        let left = r#"printf '{%s}' "$TERMOTH_RESUME_SESSION$TERMOTH_RESUME_ACCOUNT$TERMOTH_RESUME_MTHOP$TERMOTH_RESUME_HOME$TERMOTH_RESUME_PATH""#;
+        script(
+            &pane_shell,
+            &format!("[ \"$3\" = -c ] && exec /bin/sh -c \"$4\" \"$0\"\n{left}"),
+        )?;
+        script(&echo, &format!("printf '<%s>' \"$@\"\n{left}"))?;
+        let (pane_shell, echo) = pane_shell
+            .to_str()
+            .zip(echo.to_str())
+            .ok_or("unreadable folder")?;
+        for (account, given) in [
+            (
+                Some(HOSTILE),
+                format!("<resume><--session=ok><--on={HOSTILE}>"),
+            ),
+            (None, "<resume><ok>".to_owned()),
+        ] {
+            let on = account.is_some();
+            let args = launch_args(ShellKind::Sh, pane_shell, "ok", echo, home, home, on)
+                .ok_or("no arguments")?;
+            let ran = Command::new("/bin/sh")
+                .args(args)
+                .env_clear()
+                .envs(account.map(|account| (ACCOUNT_VAR, account)))
+                .output()?;
+            assert_eq!(String::from_utf8(ran.stdout)?, format!("{given}{{}}{{}}"));
+        }
         Ok(())
     }
 }

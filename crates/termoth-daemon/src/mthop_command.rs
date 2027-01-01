@@ -1,5 +1,5 @@
-//! Runs `mthop forget` and finds `mthop`. `mthop`'s own commands are the only way Termoth changes
-//! what is on the bus. The commands run here are a fixed list, and the program gets its arguments
+//! Runs `mthop forget` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
+//! Termoth changes what is on the bus. The commands run here are a fixed list, and the program gets its arguments
 //! directly, never through a shell string. `mthop resume` is not run here: it needs a terminal, so
 //! `mthop_resume` starts it in a new pane.
 
@@ -24,7 +24,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// For output still in the pipes after the program ended; something it left behind may hold them.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
-/// Kept of each output stream; the rest is read and dropped.
+/// Kept of each output stream, and one byte more to tell that there was more; the rest is read
+/// and dropped.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const PATH_MARKER: &str = "__TERMOTH_PATH__";
 /// Understood alike by zsh, bash, `sh` and fish; the markers set the value apart from whatever the
@@ -68,6 +69,13 @@ pub(crate) struct Output {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
+}
+
+impl Output {
+    /// Whether `stdout` was longer than what is kept, so what is there is not all of it.
+    pub(crate) fn stdout_cut(&self) -> bool {
+        self.stdout.len() > MAX_OUTPUT_BYTES
+    }
 }
 
 impl std::fmt::Debug for Output {
@@ -152,6 +160,26 @@ impl MthopRunner {
             command_limit,
             program: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_command_limit(mut self, limit: Duration) -> Self {
+        self.command_limit = Limit::After(limit);
+        self
+    }
+
+    /// Runs an `mthop` command that only reads. Outside any [`Turn`]: it can take long.
+    pub(crate) async fn read_only(
+        &self,
+        program: &Program,
+        args: &[&str],
+        mthop_home: &Path,
+    ) -> Result<Output, RunError> {
+        let mut command = self.command(&program.path, &program.work_dir);
+        command
+            .args(args)
+            .env("PATH", &program.search_path)
+            .env("MTHOP_HOME", mthop_home);
+        run_bounded(command, &self.command_limit).await
     }
 
     /// `None` when another command does not end within [`LOCK_WAIT`].
@@ -349,7 +377,7 @@ async fn run_bounded(mut command: Command, limit: &Limit) -> Result<Output, RunE
 async fn keep(mut from: impl AsyncRead + Unpin, into: &mut Vec<u8>) {
     let mut chunk = [0_u8; 4096];
     while let Ok(read @ 1..) = from.read(&mut chunk).await {
-        let room = MAX_OUTPUT_BYTES.saturating_sub(into.len());
+        let room = (MAX_OUTPUT_BYTES + 1).saturating_sub(into.len());
         into.extend_from_slice(chunk.get(..read.min(room)).unwrap_or_default());
     }
 }
