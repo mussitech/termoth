@@ -336,8 +336,10 @@ impl PaneHandle {
             pty_grace_period_ms: params.pty_grace_period_ms,
             last_activity: Instant::now(),
             compressed_since_activity: false,
+            may_be_scrolled: Arc::new(AtomicBool::new(false)),
         };
 
+        let may_be_scrolled = Arc::clone(&actor.may_be_scrolled);
         tokio::spawn(actor.run());
 
         Ok(Self {
@@ -346,7 +348,7 @@ impl PaneHandle {
             cmd_tx,
             input_tx,
             input_budget,
-            may_be_scrolled: Arc::new(AtomicBool::new(false)),
+            may_be_scrolled,
             done_rx,
         })
     }
@@ -751,6 +753,8 @@ struct PaneActor {
     pty_grace_period_ms: u64,
     last_activity: Instant,
     compressed_since_activity: bool,
+    /// Shared with the [`PaneHandle`].
+    may_be_scrolled: Arc<AtomicBool>,
 }
 
 /// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
@@ -1162,6 +1166,11 @@ impl PaneActor {
         if let Err(err) = moved {
             tracing::warn!(pane_id = %self.pane_id, error = %err, "VT scroll error");
             return;
+        }
+        // The primary screen's position is out of reach from the alternate screen, so input
+        // typed there must leave the next one still returning to the bottom.
+        if self.vt.alt_screen_active().unwrap_or(false) {
+            self.may_be_scrolled.store(true, Ordering::Release);
         }
         if before.is_ok_and(|before| self.vt.scroll_position().is_ok_and(|now| now == before)) {
             return;

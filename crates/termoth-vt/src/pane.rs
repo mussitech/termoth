@@ -185,6 +185,9 @@ pub trait VtEngine {
     /// Where the viewport sits in the history.
     fn scroll_position(&self) -> Result<ScrollPosition, VtError>;
 
+    /// Whether the alternate screen, which has no history, is the active one.
+    fn alt_screen_active(&self) -> Result<bool, VtError>;
+
     /// Synchronizes the render state via two-phase update, extracts dirty rows and Kitty graphics
     /// deltas, and explicitly marks the render state clean.
     fn render_delta(&mut self) -> Result<RenderFrameDelta, VtError>;
@@ -553,19 +556,7 @@ impl GhosttyPane {
         };
 
         let synchronized_output = self.query_mode(GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)?;
-        let mut active_screen: GhosttyTerminalScreen = 0;
-        // SAFETY: `active_screen` matches `GhosttyTerminalScreen`.
-        check_result(
-            unsafe {
-                ghostty_terminal_get(
-                    self.terminal.0,
-                    GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
-                    (&raw mut active_screen).cast::<c_void>(),
-                )
-            },
-            "terminal_get(ACTIVE_SCREEN)",
-        )?;
-
+        let active_screen_alt = self.alt_screen_active()?;
         let scroll = self.scroll_position()?;
 
         // Explicitly consume dirty flags after all dirty rows and images have been copied out.
@@ -600,7 +591,7 @@ impl GhosttyPane {
             rows,
             dirty,
             synchronized_output,
-            active_screen_alt: active_screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
+            active_screen_alt,
             cursor,
             colors,
             dirty_rows,
@@ -1056,6 +1047,20 @@ impl VtEngine for GhosttyPane {
             offset_from_bottom: u32::try_from(below).unwrap_or(u32::MAX),
             total_rows: u32::try_from(bar.total).unwrap_or(u32::MAX),
         })
+    }
+
+    fn alt_screen_active(&self) -> Result<bool, VtError> {
+        let mut active_screen: GhosttyTerminalScreen = 0;
+        // SAFETY: `active_screen` matches `GhosttyTerminalScreen`.
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.0,
+                GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&raw mut active_screen).cast::<c_void>(),
+            )
+        };
+        check_result(res, "terminal_get(ACTIVE_SCREEN)")?;
+        Ok(active_screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE)
     }
 
     fn render_delta(&mut self) -> Result<RenderFrameDelta, VtError> {
