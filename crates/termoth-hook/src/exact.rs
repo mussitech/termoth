@@ -5,8 +5,8 @@ use serde_json::{Map, Value};
 use termoth_protocol::{ExactCommand, ExactPart, ExactText};
 
 use crate::payload::{
-    ARG_KEYS, COMMAND_KEYS, INPUT_KEYS, RepeatedKeys, first_non_empty_str, is_blank,
-    is_command_line_key, is_shell_tool, names_command,
+    ARG_KEYS, COMMAND_KEYS, INPUT_KEYS, RepeatedKeys, STANDARD_SHELLS, first_non_empty_str,
+    fold_key, is_blank, is_command_line_key, is_shell_tool, names_command, names_program,
 };
 
 /// `None` when the command is not available as a whole: none is recognised, a command or argument
@@ -82,21 +82,30 @@ impl Found {
                 }
             } else if holder != Holder::Root || !INPUT_KEYS.contains(&key.as_str()) {
                 // The inputs of the root are read by the caller.
-                self.uncollected(key, value)?;
+                self.uncollected(holder, key, value)?;
             }
         }
         Some(())
     }
 
     /// A field that is not collected. `None` when it holds something that may run.
-    fn uncollected(&mut self, key: &str, value: &Value) -> Option<()> {
-        let args = ARG_KEYS.iter().any(|arg| arg.eq_ignore_ascii_case(key));
+    fn uncollected(&mut self, holder: Holder, key: &str, value: &Value) -> Option<()> {
+        let folded = fold_key(key);
+        let listed = |keys: &[&str]| keys.iter().any(|listed| fold_key(listed) == folded);
+        let args = listed(&ARG_KEYS);
         let input = INPUT_KEYS.contains(&key) || matches!(key, "toolCall" | "tool_call");
         let dropped = match value {
             // An object under these is a container: its own fields decide.
             Value::Object(_) if args || input => false,
             Value::String(_) | Value::Array(_) if input => true,
-            _ => args || names_command(key),
+            // A bare number or flag is a setting, such as a time limit.
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+            Value::String(shell) if key == "shell" && STANDARD_SHELLS.contains(&shell.as_str()) => {
+                false
+            }
+            // The hook's own field: "transcript" only ends like a script.
+            Value::String(_) if holder == Holder::Root && folded == "transcriptpath" => false,
+            _ => args || listed(&COMMAND_KEYS) || names_command(key) || names_program(key),
         };
         if dropped && !is_blank(value) {
             return None;
@@ -132,7 +141,7 @@ mod tests {
 
     #[test]
     fn a_command_is_given_only_when_nothing_that_may_run_is_left_out() {
-        let cases: [(&str, Option<&[&str]>); 12] = [
+        let cases: [(&str, Option<&[&str]>); 21] = [
             (
                 r#"{"tool_name":"Bash","tool_input":{"command":"ls","timeout":5}}"#,
                 Some(&["ls"]),
@@ -174,6 +183,42 @@ mod tests {
             (
                 r#"{"tool_name":"Bash","command":"ls","toolCall":"rm"}"#,
                 None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"script":"rm -rf ~"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","command":"ls","Script":"rm -rf ~"}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"toolCall":{"script":"rm -rf /"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"Script-Args":["rm"]}]}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"code":"rm"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","shell":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Bash","transcript_path":"/t","permission_mode":"default","tool_input":{"command":"ls","command_timeout":5,"dangerouslyDisableSandbox":false}}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"tool_name":"exec_command","tool_input":{"cmd":"ls","shell":"zsh","sandbox_permissions":"require_escalated"}}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"transcriptPath":"/t","toolCall":{"name":"run_command","args":{"CommandLine":"ls","SafeToAutoRun":false}}}"#,
+                Some(&["ls"]),
             ),
         ];
         for (payload, expected) in cases {

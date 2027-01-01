@@ -228,7 +228,7 @@ const GUARDED_KEY_PARTS: [&str; 16] = [
     "sudo",
 ];
 /// `shell` values that name a standard shell.
-const STANDARD_SHELLS: [&str; 21] = [
+pub(crate) const STANDARD_SHELLS: [&str; 21] = [
     "bash",
     "zsh",
     "sh",
@@ -1630,9 +1630,15 @@ fn names_runner(key: &str) -> bool {
     let folded = key.to_ascii_lowercase();
     ARG_KEYS.contains(&key)
         || names_command(key)
-        || ["shell", "sandbox", "permission"]
+        || ["sandbox", "permission"]
             .iter()
             .any(|part| folded.contains(part))
+        || names_program(key)
+}
+
+/// Whether a key names a shell, a program or code.
+pub(crate) fn names_program(key: &str) -> bool {
+    key.to_ascii_lowercase().contains("shell")
         || fold_key(key) == "entrypoint"
         || key_words(key).iter().any(|word| {
             matches!(
@@ -1920,7 +1926,7 @@ fn note_omissions(
 }
 
 /// A key without case, `_` or `-`.
-fn fold_key(key: &str) -> String {
+pub(crate) fn fold_key(key: &str) -> String {
     key.chars()
         .filter(|c| !matches!(c, '_' | '-'))
         .map(|c| c.to_ascii_lowercase())
