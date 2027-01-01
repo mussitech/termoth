@@ -177,10 +177,12 @@ fn main() -> ExitCode {
         let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(window, cx))
         });
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_| {
             if let Err(err) = open_task.await {
                 tracing::error!(error = %err, "failed to open Termoth desktop window");
-                cx.update(|cx| cx.quit());
+                // Quitting through the platform exits with success, and on macOS `run` never
+                // returns. No window means no view, so there is nothing to tear down.
+                std::process::exit(1);
             }
         })
         .detach();

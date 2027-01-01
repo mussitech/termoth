@@ -45,10 +45,11 @@ pub enum PaletteCommand {
     RefreshControlPlane,
     FindInTerminal,
     RestartShell,
+    RestartDaemon,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 24] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 25] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -73,6 +74,7 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 24] = [
     PaletteCommand::RefreshControlPlane,
     PaletteCommand::FindInTerminal,
     PaletteCommand::RestartShell,
+    PaletteCommand::RestartDaemon,
 ];
 
 impl PaletteCommand {
@@ -104,6 +106,7 @@ impl PaletteCommand {
             Self::RefreshControlPlane => "Refresh Control Plane",
             Self::FindInTerminal => "Find in Terminal",
             Self::RestartShell => "Restart Shell",
+            Self::RestartDaemon => "Restart Daemon…",
         }
     }
 
@@ -128,9 +131,10 @@ impl PaletteCommand {
             | Self::FocusUp
             | Self::FocusDown => "Panes",
             Self::ToggleSidebar | Self::ToggleSystemMonitor | Self::SettingsAndTools => "View",
-            Self::PendingAsksHub | Self::ToggleAgentView | Self::RefreshControlPlane => {
-                "Control Plane"
-            }
+            Self::PendingAsksHub
+            | Self::ToggleAgentView
+            | Self::RefreshControlPlane
+            | Self::RestartDaemon => "Control Plane",
             Self::FindInTerminal | Self::RestartShell => "Terminal",
         }
     }
@@ -162,7 +166,8 @@ impl PaletteCommand {
             | Self::RenamePane
             | Self::TogglePinTab
             | Self::CycleWorkspaceColor
-            | Self::RefreshControlPlane => None,
+            | Self::RefreshControlPlane
+            | Self::RestartDaemon => None,
         }
     }
 }
@@ -178,6 +183,8 @@ pub struct PaletteState {
     pub query: String,
     pub selected_index: usize,
     pub scroll_handle: ScrollHandle,
+    /// Lists [`PaletteCommand::RestartDaemon`], only while the daemon version notice shows.
+    pub offer_daemon_restart: bool,
 }
 
 impl std::fmt::Debug for PaletteState {
@@ -251,7 +258,11 @@ impl PaletteState {
     /// Returns commands matching the current query (case-insensitive substring or ordered words).
     #[must_use]
     pub fn filtered_commands(&self) -> Vec<PaletteCommand> {
-        filter_commands(&self.query)
+        let mut commands = filter_commands(&self.query);
+        if !self.offer_daemon_restart {
+            commands.retain(|cmd| *cmd != PaletteCommand::RestartDaemon);
+        }
+        commands
     }
 
     /// Moves selection upward with wrap-around and keeps the selected item scrolled into view.

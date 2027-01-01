@@ -139,10 +139,14 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
     direct_pane_titles.insert(7, format!("pane {direct_secret}"));
     let raw_state = PersistedUiState {
         version: UI_STATE_SCHEMA_VERSION,
+        daemon_instance: None,
+        daemon_pid: None,
+        daemon_stamped: true,
         workspaces: vec![PersistedWorkspace {
             name: format!("Direct {direct_secret}"),
             root_path: format!("/workspace/{direct_secret}"),
             color: "moss".to_owned(),
+            active: false,
             collapsed: false,
             tabs: vec![PersistedTab {
                 custom_title: Some(format!("Tab {direct_secret}")),

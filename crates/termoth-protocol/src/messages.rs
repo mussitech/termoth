@@ -25,6 +25,13 @@ pub const SHA256_HEX_LEN: usize = 64;
 /// [`crate::MAX_FRAME_BYTES`] before payload allocation.
 pub const MAX_APPROVAL_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::DaemonInfo`].
+///
+/// An older daemon cannot decode that variant and drops the connection, so clients must check the
+/// minor version from [`ClientMessage::Ping`] before sending it.
+pub const DAEMON_INFO_MIN_MINOR: u16 = 4;
+
 /// Maximum number of [`PendingAskSummary`] entries returned in a single [`DaemonMessage::PendingAsksList`].
 ///
 /// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
@@ -619,6 +626,9 @@ pub enum ClientMessage {
     ListHookEvents {
         limit: Option<u32>,
     },
+    /// Query the daemon's build version and instance id. Send only when the daemon's `Pong` reports at least
+    /// [`DAEMON_INFO_MIN_MINOR`].
+    DaemonInfo,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -675,6 +685,7 @@ impl fmt::Debug for ClientMessage {
             Self::Ping => f.write_str("Ping"),
             Self::ListPanes => f.write_str("ListPanes"),
             Self::Shutdown => f.write_str("Shutdown"),
+            Self::DaemonInfo => f.write_str("DaemonInfo"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -749,6 +760,7 @@ impl ClientMessage {
             | Self::ListMthopPeers
             | Self::ListTimeline { .. }
             | Self::Shutdown
+            | Self::DaemonInfo
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -833,6 +845,13 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::ListHookEvents`].
     HookEventsList {
         events: Vec<HookEventSummary>,
+    },
+    /// Reply to [`ClientMessage::DaemonInfo`].
+    DaemonInfo {
+        version: String,
+        /// Random per daemon start. Tells whether saved pane ids still belong to this daemon;
+        /// never used for trust.
+        instance_id: u64,
     },
 }
 
@@ -949,6 +968,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("HookEventsList")
                 .field("events_len", &events.len())
                 .finish(),
+            Self::DaemonInfo { version, .. } => f
+                .debug_struct("DaemonInfo")
+                .field("version_len", &version.len())
+                .finish(),
         }
     }
 }
@@ -976,6 +999,7 @@ impl DaemonMessage {
             | Self::PendingAsksList { .. }
             | Self::MthopPeersList { .. }
             | Self::Ack
+            | Self::DaemonInfo { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

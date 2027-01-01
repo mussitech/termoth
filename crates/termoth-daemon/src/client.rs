@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ClientMessage, DaemonMessage, Envelope, HookEventNotice,
-    HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage, Envelope,
+    HookEventNotice, HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
+    encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -114,6 +115,26 @@ impl fmt::Debug for DaemonClient {
             .field("events_detached", &self.events.is_none())
             .finish_non_exhaustive()
     }
+}
+
+/// Longest version string accepted from a daemon.
+const MAX_VERSION_BYTES: usize = 64;
+
+/// What the connected daemon reports about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonIdentity {
+    /// `None` when not reported or not a plain version string.
+    pub version: Option<String>,
+    /// `None` for a daemon too old to report one.
+    pub instance_id: Option<u64>,
+}
+
+fn is_plain_version(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_VERSION_BYTES
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
 }
 
 impl Drop for DaemonClient {
@@ -323,6 +344,24 @@ impl DaemonClient {
                 proto_minor,
             } => Ok((proto_major, proto_minor)),
             other => Err(unexpected_reply("Pong", &other)),
+        }
+    }
+
+    /// Returns who the daemon says it is. A daemon too old to answer yields an empty identity.
+    pub async fn daemon_info(&self) -> Result<DaemonIdentity, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < DAEMON_INFO_MIN_MINOR {
+            return Ok(DaemonIdentity::default());
+        }
+        match self.request(ClientMessage::DaemonInfo).await? {
+            DaemonMessage::DaemonInfo {
+                version,
+                instance_id,
+            } => Ok(DaemonIdentity {
+                version: Some(version).filter(|raw| is_plain_version(raw)),
+                instance_id: Some(instance_id),
+            }),
+            other => Err(unexpected_reply("DaemonInfo", &other)),
         }
     }
 
@@ -641,7 +680,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PendingAsksList { .. }
         | DaemonMessage::MthopPeersList { .. }
         | DaemonMessage::TimelineList { .. }
-        | DaemonMessage::HookEventsList { .. } => None,
+        | DaemonMessage::HookEventsList { .. }
+        | DaemonMessage::DaemonInfo { .. } => None,
     }
 }
 
@@ -668,6 +708,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",
         DaemonMessage::TimelineList { .. } => "TimelineList",
         DaemonMessage::HookEventsList { .. } => "HookEventsList",
+        DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

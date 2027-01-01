@@ -48,7 +48,7 @@ use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
-pub use client::{DaemonClient, DaemonEventStream};
+pub use client::{DaemonClient, DaemonEventStream, DaemonIdentity};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
     sanitize_ipc_error_message,

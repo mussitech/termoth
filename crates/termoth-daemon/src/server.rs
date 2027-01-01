@@ -1,9 +1,12 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
@@ -47,6 +50,7 @@ struct DaemonState {
     pane_slots: Arc<Semaphore>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
+    instance_id: u64,
     next_client_id: AtomicU64,
     exited_tx: mpsc::UnboundedSender<PaneId>,
     shutdown_requested: AtomicBool,
@@ -231,6 +235,7 @@ impl DaemonServer {
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
+            instance_id: random_instance_id(),
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -407,6 +412,18 @@ impl DaemonServer {
         tracing::info!("termothd shutdown complete");
         Ok(())
     }
+}
+
+/// An id for this daemon start, from the standard library's randomly keyed hasher. Not a secret.
+fn random_instance_id() -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos()),
+    );
+    hasher.finish()
 }
 
 /// Aborts a spawned connection writer task if the owning connection handler is cancelled or times
@@ -644,6 +661,10 @@ async fn dispatch_client_message(
         ClientMessage::Ping => DispatchOutcome::Reply(DaemonMessage::Pong {
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
+        }),
+        ClientMessage::DaemonInfo => DispatchOutcome::Reply(DaemonMessage::DaemonInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            instance_id: state.instance_id,
         }),
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;

@@ -16,13 +16,14 @@ pub use frame::{
 };
 pub use messages::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DaemonMessage, HookEventNotice,
-    HookEventSummary, KeyEvent, KeyModifiers, MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS,
-    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
-    MAX_TIMELINE_EVENTS, MthopPeerStatus, MthopPeerSummary, PaneId, PanePidInfo, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    RenderDeltaPayload, SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
-    TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage,
+    HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, MAX_APPROVAL_TIMEOUT_MS,
+    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus, MthopPeerSummary, PaneId,
+    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
+    encode_sha256_hex,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -779,6 +780,27 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_info_is_additive_and_gated_by_minor_version() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Appended after the last existing variant, so no older discriminant moves.
+        assert_eq!(postcard::to_allocvec(&ClientMessage::DaemonInfo)?, [22]);
+        let reply = DaemonMessage::DaemonInfo {
+            version: "1.2.3".to_owned(),
+            instance_id: 7,
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?.first(), Some(&21));
+        assert_eq!(
+            postcard::from_bytes::<DaemonMessage>(&postcard::to_allocvec(&reply)?)?,
+            reply
+        );
+        // A discriminant past the last known one fails to decode, which is what an older daemon
+        // would do with `DaemonInfo`: hence the `DAEMON_INFO_MIN_MINOR` gate.
+        assert!(postcard::from_bytes::<ClientMessage>(&[23]).is_err());
+        const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         Ok(())
     }
 }

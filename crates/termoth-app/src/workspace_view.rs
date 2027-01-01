@@ -47,6 +47,9 @@ use crate::chrome::click_sequence::{ClickSequence, ClickTarget};
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
+use crate::chrome::daemon_restart::{
+    DaemonRestartActions, DaemonRestartDialog, render_daemon_restart,
+};
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -89,10 +92,12 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonUiEvent, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal,
+    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED,
+    SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    PersistedUiState, UiStateSaver, default_ui_state_path, load_ui_state_or_default,
+    LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
+    layout_for_connection, load_ui_state_or_default,
 };
 
 const DEFAULT_COLS: u16 = 80;
@@ -322,6 +327,12 @@ impl fmt::Debug for LiveDragState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonNotice {
+    text: String,
+    important: bool,
+}
+
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
 /// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
 /// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
@@ -333,6 +344,14 @@ pub struct WorkspaceView {
     daemon_state: DaemonConnectionState,
     daemon_embedded: bool,
     daemon_error: Option<String>,
+    daemon_build: DaemonBuild,
+    daemon_restart_dialog: Option<DaemonRestartDialog>,
+    /// Latest non-fatal daemon error; one slot, so repeats never pile up.
+    daemon_notice: Option<DaemonNotice>,
+    /// Daemon the pane ids in `workspace` and `persisted_ui` belong to.
+    layout_daemon: DaemonStamp,
+    /// A connection must not write the layout, so its automatic first terminal is not saved.
+    hold_spawn_save: bool,
     control_plane: ControlPlaneState,
     asks_hub_generation: u64,
     asks_hub_deny_reason_editing: Option<String>,
@@ -384,6 +403,7 @@ pub struct WorkspaceView {
     _focus_sub: Subscription,
     _focus_lost_sub: Subscription,
     _window_activation_sub: Subscription,
+    _app_quit_sub: Subscription,
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
     _monitor_pump: Option<Task<()>>,
@@ -463,6 +483,14 @@ impl WorkspaceView {
                 this.sync_focus(window, cx);
             }
             cx.notify();
+        });
+
+        // Quitting does not always drop the view, so the saver is finished here too.
+        let app_quit_sub = cx.on_app_quit(|this, _| {
+            if let Some(saver) = this.ui_state_saver.as_ref() {
+                saver.finish();
+            }
+            std::future::ready(())
         });
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
@@ -606,6 +634,11 @@ impl WorkspaceView {
             daemon_state: DaemonConnectionState::Connecting,
             daemon_embedded: false,
             daemon_error: None,
+            daemon_build: DaemonBuild::Current,
+            daemon_restart_dialog: None,
+            daemon_notice: None,
+            layout_daemon: persisted_ui.daemon_stamp(),
+            hold_spawn_save: false,
             control_plane: ControlPlaneState::default(),
             asks_hub_generation: 0,
             asks_hub_deny_reason_editing: None,
@@ -656,6 +689,7 @@ impl WorkspaceView {
             _focus_sub: focus_sub,
             _focus_lost_sub: focus_lost_sub,
             _window_activation_sub: window_activation_sub,
+            _app_quit_sub: app_quit_sub,
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
@@ -675,13 +709,24 @@ impl WorkspaceView {
         id
     }
 
+    fn layout_snapshot(&self) -> Option<PersistedUiState> {
+        let redactor = self.redactor.as_ref()?;
+        let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
+        snapshot.set_daemon_stamp(self.layout_daemon);
+        Some(snapshot)
+    }
+
     fn schedule_ui_state_save(&self) {
-        let (Some(saver), Some(redactor)) = (self.ui_state_saver.as_ref(), self.redactor.as_ref())
-        else {
+        let Some(saver) = self.ui_state_saver.as_ref() else {
             return;
         };
-        let snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
-        saver.schedule(snapshot);
+        // An empty layout still waiting for its panes must not replace the saved one.
+        if !self.persisted_hydrated && self.workspace.projects().is_empty() {
+            return;
+        }
+        if let Some(snapshot) = self.layout_snapshot() {
+            saver.schedule(snapshot);
+        }
     }
 
     fn sanitize(&self, raw: &str) -> String {
@@ -732,7 +777,24 @@ impl WorkspaceView {
         self.agent_composer_notice = None;
     }
 
+    /// Keeps a draft through a reconnect to the same daemon, on the terminal it was written for.
+    fn keep_agent_composer_draft(&mut self, live: &[PaneSummary]) {
+        self.blur_agent_composer();
+        let kept = !self.agent_composer_draft.is_empty()
+            && self.agent_composer_target.is_some_and(|target| {
+                live.iter().any(|pane| pane.pane_id == target)
+                    && self.workspace.select_pane(target).is_ok()
+            });
+        if !kept {
+            self.clear_agent_composer();
+        }
+    }
+
     fn reconcile_agent_composer_target(&mut self) {
+        // Nothing can be sent until a daemon answers, which decides what happens to the draft.
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            return;
+        }
         let current_resolved = self.resolve_agent_composer_target_pane();
         if self
             .agent_composer_target
@@ -857,6 +919,7 @@ impl WorkspaceView {
             || self.monitor_modal_open
             || self.control_plane.asks_hub.open
             || self.control_plane.settings_open
+            || self.daemon_restart_dialog.is_some()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -883,6 +946,7 @@ impl WorkspaceView {
     fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.palette.close();
+        self.daemon_restart_dialog = None;
         self.monitor_modal_open = false;
         self.inline_rename = None;
         self.blur_agent_composer();
@@ -1958,7 +2022,7 @@ impl WorkspaceView {
         }
         if !matches!(self.daemon_state, DaemonConnectionState::Connected) || self.redactor.is_none()
         {
-            self.clear_agent_composer();
+            self.blur_agent_composer();
             return true;
         }
         let current_resolved = self.resolve_agent_composer_target_pane();
@@ -2277,6 +2341,131 @@ impl WorkspaceView {
         self.daemon.reconnect();
     }
 
+    fn set_daemon_build(
+        &mut self,
+        build: DaemonBuild,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.daemon_build = build;
+        self.palette.offer_daemon_restart = self.daemon_build.offers_restart();
+        // A confirmation never carries over to another connection.
+        if self.daemon_restart_dialog.take().is_some() {
+            self.sync_focus(window, cx);
+        }
+    }
+
+    fn open_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daemon_build.offers_restart() {
+            return;
+        }
+        self.close_transient_overlays(cx);
+        self.daemon_restart_dialog = Some(DaemonRestartDialog::default());
+        self.sync_focus(window, cx);
+    }
+
+    fn cancel_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.daemon_restart_dialog = None;
+        self.sync_focus(window, cx);
+    }
+
+    /// Runs only from the confirmation dialog. The layout stays until another daemon answers.
+    fn confirm_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.daemon_restart_dialog.take().is_none() {
+            return;
+        }
+        if self.daemon_embedded || !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            self.sync_focus(window, cx);
+            return;
+        }
+        self.daemon_state = DaemonConnectionState::Reconnecting;
+        self.set_daemon_build(DaemonBuild::Current, window, cx);
+        self.daemon_notice = None;
+        self.cancel_asks_hub_deny_reason_editing();
+        self.asks_hub_action_guard_until = None;
+        self.truncated_ask_ids.clear();
+        self.agent_view_expanded_ask_id = None;
+        // The draft stays until another daemon answers: the shutdown may be refused.
+        self.blur_agent_composer();
+        self.expanded_timeline_events.clear();
+        self.control_plane.on_disconnected();
+        self.sync_all_pane_attention(cx);
+        self.reset_connection_tracking(cx);
+        self.daemon.restart_daemon();
+        self.sync_focus(window, cx);
+    }
+
+    /// Discards the tree so hydration rebuilds it from the newest saved layout: a window that
+    /// was away must not bring back an older one. Returns what is saved now, or the error that
+    /// left it unknown; the tree then comes from memory.
+    fn reload_layout(
+        &mut self,
+        daemon: DaemonStamp,
+        restarted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<LatestLayout, StatePersistError> {
+        let mine = if self.workspace.projects().is_empty() {
+            self.persisted_ui.clone()
+        } else {
+            self.close_transient_overlays(cx);
+            self.live_drag = None;
+            let mut mine = PersistedUiState::capture(&self.workspace, self.redactor.as_ref());
+            mine.set_daemon_stamp(self.layout_daemon);
+            mine
+        };
+        let saved = self.ui_state_saver.as_ref().map_or(
+            Ok(LatestLayout {
+                state: None,
+                superseded: false,
+            }),
+            UiStateSaver::latest,
+        );
+        let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
+        self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
+        self.persisted_hydrated = false;
+        for (_, removed) in std::mem::take(&mut self.panes) {
+            removed
+                .canvas
+                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        }
+        self.workspace = WorkspaceTree::new();
+        self.section_motion.clear();
+        self.hovered_sidebar_project = None;
+        self.hovered_sidebar_tab = None;
+        saved
+    }
+
+    /// Selects the workspace this window had active, matched by folder and preferably name.
+    fn reselect_workspace(&mut self, name: &str, root_path: &Path) -> bool {
+        let projects = self.workspace.projects();
+        let found = projects
+            .iter()
+            .find(|p| p.root_path == root_path && p.name == name)
+            .or_else(|| projects.iter().find(|p| p.root_path == root_path))
+            .map(|p| p.id);
+        found.is_some_and(|id| self.workspace.select_project(id).is_ok())
+    }
+
+    /// Moves off a workspace with no terminal when another one has some.
+    fn select_workspace_with_tabs(&mut self) {
+        if self
+            .workspace
+            .active_project()
+            .is_some_and(|p| !p.tabs.is_empty())
+        {
+            return;
+        }
+        let with_tabs = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| !p.tabs.is_empty());
+        if let Some(id) = with_tabs.map(|p| p.id) {
+            let _ = self.workspace.select_project(id);
+        }
+    }
+
     fn reset_connection_tracking(&mut self, cx: &mut Context<Self>) {
         self.last_reported_sizes.clear();
         let canvases: Vec<Entity<TerminalCanvas>> = self
@@ -2307,7 +2496,9 @@ impl WorkspaceView {
     ) {
         match event {
             TerminalCanvasEvent::Input(bytes) => {
-                if self.has_modal_or_inline_focus()
+                // Until `Connected` is handled, a canvas may hold another daemon's pane id.
+                if !matches!(self.daemon_state, DaemonConnectionState::Connected)
+                    || self.has_modal_or_inline_focus()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -2358,6 +2549,7 @@ impl WorkspaceView {
                     || self.control_plane.asks_hub.open
                     || self.control_plane.settings_open
                     || self.context_menu.is_some()
+                    || self.daemon_restart_dialog.is_some()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -2406,8 +2598,14 @@ impl WorkspaceView {
             DaemonUiEvent::Connected {
                 existing_panes,
                 embedded,
+                daemon_build,
+                daemon,
+                restarted,
                 connection_generation,
             } => {
+                if !self.daemon.accept_connection(connection_generation) {
+                    return;
+                }
                 tracing::info!(
                     existing_panes = existing_panes.len(),
                     embedded,
@@ -2417,16 +2615,76 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Connected;
                 self.daemon_embedded = embedded;
                 self.daemon_error = None;
+                self.set_daemon_build(daemon_build, window, cx);
+                self.daemon_notice = None;
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
                 self.agent_view_expanded_ask_id = None;
-                self.clear_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                let changed = !same_daemon(self.layout_daemon, daemon, restarted);
+                let none_live = existing_panes.is_empty();
+                // A tree with live terminals on the same daemon is kept as it is, and unsaved:
+                // another window may have written a newer layout since.
+                let rebuild = changed || none_live || !self.persisted_hydrated;
+                let previous = self
+                    .workspace
+                    .active_project()
+                    .map(|p| (p.name.clone(), p.root_path.clone()));
+                let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
+                // A failed read or a dropped layout is no reason to write: another window's file
+                // may be, or is, newer.
+                let (saved, hold_save) = match reloaded {
+                    Some(Ok(latest)) => (latest.state, latest.superseded),
+                    Some(Err(err)) => {
+                        tracing::warn!(
+                            kind = err.kind(),
+                            "could not read workspace-ui.json; keeping the layout in memory"
+                        );
+                        (None, true)
+                    }
+                    None => (None, false),
+                };
+                self.layout_daemon = daemon;
+                if changed {
+                    self.clear_agent_composer();
+                } else {
+                    self.keep_agent_composer_draft(&existing_panes);
+                }
                 self.sync_existing_panes(existing_panes, window, cx);
+                if rebuild {
+                    let reselected =
+                        previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
+                    if !reselected && !changed {
+                        self.select_workspace_with_tabs();
+                    }
+                    self.sync_focus(window, cx);
+                }
+                // No workspace at all: `sync_existing_panes` asked for the first terminal.
+                let mut auto_spawn = none_live && self.workspace.projects().is_empty();
+                if (changed || none_live)
+                    && let Some(project) = self.workspace.active_project()
+                    && project.tabs.is_empty()
+                {
+                    let project_id = project.id;
+                    self.action_new_tab_in_project(project_id, cx);
+                    auto_spawn = true;
+                }
+                self.hold_spawn_save = hold_save && auto_spawn;
+                let unsaved = self
+                    .ui_state_saver
+                    .as_ref()
+                    .is_some_and(UiStateSaver::has_unsaved);
+                if rebuild
+                    && !hold_save
+                    && !self.workspace.projects().is_empty()
+                    && (unsaved || self.layout_snapshot() != saved)
+                {
+                    self.schedule_ui_state_save();
+                }
                 self.daemon.list_pane_pids();
                 self.sync_control_plane_active();
             }
@@ -2443,11 +2701,13 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
+                self.set_daemon_build(DaemonBuild::Current, window, cx);
+                self.daemon_notice.take_if(|notice| !notice.important);
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
                 self.agent_view_expanded_ask_id = None;
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
@@ -2464,21 +2724,36 @@ impl WorkspaceView {
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
+                self.set_daemon_build(DaemonBuild::Current, window, cx);
+                self.daemon_notice.take_if(|notice| !notice.important);
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
                 self.agent_view_expanded_ask_id = None;
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
             }
-            DaemonUiEvent::PaneList { panes } => {
+            DaemonUiEvent::PaneList {
+                panes,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 self.sync_existing_panes(panes, window, cx);
                 self.daemon.list_pane_pids();
             }
-            DaemonUiEvent::PanePids { daemon_pid, panes } => {
+            DaemonUiEvent::PanePids {
+                daemon_pid,
+                panes,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 if let Some(monitor) = self.monitor.as_ref() {
                     monitor.update_pane_pids(daemon_pid, &panes);
                 }
@@ -2488,10 +2763,20 @@ impl WorkspaceView {
                 purpose,
                 initial_size,
                 initial_cwd,
+                connection_generation,
             } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
             }
-            DaemonUiEvent::PaneAttached(attached) => {
+            DaemonUiEvent::PaneAttached {
+                attached,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let pane_id = attached.pane_id;
                 if !self.workspace.contains_pane(pane_id) {
                     tracing::debug!(
@@ -2582,7 +2867,11 @@ impl WorkspaceView {
                 pane_id,
                 seq,
                 delta,
+                connection_generation,
             } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let canvas = {
                     let Some(entry) = self.panes.get_mut(&pane_id) else {
                         if !self.workspace.contains_pane(pane_id) {
@@ -2606,7 +2895,14 @@ impl WorkspaceView {
                     self.sync_find_summary_from_active_canvas(cx);
                 }
             }
-            DaemonUiEvent::KeyModeChanged { pane_id, key_mode } => {
+            DaemonUiEvent::KeyModeChanged {
+                pane_id,
+                key_mode,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 if let Some(canvas) = self.panes.get(&pane_id).map(|e| e.canvas.clone()) {
                     canvas.update(cx, |canvas, cx| {
                         if let Err(err) = canvas.sync_key_modes(key_mode, cx) {
@@ -2615,10 +2911,23 @@ impl WorkspaceView {
                     });
                 }
             }
-            DaemonUiEvent::PaneStatusUpdate(update) => {
+            DaemonUiEvent::PaneStatusUpdate {
+                update,
+                connection_generation,
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 self.apply_pane_status_update(update, cx);
             }
-            DaemonUiEvent::PaneClosed { pane_id, .. } => {
+            DaemonUiEvent::PaneClosed {
+                pane_id,
+                connection_generation,
+                ..
+            } => {
+                if !self.daemon.is_accepted_generation(connection_generation) {
+                    return;
+                }
                 let prev_pane = self.workspace.active_pane();
                 self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
                 if let Some(removed) = self.panes.remove(&pane_id) {
@@ -2863,9 +3172,26 @@ impl WorkspaceView {
                     self.sync_all_pane_attention(cx);
                 }
             }
-            DaemonUiEvent::Error { context, message } => {
+            DaemonUiEvent::Error {
+                context,
+                message,
+                reason,
+            } => {
                 let safe_message = self.sanitize(&message);
                 tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
+                // No first terminal is coming, so the next tab opened by hand is saved.
+                if context == "spawn_pane" {
+                    self.hold_spawn_save = false;
+                }
+                let notice = DaemonNotice {
+                    text: daemon_error_notice(context, reason),
+                    important: context == "restart_daemon",
+                };
+                // A failed restart is not replaced by a later, smaller error.
+                if notice.important || !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
+                    self.daemon_notice = Some(notice);
+                }
+                cx.notify();
             }
         }
     }
@@ -2876,13 +3202,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if existing.is_empty() {
-            if self.workspace.projects().is_empty() {
-                self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial, cx);
-            }
-            return;
-        }
-
         let mut summary_by_id: HashMap<PaneId, PaneSummary> =
             HashMap::with_capacity(existing.len());
         let mut ordered_ids: Vec<PaneId> = Vec::with_capacity(existing.len());
@@ -2919,6 +3238,7 @@ impl WorkspaceView {
         let mut hydrated_panes: HashSet<PaneId> = HashSet::new();
         if !self.persisted_hydrated && self.workspace.projects().is_empty() {
             let saved_workspaces = self.persisted_ui.workspaces.clone();
+            let mut saved_active = None;
             for ws in saved_workspaces {
                 let ws_color = ws.resolved_color();
                 let ws_collapsed = ws.collapsed;
@@ -2938,10 +3258,6 @@ impl WorkspaceView {
                         matched_tabs.push((tab, live_panes));
                     }
                 }
-                if matched_tabs.is_empty() {
-                    continue;
-                }
-
                 let project_id = self.alloc_project_id();
                 let root_path = sanitize_local_cwd(&ws.root_path)
                     .or_else(|| {
@@ -2952,7 +3268,14 @@ impl WorkspaceView {
                             .and_then(|s| s.cwd.as_deref())
                             .and_then(sanitize_local_cwd)
                     })
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| {
+                        // A workspace with nothing live keeps the folder it was saved with.
+                        if ws.root_path.is_empty() {
+                            self.default_cwd.clone()
+                        } else {
+                            PathBuf::from(&ws.root_path)
+                        }
+                    });
                 self.watch_path(&root_path);
                 let ws_name = if !ws.name.trim().is_empty() && ws.name.trim() != "/" {
                     ws.name.clone()
@@ -2960,7 +3283,21 @@ impl WorkspaceView {
                     default_workspace_name(&root_path, self.home_dir.as_deref())
                 };
 
-                let mut project_created = false;
+                if self
+                    .workspace
+                    .add_empty_project(project_id, ws_name, root_path.clone())
+                    .is_err()
+                {
+                    continue;
+                }
+                let _ = self.workspace.set_project_color(project_id, ws_color);
+                let _ = self
+                    .workspace
+                    .set_project_collapsed(project_id, ws_collapsed);
+                if ws.active {
+                    saved_active = Some(project_id);
+                }
+
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
                 for (persisted_tab, live_panes) in matched_tabs {
                     let Some(&first_pane) = live_panes.first() else {
@@ -2969,25 +3306,9 @@ impl WorkspaceView {
                     let tab_id = self.alloc_tab_id();
                     let initial_title =
                         self.initial_title_for_summary(summary_by_id.get(&first_pane), &root_path);
-                    if !project_created {
-                        let _ = self.workspace.add_project(
-                            project_id,
-                            ws_name.clone(),
-                            root_path.clone(),
-                            tab_id,
-                            initial_title,
-                            first_pane,
-                        );
-                        let _ = self.workspace.set_project_color(project_id, ws_color);
-                        let _ = self
-                            .workspace
-                            .set_project_collapsed(project_id, ws_collapsed);
-                        project_created = true;
-                    } else {
-                        let _ =
-                            self.workspace
-                                .add_tab(project_id, tab_id, initial_title, first_pane);
-                    }
+                    let _ = self
+                        .workspace
+                        .add_tab(project_id, tab_id, initial_title, first_pane);
 
                     let mut prev_pane = first_pane;
                     for &extra_pane in live_panes.iter().skip(1) {
@@ -3014,7 +3335,17 @@ impl WorkspaceView {
                     let _ = self.workspace.toggle_pin_tab(pinned_id);
                 }
             }
+            if let Some(project_id) = saved_active {
+                let _ = self.workspace.select_project(project_id);
+            }
             self.persisted_hydrated = true;
+        }
+
+        if summary_by_id.is_empty() {
+            if self.workspace.projects().is_empty() {
+                self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial, cx);
+            }
+            return;
         }
 
         let mut attached_any = false;
@@ -3324,7 +3655,9 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
         self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
         self.daemon.list_pane_pids();
-        self.schedule_ui_state_save();
+        if !std::mem::take(&mut self.hold_spawn_save) {
+            self.schedule_ui_state_save();
+        }
     }
 
     fn apply_pane_status_update(&mut self, update: PaneStatusUpdate, cx: &mut Context<Self>) {
@@ -3543,7 +3876,22 @@ impl WorkspaceView {
         self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
-    fn action_split(&mut self, axis: SplitAxis, cx: &App) {
+    /// Whether a terminal action must be dropped, saying why in the footer.
+    fn refuse_while_disconnected(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.daemon.accepts_pane_ops() {
+            return false;
+        }
+        if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
+            self.daemon_notice = Some(DaemonNotice {
+                text: NOT_CONNECTED_NOTICE.to_owned(),
+                important: false,
+            });
+        }
+        cx.notify();
+        true
+    }
+
+    fn action_split(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
         let Some(target_pane) = self.workspace.active_pane() else {
             self.action_new_tab(cx);
             return;
@@ -3551,7 +3899,10 @@ impl WorkspaceView {
         self.action_split_pane(target_pane, axis, cx);
     }
 
-    fn action_split_pane(&mut self, target_pane: PaneId, axis: SplitAxis, cx: &App) {
+    fn action_split_pane(&mut self, target_pane: PaneId, axis: SplitAxis, cx: &mut Context<Self>) {
+        if self.refuse_while_disconnected(cx) {
+            return;
+        }
         let cwd = self.pane_cwd_for(target_pane);
         self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
@@ -3582,7 +3933,7 @@ impl WorkspaceView {
             return;
         };
         // Protect pinned tabs from accidental close until explicitly unpinned.
-        if is_pinned {
+        if is_pinned || self.refuse_while_disconnected(cx) {
             return;
         }
 
@@ -3617,6 +3968,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A workspace without terminals asks nothing of the daemon.
+        let has_panes = self
+            .workspace
+            .projects()
+            .iter()
+            .any(|p| p.id == project_id && !p.tabs.is_empty());
+        if has_panes && self.refuse_while_disconnected(cx) {
+            return;
+        }
         self.cancel_or_commit_rename_before_close(Some(project_id), None, None, window, cx);
         if self.hovered_sidebar_project == Some(project_id) {
             self.hovered_sidebar_project = None;
@@ -3650,6 +4010,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_while_disconnected(cx) {
+            return;
+        }
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.workspace.active_pane();
         let close_outcome = self.workspace.close_pane(pane_id);
@@ -3761,13 +4124,16 @@ impl WorkspaceView {
         );
     }
 
-    fn action_restart_shell(&mut self, cx: &App) {
+    fn action_restart_shell(&mut self, cx: &mut Context<Self>) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let Some(active_pane) = self.workspace.active_pane() else {
             self.action_new_tab(cx);
             return;
         };
+        if self.refuse_while_disconnected(cx) {
+            return;
+        }
         let cwd = self.active_cwd();
         self.spawn_pane_request(
             cwd,
@@ -4132,6 +4498,11 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::RestartDaemon => {
+                self.open_daemon_restart(window, cx);
+                cx.notify();
+                return;
+            }
             PaletteCommand::RefreshControlPlane => {
                 self.daemon
                     .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -4161,6 +4532,25 @@ impl WorkspaceView {
         // 0. Escape cancels an active live-reordering drag and restores pre-drag order cleanly.
         if key == "escape" && self.live_drag.is_some() {
             self.cancel_live_drag(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // The restart confirmation captures every key; Enter acts on the focused button.
+        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
+            match key {
+                "escape" => self.cancel_daemon_restart(window, cx),
+                "tab" | "left" | "right" => dialog.restart_focused = !dialog.restart_focused,
+                "enter" | "space" if !event.is_held => {
+                    if dialog.restart_focused {
+                        self.confirm_daemon_restart(window, cx);
+                    } else {
+                        self.cancel_daemon_restart(window, cx);
+                    }
+                }
+                _ => {}
+            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -4733,7 +5123,7 @@ impl WorkspaceView {
             if self.redactor.is_none()
                 || !matches!(self.daemon_state, DaemonConnectionState::Connected)
             {
-                self.clear_agent_composer();
+                self.blur_agent_composer();
                 if !ks.is_modifier_key() {
                     cx.stop_propagation();
                 }
@@ -5408,6 +5798,23 @@ impl WorkspaceView {
             pane_status,
             telemetry,
             monitor_open: self.monitor_modal_open,
+            daemon_notice: match &self.daemon_build {
+                DaemonBuild::Current => None,
+                DaemonBuild::Unknown => Some(SharedString::from("Older daemon · Restart…")),
+                DaemonBuild::Older(version) => Some(SharedString::from(format!(
+                    "Daemon {version}, app {} · Restart…",
+                    env!("CARGO_PKG_VERSION")
+                ))),
+                DaemonBuild::Newer(version) => Some(SharedString::from(format!(
+                    "Daemon {version} is newer than app {}",
+                    env!("CARGO_PKG_VERSION")
+                ))),
+            },
+            daemon_restart_offered: self.daemon_build.offers_restart(),
+            error_notice: self
+                .daemon_notice
+                .as_ref()
+                .map(|notice| SharedString::from(notice.text.clone())),
         }
     }
 
@@ -6509,6 +6916,26 @@ impl Render for WorkspaceView {
             window_width,
         };
         let footer_actions = FooterActions {
+            on_restart_daemon: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.blur_agent_composer();
+                        this.open_daemon_restart(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_dismiss_error: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.daemon_notice = None;
+                        cx.notify();
+                    });
+                })
+            },
             on_reconnect: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -7217,6 +7644,30 @@ impl Render for WorkspaceView {
             ));
         }
 
+        if let Some(dialog) = self.daemon_restart_dialog {
+            let restart_actions = DaemonRestartActions {
+                on_confirm: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.confirm_daemon_restart(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_cancel: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.cancel_daemon_restart(window, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+            };
+            root = root.child(render_daemon_restart(&theme, dialog, &restart_actions));
+        }
+
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
             let palette_actions = PaletteActions {
@@ -7254,6 +7705,23 @@ impl Render for WorkspaceView {
         }
 
         root
+    }
+}
+
+const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
+
+/// Footer text for a daemon error, built only from fixed strings.
+fn daemon_error_notice(context: &str, reason: Option<&'static str>) -> String {
+    let what = match context {
+        "restart_daemon" => return RESTART_DAEMON_FAILED.to_owned(),
+        "list_panes" => "Could not refresh terminals",
+        "spawn_pane" => "Could not open a terminal",
+        "attach_pane" => "Could not attach to a terminal",
+        _ => "Daemon error",
+    };
+    match reason {
+        Some(reason) => format!("{what}: {reason}"),
+        None => what.to_owned(),
     }
 }
 
