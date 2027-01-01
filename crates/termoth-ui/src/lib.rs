@@ -26,6 +26,7 @@
 
 pub mod badges;
 pub mod canvas;
+mod cells;
 pub mod fonts;
 mod held_selection;
 pub mod layout;

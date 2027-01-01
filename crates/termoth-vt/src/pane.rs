@@ -6,7 +6,7 @@ use crate::kitty::KittyGraphicsBridge;
 use crate::types::{
     CellRun, CellStyle, CompressionMode, CompressionStatus, CursorSnapshot, CursorStyle, DirtyRow,
     FeedReport, FormatKind, FormatOpts, GridPos, GridSizePx, KeyModeState, KittyImageData,
-    MemorySnapshot, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange,
+    MemorySnapshot, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange, RunCells,
     ScrollPosition, SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle,
     VtCapabilities, VtEffect,
 };
@@ -1743,7 +1743,17 @@ struct CellAppend<'a> {
 }
 
 fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
+    // Only cells of one code point and of the same width share a run, so that the columns of
+    // every character can be told from the run alone.
+    let mut chars = cell.text.chars();
+    let cells = match (chars.next(), chars.next(), cell.span) {
+        (Some(_), None, 1) => RunCells::Narrow,
+        (Some(_), None, _) => RunCells::Wide,
+        _ => RunCells::Cluster,
+    };
     if let Some(last) = runs.last_mut()
+        && cells != RunCells::Cluster
+        && last.cells == cells
         && last.start_col.saturating_add(last.cell_span) == cell.col
         && last.style == cell.style
         && last.hyperlink == cell.hyperlink
@@ -1763,6 +1773,7 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         hyperlink: cell.hyperlink,
         semantic: cell.semantic,
         selected: cell.selected,
+        cells,
     });
 }
 

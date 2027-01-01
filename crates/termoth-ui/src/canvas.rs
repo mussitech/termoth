@@ -31,6 +31,7 @@ mod scrolling;
 
 use self::mouse::ProgramMouse;
 use self::scrolling::Scrolling;
+use crate::cells::walk_cells;
 use crate::fonts::{MONO_FONT_FAMILY, mono_font, terminal_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
 use crate::links::{
@@ -40,7 +41,7 @@ use crate::links::{
 use crate::scroll::WheelRows;
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
-    ViewportSearch, char_cell_width, encode_paste_bytes,
+    ViewportSearch, encode_paste_bytes,
 };
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
@@ -2512,12 +2513,7 @@ fn shape_visible_rows(
                 color: Some(fg),
             });
 
-            columns::push_cells(
-                &sanitized_text,
-                seg_text.len(),
-                run.start_col,
-                &mut seg_cells,
-            );
+            columns::push_cells(run, seg_text.len(), &mut seg_cells);
             seg_text.push_str(&sanitized_text);
             seg_runs.push(TextRun {
                 len: sanitized_text.len(),
@@ -2750,72 +2746,29 @@ fn cell_char_at(
     col: u16,
 ) -> Option<(String, u16, &CellRun)> {
     let vp_row = viewport.row(row)?;
-    let max_cols = viewport.cols();
     for run in &vp_row.runs {
         let run_end = run.start_col.saturating_add(run.cell_span);
         if col < run.start_col || col >= run_end {
             continue;
         }
 
-        let mut cur_col = run.start_col;
-        let mut active_start: u16 = 0;
-        let mut active_end: u16 = 0;
-        let mut active_base: Option<char> = None;
-        let mut active_cluster = String::new();
-        let mut active_extras: usize = 0;
-        let mut after_zwj = false;
-
-        for ch in run.text.chars() {
-            let w = char_cell_width(ch);
-            if active_base.is_some() && (w == 0 || after_zwj) {
-                after_zwj = ch == '\u{200D}';
-                if col >= active_start
-                    && col < active_end
-                    && active_extras < MAX_COMBINING_MARKS_PER_CELL
-                    && ch != '\n'
-                    && ch != '\r'
-                {
-                    active_cluster.push(ch);
-                    active_extras += 1;
-                }
-                continue;
+        let mut found = None;
+        walk_cells(run, |cell| {
+            if col >= cell.col && col < cell.col.saturating_add(cell.width) {
+                found = Some(cell);
             }
-            if w == 0 {
-                continue;
-            }
-
-            if active_base.is_some() && col >= active_start && col < active_end {
-                break;
-            }
-            if cur_col >= max_cols || cur_col >= run_end {
-                break;
-            }
-
-            let cell_end = cur_col
-                .saturating_add(w)
-                .min(max_cols)
-                .max(cur_col.saturating_add(1));
-            active_start = cur_col;
-            active_end = cell_end;
-            active_base = Some(ch);
-            active_extras = 0;
-            after_zwj = false;
-            if col >= active_start && col < active_end {
-                active_cluster.clear();
-                active_cluster.push(ch);
-            }
-            cur_col = cell_end;
-        }
-
-        if let Some(base) = active_base
-            && col >= active_start
-            && col < active_end
-            && base != ' '
-            && base != '\n'
-            && base != '\r'
+        });
+        if let Some(cell) = found
+            && !cell.text.starts_with([' ', '\n', '\r'])
         {
-            let width = active_end.saturating_sub(active_start).max(1);
-            return Some((active_cluster, width, run));
+            let text = cell
+                .text
+                .chars()
+                .filter(|ch| !matches!(ch, '\n' | '\r'))
+                .take(1 + MAX_COMBINING_MARKS_PER_CELL)
+                .collect();
+            let room = viewport.cols().saturating_sub(cell.col);
+            return Some((text, cell.width.min(room).max(1), run));
         }
     }
     None

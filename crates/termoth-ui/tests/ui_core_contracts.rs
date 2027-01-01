@@ -17,7 +17,7 @@ use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
     ImageLayer, KeyCode, KeyEventInput, KeyMods, KittyDelta, KittyImageData, KittyImageFormat,
     KittyPlacement, KittyPlacementKind, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor,
-    SemanticKind, SemanticPromptKind, VtEngine,
+    RunCells, SemanticKind, SemanticPromptKind, VtEngine,
 };
 
 #[test]
@@ -447,6 +447,7 @@ fn synthetic_row(
                 SemanticKind::Output
             },
             selected: false,
+            cells: RunCells::Unmarked,
         }],
     }
 }
@@ -958,6 +959,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             hyperlink: None,
             semantic: SemanticKind::Output,
             selected: false,
+            cells: RunCells::Unmarked,
         }],
     };
     let combining_row = DirtyRow {
@@ -974,6 +976,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             hyperlink: None,
             semantic: SemanticKind::Output,
             selected: false,
+            cells: RunCells::Unmarked,
         }],
     };
     let bmp_emoji_row = DirtyRow {
@@ -990,6 +993,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
             hyperlink: None,
             semantic: SemanticKind::Output,
             selected: false,
+            cells: RunCells::Unmarked,
         }],
     };
     viewport.apply_delta(&RenderFrameDelta {

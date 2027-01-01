@@ -54,7 +54,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | `mono_shortcut` | JetBrains Mono | `11px` | `14px` | 500 | Yes |
 | `mono_metric` | JetBrains Mono | `12px` | `16px` | 500 | Yes |
 
-`terminal_default` is the default of the terminal grid. The person can pick its family and size (section 16); the app's own text never follows. The line height keeps the `20 / 14` ratio, rounded to a whole pixel, and the cell width is the font's advance. Every cell is drawn at its column: text is shaped in one piece while its glyphs land there, and a new piece starts at the column where one does not (a fallback font, a bold or italic face with another advance, a wide character).
+`terminal_default` is the default of the terminal grid. The person can pick its family and size (section 16); the app's own text never follows. The line height keeps the `20 / 14` ratio, rounded to a whole pixel, and the cell width is the font's advance. Every cell is drawn at its column, as the terminal engine counts it: text is shaped in one piece while its glyphs land there, and a new piece starts at the column where one does not (a fallback font, a bold or italic face with another advance, a wide character). A piece never starts inside a cell. A line with right-to-left text is shaped in one piece, in reading order. A daemon that does not say where the cells are has each run of one style shaped whole.
 
 ## 5. Chrome Geometry & Radii
 
