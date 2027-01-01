@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -348,7 +348,8 @@ pub struct ControlPlaneState {
     optimistic_approvals: BTreeMap<ApprovalId, (u64, PendingAskSummary)>,
     /// Id and time of questions the daemon reported closed, which a list read earlier may still
     /// carry.
-    dismissed_questions: BTreeSet<(String, u64)>,
+    /// In the order they were closed.
+    dismissed_questions: VecDeque<(String, u64)>,
     resolved_tombstones: BTreeMap<ApprovalId, ResolvedTombstone>,
     /// Approvals this connection has shown as pending.
     listed_approvals: BTreeSet<ApprovalId>,
@@ -444,6 +445,12 @@ impl ControlPlaneState {
         }
     }
 
+    /// Whether this connection has listed the pending asks yet.
+    #[must_use]
+    pub const fn has_snapshot(&self) -> bool {
+        self.last_snapshot_seq.is_some()
+    }
+
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
     /// `snapshot_seq`, ignoring strictly older out-of-order snapshots, preserving daemon
     /// intra-tier ordering, blocking stale-snapshot resurrection of newer resolutions,
@@ -521,15 +528,13 @@ impl ControlPlaneState {
 
     /// Takes the questions the daemon reported closed, by id and time, off the list.
     pub fn drop_dismissed_questions(&mut self, closed: &[(String, u64)]) {
-        self.dismissed_questions.extend(closed.iter().cloned());
+        for question in closed {
+            if !self.dismissed_questions.contains(question) {
+                self.dismissed_questions.push_back(question.clone());
+            }
+        }
         while self.dismissed_questions.len() > MAX_PENDING_ASKS {
-            let oldest = self
-                .dismissed_questions
-                .iter()
-                .min_by_key(|(id, at)| (*at, id))
-                .cloned();
-            let Some(oldest) = oldest else { break };
-            self.dismissed_questions.remove(&oldest);
+            self.dismissed_questions.pop_front();
         }
         let next = self.question_nearest_a_leaving_selection();
         let mut asks = std::mem::take(&mut self.pending_asks);
