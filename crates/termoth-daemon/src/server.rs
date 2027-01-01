@@ -348,7 +348,7 @@ impl DaemonServer {
                     break;
                 }
 
-                () = shutdown_notified => {
+                () = &mut shutdown_notified => {
                     break;
                 }
 
@@ -361,10 +361,20 @@ impl DaemonServer {
                             reg.live.remove(&pane_id);
                             reg.closing.remove(&pane_id);
                         }
-                        self.state
-                            .control_plane
-                            .supersede_for_pane(pane_id, "pane exited")
-                            .await;
+                        // A locked database holds this for seconds per ask. Shutdown does not
+                        // wait: it takes the asks left over, under its own limit for all.
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => {
+                                self.state.request_shutdown();
+                                break;
+                            }
+                            () = &mut shutdown_notified => break,
+                            () = self
+                                .state
+                                .control_plane
+                                .supersede_for_pane(pane_id, "pane exited") => {}
+                        }
                     }
                 }
 

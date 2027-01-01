@@ -1957,7 +1957,7 @@ async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
     let db_path = tmp.path().join("db").join("state.db");
     let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
 
-    let server = DaemonServer::bind(config.clone()).await?;
+    let server = DaemonServer::bind(config).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let (_observer, mut events) = connect_observer(&endpoint).await?;
@@ -1994,13 +1994,77 @@ async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
         assert_eq!(reply.outcome, ApprovalOutcome::Superseded);
     }
     lock.execute_batch("ROLLBACK")?;
+    Ok(())
+}
 
-    // The next start leaves none of them to decide.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_is_not_held_by_a_closing_pane_on_a_locked_database() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDirGuard::new("exit")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let exit_file = tmp.path().join("exit");
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+
     let server = DaemonServer::bind(config).await?;
-    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
-    let (client, _events) = connect_observer(&endpoint).await?;
-    let asks = client.list_pending_asks().await?;
-    assert!(asks.iter().all(|ask| ask.approval_id.is_none()), "{asks:?}");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let (observer, mut events) = connect_observer(&endpoint).await?;
+
+    let mut shell = interactive_shell_request();
+    shell.args = vec![
+        "-c".to_owned(),
+        "while [ ! -e \"$0\" ]; do sleep 0.02; done".to_owned(),
+        exit_file.to_string_lossy().into_owned(),
+    ];
+    let pane_id = observer.spawn_pane(shell, None).await?;
+
+    let mut submits = Vec::new();
+    for n in 1..=4_u8 {
+        let submitter = DaemonClient::connect(&endpoint).await?;
+        submits.push(tokio::spawn(async move {
+            submitter
+                .submit_approval(SubmitApprovalRequest {
+                    pane_id: Some(pane_id),
+                    agent_kind: "claude".to_owned(),
+                    hook_event: "PermissionRequest".to_owned(),
+                    summary: "Closing pane".to_owned(),
+                    redacted_command: "echo closing".to_owned(),
+                    payload_sha256: [n; 32],
+                    risk_level: ApprovalRiskLevel::Normal,
+                    reason: "closing".to_owned(),
+                    timeout_ms: 120_000,
+                })
+                .await
+        }));
+        wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    }
+
+    let lock = Connection::open(&db_path)?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    fs::write(&exit_file, "")?;
+    // Claimed asks are no longer listed: the daemon is now saving them for the exited pane.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while observer
+            .list_pending_asks()
+            .await?
+            .iter()
+            .any(|ask| ask.approval_id.is_some())
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
+
+    // One busy wait per ask would take over 20 s.
+    tokio::time::timeout(Duration::from_secs(15), server_task).await???;
+    for submit in submits {
+        let reply = tokio::time::timeout(Duration::from_secs(1), submit).await???;
+        assert_eq!(reply.outcome, ApprovalOutcome::Superseded);
+    }
+    lock.execute_batch("ROLLBACK")?;
     Ok(())
 }
