@@ -112,7 +112,7 @@ pub fn listed_shells() -> Vec<ListedShell> {
 #[cfg(unix)]
 fn shells_in(list: &str) -> Vec<ListedShell> {
     let mut shells: Vec<ListedShell> = Vec::new();
-    let mut entries = HashMap::new();
+    let mut entries: HashMap<PathBuf, usize> = HashMap::new();
     let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into());
     let system_folders = ["/bin", "/usr/bin"].map(|folder| (folder, real(Path::new(folder))));
     for line in list.lines() {
