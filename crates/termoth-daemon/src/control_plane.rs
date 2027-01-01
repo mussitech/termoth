@@ -80,6 +80,15 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
 
 const CAS_RECONCILED_REASON: &str = "approval state reconciled after store CAS conflict";
 
+/// Longest the shutdown spends saving the refusals of all pending approvals. Just under the
+/// database's busy timeout, so a locked database leaves at most one write for the store to wait
+/// for when it closes.
+const SHUTDOWN_SAVE_TIMEOUT: Duration = Duration::from_millis(4_500);
+
+/// How long after shutdown starts an unanswered submission is given up. Shorter than the time
+/// connections get to drain.
+const SHUTDOWN_ANSWER_GRACE: Duration = Duration::from_secs(1);
+
 struct BrokerInner {
     state: ApprovalBrokerState,
     persisting: HashSet<ApprovalId>,
@@ -828,6 +837,8 @@ pub(crate) struct ControlPlane {
     redactor: Arc<Redactor>,
     risk_classifier: Arc<RiskClassifier>,
     submit_lock: Arc<AsyncMutex<()>>,
+    /// Set once the daemon has started to shut down.
+    stopping: watch::Sender<bool>,
     pending_slots: Arc<Semaphore>,
     cleanup_slots: Arc<Semaphore>,
     decision_scans: DecisionScans,
@@ -881,6 +892,7 @@ impl ControlPlane {
             redactor,
             risk_classifier,
             submit_lock: Arc::new(AsyncMutex::new(())),
+            stopping: watch::Sender::new(false),
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             cleanup_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             decision_scans: DecisionScans::new(workspace_roots.clone()),
@@ -1943,9 +1955,26 @@ impl ControlPlane {
         self.commit_claimed_transitions(claims).await;
     }
 
+    /// Returns once a submission that is still unanswered at shutdown must be given up: it is
+    /// stuck on the store, and its requester has to hear a refusal before connections close.
+    pub(crate) async fn shutdown_grace_elapsed(&self) {
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = self
+            .stopping
+            .subscribe()
+            .wait_for(|stopping| *stopping)
+            .await;
+        tokio::time::sleep(SHUTDOWN_ANSWER_GRACE).await;
+    }
+
     /// Supersedes every pending approval across all panes during graceful daemon shutdown.
+    ///
+    /// Requesters are refused first; saving the refusals is then limited to
+    /// [`SHUTDOWN_SAVE_TIMEOUT`] for all of them together. One left unsaved stays claimed, so
+    /// nothing can decide it, and the next start supersedes it in the database.
     pub(crate) async fn shutdown_all_pending(self: &Arc<Self>) {
         let now_ms = now_unix_u64();
+        self.stopping.send_replace(true);
         let claims = {
             let mut inner = self.lock_broker();
             inner.shutting_down = true;
@@ -1976,10 +2005,50 @@ impl ControlPlane {
                     },
                 });
             }
+            for claim in &out {
+                if let Some(waiter) = inner.waiters.remove(&claim.approval_id) {
+                    let _ = waiter.send(claim.resolution.clone());
+                }
+            }
             out
         };
 
-        self.commit_claimed_transitions(claims).await;
+        let claimed: Vec<ApprovalId> = claims.iter().map(|claim| claim.approval_id).collect();
+        // Giving up drops the commit, whose guard releases the claims; they are retaken below.
+        let _ = tokio::time::timeout(
+            SHUTDOWN_SAVE_TIMEOUT,
+            self.commit_claimed_transitions(claims),
+        )
+        .await;
+
+        let unsaved: Vec<ApprovalId> = {
+            let mut inner = self.lock_broker();
+            let unsaved: Vec<ApprovalId> = claimed
+                .into_iter()
+                .filter(|id| {
+                    inner
+                        .state
+                        .get(*id)
+                        .is_some_and(|entry| matches!(entry.state, ApprovalState::Pending))
+                })
+                .collect();
+            inner.resolving.extend(unsaved.iter().copied());
+            unsaved
+        };
+        if unsaved.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            unsaved = unsaved.len(),
+            "pending approvals refused but not saved at shutdown; the next start supersedes them"
+        );
+        for approval_id in unsaved {
+            self.broadcast(DaemonMessage::ApprovalResolved {
+                approval_id,
+                applied: false,
+                reason: Some("daemon shutting down".to_owned()),
+            });
+        }
     }
 
     async fn commit_claimed_transitions(self: &Arc<Self>, claims: Vec<ClaimedTransition>) {
