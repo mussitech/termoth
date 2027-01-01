@@ -526,12 +526,11 @@ impl ExtractedCommand {
 
     /// The display of a command that nothing was redacted or sanitized from.
     fn unchanged_display(&self) -> String {
-        let text = match self {
+        match self {
             Self::ShellString(s) => s.clone(),
             Self::Argv(args) => format_posix_argv(args),
             Self::ShellWithArgs(s, args) => format!("{s} {}", format_posix_argv(args)),
-        };
-        text.replace("\r\n", "\n")
+        }
     }
 
     /// The argv joined with spaces, as a shell would read it.
@@ -937,8 +936,13 @@ fn prepare_reading(
     // A `CommandLine` shown with anything redacted or removed is not shown as it will run.
     if extracted.command_line_promoted
         && let Some(cmd) = &extracted.command
-        && escape_untrusted(&cmd.format_redacted_display(redactor), redactor)
+        && (escape_untrusted(&cmd.format_redacted_display(redactor), redactor)
             != escape_notice_openers(&cmd.unchanged_display())
+            // The shown text is also trimmed, of more than what a shell reads as blank.
+            || cmd
+                .unchanged_display()
+                .trim_end_matches([' ', '\t', '\n'])
+                .ends_with(char::is_whitespace))
     {
         extracted.omissions.hide("CommandLine");
     }
