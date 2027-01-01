@@ -38,6 +38,9 @@ pub const MAX_PERSISTED_PANES_PER_TAB: usize = 64;
 /// Maximum Unicode scalar count for persisted workspace root paths.
 const MAX_PERSISTED_PATH_CHARS: usize = 1024;
 
+/// Reads tried while other windows keep replacing the file.
+const CHANGED_READ_ATTEMPTS: usize = 3;
+
 /// Default debounce duration coalescing rapid workspace UI mutations off the UI thread.
 const DEFAULT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -80,6 +83,8 @@ pub enum StatePersistError {
     },
     #[error("UI state file exceeds maximum allowed size of {max} bytes")]
     FileTooLarge { max: usize },
+    #[error("UI state file `{}` changed while it was read", .path.display())]
+    ChangedDuringRead { path: PathBuf },
     #[error("unsupported UI state schema version {found} (supported {supported})")]
     UnsupportedVersion { found: u32, supported: u32 },
     #[error("filesystem I/O error at `{}`: {source}", .path.display())]
@@ -90,6 +95,23 @@ pub enum StatePersistError {
     },
     #[error("failed to parse or serialize UI state JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl StatePersistError {
+    /// A fixed name for logs, which must not carry the local path.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingStateDir => "missing state directory",
+            Self::RedactorUnavailable => "redactor unavailable",
+            Self::UnsafePath { .. } => "unsafe path",
+            Self::InsecurePermissions { .. } => "insecure permissions",
+            Self::FileTooLarge { .. } => "file too large",
+            Self::ChangedDuringRead { .. } => "changed while read",
+            Self::UnsupportedVersion { .. } => "unsupported version",
+            Self::Io { .. } => "io",
+            Self::Json(_) => "json",
+        }
+    }
 }
 
 /// Persisted customization for a single tab inside a workspace.
@@ -502,18 +524,30 @@ pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError>
     Ok(parsed.normalized_with_redactor(redactor))
 }
 
+/// Reads the file again, a few times, when another window replaced it mid-read.
+fn load_ui_state_retrying(path: &Path) -> Result<PersistedUiState, StatePersistError> {
+    let mut result = load_ui_state(path);
+    for _ in 1..CHANGED_READ_ATTEMPTS {
+        if !matches!(result, Err(StatePersistError::ChangedDuringRead { .. })) {
+            break;
+        }
+        result = load_ui_state(path);
+    }
+    result
+}
+
 /// Fail-open loader used at app startup: returns an empty [`PersistedUiState`] when the file is
 /// missing, corrupt, oversized, or rejected for safety.
 #[must_use]
 pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
-    match load_ui_state(path) {
+    match load_ui_state_retrying(path) {
         Ok(state) => state,
         Err(StatePersistError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
             PersistedUiState::default()
         }
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                kind = err.kind(),
                 "ignoring unreadable or invalid workspace-ui.json; starting with defaults"
             );
             PersistedUiState::default()
@@ -620,8 +654,14 @@ fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), StatePe
     })
 }
 
+#[derive(Default)]
 struct SaverShared {
-    pending: Option<PersistedUiState>,
+    /// Newest scheduled layout, kept until it is on disk.
+    unsaved: Option<PersistedUiState>,
+    /// The worker has not tried to write `unsaved` yet.
+    queued: bool,
+    /// Counts schedules, so a finished write drops only the layout it wrote.
+    revision: u64,
     stopped: bool,
 }
 
@@ -650,13 +690,7 @@ impl UiStateSaver {
 
     /// Spawns a background persistence thread with a custom coalescing debounce interval.
     pub fn spawn_with_debounce(path: PathBuf, debounce: Duration) -> io::Result<Self> {
-        let shared = Arc::new((
-            Mutex::new(SaverShared {
-                pending: None,
-                stopped: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(SaverShared::default()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let worker_path = path.clone();
 
@@ -669,17 +703,41 @@ impl UiStateSaver {
         Ok(Self { shared, path })
     }
 
-    /// The newest layout: one still waiting to be written, otherwise the file if it is valid.
-    #[must_use]
-    pub fn latest(&self) -> Option<PersistedUiState> {
-        let pending = self
+    /// The newest layout: one not yet written (waiting, in progress or failed), otherwise the
+    /// file. `Ok(None)` means there is no file.
+    ///
+    /// # Errors
+    ///
+    /// The file exists but could not be read, so what it holds is unknown.
+    pub fn latest(&self) -> Result<Option<PersistedUiState>, StatePersistError> {
+        let unsaved = self
             .shared
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
+            .unsaved
             .clone();
-        pending.or_else(|| load_ui_state(&self.path).ok())
+        if unsaved.is_some() {
+            return Ok(unsaved);
+        }
+        match load_ui_state_retrying(&self.path) {
+            Ok(state) => Ok(Some(state)),
+            Err(StatePersistError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether a scheduled layout is not on disk yet.
+    #[must_use]
+    pub fn has_unsaved(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unsaved
+            .is_some()
     }
 
     /// Schedules an atomic background write of `state` without blocking the UI thread.
@@ -688,7 +746,9 @@ impl UiStateSaver {
         let mut guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.pending = Some(state);
+        guard.unsaved = Some(state);
+        guard.queued = true;
+        guard.revision = guard.revision.wrapping_add(1);
         cvar.notify_one();
     }
 }
@@ -707,34 +767,55 @@ impl Drop for UiStateSaver {
 fn run_saver_loop(path: PathBuf, debounce: Duration, shared: Arc<(Mutex<SaverShared>, Condvar)>) {
     let (lock, cvar) = &*shared;
     loop {
-        let snapshot = {
+        let (queued, stopped) = {
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while guard.pending.is_none() && !guard.stopped {
+            while !guard.queued && !guard.stopped {
                 guard = cvar
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            if guard.pending.is_some() && !guard.stopped && !debounce.is_zero() {
+            if guard.queued && !guard.stopped && !debounce.is_zero() {
                 let (next_guard, _) = cvar
                     .wait_timeout(guard, debounce)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = next_guard;
             }
-            let taken = guard.pending.take();
-            let stopped = guard.stopped;
-            (taken, stopped)
+            (guard.queued, guard.stopped)
         };
 
-        if let Some(state) = snapshot.0
-            && let Err(err) = save_ui_state(&path, &state)
-        {
-            tracing::warn!(error = %err, "failed to persist workspace-ui.json");
+        if queued {
+            write_unsaved(&path, lock);
         }
-        if snapshot.1 {
+        if stopped {
             break;
         }
+    }
+}
+
+/// Writes the newest scheduled layout. A failed write leaves it in place for [`UiStateSaver::latest`].
+fn write_unsaved(path: &Path, lock: &Mutex<SaverShared>) {
+    let (state, revision) = {
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.queued = false;
+        let Some(state) = guard.unsaved.clone() else {
+            return;
+        };
+        (state, guard.revision)
+    };
+    match save_ui_state(path, &state) {
+        Ok(()) => {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.revision == revision {
+                guard.unsaved = None;
+            }
+        }
+        Err(err) => tracing::warn!(kind = err.kind(), "failed to persist workspace-ui.json"),
     }
 }
 
@@ -920,9 +1001,8 @@ mod platform_fs {
         reject_unsafe_file_meta(path, &fd_meta, euid, true)?;
 
         if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
-            return Err(StatePersistError::UnsafePath {
+            return Err(StatePersistError::ChangedDuringRead {
                 path: path.to_path_buf(),
-                reason: "UI state file changed between metadata check and open",
             });
         }
         if fd_meta.len() > MAX_UI_STATE_BYTES as u64 {
@@ -961,6 +1041,12 @@ mod platform_fs {
             return Err(StatePersistError::UnsafePath {
                 path: path.to_path_buf(),
                 reason: "UI state target is not a regular file",
+            });
+        }
+        // No link left: the file was renamed over after it was opened.
+        if meta.nlink() == 0 {
+            return Err(StatePersistError::ChangedDuringRead {
+                path: path.to_path_buf(),
             });
         }
         if meta.nlink() != 1 {
@@ -1187,5 +1273,44 @@ mod tests {
             Some("renamed")
         );
         assert!(restored.workspaces.iter().all(|ws| ws.tabs.is_empty()));
+    }
+
+    #[test]
+    fn unsaved_changes_survive_a_failed_write_and_win_the_rebuild() -> Result<(), StatePersistError>
+    {
+        let dir = env::temp_dir().join(format!("termoth-ui-unsaved-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        let older = PersistedUiState {
+            daemon_instance: Some(2),
+            ..PersistedUiState::default()
+        };
+        save_ui_state(&path, &older)?;
+
+        // Over the size limit, so the write fails on every platform.
+        let workspace = PersistedWorkspace {
+            name: "renamed".to_owned(),
+            color: default_color_key(),
+            tabs: vec![PersistedTab::default(); MAX_PERSISTED_TABS_PER_WORKSPACE],
+            ..PersistedWorkspace::default()
+        };
+        let newer = PersistedUiState {
+            workspaces: vec![workspace; 16],
+            ..older.clone()
+        };
+        // No worker thread: the write runs here, before the rebuild reads.
+        let saver = UiStateSaver {
+            shared: Arc::default(),
+            path: path.clone(),
+        };
+        saver.schedule(newer.clone());
+        write_unsaved(&path, &saver.shared.0);
+        assert_eq!(load_ui_state(&path)?, older);
+
+        let latest = saver.latest()?;
+        let connected = older.daemon_stamp();
+        let restored = layout_for_connection(older, latest.as_ref(), connected, false);
+        assert_eq!(restored, newer);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 }

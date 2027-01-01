@@ -255,13 +255,20 @@ pub struct DaemonStamp {
 
 /// Whether pane ids held for `layout` still name the same terminals on the connected daemon.
 ///
-/// Pane ids restart at 1 in every daemon. Daemons too old to report an instance are told apart by
-/// process id when both are known, and after a restart this app asked for.
+/// Pane ids restart at 1 in every daemon. Daemons too old to report an instance are the same one
+/// only when both process ids are known and equal, and never after a restart this app asked for.
 #[must_use]
 pub fn same_daemon(layout: DaemonStamp, connected: DaemonStamp, restarted: bool) -> bool {
     !restarted
-        && layout.instance_id == connected.instance_id
-        && !matches!((layout.pid, connected.pid), (Some(a), Some(b)) if a != b)
+        && match (layout.instance_id, connected.instance_id) {
+            (None, None) => matches!((layout.pid, connected.pid), (Some(a), Some(b)) if a == b),
+            (a, b) => a == b,
+        }
+}
+
+/// Whether `now` is provably not the daemon `old`. An unknown identity proves nothing.
+fn is_other_daemon(old: DaemonStamp, now: DaemonStamp) -> bool {
+    old.instance_id != now.instance_id || matches!((old.pid, now.pid), (Some(a), Some(b)) if a != b)
 }
 
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
@@ -292,6 +299,7 @@ pub enum DaemonUiEvent {
     PanePids {
         daemon_pid: u32,
         panes: Vec<PanePidInfo>,
+        connection_generation: u64,
     },
     /// A newly spawned pane is ready to be placed in the workspace and attached.
     PaneSpawned {
@@ -425,7 +433,9 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("PaneList")
                 .field("count", &panes.len())
                 .finish(),
-            Self::PanePids { daemon_pid, panes } => f
+            Self::PanePids {
+                daemon_pid, panes, ..
+            } => f
                 .debug_struct("PanePids")
                 .field("daemon_pid", daemon_pid)
                 .field("count", &panes.len())
@@ -1225,7 +1235,7 @@ impl DaemonBridge {
                 }
             };
             // It outlived the wait and left since: the restart worked after all.
-            if restart_failed && retired.is_some_and(|old| !same_daemon(old, daemon, false)) {
+            if restart_failed && retired.is_some_and(|old| is_other_daemon(old, daemon)) {
                 restart_failed = false;
                 state
                     .lock()
@@ -1496,12 +1506,6 @@ impl DaemonBridge {
         guard.pump_task = Some(task);
     }
 
-    /// Whether an event tagged with `generation` belongs to the current connection.
-    #[must_use]
-    pub fn is_current_generation(&self, generation: u64) -> bool {
-        is_connection_generation_current(&self.state, generation)
-    }
-
     /// Takes the connection announced by `Connected`, opening it to pane operations. Returns
     /// `false` for a connection that has since been replaced.
     pub fn accept_connection(&self, generation: u64) -> bool {
@@ -1593,7 +1597,7 @@ impl DaemonBridge {
 
     /// Queries the daemon for its PID and spawned shell PIDs of all currently live panes.
     pub fn list_pane_pids(&self) {
-        let Some((client, _)) = self.unaddressed_client() else {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
             return;
         };
         let event_tx = self.event_tx.clone();
@@ -1602,7 +1606,11 @@ impl DaemonBridge {
                 Ok((daemon_pid, mut panes)) => {
                     panes.truncate(termoth_monitor::MAX_TRACKED_PANES);
                     let _ = event_tx
-                        .send(DaemonUiEvent::PanePids { daemon_pid, panes })
+                        .send(DaemonUiEvent::PanePids {
+                            daemon_pid,
+                            panes,
+                            connection_generation,
+                        })
                         .await;
                 }
                 Err(err) => {
@@ -1619,14 +1627,11 @@ impl DaemonBridge {
         title: Option<String>,
         purpose: SpawnPurpose,
     ) {
-        let names_a_pane = matches!(
-            purpose,
-            SpawnPurpose::Split { .. } | SpawnPurpose::Restart { .. }
-        );
-        if names_a_pane && !self.accepts_pane_ops() {
-            return;
-        }
-        let Some((client, connection_generation)) = self.unaddressed_client() else {
+        // Refused until accepted: the new pane belongs in the tree of that daemon only.
+        let Some((client, connection_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
             return;
         };
         let initial_size = request.size;
@@ -2059,7 +2064,7 @@ async fn shut_down_daemon(client: Arc<DaemonClient>) -> Shutdown {
                 Err(err) => is_no_listener_error(&err),
                 // Still listening: only another daemon's identity proves the old one left.
                 Ok(next) => match (identify(&next).await, retiring) {
-                    (Ok((_, now)), Some(old)) => !same_daemon(old, now, false),
+                    (Ok((_, now)), Some(old)) => is_other_daemon(old, now),
                     _ => false,
                 },
             }
@@ -3025,15 +3030,18 @@ mod tests {
         assert!(!same_daemon(id(Some(1)), id(Some(2)), false));
         // A layout saved before instance ids, against a daemon that has one.
         assert!(!same_daemon(id(None), id(Some(2)), false));
-        // Two daemons without ids: unchanged, unless this app just restarted it.
-        assert!(same_daemon(id(None), id(None), false));
-        assert!(!same_daemon(id(None), id(None), true));
+        // Two daemons without ids: the same one only by a known, equal process id.
         let old = |pid| DaemonStamp {
             instance_id: None,
             pid: Some(pid),
         };
+        assert!(same_daemon(old(10), old(10), false));
+        assert!(!same_daemon(old(10), old(10), true));
         assert!(!same_daemon(old(10), old(11), false));
-        assert!(same_daemon(id(None), old(11), false));
+        assert!(!same_daemon(id(None), old(11), false));
+        assert!(!same_daemon(id(None), id(None), false));
+        // Which is not proof that a daemon asked to stop has left.
+        assert!(!is_other_daemon(id(None), id(None)));
     }
 
     #[test]
