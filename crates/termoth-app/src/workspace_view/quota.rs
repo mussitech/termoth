@@ -179,15 +179,13 @@ impl QuotaState {
         }
     }
 
-    /// What the keys can be on, in their order.
-    fn targets(&self, now_ms: u64) -> Vec<QuotaFocus> {
+    /// What the keys can be on, in their order. It changes only with the sheet or a reading.
+    fn targets(&self) -> Vec<QuotaFocus> {
         let mut targets: Vec<QuotaFocus> = match &self.sheet {
-            Sheet::Resume(choice) => {
-                accounts_to_resume_on(self.answer.accounts(), choice.tool, now_ms)
-                    .into_iter()
-                    .map(|account| QuotaFocus::Account(account.name.clone()))
-                    .collect()
-            }
+            Sheet::Resume(choice) => accounts_to_resume_on(&self.answer, choice.tool)
+                .into_iter()
+                .map(|account| QuotaFocus::Account(account.name.clone()))
+                .collect(),
             _ => Vec::new(),
         };
         targets.extend([QuotaFocus::Refresh, QuotaFocus::Close]);
@@ -203,7 +201,7 @@ impl QuotaState {
 
     fn step_focus(&mut self, forward: bool) {
         self.hold_for_scroll();
-        let targets = self.targets(unix_now_ms());
+        let targets = self.targets();
         let focused = self.keys.shown(&targets);
         let at = targets.iter().position(|target| *target == focused);
         let count = targets.len();
@@ -274,10 +272,9 @@ impl WorkspaceView {
             }
             Ok(None) => QuotaAnswer::Unsupported,
         };
-        let now_ms = unix_now_ms();
-        let before = self.quota.targets(now_ms);
+        let before = self.quota.targets();
         self.quota.answer = std::mem::take(&mut self.quota.answer).followed_by(answer);
-        let after = self.quota.targets(now_ms);
+        let after = self.quota.targets();
         let moved = self.quota.keys.follow(&before, &after, Instant::now());
         // A reading moves the focused row into view, unless the person had scrolled off it.
         if moved || !self.quota.row.is_out_of_view() {
@@ -321,7 +318,7 @@ impl WorkspaceView {
     fn show_quota_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.quota.sheet = sheet;
-        let targets = self.quota.targets(unix_now_ms());
+        let targets = self.quota.targets();
         self.quota.keys = KeyFocus::default();
         // Holds the account that is shown focused from the start.
         self.quota.keys.follow(&targets, &targets, Instant::now());
@@ -418,7 +415,7 @@ impl WorkspaceView {
             }
             "r" if !held => self.read_quota(true),
             "enter" | "space" if !held => {
-                let targets = self.quota.targets(unix_now_ms());
+                let targets = self.quota.targets();
                 self.quota.hold_for_scroll();
                 // An account not known to be in view is shown first.
                 let row = &self.quota.row;
@@ -461,12 +458,11 @@ impl WorkspaceView {
             Sheet::Overview => None,
             Sheet::Resume(choice) => Some(choice),
         };
-        let now_ms = unix_now_ms();
         let sheet = QuotaSheetView {
             answer: &self.quota.answer,
             reading: self.quota.reading,
-            now_ms,
-            focus: self.quota.keys.shown(&self.quota.targets(now_ms)),
+            now_ms: unix_now_ms(),
+            focus: self.quota.keys.shown(&self.quota.targets()),
             choice,
             row: &self.quota.row,
             other_resume_pending: self.peer_resume.is_some(),

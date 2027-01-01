@@ -123,13 +123,18 @@ pub fn group_accounts(entries: &[MthopQuotaEntry]) -> Vec<QuotaAccount> {
 }
 
 /// The accounts a session of `tool` can be resumed on: the one with most left first, then those
-/// of which nothing is known, then those that reported an error.
+/// of which nothing is known, then those that reported an error. The order is the one the reading
+/// gave, never the clock's: a limit that resets later must not move an account under the keys.
 #[must_use]
-pub fn accounts_to_resume_on(
-    accounts: &[QuotaAccount],
-    tool: CodingAgent,
-    now_ms: u64,
-) -> Vec<&QuotaAccount> {
+pub fn accounts_to_resume_on(answer: &QuotaAnswer, tool: CodingAgent) -> Vec<&QuotaAccount> {
+    let QuotaAnswer::Read {
+        read_at_ms,
+        accounts,
+        ..
+    } = answer
+    else {
+        return Vec::new();
+    };
     let mut usable: Vec<&QuotaAccount> = accounts
         .iter()
         .filter(|account| {
@@ -137,8 +142,8 @@ pub fn accounts_to_resume_on(
         })
         .collect();
     usable.sort_by(|a, b| {
-        b.percent_left(now_ms)
-            .cmp(&a.percent_left(now_ms))
+        b.percent_left(*read_at_ms)
+            .cmp(&a.percent_left(*read_at_ms))
             .then_with(|| a.error.is_some().cmp(&b.error.is_some()))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -558,7 +563,7 @@ pub fn render_quota_sheet(
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
 
     let accounts: Vec<&QuotaAccount> = match view.choice {
-        Some(choice) => accounts_to_resume_on(view.answer.accounts(), choice.tool, view.now_ms),
+        Some(choice) => accounts_to_resume_on(view.answer, choice.tool),
         None => view.answer.accounts().iter().collect(),
     };
     // The rows are the list's own children, so that the keys can scroll to one.
@@ -815,7 +820,8 @@ mod tests {
 
     #[test]
     fn the_choice_has_the_tools_accounts_with_the_tightest_limit_deciding() {
-        let accounts = group_accounts(&[
+        const RESET_MS: u64 = 1_000;
+        let mut accounts = group_accounts(&[
             entry("unknown", "claude", true, None),
             entry("roomy-then-tight", "claude", true, Some(90)),
             entry("steady", "claude", true, Some(40)),
@@ -823,10 +829,26 @@ mod tests {
             entry("other-tool", "agy", true, Some(100)),
             entry("not-usable", "claude", false, Some(100)),
         ]);
-        let order: Vec<&str> = accounts_to_resume_on(&accounts, CodingAgent::Claude, 0)
-            .into_iter()
-            .map(|account| account.name.as_str())
-            .collect();
-        assert_eq!(order, ["steady", "roomy-then-tight", "unknown"]);
+        // The tight limit of one account resets at `RESET_MS`.
+        for limit in accounts.iter_mut().flat_map(|account| &mut account.limits) {
+            if limit.percent_left == Some(5) {
+                limit.resets_at_ms = Some(RESET_MS);
+            }
+        }
+        let order = |read_at_ms| -> Vec<String> {
+            let answer = QuotaAnswer::Read {
+                read_at_ms,
+                accounts: accounts.clone(),
+                failure: None,
+            };
+            accounts_to_resume_on(&answer, CodingAgent::Claude)
+                .into_iter()
+                .map(|account| account.name.clone())
+                .collect()
+        };
+        // Read before the reset, the order stays this one however late it is asked.
+        assert_eq!(order(0), ["steady", "roomy-then-tight", "unknown"]);
+        // Only a reading made after it moves the account.
+        assert_eq!(order(RESET_MS), ["roomy-then-tight", "steady", "unknown"]);
     }
 }
