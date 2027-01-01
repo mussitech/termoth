@@ -13,7 +13,9 @@ use termoth_protocol::{
 };
 use termoth_ui::{TermothTheme, mono_font};
 
-use crate::chrome::ask_decision::{render_decision_bar, render_preview_notice, render_reason};
+use crate::chrome::ask_decision::{
+    BAR_HEAD_PX, render_decision_bar, render_preview_with_notice, render_reason,
+};
 use crate::chrome::exact_command::render_exact_command_block;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
@@ -1311,7 +1313,7 @@ pub fn render_asks_hub(
                     .text_size(label_size)
                     .line_height(label_lh)
                     .text_color(theme.colors.papel)
-                    .child(title),
+                    .child(div().w_full().text_ellipsis().line_clamp(2).child(title)),
             );
             if let Some(question) = item.question.as_ref() {
                 card_content = card_content.child(
@@ -1339,15 +1341,17 @@ pub fn render_asks_hub(
                 ));
             } else if !item.summary_detail.is_empty() {
                 let lines = if item.question.is_some() { 3 } else { 1 };
-                card_content = card_content.child(render_ask_summary_preview(
-                    theme,
-                    &item.summary_detail,
-                    lines,
-                ));
-                if item.resolvable {
-                    card_content = card_content
-                        .child(render_preview_notice(theme, item.summary_detail.clone()));
-                }
+                let preview = render_ask_summary_preview(theme, &item.summary_detail, lines);
+                card_content = card_content.child(if item.resolvable {
+                    render_preview_with_notice(
+                        theme,
+                        preview,
+                        item.summary_detail.clone(),
+                        item.payload_may_be_truncated,
+                    )
+                } else {
+                    preview
+                });
             }
 
             // Action strip with strictly fixed-width slots for zero CLS across states.
@@ -1498,7 +1502,8 @@ pub fn render_asks_hub(
                 deny_input = Some(
                     div()
                         .w_full()
-                        .pt(px(2.0))
+                        .h(px(BAR_HEAD_PX))
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1507,7 +1512,7 @@ pub fn render_asks_hub(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .px(px(8.0))
                                 .flex()
                                 .flex_row()
@@ -1527,7 +1532,7 @@ pub fn render_asks_hub(
                                     "asks-hub-send-deny-btn-{item_key}"
                                 )))
                                 .w(px(74.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
@@ -1556,7 +1561,7 @@ pub fn render_asks_hub(
                                     "asks-hub-cancel-deny-btn-{item_key}"
                                 )))
                                 .w(px(24.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
@@ -1581,8 +1586,13 @@ pub fn render_asks_hub(
             }
 
             if pinned {
-                let bar = render_decision_bar(theme, item, ExactSurface::AsksHub, action_row);
-                decision_bar = Some(bar.children(deny_input));
+                decision_bar = Some(render_decision_bar(
+                    theme,
+                    item,
+                    ExactSurface::AsksHub,
+                    action_row,
+                    deny_input,
+                ));
             } else {
                 card_content = card_content.child(action_row).children(deny_input);
             }

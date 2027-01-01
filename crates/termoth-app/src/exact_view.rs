@@ -113,7 +113,7 @@ struct Surface {
 pub enum OutOfView {
     /// It is longer than its block.
     Longer,
-    /// It fits its block, which the list around it cuts.
+    /// The list around the block cuts it: all of it, or rows of a command that fits the block.
     ScrolledAway,
 }
 

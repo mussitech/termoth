@@ -42,7 +42,7 @@ use crate::chrome::agent_view::{
     filter_inline_approvals, group_peers, offline_group_shown, render_agent_view,
     sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
-use crate::chrome::ask_decision::{one_line, split_reason};
+use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
     AgentQuestion, AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
     PAYLOAD_TRUNCATION_BYTE_THRESHOLD, ask_list_child_index, can_resolve_ask, format_age,
@@ -435,6 +435,10 @@ pub struct WorkspaceView {
     asks_hub_deny_reason_editing: Option<String>,
     asks_hub_scroll_handle: ScrollHandle,
     asks_hub_action_guard_until: Option<Instant>,
+    /// The open cards and the deny reason field as last drawn: the ask of each.
+    drawn_cards: [Option<String>; 3],
+    /// Clicks on Approve and Deny are ignored until then; keys act on the selection and are not.
+    card_click_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
@@ -747,6 +751,8 @@ impl WorkspaceView {
             asks_hub_deny_reason_editing: None,
             asks_hub_scroll_handle: ScrollHandle::default(),
             asks_hub_action_guard_until: None,
+            drawn_cards: Default::default(),
+            card_click_guard_until: None,
             truncated_ask_ids: HashSet::new(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
@@ -2068,6 +2074,29 @@ impl WorkspaceView {
         }
     }
 
+    /// A card that opened or closed, or the deny reason field, moved what is under the pointer.
+    /// Called as the frame is built, so that no path that changes them is missed.
+    fn guard_clicks_if_cards_changed(&mut self) {
+        let cards = [
+            &self.control_plane.asks_hub.expanded_ask_id,
+            &self.agent_view_expanded_ask_id,
+            &self.asks_hub_deny_reason_editing,
+        ];
+        if self.drawn_cards.iter().ne(cards) {
+            self.drawn_cards = cards.map(Clone::clone);
+            self.card_click_guard_until = Some(Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD);
+        }
+    }
+
+    fn resolve_ask_by_click(&mut self, ask_id: &str, decision: ApprovalDecision) {
+        if self
+            .card_click_guard_until
+            .is_none_or(|until| Instant::now() >= until)
+        {
+            self.resolve_ask_decision(ask_id, decision);
+        }
+    }
+
     fn arm_asks_hub_action_guard_if_shifted(&mut self, before: Option<&[String]>) {
         if !self.is_approval_surface_visible() {
             return;
@@ -2088,7 +2117,6 @@ impl WorkspaceView {
     fn toggle_agent_view_inspect_ask(&mut self, ask_id: &str) {
         if self.agent_view_expanded_ask_id.as_deref() == Some(ask_id) {
             self.agent_view_expanded_ask_id = None;
-            self.arm_approval_surface_mount_guard();
             return;
         }
         let valid = self
@@ -2099,8 +2127,6 @@ impl WorkspaceView {
         if valid {
             self.agent_view_expanded_ask_id = Some(ask_id.to_owned());
         }
-        // The buttons move between the card and the bar, maybe under the pointer.
-        self.arm_approval_surface_mount_guard();
     }
 
     fn prune_agent_view_expanded_ask(&mut self) {
@@ -5629,7 +5655,6 @@ impl WorkspaceView {
                                     self.control_plane.selected_ask().map(|a| a.ask_id.clone())
                                 {
                                     self.control_plane.toggle_inspect_ask(&ask_id);
-                                    self.arm_approval_surface_mount_guard();
                                     cx.notify();
                                 }
                                 cx.stop_propagation();
@@ -6272,42 +6297,35 @@ impl WorkspaceView {
                 .map(|peer| peer.status != MthopPeerStatus::Offline),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
+        let expanded = expanded_id == Some(ask.ask_id.as_str());
+        let is_hook = ask.source == PendingAskSource::HookApproval;
+        let text = card_text(
+            |raw| self.sanitize_control_plane_multiline(raw),
+            &ask.title,
+            &ask.detail,
+            is_hook,
+            self.truncated_ask_ids.contains(&ask.ask_id),
+        );
         // A question between agents is titled from its parties.
         let title = if question.is_some() {
             SharedString::default()
+        } else if text.title.trim().is_empty() {
+            SharedString::from("Pending ask")
         } else {
-            let title_sanitized = one_line(&self.sanitize_control_plane_multiline(&ask.title));
-            if title_sanitized.trim().is_empty() {
-                SharedString::from("Pending ask")
-            } else {
-                SharedString::from(title_sanitized)
-            }
-        };
-        let expanded = expanded_id == Some(ask.ask_id.as_str());
-        let detail = self.sanitize_control_plane_multiline(&ask.detail);
-        let payload_may_be_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
-            || detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
-            || self.truncated_ask_ids.contains(&ask.ask_id);
-        let is_hook = ask.source == PendingAskSource::HookApproval;
-        // The reason ends the detail, so a cut detail has lost it.
-        let (command, reason) = match split_reason(&detail) {
-            _ if is_hook && payload_may_be_truncated => {
-                (detail.as_str(), "not shown, the text was cut")
-            }
-            Some(split) if is_hook => split,
-            _ => (detail.as_str(), ""),
+            SharedString::from(text.title)
         };
         // The expanded payload replaces the summary.
         let summary_detail = if expanded {
             SharedString::default()
         } else if is_hook {
-            SharedString::from(one_line(command))
+            SharedString::from(text.preview)
         } else {
             SharedString::from(self.sanitize(&ask.detail))
         };
-        let reason = SharedString::from(one_line(reason));
+        let reason = SharedString::from(text.reason);
+        let payload_may_be_truncated = text.cut;
         let expanded_detail = if expanded {
-            SharedString::from(detail)
+            SharedString::from(text.detail)
         } else {
             SharedString::from("")
         };
@@ -7262,7 +7280,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                        this.resolve_ask_by_click(&ask_id, ApprovalDecision::Approve);
                         cx.notify();
                     });
                 })
@@ -7272,7 +7290,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                        this.resolve_ask_by_click(&ask_id, ApprovalDecision::Deny);
                         cx.notify();
                     });
                 })
@@ -7389,6 +7407,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_hook_pane_labels();
         self.sync_exact_command();
+        self.guard_clicks_if_cards_changed();
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.live_drag.is_some() && !cx.has_active_drag() {
@@ -8566,7 +8585,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                            this.resolve_ask_by_click(&ask_id, ApprovalDecision::Approve);
                             cx.notify();
                         });
                     })
@@ -8575,7 +8594,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                            this.resolve_ask_by_click(&ask_id, ApprovalDecision::Deny);
                             cx.notify();
                         });
                     })
@@ -8590,7 +8609,6 @@ impl Render for WorkspaceView {
                                 this.cancel_asks_hub_deny_reason_editing();
                             }
                             this.control_plane.toggle_inspect_ask(&ask_id);
-                            this.arm_approval_surface_mount_guard();
                             cx.notify();
                         });
                     })

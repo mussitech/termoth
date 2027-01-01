@@ -446,9 +446,12 @@ impl Element for ExactBlock {
             },
         );
 
+        let none_on_screen = band_bottom - band_top < 0.5;
         lines.set_out_of_view(
             self.surface,
-            if rows.len() > shown {
+            if none_on_screen {
+                Some(OutOfView::ScrolledAway)
+            } else if rows.len() > shown {
                 Some(OutOfView::Longer)
             } else {
                 (on_screen.clipped > 0).then_some(OutOfView::ScrolledAway)

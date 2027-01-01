@@ -15,7 +15,7 @@ use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_
 use termoth_theme::CursorState;
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::ask_decision::{render_decision_bar, render_preview_notice, render_reason};
+use crate::chrome::ask_decision::{render_decision_bar, render_preview_with_notice, render_reason};
 use crate::chrome::asks_hub::{
     AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
     is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
@@ -2323,7 +2323,13 @@ fn render_inline_approvals_strip(
                     .text_size(label_size)
                     .line_height(label_lh)
                     .text_color(theme.colors.papel)
-                    .child(item.title.clone()),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(item.title.clone()),
+                    ),
             );
 
         if !item.expanded && !item.reason.is_empty() {
@@ -2339,9 +2345,12 @@ fn render_inline_approvals_strip(
                 stream_scroll_handle,
             ));
         } else if !item.summary_detail.is_empty() {
-            content = content
-                .child(render_ask_summary_preview(theme, &item.summary_detail, 1))
-                .child(render_preview_notice(theme, item.summary_detail.clone()));
+            content = content.child(render_preview_with_notice(
+                theme,
+                render_ask_summary_preview(theme, &item.summary_detail, 1),
+                item.summary_detail.clone(),
+                item.payload_may_be_truncated,
+            ));
         }
 
         let primary_actions = render_cas_action_buttons(
@@ -2408,6 +2417,7 @@ fn render_inline_approvals_strip(
                 item,
                 ExactSurface::AgentView,
                 action_row,
+                None,
             ));
         } else {
             content = content.child(action_row);
