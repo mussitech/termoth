@@ -129,6 +129,19 @@ fn interactive_shell_request() -> SpawnPaneRequest {
     }
 }
 
+/// Connects a client that is sure to receive every later broadcast.
+///
+/// `connect` returns once the socket is queued, before the daemon registers the client, and a
+/// broadcast is not replayed. The ping reply proves the registration.
+async fn connect_observer(
+    endpoint: &IpcEndpoint,
+) -> Result<(DaemonClient, DaemonEventStream), Box<dyn Error>> {
+    let mut client = DaemonClient::connect(endpoint).await?;
+    let events = client.take_events().ok_or("expected events stream")?;
+    client.ping().await?;
+    Ok((client, events))
+}
+
 async fn wait_for_approval_request(
     events: &mut DaemonEventStream,
     timeout: Duration,
@@ -224,10 +237,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut observer = DaemonClient::connect(&endpoint).await?;
-    let mut events = observer
-        .take_events()
-        .ok_or("expected DaemonEventStream from observer")?;
+    let (observer, mut events) = connect_observer(&endpoint).await?;
 
     // Assemble synthetic secret dynamically so OSS hygiene scanners never mistake it for live creds.
     let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
@@ -619,10 +629,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut client = DaemonClient::connect(&endpoint).await?;
-    let mut events = client
-        .take_events()
-        .ok_or("expected DaemonEventStream from client")?;
+    let (client, mut events) = connect_observer(&endpoint).await?;
 
     // Submit P1 (Normal) FIRST and P0 (Critical) SECOND so priority sorting must reorder them.
     let p1_digest = compute_payload_sha256(b"p1-safe-command");
@@ -790,8 +797,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         let (_tx, rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move { server.serve_until(rx).await });
 
-        let mut client = DaemonClient::connect(&endpoint).await?;
-        let mut events = client.take_events().ok_or("expected events stream")?;
+        let (client, mut events) = connect_observer(&endpoint).await?;
         let digest1 = compute_payload_sha256(b"first-lifetime-approval");
 
         let submitter = DaemonClient::connect(&endpoint).await?;
@@ -848,8 +854,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         let (_tx, rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move { server.serve_until(rx).await });
 
-        let mut client = DaemonClient::connect(&endpoint).await?;
-        let mut events = client.take_events().ok_or("expected events stream")?;
+        let (client, mut events) = connect_observer(&endpoint).await?;
         let digest2 = compute_payload_sha256(b"second-lifetime-approval");
 
         let submitter = DaemonClient::connect(&endpoint).await?;
@@ -1707,10 +1712,7 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut client = DaemonClient::connect(&endpoint).await?;
-    let mut events = client.take_events().ok_or("expected events stream")?;
-    // A reply proves the daemon registered this client, so it receives the approval broadcast.
-    client.ping().await?;
+    let (client, mut events) = connect_observer(&endpoint).await?;
     let digest = compute_payload_sha256(b"pending-across-duplicate-start");
     let submitter = DaemonClient::connect(&endpoint).await?;
     let submit_task = tokio::spawn(async move {
@@ -1854,6 +1856,87 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
     poll_asks(&client, raised).await?;
     fs::remove_file(&decisions)?;
     poll_asks(&client, cleared).await?;
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
+    Ok(())
+}
+
+/// Real processes: the OS lineage must lead from a session nested in a pane to that pane.
+#[cfg(unix)]
+#[tokio::test]
+async fn mthop_sessions_are_placed_in_their_pane() -> Result<(), Box<dyn Error>> {
+    use termoth_protocol::MthopPeerLocation;
+
+    let tmp = TempDirGuard::new("peer-pane")?;
+    let mthop_db_path = tmp.path().join("bus.db");
+    let pid_file = tmp.path().join("nested.pid");
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("d.sock"));
+    let mut config = DaemonConfig::new(
+        endpoint.clone(),
+        StoreConfig::Path(tmp.path().join("state.db")),
+    );
+    config.mthop_db_path = Some(mthop_db_path.clone());
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let client = DaemonClient::connect(&endpoint).await?;
+
+    let mut request = interactive_shell_request();
+    request.args = vec![
+        "-c".to_owned(),
+        // A shell between the pane's shell and the process; renamed so the pid reads whole.
+        "sh -c 'sleep 60 & echo $! > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; wait' \"$0\"; :".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let pane_id = client.spawn_pane(request, None).await?;
+    let nested_pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                return pid.trim().parse::<i64>();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+
+    // Both long names are cut to the same displayed text.
+    let long = "n".repeat(2_000);
+    let used_at = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    {
+        let conn = Connection::open(&mthop_db_path)?;
+        conn.execute_batch(MTHOP_V5_DDL)?;
+        for (name, pid) in [
+            (format!("{long}-inside"), nested_pid),
+            (format!("{long}-outside"), i64::from(std::process::id())),
+            ("z-closed".to_owned(), 0),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (name, account, cwd, pid, used_at) VALUES (?1, 'a', '/w', ?2, ?3)",
+                rusqlite::params![name, pid, used_at],
+            )?;
+        }
+    }
+
+    let located = client
+        .list_mthop_peer_locations()
+        .await?
+        .ok_or("expected a daemon that answers")?;
+    let locations: Vec<MthopPeerLocation> = located.iter().map(|p| p.location).collect();
+    assert_eq!(
+        locations,
+        vec![
+            MthopPeerLocation::InPane(pane_id),
+            MthopPeerLocation::Outside,
+            MthopPeerLocation::Closed,
+        ]
+    );
+    assert_eq!(located[0].peer.name, located[1].peer.name);
+    assert_ne!(located[0].key, located[1].key);
 
     client.shutdown().await?;
     drop(client);

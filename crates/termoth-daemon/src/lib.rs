@@ -27,6 +27,7 @@ mod lock_file;
 mod offload;
 mod pane_actor;
 mod pane_start;
+mod peer_pane;
 mod scan_monitor;
 mod server;
 mod store_worker;

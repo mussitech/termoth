@@ -40,6 +40,31 @@ pub const LIST_PACKS_MIN_MINOR: u16 = 5;
 /// [`ClientMessage::MthopBusState`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_BUS_STATE_MIN_MINOR: u16 = 7;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ListMthopPeerLocations`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_PEER_LOCATIONS_MIN_MINOR: u16 = 9;
+
+/// Where an `mthop` session appears to run. The session's process id and last use are what the
+/// `mthop` bus declares; the daemon verifies only that process's ancestry. Good enough to focus a
+/// pane, never proof of who the session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopPeerLocation {
+    InPane(PaneId),
+    /// Running, but not found under one of this daemon's panes, or in doubt.
+    Outside,
+    Closed,
+}
+
+/// One peer with its location, read from one snapshot so equal names cannot be mixed up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopPeerLocated {
+    /// Opaque hash of the session's name: the same while the name and the daemon are. A rename
+    /// changes it, and a later session under an old name gets that name's key.
+    pub key: u64,
+    pub peer: MthopPeerSummary,
+    pub location: MthopPeerLocation,
+}
+
 /// Whether the read-only `mthop` bus could be read, and why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopBusState {
@@ -703,6 +728,9 @@ pub enum ClientMessage {
         approval_id: ApprovalId,
         expected_payload_sha256: [u8; 32],
     },
+    /// Query the `mthop` peers with the pane each one runs in. Send only when the daemon's
+    /// `Pong` reports at least [`MTHOP_PEER_LOCATIONS_MIN_MINOR`].
+    ListMthopPeerLocations,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -762,6 +790,7 @@ impl fmt::Debug for ClientMessage {
             Self::DaemonInfo => f.write_str("DaemonInfo"),
             Self::ListPacks => f.write_str("ListPacks"),
             Self::MthopBusState => f.write_str("MthopBusState"),
+            Self::ListMthopPeerLocations => f.write_str("ListMthopPeerLocations"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -846,6 +875,7 @@ impl ClientMessage {
             | Self::DaemonInfo
             | Self::ListPacks
             | Self::MthopBusState
+            | Self::ListMthopPeerLocations
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -954,6 +984,11 @@ pub enum DaemonMessage {
         approval_id: ApprovalId,
         payload_sha256: [u8; 32],
         command: Option<ExactCommand>,
+    },
+    /// Reply to [`ClientMessage::ListMthopPeerLocations`], at most [`MAX_MTHOP_PEERS`] entries in
+    /// the order of [`DaemonMessage::MthopPeersList`].
+    MthopPeerLocations {
+        peers: Vec<MthopPeerLocated>,
     },
 }
 
@@ -1090,6 +1125,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopBusState")
                 .field("state", state)
                 .finish(),
+            Self::MthopPeerLocations { peers } => f
+                .debug_struct("MthopPeerLocations")
+                .field("peers_len", &peers.len())
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1126,6 +1165,7 @@ impl DaemonMessage {
             | Self::DaemonInfo { .. }
             | Self::PacksList { .. }
             | Self::MthopBusState { .. }
+            | Self::MthopPeerLocations { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

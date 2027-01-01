@@ -4,6 +4,142 @@
 //! All `unsafe` interactions in `termoth-pty` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
 
+/// Who started a process and when: all that is read to walk up a process tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessLineage {
+    pub parent_pid: u32,
+    /// Unix time in milliseconds.
+    pub started_at_ms: u64,
+}
+
+/// A reader of the parent and start time of one process at a time, for one walk of the process
+/// tree. It gives `None` when the OS will not tell (no such process, another user's on macOS, or
+/// an OS without support). Never reads arguments or environment.
+#[cfg(not(target_os = "linux"))]
+pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
+    process_lineage
+}
+
+#[cfg(target_os = "macos")]
+fn process_lineage(pid: u32) -> Option<ProcessLineage> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers, for which all zeroes is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
+    // SAFETY: `info` is a valid output buffer of exactly `size` bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    (read == size).then(|| ProcessLineage {
+        parent_pid: info.pbi_ppid,
+        started_at_ms: info
+            .pbi_start_tvsec
+            .saturating_mul(1_000)
+            .saturating_add(info.pbi_start_tvusec / 1_000),
+    })
+}
+
+/// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
+/// one walk of the process tree. The boot time is read once, here, so that a clock step cannot
+/// reorder the start times of one walk. Never reads arguments or environment.
+#[cfg(target_os = "linux")]
+pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
+    let boot_seconds: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()
+    });
+    move |pid| process_lineage(pid, boot_seconds?)
+}
+
+#[cfg(target_os = "linux")]
+fn process_lineage(pid: u32, boot_seconds: u64) -> Option<ProcessLineage> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    // The process name sits in parentheses and may itself hold spaces and parentheses.
+    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
+    // Fields 4 (parent) and 22 (start, in clock ticks since boot) of proc(5).
+    let parent_pid = fields.nth(1)?.parse().ok()?;
+    let ticks: u64 = fields.nth(17)?.parse().ok()?;
+    // SAFETY: `sysconf` takes a plain value and has no preconditions.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|hz| *hz > 0)?;
+    Some(ProcessLineage {
+        parent_pid,
+        started_at_ms: boot_seconds
+            .saturating_mul(1_000)
+            .saturating_add(ticks.saturating_mul(1_000) / per_second),
+    })
+}
+
+/// No way to ask about a single process here.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_lineage(_pid: u32) -> Option<ProcessLineage> {
+    None
+}
+
+/// Windows keeps the parent id after the parent exits, so callers must compare start times.
+/// `None` when the process cannot be opened.
+#[cfg(windows)]
+fn process_lineage(pid: u32) -> Option<ProcessLineage> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// 100 ns intervals between 1601-01-01 and 1970-01-01.
+    const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+
+    if pid == 0 {
+        return None;
+    }
+    let basic_size = u32::try_from(std::mem::size_of::<PROCESS_BASIC_INFORMATION>()).ok()?;
+    // SAFETY: `OpenProcess` takes plain values and returns null on failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut basic = PROCESS_BASIC_INFORMATION::default();
+    // SAFETY: `handle` is open with query access and `basic` is a valid buffer of the size given.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            std::ptr::from_mut(&mut basic).cast(),
+            basic_size,
+            std::ptr::null_mut(),
+        )
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `handle` has query access and all four outputs are valid `FILETIME`s.
+    let timed =
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    // SAFETY: `handle` is owned here and closed exactly once.
+    unsafe { CloseHandle(handle) };
+    if status < 0 || timed == 0 {
+        return None;
+    }
+    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some(ProcessLineage {
+        parent_pid: u32::try_from(basic.InheritedFromUniqueProcessId).ok()?,
+        started_at_ms: created.checked_sub(UNIX_EPOCH_FILETIME)? / 10_000,
+    })
+}
+
 /// Whether a process with this id exists, without reading anything about it.
 ///
 /// A process of another user counts as existing, and so does one the OS refuses to tell about:
