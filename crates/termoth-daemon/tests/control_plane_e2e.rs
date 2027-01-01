@@ -19,9 +19,10 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, HookEventCursor, HookEventNotice, HookHistoryQuery,
-    MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
+    ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor, HookEventNotice,
+    HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+    encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -2074,27 +2075,31 @@ async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let (observer, mut events) = connect_observer(&endpoint).await?;
 
-    let submitter = DaemonClient::connect(&endpoint).await?;
-    let submit = tokio::spawn(async move {
-        submitter
-            .submit_approval(SubmitApprovalRequest {
-                pane_id: None,
-                agent_kind: "claude".to_owned(),
-                hook_event: "PermissionRequest".to_owned(),
-                summary: "Late approval".to_owned(),
-                redacted_command: "echo late".to_owned(),
-                payload_sha256: [1; 32],
-                risk_level: ApprovalRiskLevel::Normal,
-                reason: "late".to_owned(),
-                timeout_ms: 2_000,
-            })
-            .await
+    let mut requester = connect_endpoint(&endpoint).await?;
+    let submit = ClientMessage::SubmitApproval(SubmitApprovalRequest {
+        pane_id: None,
+        agent_kind: "claude".to_owned(),
+        hook_event: "PermissionRequest".to_owned(),
+        summary: "Late approval".to_owned(),
+        redacted_command: "echo late".to_owned(),
+        payload_sha256: [1; 32],
+        risk_level: ApprovalRiskLevel::Normal,
+        reason: "late".to_owned(),
+        timeout_ms: 120_000,
     });
+    write_framed(
+        &mut requester,
+        submit.default_lane(),
+        &Envelope::new(10, submit),
+    )
+    .await?;
     let request = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
 
-    // The approval's write waits on the lock while its requester times out.
+    // The approval's write waits on the lock, and its requester leaves meanwhile.
     let lock = Connection::open(&db_path)?;
     lock.execute_batch("BEGIN IMMEDIATE")?;
+    // The approving connection waits for the write, so another one watches.
+    let watcher = DaemonClient::connect(&endpoint).await?;
     let approve = tokio::spawn(async move {
         observer
             .resolve_approval(
@@ -2105,8 +2110,33 @@ async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
             )
             .await
     });
-    let reply = tokio::time::timeout(Duration::from_secs(10), submit).await???;
-    assert_eq!(reply.outcome, ApprovalOutcome::TimedOut);
+    // A claimed ask is no longer listed: the decision is now being saved.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while watcher
+            .list_pending_asks()
+            .await?
+            .iter()
+            .any(|ask| ask.approval_id == Some(request.approval_id))
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    // A frame the daemon cannot read makes it give the connection up, which can still be read.
+    requester.write_all(&[0; FRAME_HEADER_LEN]).await?;
+    requester.flush().await?;
+    let reply = read_reply_for_req(&mut requester, 10, Duration::from_secs(10)).await?;
+    assert!(
+        matches!(
+            reply,
+            DaemonMessage::ApprovalSubmissionOutcome {
+                outcome: ApprovalOutcome::TimedOut,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
     lock.execute_batch("ROLLBACK")?;
     let approved = tokio::time::timeout(Duration::from_secs(10), approve).await??;
     assert!(
@@ -2114,6 +2144,7 @@ async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
         "{approved:?}"
     );
 
+    drop((requester, watcher));
     shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
     tokio::time::timeout(Duration::from_secs(15), server_task).await???;
     let not_delivered = TimelineBody::NotDelivered.to_string();
