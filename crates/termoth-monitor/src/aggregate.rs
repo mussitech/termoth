@@ -27,6 +27,8 @@ pub struct ProcessRecord {
     pub pid: u32,
     pub parent_pid: Option<u32>,
     pub name: String,
+    /// Start of the process in seconds since the Unix epoch, `0` when unknown.
+    pub start_time: u64,
     pub cpu_percent: f32,
     pub rss_bytes: u64,
 }
@@ -145,6 +147,19 @@ pub fn aggregate_process_tree(
     daemon_pid: Option<u32>,
     targets: &[PaneTarget],
 ) -> ProcessTreeAggregate {
+    aggregate_with_current_names(records, app_pid, daemon_pid, targets, |_| None)
+}
+
+/// [`aggregate_process_tree`] for records whose names may be stale: a process keeps the name it was
+/// first seen with, even after `exec`. A process that execs is a shell or a wrapper, so
+/// `current_name` is asked only about those, and only inside pane trees.
+pub(crate) fn aggregate_with_current_names(
+    records: &[ProcessRecord],
+    app_pid: u32,
+    daemon_pid: Option<u32>,
+    targets: &[PaneTarget],
+    current_name: impl Fn(u32) -> Option<String>,
+) -> ProcessTreeAggregate {
     let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(records.len());
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
 
@@ -194,6 +209,7 @@ pub fn aggregate_process_tree(
         let mut root_name: Option<String> = None;
         let mut best_foreground: Option<(usize, u64, u32, String)> = None;
         // The agent nearest the shell names the pane, whatever it spawns below itself.
+        // Among equals the one started last wins: memory changes between samples.
         let mut nearest_agent: Option<(usize, u64, u32, String)> = None;
 
         if let Some(root_pid) = target.shell_pid
@@ -221,17 +237,25 @@ pub fn aggregate_process_tree(
                         (cpu_percent_sum + f64::from(rec.cpu_percent)).min(MAX_CPU_PERCENT);
                 }
 
-                if let Some(name) = sanitize_process_name(&rec.name) {
+                let name = sanitize_process_name(&rec.name).map(|name| {
+                    if !is_shell_or_wrapper(&name) {
+                        return name;
+                    }
+                    current_name(pid)
+                        .and_then(|current| sanitize_process_name(&current))
+                        .unwrap_or(name)
+                });
+                if let Some(name) = name {
                     if depth == 0 && root_name.is_none() {
                         root_name = Some(name.clone());
                     }
                     if CodingAgent::from_process_name(&name).is_some() {
-                        let rank = (Reverse(depth), rec.rss_bytes, rec.pid);
+                        let rank = (Reverse(depth), rec.start_time, rec.pid);
                         if nearest_agent
                             .as_ref()
-                            .is_none_or(|(d, rss, pid, _)| rank > (Reverse(*d), *rss, *pid))
+                            .is_none_or(|(d, start, pid, _)| rank > (Reverse(*d), *start, *pid))
                         {
-                            nearest_agent = Some((depth, rec.rss_bytes, rec.pid, name.clone()));
+                            nearest_agent = Some((depth, rec.start_time, rec.pid, name.clone()));
                         }
                     }
                     if !is_shell_or_wrapper(&name) {

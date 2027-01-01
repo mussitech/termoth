@@ -17,10 +17,24 @@ fn base_name(name: &str) -> String {
 }
 
 impl CodingAgent {
-    /// Matches a whole executable name, with or without `.exe`, ignoring ASCII case.
+    /// Matches a whole executable name, with or without `.exe`, ignoring ASCII case. The name may
+    /// carry a platform suffix that starts with a known architecture
+    /// (`codex-aarch64-apple-darwin`, possibly cut short by the OS).
     #[must_use]
     pub fn from_process_name(name: &str) -> Option<Self> {
-        match base_name(name).as_str() {
+        let base = base_name(name);
+        let agent = match base.split_once('-') {
+            Some((agent, platform))
+                if matches!(
+                    platform.split('-').next(),
+                    Some("aarch64" | "arm64" | "x86_64" | "x64")
+                ) =>
+            {
+                agent
+            }
+            _ => base.as_str(),
+        };
+        match agent {
             "claude" => Some(Self::Claude),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "codex" => Some(Self::Codex),

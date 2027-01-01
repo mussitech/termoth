@@ -169,6 +169,7 @@ mod tests {
                 pid: 10,
                 parent_pid: Some(1),
                 name: "termoth-app".to_owned(),
+                start_time: 0,
                 cpu_percent: 4.5,
                 rss_bytes: 120 * mib,
             },
@@ -176,6 +177,7 @@ mod tests {
                 pid: 20,
                 parent_pid: Some(1),
                 name: "termothd".to_owned(),
+                start_time: 0,
                 cpu_percent: 1.5,
                 rss_bytes: 30 * mib,
             },
@@ -183,6 +185,7 @@ mod tests {
                 pid: 100,
                 parent_pid: Some(20),
                 name: "-zsh".to_owned(),
+                start_time: 0,
                 cpu_percent: 0.5,
                 rss_bytes: 10 * mib,
             },
@@ -190,6 +193,7 @@ mod tests {
                 pid: 101,
                 parent_pid: Some(100),
                 name: "node".to_owned(),
+                start_time: 0,
                 cpu_percent: 3.0,
                 rss_bytes: 80 * mib,
             },
@@ -197,6 +201,7 @@ mod tests {
                 pid: 102,
                 parent_pid: Some(101),
                 name: "claude".to_owned(),
+                start_time: 0,
                 cpu_percent: 12.5,
                 rss_bytes: 200 * mib,
             },
@@ -204,6 +209,7 @@ mod tests {
                 pid: 200,
                 parent_pid: Some(20),
                 name: "-bash".to_owned(),
+                start_time: 0,
                 cpu_percent: 0.25,
                 rss_bytes: 8 * mib,
             },
@@ -261,6 +267,7 @@ mod tests {
             pid,
             parent_pid: Some(parent),
             name: name.to_owned(),
+            start_time: 0,
             cpu_percent: 1.0,
             rss_bytes: 10,
         };
@@ -287,6 +294,63 @@ mod tests {
         assert_eq!(pane(&records), Some((Some("zsh".to_owned()), 1, 10)));
     }
 
+    /// A child shell that execs must be renamed: `sysinfo` alone keeps the name `sh` for good.
+    #[cfg(unix)]
+    #[test]
+    fn sampler_names_a_shell_after_what_it_execs() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("termoth-monitor-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let agent = dir.join("agy");
+        std::os::unix::fs::symlink("/bin/cat", &agent)?;
+        // Dropping `stdin` ends the child on every path: first the shell, then the `cat` it becomes.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read go; exec \"$0\""])
+            .arg(&agent)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+
+        let mut sampler = ResourceSampler::new();
+        let targets = [PaneTarget {
+            pane_id: PaneId(1),
+            shell_pid: Some(child.id()),
+        }];
+        let mut name = || {
+            sampler
+                .sample(None, &targets)
+                .panes
+                .into_iter()
+                .next()
+                .and_then(|pane| pane.foreground_process)
+        };
+        let before = name();
+        stdin.write_all(b"go\n")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut after = name();
+        while after.as_deref() != Some("agy") && Instant::now() < deadline {
+            std::thread::yield_now();
+            after = name();
+        }
+        drop(stdin);
+        child.wait()?;
+        std::fs::remove_dir_all(&dir)?;
+
+        // macOS `/bin/sh` is itself a launcher for another shell.
+        assert!(
+            before
+                .as_deref()
+                .is_some_and(termoth_protocol::is_shell_or_wrapper),
+            "{before:?}"
+        );
+        assert_eq!(after.as_deref(), Some("agy"));
+        Ok(())
+    }
+
     #[test]
     fn aggregate_process_tree_is_immune_to_pid_cycles_and_control_chars() {
         assert_eq!(sanitize_process_name("\x1b-zsh").as_deref(), Some("zsh"));
@@ -300,6 +364,7 @@ mod tests {
                 pid: 20,
                 parent_pid: Some(301),
                 name: "termothd".to_owned(),
+                start_time: 0,
                 cpu_percent: 1.0,
                 rss_bytes: 5000,
             },
@@ -307,6 +372,7 @@ mod tests {
                 pid: 300,
                 parent_pid: Some(302),
                 name: "\x1b-zsh".to_owned(),
+                start_time: 0,
                 cpu_percent: 1.0,
                 rss_bytes: 1000,
             },
@@ -314,6 +380,7 @@ mod tests {
                 pid: 301,
                 parent_pid: Some(300),
                 name: "worker\x00\x1b\n".to_owned(),
+                start_time: 0,
                 cpu_percent: 2.0,
                 rss_bytes: 2000,
             },
@@ -321,6 +388,7 @@ mod tests {
                 pid: 302,
                 parent_pid: Some(301),
                 name: "ag\u{202E}ent\u{200B}\u{2028}\t\x07".to_owned(),
+                start_time: 0,
                 cpu_percent: 3.0,
                 rss_bytes: 3000,
             },

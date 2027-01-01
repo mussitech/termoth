@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
+    UpdateKind,
 };
 
 use crate::aggregate::{
-    ProcessRecord, aggregate_process_tree, normalize_targets, sanitize_percent,
+    ProcessRecord, aggregate_with_current_names, normalize_targets, sanitize_percent,
 };
 use crate::{PaneTarget, SystemMonitorSnapshot};
 
@@ -83,10 +84,13 @@ impl ResourceSampler {
             .refresh_cpu_specifics(CpuRefreshKind::new().with_cpu_usage());
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            ProcessRefreshKind::new().with_cpu().with_memory(),
-        );
+        let mut refresh = ProcessRefreshKind::new().with_cpu().with_memory();
+        // See `current_name`. sysinfo reads this path on every refresh anyway and only keeps it.
+        if cfg!(target_os = "macos") {
+            refresh = refresh.with_exe(UpdateKind::Always);
+        }
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, refresh);
 
         let processes = self.system.processes();
         let mut records = Vec::with_capacity(processes.len());
@@ -95,12 +99,16 @@ impl ResourceSampler {
                 pid: pid.as_u32(),
                 parent_pid: process.parent().map(Pid::as_u32),
                 name: process.name().to_string_lossy().into_owned(),
+                start_time: process.start_time(),
                 cpu_percent: process.cpu_usage(),
                 rss_bytes: process.memory(),
             });
         }
 
-        let aggregated = aggregate_process_tree(&records, self.app_pid, daemon_pid, targets);
+        let aggregated =
+            aggregate_with_current_names(&records, self.app_pid, daemon_pid, targets, |pid| {
+                self.current_name(pid)
+            });
 
         SystemMonitorSnapshot {
             host_cpu_percent: sanitize_percent(self.system.global_cpu_usage(), 100.0),
@@ -115,6 +123,25 @@ impl ResourceSampler {
             daemon_cpu_percent: aggregated.daemon_cpu_percent,
             panes: aggregated.panes,
         }
+    }
+
+    /// The name of `pid` now. `sysinfo` sets a name when it first sees a pid and keeps it through
+    /// `exec`. Both sources here name a symlink by the path given to `exec`, not by its target.
+    #[cfg(target_os = "macos")]
+    fn current_name(&self, pid: u32) -> Option<String> {
+        let exe = self.system.process(Pid::from_u32(pid))?.exe()?;
+        Some(exe.file_name()?.to_string_lossy().into_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_name(&self, pid: u32) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+    }
+
+    /// Windows has no `exec`: a process keeps its image for life.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn current_name(&self, _pid: u32) -> Option<String> {
+        None
     }
 }
 
