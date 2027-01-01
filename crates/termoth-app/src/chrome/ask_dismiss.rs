@@ -204,7 +204,17 @@ impl DismissDialog {
 
     #[must_use]
     pub fn confirmation(&self) -> ConfirmationText {
-        let picked = self.picked();
+        self.confirmation_of(self.picked())
+    }
+
+    /// What the age that takes the most questions says, whichever is selected.
+    #[must_use]
+    pub fn longest_confirmation(&self) -> Option<ConfirmationText> {
+        let (age, _) = self.choices().into_iter().max_by_key(|(_, count)| *count)?;
+        Some(self.confirmation_of(self.taken(Some(age)).cloned().collect()))
+    }
+
+    fn confirmation_of(&self, picked: Vec<DismissTarget>) -> ConfirmationText {
         let total = picked.len();
         let (title, body, confirm) = if total == 1 {
             (

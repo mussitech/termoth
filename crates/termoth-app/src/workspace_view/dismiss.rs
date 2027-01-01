@@ -310,6 +310,7 @@ impl WorkspaceView {
                     .position(|option| *option == age)
                     .unwrap_or_default(),
                 focused: dialog.focus == DialogFocus::Age,
+                longest: dialog.longest_confirmation(),
                 on_select: Rc::new(move |index, _, cx| {
                     let Some(age) = ages.get(index).copied() else {
                         return;
