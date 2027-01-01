@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod bench;
 mod package;
 
 use sha2::{Digest, Sha256};
@@ -122,6 +123,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "stage-dlls" => cmd_stage_dlls(&rest),
         "stage-conpty" => cmd_stage_conpty(&rest),
         "package" => package::cmd_package(&rest),
+        "bench" => bench::cmd_bench(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -145,6 +147,7 @@ fn print_usage() {
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
            cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n\
            cargo xtask package [--out <dir>]\n\
+           cargo xtask bench [--target-dir <dir>] [--json]\n\
          \n\
          package: --out itself must not be a symlink. Symlinked parent directories are followed,\n\
          and the resolved location must be outside the package build directory. The build is\n\
@@ -381,7 +384,10 @@ fn replace_file_atomically(tmp_src: &Path, dst: &Path) -> Result<(), Box<dyn Err
     #[cfg(windows)]
     {
         if fs::rename(tmp_src, dst).is_err() {
-            remove_path_cleanly(dst)?;
+            if let Err(err) = remove_path_cleanly(dst) {
+                let _ = remove_path_cleanly(tmp_src);
+                return Err(err);
+            }
             if let Err(err) = fs::rename(tmp_src, dst) {
                 let _ = remove_path_cleanly(tmp_src);
                 return Err(err.into());

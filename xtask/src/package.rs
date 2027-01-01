@@ -158,7 +158,23 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
 
 /// Which source is being packaged. Informational: a dirty tree is not refused. What this command
 /// itself wrote into `out_dir` does not count.
-fn source_state(root: &Path, out_dir: &Path) -> String {
+pub(super) fn source_state(root: &Path, out_dir: &Path) -> String {
+    // Missing before the first run, when there is nothing of ours to skip.
+    let out = fs::canonicalize(out_dir).ok();
+    source_state_skipping(root, |path| {
+        let Some(out) = &out else {
+            return false;
+        };
+        let first = path
+            .strip_prefix(out)
+            .ok()
+            .and_then(|p| p.components().next());
+        first.is_some_and(|first| first.as_os_str() == LOCK_FILE || has_marker(&out.join(first)))
+    })
+}
+
+/// [`source_state`], where `own` tells which untracked files the caller wrote itself.
+pub(super) fn source_state_skipping(root: &Path, own: impl Fn(&Path) -> bool) -> String {
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         // A global ignore file must not hide an untracked source file.
@@ -190,26 +206,21 @@ fn source_state(root: &Path, out_dir: &Path) -> String {
     );
     let git = |args: &[&str]| own_repository.then(|| git(args)).flatten();
     let commit = git(&["rev-parse", "HEAD"]);
-    // Missing before the first run, when there is nothing of ours to skip.
-    let out = fs::canonicalize(out_dir).ok();
     let top = fs::canonicalize(root).ok();
-    let own = |entry: &str| {
-        let (Some(path), Some(top), Some(out)) = (entry.strip_prefix("?? "), &top, &out) else {
+    let skipped = |entry: &str| {
+        let (Some(path), Some(top)) = (entry.strip_prefix("?? "), &top) else {
             return false;
         };
-        let path = top.join(path);
-        let first = path
-            .strip_prefix(out)
-            .ok()
-            .and_then(|p| p.components().next());
-        first.is_some_and(|first| first.as_os_str() == LOCK_FILE || has_marker(&out.join(first)))
+        own(&top.join(path))
     };
     // `all` lists files one by one, and also overrides a configuration that hides them.
     let status = git(&["status", "--porcelain", "-z", "--untracked-files=all"]);
-    let state = status.map(|changes| match changes.split_terminator('\0').all(own) {
-        true => "clean",
-        false => "dirty",
-    });
+    let state = status.map(
+        |changes| match changes.split_terminator('\0').all(skipped) {
+            true => "clean",
+            false => "dirty",
+        },
+    );
     format!(
         "commit {}\ntree {}\n",
         commit.as_deref().unwrap_or("unknown"),
@@ -484,9 +495,36 @@ fn stage_windows(
         .conpty
         .as_ref()
         .ok_or("no verified ConPTY package for this target")?;
+    copy_conpty(cached, package.triple, work, top)?;
+
+    stage_repo_file(
+        &package.root,
+        &["assets", "icons", "termoth.ico"],
+        top,
+        &["termoth.ico"],
+        0o644,
+    )
+}
+
+/// Puts the ConPTY files a package ships into `dst`, from the verified cache. `work` is an empty
+/// scratch directory.
+pub(super) fn stage_cached_conpty(
+    triple: &str,
+    work: &Path,
+    dst: &Path,
+) -> Result<(), Box<dyn Error>> {
+    copy_conpty(&cached_conpty()?, triple, work, dst)
+}
+
+fn copy_conpty(
+    cached: &CachedArchive,
+    triple: &str,
+    work: &Path,
+    dst: &Path,
+) -> Result<(), Box<dyn Error>> {
     let extracted = work.join("conpty");
     extract_cached(cached, "zip", SymlinkPolicy::ForbidAll, &extracted)?;
-    let arch = match package.triple.starts_with("aarch64") {
+    let arch = match triple.starts_with("aarch64") {
         true => "arm64",
         false => "x64",
     };
@@ -497,16 +535,9 @@ fn stage_windows(
     ] {
         let src = verify_regular_file_under(&extracted, parts)?;
         let file = parts.last().copied().unwrap_or_default();
-        copy_regular_verified(&src, &top.join(file), 0o755)?;
+        copy_regular_verified(&src, &dst.join(file), 0o755)?;
     }
-
-    stage_repo_file(
-        &package.root,
-        &["assets", "icons", "termoth.ico"],
-        top,
-        &["termoth.ico"],
-        0o644,
-    )
+    Ok(())
 }
 
 /// `libghostty-vt` is linked statically on Linux, so no private shared library is shipped.
