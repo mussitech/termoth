@@ -28,7 +28,6 @@ use termoth_protocol::{
     ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
-use termoth_redact::sha256_prefix4;
 use termoth_store::{NOT_KEPT, Store};
 use termoth_vt::{RenderDirtyKind, RenderFrameDelta};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -599,14 +598,17 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
     // Assemble synthetic fixtures dynamically so hygiene scanners never mistake them for live keys.
     let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
     let fake_gh = ["ghp", "_", "0123456789abcdefghij0123456789abcdef"].concat();
-    let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
-    let expected_gh_tag = format!(
-        "[REDACTED:github_token:{}]",
-        sha256_prefix4(fake_gh.as_bytes())
-    );
 
     #[cfg(unix)]
     {
+        use termoth_redact::sha256_prefix4;
+
+        let expected_aws_tag =
+            format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
+        let expected_gh_tag = format!(
+            "[REDACTED:github_token:{}]",
+            sha256_prefix4(fake_gh.as_bytes())
+        );
         let size = TerminalSize {
             cols: 80,
             rows: 24,
