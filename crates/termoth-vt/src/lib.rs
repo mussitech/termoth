@@ -5,6 +5,7 @@
 //!   deterministic teardown ordering and atomic [`TrackedAllocator`] accounting.
 //! - [`KeyEncoder`] wraps `GhosttyKeyEncoder` standalone so UI layers can encode Kitty
 //!   keyboard input locally at 0-RTT from a [`KeyModeState`] snapshot.
+//! - [`MouseEncoder`] wraps `GhosttyMouseEncoder` for whoever owns the [`GhosttyPane`].
 
 mod allocator;
 mod capabilities;
@@ -12,6 +13,7 @@ mod effects;
 mod error;
 mod key_encoder;
 mod kitty;
+mod mouse_encoder;
 mod pane;
 mod prompt_marks;
 mod types;
@@ -22,6 +24,7 @@ pub use error::VtError;
 pub use key_encoder::{
     KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, OptionAsAlt, kitty_key_flags,
 };
+pub use mouse_encoder::{MouseAction, MouseButton, MouseEncoder, MouseEvent};
 pub use pane::{GhosttyPane, PaneConfig, VtEngine};
 pub use types::{
     CellRun, CellStyle, ClipboardEntry, ClipboardLocation, CompressionMode, CompressionStatus,

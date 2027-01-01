@@ -17,11 +17,11 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopForgetRequest, MthopPeerLocation,
-    MthopPeerStatus, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
-    PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, HookDetailKind, KeyModifiers, MAX_HOOK_EVENTS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput,
+    MousePosition, MthopForgetRequest, MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome,
+    MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -3735,6 +3735,13 @@ impl WorkspaceView {
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
             TerminalCanvasEvent::Scroll(to) => self.daemon.scroll_pane(pane_id, *to),
+            TerminalCanvasEvent::Mouse(input) => {
+                let covered = self.has_overlay()
+                    || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
+                if !covered || matches!(input, MouseInput::Release { .. }) {
+                    self.daemon.mouse_input(pane_id, *input);
+                }
+            }
         }
     }
 
@@ -3751,6 +3758,19 @@ impl WorkspaceView {
             canvas.update(cx, |canvas, cx| {
                 canvas.scroll_by(lines.saturating_neg(), cx)
             });
+            return;
+        }
+        if self.daemon.takes_mouse() {
+            // The daemon makes the arrow keys, from the modes the program has when they get there.
+            // One that tracks the mouse keeps them: with Shift held there is no history to move.
+            if !viewport.key_mode_state().mouse_tracking {
+                let input = MouseInput::Wheel {
+                    rows: lines,
+                    at: MousePosition::default(),
+                    mods: KeyModifiers::default(),
+                };
+                self.daemon.mouse_input(pane_id, input);
+            }
             return;
         }
         let steps = lines.unsigned_abs().min(5) as usize;

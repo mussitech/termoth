@@ -20,9 +20,9 @@ use termoth_hook::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor, HookEventNotice,
-    HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
-    encode_frame,
+    HookHistoryQuery, KeyModifiers, MouseButton, MouseInput, MousePosition, MthopPeerStatus,
+    PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -544,6 +544,98 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .ok_or("missing persisted superseded approval")?;
     assert_eq!(row.outcome, Some(StoreApprovalOutcome::Superseded));
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_click_the_program_gets_supersedes_a_pending_approval() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDirGuard::new("mse")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path));
+    config.pty_grace_period_ms = 500;
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let (client, mut events) = connect_observer(&endpoint).await?;
+    let request = interactive_shell_request();
+    let size = request.size;
+    let pane_id = client.spawn_pane(request, None).await?;
+    client.attach_pane(pane_id, size).await?;
+    client
+        .send_input(pane_id, b"printf '\\033[?1003h'\n".to_vec())
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, DaemonEvent::KeyModeChanged { key_mode, .. } if key_mode.mouse_tracking)
+            {
+                return Ok(());
+            }
+        }
+        Err("daemon disconnected before the program asked for the mouse")
+    })
+    .await??;
+
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo waiting-for-a-click" }
+    }))?;
+    let hook_endpoint = endpoint.clone();
+    let hook_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(pane_id);
+        opts.endpoint = Some(hook_endpoint);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+    let approval = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    let button = MouseButton::Left;
+    let at = MousePosition {
+        col: 3,
+        row: 4,
+        ..MousePosition::default()
+    };
+    let mods = KeyModifiers::default();
+    let shift = KeyModifiers {
+        shift: true,
+        ..mods
+    };
+    for input in [
+        MouseInput::Move { at, mods },
+        MouseInput::Wheel { rows: 3, at, mods },
+        MouseInput::Press {
+            button,
+            at,
+            mods: shift,
+        },
+        MouseInput::Release { button, at, mods },
+    ] {
+        assert!(client.mouse_input(pane_id, input).await?);
+    }
+    // Answered on the same connection, so after all of them.
+    let asks = client.list_pending_asks().await?;
+    assert!(
+        asks.iter()
+            .any(|ask| ask.approval_id == Some(approval.approval_id))
+    );
+
+    client
+        .mouse_input(pane_id, MouseInput::Press { button, at, mods })
+        .await?;
+    let (applied, _) =
+        wait_for_approval_resolved(&mut events, approval.approval_id, Duration::from_secs(10))
+            .await?;
+    assert!(!applied);
+    let hook_stdout = tokio::time::timeout(Duration::from_secs(10), hook_task).await??;
+    assert_eq!(hook_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
+
+    client.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(10), server_task).await???;
     Ok(())
 }
 

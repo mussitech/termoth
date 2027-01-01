@@ -17,10 +17,11 @@ use termoth_daemon::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
     HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
-    MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseInput,
+    MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary,
+    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize,
+    TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -707,6 +708,7 @@ struct InputCommand {
 enum InputAction {
     Bytes(Vec<u8>),
     Scroll(ScrollTo),
+    Mouse(MouseInput),
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1462,6 +1464,11 @@ impl DaemonBridge {
                                         .await
                                         .map(|_| ())
                                 }
+                                InputAction::Mouse(input) => {
+                                    run_rpc(input_client.mouse_input(cmd.pane_id, input))
+                                        .await
+                                        .map(|_| ())
+                                }
                             };
                             if let Err(err) = sent {
                                 tracing::debug!(
@@ -1646,7 +1653,10 @@ impl DaemonBridge {
             }
 
             if let Some(mut stream) = event_stream {
-                while let Some(ev) = stream.recv().await {
+                while let Some(mut ev) = stream.recv().await {
+                    if let DaemonEvent::KeyModeChanged { key_mode, .. } = &mut ev {
+                        key_mode.mouse_tracking &= client.takes_mouse();
+                    }
                     let (ui_event, trigger) = map_daemon_event(
                         ev,
                         &control_plane_event_seq,
@@ -1868,7 +1878,9 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match run_rpc(client.attach_pane(pane_id, size)).await {
-                Ok(attached) => {
+                Ok(mut attached) => {
+                    // With a daemon too old to take the mouse it stays the person's.
+                    attached.key_mode.mouse_tracking &= client.takes_mouse();
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneAttached {
                             attached: Box::new(attached),
@@ -1937,6 +1949,43 @@ impl DaemonBridge {
                 "dropping terminal input because fast-lane queue is full or closed"
             );
             false
+        }
+    }
+
+    /// Whether the daemon takes [`Self::mouse_input`].
+    pub fn takes_mouse(&self) -> bool {
+        self.pane_connection()
+            .and_then(|guard| guard.client.clone())
+            .is_some_and(|client| client.takes_mouse())
+    }
+
+    /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
+    pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
+        let Some(tx) = self
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone())
+        else {
+            return;
+        };
+        // Motion leaves room in the lane for what is typed.
+        if matches!(input, MouseInput::Move { .. }) && tx.capacity() < FAST_INPUT_QUEUE_CAPACITY / 2
+        {
+            return;
+        }
+        let action = InputAction::Mouse(input);
+        match tx.try_send(InputCommand { pane_id, action }) {
+            Err(mpsc::error::TrySendError::Full(command))
+                if matches!(input, MouseInput::Release { .. }) =>
+            {
+                self.rt.spawn(async move {
+                    // A closed lane means the daemon is gone, and lets go of the button itself.
+                    let _ = tx.send(command).await;
+                });
+            }
+            Err(_) => {
+                tracing::debug!(%pane_id, "dropping a mouse event because the fast-lane queue is full or closed");
+            }
+            Ok(()) => {}
         }
     }
 

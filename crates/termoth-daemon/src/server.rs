@@ -1013,6 +1013,30 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
             }
         }
+        ClientMessage::MouseInput { pane_id, input } => {
+            // Only who sees the pane has a pointer on it.
+            if !attached_panes.contains(&pane_id) {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            }
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.mouse(client_id, input).await {
+                Ok(pressed) => {
+                    // A click can answer the agent's own prompt as a key can, so once the program
+                    // has it the pending approval no longer stands. Motion, the wheel and a click
+                    // that was not for the program answer nothing and leave it as it is.
+                    if pressed {
+                        state
+                            .control_plane
+                            .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                            .await;
+                    }
+                    optional_reply(req_id, DaemonMessage::Ack)
+                }
+                Err(err) => optional_reply(req_id, error_reply("mouse_failed", &err)),
+            }
+        }
         ClientMessage::ClosePane { pane_id, force } => {
             attached_panes.remove(&pane_id);
             let Some(handle) = state.begin_close_pane(pane_id) else {

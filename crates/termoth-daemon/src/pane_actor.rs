@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use termoth_protocol::{
-    DaemonMessage, HookEventNotice, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    DaemonMessage, HookEventNotice, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
     RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
@@ -20,9 +20,11 @@ use termoth_vt::{
     RenderDirtyKind, RenderFrameDelta, ScrollPosition, SemanticEventKind, VtEffect, VtEngine,
     VtError,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::pane_input::{InputRefused, PaneInput};
+use crate::pane_mouse::{MouseReporter, MouseTarget, PendingMouse};
 use crate::pane_scroll::PendingScrolls;
 use crate::pane_start::PaneStarts;
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
@@ -37,7 +39,6 @@ use crate::{
 pub(crate) type ClientId = u64;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
-const INPUT_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
 pub(crate) const FORCE_CLOSE_GRACE_MS: u64 = 50;
@@ -128,8 +129,6 @@ enum ResizeOutcome {
     GridChanged,
 }
 
-type InputPacket = (Vec<u8>, OwnedSemaphorePermit);
-
 pub(crate) enum PaneCmd {
     Attach {
         req_id: u64,
@@ -150,6 +149,12 @@ pub(crate) enum PaneCmd {
         client_id: ClientId,
         seq: u64,
     },
+    /// A press or a release; `true` when the program gets it.
+    MouseButton {
+        client_id: ClientId,
+        input: MouseInput,
+        reply: oneshot::Sender<bool>,
+    },
     SetTitle {
         title: String,
         reply: oneshot::Sender<Result<(), DaemonError>>,
@@ -169,9 +174,9 @@ pub(crate) struct PaneHandle {
     pane_id: PaneId,
     shell_pid: Option<u32>,
     cmd_tx: mpsc::Sender<PaneCmd>,
-    input_tx: mpsc::Sender<InputPacket>,
-    input_budget: Arc<Semaphore>,
+    input: PaneInput,
     scrolls: Arc<PendingScrolls>,
+    pending_mouse: Arc<PendingMouse>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -215,6 +220,7 @@ impl PaneHandle {
 
         let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
         let initial_key_mode = vt.key_mode_state()?;
+        let mouse = MouseReporter::new()?;
 
         let initial_title = params
             .initial_title
@@ -258,18 +264,15 @@ impl PaneHandle {
 
         // Dedicated FIFO Lane-0 input writer with both count and byte-budget bounds so a stalled
         // child stdin can never exhaust memory or block control commands on the IPC connection.
-        let input_budget = Arc::new(Semaphore::new(MAX_QUEUED_INPUT_BYTES));
-        let (input_tx, mut input_rx) = mpsc::channel::<InputPacket>(INPUT_QUEUE_CAPACITY);
+        let (input, mut input_rx) = PaneInput::new();
         let input_writer = pty_writer.clone();
         let input_pane_id = params.pane_id;
         tokio::task::spawn_blocking(move || {
-            while let Some((bytes, _budget_permit)) = input_rx.blocking_recv() {
-                if bytes.is_empty() {
+            while let Some(packet) = input_rx.blocking_recv() {
+                if packet.bytes.is_empty() {
                     continue;
                 }
-                let res = input_writer.write_all(&bytes);
-                drop(_budget_permit);
-                if let Err(err) = res {
+                if let Err(err) = input_writer.write_all(&packet.bytes) {
                     tracing::debug!(
                         pane_id = %input_pane_id,
                         error = %err,
@@ -299,13 +302,13 @@ impl PaneHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PaneCmd>(CMD_QUEUE_CAPACITY);
         let (done_tx, done_rx) = watch::channel(false);
         let scrolls = Arc::new(PendingScrolls::default());
+        let pending_mouse = Arc::new(PendingMouse::default());
         let actor = PaneActor {
             pane_id: params.pane_id,
             vt,
             pty,
             pty_writer,
-            input_tx: Some(input_tx.clone()),
-            input_budget: Arc::clone(&input_budget),
+            input: Some(input.clone()),
             cmd_rx,
             pty_out_rx: Some(pty_out_rx),
             bridge_handle: Some(bridge_handle),
@@ -335,6 +338,8 @@ impl PaneHandle {
             last_activity: Instant::now(),
             compressed_since_activity: false,
             scrolls: Arc::clone(&scrolls),
+            pending_mouse: Arc::clone(&pending_mouse),
+            mouse,
             bottom_after_alt: false,
         };
 
@@ -344,9 +349,9 @@ impl PaneHandle {
             pane_id: params.pane_id,
             shell_pid,
             cmd_tx,
-            input_tx,
-            input_budget,
+            input,
             scrolls,
+            pending_mouse,
             done_rx,
         })
     }
@@ -417,26 +422,13 @@ impl PaneHandle {
                 "input payload exceeds per-pane queued input byte limit",
             ));
         }
-        let permits = u32::try_from(bytes.len()).map_err(|_| {
-            DaemonError::LimitExceeded("input payload exceeds per-pane queued input byte limit")
-        })?;
-        let budget_permit = self
-            .input_budget
-            .clone()
-            .try_acquire_many_owned(permits)
-            .map_err(|_| DaemonError::InputBackpressure(self.pane_id))?;
-
-        match self.input_tx.try_send((bytes, budget_permit)) {
+        match self.input.try_send(bytes, None) {
             Ok(()) => {
                 self.scrolls.return_to_bottom();
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Err(DaemonError::InputBackpressure(self.pane_id))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(DaemonError::PaneNotFound(self.pane_id))
-            }
+            Err(InputRefused::Full) => Err(DaemonError::InputBackpressure(self.pane_id)),
+            Err(InputRefused::Closed) => Err(DaemonError::PaneNotFound(self.pane_id)),
         }
     }
 
@@ -466,6 +458,37 @@ impl PaneHandle {
         }
         self.scrolls.push(client_id, to);
         Ok(())
+    }
+
+    /// Takes what `client_id` did with the mouse. Resolves to `true` for a press that the program
+    /// gets; motion and the wheel only join those still on the way.
+    pub(crate) async fn mouse(
+        &self,
+        client_id: ClientId,
+        input: MouseInput,
+    ) -> Result<bool, DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
+        match input {
+            MouseInput::Move { .. } | MouseInput::Wheel { .. } => {
+                if self.cmd_tx.is_closed() {
+                    return Err(gone());
+                }
+                self.pending_mouse.push(client_id, input);
+                Ok(false)
+            }
+            MouseInput::Press { .. } | MouseInput::Release { .. } => {
+                let (reply, delivered) = oneshot::channel();
+                self.cmd_tx
+                    .send(PaneCmd::MouseButton {
+                        client_id,
+                        input,
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| gone())?;
+                delivered.await.map_err(|_| gone())
+            }
+        }
     }
 
     pub(crate) async fn set_title(&self, title: String) -> Result<(), DaemonError> {
@@ -713,8 +736,7 @@ struct PaneActor {
     vt: GhosttyPane,
     pty: Arc<PtySession>,
     pty_writer: PtyWriter,
-    input_tx: Option<mpsc::Sender<InputPacket>>,
-    input_budget: Arc<Semaphore>,
+    input: Option<PaneInput>,
     cmd_rx: mpsc::Receiver<PaneCmd>,
     pty_out_rx: Option<mpsc::Receiver<PtyBridgeEvent>>,
     bridge_handle: Option<tokio::task::JoinHandle<()>>,
@@ -745,6 +767,9 @@ struct PaneActor {
     compressed_since_activity: bool,
     /// Shared with the [`PaneHandle`].
     scrolls: Arc<PendingScrolls>,
+    /// Shared with the [`PaneHandle`].
+    pending_mouse: Arc<PendingMouse>,
+    mouse: MouseReporter,
     /// The primary screen must return to the bottom once the alternate one closes.
     bottom_after_alt: bool,
 }
@@ -764,9 +789,10 @@ impl Drop for PaneActor {
 impl PaneActor {
     async fn run(mut self) {
         let mut pending_cmd: Option<PaneCmd> = None;
-        // After a scroll, output and timers go first, so that a flood of scrolls holds neither.
-        let mut scrolled_last = false;
+        // After a pointer, output and timers go first, so that a flood of them holds neither.
+        let mut pointer_last = false;
         let scrolls = Arc::clone(&self.scrolls);
+        let mouse = Arc::clone(&self.pending_mouse);
         loop {
             if let Some(cmd) = pending_cmd.take() {
                 match cmd {
@@ -790,7 +816,7 @@ impl PaneActor {
                 None
             };
 
-            let scrolls_first = !std::mem::take(&mut scrolled_last);
+            let pointer_first = !std::mem::take(&mut pointer_last);
 
             tokio::select! {
                 biased;
@@ -812,9 +838,9 @@ impl PaneActor {
                     }
                 }
 
-                () = scrolls.changed(), if scrolls_first => {
-                    self.handle_scrolls();
-                    scrolled_last = true;
+                work = pointer_work(&scrolls, &mouse), if pointer_first => {
+                    self.handle_pointer(work);
+                    pointer_last = true;
                 }
 
                 maybe_pty = recv_pty_event(&mut self.pty_out_rx) => {
@@ -854,9 +880,9 @@ impl PaneActor {
                     self.compressed_since_activity = true;
                 }
 
-                () = scrolls.changed(), if !scrolls_first => {
-                    self.handle_scrolls();
-                    scrolled_last = true;
+                work = pointer_work(&scrolls, &mouse), if !pointer_first => {
+                    self.handle_pointer(work);
+                    pointer_last = true;
                 }
             }
         }
@@ -959,13 +985,10 @@ impl PaneActor {
         );
 
         for reply_bytes in outcome.write_pty_replies {
-            if let Some(tx) = &self.input_tx
+            if let Some(input) = &self.input
                 && !reply_bytes.is_empty()
-                && reply_bytes.len() <= MAX_QUEUED_INPUT_BYTES
-                && let Ok(permits) = u32::try_from(reply_bytes.len())
-                && let Ok(budget_permit) = self.input_budget.clone().try_acquire_many_owned(permits)
             {
-                let _ = tx.try_send((reply_bytes, budget_permit));
+                let _ = input.try_send(reply_bytes, None);
             }
         }
 
@@ -993,7 +1016,7 @@ impl PaneActor {
                 None
             }
             PaneCmd::Detach { client_id, reply } => {
-                self.subscribers.remove(&client_id);
+                self.remove_subscriber(client_id);
                 if self.subscribers.is_empty() {
                     self.sync_hold_deadline = None;
                     self.post_resize_hold_deadline = None;
@@ -1033,6 +1056,14 @@ impl PaneActor {
                 if should_flush {
                     self.flush_render_deltas();
                 }
+                None
+            }
+            PaneCmd::MouseButton {
+                client_id,
+                input,
+                reply,
+            } => {
+                let _ = reply.send(self.handle_mouse_button(client_id, input));
                 None
             }
             PaneCmd::SetTitle { title, reply } => {
@@ -1155,6 +1186,79 @@ impl PaneActor {
         }
 
         Ok(())
+    }
+
+    fn handle_pointer(&mut self, work: PointerWork) {
+        match work {
+            PointerWork::Scrolls => self.handle_scrolls(),
+            PointerWork::Mouse => self.handle_gestures(),
+        }
+    }
+
+    /// Writes the motion and the wheel that wait, all in the one packet allowed on its way.
+    fn handle_gestures(&mut self) {
+        let Some(input) = &self.input else {
+            return;
+        };
+        let target = MouseTarget {
+            pane: &self.vt,
+            size: terminal_size_to_grid_px(self.size),
+            input,
+        };
+        let mut bytes = Vec::new();
+        for (client_id, gesture) in self.pending_mouse.take() {
+            if self.subscribers.contains_key(&client_id) {
+                bytes.extend(self.mouse.gesture(&target, client_id, gesture));
+            }
+        }
+        if !bytes.is_empty() {
+            let turn = self.pending_mouse.begin_turn();
+            // A full queue means the program reads nothing: what it missed is not kept.
+            let _ = input.try_send(bytes, Some(turn));
+        }
+    }
+
+    fn handle_mouse_button(&mut self, client_id: ClientId, input: MouseInput) -> bool {
+        let waiting = self.pending_mouse.take_from(client_id);
+        let Some(queue) = &self.input else {
+            return false;
+        };
+        if !self.subscribers.contains_key(&client_id) {
+            return false;
+        }
+        let target = MouseTarget {
+            pane: &self.vt,
+            size: terminal_size_to_grid_px(self.size),
+            input: queue,
+        };
+        let before = self.mouse.gesture(&target, client_id, waiting);
+        if !before.is_empty() {
+            let _ = queue.try_send(before, None);
+        }
+        match input {
+            MouseInput::Press { button, at, mods } => {
+                self.mouse.press(&target, client_id, button, at, mods)
+            }
+            MouseInput::Release { button, at, mods } => {
+                self.mouse.release(&target, client_id, button, at, mods);
+                false
+            }
+            MouseInput::Move { .. } | MouseInput::Wheel { .. } => false,
+        }
+    }
+
+    /// A client that leaves lets go of the buttons it held.
+    fn remove_subscriber(&mut self, client_id: ClientId) {
+        self.subscribers.remove(&client_id);
+        self.pending_mouse.take_from(client_id);
+        if let Some(input) = &self.input {
+            let target = MouseTarget {
+                pane: &self.vt,
+                size: terminal_size_to_grid_px(self.size),
+                input,
+            };
+            self.mouse.release_all(&target, client_id);
+        }
     }
 
     /// Moves the viewport and renders only if some client can take a frame now. Otherwise the
@@ -1444,7 +1548,7 @@ impl PaneActor {
 
         if !closed_clients.is_empty() {
             for cid in closed_clients {
-                self.subscribers.remove(&cid);
+                self.remove_subscriber(cid);
             }
             if self.subscribers.is_empty() {
                 self.sync_hold_deadline = None;
@@ -1476,7 +1580,7 @@ impl PaneActor {
         }
         if !closed_clients.is_empty() {
             for cid in closed_clients {
-                self.subscribers.remove(&cid);
+                self.remove_subscriber(cid);
             }
             if self.subscribers.is_empty() {
                 self.sync_hold_deadline = None;
@@ -1507,7 +1611,8 @@ impl PaneActor {
     }
 
     async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
-        self.input_tx.take();
+        self.mouse.forget_held();
+        self.input.take();
 
         // Close and drop `pty_out_rx` BEFORE joining `bridge_handle` so a flooding PTY output
         // producer blocked in `blocking_send` unblocks immediately instead of stalling shutdown.
@@ -2054,6 +2159,18 @@ async fn recv_pty_event(rx: &mut Option<mpsc::Receiver<PtyBridgeEvent>>) -> Opti
     match rx {
         Some(channel) => channel.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+enum PointerWork {
+    Scrolls,
+    Mouse,
+}
+
+async fn pointer_work(scrolls: &PendingScrolls, mouse: &PendingMouse) -> PointerWork {
+    tokio::select! {
+        () = scrolls.changed() => PointerWork::Scrolls,
+        () = mouse.changed() => PointerWork::Mouse,
     }
 }
 

@@ -30,18 +30,19 @@ pub use messages::{
     ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
     MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS, MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR,
     MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MthopBusState,
-    MthopDismissOutcome, MthopDismissRefusal, MthopDismissReply, MthopDismissRequest,
-    MthopDismissResult, MthopDismissSupport, MthopForgetOutcome, MthopForgetRefusal,
-    MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerLocation, MthopPeerStatus,
-    MthopPeerSummary, MthopQuota, MthopQuotaEntry, MthopQuotaWindow, MthopResumable,
-    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PackStatus, PackSummary, PaneId,
-    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
+    MouseInput, MousePosition, MthopBusState, MthopDismissOutcome, MthopDismissRefusal,
+    MthopDismissReply, MthopDismissRequest, MthopDismissResult, MthopDismissSupport,
+    MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
+    MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, MthopQuota,
+    MthopQuotaEntry, MthopQuotaWindow, MthopResumable, MthopResumeOutcome, MthopResumeRefusal,
+    MthopResumeRequest, PackStatus, PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload,
+    SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
+    encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper};
 
@@ -960,6 +961,24 @@ mod tests {
         };
         assert_eq!(postcard::to_allocvec(&request)?, [35, 1, 0, 5]);
         assert_eq!(SCROLL_MIN_MINOR, 14);
+        let request = ClientMessage::MouseInput {
+            pane_id: PaneId(1),
+            input: MouseInput::Release {
+                button: MouseButton::Right,
+                at: MousePosition {
+                    col: 2,
+                    row: 3,
+                    x: 4,
+                    y: 5,
+                },
+                mods: KeyModifiers::default(),
+            },
+        };
+        assert_eq!(
+            postcard::to_allocvec(&request)?,
+            [36, 1, 1, 2, 2, 3, 4, 5, 0, 0, 0, 0]
+        );
+        assert_eq!(MOUSE_MIN_MINOR, 15);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };

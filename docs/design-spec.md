@@ -128,13 +128,26 @@ An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as 
 
 ### Scrolling the history
 
-The wheel, the trackpad (momentum included) and `Shift+PageUp` / `PageDown` / `Home` / `End` (on macOS also `⌘↑` `⌘↓` `⌘Home` `⌘End`) move the normal screen over its history; the alternate screen keeps its arrow keys, and plain keys always reach the program. Input returns to the bottom, also when it was typed in a full-screen program opened while scrolled back.
+The wheel, the trackpad (momentum included) and `Shift+PageUp` / `PageDown` / `Home` / `End` (on macOS also `⌘↑` `⌘↓` `⌘Home` `⌘End`) move the normal screen over its history; on the alternate screen the wheel sends arrow keys (see below), and plain keys always reach the program. Input returns to the bottom, also when it was typed in a full-screen program opened while scrolled back.
 
 - **Scroll bar:** `4px` (`6px` held), in the right padding, never over text. It shows while scrolling or under the pointer, drags and jumps on a press, and fades after `900ms`. There is none without history or with a daemon too old to scroll.
 - **Jump to bottom:** an opaque `grafite` control at the bottom right while scrolled back; it reads `New output · Jump to bottom` once output arrives below.
 - **Selection:** it stays on its text, and copies what was highlighted. It is dropped when that text can no longer be told apart. A drag past the top or bottom edge scrolls on.
 - **Command rails:** green (`asa`) for a command that ended with `0`, `erro` for any other exit code, neutral (`linha`) while it runs or when its result is not known, which is never drawn as a success. A code stays on its own command while scrolled back, after a resize and when the oldest history is discarded; the last `256` prompts keep theirs. With a daemon too old to say which command a code belongs to, every rail is neutral.
 - **Find:** searches the visible rows only. In a narrow terminal the query field shrinks, so that the count, the arrows and close always fit.
+
+### Mouse in programs
+
+A program that asks for the mouse gets its presses, releases, drags, motion and wheel, in the format it chose. Nothing else changes: without that request the selection, the links, the scroll bar and the wheel work as above.
+
+- **The person's first:** with `Shift` held the mouse selects and scrolls the history; modifier click on a link still opens it. The scroll bar, headers, menus and dialogs never pass a click on, and neither does a view scrolled back in the history.
+- **First click:** on a pane or window without focus it only brings the focus. The wheel needs no focus; motion without a button is reported from the focused pane only.
+- **Press and release:** once a press reached the program its release follows, also when the pointer leaves the pane, the window loses focus or the client goes away. The one exception is a program that stopped asking in between: it, or the shell after it, would read the release as typed text.
+- **Motion:** only the latest position waits, one report per cell (per pixel if the program asked for pixels), never in front of typed keys.
+- **Wheel on the alternate screen:** arrow keys, one per row, while the program does not ask for the mouse and leaves mode `1007` on, as it is by default.
+- **Pending approval:** a click that reaches the program withdraws it, as a typed key does, and the agent asks by itself. Motion, the wheel, a release or a click kept by Termoth leave it waiting.
+- **Pointer:** an arrow while the program owns the mouse, the text beam otherwise, the hand on a link that opens.
+- With a daemon too old to take the mouse, it stays the person's.
 
 ## 6. Motion & Reduced Motion
 
