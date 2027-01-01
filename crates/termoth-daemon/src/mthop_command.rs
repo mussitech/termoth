@@ -24,7 +24,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// For output still in the pipes after the program ended; something it left behind may hold them.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
-/// Kept of each output stream; the rest is read and dropped.
+/// Kept of each output stream, and one byte more to tell that there was more; the rest is read
+/// and dropped.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const PATH_MARKER: &str = "__TERMOTH_PATH__";
 /// Understood alike by zsh, bash, `sh` and fish; the markers set the value apart from whatever the
@@ -68,6 +69,13 @@ pub(crate) struct Output {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
+}
+
+impl Output {
+    /// Whether `stdout` was longer than what is kept, so what is there is not all of it.
+    pub(crate) fn stdout_cut(&self) -> bool {
+        self.stdout.len() > MAX_OUTPUT_BYTES
+    }
 }
 
 impl std::fmt::Debug for Output {
@@ -369,7 +377,7 @@ async fn run_bounded(mut command: Command, limit: &Limit) -> Result<Output, RunE
 async fn keep(mut from: impl AsyncRead + Unpin, into: &mut Vec<u8>) {
     let mut chunk = [0_u8; 4096];
     while let Ok(read @ 1..) = from.read(&mut chunk).await {
-        let room = MAX_OUTPUT_BYTES.saturating_sub(into.len());
+        let room = (MAX_OUTPUT_BYTES + 1).saturating_sub(into.len());
         into.extend_from_slice(chunk.get(..read.min(room)).unwrap_or_default());
     }
 }

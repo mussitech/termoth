@@ -63,6 +63,8 @@ pub const MTHOP_QUOTA_MIN_MINOR: u16 = 12;
 pub enum MthopQuotaWindow {
     FiveHours,
     Week,
+    /// A limit this version has no name for.
+    Other,
 }
 
 /// One limit of one account, or an account or group with none known.
@@ -71,7 +73,8 @@ pub struct MthopQuotaEntry {
     pub account: String,
     /// The account can be given to [`ClientMessage::ResumeMthopSessionOn`].
     pub selectable: bool,
-    /// `claude` or `agy`. A conversation opens only in the tool it was made with.
+    /// `claude` or `agy`, empty when unknown. On an account of another tool than the session's,
+    /// `mthop` asks in the pane first and then starts a new conversation from a brief of this one.
     pub tool: String,
     /// Empty when the tool has only one group of limits.
     pub group: String,
