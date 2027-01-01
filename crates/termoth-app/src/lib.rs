@@ -29,4 +29,5 @@ pub mod git_bridge;
 pub mod monitor_bridge;
 pub mod runtime;
 pub mod state_persist;
+pub mod updates;
 pub mod workspace_view;

@@ -7,11 +7,13 @@ use gpui::{
 use termoth_protocol::PendingAskPriority;
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
+use crate::chrome::update_pill::render_update_pill;
 use crate::chrome::{
     UiAction, UiCallback, chrome_hairline, format_primary_shortcut, is_compact_chrome,
     mono_metric_font, overlay_hairline, srgb, ui_body_font,
 };
 use crate::control_plane_state::SurfaceMode;
+use crate::updates::Notice;
 
 /// Left inset reserved on macOS windowed mode for native traffic light buttons (`74px` span + `16px` gap).
 pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 90.0;
@@ -60,6 +62,9 @@ pub struct TitlebarLayoutBudget {
     pub centered_pill_available_right: Option<f32>,
     pub compact_command_pill_available: Option<f32>,
 }
+
+/// Room a compact header keeps for the update pill, which is the arrow alone there.
+const UPDATE_SLOT_PX: f32 = 26.0;
 
 /// Computes the exact horizontal left inset (in logical pixels) for the integrated header:
 /// - macOS windowed: [`MACOS_TRAFFIC_LIGHT_INSET_PX`] (`90px`) to clear native traffic lights.
@@ -153,6 +158,7 @@ pub fn compute_titlebar_layout(
                 - left_controls_min_w
                 - 16.0
                 - right_controls_max_w
+                - (UPDATE_SLOT_PX + 4.0)
                 - right_pad_px)
                 .max(0.0)
         } else {
@@ -212,6 +218,8 @@ pub struct TitlebarState {
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub asks_hub_open: bool,
     pub settings_open: bool,
+    /// A newer Termoth to tell about.
+    pub update: Option<Notice>,
 }
 
 impl std::fmt::Debug for TitlebarState {
@@ -227,6 +235,7 @@ impl std::fmt::Debug for TitlebarState {
             .field("highest_ask_priority", &self.highest_ask_priority)
             .field("asks_hub_open", &self.asks_hub_open)
             .field("settings_open", &self.settings_open)
+            .field("update", &self.update)
             .finish()
     }
 }
@@ -241,6 +250,7 @@ pub struct TitlebarActions {
     pub on_split_down: UiAction,
     pub on_toggle_settings: UiAction,
     pub on_toggle_palette: UiAction,
+    pub on_update: UiAction,
 }
 
 impl std::fmt::Debug for TitlebarActions {
@@ -747,6 +757,36 @@ pub fn render_titlebar(
             )
     };
 
+    let update_pill = state.update.and_then(|notice| {
+        // What is free between the centred search pill and the dock; a compact header has its
+        // slot, which holds the arrow alone.
+        let room = layout
+            .centered_pill_available_right
+            .map_or(UPDATE_SLOT_PX, |available| {
+                available - layout.right_controls_max_w - 4.0
+            });
+        render_update_pill(
+            theme,
+            notice,
+            room,
+            &actions.on_dismiss_rename,
+            &actions.on_update,
+        )
+    });
+    // A compact header has a flexible search pill that would give way, so the slot is always
+    // there. Elsewhere the dock is anchored at the right and the pill grows into free room.
+    let update_slot = if compact_chrome {
+        Some(
+            div()
+                .w(px(UPDATE_SLOT_PX))
+                .flex_shrink_0()
+                .children(update_pill)
+                .into_any_element(),
+        )
+    } else {
+        update_pill
+    };
+
     let mut right_zone = div()
         .h_full()
         .flex_shrink_0()
@@ -755,6 +795,8 @@ pub fn render_titlebar(
         .items_center()
         .justify_end()
         .gap(px(4.0))
+        // Left of the bell, so that nothing there moves when it comes.
+        .children(update_slot)
         .child(asks_trigger)
         .child(tool_btn(
             "titlebar-split-right",
@@ -905,6 +947,7 @@ mod tests {
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             asks_hub_open: false,
             settings_open: false,
+            update: None,
         };
 
         let dbg = format!("{state:?}");

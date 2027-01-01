@@ -22,6 +22,7 @@ pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;
 pub mod titlebar;
+pub mod update_pill;
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -29,8 +30,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyView, App, AppContext as _, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString, Stateful, Styled, Window,
-    div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, ParentElement, Pixels, Render, Rgba, SharedString, Stateful, Styled,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -81,6 +82,8 @@ impl From<SharedString> for TooltipLine {
 struct TextTooltip {
     theme: TermothTheme,
     lines: Vec<TooltipLine>,
+    /// Clear room above the box.
+    drop: Pixels,
 }
 
 /// Prints the line count only: the lines carry peer names.
@@ -98,7 +101,7 @@ impl Render for TextTooltip {
         // A block, never a flex column: GPUI lays a tooltip out at min-content, where a column
         // takes each child's height before its width is known and a wrapped line then prints
         // over the next. A block lays its children out at the final width first.
-        div()
+        let text = div()
             .max_w(px(320.0))
             .max_h(window.viewport_size().height)
             .overflow_hidden()
@@ -121,7 +124,8 @@ impl Render for TextTooltip {
                         entry.line_clamp(2).text_ellipsis()
                     })
                     .child(line.text.clone())
-            }))
+            }));
+        div().pt(self.drop).child(text)
     }
 }
 
@@ -130,11 +134,33 @@ pub fn text_tooltip(
     theme: &TermothTheme,
     lines: Vec<impl Into<TooltipLine>>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_builder(theme, lines, None)
+}
+
+/// [`text_tooltip`] starting under `edge`, a height in the window, so that it does not cover what
+/// is above it.
+pub fn text_tooltip_below(
+    theme: &TermothTheme,
+    lines: Vec<impl Into<TooltipLine>>,
+    edge: Pixels,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_builder(theme, lines, Some(edge))
+}
+
+fn tooltip_builder(
+    theme: &TermothTheme,
+    lines: Vec<impl Into<TooltipLine>>,
+    edge: Option<Pixels>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let theme = theme.clone();
     let lines: Vec<TooltipLine> = lines.into_iter().map(Into::into).collect();
-    move |_, cx| {
+    move |window, cx| {
         let (theme, lines) = (theme.clone(), lines.clone());
-        cx.new(|_| TextTooltip { theme, lines }).into()
+        // GPUI puts a tooltip at the pointer.
+        let drop = edge.map_or(px(0.0), |edge| {
+            (edge - window.mouse_position().y).max(px(0.0))
+        });
+        cx.new(|_| TextTooltip { theme, lines, drop }).into()
     }
 }
 

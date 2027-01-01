@@ -2194,6 +2194,21 @@ fn create_unique_sibling_dir(
     .into())
 }
 
+/// Records when the bundle was made, so that a running app can tell that a newer build was
+/// installed over it. A file without a closing `</dict>` is left as it is.
+fn stamp_build_time(plist: &Path) -> Result<(), Box<dyn Error>> {
+    let mut text = fs::read_to_string(plist)?;
+    if let Some(end) = text.rfind("</dict>") {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        text.insert_str(
+            end,
+            &format!("\t<key>TermothBuildTime</key>\n\t<string>{now}</string>\n"),
+        );
+        fs::write(plist, text)?;
+    }
+    Ok(())
+}
+
 fn populate_macos_bundle_dir(
     stage_dir: &Path,
     inputs: &MacosBundleInputs,
@@ -2218,7 +2233,9 @@ fn populate_macos_bundle_dir(
     fs::write(&pkg_info, b"APPL????")?;
     set_unix_mode(&pkg_info, 0o644)?;
 
-    copy_regular_verified(&inputs.info_plist, &contents.join("Info.plist"), 0o644)?;
+    let plist = contents.join("Info.plist");
+    copy_regular_verified(&inputs.info_plist, &plist, 0o644)?;
+    stamp_build_time(&plist)?;
     copy_regular_verified(
         &inputs.icns_icon,
         &resources_dir.join("Termoth.icns"),
