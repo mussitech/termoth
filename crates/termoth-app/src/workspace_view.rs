@@ -36,11 +36,11 @@ use termoth_ui::{
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
-    AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerCursorView, PeerLink, ReportScroll,
-    append_composer_input, append_composer_paste, clickable_peer_keys, effective_peer_filter,
-    filter_inline_approvals, group_peers, offline_group_shown, render_agent_view,
-    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    AgentViewModel, AskedQuestion, ComposerInputOutcome, ComposerPasteError,
+    MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerCursorView,
+    PeerLink, ReportScroll, append_composer_input, append_composer_paste, clickable_peer_keys,
+    effective_peer_filter, filter_inline_approvals, group_peers, offline_group_shown,
+    render_agent_view, sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -130,6 +130,8 @@ const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
 };
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
 const MAX_GIT_EVENT_BATCH: usize = 16;
+/// The first line of an agent's question, as a peer row tooltip shows it.
+const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const MIN_ZOOM_FONT_SIZE: f32 = 10.0;
@@ -6158,12 +6160,36 @@ impl WorkspaceView {
         // untouched to the focused `TerminalCanvas`.
     }
 
+    /// Whether the peer of that name is open; `None` when it is not in the list.
+    fn peer_open(&self, name: &str) -> Option<bool> {
+        self.control_plane
+            .mthop_peers
+            .iter()
+            .find(|peer| peer.name == name)
+            .map(|peer| peer.status != MthopPeerStatus::Offline)
+    }
+
     /// The peers as the Agent View shows them, sanitised.
     fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
-        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
+        let mut questions: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         for ask in &self.control_plane.pending_asks {
-            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
-                *awaiting_replies.entry(asker).or_default() += 1;
+            if let Some((asker, asked)) =
+                agent_question_parties(ask, &self.control_plane.mthop_peers)
+            {
+                let line = ask.detail.lines().find(|line| !line.trim().is_empty());
+                let line = self.sanitize(line.unwrap_or_default().trim());
+                let cut = bounded_utf8_prefix(&line, MAX_QUESTION_LINE_BYTES);
+                let first_line = if cut.len() < line.len() {
+                    format!("{cut}…")
+                } else {
+                    line
+                };
+                questions.entry(asker).or_default().push(AskedQuestion {
+                    asked: SharedString::from(self.sanitize(asked)),
+                    asked_open: self.peer_open(asked),
+                    sent_at_ms: ask.created_at_ms,
+                    first_line: SharedString::from(first_line),
+                });
             }
         }
 
@@ -6202,6 +6228,8 @@ impl WorkspaceView {
                 let forgettable = link == PeerLink::Closed
                     && name.as_ref() == peer.name
                     && is_forgettable_name(&peer.name);
+                let asked = questions.get(peer.name.as_str()).cloned();
+                let asked = asked.unwrap_or_default();
                 AgentPeerItem {
                     forgettable,
                     key: place.map_or(0, |place| place.key),
@@ -6211,10 +6239,8 @@ impl WorkspaceView {
                     status: peer.status,
                     pending_messages: peer.pending_messages,
                     needs_reply_count: peer.needs_reply_count,
-                    awaiting_reply_count: awaiting_replies
-                        .get(peer.name.as_str())
-                        .copied()
-                        .unwrap_or(0),
+                    awaiting_reply_count: u32::try_from(asked.len()).unwrap_or(u32::MAX),
+                    asked,
                     last_used_at_ms: peer.last_used_at_ms,
                 }
             })
@@ -6289,12 +6315,7 @@ impl WorkspaceView {
         let question = parties.map(|(asker, asked)| AgentQuestion {
             asker: SharedString::from(self.sanitize(asker)),
             asked: SharedString::from(self.sanitize(asked)),
-            asked_open: self
-                .control_plane
-                .mthop_peers
-                .iter()
-                .find(|peer| peer.name == asked)
-                .map(|peer| peer.status != MthopPeerStatus::Offline),
+            asked_open: self.peer_open(asked),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
         let expanded = expanded_id == Some(ask.ask_id.as_str());

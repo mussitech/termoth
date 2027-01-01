@@ -55,6 +55,8 @@ const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
 pub const PEER_FILTER_MIN_PEERS: usize = 10;
 /// Width a peer name keeps (about 12 characters) before the items beside it give way.
 const PEER_NAME_MIN_WIDTH_PX: f32 = 80.0;
+/// Questions a row tooltip spells out; the rest are counted.
+const PEER_TOOLTIP_QUESTIONS: usize = 6;
 /// Shown for the person to run: Termoth installs and runs nothing.
 pub const MTHOP_INSTALL_COMMAND: &str = "npm install -g mthop";
 
@@ -257,6 +259,27 @@ impl fmt::Debug for AgentSessionItem {
     }
 }
 
+/// A question a session asked that still waits for a reply, pre-sanitized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AskedQuestion {
+    pub asked: SharedString,
+    /// `None` when the one asked is not in the peer list.
+    pub asked_open: Option<bool>,
+    pub sent_at_ms: u64,
+    pub first_line: SharedString,
+}
+
+impl fmt::Debug for AskedQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AskedQuestion")
+            .field("asked_len", &self.asked.len())
+            .field("asked_open", &self.asked_open)
+            .field("sent_at_ms", &self.sent_at_ms)
+            .field("first_line_len", &self.first_line.len())
+            .finish()
+    }
+}
+
 /// Pre-sanitized read-only `mthop` v5 peer row displayed in the Agent View roster.
 ///
 /// Free-text fields (`name`, `agent`) are omitted from [`fmt::Debug`] (printing byte lengths only)
@@ -270,6 +293,8 @@ pub struct AgentPeerItem {
     pub needs_reply_count: u32,
     /// Questions this session asked that still wait for a reply.
     pub awaiting_reply_count: u32,
+    /// Those questions, one each.
+    pub asked: Vec<AskedQuestion>,
     pub last_used_at_ms: u64,
     /// The daemon's key; zero from a daemon too old to give one.
     pub key: u64,
@@ -314,6 +339,48 @@ impl AgentPeerItem {
     const fn has_pending(&self) -> bool {
         self.needs_reply_count > 0 || self.awaiting_reply_count > 0
     }
+
+    /// Whether the person can do something about it: an open session owes an answer. Waiting
+    /// for another agent's answer is not that.
+    fn needs_attention(&self) -> bool {
+        self.is_open() && self.needs_reply_count > 0
+    }
+
+    /// Says that every one asked is known to be offline.
+    fn unanswerable_label(&self) -> Option<String> {
+        let closed = |question: &AskedQuestion| question.asked_open == Some(false);
+        (!self.asked.is_empty() && self.asked.iter().all(closed)).then(|| {
+            format!(
+                "{} asked, no one online to answer",
+                self.awaiting_reply_count
+            )
+        })
+    }
+
+    /// The tooltip lines of the questions: to whom and when, then the first line.
+    fn question_lines(&self, now_ms: u64) -> Vec<SharedString> {
+        let mut lines = Vec::new();
+        for question in self.asked.iter().take(PEER_TOOLTIP_QUESTIONS) {
+            let mut head = format!("To {}", question.asked);
+            if question.asked_open == Some(false) {
+                head.push_str(" (offline)");
+            }
+            match format_age(now_ms, question.sent_at_ms).as_deref() {
+                Some("now") => head.push_str(" · just now"),
+                Some(age) => head.push_str(&format!(" · {age} ago")),
+                None => {}
+            }
+            lines.push(SharedString::from(head));
+            if !question.first_line.is_empty() {
+                lines.push(question.first_line.clone());
+            }
+        }
+        let more = self.asked.len().saturating_sub(PEER_TOOLTIP_QUESTIONS);
+        if more > 0 {
+            lines.push(SharedString::from(format!("{more} more asked")));
+        }
+        lines
+    }
 }
 
 /// The peer list as shown: each group in display order.
@@ -324,9 +391,9 @@ pub struct PeerGroups<'a> {
     pub offline: Vec<&'a AgentPeerItem>,
 }
 
-/// Splits the peers whose name or role contains `filter` into open sessions with a question
-/// pending, other open sessions and closed ones, each most recently used first. Closed sessions
-/// with something pending lead their group.
+/// Splits the peers whose name or role contains `filter` into open sessions that owe an answer,
+/// other open sessions and closed ones, each most recently used first. Closed sessions with
+/// something pending lead their group.
 #[must_use]
 pub fn group_peers<'a>(peers: &'a [AgentPeerItem], filter: &str) -> PeerGroups<'a> {
     let needle = filter.trim().to_lowercase();
@@ -342,10 +409,12 @@ pub fn group_peers<'a>(peers: &'a [AgentPeerItem], filter: &str) -> PeerGroups<'
     });
     let mut groups = PeerGroups::default();
     for peer in shown {
-        match (peer.is_open(), peer.has_pending()) {
-            (true, true) => groups.attention.push(peer),
-            (true, false) => groups.running.push(peer),
-            (false, _) => groups.offline.push(peer),
+        if peer.needs_attention() {
+            groups.attention.push(peer);
+        } else if peer.is_open() {
+            groups.running.push(peer);
+        } else {
+            groups.offline.push(peer);
         }
     }
     groups.offline.sort_by_key(|peer| !peer.has_pending());
@@ -361,6 +430,7 @@ impl fmt::Debug for AgentPeerItem {
             .field("pending_messages", &self.pending_messages)
             .field("needs_reply_count", &self.needs_reply_count)
             .field("awaiting_reply_count", &self.awaiting_reply_count)
+            .field("asked_len", &self.asked.len())
             .field("last_used_at_ms", &self.last_used_at_ms)
             .field("link", &self.link)
             .field("forgettable", &self.forgettable)
@@ -1649,11 +1719,12 @@ fn render_peer_row(
     let chip_width =
         |text: &str| text_width(&SharedString::from(text.to_owned()), &metric_font, 9.5) + 16.0;
 
+    let unanswerable = peer.unanswerable_label();
     // `(full, compact)` text of the pending badge.
     let pending_badge = if peer.needs_reply_count > 0 {
         let count = peer.needs_reply_count;
         Some((format!("{count} reply"), format!("↩{count}")))
-    } else if peer.awaiting_reply_count > 0 {
+    } else if peer.awaiting_reply_count > 0 && unanswerable.is_none() {
         let count = peer.awaiting_reply_count;
         Some((format!("{count} asked"), format!("?{count}")))
     } else {
@@ -1677,22 +1748,29 @@ fn render_peer_row(
     details.extend(peer.agent.clone());
     for (count, what) in [
         (peer.needs_reply_count, "to reply"),
-        (peer.awaiting_reply_count, "asked, waiting"),
         (peer.pending_messages, "unread"),
     ] {
         if count > 0 {
             details.push(SharedString::from(format!("{count} {what}")));
         }
     }
+    if let Some(label) = &unanswerable {
+        details.push(SharedString::from(label.clone()));
+    } else if peer.awaiting_reply_count > 0 {
+        let count = peer.awaiting_reply_count;
+        details.push(SharedString::from(format!("{count} asked, waiting")));
+    }
+    details.extend(peer.question_lines(now_ms));
     details.push(SharedString::from(match age.as_deref() {
         Some("now") => format!("{word} · used just now"),
         Some(age) => format!("{word} · used {age} ago"),
         None => word.to_owned(),
     }));
 
+    // Gold only for what the person can act on.
     let badge = pending_badge.map(|(full, compact)| {
         let text = if fit.compact_badge { compact } else { full };
-        (text, true)
+        (text, peer.needs_attention())
     });
     // What the full name and the items kept by `fit` leave for the tag and the unread count.
     let mut left = room - widths.name;
@@ -1782,8 +1860,8 @@ fn render_peer_row(
                 theme.colors.apagado,
             )
         }))
-        .children(badge.map(|(text, pending)| {
-            let (bg, border, fg) = if pending {
+        .children(badge.map(|(text, gold)| {
+            let (bg, border, fg) = if gold {
                 (
                     theme.colors.cursor.alpha(0.16),
                     theme.colors.cursor.alpha(0.42),
@@ -1838,6 +1916,17 @@ fn render_peer_row(
             chrome_hairline(theme)
         })
         .child(line)
+        .children(unanswerable.map(|label| {
+            let (cap_font, _, _) = caption_font(theme);
+            div()
+                .w_full()
+                .truncate()
+                .font(cap_font)
+                .text_size(px(10.5))
+                .line_height(px(14.0))
+                .text_color(theme.colors.apagado)
+                .child(SharedString::from(label))
+        }))
         .children(render_peer_place(theme, peer, model, actions));
 
     // Without the builder GPUI also drops a tooltip already up or about to show.
@@ -3536,6 +3625,7 @@ mod tests {
             pending_messages: 3,
             needs_reply_count: 1,
             awaiting_reply_count: 0,
+            asked: Vec::new(),
             last_used_at_ms: 42,
             key: 1,
             link: PeerLink::InPane {
@@ -3639,6 +3729,7 @@ mod tests {
             pending_messages: 0,
             needs_reply_count: needs,
             awaiting_reply_count: awaiting,
+            asked: Vec::new(),
             last_used_at_ms: used,
             key: used,
             link: PeerLink::Unknown,
@@ -3657,8 +3748,8 @@ mod tests {
         };
 
         let groups = group_peers(&peers, "");
-        assert_eq!(names(&groups.attention), ["asked", "asker"]);
-        assert_eq!(names(&groups.running), ["idle-new", "idle-old"]);
+        assert_eq!(names(&groups.attention), ["asked"]);
+        assert_eq!(names(&groups.running), ["idle-new", "asker", "idle-old"]);
         assert_eq!(names(&groups.offline), ["closed-pending", "closed-recent"]);
         assert_eq!(
             names(&group_peers(&peers, "CLOSED-R").offline),
@@ -3675,6 +3766,7 @@ mod tests {
             pending_messages: 0,
             needs_reply_count: 0,
             awaiting_reply_count: 0,
+            asked: Vec::new(),
             last_used_at_ms: 10_000 - key,
             key,
             link: PeerLink::Closed,
@@ -3705,6 +3797,7 @@ mod tests {
             pending_messages: 0,
             needs_reply_count: 0,
             awaiting_reply_count: 0,
+            asked: Vec::new(),
             last_used_at_ms: 100 - key,
             key,
             link,
