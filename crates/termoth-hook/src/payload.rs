@@ -784,6 +784,12 @@ fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String
     }
 }
 
+/// Whether trimming the shown text drops, at either end, more than what a shell reads as blank.
+fn trim_drops_more_than_blanks(text: &str) -> bool {
+    let kept = text.trim_matches([' ', '\t', '\n']);
+    kept.trim() != kept
+}
+
 fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
     redactor
         .redact_and_sanitize(input, false, usize::MAX)
@@ -938,11 +944,7 @@ fn prepare_reading(
         && let Some(cmd) = &extracted.command
         && (escape_untrusted(&cmd.format_redacted_display(redactor), redactor)
             != escape_notice_openers(&cmd.unchanged_display())
-            // The shown text is also trimmed, of more than what a shell reads as blank.
-            || cmd
-                .unchanged_display()
-                .trim_end_matches([' ', '\t', '\n'])
-                .ends_with(char::is_whitespace))
+            || trim_drops_more_than_blanks(&cmd.unchanged_display()))
     {
         extracted.omissions.hide("CommandLine");
     }
