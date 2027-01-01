@@ -14,6 +14,7 @@ use serde::Serialize;
 use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonError, IpcEndpoint, MAX_QUEUED_INPUT_BYTES, StoreConfig,
     default_ipc_endpoint, init_tracing, normalize_local_cwd, run_daemon_process,
+    shutdown_daemon_runtime,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
@@ -314,7 +315,8 @@ fn main() -> ExitCode {
         Err(err) => return report_parse_error(&err),
     };
 
-    if matches!(cli.command, TopCommand::Daemon(_)) {
+    let is_daemon = matches!(cli.command, TopCommand::Daemon(_));
+    if is_daemon {
         init_tracing();
     }
 
@@ -332,7 +334,11 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(dispatch(cli)) {
+    let result = runtime.block_on(dispatch(cli));
+    if is_daemon {
+        shutdown_daemon_runtime(runtime);
+    }
+    match result {
         Ok(code) => code,
         Err(err) => {
             eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
