@@ -805,18 +805,13 @@ pub(crate) fn mail_fields(query: &str) -> impl Iterator<Item = (String, String)>
     })
 }
 
-/// A header name as a lenient mail program could read it.
-pub(crate) fn mail_name(name: &str) -> String {
-    name.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '+')
-        .to_lowercase()
-}
-
 fn breaks_line(text: &str) -> bool {
     text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
-/// One recipient: no list, nothing a mail program would decode into one, no header that adds
-/// one, and no line break outside the body, which could start another header.
+/// One recipient: no list, nothing a mail program would decode into one (once or twice, or into
+/// a blank), no header but a subject and a body (others add recipients or files), and no line
+/// break outside the body, which could start another header.
 fn has_one_mail_recipient(rest: &str) -> bool {
     if rest.contains('#') {
         return false;
@@ -824,7 +819,7 @@ fn has_one_mail_recipient(rest: &str) -> bool {
     let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
     let decoded_later = address.to_ascii_lowercase();
     if address.contains([',', ';'])
-        || ["%40", "%2c", "%3b"]
+        || ["%40", "%2c", "%3b", "%25", "%20"]
             .iter()
             .any(|code| decoded_later.contains(code))
         || breaks_line(&percent_decoded(address))
@@ -837,10 +832,9 @@ fn has_one_mail_recipient(rest: &str) -> bool {
     !local.is_empty()
         && !domain.contains(['@', '%'])
         && mail_fields(query).all(|(name, value)| {
-            let field = mail_name(&name);
-            !matches!(field.as_str(), "to" | "cc" | "bcc")
-                && !breaks_line(&name)
-                && (field == "body" || !breaks_line(&value))
+            name.eq_ignore_ascii_case("body")
+                || (name.eq_ignore_ascii_case("subject") && !breaks_line(&value))
+                || (name.is_empty() && value.is_empty())
         })
 }
 

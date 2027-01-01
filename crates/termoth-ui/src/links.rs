@@ -5,14 +5,14 @@
 
 use core::fmt;
 use core::net::Ipv6Addr;
+use std::path::PathBuf;
 
 use gpui::http_client::Url;
 use termoth_redact::{TextPiece, display_pieces};
 use termoth_vt::CellRun;
 
 use crate::selection::{
-    MAX_HYPERLINK_URI_BYTES, SearchMatch, mail_fields, mail_name, sanitize_hyperlink_uri,
-    strip_ascii_prefix,
+    MAX_HYPERLINK_URI_BYTES, SearchMatch, mail_fields, sanitize_hyperlink_uri, strip_ascii_prefix,
 };
 use crate::viewport::TerminalViewport;
 
@@ -23,9 +23,11 @@ pub(crate) const CARD_WIDTH: f32 = 320.0;
 // can make the card taller. With these limits the card stays under 400px.
 const OPEN_COLS: usize = 38;
 const DETAIL_COLS: usize = 41;
+/// Columns left free before a continued line, so that it never reads as a line of its own.
+pub(crate) const CONTINUED_INDENT: usize = 2;
 const MAX_OPEN_LINES: usize = 12;
 const MAX_WRITTEN_LINES: usize = 2;
-const MAX_ADDRESS_LINES: usize = 6;
+pub(crate) const MAX_ADDRESS_LINES: usize = 6;
 
 /// What activating a link would do.
 #[derive(Clone, PartialEq, Eq)]
@@ -34,6 +36,59 @@ pub enum LinkTarget {
     Open(String),
     /// An OSC 8 address the sanitizer refuses. It is only shown, never opened.
     Refused(String),
+    /// A file or folder that was found on this machine.
+    File(FileLink),
+}
+
+impl LinkTarget {
+    /// Whether activating the link does anything.
+    pub(crate) const fn opens(&self) -> bool {
+        !matches!(self, Self::Refused(_))
+    }
+}
+
+/// What a click on a path does. It is decided on the real path, never on the printed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    /// Opens the file in its default app.
+    Open,
+    OpenFolder,
+    /// Selects it in the file manager. Nothing is opened or run.
+    Reveal,
+}
+
+/// Something on this disk that a printed path leads to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileLink {
+    /// The path after every symbolic link.
+    pub path: PathBuf,
+    pub action: FileAction,
+}
+
+/// Never prints the path, as [`LinkTarget`].
+impl fmt::Debug for FileLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileLink")
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Text that may name a file, and the cells of it. It is a link only once the file was found.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PathText {
+    /// A path or a `file://` address, without its `:line:col`.
+    pub text: String,
+    pub spans: Vec<SearchMatch>,
+}
+
+/// Never prints the path, as [`LinkTarget`].
+impl fmt::Debug for PathText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PathText")
+            .field("text_len", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Never prints the address: terminal output may carry private links.
@@ -42,6 +97,7 @@ impl fmt::Debug for LinkTarget {
         let (kind, uri) = match self {
             Self::Open(uri) => ("Open", uri),
             Self::Refused(uri) => ("Refused", uri),
+            Self::File(file) => return file.fmt(f),
         };
         f.debug_struct(kind).field("uri_len", &uri.len()).finish()
     }
@@ -105,8 +161,18 @@ impl fmt::Debug for LinkCard {
 pub(crate) struct Destination<'a> {
     /// The host as the address parser reads it: ASCII, punycode where needed.
     pub(crate) host: String,
+    /// The address as the parser writes it: what is opened.
+    address: String,
     written: &'a str,
     opens: Vec<String>,
+}
+
+/// The address to hand to the system for `raw`: the parser's own text, whose host is the one
+/// that was checked and shown, so that no other parser has to read `raw` again.
+#[must_use]
+pub fn address_to_open(raw: &str) -> Option<String> {
+    let checked = sanitize_hyperlink_uri(raw)?;
+    destination(&checked).map(|to| to.address)
 }
 
 /// `None` when the written host is not the one the parser reads (letter case, punycode and
@@ -162,9 +228,18 @@ pub(crate) fn destination(uri: &str) -> Option<Destination<'_>> {
         (false, Some(port)) => format!("Opens {host}:{port}"),
         (false, None) => format!("Opens {host}"),
     };
+    let address = if mail {
+        let after = rest.get(authority.len()..)?;
+        Url::parse(&format!("mailto:{}@{host}{after}", user?))
+            .ok()?
+            .into()
+    } else {
+        url.as_str().to_owned()
+    };
     let (opens, cut) = wrap(drawn(&text, |_| false), OPEN_COLS, MAX_OPEN_LINES);
     (!cut).then(|| Destination {
         host: host.to_owned(),
+        address,
         written,
         opens,
     })
@@ -178,9 +253,27 @@ fn ipv6(host: &str) -> Option<Ipv6Addr> {
 /// What the card says about `target` before it is opened.
 #[must_use]
 pub fn link_card(target: &LinkTarget) -> LinkCard {
+    link_card_within(target, MAX_ADDRESS_LINES)
+}
+
+/// [`link_card`] with at most `address_lines` lines of the address.
+pub(crate) fn link_card_within(target: &LinkTarget, address_lines: usize) -> LinkCard {
     let (uri, to) = match target {
         LinkTarget::Open(uri) => (uri, destination(uri)),
         LinkTarget::Refused(uri) => (uri, None),
+        LinkTarget::File(file) => {
+            return LinkCard {
+                opens: file_line(file).unwrap_or_default(),
+                written: Vec::new(),
+                sets: None,
+                address: wrap(
+                    drawn(&file.path.to_string_lossy(), plain_letter),
+                    DETAIL_COLS,
+                    address_lines,
+                )
+                .0,
+            };
+        }
     };
     let host = to.as_ref().map_or("", |to| to.written);
     let written = if host.is_ascii() {
@@ -194,21 +287,42 @@ pub fn link_card(target: &LinkTarget) -> LinkCard {
     // Outside ASCII only letters and numbers are drawn: those of the host, and those of a
     // known width. Any other character could pass for one it is not.
     let address = drawn(uri, |ch| {
-        ch.is_alphanumeric() && (certain_width(ch).is_some() || host.contains(ch))
+        plain_letter(ch) || (ch.is_alphanumeric() && host.contains(ch))
     });
     LinkCard {
         written,
         sets,
-        address: wrap(address, DETAIL_COLS, MAX_ADDRESS_LINES).0,
+        address: wrap(address, DETAIL_COLS, address_lines).0,
         opens: to.map_or_else(Vec::new, |to| to.opens),
     }
+}
+
+/// A letter or number whose width is known, so that it reads as what it is.
+fn plain_letter(ch: char) -> bool {
+    ch.is_alphanumeric() && certain_width(ch).is_some()
+}
+
+/// What a click does and the name of the file. `None` when the name does not fit whole: the end
+/// left out could be the part that matters.
+pub(crate) fn file_line(file: &FileLink) -> Option<Vec<String>> {
+    let does = match file.action {
+        FileAction::Open => "Open",
+        FileAction::OpenFolder => "Open folder",
+        FileAction::Reveal if cfg!(target_os = "macos") => "Show in Finder:",
+        FileAction::Reveal if cfg!(windows) => "Show in Explorer:",
+        FileAction::Reveal => "Show in file manager:",
+    };
+    let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+    let text = format!("{does} {}", name.to_string_lossy());
+    let (lines, cut) = wrap(drawn(&text, plain_letter), OPEN_COLS, MAX_OPEN_LINES);
+    (!cut).then_some(lines)
 }
 
 fn sets_line(uri: &str) -> Option<String> {
     let query = strip_ascii_prefix(uri, "mailto:")?.split_once('?')?.1;
     let mut names: Vec<String> = Vec::new();
     for (name, _) in mail_fields(query) {
-        let name = mail_name(&name);
+        let name = name.to_ascii_lowercase();
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
@@ -247,14 +361,19 @@ fn drawn(text: &str, keeps: impl Fn(char) -> bool) -> Vec<(String, usize)> {
     out
 }
 
-/// At most `max_lines` lines of `cols` columns, and whether anything was left out; the last
-/// line then ends in `…`.
+/// At most `max_lines` lines of `cols` columns, those after the first [`CONTINUED_INDENT`]
+/// shorter, and whether anything was left out; the last line then ends in `…`.
 fn wrap(pieces: Vec<(String, usize)>, cols: usize, max_lines: usize) -> (Vec<String>, bool) {
     let join = |line: &[(String, usize)]| line.iter().map(|(text, _)| text.as_str()).collect();
     let mut lines: Vec<String> = Vec::new();
     let mut line: Vec<(String, usize)> = Vec::new();
     let mut used = 0;
     for (text, width) in pieces {
+        let cols = if lines.is_empty() {
+            cols
+        } else {
+            cols - CONTINUED_INDENT
+        };
         if used + width > cols {
             if lines.len() + 1 == max_lines {
                 while used >= cols {
@@ -545,8 +664,17 @@ fn address_len(word: &[Glyph], quoted: bool) -> usize {
     len
 }
 
-/// An `http`, `https` or `mailto` address printed as text, across soft-wrapped rows.
-fn printed_link(viewport: &TerminalViewport, row: u16, col: u16) -> Option<ViewportLink> {
+/// The cells of a line between two blanks or other ends of an address.
+struct Word {
+    line: Vec<Glyph>,
+    start: usize,
+    end: usize,
+    /// The asked cell.
+    at: usize,
+}
+
+/// The word covering `(row, col)`, across soft-wrapped rows.
+fn word_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<Word> {
     let cols = usize::from(viewport.cols());
     let reach = u16::try_from(MAX_HYPERLINK_URI_BYTES / cols.max(1) + 1).unwrap_or(u16::MAX);
     let mut first = row;
@@ -585,7 +713,30 @@ fn printed_link(viewport: &TerminalViewport, row: u16, col: u16) -> Option<Viewp
     if (start == 0 && cut_before) || (end == line.len() && cut_after) {
         return None;
     }
+    Some(Word {
+        line,
+        start,
+        end,
+        at,
+    })
+}
 
+fn spans_of(glyphs: &[Glyph]) -> Vec<SearchMatch> {
+    let mut spans = Vec::new();
+    for glyph in glyphs {
+        push_span(&mut spans, glyph.row, glyph.col_start, glyph.col_end);
+    }
+    spans
+}
+
+/// An `http`, `https` or `mailto` address printed as text.
+fn printed_link(viewport: &TerminalViewport, row: u16, col: u16) -> Option<ViewportLink> {
+    let Word {
+        line,
+        start,
+        end,
+        at,
+    } = word_at(viewport, row, col)?;
     let mut from = start;
     while from <= at {
         let word = line.get(from..end)?;
@@ -616,11 +767,119 @@ fn printed_link(viewport: &TerminalViewport, row: u16, col: u16) -> Option<Viewp
         }
         let raw: String = address.iter().map(|g| g.ch).collect();
         let target = LinkTarget::Open(sanitize_hyperlink_uri(&raw)?);
-        let mut spans = Vec::new();
-        for glyph in address {
-            push_span(&mut spans, glyph.row, glyph.col_start, glyph.col_end);
-        }
+        let spans = spans_of(address);
         return Some(ViewportLink { target, spans });
     }
     None
+}
+
+const FILE_SCHEME: &str = "file://";
+
+const fn separates(ch: char) -> bool {
+    ch == '/' || (cfg!(windows) && ch == '\\')
+}
+
+/// Characters of `text` that are the path, and those with the `:line:col` after it. What follows
+/// another `:` is not part of it, as in `file:12:the line`.
+fn path_lens(text: &[char]) -> (usize, usize) {
+    let is_uri = starts_with_file_scheme(text);
+    let mut from = if is_uri { FILE_SCHEME.len() } else { 0 };
+    let drive = from + usize::from(is_uri);
+    if cfg!(windows)
+        && text.get(drive).is_some_and(char::is_ascii_alphabetic)
+        && text.get(drive + 1) == Some(&':')
+    {
+        from = drive + 2;
+    }
+    let ends = |ch: &char| *ch == ':' || (is_uri && matches!(ch, '?' | '#'));
+    let rest = text.get(from..).unwrap_or_default();
+    let path = from + rest.iter().position(ends).unwrap_or(rest.len());
+    let mut all = path;
+    for _ in 0..2 {
+        let after = text.get(all..).unwrap_or_default();
+        let digits = after
+            .iter()
+            .skip(1)
+            .take_while(|ch| ch.is_ascii_digit())
+            .count();
+        if after.first() != Some(&':') || digits == 0 {
+            break;
+        }
+        all += 1 + digits;
+    }
+    (path, all)
+}
+
+fn starts_with_file_scheme(text: &[char]) -> bool {
+    text.len() > FILE_SCHEME.len()
+        && FILE_SCHEME
+            .chars()
+            .zip(text)
+            .all(|(want, ch)| ch.eq_ignore_ascii_case(&want))
+}
+
+/// The text covering `(row, col)` that may name a file: an OSC 8 `file:` address, or a printed
+/// path or `file://` address. The disk is not looked at here.
+#[must_use]
+pub fn path_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<PathText> {
+    match link_at(viewport, row, col) {
+        Some(ViewportLink {
+            target: LinkTarget::Refused(raw),
+            spans,
+        }) => {
+            let chars: Vec<char> = raw.chars().collect();
+            let path = chars.get(..path_lens(&chars).0)?;
+            return starts_with_file_scheme(path).then(|| PathText {
+                text: path.iter().collect(),
+                spans,
+            });
+        }
+        Some(_) => return None,
+        None => {}
+    }
+
+    let Word {
+        line,
+        start,
+        end,
+        at,
+    } = word_at(viewport, row, col)?;
+    let word = line.get(start..end)?;
+    let at = at - start;
+    let parts = |g: &Glyph| matches!(g.ch, '=' | ',' | ';' | '\'' | '*');
+    let mut from = word.get(..at)?.iter().rposition(parts).map_or(0, |i| i + 1);
+    // `Update(src/main.rs)` holds a path; the brackets of `app/(group)/page.tsx` are part of one.
+    for (index, glyph) in word.iter().enumerate().take(at).skip(from) {
+        if separates(glyph.ch) {
+            break;
+        }
+        if matches!(glyph.ch, '(' | '[' | '{') {
+            from = index + 1;
+        }
+    }
+    let rest = word.get(from..)?;
+    let rest = rest.get(..rest.iter().position(parts).unwrap_or(rest.len()))?;
+    let rest = rest.get(..address_len(rest, false))?;
+    let chars: Vec<char> = rest.iter().map(|g| g.ch).collect();
+    let (path, all) = path_lens(&chars);
+    let found = rest.get(..all)?;
+    let text: String = chars.get(..path)?.iter().collect();
+
+    let in_other_address = !starts_with_file_scheme(&chars)
+        && word
+            .windows(3)
+            .any(|three| three.iter().map(|g| g.ch).eq("://".chars()));
+    // A bare word is not a path, even when a folder has that name.
+    let path_like = all > path || text.chars().any(|ch| separates(ch) || ch == '.');
+    (from + all > at
+        && !in_other_address
+        && path_like
+        && text.len() <= MAX_HYPERLINK_URI_BYTES
+        && text.chars().any(char::is_alphanumeric)
+        // As for an address: cut by what printed it, or in doubt.
+        && found.iter().all(|g| g.certain && g.ch != '…'))
+    .then(|| PathText {
+        text,
+        spans: spans_of(found),
+    })
 }

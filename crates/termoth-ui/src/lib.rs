@@ -55,7 +55,10 @@ pub use layout::{
     MAX_SPLIT_RATIO, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState,
     SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
-pub use links::{LinkCard, LinkTarget, ViewportLink, link_at, link_card};
+pub use links::{
+    FileAction, FileLink, LinkCard, LinkTarget, PathText, ViewportLink, address_to_open, link_at,
+    link_card, path_at,
+};
 pub use scroll::{ScrollCommand, scroll_shortcut};
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,

@@ -44,7 +44,7 @@ pub use messages::{
     TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
     encode_sha256_hex,
 };
-pub use process_names::{CodingAgent, is_shell_or_wrapper};
+pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 
 /// Errors returned while encoding, framing, or validating IPC messages.
 #[derive(Debug, thiserror::Error)]
