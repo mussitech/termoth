@@ -346,7 +346,8 @@ fn schema_migrations_cascades_and_owner_only_permissions_contract() -> Result<()
 }
 
 #[test]
-fn writes_keep_only_closed_values_and_leave_old_rows_as_they_are() -> Result<(), Box<dyn Error>> {
+fn writes_keep_only_closed_values_and_leave_old_approvals_as_they_are() -> Result<(), Box<dyn Error>>
+{
     let temp = TempDir::new("closed-values")?;
     let db_path = temp.path().join("closed").join("state.db");
     drop(Store::open(&db_path)?);
@@ -380,16 +381,14 @@ fn writes_keep_only_closed_values_and_leave_old_rows_as_they_are() -> Result<(),
     };
     store.upsert_pane(&pane(1))?;
     store.upsert_pane(&pane(2))?;
-    let old = store.get_pane("pane-1")?.ok_or("expected the old pane")?;
-    assert_eq!(
-        (old.title.as_str(), old.cwd.as_str(), old.shell.as_str()),
-        ("old title", "/old", "old shell")
-    );
-    let new = store.get_pane("pane-2")?.ok_or("expected the new pane")?;
-    assert_eq!(
-        (new.title.as_str(), new.cwd.as_str(), new.shell.as_str()),
-        (NOT_KEPT, NOT_KEPT, NOT_KEPT)
-    );
+    // A reused pane id is a new pane: it must not inherit the old pane's text.
+    for pane_id in ["pane-1", "pane-2"] {
+        let row = store.get_pane(pane_id)?.ok_or("expected the pane")?;
+        assert_eq!(
+            (row.title.as_str(), row.cwd.as_str(), row.shell.as_str()),
+            (NOT_KEPT, NOT_KEPT, NOT_KEPT)
+        );
+    }
 
     // The hook event of an old approval must not copy its text into a new row.
     assert_eq!(store.supersede_stale_pending_approvals(3)?.resolved, 1);
@@ -636,7 +635,7 @@ fn approval_cas_enforces_digest_matching_and_single_resolution() -> Result<(), B
     assert_eq!(still_pending.resolution_reason, None);
     assert_eq!(still_pending.resolved_at_ms, None);
 
-    // Matching SHA-256 digest MUST return Ok(true) and persist outcome, reason, and timestamp.
+    // Matching SHA-256 digest MUST return Ok(true) and persist outcome and timestamp.
     let right_applied =
         store.resolve_approval_cas(7, &expected_digest, ApprovalOutcome::Approved, 12_000)?;
     assert!(right_applied);
@@ -739,7 +738,7 @@ fn v2_dedup_bounded_retention_and_hook_quotas() -> Result<(), Box<dyn Error>> {
         timestamp_ms,
     };
 
-    // 5. Verify automatic bounded retention + chronological ordering + pane filtering.
+    // Verify automatic bounded retention + chronological ordering + pane filtering.
     assert!(matches!(
         Store::open_in_memory()?.with_retention_limits(0, 2),
         Err(StoreError::InvalidArgument(_))
@@ -822,14 +821,14 @@ fn prune_resolved_approvals_removes_oldest_resolved_and_preserves_pending()
     // Pending rows (including one older than every resolved row) must never be pruned.
     for (approval_id, created_at_ms) in [(1u64, 100u64), (2, 500)] {
         store.record_approval(&NewApprovalRecord {
-            approval_id: approval_id,
+            approval_id,
             pane_id: Some(1),
             agent: AgentTag::Claude,
             hook_point: HookPoint::PreToolUse,
             tool: ToolName::OTHER,
             payload_sha256: digest,
             risk_level: ApprovalRiskLevel::Normal,
-            created_at_ms: created_at_ms,
+            created_at_ms,
             deadline_ms: created_at_ms + 60_000,
         })?;
     }
@@ -841,14 +840,14 @@ fn prune_resolved_approvals_removes_oldest_resolved_and_preserves_pending()
         (13, 230, 2_500),
     ] {
         store.record_approval(&NewApprovalRecord {
-            approval_id: approval_id,
+            approval_id,
             pane_id: Some(1),
             agent: AgentTag::Codex,
             hook_point: HookPoint::PreToolUse,
             tool: ToolName::OTHER,
             payload_sha256: digest,
             risk_level: ApprovalRiskLevel::Elevated,
-            created_at_ms: created_at_ms,
+            created_at_ms,
             deadline_ms: created_at_ms + 60_000,
         })?;
         assert!(store.resolve_approval_cas(
@@ -946,7 +945,7 @@ fn each_final_approval_state_writes_one_hook_event() -> Result<(), Box<dyn Error
     let racer = Store::open(&db_path)?;
     let digest = [0x11u8; 32];
     let record = |approval_id: u64| NewApprovalRecord {
-        approval_id: approval_id,
+        approval_id,
         pane_id: Some(3),
         agent: AgentTag::Claude,
         hook_point: HookPoint::PreToolUse,

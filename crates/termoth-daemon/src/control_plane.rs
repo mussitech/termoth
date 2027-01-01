@@ -596,7 +596,7 @@ impl Drop for SubmitDropGuard {
                     let now_ms = now_unix_u64();
                     handle.spawn(async move {
                         let _permit = permit;
-                        let _ = store
+                        let resolved = store
                             .resolve_approval_cas(
                                 approval_id.0,
                                 digest,
@@ -604,7 +604,13 @@ impl Drop for SubmitDropGuard {
                                 now_ms,
                             )
                             .await;
+                        // The request is already rolled back: nothing retries this write.
+                        if resolved.is_err() {
+                            store.forget_wait(approval_id.0);
+                        }
                     });
+                } else {
+                    self.control_plane.store.forget_wait(self.approval_id.0);
                 }
             }
             CleanupAction::ExpirePending => {
@@ -2063,42 +2069,11 @@ impl ControlPlane {
         let (agent_kind, actor) = parse_hook_agent_and_actor(&hook_name);
 
         let source = HookSource::parse(&hook_name);
-        self.store
-            .record_hook_event(
-                NewHookEventRecord {
-                    pane_id: pane_opt.map(|id| id.0),
-                    source,
-                    tool: ToolName::known_in_summary(&detail),
-                    exit_code: None,
-                    duration_ms: None,
-                    outcome: None,
-                    timestamp_ms,
-                },
-                LiveHookText {
-                    agent_kind,
-                    hook_name: hook_name.clone(),
-                    detail: detail.clone(),
-                },
-            )
-            .await?;
-
         let stored_id = self.next_event_id(EventPrefix::Hook, timestamp_ms);
         let event_id = stored_id.to_string();
-        self.store
-            .insert_timeline_event(NewTimelineEventRecord {
-                event_id: stored_id,
-                pane_id: pane_opt.map(|id| id.0),
-                actor: map_store_actor(actor),
-                kind: TimelineKind::Hook,
-                title: TimelineLabel::Hook(source),
-                body: TimelineBody::NotKept,
-                diff_origin: None,
-                diff_additions: 0,
-                diff_deletions: 0,
-                timestamp_ms,
-            })
-            .await?;
 
+        // The ring gets the text before any store await: a list never finds the row without it,
+        // even if this future is cancelled.
         let timeline_event = TimelineEvent::new_redacted(
             &self.redactor,
             RawTimelineEvent {
@@ -2116,6 +2091,43 @@ impl ControlPlane {
             let mut ring = self.lock_timeline();
             ring.push(timeline_event);
         }
+
+        self.store
+            .record_hook_event(
+                NewHookEventRecord {
+                    pane_id: pane_opt.map(|id| id.0),
+                    source,
+                    tool: source
+                        .is_tool_hook()
+                        .then(|| ToolName::known_in_summary(&detail))
+                        .flatten(),
+                    exit_code: None,
+                    duration_ms: None,
+                    outcome: None,
+                    timestamp_ms,
+                },
+                LiveHookText {
+                    agent_kind,
+                    hook_name: hook_name.clone(),
+                    detail: detail.clone(),
+                },
+            )
+            .await?;
+
+        self.store
+            .insert_timeline_event(NewTimelineEventRecord {
+                event_id: stored_id,
+                pane_id: pane_opt.map(|id| id.0),
+                actor: map_store_actor(actor),
+                kind: TimelineKind::Hook,
+                title: TimelineLabel::Hook(source),
+                body: TimelineBody::NotKept,
+                diff_origin: None,
+                diff_additions: 0,
+                diff_deletions: 0,
+                timestamp_ms,
+            })
+            .await?;
 
         self.broadcast(DaemonMessage::HookEventNotice(HookEventNotice {
             pane_id: notice.pane_id,

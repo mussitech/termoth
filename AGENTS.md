@@ -63,7 +63,7 @@ Every test must earn its maintenance cost:
 
 ## 5. Security Invariants
 
-- **No command text on disk:** Commands, paths, titles, reasons and tool input are never written to the database or logs; the daemon holds them in bounded memory only.
+- **No command text on disk:** Text an agent or a shell sends (commands, paths, titles, reasons, tool input) is never written to the database or logs; the daemon holds it in bounded memory only.
 - **Redaction first:** Any command, terminal excerpt, or diagnostic crossing an approval prompt, log, or export boundary passes through `termoth-redact`.
 - **CAS approvals:** Approval resolution must carry `expected_payload_sha256` so an approved action cannot be silently substituted before execution.
 - **OSC 52 read denied by default:** Untrusted terminal output must never read the host clipboard unless explicitly enabled by the user.

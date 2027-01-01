@@ -53,6 +53,9 @@ enum StoreOp {
         pane_id: u64,
         started_at_ms: i64,
     },
+    ForgetWait {
+        approval_id: u64,
+    },
     FinishCommandBlock {
         pane_id: u64,
         exit_code: Option<i32>,
@@ -285,6 +288,21 @@ impl StoreHandle {
             .map_err(|_| DaemonError::InternalClosed)?;
         let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
         res.map_err(DaemonError::Store)
+    }
+
+    /// Drops the text held for an approval that will never be resolved. A full queue skips it:
+    /// [`MAX_LIVE_PENDING`] still bounds the map.
+    pub(crate) fn forget_wait(&self, approval_id: u64) {
+        if self
+            .tx
+            .try_send(StoreOp::ForgetWait { approval_id })
+            .is_err()
+        {
+            tracing::debug!(
+                approval_id,
+                "store queue unavailable; live approval text kept"
+            );
+        }
     }
 
     /// Atomically resolves a pending approval using SQL CAS on `expected_payload_sha256`.
@@ -535,6 +553,9 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
                 }
             }
             let _ = reply.send(res);
+        }
+        StoreOp::ForgetWait { approval_id } => {
+            state.pending_waits.remove(&approval_id);
         }
         StoreOp::ResolveApprovalCas {
             approval_id,

@@ -197,6 +197,18 @@ impl HookSource {
         }
     }
 
+    /// Whether the event reports a tool call, the only case where its text starts with a tool name.
+    #[must_use]
+    pub const fn is_tool_hook(self) -> bool {
+        matches!(
+            self,
+            Self::Agent(
+                _,
+                HookPoint::PermissionRequest | HookPoint::PreToolUse | HookPoint::PostToolUse
+            )
+        )
+    }
+
     pub(crate) const fn agent_kind(self) -> &'static str {
         match self {
             Self::Agent(agent, _) => agent.as_str(),

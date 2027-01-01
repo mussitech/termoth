@@ -156,10 +156,10 @@ impl Store {
 
     /// Inserts or updates a pane in place without triggering cascade deletes.
     ///
-    /// A new row stores [`NOT_KEPT`] for title, working directory and shell; an update leaves
-    /// whatever those columns already hold. If an existing pane moves to a different workspace,
-    /// any stale `active_pane_id` pointer on another workspace is cleared atomically within the
-    /// same transaction.
+    /// A new row stores [`NOT_KEPT`] for title, working directory and shell; an update stores
+    /// it too, so a reused pane id never keeps an older pane's text. If an existing pane moves to a
+    /// different workspace, any stale `active_pane_id` pointer on another workspace is cleared
+    /// atomically within the same transaction.
     pub fn upsert_pane(&self, pane: &NewPane) -> Result<(), StoreError> {
         let id = pane.id.to_string();
         let workspace_id = pane.workspace_id.to_string();
@@ -177,6 +177,9 @@ impl Store {
                      workspace_id = excluded.workspace_id,
                      status = excluded.status,
                      exit_code = excluded.exit_code,
+                     title = excluded.title,
+                     cwd = excluded.cwd,
+                     shell = excluded.shell,
                      updated_at_ms = excluded.updated_at_ms,
                      closed_at_ms = excluded.closed_at_ms",
             )?;
