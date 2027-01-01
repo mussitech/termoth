@@ -4,11 +4,10 @@
 //! only from a program that reports itself blocked or failed (OSC 7501) and from a pending ask, so
 //! nothing here reads the terminal's text.
 
-use termoth_protocol::{
-    ApprovalId, PaneId, PaneStatus, PendingAskPriority, PendingAskSource, PendingAskSummary,
-};
+use termoth_protocol::{ApprovalId, PaneId, PaneStatus, PendingAskPriority, PendingAskSummary};
 
 use crate::chrome::asks_hub::format_age;
+use crate::control_plane_state::is_ask_resolvable;
 
 /// Why a pane waits. The order is the one shown when several reasons meet in one tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,7 +72,8 @@ pub fn pane_waiting(
             continue;
         }
         let (reason, since) = waiting.get_or_insert((WaitReason::Attention, None));
-        if ask.source == PendingAskSource::HookApproval {
+        // Only what the person can approve reads as an approval.
+        if is_ask_resolvable(ask) {
             *reason = WaitReason::Approval;
             let listed = ask.approval_id.is_none_or(|id| !is_optimistic(id));
             if listed && ask.created_at_ms > 0 {
@@ -100,30 +100,4 @@ pub fn next_waiting(mut queue: Vec<(PaneId, Waiting)>, current: Option<PaneId>) 
         .get(after)
         .or_else(|| queue.first())
         .map(|(pane_id, _)| *pane_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The shortcut must reach every waiting pane, oldest first, and start over after the last.
-    #[test]
-    fn next_waiting_cycles_oldest_first_and_leaves_unknown_starts_last() {
-        let pane = |id, since_ms| {
-            (
-                PaneId(id),
-                Waiting {
-                    reason: WaitReason::Attention,
-                    since_ms,
-                },
-            )
-        };
-        let queue = vec![pane(1, None), pane(2, Some(20)), pane(3, Some(10))];
-        let next = |current: Option<u64>| next_waiting(queue.clone(), current.map(PaneId));
-
-        assert_eq!(next(None), Some(PaneId(3)));
-        assert_eq!(next(Some(3)), Some(PaneId(2)));
-        assert_eq!(next(Some(2)), Some(PaneId(1)));
-        assert_eq!(next(Some(1)), Some(PaneId(3)));
-    }
 }

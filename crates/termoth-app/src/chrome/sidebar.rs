@@ -6,8 +6,8 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent,
     DispatchPhase, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
-    Point, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window,
-    canvas, div, ease_out_quint, fill, point, prelude::FluentBuilder as _, px, size,
+    Point, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
+    Window, canvas, div, ease_out_quint, fill, point, prelude::FluentBuilder as _, px, size,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -65,6 +65,8 @@ pub struct SidebarPaneItem {
 /// What a tab row says while a pane of it waits for the person.
 #[derive(Debug, Clone)]
 pub struct SidebarWaiting {
+    /// The pane of the tab that has waited longest.
+    pub pane_id: PaneId,
     pub label: &'static str,
     pub age: Option<SharedString>,
 }
@@ -131,6 +133,8 @@ pub struct SidebarActions {
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_new_tab_in_project: UiCallback<ProjectId>,
     pub on_next_waiting: UiCallback<ProjectId>,
+    pub on_jump_waiting: UiCallback<PaneId>,
+    pub list_scroll: ScrollHandle,
     pub on_new_workspace: UiAction,
     pub on_quick_terminal: UiAction,
     pub on_dismiss_rename: UiAction,
@@ -274,6 +278,8 @@ const TAB_ROW_HEIGHT: f32 = 46.0;
 const PANE_ROW_HEIGHT: f32 = 26.0;
 const EMPTY_ROW_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 3.0;
+/// Room under the list for its marker, kept while empty so the list never moves.
+const WAITING_STRIP_HEIGHT: f32 = 20.0;
 
 const HEADER_PAD_LEFT: f32 = 6.0;
 const HEADER_PAD_RIGHT: f32 = 3.0;
@@ -377,7 +383,7 @@ fn waiting_mark(theme: &TermothTheme, tab_id: TabId, calm: bool) -> AnyElement {
         .bottom(px(-1.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(amber.alpha(if calm { 0.45 } else { 0.9 }))
+        .border_color(amber.alpha(if calm { 0.7 } else { 0.9 }))
         .when(!calm, |mark| mark.bg(amber.alpha(WAITING_TINT)));
     if theme.source.reduced_motion {
         return mark.into_any_element();
@@ -390,21 +396,17 @@ fn waiting_mark(theme: &TermothTheme, tab_id: TabId, calm: bool) -> AnyElement {
     .into_any_element()
 }
 
-/// `! 2` on a workspace header: how many of its tabs wait. A click goes to the next one.
-fn waiting_count(
+/// Small amber pill that counts waiting tabs.
+fn waiting_chip(
     theme: &TermothTheme,
-    project_id: ProjectId,
-    count: usize,
-    actions: &SidebarActions,
+    id: SharedString,
+    label: String,
+    tip: String,
 ) -> Stateful<Div> {
     let amber = theme.colors.cursor;
     let (metric_font, _, _) = mono_metric_font(theme);
-    let on_next_waiting = Rc::clone(&actions.on_next_waiting);
-    let chip = div()
-        .id(SharedString::from(format!(
-            "sidebar-ws-waiting-{}",
-            project_id.0
-        )))
+    div()
+        .id(id)
         .flex_shrink_0()
         .h(px(16.0))
         .px(px(5.0))
@@ -419,20 +421,205 @@ fn waiting_count(
         .text_color(amber)
         .cursor_pointer()
         .hover(move |s| s.bg(amber.alpha(0.16)))
-        .tooltip(text_tooltip(
-            theme,
-            vec![SharedString::from(format!(
-                "Waiting for you: {count}. Click to go to the next ({} for any workspace)",
-                format_secondary_shift_shortcut("U")
-            ))],
-        ))
-        .child(SharedString::from(format!("! {count}")));
+        .tooltip(text_tooltip(theme, vec![SharedString::from(tip)]))
+        .child(SharedString::from(label))
+}
+
+/// `! 2` on a workspace header: how many of its tabs wait. A click goes to the next one.
+fn waiting_count(
+    theme: &TermothTheme,
+    project_id: ProjectId,
+    count: usize,
+    actions: &SidebarActions,
+) -> Stateful<Div> {
+    let on_next_waiting = Rc::clone(&actions.on_next_waiting);
+    let chip = waiting_chip(
+        theme,
+        SharedString::from(format!("sidebar-ws-waiting-{}", project_id.0)),
+        format!("! {count}"),
+        format!(
+            "Waiting for you: {count}. Click to go to the next ({} for any workspace)",
+            format_secondary_shift_shortcut("U")
+        ),
+    );
     sequenced_click(
         chip,
         actions,
         ClickTarget::NextWaiting(project_id),
         move |_, _, window, cx| on_next_waiting(project_id, window, cx),
     )
+}
+
+/// Vertical extent of a row inside the scrolled list.
+#[derive(Debug, Clone, Copy)]
+struct RowSpan {
+    top: f32,
+    bottom: f32,
+}
+
+/// Height of the git lines above a section's tab list.
+fn git_lines_height(project: &SidebarProjectItem) -> f32 {
+    let lines = match project.git.as_ref() {
+        Some(git) if git.broken_worktree => 2.0,
+        Some(_) => 1.0,
+        None => 0.0,
+    };
+    lines * (SUBLINE_HEIGHT + ROW_GAP)
+}
+
+/// Where each tab shows in the list, from the fixed row heights: its row, or its workspace
+/// header while the section is collapsed.
+fn tab_spans<'a>(
+    theme: &TermothTheme,
+    projects: &'a [SidebarProjectItem],
+) -> Vec<(&'a SidebarTabItem, RowSpan)> {
+    let mut spans = Vec::new();
+    let mut section_top = f32::from(theme.geometry.spacing_xs);
+    for project in projects {
+        let header_top = section_top + SECTION_BORDER_WIDTH;
+        let header_bottom = header_top + SECTION_HEADER_HEIGHT;
+        let mut row_top = header_bottom + BODY_TOP_PADDING + git_lines_height(project);
+        for tab in &project.tabs {
+            let span = if project.collapsed {
+                RowSpan {
+                    top: header_top,
+                    bottom: header_bottom,
+                }
+            } else {
+                RowSpan {
+                    top: row_top,
+                    bottom: row_top + TAB_ROW_HEIGHT,
+                }
+            };
+            spans.push((tab, span));
+            row_top += tab_list_height(std::slice::from_ref(tab)) + ROW_GAP;
+        }
+        let body = if project.collapsed {
+            0.0
+        } else {
+            BODY_TOP_PADDING
+                + git_lines_height(project)
+                + tab_list_height(&project.tabs)
+                + ROW_INSET
+        };
+        section_top =
+            header_bottom + body + SECTION_BORDER_WIDTH + f32::from(theme.geometry.spacing_sm);
+    }
+    spans
+}
+
+/// Top of the visible part of the list and its height; `None` before the first layout.
+fn list_view(scroll: &ScrollHandle) -> Option<(f32, f32)> {
+    let height = f32::from(scroll.bounds().size.height);
+    (height > 0.0).then(|| (-f32::from(scroll.offset().y), height))
+}
+
+/// Waiting tabs scrolled out on one side: how many, and the nearest one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HiddenWaiting {
+    count: usize,
+    nearest: Option<PaneId>,
+}
+
+/// `[above, below]`. A row is out once its middle leaves the list.
+fn hidden_waiting(spans: &[(PaneId, RowSpan)], view: Option<(f32, f32)>) -> [HiddenWaiting; 2] {
+    let mut hidden = [HiddenWaiting::default(); 2];
+    let Some((view_top, height)) = view else {
+        return hidden;
+    };
+    let [above, below] = &mut hidden;
+    // Spans come top to bottom: the nearest is the last one above and the first one below.
+    for &(pane_id, span) in spans {
+        let middle = (span.top + span.bottom) / 2.0;
+        if middle < view_top {
+            above.count += 1;
+            above.nearest = Some(pane_id);
+        } else if middle > view_top + height {
+            below.count += 1;
+            below.nearest.get_or_insert(pane_id);
+        }
+    }
+    hidden
+}
+
+/// Scrolls the list so the tab that holds `pane_id` shows. `false` before the first layout.
+#[must_use]
+pub fn reveal_pane_row(
+    theme: &TermothTheme,
+    projects: &[SidebarProjectItem],
+    pane_id: PaneId,
+    scroll: &ScrollHandle,
+) -> bool {
+    let Some((view_top, height)) = list_view(scroll) else {
+        return false;
+    };
+    let span = tab_spans(theme, projects)
+        .into_iter()
+        .find(|(tab, _)| tab.panes.iter().any(|pane| pane.id == pane_id))
+        .map(|(_, span)| span);
+    if let Some(span) = span {
+        let margin = f32::from(theme.geometry.spacing_xs);
+        let target = if span.top < view_top {
+            Some(span.top - margin)
+        } else if span.bottom > view_top + height {
+            Some(span.bottom + margin - height)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            scroll.set_offset(point(scroll.offset().x, px(-target.max(0.0))));
+        }
+    }
+    true
+}
+
+/// The marker of the waiting tabs hidden on one side, if any. A click goes to the nearest.
+fn edge_marker(
+    theme: &TermothTheme,
+    hidden: HiddenWaiting,
+    target: ClickTarget,
+    actions: &SidebarActions,
+) -> Option<Stateful<Div>> {
+    let pane_id = hidden.nearest?;
+    let count = hidden.count;
+    let (id, arrow, side) = if target == ClickTarget::WaitingAbove {
+        ("sidebar-waiting-above", "\u{2191}", "above")
+    } else {
+        ("sidebar-waiting-below", "\u{2193}", "below")
+    };
+    let on_jump = Rc::clone(&actions.on_jump_waiting);
+    let chip = waiting_chip(
+        theme,
+        SharedString::from(id),
+        format!("{arrow} ! {count}"),
+        format!("Waiting {side}: {count}. Click to go to the nearest"),
+    );
+    Some(sequenced_click(
+        chip,
+        actions,
+        target,
+        move |_, _, window, cx| on_jump(pane_id, window, cx),
+    ))
+}
+
+/// The markers are built before the list is laid out. Painted after it, this asks for one more
+/// frame when the layout or the scroll changed what is hidden.
+fn waiting_recheck(
+    scroll: &ScrollHandle,
+    spans: Vec<(PaneId, RowSpan)>,
+    drawn: [HiddenWaiting; 2],
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    canvas(
+        move |_, window, _| {
+            if hidden_waiting(&spans, list_view(&scroll)) != drawn {
+                window.request_animation_frame();
+            }
+        },
+        |_, (), _, _| (),
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Renders the collapsible resizable Workspaces sidebar with borderless accordion sections, color
@@ -464,6 +651,13 @@ pub fn render_sidebar(
         px(64.0)
     };
 
+    let waiting_spans: Vec<(PaneId, RowSpan)> = tab_spans(theme, projects)
+        .into_iter()
+        .filter_map(|(tab, span)| tab.waiting.as_ref().map(|w| (w.pane_id, span)))
+        .collect();
+    let hidden = hidden_waiting(&waiting_spans, list_view(&actions.list_scroll));
+    let [hidden_above, hidden_below] = hidden;
+
     // Calm `WORKSPACES` header aligned strictly (`15px` inset) to the section header content edge.
     let on_new_ws_header = Rc::clone(&actions.on_new_workspace);
     let header_btn_bg = theme.colors.papel.alpha(0.05);
@@ -488,6 +682,20 @@ pub fn render_sidebar(
                 .line_height(cap_lh)
                 .text_color(theme.colors.apagado)
                 .child("WORKSPACES"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(16.0))
+                .flex()
+                .justify_center()
+                .children(edge_marker(
+                    theme,
+                    hidden_above,
+                    ClickTarget::WaitingAbove,
+                    actions,
+                )),
         )
         .child(sequenced_click(
             div()
@@ -525,6 +733,7 @@ pub fn render_sidebar(
         .min_h(px(0.0))
         .w_full()
         .overflow_y_scroll()
+        .track_scroll(&actions.list_scroll)
         .flex()
         .flex_col()
         .px(theme.geometry.spacing_sm)
@@ -739,8 +948,7 @@ pub fn render_sidebar(
         };
 
         let mut title_block = div()
-            .flex_1()
-            .min_w(px(0.0))
+            .w_full()
             .h_full()
             .flex()
             .flex_row()
@@ -761,10 +969,8 @@ pub fn render_sidebar(
         let waiting_tabs = project.tabs.iter().filter(|t| t.waiting.is_some()).count();
         // Stays up during an inline rename, where the input gives up the width. The waiting count
         // already says `NeedsYou`.
-        if waiting_tabs > 0 {
-            title_block =
-                title_block.child(waiting_count(theme, project_id, waiting_tabs, actions));
-        }
+        let waiting_chip_el =
+            (waiting_tabs > 0).then(|| waiting_count(theme, project_id, waiting_tabs, actions));
         if project.collapsed
             && let Some(state) = section_attention(project)
             && (state == CursorState::Stuck || waiting_tabs == 0)
@@ -781,11 +987,13 @@ pub fn render_sidebar(
             );
         }
 
-        // Fixed-width zero-CLS header action slot (`[× ⋮ +]`):
+        // Header actions (`× ⋮ +`):
         // - `+` is ALWAYS anchored flush-right (optically aligned with `⌘1` in the tab row below),
         //   brightening from 58% -> 90% on section hover and 100% on direct hover.
-        // - `×` (furthest left to avoid misclick next to `+`) and `⋮` (middle) appear on section
-        //   hover inside reserved `20×20px` left slots so `+` never shifts 1px.
+        // - `×` (furthest left to avoid misclick next to `+`) and `⋮` appear on section hover in a
+        //   pill floating over the end of the title, so the name keeps that room at rest and
+        //   nothing reflows on hover.
+        let mut hover_actions = None;
         let header_actions = if !is_dragged_ws {
             let add_btn = div()
                 .id(SharedString::from(format!(
@@ -811,7 +1019,7 @@ pub fn render_sidebar(
                 move |_, _, window, cx| on_new_tab_ws(project_id, window, cx),
             );
 
-            let (close_slot, menu_slot) = if project.hovered {
+            if project.hovered && !is_renaming_ws {
                 let close_btn = div()
                     .id(SharedString::from(format!(
                         "sidebar-ws-close-{}",
@@ -844,56 +1052,54 @@ pub fn render_sidebar(
                     .cursor_pointer()
                     .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
                     .child(render_header_glyph(HeaderGlyph::Menu));
-                (
-                    sequenced_click(
-                        close_btn,
-                        actions,
-                        ClickTarget::CloseWorkspace(project_id),
-                        move |_, _, window, cx| on_close_ws(project_id, window, cx),
-                    )
-                    .into_any_element(),
-                    sequenced_click(
-                        menu_btn,
-                        actions,
-                        ClickTarget::WorkspaceMenu(project_id),
-                        move |ev, _, window, cx| {
-                            on_open_ws_menu_btn(project_id, ev.position(), window, cx);
-                        },
-                    )
-                    .into_any_element(),
-                )
-            } else {
-                (
+                let close_btn = sequenced_click(
+                    close_btn,
+                    actions,
+                    ClickTarget::CloseWorkspace(project_id),
+                    move |_, _, window, cx| on_close_ws(project_id, window, cx),
+                );
+                let menu_btn = sequenced_click(
+                    menu_btn,
+                    actions,
+                    ClickTarget::WorkspaceMenu(project_id),
+                    move |ev, _, window, cx| {
+                        on_open_ws_menu_btn(project_id, ev.position(), window, cx);
+                    },
+                );
+                hover_actions = Some(
                     div()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_shrink_0()
-                        .into_any_element(),
-                    div()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_shrink_0()
-                        .into_any_element(),
-                )
-            };
+                        .absolute()
+                        .top(px((SECTION_HEADER_HEIGHT - 22.0) / 2.0))
+                        // Without a count, `⋮` sits against `+`.
+                        .right(px(if waiting_chip_el.is_some() {
+                            0.0
+                        } else {
+                            2.0 - HEADER_GAP
+                        }))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(theme.colors.grafite)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(close_btn)
+                        .child(menu_btn),
+                );
+            }
 
             div()
-                .w(px(64.0))
-                .h(px(20.0))
+                .w(px(ACTION_SIZE))
+                .h(px(ACTION_SIZE))
                 .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(2.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(close_slot)
-                .child(menu_slot)
                 .child(add_btn)
         } else {
-            div().w(px(64.0)).h(px(20.0)).flex_shrink_0()
+            div().w(px(ACTION_SIZE)).h(px(ACTION_SIZE)).flex_shrink_0()
         };
 
         let clicks_header_press = Rc::clone(&actions.clicks);
@@ -958,7 +1164,16 @@ pub fn render_sidebar(
                     .rounded(theme.geometry.radius_pill)
                     .bg(accent),
             )
-            .child(title_block)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .child(title_block)
+                    .children(hover_actions),
+            )
+            .children(waiting_chip_el)
             .child(header_actions);
 
         section_content = section_content.child(project_header);
@@ -976,7 +1191,8 @@ pub fn render_sidebar(
             continue;
         }
 
-        // Collapsible body. Every row has a fixed height, summed here for the accordion.
+        // Collapsible body. Every row has a fixed height, summed here for the accordion and
+        // mirrored by `tab_spans`.
         let mut body = div()
             .w_full()
             .flex_shrink_0()
@@ -1179,7 +1395,8 @@ pub fn render_sidebar(
             } else {
                 badge_ring_bg
             };
-            let row_muted = if is_tab_active {
+            // The amber tint needs the lifted ink to keep secondary text at 4.5:1.
+            let row_muted = if is_tab_active || waiting.is_some() {
                 workspace_active_muted(theme)
             } else {
                 muted
@@ -1318,15 +1535,15 @@ pub fn render_sidebar(
                     .line_height(px(13.0))
                     .child(
                         div()
-                            .min_w(px(0.0))
-                            .truncate()
+                            .flex_shrink_0()
                             .font(label_font.clone())
                             .text_color(theme.colors.cursor)
                             .child(waiting.label),
                     )
                     .children(waiting.age.as_ref().map(|age| {
                         div()
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
+                            .truncate()
                             .font(metric_font.clone())
                             .text_color(row_muted)
                             .child(age.clone())
@@ -1380,15 +1597,9 @@ pub fn render_sidebar(
                     )
             };
 
-            let middle_col = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(1.0))
-                .child(title_line)
-                .child(subline_el);
+            // On a waiting row the slot sits on the title line, so the state under it has the whole
+            // width and reads in full on a narrow sidebar.
+            let right_slot_height = if waiting.is_some() { 20.0 } else { 24.0 };
 
             // Right: fixed-width zero-CLS slot toggling between `⌘1..9` + pin when unhovered
             // and opaque `⋮ ×` / `⋮ pin` action pill ONLY when hovered.
@@ -1472,7 +1683,7 @@ pub fn render_sidebar(
 
                 div()
                     .w(right_slot_width)
-                    .h(px(24.0))
+                    .h(px(right_slot_height))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1495,7 +1706,7 @@ pub fn render_sidebar(
             } else {
                 let mut default_meta = div()
                     .w(right_slot_width)
-                    .h(px(24.0))
+                    .h(px(right_slot_height))
                     .flex_shrink_0()
                     .overflow_hidden()
                     .flex()
@@ -1542,6 +1753,29 @@ pub fn render_sidebar(
                 default_meta
             };
 
+            let middle_col = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(1.0));
+            let (middle_col, trailing_slot) = if waiting.is_some() {
+                let title_row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(title_line))
+                    .child(right_slot);
+                (middle_col.child(title_row).child(subline_el), None)
+            } else {
+                (
+                    middle_col.child(title_line).child(subline_el),
+                    Some(right_slot),
+                )
+            };
+
             let mut row_inner = div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -1551,7 +1785,7 @@ pub fn render_sidebar(
                 .gap(px(8.0))
                 .child(badge_el)
                 .child(middle_col)
-                .child(right_slot);
+                .children(trailing_slot);
 
             if is_dragged_ghost {
                 row_inner = row_inner.opacity(0.25);
@@ -1836,5 +2070,21 @@ pub fn render_sidebar(
         .child(sequence_listeners)
         .child(header)
         .child(project_list)
+        .child(waiting_recheck(&actions.list_scroll, waiting_spans, hidden))
+        .child(
+            div()
+                .w_full()
+                .h(px(WAITING_STRIP_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(edge_marker(
+                    theme,
+                    hidden_below,
+                    ClickTarget::WaitingBelow,
+                    actions,
+                )),
+        )
         .into_any_element()
 }

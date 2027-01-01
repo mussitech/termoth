@@ -1,12 +1,16 @@
 //! The view's side of [`crate::attention`].
 
+use std::collections::HashSet;
+use std::time::Instant;
+
 use gpui::{Context, SharedString, Window};
-use termoth_protocol::PaneId;
+use termoth_protocol::{PaneId, PaneStatus};
+use termoth_ui::TermothTheme;
 use termoth_ui::layout::{ProjectId, TabState};
 
 use super::{JumpTrigger, WorkspaceView, unix_now_ms};
 use crate::attention::{Waiting, next_waiting, pane_waiting};
-use crate::chrome::sidebar::SidebarWaiting;
+use crate::chrome::sidebar::{SidebarProjectItem, SidebarWaiting, reveal_pane_row};
 use crate::control_plane_state::SurfaceMode;
 
 impl WorkspaceView {
@@ -23,11 +27,29 @@ impl WorkspaceView {
         )
     }
 
-    /// Records when a pane was seen to start waiting; call only on a live event.
+    /// Records when a pane was seen to start waiting; call only on a live event, for a pane that
+    /// was not waiting before it.
     pub(super) fn note_waiting_started(&mut self, pane_id: PaneId) {
-        self.waiting_seen_ms
-            .entry(pane_id)
-            .or_insert_with(unix_now_ms);
+        self.waiting_seen_ms.insert(pane_id, unix_now_ms());
+    }
+
+    /// A terminal the daemon no longer lists after a reconnect waits for nobody.
+    pub(super) fn drop_dead_pane_status(&mut self, live: &HashSet<PaneId>, cx: &mut Context<Self>) {
+        let dead: Vec<PaneId> = self
+            .panes
+            .keys()
+            .filter(|pane_id| !live.contains(pane_id))
+            .copied()
+            .collect();
+        for pane_id in dead {
+            // Only the wait is dropped; an exit or a failure stays on the pane.
+            if let Some(entry) = self.panes.get_mut(&pane_id)
+                && entry.status == PaneStatus::NeedsYou
+            {
+                entry.status = PaneStatus::Idle;
+            }
+            self.sync_pane_attention(pane_id, cx);
+        }
     }
 
     pub(super) fn forget_ended_wait(&mut self, pane_id: PaneId) {
@@ -37,13 +59,18 @@ impl WorkspaceView {
     }
 
     pub(super) fn sidebar_waiting(&self, tab: &TabState) -> Option<SidebarWaiting> {
-        let waiting = tab
+        let queue: Vec<(PaneId, Waiting)> = tab
             .root
             .pane_ids()
             .into_iter()
-            .filter_map(|pane_id| self.pane_waiting(pane_id))
+            .filter_map(|pane_id| self.pane_waiting(pane_id).map(|waiting| (pane_id, waiting)))
+            .collect();
+        let waiting = queue
+            .iter()
+            .map(|(_, waiting)| *waiting)
             .reduce(Waiting::merge)?;
         Some(SidebarWaiting {
+            pane_id: next_waiting(queue, None)?,
             label: waiting.label(),
             age: waiting.age(unix_now_ms()).map(SharedString::from),
         })
@@ -76,7 +103,38 @@ impl WorkspaceView {
             .then(|| self.workspace.active_pane())
             .flatten();
         if let Some(pane_id) = next_waiting(queue, current) {
-            self.jump_to_pane(pane_id, trigger, window, cx);
+            self.jump_to_waiting(pane_id, trigger, window, cx);
+        }
+    }
+
+    /// Goes to a waiting pane and brings its sidebar row into view.
+    pub(super) fn jump_to_waiting(
+        &mut self,
+        pane_id: PaneId,
+        trigger: JumpTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_reveal = self.sidebar_open.then_some(pane_id);
+        self.jump_to_pane(pane_id, trigger, window, cx);
+    }
+
+    /// Scrolls to the row of the last jump, again on each frame while its section still opens.
+    pub(super) fn reveal_sidebar_row(
+        &mut self,
+        theme: &TermothTheme,
+        projects: &[SidebarProjectItem],
+        window: &mut Window,
+    ) {
+        let Some(pane_id) = self.sidebar_reveal else {
+            return;
+        };
+        let laid_out = reveal_pane_row(theme, projects, pane_id, &self.sidebar_scroll);
+        let now = Instant::now();
+        if !laid_out || self.section_motion.values().any(|m| m.is_running(now)) {
+            window.request_animation_frame();
+        } else {
+            self.sidebar_reveal = None;
         }
     }
 }
