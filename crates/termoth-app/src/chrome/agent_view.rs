@@ -15,6 +15,7 @@ use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_
 use termoth_theme::CursorState;
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
+use crate::chrome::ask_decision::{render_decision_bar, render_preview_with_notice, render_reason};
 use crate::chrome::asks_hub::{
     AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
     is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
@@ -33,6 +34,7 @@ use crate::chrome::{
     ui_body_font, ui_label_font, ui_semibold_font,
 };
 use crate::control_plane_state::is_ask_resolvable;
+use crate::exact_view::ExactSurface;
 
 /// Maximum UTF-8 byte length stored in the Agent View bottom composer draft buffer.
 pub const MAX_COMPOSER_DRAFT_BYTES: usize = 4096;
@@ -2177,7 +2179,7 @@ fn render_inline_approvals_strip(
     content_width: f32,
     stream_scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
-) -> Option<Div> {
+) -> Option<(Div, Option<Div>)> {
     let resolvable_items: Vec<&AsksHubAskItem> =
         approvals.iter().filter(|item| item.resolvable).collect();
     if resolvable_items.is_empty() {
@@ -2295,6 +2297,7 @@ fn render_inline_approvals_strip(
                 ),
         );
 
+    let mut decision_bar = None;
     for item in resolvable_items {
         // Stable unique element identity keyed strictly on source + ask_id (never list index).
         let item_key = ask_item_key(item);
@@ -2320,8 +2323,18 @@ fn render_inline_approvals_strip(
                     .text_size(label_size)
                     .line_height(label_lh)
                     .text_color(theme.colors.papel)
-                    .child(item.title.clone()),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(item.title.clone()),
+                    ),
             );
+
+        if !item.expanded && !item.reason.is_empty() {
+            content = content.child(render_reason(theme, item, 3));
+        }
 
         if item.expanded {
             content = content.child(render_ask_expanded(
@@ -2332,7 +2345,12 @@ fn render_inline_approvals_strip(
                 stream_scroll_handle,
             ));
         } else if !item.summary_detail.is_empty() {
-            content = content.child(render_ask_summary_preview(theme, &item.summary_detail, 1));
+            content = content.child(render_preview_with_notice(
+                theme,
+                render_ask_summary_preview(theme, &item.summary_detail, 1),
+                item.summary_detail.clone(),
+                item.payload_may_be_truncated,
+            ));
         }
 
         let primary_actions = render_cas_action_buttons(
@@ -2382,18 +2400,28 @@ fn render_inline_approvals_strip(
             );
         }
 
-        content = content.child(
-            div()
-                .w_full()
-                .pt(px(2.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(primary_actions)
-                .child(secondary_actions),
-        );
+        let action_row = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(primary_actions)
+            .child(secondary_actions);
+        // An expanded card can outgrow the stream, so its buttons stay under it.
+        if item.expanded {
+            decision_bar = Some(render_decision_bar(
+                theme,
+                item,
+                ExactSurface::AgentView,
+                action_row,
+                None,
+            ));
+        } else {
+            content = content.child(action_row);
+        }
 
         strip = strip.child(
             div()
@@ -2418,7 +2446,7 @@ fn render_inline_approvals_strip(
         );
     }
 
-    Some(strip)
+    Some((strip, decision_bar))
 }
 
 fn render_timeline_section(
@@ -3198,13 +3226,14 @@ pub fn render_agent_view(
         .rounded(px(6.0))
         .border_1()
     });
-    let approvals_strip = render_inline_approvals_strip(
+    let (approvals_strip, decision_bar) = render_inline_approvals_strip(
         theme,
         &model.inline_approvals,
         content_w,
         stream_scroll_handle,
         actions,
-    );
+    )
+    .map_or((None, None), |(strip, bar)| (Some(strip), bar));
     let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {
@@ -3351,6 +3380,7 @@ pub fn render_agent_view(
         })
         .child(context_bar)
         .child(body)
+        .children(decision_bar)
         .child(composer)
         .into_any_element()
 }
@@ -3560,6 +3590,7 @@ mod tests {
                 pane_id: Some(PaneId(7)),
                 pane_label: Some(SharedString::from(format!("ask-pane-{canary}"))),
                 title: SharedString::from(format!("ask-title-{canary}")),
+                reason: SharedString::from(format!("ask-reason-{canary}")),
                 summary_detail: SharedString::from(format!("ask-summary-{canary}")),
                 expanded_detail: SharedString::from(format!("ask-expanded-{canary}")),
                 payload_may_be_truncated: false,

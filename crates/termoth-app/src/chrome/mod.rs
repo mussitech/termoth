@@ -1,5 +1,6 @@
 pub mod accordion;
 pub mod agent_view;
+pub mod ask_decision;
 pub mod asks_hub;
 pub mod click_sequence;
 pub mod context_menu;
