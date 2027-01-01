@@ -17,6 +17,7 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
+use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
 
@@ -174,6 +175,9 @@ pub struct PersistedUiState {
     /// `false` only for a file written before the daemon was recorded, even as unknown.
     #[serde(default)]
     pub daemon_stamped: bool,
+    /// Panel widths chosen by dragging their borders.
+    #[serde(flatten)]
+    pub panels: PanelWidths,
 }
 
 fn default_schema_version() -> u32 {
@@ -188,6 +192,7 @@ impl Default for PersistedUiState {
             daemon_instance: None,
             daemon_pid: None,
             daemon_stamped: true,
+            panels: PanelWidths::default(),
         }
     }
 }
@@ -260,6 +265,7 @@ impl PersistedUiState {
             daemon_instance: None,
             daemon_pid: None,
             daemon_stamped: true,
+            panels: PanelWidths::default(),
         }
     }
 

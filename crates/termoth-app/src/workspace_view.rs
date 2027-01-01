@@ -62,6 +62,9 @@ use crate::chrome::monitor_modal::{
     MonitorModalActions, MonitorModalModel, MonitorModalPaneRow, render_monitor_modal,
 };
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
+use crate::chrome::panel_resize::{
+    AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize,
+};
 use crate::chrome::settings_sheet::{
     SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
     render_settings_sheet,
@@ -379,6 +382,7 @@ pub struct WorkspaceView {
     ui_state_saver: Option<UiStateSaver>,
     persisted_ui: PersistedUiState,
     persisted_hydrated: bool,
+    panels: PanelResize,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -664,6 +668,7 @@ impl WorkspaceView {
             monitor_modal_open: false,
             monitor_modal_generation: 0,
             ui_state_saver,
+            panels: PanelResize::new(persisted_ui.panels),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -713,6 +718,7 @@ impl WorkspaceView {
         let redactor = self.redactor.as_ref()?;
         let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         snapshot.set_daemon_stamp(self.layout_daemon);
+        snapshot.panels = self.panels.widths;
         Some(snapshot)
     }
 
@@ -1679,6 +1685,61 @@ impl WorkspaceView {
         }
     }
 
+    /// Logical pixels a panel shares with what is on its right, and its default width.
+    fn panel_room(&self, panel: Panel, window: &Window, cx: &App) -> (f32, f32) {
+        let sidebar_default = f32::from(cx.global::<TermothTheme>().geometry.sidebar_width);
+        let window_width = f32::from(window.viewport_size().width);
+        match panel {
+            Panel::Sidebar => (sidebar_default, window_width),
+            Panel::AgentRoster => {
+                let sidebar = if self.sidebar_open {
+                    self.panels
+                        .widths
+                        .shown(Panel::Sidebar, sidebar_default, window_width)
+                } else {
+                    0.0
+                };
+                (AGENT_ROSTER_WIDTH_PX, window_width - sidebar)
+            }
+        }
+    }
+
+    fn drag_panel(&mut self, panel: Panel, pointer: f32, window: &Window, cx: &mut Context<Self>) {
+        let (default, room) = self.panel_room(panel, window, cx);
+        let started = self.panels.dragged().is_none();
+        if self.panels.drag_to(panel, pointer, default, room) {
+            if started && panel == Panel::Sidebar {
+                self.hold_resizes_while_sidebar_drags(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Keeps the resize hold open for as long as the drag lasts, pauses included, so shells get
+    /// one settled size after the release.
+    fn hold_resizes_while_sidebar_drags(&self, cx: &mut Context<Self>) {
+        self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(SIDEBAR_TOGGLE_RESIZE_SETTLE / 2)
+                    .await;
+                let held = this.update(cx, |view, cx| {
+                    let held =
+                        view.panels.dragged() == Some(Panel::Sidebar) && cx.has_active_drag();
+                    if held {
+                        view.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
+                    }
+                    held
+                });
+                if !held.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn set_sidebar_open(&mut self, open: bool) {
         if self.sidebar_open != open {
             self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
@@ -2405,7 +2466,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<LatestLayout, StatePersistError> {
-        let mine = if self.workspace.projects().is_empty() {
+        let mut mine = if self.workspace.projects().is_empty() {
             self.persisted_ui.clone()
         } else {
             self.close_transient_overlays(cx);
@@ -2414,6 +2475,7 @@ impl WorkspaceView {
             mine.set_daemon_stamp(self.layout_daemon);
             mine
         };
+        mine.panels = self.panels.widths;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -2423,6 +2485,7 @@ impl WorkspaceView {
         );
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
+        self.panels.widths = self.persisted_ui.panels;
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -6394,10 +6457,41 @@ impl Render for WorkspaceView {
             }
         }
 
-        let theme = cx.global::<TermothTheme>().clone();
+        if !cx.has_active_drag() && self.panels.finish() {
+            self.schedule_ui_state_save();
+        }
+
+        let mut theme = cx.global::<TermothTheme>().clone();
         let view = cx.entity().downgrade();
         let viewport_size = window.viewport_size();
         let window_width = f32::from(viewport_size.width);
+        // Everything laid out from the sidebar width follows the chosen one.
+        theme.geometry.sidebar_width = px(self.panels.widths.shown(
+            Panel::Sidebar,
+            f32::from(theme.geometry.sidebar_width),
+            window_width,
+        ));
+        let panel_actions = PanelActions {
+            on_drag: {
+                let view = view.clone();
+                Rc::new(move |panel, pointer, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.drag_panel(panel, pointer, window, cx);
+                    });
+                })
+            },
+            on_reset: {
+                let view = view.clone();
+                Rc::new(move |panel, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.panels.reset(panel) {
+                            this.schedule_ui_state_save();
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        };
 
         let dragging_workspace = match self.live_drag.as_ref().map(|d| d.kind) {
             Some(LiveDragKind::Workspace(pid)) => Some(pid),
@@ -6986,6 +7080,16 @@ impl Render for WorkspaceView {
                 height: px(agent_content_h),
             };
             let agent_model = self.build_agent_view_model();
+            let roster_border = PanelBorder {
+                panel: Panel::AgentRoster,
+                width: self.panels.widths.shown(
+                    Panel::AgentRoster,
+                    AGENT_ROSTER_WIDTH_PX,
+                    agent_content_w,
+                ),
+                dragged: self.panels.dragged() == Some(Panel::AgentRoster),
+                actions: panel_actions.clone(),
+            };
             let agent_actions = self.build_agent_view_actions(view.clone());
             render_agent_view(
                 &theme,
@@ -6993,6 +7097,7 @@ impl Render for WorkspaceView {
                 agent_content_size,
                 &self.agent_roster_scroll_handle,
                 &self.agent_stream_scroll_handle,
+                &roster_border,
                 &agent_actions,
             )
         } else if let Some(active_tab) = self.workspace.active_tab() {
@@ -7312,7 +7417,14 @@ impl Render for WorkspaceView {
                 .into_any_element()
         };
 
-        let middle_row = div()
+        let sidebar_border = PanelBorder {
+            panel: Panel::Sidebar,
+            width: sidebar_width,
+            dragged: self.panels.dragged() == Some(Panel::Sidebar),
+            actions: panel_actions,
+        };
+        let mut middle_row = div()
+            .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
@@ -7321,6 +7433,10 @@ impl Render for WorkspaceView {
             .overflow_hidden()
             .child(sidebar_drawer)
             .child(workspace_area);
+        if self.sidebar_open {
+            middle_row = middle_row.child(sidebar_border.handle(&theme));
+        }
+        let middle_row = sidebar_border.track(middle_row, &theme);
 
         let mut root = div()
             .id("termoth-workspace-root")

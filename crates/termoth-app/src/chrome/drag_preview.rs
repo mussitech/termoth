@@ -1,6 +1,6 @@
 use gpui::{
-    BoxShadow, Context, FontWeight, Hsla, IntoElement, ParentElement, Render, Rgba, SharedString,
-    Styled, Window, div, px,
+    BoxShadow, Context, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Render, Rgba,
+    SharedString, Styled, Window, div, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -9,7 +9,7 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::sidebar::{
     COLOR_DOT_PAINT, COLOR_DOT_SIZE, RAIL_GAP, RAIL_WIDTH, TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT,
-    sidebar_section_width, sidebar_tab_row_width, workspace_edge,
+    workspace_edge,
 };
 use crate::chrome::{
     caption_font, chrome_glyph_ink, mono_metric_font, quiet_session_badge_with_status,
@@ -161,8 +161,8 @@ fn drag_preview_shadows(theme: &TermothTheme) -> Vec<BoxShadow> {
 
 #[derive(Debug, Clone)]
 enum PreviewKind {
-    Workspace(DraggedWorkspace),
-    Tab(DraggedTab),
+    Workspace(DraggedWorkspace, Pixels),
+    Tab(DraggedTab, Pixels),
     Pane(DraggedPane),
 }
 
@@ -179,17 +179,17 @@ pub struct DragPreviewView {
 impl DragPreviewView {
     /// Builds a full-width floating workspace section preview preserving its color and tabs.
     #[must_use]
-    pub fn workspace(drag: &DraggedWorkspace) -> Self {
+    pub fn workspace(drag: &DraggedWorkspace, width: Pixels) -> Self {
         Self {
-            kind: PreviewKind::Workspace(drag.clone()),
+            kind: PreviewKind::Workspace(drag.clone(), width),
         }
     }
 
     /// Builds a floating preview matching either a full sidebar tab row or a sleek header tab pill.
     #[must_use]
-    pub fn tab(drag: &DraggedTab) -> Self {
+    pub fn tab(drag: &DraggedTab, width: Pixels) -> Self {
         Self {
-            kind: PreviewKind::Tab(drag.clone()),
+            kind: PreviewKind::Tab(drag.clone(), width),
         }
     }
 
@@ -211,7 +211,7 @@ impl Render for DragPreviewView {
         let (cap_font, _, _) = caption_font(&theme);
 
         match &self.kind {
-            PreviewKind::Workspace(ws) => {
+            PreviewKind::Workspace(ws, width) => {
                 let surface = workspace_section_surface(&theme, ws.color);
                 let muted = workspace_muted(&theme, ws.color);
                 let active_row_surface = workspace_active_surface(&theme, ws.color);
@@ -219,7 +219,7 @@ impl Render for DragPreviewView {
                 let (metric_font, _, _) = mono_metric_font(&theme);
 
                 let mut section = div()
-                    .w(sidebar_section_width(&theme))
+                    .w(*width)
                     .p(px(4.0))
                     .flex()
                     .flex_col()
@@ -376,7 +376,7 @@ impl Render for DragPreviewView {
 
                 section
             }
-            PreviewKind::Tab(tab) => {
+            PreviewKind::Tab(tab, width) => {
                 let surface_bg = workspace_active_surface(&theme, tab.workspace_color);
                 let muted = workspace_active_muted(&theme);
                 let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
@@ -420,7 +420,7 @@ impl Render for DragPreviewView {
                 };
 
                 let mut row = div()
-                    .w(sidebar_tab_row_width(&theme))
+                    .w(*width)
                     .h(px(46.0))
                     .pl(px(TAB_ROW_PAD_LEFT))
                     .pr(px(TAB_ROW_PAD_RIGHT))

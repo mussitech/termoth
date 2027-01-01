@@ -9,6 +9,7 @@ pub mod find_bar;
 pub mod footer;
 pub mod monitor_modal;
 pub mod palette;
+pub mod panel_resize;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
