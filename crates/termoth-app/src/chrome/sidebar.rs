@@ -284,8 +284,21 @@ const ACTION_INSET: f32 = HEADER_PAD_RIGHT + ACTION_SIZE / 2.0 - ADD_GLYPH_ARM;
 const SECTION_BORDER_WIDTH: f32 = 1.0;
 pub(crate) const RAIL_WIDTH: f32 = 3.0;
 pub(crate) const RAIL_GAP: f32 = 3.0;
-// Keeps the rail's end inside the section's rounded bottom corner.
-const RAIL_END_INSET: f32 = 3.0;
+/// A workspace rail drawn as the left edge of its block: a left border sharing the block's
+/// radius, so it follows the bottom corner exactly. The caller places it on the block's outer
+/// left and bottom edges, at least two radii tall.
+pub(crate) fn workspace_edge(theme: &TermothTheme, color: WorkspaceColor) -> Div {
+    let radius = theme.geometry.radius_control;
+    div()
+        .absolute()
+        .left_0()
+        .w(radius * 2.0)
+        .rounded_bl(radius)
+        .rounded_tl(px(RAIL_WIDTH / 2.0))
+        .border_l(px(RAIL_WIDTH))
+        .border_color(workspace_rail(theme, color))
+}
+
 /// Right seam of the sidebar drawer, taken out of the configured sidebar width.
 pub const SIDEBAR_HAIRLINE_WIDTH: f32 = 1.0;
 
@@ -993,10 +1006,11 @@ pub fn render_sidebar(
             .flex()
             .flex_col()
             .gap(px(ROW_GAP));
-        // The rail hangs from the section, not the clipped body, so it also ends inside the
-        // rounded corner while the accordion moves.
+        // The rail hangs from the section, not the clipped body, so it keeps the section's
+        // corner while the accordion moves.
         let rail_top = SECTION_HEADER_HEIGHT + body_height;
-        body_height += tab_list_height(&project.tabs);
+        let tabs_height = tab_list_height(&project.tabs);
+        body_height += tabs_height;
 
         if project.tabs.is_empty() {
             let on_new_tab_empty = Rc::clone(&actions.on_new_tab_in_project);
@@ -1569,15 +1583,20 @@ pub fn render_sidebar(
             px(body_height),
             body,
         ));
+        // Anchored to the bottom and cropped from above: a shorter quad would shrink its radius.
         section_content = section_content.child(
             div()
                 .absolute()
-                .left_0()
+                .left(px(-SECTION_BORDER_WIDTH))
                 .top(px(rail_top))
-                .bottom(px(RAIL_END_INSET))
-                .w(px(RAIL_WIDTH))
-                .rounded(theme.geometry.radius_pill)
-                .bg(workspace_rail(theme, project.color)),
+                .bottom(px(-SECTION_BORDER_WIDTH))
+                .w(theme.geometry.radius_control * 2.0)
+                .overflow_hidden()
+                .child(
+                    workspace_edge(theme, project.color)
+                        .bottom_0()
+                        .h(px(tabs_height + SECTION_BORDER_WIDTH)),
+                ),
         );
         project_list = project_list.child(section.child(section_content));
     }

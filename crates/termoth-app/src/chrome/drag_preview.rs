@@ -9,13 +9,13 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::sidebar::{
     COLOR_DOT_PAINT, COLOR_DOT_SIZE, RAIL_GAP, RAIL_WIDTH, sidebar_section_width,
-    sidebar_tab_row_width,
+    sidebar_tab_row_width, workspace_edge,
 };
 use crate::chrome::{
     caption_font, chrome_glyph_ink, mono_metric_font, quiet_session_badge_with_status,
     session_glyph_with_status, ui_body_font, ui_label_font, ui_semibold_font, workspace_accent,
     workspace_active_muted, workspace_active_surface, workspace_branch_ink, workspace_muted,
-    workspace_rail, workspace_section_surface,
+    workspace_section_surface,
 };
 
 /// Maximum number of inner tab rows shown inside a dragged workspace preview.
@@ -366,15 +366,12 @@ impl Render for DragPreviewView {
                             .flex()
                             .flex_row()
                             .gap(px(RAIL_GAP))
-                            .child(
-                                div()
-                                    .w(px(RAIL_WIDTH))
-                                    .flex_shrink_0()
-                                    .rounded(theme.geometry.radius_pill)
-                                    .bg(workspace_rail(&theme, ws.color)),
-                            )
+                            .child(div().w(px(RAIL_WIDTH)).flex_shrink_0())
                             .child(rows),
                     );
+                    // Below the padding, header and gap above the rows.
+                    section =
+                        section.child(workspace_edge(&theme, ws.color).top(px(36.0)).bottom_0());
                 }
 
                 section
