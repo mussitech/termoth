@@ -140,22 +140,26 @@ impl Found {
 }
 
 /// Whether a field can be left out of the command: it holds nothing that is run. Some still change
-/// the rights or the folder it runs with, which the approval's notices say. A text about the call is
-/// only that for a built-in tool: any other tool may run its `message` or `title`.
+/// the rights or the folder it runs with, which the approval's notices say. A text about the call, a
+/// folder or a setting of the sandbox is only that for a built-in tool: any other tool may run its
+/// `message` or `cwd`.
 fn harmless(key: &str, value: &Value, known_tool: bool) -> bool {
     match value {
         Value::String(text) => {
-            known_tool && TEXT_KEYS.contains(&key)
-                || DIR_KEYS.contains(&key)
-                // Antigravity's spelling.
-                || key == "Cwd"
-                || key == "sandbox_permissions"
-                || key == "SafeToAutoRun"
+            known_tool
+                && (TEXT_KEYS.contains(&key)
+                    || DIR_KEYS.contains(&key)
+                    // Antigravity's spelling.
+                    || key == "Cwd"
+                    || key == "sandbox_permissions"
+                    || key == "SafeToAutoRun")
                 || key == "shell" && STANDARD_SHELLS.contains(&text.as_str())
                 || SCALAR_KEYS.contains(&key) && text.bytes().all(|b| b.is_ascii_digit())
         }
         // Codex's proposed rule.
-        Value::Array(items) => key == "prefix_rule" && items.iter().all(Value::is_string),
+        Value::Array(items) => {
+            known_tool && key == "prefix_rule" && items.iter().all(Value::is_string)
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
     }
 }
@@ -179,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_command_is_given_only_when_nothing_that_may_run_is_left_out() {
-        let cases: [(&str, Option<&[&str]>); 18] = [
+        let cases: [(&str, Option<&[&str]>); 19] = [
             (
                 r#"{"session_id":"s","prompt_id":"p","transcript_path":"/t","cwd":"/repo","permission_mode":"default","agent_id":"a","agent_type":"x","effort":{"level":"high"},"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls","description":"List","timeout":5,"run_in_background":false,"dangerouslyDisableSandbox":false},"tool_use_id":"u","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}]}]}"#,
                 Some(&["ls"]),
@@ -233,6 +237,10 @@ mod tests {
             ),
             (
                 r#"{"tool_name":"mcp","tool_input":{"command":"ls","message":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","cwd":"rm"}}"#,
                 None,
             ),
             (

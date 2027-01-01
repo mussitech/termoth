@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::RedactError;
-use crate::pieces::{marked_kind, push_mark};
+use crate::pieces::{is_marked, push_mark, truncate_at_mark, unmark};
 
 /// Explicit NFA compile memory ceiling (8 MiB) so untrusted custom rules cannot exhaust RAM.
 const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
@@ -840,6 +840,9 @@ impl Redactor {
     /// `pre_cleaned`, control-boundary-normalized, and control-collapsed views, emits each merged
     /// `[REDACTED:<kind>:<hash4>]` marker once, sanitizes residual control/C1/BiDi/invisible
     /// characters, and truncates safely at a UTF-8 character boundary to at most `max_bytes`.
+    ///
+    /// Text holding marks of [`Self::redact_and_mark`] is read with each mark as the character it
+    /// stands for, and is returned marked: a later pass finds what the first one would, and no more.
     #[must_use]
     pub fn redact_and_sanitize(&self, raw: &str, single_line: bool, max_bytes: usize) -> String {
         self.redact_and_sanitize_with_count(raw, single_line, max_bytes)
@@ -854,7 +857,7 @@ impl Redactor {
         single_line: bool,
         max_bytes: usize,
     ) -> (String, usize) {
-        self.redact_and_clean(raw, single_line, max_bytes, false)
+        self.redact_and_clean(raw, single_line, max_bytes)
     }
 
     /// [`Self::redact_and_sanitize_with_count`] for text a person reads before approving it: line
@@ -862,19 +865,34 @@ impl Redactor {
     /// invisible character outside a redacted span is shown as `\u{27e8}U+XXXX\u{27e9}` instead of
     /// vanishing. Right-to-left letters are marked too: drawn as themselves they reorder what is
     /// around them, so that `mv \u{5d0} \u{5d1}` reads with its two names swapped.
-    /// The same spans are redacted.
-    /// Apply it to the original text: a mark splits a secret for any later pass.
+    /// The same spans are redacted. A literal `\u{27e8}U+` is written with its bracket marked, so
+    /// that it is not taken for a mark.
+    /// Apply it to the original text; [`Self::redact_and_sanitize`] takes its result again.
     #[must_use]
     pub fn redact_and_mark(&self, raw: &str) -> (String, usize) {
-        self.redact_and_clean(raw, false, usize::MAX, true)
+        self.redact_and_clean_original(raw, false, usize::MAX, Some(&[]))
     }
 
-    fn redact_and_clean(
+    /// [`Self::redact_and_clean_original`] for text that may already be marked.
+    fn redact_and_clean(&self, raw: &str, single_line: bool, max_bytes: usize) -> (String, usize) {
+        let Some(found) = unmark(raw) else {
+            return self.redact_and_clean_original(raw, single_line, max_bytes, None);
+        };
+        let (mut text, count) =
+            self.redact_and_clean_original(&found.text, false, usize::MAX, Some(&found.stand_ins));
+        if single_line {
+            text = text.replace(['\n', '\t'], " ");
+        }
+        (truncate_at_mark(&text, max_bytes).to_owned(), count)
+    }
+
+    /// `stand_ins` asks for marked text, and holds the characters `raw` stands in for.
+    fn redact_and_clean_original(
         &self,
         raw: &str,
         single_line: bool,
         max_bytes: usize,
-        mark: bool,
+        stand_ins: Option<&[(usize, char)]>,
     ) -> (String, usize) {
         if raw.is_empty() {
             return (String::new(), 0);
@@ -954,8 +972,8 @@ impl Redactor {
             + report_boundary_findings.len()
             + report_collapsed_findings.len();
         if total_findings == 0 {
-            let clean = if mark {
-                mark_hidden(raw, &pre_cleaned, &[]).0
+            let clean = if let Some(stand_ins) = stand_ins {
+                mark_hidden(raw, &pre_cleaned, &[], stand_ins).0
             } else {
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls)
             };
@@ -1006,8 +1024,8 @@ impl Redactor {
         );
 
         if intervals.is_empty() {
-            let clean = if mark {
-                mark_hidden(raw, &pre_cleaned, &[]).0
+            let clean = if let Some(stand_ins) = stand_ins {
+                mark_hidden(raw, &pre_cleaned, &[], stand_ins).0
             } else {
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls)
             };
@@ -1015,8 +1033,8 @@ impl Redactor {
         }
 
         let merged = merge_intervals(intervals);
-        if mark {
-            return mark_hidden(raw, &pre_cleaned, &merged);
+        if let Some(stand_ins) = stand_ins {
+            return mark_hidden(raw, &pre_cleaned, &merged, stand_ins);
         }
 
         let mut redacted = String::with_capacity(pre_cleaned.len());
@@ -1040,7 +1058,7 @@ impl Redactor {
         }
 
         (
-            truncate_utf8(&redacted, max_bytes).to_owned(),
+            truncate_at_mark(&redacted, max_bytes).to_owned(),
             emitted_count,
         )
     }
@@ -1694,14 +1712,6 @@ fn build_collapsed_to_pre_maps(
     (to_pre_start, to_pre_end)
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let end = input.floor_char_boundary(max_bytes);
-    input.get(..end).unwrap_or_default()
-}
-
 fn push_clean_slice(out: &mut String, slice: &str, single_line: bool) {
     if single_line {
         for ch in slice.chars() {
@@ -1723,11 +1733,11 @@ fn finalize_clean_text(
     has_collapsed_controls: bool,
 ) -> String {
     if !single_line || !has_collapsed_controls {
-        return truncate_utf8(pre_cleaned, max_bytes).to_owned();
+        return truncate_at_mark(pre_cleaned, max_bytes).to_owned();
     }
     let mut out = String::with_capacity(pre_cleaned.len());
     push_clean_slice(&mut out, pre_cleaned, true);
-    truncate_utf8(&out, max_bytes).to_owned()
+    truncate_at_mark(&out, max_bytes).to_owned()
 }
 
 fn push_redaction_marker(out: &mut String, kind: &str, secret: &str) {
@@ -1745,11 +1755,15 @@ fn mark_hidden(
     raw: &str,
     pre_cleaned: &str,
     merged: &[(usize, usize, u8, String)],
+    stand_ins: &[(usize, char)],
 ) -> (String, usize) {
-    // A tab and a line feed lay text out, and are written as they are or not at all.
-    let is_marked = |ch: char| !matches!(ch, '\t' | '\n') && marked_kind(ch).is_some();
     let mark_all = |out: &mut String, start: usize, end: usize| {
-        for ch in raw.get(start..end).unwrap_or_default().chars() {
+        for (offset, ch) in raw.get(start..end).unwrap_or_default().char_indices() {
+            let ch = stand_ins
+                .binary_search_by_key(&(start + offset), |&(at, _)| at)
+                .ok()
+                .and_then(|index| stand_ins.get(index))
+                .map_or(ch, |&(_, original)| original);
             if is_marked(ch) {
                 push_mark(out, ch);
             }
@@ -1776,7 +1790,11 @@ fn mark_hidden(
         }
         if pre_pos >= redacted_to {
             match unit {
-                CleanUnit::Keep { ch, .. } if is_marked(ch) => {
+                CleanUnit::Keep { ch, end, .. }
+                    if is_marked(ch)
+                        || ch == '\u{27e8}'
+                            && raw.get(end..).is_some_and(|rest| rest.starts_with("U+")) =>
+                {
                     push_mark(&mut out, ch);
                 }
                 CleanUnit::Keep { ch, .. } => out.push(ch),

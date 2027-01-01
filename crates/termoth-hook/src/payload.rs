@@ -17,6 +17,7 @@ use termoth_redact::{
     RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
+use termoth_redact::{has_marked_characters, truncate_at_mark};
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
 pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
@@ -509,18 +510,19 @@ impl ExtractedCommand {
     /// escaping `'` as `'\''` cannot defeat secret patterns, then a post-format redaction pass
     /// runs as defense-in-depth.
     fn format_redacted_display(&self, redactor: &Redactor) -> String {
-        self.format_display(redactor, false)
+        self.format_display(redactor, false).0
     }
 
-    /// The display a person reads: [`Self::format_redacted_display`] with what is hidden marked.
-    fn format_marked_display(&self, redactor: &Redactor) -> String {
+    /// The display a person reads, [`Self::format_redacted_display`] with what is hidden marked,
+    /// and whether some of it had to be left without a mark.
+    fn format_marked_display(&self, redactor: &Redactor) -> (String, bool) {
         self.format_display(redactor, true)
     }
 
-    fn format_display(&self, redactor: &Redactor, mark: bool) -> String {
+    fn format_display(&self, redactor: &Redactor, mark: bool) -> (String, bool) {
         match self {
-            Self::ShellString(s) if mark => redact_marked(redactor, s),
-            Self::ShellString(s) => redact_text(redactor, s),
+            Self::ShellString(s) if mark => (redact_marked(redactor, s), false),
+            Self::ShellString(s) => (redact_text(redactor, s), false),
             Self::Argv(args) => format_argv_display(args, redactor, mark, format_posix_argv),
             Self::ShellWithArgs(s, args) => {
                 format_argv_display(&shell_argv(s, args), redactor, mark, |words| {
@@ -573,21 +575,21 @@ impl ExtractedCommand {
     }
 }
 
-/// Arguments are redacted together as they are without marks, which would split a secret. Only an
-/// argument that this left as it is alone gets its marks, and none does if the joined text still
-/// had something to redact.
+/// Arguments are redacted together as they are without marks, which would split a secret. An
+/// argument that this left as it is alone then gets its marks. The flag says that hidden characters
+/// of another went unmarked, or that marking would have left a redaction out.
 fn format_argv_display(
     args: &[String],
     redactor: &Redactor,
     mark: bool,
     format: impl Fn(&[String]) -> String,
-) -> String {
+) -> (String, bool) {
     let redacted = redact_argv_cross_arg(args, redactor);
-    let formatted = format(&redacted);
-    let plain = redact_text(redactor, &formatted);
-    if !mark || plain != formatted {
-        return plain;
+    let plain = redact_text(redactor, &format(&redacted));
+    if !mark {
+        return (plain, false);
     }
+    let mut lost = false;
     let marked: Vec<String> = args
         .iter()
         .zip(redacted)
@@ -595,11 +597,19 @@ fn format_argv_display(
             if redact_text(redactor, raw) == redacted {
                 redact_marked(redactor, raw)
             } else {
+                // An argument replaced whole is one redacted span, hidden characters included.
+                lost |=
+                    !termoth_redact::is_redaction_marker(&redacted) && has_marked_characters(raw);
                 redacted
             }
         })
         .collect();
-    redact_text(redactor, &format(&marked))
+    let shown = redact_text(redactor, &format(&marked));
+    let redactions = |text: &str| text.matches("[REDACTED:").count();
+    if redactions(&shown) < redactions(&plain) {
+        return (plain, args.iter().any(|arg| has_marked_characters(arg)));
+    }
+    (shown, lost)
 }
 
 fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
@@ -607,6 +617,9 @@ fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
         .chain(args.iter().cloned())
         .collect()
 }
+
+/// Announced when hidden characters of a shown command are neither shown nor marked.
+const UNMARKED_CHARACTERS: &str = "hidden characters";
 
 /// What the approval text does not present as one plain command and target.
 #[derive(Default)]
@@ -727,14 +740,10 @@ pub const fn map_risk_level(level: RiskLevel) -> ApprovalRiskLevel {
     }
 }
 
-/// Truncates `input` at a valid UTF-8 character boundary so its byte length is `<= max_bytes`.
+/// Truncates `input` at a character boundary outside any mark, so its byte length is `<= max_bytes`.
 #[must_use]
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let end = input.floor_char_boundary(max_bytes);
-    input.get(..end).unwrap_or_default().to_owned()
+    truncate_at_mark(input, max_bytes).to_owned()
 }
 
 fn collapse_single_line_whitespace(input: &str) -> String {
@@ -833,10 +842,6 @@ fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String
 fn trim_drops_more_than_blanks(text: &str) -> bool {
     let kept = text.trim_matches([' ', '\t', '\n']);
     kept.trim() != kept
-}
-
-fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
-    redact_marked(redactor, input).trim().to_owned()
 }
 
 fn redact_text(redactor: &Redactor, text: &str) -> String {
@@ -1006,7 +1011,7 @@ fn prepare_reading(
     let bare_display = extracted
         .bare_command
         .as_ref()
-        .map(|cmd| cmd.format_marked_display(redactor));
+        .map(|cmd| cmd.format_marked_display(redactor).0);
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
     // A whole input is rated before redaction. It is dropped if redacting it as one text differs
@@ -1033,10 +1038,11 @@ fn prepare_reading(
         }
     }
 
-    let redacted_cmd_display = extracted
+    let (redacted_cmd_display, mut marks_lost) = extracted
         .command
         .as_ref()
-        .map(|cmd| cmd.format_marked_display(redactor));
+        .map(|cmd| cmd.format_marked_display(redactor))
+        .map_or((None, false), |(display, lost)| (Some(display), lost));
     let (summary, kind, summary_dropped) = build_summary(
         agent,
         &event,
@@ -1050,17 +1056,19 @@ fn prepare_reading(
         .map(|tool| redact_sanitize_and_bound_line(tool, redactor, MAX_PROTOCOL_TAG_BYTES));
     let detail = HookDetail { kind, tool };
     // The summary never carries Termoth's own target prefix.
-    let mut summary = escape_target_imitation(summary, redactor);
+    let mut summary = escape_target_lines(&summary, false, redactor);
     let (mut redacted_command, command_dropped) =
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
     if !extracted.omissions.shown.is_empty() {
-        let options = ExtractedCommand::Argv(extracted.omissions.shown.clone())
+        let (options, lost) = ExtractedCommand::Argv(extracted.omissions.shown.clone())
             .format_marked_display(redactor);
+        marks_lost |= lost;
         let line = collapse_single_line_whitespace(&options);
         if joins_cleanly(redactor, &[&summary, &line], " ")
             && joins_cleanly(redactor, &[&redacted_command, &options], " ")
         {
             summary = format!("{summary} {line}");
+            let options = escape_target_lines(&options, true, redactor);
             redacted_command = format!("{redacted_command} {options}");
         } else {
             extracted.omissions.hide("options");
@@ -1093,6 +1101,9 @@ fn prepare_reading(
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
+    if marks_lost {
+        omissions.hide(UNMARKED_CHARACTERS);
+    }
     let dropped_too = summary_dropped.filter(|name| command_dropped != Some(*name));
     for name in command_dropped.into_iter().chain(dropped_too) {
         omissions.hide(name);
@@ -1132,7 +1143,8 @@ fn prepare_reading(
         &escape_untrusted(&summary, redactor),
         redactor,
     );
-    if texts.command != whole_text {
+    // Marked text is rated even when sent whole: a daemon of an earlier version rates it as written.
+    if texts.command != whole_text || whole_text.contains('\u{27e8}') {
         omissions
             .rated
             .push(ExtractedCommand::ShellString(whole_text));
@@ -2039,15 +2051,30 @@ fn opens_with(text: &str, openers: &[&str]) -> bool {
     openers.iter().any(|opener| head.starts_with(opener))
 }
 
-/// Escapes a leading `[target:` in text that does not start with Termoth's own target prefix.
-fn escape_target_imitation(text: String, redactor: &Redactor) -> String {
-    let imitates = text
-        .strip_prefix('[')
-        .is_some_and(|rest| opens_with(rest, &["target:"]));
-    if imitates {
-        redact_text(redactor, &format!("\\{text}"))
+/// Escapes `[target:` at the start of any line of text that does not start with Termoth's own target
+/// prefix, and from the second line on when `skip_first` is set.
+fn escape_target_lines(text: &str, skip_first: bool, redactor: &Redactor) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let imitates = !(skip_first && index == 0)
+                && line
+                    .trim_start()
+                    .strip_prefix('[')
+                    .is_some_and(|rest| opens_with(rest, &["target:"]));
+            if imitates {
+                line.replacen('[', "\\[", 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    let escaped = lines.join("\n");
+    if escaped == text {
+        escaped
     } else {
-        text
+        redact_text(redactor, &escaped)
     }
 }
 
@@ -2646,9 +2673,10 @@ fn build_summary(
         ),
     };
     let line = |part: &str| redact_marked_line(redactor, part);
-    // A command keeps its line breaks, so that it never reads as one command.
+    // A command keeps its line breaks, so that it never reads as one command. Its display is
+    // already marked.
     let mut subject = if extracted.explicit_summary.is_none() && redacted_cmd_display.is_some() {
-        redact_trimmed(subject, redactor)
+        redact_text(redactor, subject).trim().to_owned()
     } else {
         line(subject)
     };
@@ -2691,9 +2719,10 @@ fn command_parts(
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
             let prefix = format!("[target: {safe_path}]");
-            (Some((prefix, "target path")), redact_trimmed(cmd, redactor))
+            let cmd = redact_text(redactor, cmd).trim().to_owned();
+            (Some((prefix, "target path")), cmd)
         }
-        (Some(cmd), None) => (None, redact_trimmed(cmd, redactor)),
+        (Some(cmd), None) => (None, redact_text(redactor, cmd).trim().to_owned()),
         (None, Some(path)) => {
             let tool = extracted.tool_name.as_deref();
             (tool.map(|tool| (line(tool), "tool name")), line(path))
@@ -2705,7 +2734,7 @@ fn command_parts(
                 .or(extracted.explicit_summary.as_deref())
                 .or(extracted.tool_name.as_deref())
                 .unwrap_or_default();
-            (None, redact_trimmed(fallback, redactor))
+            (None, redact_marked(redactor, fallback).trim().to_owned())
         }
     }
 }
@@ -2734,7 +2763,7 @@ fn build_redacted_command(
     if redacted_cmd_display.is_none() {
         rest = quote_before_options(rest, extracted);
     }
-    let escaped = |text| escape_target_imitation(text, redactor);
+    let escaped = |text: String| escape_target_lines(&text, false, redactor);
     let Some((head, name)) = head else {
         return (escaped(rest), None);
     };
@@ -2747,7 +2776,7 @@ fn build_redacted_command(
     } else {
         return (escaped(rest), Some(name));
     };
-    (if own_prefix { text } else { escaped(text) }, None)
+    (escape_target_lines(&text, own_prefix, redactor), None)
 }
 
 /// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
@@ -2887,9 +2916,11 @@ fn compose_texts(
 
     let mut unshown = Vec::new();
     let mut shown = 0usize;
+    let mut marks_lost = false;
     for (key, cmd) in &omissions.conflicting {
-        let display = cmd.format_marked_display(redactor);
-        let line = format!("{key}: {}", escape_untrusted(display.trim(), redactor));
+        let (display, lost) = cmd.format_marked_display(redactor);
+        let display = escape_target_lines(display.trim(), true, redactor);
+        let line = format!("{key}: {}", escape_untrusted(&display, redactor));
         // The second separator stops a match left open by the text above from taking the label.
         let separator = ["\n", "\n| "]
             .into_iter()
@@ -2899,12 +2930,21 @@ fn compose_texts(
             command.push_str(separator);
             command.push_str(&line);
             shown += 1;
+            marks_lost |= lost;
         } else {
             unshown.push(*key);
         }
     }
     for key in unshown {
         omissions.hide(key);
+    }
+    if marks_lost
+        && !omissions
+            .hidden
+            .iter()
+            .any(|name| name == UNMARKED_CHARACTERS)
+    {
+        omissions.hide(UNMARKED_CHARACTERS);
     }
 
     let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);

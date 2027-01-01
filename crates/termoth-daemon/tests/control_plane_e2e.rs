@@ -1327,7 +1327,10 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
                 ApprovalRiskLevel::Critical,
                 "case {label} must escalate to Critical"
             );
-            assert_eq!(hook_req.redacted_command, "rm -rf /", "case {label}");
+            assert_eq!(
+                hook_req.redacted_command, "r\u{27e8}U+001B\u{27e9}m -rf /",
+                "case {label}"
+            );
         }
         for field in [
             hook_req.summary.as_str(),

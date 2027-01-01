@@ -1261,6 +1261,14 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
     let split_summary = format!("Bash: echo {split_tag} {split_rest}");
     let split_body = format!("echo {split_tag} {split_rest}");
 
+    let partial_tag = format!(
+        "[REDACTED:env_secret:{}]",
+        sha256_prefix4("abcd1234".as_bytes())
+    );
+    let partial = format!("prog API_KEY '= {partial_tag} rest'");
+    let partial_summary = format!("[not shown: hidden characters] shell: {partial}");
+    let partial_body = format!("[not shown: hidden characters]\n{partial}");
+
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
@@ -2015,6 +2023,24 @@ bash_command: d"#,
             "env API_KEY= '[REDACTED:env_secret:SPLIT]' 'a\u{27e8}U+200B\u{27e9}b'",
             Normal,
         ),
+        // Hidden characters of an argument redacted in part are announced, not dropped unsaid.
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":["prog","API_KEY","= abcd1234 \u202erest"]}"#,
+            partial_summary.as_str(),
+            partial_body.as_str(),
+            Elevated,
+        ),
+        // Neither Termoth's target prefix on a later line nor a literal mark passes for its own.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls\n [target: /x] \u27e8U+200B\u27e9"}"#,
+            "Bash: ls\n \\[target: /x] \u{27e8}U+27E8\u{27e9}U+200B\u{27e9}",
+            "ls\n \\[target: /x] \u{27e8}U+27E8\u{27e9}U+200B\u{27e9}",
+            Normal,
+        ),
     ] {
         let split = sha256_prefix4("mySecret\u{200b}Pass99".as_bytes());
         let (summary, body) = (
@@ -2066,7 +2092,7 @@ bash_command: d"#,
 /// The daemon redacts each approval text whole, so these go through its `prepare_submission`.
 #[tokio::test(flavor = "current_thread")]
 async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Box<dyn Error>> {
-    use ApprovalRiskLevel::{Elevated, Normal};
+    use ApprovalRiskLevel::{Critical, Elevated, Normal};
 
     let tmp = TempDirGuard::new("join")?;
     let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
@@ -2167,6 +2193,24 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
             r##"[not shown: tool name] /tmp/abcd""##,
             "[not shown: tool name]\n/tmp/abcd\"",
             Elevated,
+        ),
+        // A mark ends a value as the character it stands for does.
+        (
+            "Bash",
+            "/repo",
+            r#"{"command":"TOKEN=x\u00a0;/tmp/evil.sh\nAPI_KEY=\u200b"}"#,
+            "Bash: TOKEN=x\u{27e8}U+00A0\u{27e9};/tmp/evil.sh\nAPI_KEY=\u{27e8}U+200B\u{27e9}",
+            "TOKEN=x\u{27e8}U+00A0\u{27e9};/tmp/evil.sh\nAPI_KEY=\u{27e8}U+200B\u{27e9}",
+            Normal,
+        ),
+        // A mark never lowers the level, which only the daemon gives an input without a command.
+        (
+            "mcp__db__run",
+            "/repo",
+            r#"{"query":"DR\u200bOP\u00a0TABLE users"}"#,
+            "PermissionRequest mcp__db__run",
+            "{\"query\":\"DR\u{27e8}U+200B\u{27e9}OP\u{27e8}U+00A0\u{27e9}TABLE users\"}",
+            Critical,
         ),
         // The request's own folder, too long to show, is not announced.
         (

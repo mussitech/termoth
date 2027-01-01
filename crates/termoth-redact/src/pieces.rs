@@ -2,6 +2,7 @@
 //! drawn out of the order it runs in.
 
 use core::fmt::Write as _;
+use std::borrow::Cow;
 
 use crate::is_unsafe_invisible_or_control;
 
@@ -82,6 +83,116 @@ pub(crate) fn push_mark(out: &mut String, ch: char) {
     let _ = write!(out, "\u{27e8}U+{:04X}\u{27e9}", u32::from(ch));
 }
 
+/// Whether text a person reads shows `ch` as a mark. A tab and a line feed lay it out instead.
+pub(crate) fn is_marked(ch: char) -> bool {
+    !matches!(ch, '\t' | '\n') && marked_kind(ch).is_some()
+}
+
+/// The character a mark at the start of `text` stands for, and the mark's length in bytes. Only what
+/// [`push_mark`] writes is one: the opening bracket, which a literal `\u{27e8}U+` is written with,
+/// and the marked characters.
+fn mark_at(text: &str) -> Option<(usize, char)> {
+    let body = text.strip_prefix("\u{27e8}U+")?;
+    let digits = body
+        .bytes()
+        .take(7)
+        .take_while(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+        .count();
+    if !(4..=6).contains(&digits) || !body.get(digits..)?.starts_with('\u{27e9}') {
+        return None;
+    }
+    let ch = char::from_u32(u32::from_str_radix(body.get(..digits)?, 16).ok()?)?;
+    let len = text.len() - body.len() + digits + '\u{27e9}'.len_utf8();
+    (ch == '\u{27e8}' || is_marked(ch)).then_some((len, ch))
+}
+
+/// Marked text read back: each mark replaced by a character that reads as the marked one does.
+pub(crate) struct Unmarked {
+    pub(crate) text: String,
+    /// Where `text` holds a stand-in, with the character it stands for, in order.
+    pub(crate) stand_ins: Vec<(usize, char)>,
+}
+
+/// `None` when `text` holds no mark. Linear in its length.
+///
+/// An escape introducer would take the text after its mark with it, and a line separator would add a
+/// break to the one that follows its mark, so both have a stand-in.
+pub(crate) fn unmark(text: &str) -> Option<Unmarked> {
+    let mut out = String::new();
+    let mut stand_ins = Vec::new();
+    let mut copied = 0;
+    for (start, _) in text.match_indices('\u{27e8}') {
+        let Some((len, ch)) = text.get(start..).and_then(mark_at) else {
+            continue;
+        };
+        out.push_str(text.get(copied..start).unwrap_or_default());
+        copied = start + len;
+        let stand_in = match ch {
+            '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                if text
+                    .get(copied..)
+                    .is_some_and(|rest| rest.starts_with('\n')) =>
+            {
+                copied += 1;
+                '\u{2028}'
+            }
+            '\r'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{1b}'
+            | '\u{90}'
+            | '\u{98}'
+            | '\u{9b}'
+            | '\u{9d}'..='\u{9f}' => '\u{1}',
+            _ => ch,
+        };
+        if stand_in != ch {
+            stand_ins.push((out.len(), ch));
+        }
+        out.push(stand_in);
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    Some(Unmarked {
+        text: out,
+        stand_ins,
+    })
+}
+
+/// `text` with each mark read back as a character that acts as the marked one, for rating it.
+pub(crate) fn unmarked(text: &str) -> Cow<'_, str> {
+    unmark(text).map_or(Cow::Borrowed(text), |found| Cow::Owned(found.text))
+}
+
+/// Whether marked text would hold a mark for `text`: a control, bidirectional, right-to-left or
+/// invisible character other than a tab, a line feed and the `\r\n` of a line break.
+#[must_use]
+pub fn has_marked_characters(text: &str) -> bool {
+    text.split("\r\n").any(|part| part.chars().any(is_marked))
+}
+
+/// The start of `text` in at most `max_bytes`, cut between characters and never inside a mark.
+#[must_use]
+pub fn truncate_at_mark(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = text.floor_char_boundary(max_bytes);
+    let head = text.get(..end).unwrap_or_default();
+    if let Some(start) = head.rfind('\u{27e8}')
+        && text
+            .get(start..)
+            .and_then(mark_at)
+            .is_some_and(|(len, _)| start + len > end)
+    {
+        end = start;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
 /// Every character of `text` is in exactly one piece, in order. Linear in its length.
 #[must_use]
 pub fn display_pieces(text: &str) -> Vec<TextPiece<'_>> {
@@ -110,6 +221,26 @@ pub fn display_pieces(text: &str) -> Vec<TextPiece<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Redactor;
+
+    #[test]
+    fn marked_text_passes_again_unchanged_and_is_never_cut_inside_a_mark()
+    -> Result<(), crate::RedactError> {
+        let redactor = Redactor::new()?;
+        let raw =
+            "a\r\n\rb\r\r\n\u{2028}\u{1b}[31m[x]\u{9b}y \u{1b}]z\u{7} \u{27e8}U+200B\u{27e9}\u{a0}";
+        let (marked, _) = redactor.redact_and_mark(raw);
+        assert_eq!(
+            redactor.redact_and_sanitize(&marked, false, usize::MAX),
+            marked
+        );
+        for max in 0..=marked.len() {
+            let cut = truncate_at_mark(&marked, max);
+            let last = cut.rfind('\u{27e8}').and_then(|at| cut.get(at..));
+            assert!(last.is_none_or(|tail| tail.contains('\u{27e9}')), "{max}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_pieces_lose_no_character_and_plain_text_holds_nothing_hidden() {

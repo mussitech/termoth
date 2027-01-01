@@ -1,3 +1,5 @@
+use crate::pieces::unmarked;
+use crate::strip_terminal_escapes_and_invisibles;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fmt;
@@ -207,6 +209,22 @@ impl RiskClassifier {
 
     /// Evaluates a shell command string and returns all matched risk findings.
     pub fn classify_command(&self, command: &str) -> RiskAssessment {
+        let mut highest = self.classify_command_as_written(command);
+        // A mark never lowers the level: marked text is also rated with the characters it stands
+        // for, and without them.
+        if let Cow::Owned(found) = unmarked(command) {
+            let bare = strip_terminal_escapes_and_invisibles(&found, false);
+            for view in [found, bare] {
+                let other = self.classify_command_as_written(&view);
+                if other.level > highest.level {
+                    highest = other;
+                }
+            }
+        }
+        highest
+    }
+
+    fn classify_command_as_written(&self, command: &str) -> RiskAssessment {
         if command.trim().is_empty() {
             return RiskAssessment {
                 level: RiskLevel::Normal,

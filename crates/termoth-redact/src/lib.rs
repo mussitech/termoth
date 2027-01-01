@@ -9,7 +9,7 @@ mod pieces;
 mod redactor;
 mod risk;
 
-pub use pieces::{MarkedKind, TextPiece, display_pieces};
+pub use pieces::{MarkedKind, TextPiece, display_pieces, has_marked_characters, truncate_at_mark};
 pub use redactor::{
     CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
