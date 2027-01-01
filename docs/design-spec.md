@@ -91,6 +91,13 @@ The title and the buttons stay inside the window; only the text between them scr
 
 Groups, never mixed: **Approvals**, then **Decisions**, then **Between agents**. A question between agents reads `X asks Y`, then its age and whether `Y` is open or closed, then up to three lines of the text, with no risk label. The shortcut line names only the keys that act on the selected item. Header buttons count what the person can act on; questions between agents are counted apart.
 
+### What is read before deciding
+
+- **Risk reason:** a hook approval shows `Risk reason: …` on its own line, outside any preview, up to three lines (two in the decision bar); the expanded payload still ends with it. A cut text reads `Risk reason: not shown, the text was cut`.
+- **One line:** the title and the collapsed preview of a hook approval mark each line break with `↵`. The title is not redacted again after the lines are joined. Both are cut after `256` characters with `…`.
+- **Decision bar:** the buttons of an expanded approval leave the card for a bar that does not scroll, under the list (Pending Asks) or above the composer (Agent View), with the risk badge, the title, the reason and, in Pending Asks, the deny reason field. Opening or closing a card ignores Approve and Deny for `350ms`.
+- **Out of view:** a line above the buttons, whose height never changes in the bar, says `Command is longer than the preview · PgUp PgDn to read all of it`, `Command is scrolled out of view · PgUp PgDn to read it`, that the exact command is still loading, or that it is not available. Under a collapsed preview that does not fit the command it reads `Command is longer than this preview · Inspect shows it exactly`. Approve stays enabled.
+
 ### Exact command of an approval
 
 An expanded approval card (Pending Asks and Agent View) shows, above the redacted payload, a block with the command as it will run. It grows with the command from `132px` to the window height less `300px`, at most `280px`, then scrolls. In a list shorter than `132px` it shrinks to the list, loading and failed states included. Inspecting an ask selects it; moving the selection closes it. When the command arrives and resizes the block, Approve and Deny ignore clicks and keys for `350ms`.

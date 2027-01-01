@@ -19,7 +19,7 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
 use crate::exact_view::{
-    DisplayRow, ExactContent, ExactLines, ExactSurface, Paging, SegmentKind, SpanKind,
+    DisplayRow, ExactContent, ExactLines, ExactSurface, OutOfView, Paging, SegmentKind, SpanKind,
     rows_on_screen,
 };
 
@@ -443,6 +443,15 @@ impl Element for ExactBlock {
                 hidden_above: f32::from(clip.top() - bounds.top()).max(0.0),
                 hidden_below: viewport - band_bottom,
                 used: false,
+            },
+        );
+
+        lines.set_out_of_view(
+            self.surface,
+            if rows.len() > shown {
+                Some(OutOfView::Longer)
+            } else {
+                (on_screen.clipped > 0).then_some(OutOfView::ScrolledAway)
             },
         );
 

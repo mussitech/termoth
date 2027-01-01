@@ -42,6 +42,7 @@ use crate::chrome::agent_view::{
     filter_inline_approvals, group_peers, offline_group_shown, render_agent_view,
     sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
+use crate::chrome::ask_decision::{one_line, split_reason};
 use crate::chrome::asks_hub::{
     AgentQuestion, AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
     PAYLOAD_TRUNCATION_BYTE_THRESHOLD, ask_list_child_index, can_resolve_ask, format_age,
@@ -2087,6 +2088,7 @@ impl WorkspaceView {
     fn toggle_agent_view_inspect_ask(&mut self, ask_id: &str) {
         if self.agent_view_expanded_ask_id.as_deref() == Some(ask_id) {
             self.agent_view_expanded_ask_id = None;
+            self.arm_approval_surface_mount_guard();
             return;
         }
         let valid = self
@@ -2097,6 +2099,8 @@ impl WorkspaceView {
         if valid {
             self.agent_view_expanded_ask_id = Some(ask_id.to_owned());
         }
+        // The buttons move between the card and the bar, maybe under the pointer.
+        self.arm_approval_surface_mount_guard();
     }
 
     fn prune_agent_view_expanded_ask(&mut self) {
@@ -3699,8 +3703,7 @@ impl WorkspaceView {
                 let sanitized = ApprovalRequest {
                     approval_id: request.approval_id,
                     pane_id: request.pane_id,
-                    summary: self
-                        .sanitize_control_plane_text(&request.summary, MAX_PROTOCOL_TEXT_BYTES),
+                    summary: self.sanitize_control_plane_multiline(&request.summary),
                     redacted_command: self
                         .sanitize_control_plane_multiline(&request.redacted_command),
                     payload_sha256: request.payload_sha256,
@@ -3787,8 +3790,7 @@ impl WorkspaceView {
                 let mut snapshot_truncated_ids: HashSet<String> = HashSet::new();
                 for ask in &mut asks {
                     let raw_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD;
-                    ask.title =
-                        self.sanitize_control_plane_text(&ask.title, MAX_PROTOCOL_TEXT_BYTES);
+                    ask.title = self.sanitize_control_plane_multiline(&ask.title);
                     ask.detail = self.sanitize_control_plane_multiline(&ask.detail);
                     if raw_truncated || ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD {
                         snapshot_truncated_ids.insert(
@@ -5627,6 +5629,7 @@ impl WorkspaceView {
                                     self.control_plane.selected_ask().map(|a| a.ask_id.clone())
                                 {
                                     self.control_plane.toggle_inspect_ask(&ask_id);
+                                    self.arm_approval_surface_mount_guard();
                                     cx.notify();
                                 }
                                 cx.stop_propagation();
@@ -6273,7 +6276,7 @@ impl WorkspaceView {
         let title = if question.is_some() {
             SharedString::default()
         } else {
-            let title_sanitized = self.sanitize(&ask.title);
+            let title_sanitized = one_line(&self.sanitize_control_plane_multiline(&ask.title));
             if title_sanitized.trim().is_empty() {
                 SharedString::from("Pending ask")
             } else {
@@ -6281,20 +6284,33 @@ impl WorkspaceView {
             }
         };
         let expanded = expanded_id == Some(ask.ask_id.as_str());
+        let detail = self.sanitize_control_plane_multiline(&ask.detail);
+        let payload_may_be_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+            || detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
+            || self.truncated_ask_ids.contains(&ask.ask_id);
+        let is_hook = ask.source == PendingAskSource::HookApproval;
+        // The reason ends the detail, so a cut detail has lost it.
+        let (command, reason) = match split_reason(&detail) {
+            _ if is_hook && payload_may_be_truncated => {
+                (detail.as_str(), "not shown, the text was cut")
+            }
+            Some(split) if is_hook => split,
+            _ => (detail.as_str(), ""),
+        };
         // The expanded payload replaces the summary.
         let summary_detail = if expanded {
             SharedString::default()
+        } else if is_hook {
+            SharedString::from(one_line(command))
         } else {
             SharedString::from(self.sanitize(&ask.detail))
         };
+        let reason = SharedString::from(one_line(reason));
         let expanded_detail = if expanded {
-            SharedString::from(self.sanitize_control_plane_multiline(&ask.detail))
+            SharedString::from(detail)
         } else {
             SharedString::from("")
         };
-        let payload_may_be_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
-            || expanded_detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD
-            || self.truncated_ask_ids.contains(&ask.ask_id);
         let sha256_short_prefix =
             format_sha256_short_prefix(ask.payload_sha256).map(SharedString::from);
 
@@ -6306,6 +6322,7 @@ impl WorkspaceView {
             pane_id: live_pane_id,
             pane_label,
             title,
+            reason,
             summary_detail,
             expanded_detail,
             payload_may_be_truncated,
@@ -8573,6 +8590,7 @@ impl Render for WorkspaceView {
                                 this.cancel_asks_hub_deny_reason_editing();
                             }
                             this.control_plane.toggle_inspect_ask(&ask_id);
+                            this.arm_approval_surface_mount_guard();
                             cx.notify();
                         });
                     })
