@@ -2,6 +2,7 @@ mod agent_bar;
 mod deny_field;
 mod dismiss;
 mod local_files;
+mod mthop_notice;
 mod quota;
 mod resume;
 mod update_flow;
@@ -47,6 +48,7 @@ use termoth_ui::{
 
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
+use self::mthop_notice::MthopNotice;
 use self::resume::ResumeState;
 use self::update_flow::UpdateFlow;
 use crate::agent_panes::{PaneBar, pane_bar};
@@ -639,6 +641,7 @@ pub struct WorkspaceView {
     truncated_ask_ids: HashSet<String>,
     /// By ask id, made once per refresh: redacting on every draw is too slow.
     question_texts: HashMap<String, QuestionText>,
+    mthop_notice: MthopNotice,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
@@ -820,6 +823,7 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
+            this.arm_mthop_notice(window, cx);
             cx.notify();
         });
 
@@ -1004,6 +1008,7 @@ impl WorkspaceView {
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
             question_texts: HashMap::new(),
+            mthop_notice: MthopNotice::default(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
@@ -2752,6 +2757,7 @@ impl WorkspaceView {
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.control_plane.open_asks_hub();
+        self.mthop_notice.questions.dismiss();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
         self.asks_hub_deny
             .list_opened(&self.control_plane.asks_hub.deny_reason_draft);
@@ -4117,6 +4123,7 @@ impl WorkspaceView {
                 self.agent_view_expanded_ask_id = None;
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
+                self.mthop_notice.questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.waiting_seen_ms.clear();
                 self.agent_bar.panes.forget_reports();
@@ -4665,6 +4672,7 @@ impl WorkspaceView {
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     self.sync_all_pane_attention(cx);
                     self.refresh_question_texts();
+                    self.observe_mthop_questions(window, cx);
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -9791,6 +9799,9 @@ impl Render for WorkspaceView {
             .child(titlebar)
             .child(middle_row)
             .child(footer);
+
+        // Before the overlays, so that each of them covers it.
+        root = root.children(self.render_mthop_notice(&theme, window, view.clone(), cx));
 
         // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
         if self.monitor_modal_open {
