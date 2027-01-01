@@ -136,6 +136,30 @@ const KNOWN_TOOLS: &[&str] = &[
     "write_to_file",
 ];
 
+/// `summary` without the notices Termoth's hook leads it with. The hook escapes these openers in
+/// agent text.
+fn after_notices(mut summary: &str) -> &str {
+    while ["[conflicting: ", "[in: ", "[not shown: "]
+        .iter()
+        .any(|opener| summary.starts_with(opener))
+    {
+        let mut depth = 0usize;
+        let end = summary.char_indices().find_map(|(index, ch)| {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(index + 1)
+        });
+        let Some(rest) = end.and_then(|end| summary.get(end..)) else {
+            break;
+        };
+        summary = rest.trim_start();
+    }
+    summary
+}
+
 /// Tool name from a known set; every other name is `other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToolName(&'static str);
@@ -147,9 +171,10 @@ impl ToolName {
         self.0
     }
 
-    /// The known tool a hook summary starts with: `Tool: ..`, `Tool path` or `PreToolUse Tool`.
+    /// The known tool a hook summary starts with, after Termoth's notices: `Tool: ..`, `Tool path`
+    /// or `PreToolUse Tool`.
     pub fn known_in_summary(summary: &str) -> Option<Self> {
-        let mut words = summary.split_whitespace();
+        let mut words = after_notices(summary).split_whitespace();
         let mut word = words.next()?;
         if HookPoint::parse(word) != HookPoint::Other {
             word = words.next()?;

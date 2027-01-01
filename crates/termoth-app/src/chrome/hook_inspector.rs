@@ -30,7 +30,7 @@ pub const HOOK_INSPECTOR_KEY: &str = "H";
 
 /// Shown when the daemon kept no command text for an event.
 const COMMAND_NOT_KEPT: &str = "Command not kept";
-const LINE_BREAKS_NOT_KEPT: &str = "Line breaks are not kept.";
+const LINE_BREAKS_NOT_KEPT: &str = "Descriptions and paths are one line.";
 const NOT_RECORDED: &str = "\u{2014}";
 const MAX_QUERY_CHARS: usize = 128;
 const ROW_HEIGHT: f32 = 28.0;
@@ -1162,8 +1162,10 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
             .line_height(metric_lh);
     }
     let mut kept = div().flex().flex_col().gap(px(2.0)).child(heading);
-    // The hook sends one line; say so, or it reads as what was run.
-    if !row.detail.contains('\n') {
+    // The hook sends a description or a path as one line; say so, or it reads as what was run.
+    // Not of a command: its line breaks are kept, though an older hook, which the event does not
+    // tell apart, sent it as one line too.
+    if row.detail_kind != HookDetailKind::Command && !row.detail.contains('\n') {
         kept = kept.child(LINE_BREAKS_NOT_KEPT);
     }
     kept.child(text)

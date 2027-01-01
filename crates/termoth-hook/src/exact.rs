@@ -6,7 +6,8 @@ use termoth_protocol::{ExactCommand, ExactPart, ExactText};
 
 use crate::payload::{
     ARG_KEYS, COMMAND_KEYS, DIR_KEYS, ENVELOPE_KEYS, INPUT_KEYS, RepeatedKeys, SCALAR_KEYS,
-    STANDARD_SHELLS, TEXT_KEYS, first_non_empty_str, is_blank, is_command_line_key, is_shell_tool,
+    STANDARD_SHELLS, TEXT_KEYS, first_non_empty_str, is_blank, is_command_line_key, is_known_tool,
+    is_shell_tool,
 };
 
 /// Root fields of the agents' hook calls beyond [`ENVELOPE_KEYS`]. No tool receives them, so they
@@ -36,8 +37,19 @@ pub(crate) fn exact_command(raw_stdin: &[u8]) -> Option<ExactCommand> {
     let patches_or_runs = tool
         .as_deref()
         .is_some_and(|name| name == "apply_patch" || is_shell_tool(name));
+    // Antigravity names the tool inside `toolCall`.
+    let called = tool.or_else(|| {
+        ["toolCall", "tool_call"]
+            .iter()
+            .find_map(|key| first_non_empty_str(root.get(*key)?.as_object()?, &["name"]))
+    });
 
-    let mut found = Found::default();
+    let mut found = Found {
+        known_tool: called.as_deref().is_some_and(is_known_tool),
+        // Claude Code's tool that runs a `script`: these two only label the run.
+        labelled_script: called.as_deref() == Some("Workflow"),
+        ..Found::default()
+    };
     found.map(&root, Holder::Root)?;
     for key in INPUT_KEYS {
         match root.get(key) {
@@ -77,6 +89,9 @@ enum Holder {
 
 #[derive(Default)]
 struct Found {
+    /// The tool is a built-in one of an agent, whose [`TEXT_KEYS`] only describe the call.
+    known_tool: bool,
+    labelled_script: bool,
     commands: Vec<ExactPart>,
     args: Vec<ExactPart>,
 }
@@ -122,26 +137,36 @@ impl Found {
             (Holder::Root, key, _) if ENVELOPE_KEYS.contains(&key) || EVENT_KEYS.contains(&key) => {
                 Some(())
             }
-            (_, key, value) => harmless(key, value).then_some(()),
+            (_, key, value) => (harmless(key, value, self.known_tool)
+                || self.labelled_script
+                    && value.is_string()
+                    && matches!(key, "description" | "title"))
+            .then_some(()),
         }
     }
 }
 
-/// Whether a field of the call changes nothing of what runs.
-fn harmless(key: &str, value: &Value) -> bool {
+/// Whether a field can be left out of the command: it holds nothing that is run. Some still change
+/// the rights or the folder it runs with, which the approval's notices say. A text about the call, a
+/// folder or a setting of the sandbox is only that for a built-in tool: any other tool may run its
+/// `message` or `cwd`.
+fn harmless(key: &str, value: &Value, known_tool: bool) -> bool {
     match value {
         Value::String(text) => {
-            TEXT_KEYS.contains(&key)
-                || DIR_KEYS.contains(&key)
-                // Antigravity's spelling.
-                || key == "Cwd"
-                || key == "sandbox_permissions"
-                || key == "SafeToAutoRun"
+            known_tool
+                && (TEXT_KEYS.contains(&key)
+                    || DIR_KEYS.contains(&key)
+                    // Antigravity's spelling.
+                    || key == "Cwd"
+                    || key == "sandbox_permissions"
+                    || key == "SafeToAutoRun")
                 || key == "shell" && STANDARD_SHELLS.contains(&text.as_str())
                 || SCALAR_KEYS.contains(&key) && text.bytes().all(|b| b.is_ascii_digit())
         }
         // Codex's proposed rule.
-        Value::Array(items) => key == "prefix_rule" && items.iter().all(Value::is_string),
+        Value::Array(items) => {
+            known_tool && key == "prefix_rule" && items.iter().all(Value::is_string)
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
     }
 }
@@ -165,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_command_is_given_only_when_nothing_that_may_run_is_left_out() {
-        let cases: [(&str, Option<&[&str]>); 17] = [
+        let cases: [(&str, Option<&[&str]>); 20] = [
             (
                 r#"{"session_id":"s","prompt_id":"p","transcript_path":"/t","cwd":"/repo","permission_mode":"default","agent_id":"a","agent_type":"x","effort":{"level":"high"},"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls","description":"List","timeout":5,"run_in_background":false,"dangerouslyDisableSandbox":false},"tool_use_id":"u","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}]}]}"#,
                 Some(&["ls"]),
@@ -216,6 +241,18 @@ mod tests {
             (
                 r#"{"tool_name":"mcp","tool_input":{"command":"ls","shell":"rm"}}"#,
                 None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","message":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","cwd":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Workflow","tool_input":{"script":"run()","title":"t","description":"d"}}"#,
+                Some(&["run()"]),
             ),
             (
                 r#"{"tool_name":"mcp","tool_input":{"command":"ls","note":"rm"}}"#,
