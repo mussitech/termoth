@@ -215,6 +215,8 @@ pub struct ResumeChoice {
     pub session: MthopResumeRequest,
     pub name: SharedString,
     pub tool: CodingAgent,
+    /// The account the session is on, when the daemon says.
+    pub current: Option<String>,
     /// Asked of the daemon, not yet answered.
     pub sent: bool,
     /// Why it was not resumed, or that it is taking long.
@@ -478,8 +480,8 @@ fn cut_name(theme: &TermothTheme, id: SharedString, name: SharedString) -> State
         .tooltip(text_tooltip(theme, vec![name]))
 }
 
-/// An account's name and its windows.
-fn account_block(theme: &TermothTheme, account: &QuotaAccount, now_ms: u64) -> Div {
+/// An account's name and its windows. `current` marks the one the session is on.
+fn account_block(theme: &TermothTheme, account: &QuotaAccount, current: bool, now_ms: u64) -> Div {
     let (label_font, _, _) = ui_label_font(theme);
     let (cap_font, _, _) = caption_font(theme);
     let note = |text: String, color| {
@@ -497,7 +499,24 @@ fn account_block(theme: &TermothTheme, account: &QuotaAccount, now_ms: u64) -> D
         .text_size(px(12.5))
         .line_height(px(16.0))
         .text_color(theme.colors.papel);
-    let mut block = div().w_full().flex().flex_col().gap(px(3.0)).child(name);
+    // On the name's line, so that the mark changes no height.
+    let mark = current.then(|| {
+        div()
+            .flex_shrink_0()
+            .font(cap_font.clone())
+            .text_size(px(11.0))
+            .line_height(px(16.0))
+            .text_color(theme.colors.texto)
+            .child("this session's account")
+    });
+    let title = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(px(8.0))
+        .child(div().flex_1().min_w(px(0.0)).child(name))
+        .children(mark);
+    let mut block = div().w_full().flex().flex_col().gap(px(3.0)).child(title);
     for (index, limit) in account.limits.iter().enumerate() {
         let id = format!(
             "quota-limit-{}\u{1f}{}\u{1f}{index}",
@@ -601,7 +620,10 @@ pub fn render_quota_sheet(
         .is_some_and(|choice| !choice.sent && !view.other_resume_pending);
     let mut last_tool: Option<&str> = None;
     for account in accounts {
-        let block = account_block(theme, account, view.now_ms);
+        let current = view
+            .choice
+            .is_some_and(|choice| choice.current.as_ref() == Some(&account.name));
+        let block = account_block(theme, account, current, view.now_ms);
         let Some(choice) = view.choice else {
             let heading = (last_tool != Some(account.tool.as_str())).then(|| {
                 div()
