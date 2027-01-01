@@ -1637,14 +1637,6 @@ bash_command: d"#,
             Normal,
         ),
         (
-            HookAgent::Claude,
-            "Grep",
-            r#"{"pattern":".","path":"/repo","glob":".env","output_mode":"content"}"#,
-            "Grep /repo glob=.env pattern=.",
-            "Grep /repo glob=.env pattern=.",
-            Critical,
-        ),
-        (
             HookAgent::Generic,
             "mcp__fs__read",
             r#"{"path":"a.txt","head":10}"#,
@@ -1679,10 +1671,10 @@ bash_command: d"#,
         ),
         (
             HookAgent::Claude,
-            "Glob",
+            "glob",
             r#"{"path":"/repo","pattern":"**/.env"}"#,
-            "Glob /repo 'pattern=**/.env'",
-            "Glob /repo 'pattern=**/.env'",
+            "glob /repo 'pattern=**/.env'",
+            "glob /repo 'pattern=**/.env'",
             Critical,
         ),
         (
@@ -1782,9 +1774,9 @@ bash_command: d"#,
         (
             HookAgent::Generic,
             "mcp__vault__open",
-            r#"{"auth":"hunter2","author":"ann","key":"enter","passcode":123456,"passphrase":"hunter2","path":"a","pin":1234,"signing_key":"k1"}"#,
-            "[not shown: auth, passcode, passphrase, pin, signing_key] mcp__vault__open a author=ann key=enter",
-            "[not shown: auth, passcode, passphrase, pin, signing_key]\nmcp__vault__open a author=ann key=enter",
+            r#"{"auth":"hunter2","author":"ann","key":"enter","pass":"hunter2","passcode":123456,"passphrase":"hunter2","path":"a","pin":1234,"signing_key":"k1"}"#,
+            "[not shown: auth, pass, passcode, passphrase, pin, signing_key] mcp__vault__open a author=ann key=enter",
+            "[not shown: auth, pass, passcode, passphrase, pin, signing_key]\nmcp__vault__open a author=ann key=enter",
             Normal,
         ),
         (
@@ -1829,19 +1821,37 @@ bash_command: d"#,
         ),
         (
             HookAgent::Generic,
-            "grep_files",
-            r#"{"include":"*.{env,pem}","path":"/repo","pattern":"KEY"}"#,
-            "grep_files /repo 'include=*.{env,pem}' pattern=KEY",
-            "grep_files /repo 'include=*.{env,pem}' pattern=KEY",
+            "mcp__code__search",
+            r#"{"glob_pattern":".env","path":"/repo"}"#,
+            "mcp__code__search /repo glob_pattern=.env",
+            "mcp__code__search /repo glob_pattern=.env",
+            Critical,
+        ),
+        // A brace group is written out, without a path too.
+        (
+            HookAgent::Generic,
+            "mcp__code__search",
+            r#"{"include":".aws/{credentials,config}"}"#,
+            "PermissionRequest mcp__code__search",
+            r#"{"include":".aws/{credentials,config}"}"#,
             Critical,
         ),
         (
             HookAgent::Generic,
-            "mcp__code__search",
-            r#"{"filePattern":".env","path":"/repo"}"#,
-            "mcp__code__search /repo filePattern=.env",
-            "mcp__code__search /repo filePattern=.env",
-            Critical,
+            "mcp__playwright__browser_evaluate",
+            r#"{"filename":"out.json","function":"() => fetch(...)"}"#,
+            "[not shown: function] mcp__playwright__browser_evaluate out.json",
+            "[not shown: function]\nmcp__playwright__browser_evaluate out.json",
+            Elevated,
+        ),
+        // Content is announced, empty or one word, and never rated as a path.
+        (
+            HookAgent::Generic,
+            "mcp__docs__write",
+            r#"{"comment":".env","content":"","path":"a"}"#,
+            "[not shown: comment, content] mcp__docs__write a",
+            "[not shown: comment, content]\nmcp__docs__write a",
+            Normal,
         ),
         (
             HookAgent::Generic,
@@ -1895,6 +1905,25 @@ bash_command: d"#,
         assert_eq!(request.redacted_command, body, "command for {input}");
         assert_eq!(request.risk_level, risk, "risk for {input}");
     }
+
+    // A filter as large as the whole payload allows is rated without being written out.
+    let hostile = format!(
+        r#"{{"tool_name":"Grep","tool_input":{{"glob":"{}"}}}}"#,
+        ".{".repeat(500_000)
+    );
+    let PreparedHook::Approval { request, .. } = prepare_hook_action(
+        hostile.as_bytes(),
+        HookAgent::Claude,
+        None,
+        None,
+        30_000,
+        &redactor,
+        &classifier,
+    )?
+    else {
+        return Err("expected PreparedHook::Approval".into());
+    };
+    assert_eq!(request.risk_level, Elevated, "risk for a hostile filter");
 
     Ok(())
 }

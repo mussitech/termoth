@@ -111,11 +111,13 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     },
 ];
 /// What a file tool writes: announced, without raising risk if there is a path and no command.
-const BULK_KEYS: [&str; 6] = [
+const BULK_KEYS: [&str; 8] = [
     "content",
     "contents",
     "old_string",
     "new_string",
+    "oldString",
+    "newString",
     "replace_all",
     "edits",
 ];
@@ -140,7 +142,8 @@ const SECRET_KEY_PARTS: [&str; 17] = [
     "bearer",
 ];
 /// Names of a secret that count only as a whole word of a key, unlike in `mapping` or `author`.
-const SECRET_KEY_WORDS: [&str; 12] = [
+const SECRET_KEY_WORDS: [&str; 13] = [
+    "pass",
     "pin",
     "pincode",
     "otp",
@@ -154,9 +157,20 @@ const SECRET_KEY_WORDS: [&str; 12] = [
     "session",
     "sessionid",
 ];
-/// Keys, folded, that select the files read: shown like `glob` and rated like it.
-const FILTER_KEYS: [&str; 4] = ["include", "includepattern", "filepattern", "fileglob"];
-/// Last words of a key that holds prose. Prose with spaces is not rated as a path.
+/// Keys, folded, that select the files read: shown at any length and rated with their braces.
+const FILTER_KEYS: [&str; 6] = [
+    "glob",
+    "globpattern",
+    "include",
+    "includepattern",
+    "filepattern",
+    "fileglob",
+];
+/// Longest glob, and most alternatives, whose brace group is written out. Both bound the work per
+/// input byte.
+const MAX_BRACE_GLOB_BYTES: usize = 256;
+const MAX_BRACE_ALTERNATIVES: usize = 32;
+/// Last words of a key that holds prose, which is never shown as an option or rated as a path.
 const PROSE_WORDS: [&str; 9] = [
     "message",
     "body",
@@ -563,7 +577,7 @@ struct Omissions {
     shown: Vec<String>,
     /// Values rated as a path, shown or not: prose, search terms and file filters are left out.
     shown_values: Vec<String>,
-    /// Shown file filters other than exclusions, rated like `glob`.
+    /// File filters of the tool input, which select the files read: rated as paths.
     filters: Vec<String>,
 }
 
@@ -585,8 +599,6 @@ struct ExtractedPayload {
     /// The command without separately supplied arguments.
     bare_command: Option<ExtractedCommand>,
     target_path: Option<String>,
-    /// The glob of the tool input, which selects the files read: rated as a path.
-    path_filter: Option<String>,
     explicit_summary: Option<String>,
     /// The whole tool input, displayed when it holds neither a command nor a path.
     fallback_input: Option<Value>,
@@ -992,16 +1004,28 @@ pub fn prepare_hook_action(
         .map(|cmd| classify_extracted_command(cmd, classifier))
         .max_by_key(|assessment| assessment.level);
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
-    let filters = extracted.path_filter.iter().chain(&omissions.filters);
-    let filtered: Vec<String> = filters
-        .clone()
-        .flat_map(|filter| {
-            filter.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
-        })
-        .filter(|glob| !glob.starts_with('!'))
-        .map(|glob| glob.replace('*', ""))
-        .chain(filters.flat_map(|filter| dotted_alternatives(filter)))
-        .collect();
+    let mut filtered = Vec::new();
+    for glob in omissions
+        .filters
+        .iter()
+        .flat_map(|filter| split_globs(filter))
+    {
+        match expand_braces(glob) {
+            Some(paths) if !glob.starts_with('!') => {
+                filtered.extend(paths.iter().map(|path| path.replace('*', "")));
+            }
+            Some(_) => {}
+            // Not written out, so the request is not fully checked. Its literal pieces still are.
+            None => {
+                omissions.risky = true;
+                filtered.extend(
+                    glob.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+                        .filter(|piece| !piece.is_empty() && !piece.starts_with('!'))
+                        .map(|piece| piece.replace('*', "")),
+                );
+            }
+        }
+    }
     let path_assessment = filtered
         .iter()
         .chain(&omissions.shown_values)
@@ -1146,14 +1170,17 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
-    let path_filter = tool_input_val
-        .and_then(|input| {
-            // `Glob` selects files by its `pattern`; elsewhere a `pattern` searches content.
-            let glob_tool = tool_name.as_deref() == Some("Glob");
-            input.get(if glob_tool { "pattern" } else { "glob" })
-        })
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    // A glob tool selects files by its `pattern`; elsewhere a `pattern` searches content.
+    let glob_tool = tool_name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("glob"));
+    omissions.filters = tool_input_val
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| is_filter_key(key) || glob_tool && key.as_str() == "pattern")
+        .filter_map(|(_, value)| value.as_str().map(str::to_owned))
+        .collect();
 
     ExtractedPayload {
         json_event_name,
@@ -1161,7 +1188,6 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         command,
         bare_command,
         target_path,
-        path_filter,
         explicit_summary,
         fallback_input,
         omissions,
@@ -1316,9 +1342,12 @@ fn names_runner(key: &str) -> bool {
         || ["shell", "sandbox", "permission"]
             .iter()
             .any(|part| folded.contains(part))
+        || fold_key(key) == "entrypoint"
         || key_words(key).iter().any(|word| {
-            matches!(word.as_str(), "code" | "sql" | "sudo" | "expression")
-                || word.starts_with("exec")
+            matches!(
+                word.as_str(),
+                "code" | "sql" | "sudo" | "expression" | "function" | "fn" | "program" | "entrypoint"
+            ) || word.starts_with("exec")
                 || word.starts_with("eval")
                 // Not `description`, which only contains it.
                 || word.ends_with("script")
@@ -1326,38 +1355,65 @@ fn names_runner(key: &str) -> bool {
         })
 }
 
-fn is_prose(key: &str, text: &str) -> bool {
-    text.trim().contains(char::is_whitespace)
-        && (TEXT_KEYS.contains(&key)
-            || BULK_KEYS.contains(&key)
-            || key_words(key)
-                .last()
-                .is_some_and(|word| PROSE_WORDS.contains(&word.as_str())))
+/// Whether a key holds what is written or said, not what is read or run.
+fn is_prose(key: &str) -> bool {
+    TEXT_KEYS.contains(&key)
+        || BULK_KEYS.contains(&key)
+        || key_words(key)
+            .last()
+            .is_some_and(|word| PROSE_WORDS.contains(&word.as_str()))
 }
 
 /// Queues a value to be rated as a path, unless it is prose.
 fn rate_as_path(key: &str, text: &str, omissions: &mut Omissions) {
-    if !is_prose(key, text) {
+    if !is_prose(key) {
         omissions.shown_values.push(text.to_owned());
     }
 }
 
-/// `*.{env,pem}` also as `.env` and `.pem`: splitting at the braces loses the dot.
-fn dotted_alternatives(filter: &str) -> impl Iterator<Item = String> {
+fn is_filter_key(key: &str) -> bool {
+    FILTER_KEYS.contains(&fold_key(key).as_str())
+}
+
+/// The globs of a filter: split at commas and whitespace outside braces.
+fn split_globs(filter: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
     filter
-        .match_indices('{')
-        .filter_map(|(at, _)| {
-            let before = filter.get(..at)?;
-            let word = before.rsplit(char::is_whitespace).next()?;
-            let after = filter.get(at + 1..)?;
-            (before.ends_with(['.', '*']) && !word.starts_with('!'))
-                .then(|| after.split_once('}').map_or(after, |(inner, _)| inner))
+        .split(move |c: char| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && (c == ',' || c.is_whitespace())
         })
-        .flat_map(|inner| inner.split(','))
-        .map(|alternative| {
-            let name = alternative.trim_matches(|c: char| c == '{' || c.is_whitespace());
-            format!(".{}", name.replace('*', ""))
-        })
+        .filter(|glob| !glob.is_empty())
+}
+
+/// The paths of a glob, its one brace group written out. `None` for a glob with nested, unclosed or
+/// several groups, or one over the caps.
+fn expand_braces(glob: &str) -> Option<Vec<String>> {
+    if !glob.contains(['{', '}']) {
+        return Some(vec![glob.to_owned()]);
+    }
+    if glob.len() > MAX_BRACE_GLOB_BYTES {
+        return None;
+    }
+    let (prefix, rest) = glob.split_once('{')?;
+    let (inner, suffix) = rest.split_once('}')?;
+    if prefix.contains('}')
+        || inner.contains('{')
+        || suffix.contains(['{', '}'])
+        || inner.split(',').count() > MAX_BRACE_ALTERNATIVES
+    {
+        return None;
+    }
+    Some(
+        inner
+            .split(',')
+            .map(|alternative| format!("{prefix}{}{suffix}", alternative.trim()))
+            .collect(),
+    )
 }
 
 /// Whether a whole input is also rated as a command: one of its keys names something to run. The
@@ -1372,20 +1428,18 @@ fn names_something_to_run(input: &Value) -> bool {
 /// Whether a scalar field of a call without a command is shown as `key=value`: a search term, a
 /// file filter, a number or flag, or a short plain string whose key does not name anything guarded.
 fn is_shown_option(key: &str, value: &Value) -> bool {
-    let folded_key = fold_key(key);
-    if SEARCH_KEYS.contains(&key)
-        || FILTER_KEYS.contains(&folded_key.as_str())
-        || folded_key == "exclude"
-    {
+    if SEARCH_KEYS.contains(&key) || is_filter_key(key) || fold_key(key) == "exclude" {
         return true;
     }
     let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
     let Some(text) = value.as_str() else {
         return short(key);
     };
+    if is_prose(key) {
+        return false;
+    }
     let folded = key.to_ascii_lowercase();
-    let guarded = TEXT_KEYS.contains(&key)
-        || ARG_KEYS.contains(&key)
+    let guarded = ARG_KEYS.contains(&key)
         || names_command(key)
         || GUARDED_KEY_PARTS.iter().any(|part| folded.contains(part));
     let number = text.bytes().all(|b| b.is_ascii_digit());
@@ -1497,7 +1551,9 @@ fn note_omissions(
                     && value
                         .as_str()
                         .is_some_and(|p| Some(p.trim()) == call.target_path));
-        if displayed || is_blank(value) {
+        // An empty string written to a file empties it.
+        let empties = !has_command && value.is_string() && BULK_KEYS.contains(&key);
+        if displayed || is_blank(value) && !empties {
             continue;
         }
         let effect = field_effect(call, has_command, key, value);
@@ -1511,15 +1567,12 @@ fn note_omissions(
         match effect {
             FieldEffect::Quiet => {}
             FieldEffect::Show => {
-                let search = SEARCH_KEYS.contains(&key);
+                let read = SEARCH_KEYS.contains(&key) || is_filter_key(key);
                 let value = value
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned);
                 omissions.shown.push(format!("{key}={value}"));
-                let folded = fold_key(key);
-                if FILTER_KEYS.contains(&folded.as_str()) {
-                    omissions.filters.push(value);
-                } else if !search && folded != "exclude" {
+                if !read && fold_key(key) != "exclude" {
                     rate_as_path(key, &value, omissions);
                 }
             }
