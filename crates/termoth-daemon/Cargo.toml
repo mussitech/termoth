@@ -23,6 +23,7 @@ termoth-vt = { path = "../termoth-vt" }
 interprocess.workspace = true
 postcard.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -30,7 +31,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
-serde_json.workspace = true
 termoth-hook = { path = "../termoth-hook" }
 
 [target.'cfg(unix)'.dependencies]

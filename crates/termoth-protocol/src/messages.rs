@@ -53,6 +53,63 @@ pub const MTHOP_FORGET_MIN_MINOR: u16 = 10;
 /// [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_RESUME_MIN_MINOR: u16 = 11;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadMthopQuota`] and [`ClientMessage::ResumeMthopSessionOn`]. Same rule as
+/// [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_QUOTA_MIN_MINOR: u16 = 12;
+
+/// Which of a plan's limits an entry is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopQuotaWindow {
+    FiveHours,
+    Week,
+}
+
+/// One limit of one account, or an account or group with none known.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopQuotaEntry {
+    pub account: String,
+    /// The account can be given to [`ClientMessage::ResumeMthopSessionOn`].
+    pub selectable: bool,
+    /// `claude` or `agy`. A conversation opens only in the tool it was made with.
+    pub tool: String,
+    /// Empty when the tool has only one group of limits.
+    pub group: String,
+    /// `None` when no limit is known.
+    pub window: Option<MthopQuotaWindow>,
+    /// 0 to 100; `None` is unknown, never empty or full.
+    pub percent_left: Option<u8>,
+    /// When it is full again, in epoch milliseconds.
+    pub resets_at_ms: Option<u64>,
+    /// The same in the tool's words, possibly empty.
+    pub resets: String,
+    /// Why nothing is known, in `mthop`'s words.
+    pub error: Option<String>,
+}
+
+/// Neither the account nor what is left of it.
+impl fmt::Debug for MthopQuotaEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopQuotaEntry").finish_non_exhaustive()
+    }
+}
+
+/// What is left of each account's plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopQuota {
+    Read {
+        /// When `mthop` answered, in epoch milliseconds.
+        read_at_ms: u64,
+        entries: Vec<MthopQuotaEntry>,
+    },
+    /// `mthop` is not in the user's `PATH`.
+    NotInstalled,
+    /// This `mthop` has no `usage --json`.
+    TooOld,
+    /// A short reason of the daemon's own.
+    Failed(String),
+}
+
 /// One closed session to resume, as the person saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MthopResumeRequest {
@@ -79,6 +136,8 @@ pub enum MthopResumeRefusal {
     FolderMissing,
     /// A pane is being opened for it (`None`), or one was and is still there.
     AlreadyResuming(Option<PaneId>),
+    /// `mthop` did not report this account to this daemon; read the quota again.
+    UnknownAccount,
 }
 
 /// Whether one closed session can be resumed.
@@ -874,6 +933,20 @@ pub enum ClientMessage {
         session: MthopResumeRequest,
         size: TerminalSize,
     },
+    /// What is left of each account's plan, answered with [`DaemonMessage::MthopQuota`]. The
+    /// daemon keeps the answer a few minutes; `refresh` asks again, if the last one is not too
+    /// new. The reply can take the better part of a minute. Send only when the daemon's `Pong`
+    /// reports at least [`MTHOP_QUOTA_MIN_MINOR`].
+    ReadMthopQuota {
+        refresh: bool,
+    },
+    /// [`ClientMessage::ResumeMthopSession`] on an account of [`MthopQuota::Read`]. Same version
+    /// rule as [`ClientMessage::ReadMthopQuota`].
+    ResumeMthopSessionOn {
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: String,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -939,6 +1012,14 @@ impl fmt::Debug for ClientMessage {
                 .debug_struct("ResumeMthopSession")
                 .field("session", session)
                 .finish(),
+            Self::ReadMthopQuota { refresh } => f
+                .debug_struct("ReadMthopQuota")
+                .field("refresh", refresh)
+                .finish(),
+            Self::ResumeMthopSessionOn { session, .. } => f
+                .debug_struct("ResumeMthopSessionOn")
+                .field("session", session)
+                .finish_non_exhaustive(),
             Self::ForgetMthopSessions { sessions } => f
                 .debug_struct("ForgetMthopSessions")
                 .field("sessions_len", &sessions.len())
@@ -1031,6 +1112,8 @@ impl ClientMessage {
             | Self::ForgetMthopSessions { .. }
             | Self::ListMthopResumable
             | Self::ResumeMthopSession { .. }
+            | Self::ReadMthopQuota { .. }
+            | Self::ResumeMthopSessionOn { .. }
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1156,6 +1239,10 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::ResumeMthopSession`].
     MthopSessionResumed {
         outcome: MthopResumeOutcome,
+    },
+    /// Reply to [`ClientMessage::ReadMthopQuota`].
+    MthopQuota {
+        quota: MthopQuota,
     },
 }
 
@@ -1304,6 +1391,7 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionResumed")
                 .field("outcome", outcome)
                 .finish(),
+            Self::MthopQuota { .. } => f.debug_struct("MthopQuota").finish_non_exhaustive(),
             Self::MthopSessionsForgotten { results } => f
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
@@ -1348,6 +1436,7 @@ impl DaemonMessage {
             | Self::MthopSessionsForgotten { .. }
             | Self::MthopResumableSessions { .. }
             | Self::MthopSessionResumed { .. }
+            | Self::MthopQuota { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

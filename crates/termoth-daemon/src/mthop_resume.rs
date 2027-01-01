@@ -22,6 +22,31 @@ use crate::mthop_command::{LOOKUP_LIMIT, MthopRunner};
 use crate::mthop_forget::{is_forgettable_name, read_bus};
 use crate::pane_actor::normalize_local_cwd;
 
+macro_rules! posix_script {
+    ($what:expr) => {
+        concat!(
+            r#"set +m; trap : INT; MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" "$TERMOTH_RESUME_MTHOP" resume "#,
+            $what,
+            r#"; exec "$0" -i -l"#
+        )
+    };
+}
+macro_rules! fish_script {
+    ($what:expr) => {
+        concat!(
+            r#"MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" $TERMOTH_RESUME_MTHOP resume "#,
+            $what,
+            r#"; exec $argv[1] -i -l"#
+        )
+    };
+}
+/// Each quoted, so one argument whatever the value, in `fish` too.
+macro_rules! on_account {
+    () => {
+        r#""--session=$TERMOTH_RESUME_SESSION" "--on=$TERMOTH_RESUME_ACCOUNT""#
+    };
+}
+
 /// Run by `/bin/sh`, which reads no profile: `$0` is the script for the user's shell, `$1` that
 /// shell, then the session, `mthop`, the bus folder and the `PATH` for `mthop`. The values go on
 /// as variables of our own, because `set --` in a `zsh` profile replaces the shell's arguments.
@@ -37,9 +62,15 @@ const HAND_OVER: &str = r#"TERMOTH_RESUME_SESSION=$2 TERMOTH_RESUME_MTHOP=$3 TER
 // shortcut: the shell left after the agent has no shell integration (no OSC 7/133), as staging it
 // needs arguments and variables set right before this `exec`; expose that from `termoth-pty` once
 // command blocks or the folder are wanted in a resumed pane.
-const POSIX_SCRIPT: &str = r#"set +m; trap : INT; MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" "$TERMOTH_RESUME_MTHOP" resume "$TERMOTH_RESUME_SESSION"; exec "$0" -i -l"#;
+const POSIX_SCRIPT: &str = posix_script!(r#""$TERMOTH_RESUME_SESSION""#);
 /// `fish` gives what follows the script as `$argv`: the shell itself.
-const FISH_SCRIPT: &str = r#"MTHOP_HOME="$TERMOTH_RESUME_HOME" PATH="$TERMOTH_RESUME_PATH" $TERMOTH_RESUME_MTHOP resume $TERMOTH_RESUME_SESSION; exec $argv[1] -i -l"#;
+const FISH_SCRIPT: &str = fish_script!("$TERMOTH_RESUME_SESSION");
+/// On a chosen account, which only an `mthop` with `usage --json` has reported, so one that has
+/// the `--session=` form.
+const POSIX_SCRIPT_ON: &str = posix_script!(on_account!());
+const FISH_SCRIPT_ON: &str = fish_script!(on_account!());
+/// Carries the account to the script, apart from the arguments, which are printed in `Debug`.
+const ACCOUNT_VAR: &str = "TERMOTH_RESUME_ACCOUNT";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Claim {
@@ -186,6 +217,8 @@ impl MthopResumer {
     pub(crate) async fn resume(
         &self,
         wanted: MthopResumeRequest,
+        // One the caller has checked, see `MthopQuotaReader::accepts`.
+        account: Option<String>,
         size: TerminalSize,
         folders: &CwdProbes,
         pane_lives: impl Fn(PaneId) -> bool,
@@ -249,6 +282,7 @@ impl MthopResumer {
             mthop,
             home,
             search_path,
+            account.is_some(),
         ) else {
             return failed("resume needs zsh, bash, fish or sh as your shell");
         };
@@ -257,7 +291,10 @@ impl MthopResumer {
             cwd: Some(folder),
             shell: Some("/bin/sh".to_owned()),
             args,
-            env: Vec::new(),
+            env: account
+                .into_iter()
+                .map(|account| (ACCOUNT_VAR.to_owned(), account))
+                .collect(),
             size,
         };
         let pane_id = match spawn(request).await {
@@ -295,9 +332,12 @@ fn launch_args(
     mthop: &str,
     home: &str,
     search_path: &str,
+    on_account: bool,
 ) -> Option<Vec<String>> {
     let script = match kind {
+        ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh if on_account => POSIX_SCRIPT_ON,
         ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh => POSIX_SCRIPT,
+        ShellKind::Fish if on_account => FISH_SCRIPT_ON,
         ShellKind::Fish => FISH_SCRIPT,
         _ => return None,
     };
@@ -425,6 +465,7 @@ mod tests {
             resumer
                 .resume(
                     wanted,
+                    None,
                     SIZE,
                     &folders,
                     |_| true,
@@ -476,8 +517,8 @@ mod tests {
         let opened = opened.lock().map_err(|_| "poisoned")?;
         assert_eq!(opened.len(), 1);
         for kind in [ShellKind::Zsh, ShellKind::Fish] {
-            let args =
-                launch_args(kind, "/bin/x", HOSTILE, "/m", "/h", "/p").ok_or("no arguments")?;
+            let args = launch_args(kind, "/bin/x", HOSTILE, "/m", "/h", "/p", true)
+                .ok_or("no arguments")?;
             assert_eq!(args.iter().filter(|arg| *arg == HOSTILE).count(), 1);
             assert!(
                 args.iter()
@@ -488,7 +529,26 @@ mod tests {
         let (home, mthop) = home.zip(mthop.to_str()).ok_or("unreadable folder")?;
         assert_eq!(
             opened.first().map(|request| request.args.as_slice()),
-            launch_args(ShellKind::Zsh, "/bin/zsh", "ok", mthop, home, home).as_deref()
+            launch_args(ShellKind::Zsh, "/bin/zsh", "ok", mthop, home, home, false).as_deref()
+        );
+        // On an account: the script, run for real, gives `mthop` each value as one argument.
+        let (pane_shell, echo) = (root.join("pane-shell"), root.join("echo-mthop"));
+        script(&pane_shell, r#"[ "$3" = -c ] && exec /bin/sh -c "$4" "$0""#)?;
+        script(&echo, r#"printf '<%s>' "$@""#)?;
+        let (pane_shell, echo) = pane_shell
+            .to_str()
+            .zip(echo.to_str())
+            .ok_or("unreadable folder")?;
+        let args = launch_args(ShellKind::Sh, pane_shell, "ok", echo, home, home, true)
+            .ok_or("no arguments")?;
+        let ran = Command::new("/bin/sh")
+            .args(args)
+            .env_clear()
+            .env(ACCOUNT_VAR, HOSTILE)
+            .output()?;
+        assert_eq!(
+            String::from_utf8(ran.stdout)?,
+            format!("<resume><--session=ok><--on={HOSTILE}>")
         );
         Ok(())
     }

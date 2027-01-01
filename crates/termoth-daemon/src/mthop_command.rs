@@ -1,5 +1,5 @@
-//! Runs `mthop forget` and finds `mthop`. `mthop`'s own commands are the only way Termoth changes
-//! what is on the bus. The commands run here are a fixed list, and the program gets its arguments
+//! Runs `mthop forget` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
+//! Termoth changes what is on the bus. The commands run here are a fixed list, and the program gets its arguments
 //! directly, never through a shell string. `mthop resume` is not run here: it needs a terminal, so
 //! `mthop_resume` starts it in a new pane.
 
@@ -152,6 +152,26 @@ impl MthopRunner {
             command_limit,
             program: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_command_limit(mut self, limit: Duration) -> Self {
+        self.command_limit = Limit::After(limit);
+        self
+    }
+
+    /// Runs an `mthop` command that only reads. Outside any [`Turn`]: it can take long.
+    pub(crate) async fn read_only(
+        &self,
+        program: &Program,
+        args: &[&str],
+        mthop_home: &Path,
+    ) -> Result<Output, RunError> {
+        let mut command = self.command(&program.path, &program.work_dir);
+        command
+            .args(args)
+            .env("PATH", &program.search_path)
+            .env("MTHOP_HOME", mthop_home);
+        run_bounded(command, &self.command_limit).await
     }
 
     /// `None` when another command does not end within [`LOCK_WAIT`].
