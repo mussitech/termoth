@@ -44,11 +44,13 @@ pub const MTHOP_BUS_STATE_MIN_MINOR: u16 = 7;
 /// [`ClientMessage::ListMthopPeerLocations`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_PEER_LOCATIONS_MIN_MINOR: u16 = 9;
 
-/// Where an `mthop` session runs, as far as this daemon can prove.
+/// Where an `mthop` session appears to run. The session's process id and last use are what the
+/// `mthop` bus declares; the daemon verifies only that process's ancestry. Good enough to focus a
+/// pane, never proof of who the session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopPeerLocation {
     InPane(PaneId),
-    /// Running, but not provably under one of this daemon's panes.
+    /// Running, but not found under one of this daemon's panes, or in doubt.
     Outside,
     Closed,
 }
@@ -56,7 +58,8 @@ pub enum MthopPeerLocation {
 /// One peer with its location, read from one snapshot so equal names cannot be mixed up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MthopPeerLocated {
-    /// Opaque; the same for the same session until the daemon restarts.
+    /// Opaque hash of the session's name: the same while the name and the daemon are. A rename
+    /// changes it, and a later session under an old name gets that name's key.
     pub key: u64,
     pub peer: MthopPeerSummary,
     pub location: MthopPeerLocation,

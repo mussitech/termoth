@@ -67,7 +67,7 @@ const MAX_LEFT_MONITORS: usize = MAX_DECISION_ROOTS;
 /// A first scan running this long is said to be unread. Longer than a slow healthy one, shorter
 /// than the app's polls, so the notice does not flash.
 const NOTICE_AFTER: Duration = Duration::from_secs(2);
-const MAX_BLOCKING_IO_CONCURRENCY: usize = 2;
+pub(crate) const MAX_BLOCKING_IO_CONCURRENCY: usize = 2;
 const MAX_HOOK_LIST_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 const MTHOP_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MTHOP_WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);

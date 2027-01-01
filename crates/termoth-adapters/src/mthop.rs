@@ -45,7 +45,8 @@ static SESSION_KEY_SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new)
 /// What the daemon needs about one peer beyond its public summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MthopSession {
-    /// Opaque; the same for the same session while this process lives.
+    /// Opaque hash of the session's name: the same while the name and this process are. A rename
+    /// changes it.
     pub key: u64,
     /// The launcher's process id; `None` when the session is closed.
     pub pid: Option<u32>,

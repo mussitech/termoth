@@ -25,6 +25,7 @@ use crate::pane_actor::{
     validate_terminal_size,
 };
 use crate::pane_start::PaneStarts;
+use crate::peer_pane::PeerLocator;
 use crate::store_worker::StoreHandle;
 use crate::transport::{
     BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
@@ -58,6 +59,7 @@ struct DaemonState {
     pane_starts: PaneStarts,
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
+    peer_locator: Arc<PeerLocator>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     instance_id: u64,
@@ -278,6 +280,7 @@ impl DaemonServer {
             pane_starts: PaneStarts::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
+            peer_locator: Arc::new(PeerLocator::new()),
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
@@ -965,8 +968,14 @@ async fn dispatch_client_message(
         ClientMessage::ListMthopPeerLocations => {
             // Panes are read after the bus, so a pane opened in between is already listed.
             let (peers, sessions) = state.control_plane.list_mthop_sessions().await;
-            let peers = crate::peer_pane::locate_peers(peers, &sessions, &state.list_pane_pids());
-            DispatchOutcome::Reply(DaemonMessage::MthopPeerLocations { peers })
+            let panes = || state.list_pane_pids();
+            match state.peer_locator.locate(peers, sessions, panes).await {
+                Some(peers) => DispatchOutcome::Reply(DaemonMessage::MthopPeerLocations { peers }),
+                None => DispatchOutcome::Reply(DaemonMessage::Error {
+                    code: "peers_failed".to_owned(),
+                    message: "could not locate the mthop sessions".to_owned(),
+                }),
+            }
         }
         ClientMessage::ListMthopPeers => {
             let peers = state.control_plane.list_mthop_peers().await;

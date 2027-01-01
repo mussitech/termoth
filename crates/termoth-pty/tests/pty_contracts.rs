@@ -1547,3 +1547,38 @@ fn pty_shell_integration_staging_security_opt_out_and_zsh_osc133_contract()
 
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn process_lineage_gives_the_real_parent_and_start_time() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Linux gives the boot time in whole seconds.
+    const TOLERANCE_MS: u128 = 2_000;
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+    };
+    let before = now_ms()?;
+    // Both wait on the open pipe, so the child is alive while it is read.
+    let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let lineage = termoth_pty::process_lineage_reader();
+    let own = lineage(std::process::id());
+    let found = lineage(child.id());
+    let after = now_ms()?;
+    drop(child.stdin.take());
+    child.wait()?;
+
+    let (own, found) = (own.ok_or("own process")?, found.ok_or("child process")?);
+    assert_eq!(found.parent_pid, std::process::id());
+    let started = u128::from(found.started_at_ms);
+    assert!(started + TOLERANCE_MS >= before && started <= after + TOLERANCE_MS);
+    assert!(own.started_at_ms <= found.started_at_ms);
+    Ok(())
+}

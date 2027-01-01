@@ -12,12 +12,16 @@ pub struct ProcessLineage {
     pub started_at_ms: u64,
 }
 
-/// The parent and start time of one process, or `None` when the OS will not tell (no such
-/// process, another user's on macOS, or an OS without support). Never reads its arguments or
-/// environment.
+/// A reader of the parent and start time of one process at a time, for one walk of the process
+/// tree. It gives `None` when the OS will not tell (no such process, another user's on macOS, or
+/// an OS without support). Never reads arguments or environment.
+#[cfg(not(target_os = "linux"))]
+pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
+    process_lineage
+}
+
 #[cfg(target_os = "macos")]
-#[must_use]
-pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
+fn process_lineage(pid: u32) -> Option<ProcessLineage> {
     let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
     // SAFETY: `proc_bsdinfo` is a plain C struct of integers, for which all zeroes is valid.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -41,11 +45,23 @@ pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
     })
 }
 
-/// The parent and start time of one process, from `/proc/<pid>/stat`. `None` when it cannot be
-/// read. Never reads its arguments or environment.
+/// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
+/// one walk of the process tree. The boot time is read once, here, so that a clock step cannot
+/// reorder the start times of one walk. Never reads arguments or environment.
 #[cfg(target_os = "linux")]
-#[must_use]
-pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
+pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
+    let boot_seconds: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()
+    });
+    move |pid| process_lineage(pid, boot_seconds?)
+}
+
+#[cfg(target_os = "linux")]
+fn process_lineage(pid: u32, boot_seconds: u64) -> Option<ProcessLineage> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     let stat = String::from_utf8_lossy(&stat);
     // The process name sits in parentheses and may itself hold spaces and parentheses.
@@ -57,13 +73,6 @@ pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
     let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
         .ok()
         .filter(|hz| *hz > 0)?;
-    let boot_seconds: u64 = std::fs::read_to_string("/proc/stat")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
     Some(ProcessLineage {
         parent_pid,
         started_at_ms: boot_seconds
@@ -74,16 +83,14 @@ pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
 
 /// No way to ask about a single process here.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-#[must_use]
-pub fn process_lineage(_pid: u32) -> Option<ProcessLineage> {
+fn process_lineage(_pid: u32) -> Option<ProcessLineage> {
     None
 }
 
-/// The parent and start time of one process. Windows keeps the parent id after the parent exits,
-/// so callers must compare start times. `None` when the process cannot be opened.
+/// Windows keeps the parent id after the parent exits, so callers must compare start times.
+/// `None` when the process cannot be opened.
 #[cfg(windows)]
-#[must_use]
-pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
+fn process_lineage(pid: u32) -> Option<ProcessLineage> {
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
@@ -96,6 +103,7 @@ pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
     if pid == 0 {
         return None;
     }
+    let basic_size = u32::try_from(std::mem::size_of::<PROCESS_BASIC_INFORMATION>()).ok()?;
     // SAFETY: `OpenProcess` takes plain values and returns null on failure.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
@@ -108,7 +116,7 @@ pub fn process_lineage(pid: u32) -> Option<ProcessLineage> {
             handle,
             ProcessBasicInformation,
             std::ptr::from_mut(&mut basic).cast(),
-            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            basic_size,
             std::ptr::null_mut(),
         )
     };
