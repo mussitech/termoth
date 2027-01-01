@@ -22,8 +22,8 @@
 mod client;
 mod control_plane;
 mod lock_file;
-mod pack_monitor;
 mod pane_actor;
+mod scan_monitor;
 mod server;
 mod store_worker;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly

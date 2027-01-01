@@ -847,13 +847,13 @@ async fn dispatch_client_message(
         },
         ClientMessage::SubmitApproval(_) => DispatchOutcome::Handled,
         ClientMessage::ListPendingAsks => {
-            let active_cwds = active_pane_cwds(state).await;
-            let asks = state.control_plane.list_pending_asks(active_cwds).await;
+            let panes = active_pane_cwds(state).await;
+            let asks = state.control_plane.list_pending_asks(panes).await;
             DispatchOutcome::Reply(DaemonMessage::PendingAsksList { asks })
         }
         ClientMessage::ListPacks => {
-            let active_cwds = active_pane_cwds(state).await;
-            let packs = state.control_plane.list_packs(active_cwds);
+            let panes = active_pane_cwds(state).await;
+            let packs = state.control_plane.list_packs(panes);
             DispatchOutcome::Reply(DaemonMessage::PacksList { packs })
         }
         ClientMessage::ListMthopPeers => {
@@ -876,12 +876,12 @@ async fn dispatch_client_message(
     }
 }
 
-async fn active_pane_cwds(state: &Arc<DaemonState>) -> Vec<PathBuf> {
+async fn active_pane_cwds(state: &Arc<DaemonState>) -> Vec<(PaneId, PathBuf)> {
     state
         .list_panes()
         .await
         .into_iter()
-        .filter_map(|pane| pane.cwd.map(PathBuf::from))
+        .filter_map(|pane| Some((pane.pane_id, PathBuf::from(pane.cwd?))))
         .collect()
 }
 
