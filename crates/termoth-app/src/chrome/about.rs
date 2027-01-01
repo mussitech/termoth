@@ -14,7 +14,7 @@ use crate::chrome::settings_sheet::{
     SettingsSheetActions, SettingsSheetModel, row_button, settings_row, settings_section,
     settings_value,
 };
-use crate::chrome::{copy_button, ui_body_font, ui_semibold_font};
+use crate::chrome::{caption_font, copy_button, ui_body_font, ui_semibold_font};
 use crate::runtime::{DAEMON_VERSION_UNKNOWN, DaemonBuild};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -227,15 +227,54 @@ pub(crate) fn render_about_tab(
     } else {
         theme.colors.apagado
     };
+    let update_color = if model.update_found {
+        theme.colors.luz
+    } else {
+        theme.colors.apagado
+    };
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let on_check = Rc::clone(&actions.on_check_updates);
+    let link_hover = theme.colors.luz;
+    let mut check_now = div()
+        .id("settings-about-check-updates")
+        .font(cap_font)
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        .child("Check now");
+    check_now = if model.update_checking {
+        check_now.text_color(theme.colors.apagado)
+    } else {
+        check_now
+            .text_color(theme.colors.asa)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(link_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_check(window, cx);
+            })
+    };
     let build = settings_section(
         theme,
         "THIS BUILD",
         vec![
-            settings_row(theme, "Version", None).child(settings_value(
+            settings_row(
                 theme,
-                None,
-                build_label().into(),
-            )),
+                "Version",
+                Some((model.update_line.clone(), update_color)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(2.0))
+                    .child(settings_value(theme, None, build_label().into()))
+                    .child(check_now),
+            ),
             settings_row(theme, "Daemon", Some((daemon.note.into(), note_color)))
                 .child(settings_value(theme, None, daemon.version.into())),
             settings_row(
