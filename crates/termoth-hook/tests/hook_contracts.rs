@@ -973,7 +973,8 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     assert_eq!(
         secret_path_req.redacted_command,
         format!(
-            "[target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
+            "[not shown: hidden text that may contain another command - read the exact command]\n\
+             [target: API_KEY=[REDACTED:env_secret:{}]] rm -rf /",
             sha256_prefix4(secret_path_val.as_bytes())
         )
     );
@@ -1117,7 +1118,10 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     };
     assert_eq!(
         csi_target_req.redacted_command,
-        format!("[not shown: hidden characters]\n[target: dir/{expected_split_tag}/f?x] echo ok")
+        format!(
+            "[not shown: hidden text that may contain another command - read the exact command, \
+             hidden characters]\n[target: dir/{expected_split_tag}/f?x] echo ok"
+        )
     );
     // A path shown with part of it redacted is not fully shown.
     assert_eq!(csi_target_req.risk_level, ApprovalRiskLevel::Elevated);
@@ -2086,6 +2090,12 @@ bash_command: d"#,
         return Err("expected PreparedHook::Approval".into());
     };
     assert_eq!(request.risk_level, Elevated, "risk for a hostile filter");
+    assert!(
+        request
+            .redacted_command
+            .starts_with("[not shown: filter or command not fully checked"),
+        "notice for a hostile filter"
+    );
 
     Ok(())
 }
@@ -2292,8 +2302,60 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
         ),
         ("Bash", text("TOKEN=abcd1234 ./run"), Some("abcd1234")),
         ("Bash", text("TOKEN=$TOKEN ./run"), Some("$TOKEN")),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "description": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "path": "app.db", "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "path": "src", "pattern": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "pattern": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "Read",
+            serde_json::json!({ "file_path": "dir/token=abcd1234" }),
+            Some("abcd1234"),
+        ),
         ("Bash", text("ls; echo done"), None),
         ("Bash", text("cargo test"), None),
+        ("Bash", text("echo '[REDACTED:'"), None),
+        (
+            "run_command",
+            serde_json::json!({ "CommandLine": "echo \"TOKEN=abc\"" }),
+            None,
+        ),
+        (
+            "Grep",
+            serde_json::json!({ "path": "src", "pattern": "fn main", "glob": "*.rs" }),
+            None,
+        ),
+        ("Glob", serde_json::json!({ "pattern": "**/*.rs" }), None),
+        (
+            "Read",
+            serde_json::json!({ "file_path": "src/a.rs", "limit": 5 }),
+            None,
+        ),
+        (
+            "mcp__sqlite__query",
+            serde_json::json!({ "path": "app.db", "query": "select 1" }),
+            None,
+        ),
         (
             "Write",
             serde_json::json!({ "file_path": "notes.txt", "content": "TOKEN=abcd;/tmp/evil.sh" }),
@@ -2301,11 +2363,21 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
         ),
     ];
     for (tool_name, tool_input, hidden) in cases {
-        let bytes = serde_json::to_vec(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "hook_event_name": "PermissionRequest",
             "tool_name": tool_name,
-            "tool_input": tool_input
-        }))?;
+        });
+        // The flat shape has the fields of the call at the root.
+        match (payload.as_object_mut(), tool_input.as_object()) {
+            (Some(root), Some(fields)) if tool_name == "mcp__flat__query" => {
+                root.extend(fields.clone());
+            }
+            (Some(root), _) => {
+                root.insert("tool_input".to_owned(), tool_input.clone());
+            }
+            (None, _) => return Err("expected an object".into()),
+        }
+        let bytes = serde_json::to_vec(&payload)?;
         let PreparedHook::Approval { request, .. } = prepare_hook_action(
             &bytes,
             HookAgent::Claude,

@@ -289,9 +289,11 @@ const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
 const MAX_ANNOUNCED_NAMES: usize = 6;
 /// Announced when the shown text loses control, bidirectional or invisible characters.
 const HIDDEN_CHARACTERS: &str = "hidden characters";
-/// Announced when any text of a command was redacted: what is hidden is never judged.
+/// Announced when any text of what runs was redacted: what is hidden is never judged.
 const HIDDEN_COMMAND_TEXT: &str =
     "hidden text that may contain another command - read the exact command";
+/// Announced when a file filter or a command value was too complex or too many to be rated.
+const NOT_CHECKED: &str = "filter or command not fully checked";
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
 /// Supported external coding agent CLIs invoking `termoth-hook`.
@@ -592,10 +594,14 @@ struct Omissions {
     /// Set when the shown text loses a hidden character. Not a name in `hidden`, where a field of
     /// the same name would read as it.
     hidden_characters: bool,
-    /// Set when a command is shown with a redaction marker.
+    /// Set when something of what runs is shown with a redaction marker.
     hidden_command_text: bool,
-    /// Set when a hidden field could change what runs.
-    risky: bool,
+    /// Set when a field that could change what runs is named in `hidden`.
+    hidden_raises: bool,
+    /// Set when a part of the request could not be rated.
+    not_checked: bool,
+    /// Set when the summary is an argument of a call without a command, so its text is what runs.
+    summary_is_argument: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
     /// supplied arguments, and a whole input before redaction.
     rated: Vec<ExtractedCommand>,
@@ -610,7 +616,18 @@ struct Omissions {
 impl Omissions {
     fn hide(&mut self, name: impl Into<String>) {
         self.hidden.push(name.into());
-        self.risky = true;
+        self.hidden_raises = true;
+    }
+
+    /// The one decision to raise an ask for what it does not present plainly. Each condition here
+    /// also writes its part of the notice line, in [`announcement`], so neither comes alone.
+    fn raises_risk(&self) -> bool {
+        self.hidden_raises
+            || self.hidden_characters
+            || self.hidden_command_text
+            || self.not_checked
+            || !self.conflicting.is_empty()
+            || self.dirs.len() > 1
     }
 }
 
@@ -868,16 +885,14 @@ fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
         .to_owned()
 }
 
+/// Whether `text` holds a whole redaction marker, not only the words that open one.
 fn holds_marker(text: &str) -> bool {
-    text.contains("[REDACTED:")
-}
-
-/// Whether the command holds a marker after every redaction pass on its way to the card, before any
-/// cut.
-fn shows_marker(cmd: &ExtractedCommand, redactor: &Redactor) -> bool {
-    let text = redact_trimmed(&cmd.format_redacted_display(redactor), redactor);
-    let text = escape_target_lines(&text, false, redactor);
-    holds_marker(&escape_untrusted(&text, redactor))
+    text.split_inclusive(']').any(|piece| {
+        piece
+            .rfind("[REDACTED:")
+            .and_then(|start| piece.get(start..))
+            .is_some_and(termoth_redact::is_redaction_marker)
+    })
 }
 
 fn redact_text(redactor: &Redactor, text: &str) -> String {
@@ -983,21 +998,29 @@ pub(crate) fn prepare_with_detail(
             read_command_line,
         )
     };
-    let (mut prepared, detail, has_command_line) = prepare(true)?;
+    let mut reading = prepare(true)?;
     // Reading `CommandLine` as a command lowers no level: the request is also rated with it read as
-    // any other field.
-    if has_command_line
-        && let PreparedHook::Approval { request, .. } = &mut prepared
-        && let (PreparedHook::Approval { request: other, .. }, ..) = prepare(false)?
-        && other.risk_level > request.risk_level
+    // any other field. Only the rating carries over: what that reading hides is not what is shown.
+    if reading.has_command_line
+        && let PreparedHook::Approval { request, .. } = &mut reading.prepared
+        && let Some((level, reason)) = prepare(false)?.rating
+        && level > request.risk_level
     {
-        request.risk_level = other.risk_level;
-        request.reason = other.reason;
+        request.risk_level = level;
+        request.reason = reason;
     }
-    Ok((prepared, detail))
+    Ok((reading.prepared, reading.detail))
 }
 
-/// One reading of the request, and whether it has a `CommandLine` field.
+/// One reading of the request.
+struct Reading {
+    prepared: PreparedHook,
+    detail: HookDetail,
+    has_command_line: bool,
+    /// For an approval, the level and reason of what runs, before any rise for what is not shown.
+    rating: Option<(ApprovalRiskLevel, String)>,
+}
+
 fn prepare_reading(
     raw_stdin: &[u8],
     agent: HookAgent,
@@ -1006,7 +1029,7 @@ fn prepare_reading(
     timeout_ms: u64,
     (redactor, classifier): (&Redactor, &RiskClassifier),
     read_command_line: bool,
-) -> Result<(PreparedHook, HookDetail, bool), HookPayloadError> {
+) -> Result<Reading, HookPayloadError> {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         return Err(HookPayloadError::StdinTooLarge {
             max_bytes: MAX_HOOK_STDIN_BYTES,
@@ -1050,7 +1073,6 @@ fn prepare_reading(
         .map(|cmd| cmd.format_redacted_display(redactor));
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
-    let mut input_has_marker = false;
     // A whole input is rated before redaction. It is dropped if redacting it as one text differs
     // from redacting its parts, or if redacting the shown text again would change it.
     if extracted.command.is_none()
@@ -1063,7 +1085,6 @@ fn prepare_reading(
         let joins = without_marker_kinds(&whole)
             == without_marker_kinds(&redact_json_parts(redactor, input))
             && redact_text(redactor, &shown) == shown;
-        input_has_marker = joins && holds_marker(&shown);
         if names_something_to_run(input) {
             extracted
                 .omissions
@@ -1129,7 +1150,12 @@ fn prepare_reading(
             event,
             notice,
         };
-        return Ok((prepared, detail, has_command_line));
+        return Ok(Reading {
+            prepared,
+            detail,
+            has_command_line,
+            rating: None,
+        });
     }
 
     let mut omissions = std::mem::take(&mut extracted.omissions);
@@ -1142,7 +1168,7 @@ fn prepare_reading(
         omissions.hide(name);
     }
     // A path shown with part of it redacted is not fully shown; the marker stands in the text.
-    omissions.risky |= extracted.target_path.as_deref().is_some_and(|path| {
+    omissions.hidden_command_text |= extracted.target_path.as_deref().is_some_and(|path| {
         redactor
             .redact_and_sanitize_with_count(path, true, usize::MAX)
             .1
@@ -1197,28 +1223,43 @@ fn prepare_reading(
         .any(|cmd| trim_drops_more_than_blanks(&cmd.unchanged_display().replace("\r\n", "\n")));
     if shown_text || trimmed_away {
         omissions.hidden_characters = true;
-        omissions.risky = true;
     }
-    // A patch is not a command line, though it arrives as one.
-    let tool_name = extracted.tool_name.as_deref();
-    let patch = tool_name == Some("apply_patch") && !extracted.command_line_promoted;
-    let command_has_marker = !patch
-        && extracted
-            .command
-            .iter()
-            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
-            .any(|cmd| shows_marker(cmd, redactor));
-    if command_has_marker
-        || input_has_marker
-            && tool_name.is_none_or(|tool| is_shell_tool(tool) || !is_known_tool(tool))
+    // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
+    let mut filtered = Vec::new();
+    for glob in omissions
+        .filters
+        .iter()
+        .flat_map(|filter| split_globs(filter))
     {
-        omissions.hidden_command_text = true;
-        omissions.risky = true;
+        match expand_braces(glob) {
+            Some(paths) if !glob.starts_with('!') => {
+                filtered.extend(paths.iter().map(|path| path.replace('*', "")));
+            }
+            Some(_) => {}
+            // Not written out, so the request is not fully checked. Its literal pieces still are.
+            None => {
+                omissions.not_checked = true;
+                filtered.extend(
+                    glob.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
+                        .filter(|piece| !piece.is_empty() && !piece.starts_with('!'))
+                        .map(|piece| piece.replace('*', "")),
+                );
+            }
+        }
     }
+    // Whether the command text is what runs. A patch is not a command line, though it arrives as
+    // one, and the text of a call with no command, path or input only describes it.
+    let patch =
+        extracted.tool_name.as_deref() == Some("apply_patch") && !extracted.command_line_promoted;
+    let command_runs = !patch
+        && (extracted.command.is_some()
+            || extracted.target_path.is_some()
+            || extracted.fallback_input.is_some());
     let texts = compose_texts(
         &mut omissions,
         escape_untrusted(&redacted_command, redactor),
         &escape_untrusted(&summary, redactor),
+        command_runs,
         redactor,
     );
     if texts.command != whole_text {
@@ -1234,29 +1275,6 @@ fn prepare_reading(
         .chain(extracted.command.as_ref())
         .map(|cmd| classify_extracted_command(cmd, classifier))
         .max_by_key(|assessment| assessment.level);
-    // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
-    let mut filtered = Vec::new();
-    for glob in omissions
-        .filters
-        .iter()
-        .flat_map(|filter| split_globs(filter))
-    {
-        match expand_braces(glob) {
-            Some(paths) if !glob.starts_with('!') => {
-                filtered.extend(paths.iter().map(|path| path.replace('*', "")));
-            }
-            Some(_) => {}
-            // Not written out, so the request is not fully checked. Its literal pieces still are.
-            None => {
-                omissions.risky = true;
-                filtered.extend(
-                    glob.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
-                        .filter(|piece| !piece.is_empty() && !piece.starts_with('!'))
-                        .map(|piece| piece.replace('*', "")),
-                );
-            }
-        }
-    }
     let path_assessment = filtered
         .iter()
         .chain(&omissions.shown_values)
@@ -1293,9 +1311,10 @@ fn prepare_reading(
             || extracted.command.is_some()
                 && (extracted.command_line_promoted
                     || extracted.tool_name.as_deref() != Some("apply_patch")));
-    if highest_level < RiskLevel::Elevated
-        && (omissions.risky || command_cut || !omissions.conflicting.is_empty())
-    {
+    let rating_reason =
+        redact_sanitize_and_bound_line(&raw_reason, redactor, MAX_PROTOCOL_TEXT_BYTES);
+    let rating = Some((map_risk_level(highest_level), rating_reason));
+    if highest_level < RiskLevel::Elevated && (omissions.raises_risk() || command_cut) {
         highest_level = RiskLevel::Elevated;
         "tool input is not fully or unambiguously shown".clone_into(&mut raw_reason);
     }
@@ -1319,7 +1338,12 @@ fn prepare_reading(
         event,
         request,
     };
-    Ok((prepared, detail, has_command_line))
+    Ok(Reading {
+        prepared,
+        detail,
+        has_command_line,
+        rating,
+    })
 }
 
 fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> ExtractedPayload {
@@ -1564,7 +1588,7 @@ impl<'a> CommandLines<'a> {
             return;
         };
         if self.rated == MAX_RATED_COMMAND_LINES {
-            omissions.risky = true;
+            omissions.not_checked = true;
             return;
         }
         self.rated += 1;
@@ -1944,7 +1968,9 @@ fn note_omissions(
 
     let mut folders: Vec<(&str, &Value)> = Vec::new();
     // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
-    let flat_fields = (command_from_root && has_command)
+    let flat_path =
+        call.target_path.is_some() && !INPUT_KEYS.iter().any(|key| root.contains_key(*key));
+    let flat_fields = (command_from_root && has_command || flat_path)
         .then_some(root)
         .into_iter()
         .flatten()
@@ -1992,6 +2018,11 @@ fn note_omissions(
             }
         }
         let effect = field_effect(call, has_command, key, value);
+        // For a tool that is not a known one, its descriptive text is an argument like any other.
+        omissions.summary_is_argument |= !has_command
+            && call.tool.is_none()
+            && TEXT_KEYS.contains(&key)
+            && value.as_str().map(str::trim) == call.summary;
         // What is announced instead of shown is still rated.
         if matches!(effect, FieldEffect::Announce | FieldEffect::Raise)
             && (!has_command || is_secret_key(key))
@@ -2026,8 +2057,6 @@ fn note_omissions(
             note_dir(key, value, omissions);
         }
     }
-    omissions.risky |= omissions.dirs.len() > 1;
-
     // Arguments can also talk the classifier down, so each command is rated without them too.
     if !tails.is_empty() {
         let alone = command
@@ -2925,9 +2954,14 @@ fn announcement(
         let after = ordered.partition_point(|name| is_command_line_key(name));
         names.insert(after, HIDDEN_CHARACTERS.to_owned());
     }
-    if omissions.hidden_command_text {
-        let after = ordered.partition_point(|name| is_command_line_key(name));
-        names.insert(after, HIDDEN_COMMAND_TEXT.to_owned());
+    for (set, text) in [
+        (omissions.not_checked, NOT_CHECKED),
+        (omissions.hidden_command_text, HIDDEN_COMMAND_TEXT),
+    ] {
+        if set {
+            let after = ordered.partition_point(|name| is_command_line_key(name));
+            names.insert(after, text.to_owned());
+        }
     }
     let more = names.len().saturating_sub(MAX_ANNOUNCED_NAMES);
     names.truncate(MAX_ANNOUNCED_NAMES);
@@ -2995,6 +3029,7 @@ fn compose_texts(
     omissions: &mut Omissions,
     mut command: String,
     summary: &str,
+    command_runs: bool,
     redactor: &Redactor,
 ) -> ApprovalTexts {
     for (key, dir) in std::mem::take(&mut omissions.dirs) {
@@ -3027,6 +3062,9 @@ fn compose_texts(
     for key in unshown {
         omissions.hide(key);
     }
+    // Read on the whole text to be shown, before any cut.
+    omissions.hidden_command_text |= command_runs && holds_marker(&command)
+        || omissions.summary_is_argument && holds_marker(summary);
 
     let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
     let mut line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
