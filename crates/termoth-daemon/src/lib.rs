@@ -21,6 +21,7 @@
 
 mod client;
 mod control_plane;
+mod cwd_probe;
 mod lock_file;
 mod pane_actor;
 mod scan_monitor;
@@ -522,13 +523,26 @@ pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
     command
 }
 
+/// Runs a daemon process until it is told to stop: what `termothd` and `termoth daemon` share.
+///
+/// Must be called from within a Tokio runtime. A daemon hosted inside another program uses
+/// [`DaemonServer`] directly and leaves that program's signals alone.
+pub async fn run_daemon_process(config: DaemonConfig) -> Result<(), DaemonError> {
+    // Before binding, so that a terminal closing during startup is already survived.
+    survive_hangup_when_detached();
+    let server = DaemonServer::bind(config).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(wait_for_termination_signal(shutdown_tx));
+    server.serve_until(shutdown_rx).await
+}
+
 /// Keeps the daemon alive through `SIGHUP` when no standard stream is a terminal.
 ///
 /// A terminal closing may signal every process still attached to it, including a background
 /// daemon. A daemon run by hand in a terminal keeps the default and stops. A handler is used
 /// rather than ignoring the signal, so that programs started by the daemon get the default back.
 /// Must be called from within a Tokio runtime. Does nothing outside Unix.
-pub fn survive_hangup_when_detached() {
+fn survive_hangup_when_detached() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -546,7 +560,7 @@ pub fn survive_hangup_when_detached() {
 }
 
 /// Waits for `Ctrl+C` (or `SIGTERM` on Unix) and signals graceful daemon shutdown on `shutdown_tx`.
-pub async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
+async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

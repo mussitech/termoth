@@ -10,8 +10,8 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, MAX_QUEUED_INPUT_BYTES,
-    StoreConfig, default_ipc_endpoint, init_tracing, wait_for_termination_signal,
+    DaemonClient, DaemonConfig, DaemonError, IpcEndpoint, MAX_QUEUED_INPUT_BYTES, StoreConfig,
+    default_ipc_endpoint, init_tracing, run_daemon_process,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
@@ -20,7 +20,6 @@ use termoth_protocol::{
     TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
-use tokio::sync::oneshot;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
 
@@ -357,10 +356,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {
     let config = DaemonConfig::new(endpoint, store)
         .with_default_mthop()
         .with_default_packs();
-    let server = DaemonServer::bind(config).await?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    tokio::spawn(wait_for_termination_signal(shutdown_tx));
-    server.serve_until(shutdown_rx).await
+    run_daemon_process(config).await
 }
 
 async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {

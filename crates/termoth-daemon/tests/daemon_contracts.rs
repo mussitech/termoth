@@ -521,6 +521,30 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
         "expected remote rejection for oversized cols spawn, got {bad_huge_spawn:?}"
     );
 
+    // A pane that cannot have the directory it asked for reports the one it started in.
+    let home = tmp.path().join("pane-home");
+    fs::create_dir_all(&home)?;
+    let mut request = interactive_shell_request(TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    request.cwd = Some(tmp.path().join("gone").to_string_lossy().into_owned());
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    request.env = vec![(home_var.to_owned(), home.to_string_lossy().into_owned())];
+    let fallback_pane = healthy.spawn_pane(request, None).await?;
+    let summaries = healthy.list_panes().await?;
+    let reported = summaries
+        .iter()
+        .find(|pane| pane.pane_id == fallback_pane)
+        .and_then(|pane| pane.cwd.as_deref());
+    assert!(
+        reported.is_some_and(|cwd| cwd.ends_with("pane-home")),
+        "expected the default directory, got {reported:?}"
+    );
+    healthy.close_pane(fallback_pane, true).await?;
+
     // (b1) Rogue client 1: sends oversized frame header (> MAX_FRAME_BYTES) — must be rejected
     //      and disconnected without allocating or crashing termothd.
     {
