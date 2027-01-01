@@ -81,7 +81,7 @@ use crate::chrome::daemon_restart::{
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
-use crate::chrome::find_bar::{FindState, render_find_bar};
+use crate::chrome::find_bar::{FindPlace, FindState, render_find_bar};
 use crate::chrome::footer::{
     DaemonConnectionState, FooterActions, FooterModel, FooterState, FooterTelemetry,
     format_footer_cwd, render_footer,
@@ -112,7 +112,8 @@ use crate::chrome::sidebar::{
     SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
 };
 use crate::chrome::split_view::{
-    PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
+    PaneHeaderInfo, PaneSpan, SplitPaneActions, SplitResizeCallback, SplitViewContext,
+    render_split_node,
 };
 use crate::chrome::steady_press::count_presses;
 use crate::chrome::terminal_font_rows::FontCommand;
@@ -9081,9 +9082,9 @@ impl Render for WorkspaceView {
         };
         let footer = render_footer(&theme, &footer_model, footer_state, &footer_actions);
 
-        // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
         let find_actions = find::find_bar_actions(&view);
 
+        // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
         let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
@@ -9321,6 +9322,7 @@ impl Render for WorkspaceView {
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
                                is_focused: bool,
+                               span: PaneSpan,
                                _window: &mut Window,
                                cx: &mut App|
              -> AnyElement {
@@ -9340,11 +9342,27 @@ impl Render for WorkspaceView {
                 if !(is_focused && self.find_bar.open) {
                     return canvas;
                 }
+                let (chosen, height) = panes.get(&pane_id).map_or((None, px(0.0)), |entry| {
+                    entry.canvas.read(cx).chosen_match_area()
+                });
+                let place = FindPlace {
+                    left: span.left,
+                    width: span.width,
+                    height: height.as_f32(),
+                    at_bottom: span.at_bottom,
+                    chosen,
+                    over_neighbours: !self.has_overlay(),
+                };
                 div()
                     .relative()
                     .size_full()
                     .child(canvas)
-                    .child(render_find_bar(&pane_theme, &self.find_bar, &find_actions))
+                    .child(render_find_bar(
+                        &pane_theme,
+                        &self.find_bar,
+                        &find_actions,
+                        &place,
+                    ))
                     .into_any_element()
             };
 
@@ -9387,8 +9405,25 @@ impl Render for WorkspaceView {
             && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
             && self.workspace.active_pane().is_none()
         {
-            workspace_area =
-                workspace_area.child(render_find_bar(&theme, &self.find_bar, &find_actions));
+            let sidebar = if self.sidebar_open {
+                f32::from(theme.geometry.sidebar_width)
+            } else {
+                0.0
+            };
+            let place = FindPlace {
+                left: 0.0,
+                width: (window_width - sidebar).max(0.0),
+                height: 0.0,
+                at_bottom: false,
+                chosen: None,
+                over_neighbours: false,
+            };
+            workspace_area = workspace_area.child(render_find_bar(
+                &theme,
+                &self.find_bar,
+                &find_actions,
+                &place,
+            ))
         }
 
         // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,

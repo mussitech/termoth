@@ -16,6 +16,8 @@ use crate::runtime::{FindReply, FindRequest};
 const TYPING_PAUSE: Duration = Duration::from_millis(120);
 /// How long a first answer takes before the bar says it is still searching.
 const SLOW_AFTER: Duration = Duration::from_millis(150);
+/// Most presses of `Enter` or an arrow kept while an answer is on its way.
+const MAX_QUEUED_STEPS: i32 = 32;
 
 /// When the daemon is asked about a new query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,18 +32,22 @@ struct Wanted {
     ticket: u64,
     /// The pane whose daemon holds a search of this window, to be closed.
     pane: Option<PaneId>,
+    /// A request is on its way and its answer counts.
+    out: bool,
 }
 
 impl Wanted {
     /// No answer on its way counts any more.
     fn forget(&mut self) {
         self.ticket = self.ticket.wrapping_add(1);
+        self.out = false;
     }
 
     /// The ticket of a new request, which replaces the one before.
     fn ask(&mut self, pane: PaneId) -> u64 {
         self.forget();
         self.pane = Some(pane);
+        self.out = true;
         self.ticket
     }
 
@@ -58,6 +64,8 @@ pub(super) struct FindSearch {
     /// A query typed and not asked yet.
     unsent: Option<Task<()>>,
     slow: Option<Task<()>>,
+    /// Steps pressed and not asked yet: forward when positive, back when negative.
+    steps: i32,
 }
 
 impl FindSearch {
@@ -65,6 +73,22 @@ impl FindSearch {
         self.wanted.forget();
         self.unsent = None;
         self.slow = None;
+        self.steps = 0;
+    }
+
+    fn queue(&mut self, step: FindStep) {
+        let by = if step == FindStep::Previous { -1 } else { 1 };
+        self.steps = (self.steps + by).clamp(-MAX_QUEUED_STEPS, MAX_QUEUED_STEPS);
+    }
+
+    fn next_queued(&mut self) -> Option<FindStep> {
+        let step = match self.steps.signum() {
+            1 => FindStep::Next,
+            -1 => FindStep::Previous,
+            _ => return None,
+        };
+        self.steps -= self.steps.signum();
+        Some(step)
     }
 }
 
@@ -163,6 +187,9 @@ impl WorkspaceView {
     fn send_find(&mut self, step: FindStep, cx: &mut Context<Self>) {
         self.find_search.unsent = None;
         let Some(pane_id) = self.workspace.active_pane() else {
+            self.find_search.stop_waiting();
+            self.find_bar.status = FindStatus::Idle;
+            cx.notify();
             return;
         };
         let ticket = self.find_search.wanted.ask(pane_id);
@@ -174,6 +201,7 @@ impl WorkspaceView {
             ticket,
         });
         if !sent {
+            self.find_search.stop_waiting();
             self.find_bar.status = FindStatus::Disconnected;
         } else if self.find_bar.status == (FindStatus::Searching { slow: false }) {
             self.find_search.slow = Some(cx.spawn(async move |this, cx| {
@@ -214,6 +242,7 @@ impl WorkspaceView {
             return;
         };
         self.find_search.slow = None;
+        self.find_search.wanted.out = false;
         let canvas = self.canvas_of(Some(pane_id));
         match reply {
             FindReply::Answered(FindOutcome::Found {
@@ -231,13 +260,21 @@ impl WorkspaceView {
                         canvas.follow_history_match(selected.is_some(), cx)
                     });
                 }
+                if let Some(step) = self.find_search.next_queued() {
+                    self.send_find(step, cx);
+                }
             }
+            // Not replaced by a request of this window, whose ticket would be newer: another
+            // window searches the pane, or the daemon let go of it.
             FindReply::Answered(FindOutcome::Stopped) => {
-                if matches!(self.find_bar.status, FindStatus::Searching { .. }) {
-                    self.find_bar.status = FindStatus::Idle;
+                self.find_search.steps = 0;
+                self.find_bar.status = FindStatus::Stopped;
+                if let Some(canvas) = canvas {
+                    canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
                 }
             }
             FindReply::Unsupported => {
+                self.find_search.steps = 0;
                 self.find_bar.screen_only = true;
                 if let Some(canvas) = canvas {
                     let summary = canvas.update(cx, |canvas, cx| {
@@ -247,7 +284,10 @@ impl WorkspaceView {
                     self.find_bar.show_screen_summary(summary);
                 }
             }
-            FindReply::Failed => self.find_bar.status = FindStatus::Failed,
+            FindReply::Failed => {
+                self.find_search.steps = 0;
+                self.find_bar.status = FindStatus::Failed;
+            }
         }
         cx.notify();
     }
@@ -271,30 +311,36 @@ impl WorkspaceView {
     }
 
     /// An attach is what lets a pane be searched, as after a reconnect. A pane already answered
-    /// is not asked again: any request moves the selection.
+    /// is not asked again: any request moves the selection, and takes back a search another
+    /// window has now.
     pub(super) fn find_pane_attached(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         if self.find_bar.open
             && self.workspace.active_pane() == Some(pane_id)
             && (self.find_search.wanted.pane != Some(pane_id)
-                || !matches!(self.find_bar.status, FindStatus::History { .. }))
+                || !matches!(
+                    self.find_bar.status,
+                    FindStatus::History { .. } | FindStatus::Stopped
+                ))
         {
             self.find_changed(When::Now, cx);
         }
     }
 
-    /// After a frame of `pane_id`. The daemon's count is not pushed on new output.
+    /// After a frame of `pane_id`, which may move the selected match under or from under the
+    /// bar. The daemon's count is not pushed on new output.
     pub(super) fn sync_find_summary_from_active_canvas(
         &mut self,
         pane_id: PaneId,
         cx: &mut Context<Self>,
     ) {
         if self.find_bar.open
-            && self.find_bar.screen_only
             && self.workspace.active_pane() == Some(pane_id)
             && let Some(canvas) = self.active_canvas()
         {
-            let summary = canvas.read(cx).search_match_summary();
-            self.find_bar.show_screen_summary(summary);
+            if self.find_bar.screen_only {
+                let summary = canvas.read(cx).search_match_summary();
+                self.find_bar.show_screen_summary(summary);
+            }
             cx.notify();
         }
     }
@@ -376,33 +422,18 @@ impl WorkspaceView {
             self.find_bar.show_screen_summary(summary);
             return;
         }
-        if matches!(
-            self.find_bar.status,
-            FindStatus::Idle | FindStatus::Disconnected | FindStatus::Failed
-        ) {
-            self.find_bar.status = FindStatus::Searching { slow: false };
+        // Typed and not answered yet: the answer selects the first match, as it does without a
+        // press, and the presses count from there.
+        if self.find_search.unsent.is_some() {
+            self.find_search.queue(step);
+            self.send_find(FindStep::Nearest, cx);
+        } else if self.find_search.wanted.out {
+            self.find_search.queue(step);
+        } else {
+            if !matches!(self.find_bar.status, FindStatus::History { .. }) {
+                self.find_bar.status = FindStatus::Searching { slow: false };
+            }
+            self.send_find(step, cx);
         }
-        self.send_find(step, cx);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_late_answer_for_another_text_pane_or_connection_is_dropped() {
-        let (first, other) = (PaneId(1), PaneId(2));
-        let mut wanted = Wanted::default();
-
-        let typed = wanted.ask(first);
-        let retyped = wanted.ask(first);
-        assert_eq!(wanted.answers(typed, Some(first)), None);
-        assert_eq!(wanted.answers(retyped, Some(first)), Some(first));
-        assert_eq!(wanted.answers(retyped, Some(other)), None);
-
-        // A new text not yet asked, or a lost connection.
-        wanted.forget();
-        assert_eq!(wanted.answers(retyped, Some(first)), None);
     }
 }

@@ -2,8 +2,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
+    Animation, AnimationExt, AnyElement, Bounds, Div, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, deferred, div,
+    ease_out_quint, px,
 };
 use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
@@ -13,7 +14,27 @@ use crate::chrome::{
 };
 
 /// Wide enough for `10,000 of 10,000+`.
-const COUNTER_WIDTH: f32 = 120.0;
+const COUNTER_WIDTH: f32 = 124.0;
+/// Wide enough for `9.9k/10k+`.
+const SHORT_COUNTER_WIDTH: f32 = 72.0;
+const FIELD_MIN_WIDTH: f32 = 80.0;
+const FIELD_MAX_WIDTH: f32 = 184.0;
+const CASE_WIDTH: f32 = 26.0;
+const BUTTON_WIDTH: f32 = 24.0;
+const GAP: f32 = 4.0;
+const PADDING: f32 = 5.0;
+const BORDER: f32 = 1.0;
+const FIELD_HEIGHT: f32 = 26.0;
+/// Gap between the bar and the top or bottom of its pane.
+const EDGE: f32 = 10.0;
+
+/// One line: the field, the counter, `Aa`, two arrows and close, with five gaps.
+const fn line_width(field: f32, counter: f32) -> f32 {
+    field + counter + CASE_WIDTH + 3.0 * BUTTON_WIDTH + 5.0 * GAP + 2.0 * (PADDING + BORDER)
+}
+/// The second of two lines: the counter, `Aa` and the arrows, with three gaps.
+const STACKED_MIN_WIDTH: f32 =
+    SHORT_COUNTER_WIDTH + CASE_WIDTH + 2.0 * BUTTON_WIDTH + 3.0 * GAP + 2.0 * (PADDING + BORDER);
 
 /// Maximum number of characters allowed in the terminal find query input.
 pub const MAX_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
@@ -41,6 +62,8 @@ pub enum FindStatus {
     },
     Disconnected,
     Failed,
+    /// Not answered: another window searches the pane now, or the daemon let go of the search.
+    Stopped,
 }
 
 /// Interactive state for the floating terminal find bar.
@@ -126,32 +149,50 @@ impl FindState {
         };
     }
 
-    /// The text of the counter.
+    /// The text of the counter, `short` in a narrow pane.
     #[must_use]
-    pub fn counter_label(&self) -> SharedString {
+    pub fn counter_label(&self, short: bool) -> SharedString {
+        let pick = |long: &'static str, brief: &'static str| {
+            SharedString::from(if short { brief } else { long })
+        };
         match self.status {
             FindStatus::Idle | FindStatus::Searching { slow: false } => SharedString::default(),
             FindStatus::Searching { slow: true } => "…".into(),
-            FindStatus::History { total: 0, .. } => "No results".into(),
-            FindStatus::History { index, total, more } => format!(
-                "{} of {}{}",
-                grouped(index),
-                grouped(total),
-                if more { "+" } else { "" }
-            )
-            .into(),
-            FindStatus::Screen { total: 0, .. } => "None on screen".into(),
-            FindStatus::Screen { index, total } => format!("{index}/{total} on screen").into(),
-            FindStatus::Disconnected => "Disconnected".into(),
-            FindStatus::Failed => "Search failed".into(),
+            // Output kept part of the history from being read: the next step reads on.
+            FindStatus::History {
+                total: 0,
+                more: true,
+                ..
+            } => "None yet".into(),
+            FindStatus::History { total: 0, .. } => pick("No results", "None"),
+            FindStatus::History { index, total, more } => {
+                let more = if more { "+" } else { "" };
+                if short {
+                    format!("{}/{}{more}", compact(index), compact(total)).into()
+                } else {
+                    format!("{} of {}{more}", grouped(index), grouped(total)).into()
+                }
+            }
+            FindStatus::Screen { total: 0, .. } => pick("None on screen", "None"),
+            FindStatus::Screen { index, total } => {
+                let count = |n| compact(u32::try_from(n).unwrap_or(u32::MAX));
+                let place = if short { "" } else { " on screen" };
+                format!("{}/{}{place}", count(index), count(total)).into()
+            }
+            FindStatus::Disconnected => pick("Disconnected", "Offline"),
+            FindStatus::Failed => pick("Search failed", "Failed"),
+            FindStatus::Stopped => pick("Search stopped", "Stopped"),
         }
     }
 
     fn found_nothing(&self) -> bool {
         matches!(
             self.status,
-            FindStatus::History { total: 0, .. }
-                | FindStatus::Screen { total: 0, .. }
+            FindStatus::History {
+                total: 0,
+                more: false,
+                ..
+            } | FindStatus::Screen { total: 0, .. }
                 | FindStatus::Failed
         )
     }
@@ -168,6 +209,93 @@ fn grouped(count: u32) -> String {
         out.push(digit);
     }
     out
+}
+
+/// `1234` as `1.2k` and `12345` as `12k`.
+fn compact(count: u32) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..10_000 => format!("{}.{}k", count / 1_000, count % 1_000 / 100),
+        _ => format!("{}k", count / 1_000),
+    }
+}
+
+/// Where the bar's pane is, and what the bar must leave in sight.
+#[derive(Debug, Clone, Copy)]
+pub struct FindPlace {
+    /// From the left of the workspace.
+    pub left: f32,
+    pub width: f32,
+    pub height: f32,
+    /// The pane reaches the bottom of the workspace.
+    pub at_bottom: bool,
+    /// The selected match, from the pane's corner.
+    pub chosen: Option<Bounds<Pixels>>,
+    /// Draw over the neighbouring panes; not while a menu or modal is open, which stays on top.
+    pub over_neighbours: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    /// One line.
+    Full,
+    /// One line, with the short counter.
+    Short,
+    /// The field and close over the rest.
+    Stacked,
+}
+
+/// The bar's rectangle, from the pane's corner.
+#[derive(Debug, Clone, Copy)]
+struct Fit {
+    shape: Shape,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+fn fit(place: &FindPlace) -> Fit {
+    let pane = place.width;
+    let (shape, right, width) = if pane >= line_width(FIELD_MIN_WIDTH, COUNTER_WIDTH) + 26.0 {
+        let max = line_width(FIELD_MAX_WIDTH, COUNTER_WIDTH);
+        (Shape::Full, 18.0, (pane - 26.0).min(max))
+    } else if pane >= line_width(FIELD_MIN_WIDTH, SHORT_COUNTER_WIDTH) + 8.0 {
+        let max = line_width(FIELD_MAX_WIDTH, SHORT_COUNTER_WIDTH);
+        (Shape::Short, 4.0, (pane - 8.0).min(max))
+    } else {
+        (Shape::Stacked, 4.0, (pane - 8.0).max(STACKED_MIN_WIDTH))
+    };
+    let mut height = FIELD_HEIGHT + 2.0 * (PADDING + BORDER);
+    if shape == Shape::Stacked {
+        height += GAP + BUTTON_WIDTH;
+    }
+    // A pane narrower than the bar: it goes over the neighbour, never out of the workspace.
+    let x = (pane - right - width).max(-place.left);
+    let mut y = EDGE;
+    if let Some(hit) = place.chosen {
+        let (hit_left, hit_top) = (hit.origin.x.as_f32(), hit.origin.y.as_f32());
+        let hit_right = hit_left + hit.size.width.as_f32();
+        let hit_bottom = hit_top + hit.size.height.as_f32();
+        if hit_left < x + width && hit_right > x && hit_top < y + height && hit_bottom > y {
+            let low = place.height - EDGE - height;
+            y = if low >= hit_bottom {
+                low
+            } else if place.at_bottom {
+                // A pane too short for both: outside it, on the side that is in the window.
+                hit_top - height - GAP
+            } else {
+                hit_bottom + GAP
+            };
+        }
+    }
+    Fit {
+        shape,
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// Callbacks wired from the floating find bar into `WorkspaceView`.
@@ -194,7 +322,7 @@ pub(crate) fn render_query_box(
 ) -> Div {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let field = div()
-        .h(px(26.0))
+        .h(px(FIELD_HEIGHT))
         .px(px(8.0))
         .flex()
         .flex_row()
@@ -214,13 +342,14 @@ pub(crate) fn render_query_box(
     if query.is_empty() {
         return field.text_color(theme.colors.apagado).child(placeholder);
     }
-    let field = field.text_color(theme.colors.papel).child(
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .truncate()
-            .child(SharedString::from(query.to_owned())),
-    );
+    let mut text = div().flex_1().min_w(px(0.0)).truncate();
+    // While typing, a long text keeps its end in sight.
+    if focused {
+        text = text.text_ellipsis_start();
+    }
+    let field = field
+        .text_color(theme.colors.papel)
+        .child(text.child(SharedString::from(query.to_owned())));
     if !focused {
         return field;
     }
@@ -234,14 +363,16 @@ pub(crate) fn render_query_box(
 }
 
 /// Renders the strictly **100% opaque** (`#26282a` + top-rim specular + `chrome_shadows()`,
-/// ZERO backdrop blur) floating top-right terminal search bar.
+/// ZERO backdrop blur) floating terminal search bar, at the top right of its pane.
 #[must_use]
 pub fn render_find_bar(
     theme: &TermothTheme,
     state: &FindState,
     actions: &FindBarActions,
+    place: &FindPlace,
 ) -> AnyElement {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let at = fit(place);
 
     let on_focus = Rc::clone(&actions.on_focus);
     let on_case = Rc::clone(&actions.on_toggle_case);
@@ -258,13 +389,13 @@ pub fn render_find_bar(
         "Find in terminal…"
     };
     let query_box = render_query_box(theme, &state.query, placeholder, true)
-        .w(px(184.0))
+        .flex_1()
         .min_w(px(0.0));
 
     let mut case_btn = div()
         .id("find-bar-toggle-case")
-        .w(px(26.0))
-        .h(px(24.0))
+        .w(px(CASE_WIDTH))
+        .h(px(BUTTON_WIDTH))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -292,8 +423,8 @@ pub fn render_find_bar(
     let icon_btn = |id: &'static str, symbol: &'static str, handler: UiAction| {
         div()
             .id(id)
-            .w(px(24.0))
-            .h(px(24.0))
+            .w(px(BUTTON_WIDTH))
+            .h(px(BUTTON_WIDTH))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -312,7 +443,6 @@ pub fn render_find_bar(
 
     // One width for every text of the counter, so that nothing moves as it changes.
     let counter = div()
-        .w(px(COUNTER_WIDTH))
         .flex_shrink_0()
         .overflow_hidden()
         .flex()
@@ -326,32 +456,57 @@ pub fn render_find_bar(
         } else {
             theme.colors.apagado
         })
-        .child(state.counter_label());
+        .child(state.counter_label(at.shape != Shape::Full));
+    let counter = match at.shape {
+        Shape::Full => counter.w(px(COUNTER_WIDTH)),
+        Shape::Short => counter.w(px(SHORT_COUNTER_WIDTH)),
+        Shape::Stacked => counter.flex_1(),
+    };
+
+    let line = || div().flex().flex_row().items_center().gap(px(GAP));
+    let prev = icon_btn("find-bar-prev", "↑", on_prev);
+    let next = icon_btn("find-bar-next", "↓", on_next);
+    let close = icon_btn("find-bar-close", "×", on_close);
+    let lines = if at.shape == Shape::Stacked {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .child(line().child(query_box).child(close))
+            .child(
+                line()
+                    .child(counter)
+                    .child(case_btn)
+                    .child(prev)
+                    .child(next),
+            )
+    } else {
+        line()
+            .child(query_box)
+            .child(counter)
+            .child(case_btn)
+            .child(prev)
+            .child(next)
+            .child(close)
+    };
 
     let bar = div()
         .id("termoth-find-bar")
-        .min_w(px(0.0))
-        .h(px(38.0))
-        .px(px(5.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
+        .w_full()
+        .h(px(at.height))
+        .p(px(PADDING))
         .bg(theme.colors.grafite)
         .border_1()
         .border_color(overlay_hairline(theme))
         .rounded(px(10.0))
         .shadow(theme.overlay_shadows())
+        // The pane under it, or a neighbour, takes no pointer through the bar.
+        .occlude()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_focus(window, cx);
         })
-        .child(query_box)
-        .child(counter)
-        .child(case_btn)
-        .child(icon_btn("find-bar-prev", "↑", on_prev))
-        .child(icon_btn("find-bar-next", "↓", on_next))
-        .child(icon_btn("find-bar-close", "×", on_close));
+        .child(lines);
 
     let bar = if theme.source.reduced_motion {
         bar.into_any_element()
@@ -370,16 +525,17 @@ pub fn render_find_bar(
         )
         .into_any_element()
     };
-    // Held between both edges of its pane: in a narrow one only the query gives way.
-    div()
+    let placed = div()
         .absolute()
-        .top(px(10.0))
-        .left(px(8.0))
-        .right(px(18.0))
-        .flex()
-        .justify_end()
-        .child(bar)
-        .into_any_element()
+        .top(px(at.y))
+        .left(px(at.x))
+        .w(px(at.width))
+        .child(bar);
+    if place.over_neighbours {
+        deferred(placed).into_any_element()
+    } else {
+        placed.into_any_element()
+    }
 }
 
 #[cfg(test)]
