@@ -1,4 +1,4 @@
-//! The corner card that says a question between agents is waiting. It only goes there or away:
+//! The corner card that says a question between agents needs the person. It only goes there or away:
 //! its text is an agent's, so nothing here answers or approves.
 
 use std::rc::Rc;
@@ -22,6 +22,8 @@ pub const MTHOP_NOTICE_GAP_PX: f32 = 8.0;
 pub struct MthopNoticeModel {
     pub heading: SharedString,
     pub words: SharedString,
+    /// Why the person is needed.
+    pub why: SharedString,
     /// Of the card's top edge in the window.
     pub top: f32,
     pub width: f32,
@@ -119,9 +121,22 @@ pub fn render_mthop_notice(
         .child(
             div()
                 .flex()
-                .justify_end()
-                .text_color(theme.colors.asa)
-                .child(button(theme, "mthop-notice-open", "Go and see", on_open)),
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(theme.colors.texto)
+                        .child(model.why),
+                )
+                .child(div().text_color(theme.colors.asa).child(button(
+                    theme,
+                    "mthop-notice-open",
+                    "Go and see",
+                    on_open,
+                ))),
         );
     if theme.source.reduced_motion {
         return card.into_any_element();

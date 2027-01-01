@@ -108,14 +108,15 @@ Groups, never mixed: **Approvals**, then **Decisions**, then **Between agents**.
 
 ### Question notice
 
-A card in a corner says that a question between agents is waiting, without opening a list.
+A card in a corner says that a question between agents needs the person, without opening a list. Agents ask each other many questions and answer them alone, so a new one raises nothing.
 
-- **When:** a question that asks for a reply is first listed, and it was sent after the first list of this connection arrived; or a question that was already there then, not overdue, passes its reply deadline. Each question raises at most one. Nothing is raised for what was there when the app opened or reconnected, for messages that need no reply, or while Pending Asks is open.
-- **Card:** opaque `grafite`, `1px` border, overlay radius and shadow, no blur, `320 × 96px`, `8px` from the side. `X asks Y` (`· overdue` past the deadline), then the first line of the question, cleaned and redacted as in Pending Asks. Questions that arrive while it is up join it: `3 questions between agents`, then `X asks Y, and 2 more`.
+- **When:** a question that asks for a reply needs the person when the session asked cannot answer it, or when it is past its reply deadline with no answer. The session asked cannot answer when the peer list has it as closed or as limited, or when its terminal is one of this window, holds no other session and is waiting for the person (`Needs you` or `Needs approval`). A question whose receiver can answer raises nothing then, and its card later if that changes. When the receiver is not in the peer list, shares its name with another, or no peer list newer than the question has arrived, only the deadline counts; a session outside this window is never read as waiting.
+- **Once:** each question raises at most one card. Nothing is raised for a question that was already past its deadline, or whose receiver already could not answer, when the app opened or reconnected, for messages that need no reply, or while Pending Asks is open.
+- **Card:** opaque `grafite`, `1px` border, overlay radius and shadow, no blur, `320 × 96px`, `8px` from the side. `X asks Y`, then the first line of the question, cleaned and redacted as in Pending Asks, then why at the left of the action: `closed`, `limit reached`, `waiting for you` or `no answer for 20 min` (then `h`, then days). Questions that arrive while it is up join it: `3 questions between agents`, then `X asks Y, and 2 more`, with why for the one named. The reason follows the receiver while the card is up.
 - **Action:** `Go and see` goes to the pane of the session asked when it is one of this window, else, and for several, to the row in Pending Asks. There is no approve or answer button.
-- **Leaving:** its `×`, its action, opening Pending Asks, the question being answered or closed, or `10s` in a window in front (the time does not run while the window is behind).
+- **Leaving:** its `×`, its action, opening Pending Asks, the question being answered or closed, the receiver being able to answer again before the deadline, or `10s` where it can be seen (the time does not run while the window is behind or an overlay is open, and starts over after).
 - **Place:** top right under the header (under the Agent View header there); bottom right above the footer when the top would cover the terminal's cursor line or the find bar. It is drawn over the content and moves nothing, takes no keys and no keyboard focus, and every overlay covers it. A `180ms` fade in, none with Reduced Motion.
-- The card is in the app's own window only: no system notification and no sound. It can be up to `15s` late, the rate at which the list is read.
+- The card is in the app's own window only: no system notification and no sound. It follows the lists the app already reads, so it can be about `25s` late, and `75s` while the window is not on screen.
 
 ### What is read before deciding
 

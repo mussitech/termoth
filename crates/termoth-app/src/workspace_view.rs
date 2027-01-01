@@ -823,7 +823,7 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
-            this.arm_mthop_notice(window, cx);
+            this.time_mthop_notice(window, cx);
             cx.notify();
         });
 
@@ -4699,6 +4699,7 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
+                self.mthop_notice.questions.peers_read(unix_now_ms());
                 self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
                 self.expire_peer_notice(cx);
@@ -9800,6 +9801,8 @@ impl Render for WorkspaceView {
             .child(middle_row)
             .child(footer);
 
+        // An overlay opening or closing draws again, which stops or starts the card's time.
+        self.time_mthop_notice(window, cx);
         // Before the overlays, so that each of them covers it.
         root = root.children(self.render_mthop_notice(&theme, window, view.clone(), cx));
 

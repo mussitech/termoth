@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{AnyElement, Context, SharedString, Task, WeakEntity, Window};
-use termoth_protocol::{ApprovalRiskLevel, MthopPeerLocation, PaneId, PendingAskSummary};
+use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
 use super::{JumpTrigger, WorkspaceView, unix_now_ms};
@@ -15,9 +15,9 @@ use crate::chrome::mthop_notice::{
 };
 use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
-use crate::mthop_notice::QuestionNotices;
+use crate::mthop_notice::{Asked, QuestionNotices, Why};
 
-/// How long the card stays in a window in front.
+/// How long the card stays where it can be seen.
 const LINGER: Duration = Duration::from_secs(10);
 /// Keeps the card under the Agent View's own header buttons.
 const AGENT_VIEW_HEADER_PX: f32 = 48.0;
@@ -34,10 +34,11 @@ impl WorkspaceView {
     /// Takes in the pending list just applied.
     pub(super) fn observe_mthop_questions(&mut self, window: &Window, cx: &mut Context<Self>) {
         let appears = self.mthop_notice.questions.is_empty();
-        let joined = self
-            .mthop_notice
-            .questions
-            .observe(&self.control_plane.pending_asks, unix_now_ms());
+        let mut questions = std::mem::take(&mut self.mthop_notice.questions);
+        let joined = questions.observe(&self.control_plane.pending_asks, unix_now_ms(), |ask| {
+            self.asked_state(ask)
+        });
+        self.mthop_notice.questions = questions;
         if self.control_plane.asks_hub.open {
             // The list shows it.
             self.mthop_notice.questions.dismiss();
@@ -47,28 +48,34 @@ impl WorkspaceView {
             if appears {
                 self.mthop_notice.serial = self.mthop_notice.serial.wrapping_add(1);
             }
-            self.arm_mthop_notice(window, cx);
+            // A question that joins starts the card's time over.
+            self.mthop_notice.expiry = None;
+            self.time_mthop_notice(window, cx);
         }
         cx.notify();
     }
 
-    /// Starts the card's time over. It does not run while the window is behind, where nobody
-    /// would see the card go.
-    pub(super) fn arm_mthop_notice(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let counts = window.is_window_active() && !self.mthop_notice.questions.is_empty();
-        self.mthop_notice.expiry = counts.then(|| {
-            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+    /// Runs the card's time only while it can be seen, from the start each time: not while the
+    /// window is behind, nor while an overlay covers the card.
+    pub(super) fn time_mthop_notice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let seen = window.is_window_active()
+            && !self.has_overlay()
+            && !self.mthop_notice.questions.is_empty();
+        if !seen {
+            self.mthop_notice.expiry = None;
+        } else if self.mthop_notice.expiry.is_none() {
+            self.mthop_notice.expiry = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 cx.background_executor().timer(LINGER).await;
                 let _ = this.update(cx, |view, cx| {
                     view.mthop_notice.questions.dismiss();
                     cx.notify();
                 });
-            })
-        });
+            }));
+        }
     }
 
-    /// The pane of this window that the session asked runs in.
-    fn asked_pane(&self, ask: &PendingAskSummary) -> Option<PaneId> {
+    /// Where the session asked is in the peer list.
+    fn asked_peer(&self, ask: &PendingAskSummary) -> Option<usize> {
         let peers = &self.control_plane.mthop_peers;
         let (_, asked) = agent_question_parties(ask, peers)?;
         let mut named = peers
@@ -77,14 +84,45 @@ impl WorkspaceView {
             .filter(|(_, peer)| peer.name == asked);
         let (index, _) = named.next()?;
         // Two names that read the same could be either.
-        if named.next().is_some() {
-            return None;
-        }
+        named.next().is_none().then_some(index)
+    }
+
+    /// The pane of this window that the session asked runs in.
+    fn asked_pane(&self, ask: &PendingAskSummary) -> Option<PaneId> {
+        let index = self.asked_peer(ask)?;
         match self.control_plane.mthop_places.get(index)?.location {
             MthopPeerLocation::InPane(pane_id) if self.workspace.contains_pane(pane_id) => {
                 Some(pane_id)
             }
             _ => None,
+        }
+    }
+
+    /// Whether the session asked can answer, as far as this window knows.
+    fn asked_state(&self, ask: &PendingAskSummary) -> Asked {
+        let Some(peer) = self
+            .asked_peer(ask)
+            .and_then(|index| self.control_plane.mthop_peers.get(index))
+        else {
+            return Asked::Unknown;
+        };
+        match peer.status {
+            MthopPeerStatus::Offline => Asked::Cannot(Why::Closed),
+            MthopPeerStatus::Limited => Asked::Cannot(Why::LimitReached),
+            MthopPeerStatus::Online | MthopPeerStatus::Listening => {
+                // A terminal with two sessions does not say which of them waits.
+                let waits = self.asked_pane(ask).is_some_and(|pane_id| {
+                    let here = MthopPeerLocation::InPane(pane_id);
+                    let places = &self.control_plane.mthop_places;
+                    places.iter().filter(|place| place.location == here).count() == 1
+                        && self.pane_waiting(pane_id).is_some()
+                });
+                if waits {
+                    Asked::Cannot(Why::WaitingForYou)
+                } else {
+                    Asked::CanAnswer
+                }
+            }
         }
     }
 
@@ -94,7 +132,7 @@ impl WorkspaceView {
             .mthop_notice
             .questions
             .shown(&self.control_plane.pending_asks);
-        let Some(first) = shown.first() else {
+        let Some(&(first, _)) = shown.first() else {
             return;
         };
         let ask_id = first.ask_id.clone();
@@ -125,17 +163,12 @@ impl WorkspaceView {
             .mthop_notice
             .questions
             .shown(&self.control_plane.pending_asks);
-        let first = shown.first()?;
+        let &(first, why) = shown.first()?;
         let (asker, _) = agent_question_parties(first, &self.control_plane.mthop_peers)?;
         let text = self.question_texts.get(&first.ask_id)?;
         let who = format!("{} asks {}", self.sanitize(asker), text.asked);
         let (heading, words) = if shown.len() == 1 {
-            let late = if first.risk_level == ApprovalRiskLevel::Normal {
-                ""
-            } else {
-                " \u{b7} overdue"
-            };
-            (format!("{who}{late}"), text.first_line.clone())
+            (who, text.first_line.clone())
         } else {
             (
                 format!("{} questions between agents", shown.len()),
@@ -192,6 +225,7 @@ impl WorkspaceView {
             MthopNoticeModel {
                 heading: heading.into(),
                 words,
+                why: why.words(unix_now_ms(), first.created_at_ms).into(),
                 top,
                 width,
                 serial: self.mthop_notice.serial,
