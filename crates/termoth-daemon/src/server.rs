@@ -1251,6 +1251,11 @@ async fn dispatch_client_message(
             let sessions = state.mthop_resumer.resumable().await;
             DispatchOutcome::Reply(DaemonMessage::MthopResumableSessions { sessions })
         }
+        ClientMessage::ListMthopSessionAccounts => {
+            let mut sessions = state.mthop_resumer.accounts().await;
+            sessions.retain(|session| state.mthop_quota.can_name(&session.account));
+            DispatchOutcome::Reply(DaemonMessage::MthopSessionAccounts { sessions })
+        }
         ClientMessage::GetExactCommand {
             approval_id,
             expected_payload_sha256,

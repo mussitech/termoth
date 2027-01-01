@@ -11,8 +11,8 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 
 use termoth_adapters::MthopResumeRow;
 use termoth_protocol::{
-    MthopResumable, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
-    SpawnPaneRequest, TerminalSize,
+    MthopResumable, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    MthopSessionAccount, PaneId, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{ShellInfo, ShellKind, default_shell};
 
@@ -151,6 +151,24 @@ impl MthopResumer {
             .map(|row| MthopResumable {
                 key: row.session.key,
                 blocked: blocked(row),
+            })
+            .collect()
+    }
+
+    /// The account of each closed session, as the bus has it: the caller decides which names
+    /// may be told.
+    pub(crate) async fn accounts(&self) -> Vec<MthopSessionAccount> {
+        if cfg!(windows) {
+            return Vec::new();
+        }
+        self.rows()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| !row.session.open)
+            .map(|row| MthopSessionAccount {
+                key: row.session.key,
+                account: row.account,
             })
             .collect()
     }
@@ -421,14 +439,14 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE sessions (name TEXT PRIMARY KEY, pid INTEGER NOT NULL, \
              listener_pid INTEGER, agent TEXT, used_at INTEGER NOT NULL, limit_text TEXT, \
-             cwd TEXT, conversation TEXT); \
+             cwd TEXT, conversation TEXT, account TEXT NOT NULL); \
              CREATE TABLE messages (recipient TEXT NOT NULL, delivered_at INTEGER); \
              PRAGMA user_version = 5;",
         )?;
         for name in ["ok", HOSTILE] {
             db.execute(
-                "INSERT INTO sessions (name, pid, used_at, cwd, conversation) \
-                 VALUES (?1, 0, 7, ?2, 'c')",
+                "INSERT INTO sessions (name, pid, used_at, cwd, conversation, account) \
+                 VALUES (?1, 0, 7, ?2, 'c', 'claude-a')",
                 (name, root.to_str()),
             )?;
         }
@@ -461,6 +479,9 @@ mod tests {
                 })
                 .ok_or("no such row")
         };
+        let accounts = resumer.accounts().await;
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().all(|session| session.account == "claude-a"));
         let folders = CwdProbes::default();
         let opened = StdMutex::new(Vec::new());
         let resume = async |wanted| {
