@@ -170,7 +170,7 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Filters:** text, agent, event, decision and `Approvals only`. They work on the loaded rows (the newest 5,000 approvals and 5,000 other events); the footer says when older events are left out, and whether approvals are among them.
 - **Sorting:** newest, oldest or longest wait.
 - **Keys:** typing filters; `Tab` / `Shift+Tab` move between the filters and the list; `Enter`, `Space` or the side arrows change the focused filter; `↑` `↓` `PageUp` `PageDown` `Home` `End` select; `Enter` opens the detail; with it open, `Shift` plus those same keys scrolls it; `⌘Enter` / `Ctrl+Enter` goes to the selected row's pane. Keys never act on a row the filters hide.
-- **Go to pane:** disabled when the pane is gone, and for events not known to be from the current daemon run, because pane numbers restart with the daemon. With an older daemon the detail warns about it instead.
+- **Go to pane:** disabled when the pane is gone, and for events not known to be from the current daemon run, because pane numbers restart with the daemon. The row and the detail say whether the run is an earlier one or unknown; with an older daemon it is always unknown.
 - **Stability:** rows are virtualised; the selection follows its event; new or pruned rows move the list only when it is at the top with nothing selected or open, and otherwise the first visible row stays.
 - **States:** loading, loading the rest, load failed, empty, no match, disconnected, older daemon, cut history.
 

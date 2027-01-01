@@ -16,10 +16,10 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, HookDetailKind, HookHistoryEntry, MAX_HOOK_EVENTS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    SpawnPaneRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, PaneId, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -761,42 +761,6 @@ impl WorkspaceView {
         match self.redactor.as_ref() {
             Some(redactor) => redactor.redact_and_sanitize(raw, false, MAX_PROTOCOL_TEXT_BYTES),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
-        }
-    }
-
-    /// Redacts the events of a hook history reply. Rows never change once stored, so only
-    /// ones not already held pay for it.
-    fn sanitize_hook_update(&self, update: &mut HookHistoryUpdate) {
-        let seen: HashMap<u64, &HookHistoryEntry> = match update {
-            HookHistoryUpdate::Full { .. } => self
-                .control_plane
-                .hook_events
-                .iter()
-                .map(|held| (held.event.hook_event_id, held))
-                .collect(),
-            HookHistoryUpdate::New { .. } => HashMap::new(),
-        };
-        for entry in update.events_mut() {
-            if let Some(known) = seen.get(&entry.event.hook_event_id)
-                && known.event.created_at_ms == entry.event.created_at_ms
-                && known.instance_id == entry.instance_id
-            {
-                entry.event = known.event.clone();
-                entry.tool.clone_from(&known.tool);
-                continue;
-            }
-            let ev = &mut entry.event;
-            ev.hook_name = self.sanitize_control_plane_text(&ev.hook_name, MAX_PROTOCOL_TAG_BYTES);
-            ev.agent_kind =
-                self.sanitize_control_plane_text(&ev.agent_kind, MAX_PROTOCOL_TAG_BYTES);
-            ev.detail = self.sanitize_control_plane_multiline(&ev.detail);
-            ev.outcome = ev
-                .outcome
-                .as_deref()
-                .map(|o| self.sanitize_control_plane_text(o, MAX_PROTOCOL_TAG_BYTES));
-            if let Some(tool) = entry.tool.as_mut() {
-                tool.0 = self.sanitize_control_plane_text(&tool.0, MAX_PROTOCOL_TAG_BYTES);
-            }
         }
     }
 
@@ -3423,7 +3387,7 @@ impl WorkspaceView {
                 self.prune_expanded_timeline_events();
             }
             DaemonUiEvent::HookHistorySnapshot {
-                mut update,
+                update,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -3441,7 +3405,6 @@ impl WorkspaceView {
                     self.daemon.reload_hook_events(Some(limit));
                     return;
                 }
-                self.sanitize_hook_update(&mut update);
                 if self.control_plane.apply_hook_history(update) {
                     self.refresh_hook_inspector_rows();
                 }
@@ -4852,6 +4815,12 @@ impl WorkspaceView {
             self.cancel_live_drag(window, cx);
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        // Holding the inspector shortcut must not open and close it over and over.
+        if event.is_held && is_hook_inspector_shortcut(mods, key) {
+            cx.stop_propagation();
             return;
         }
 

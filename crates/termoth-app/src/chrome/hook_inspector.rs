@@ -217,10 +217,10 @@ impl InspectorRow {
             && self.tool.is_some() == entry.tool.is_some()
     }
 
-    /// Pane numbers restart with the daemon. With a daemon that says which run recorded an
-    /// event, only that run's own events are linked to its panes.
+    /// Pane numbers restart with the daemon, so only events known to be from the current
+    /// run are linked to its panes.
     fn same_run(&self, instance: Option<u64>) -> bool {
-        instance.is_none() || self.instance_id == instance
+        self.instance_id.is_some() && self.instance_id == instance
     }
 }
 
@@ -528,6 +528,11 @@ impl HookInspectorState {
     /// Takes the current pane titles, which the text filter also searches.
     pub fn set_pane_labels(&mut self, labels: HashMap<PaneId, SharedString>) {
         if *self.pane_labels == labels {
+            return;
+        }
+        // Only the text filter reads the titles.
+        if self.filters.text.trim().is_empty() {
+            self.pane_labels = Rc::new(labels);
             return;
         }
         let old_ids = self.visible_ids();
@@ -1267,30 +1272,41 @@ impl PaneRef {
                 live: None,
             };
         };
-        if !row.same_run(instance) {
+        if row
+            .instance_id
+            .zip(instance)
+            .is_some_and(|(recorded, current)| recorded != current)
+        {
             return Self {
                 short: SharedString::from(format!("Pane {} (earlier)", id.0)),
                 long: SharedString::from(format!("Pane {} of an earlier daemon run", id.0)),
                 note: Some(
-                    "Pane numbers restart with the daemon, and this event is not known to be from the current run, so it is not linked.",
+                    "Pane numbers restart with the daemon, and this event is from an earlier run, so it is not linked.",
                 ),
                 live: None,
             };
         }
-        let note = instance.is_none().then_some(
-            "Pane numbers restart with the daemon, so an old event may name a newer terminal.",
-        );
+        if !row.same_run(instance) {
+            return Self {
+                short: SharedString::from(format!("Pane {} (unknown)", id.0)),
+                long: SharedString::from(format!("Pane {} of an unknown daemon run", id.0)),
+                note: Some(
+                    "Pane numbers restart with the daemon, and the run that recorded this event is not known, so it is not linked.",
+                ),
+                live: None,
+            };
+        }
         match labels.get(&id) {
             Some(label) => Self {
                 short: label.clone(),
                 long: SharedString::from(format!("Pane {} ({label})", id.0)),
-                note,
+                note: None,
                 live: Some(id),
             },
             None => Self {
                 short: SharedString::from(format!("Pane {} closed", id.0)),
                 long: SharedString::from(format!("Pane {} is no longer open", id.0)),
-                note,
+                note: None,
                 live: None,
             },
         }
@@ -1741,7 +1757,7 @@ mod tests {
                 duration_ms: wait_ms,
                 created_at_ms: id * 1_000,
             },
-            instance_id: None,
+            instance_id: Some(1),
             tool: None,
             risk_level: None,
             detail_kind: HookDetailKind::Command,
@@ -1776,15 +1792,21 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            visible_rows(&rows, &filters, Sort::Newest, &labels, None),
+            visible_rows(&rows, &filters, Sort::Newest, &labels, Some(1)),
             vec![2, 0]
         );
         assert_eq!(
-            visible_rows(&rows, &filters, Sort::Oldest, &labels, None),
+            visible_rows(&rows, &filters, Sort::Oldest, &labels, Some(1)),
             vec![0, 2]
         );
         assert_eq!(
-            visible_rows(&rows, &Filters::default(), Sort::LongestWait, &labels, None),
+            visible_rows(
+                &rows,
+                &Filters::default(),
+                Sort::LongestWait,
+                &labels,
+                Some(1)
+            ),
             vec![0, 1, 2]
         );
     }

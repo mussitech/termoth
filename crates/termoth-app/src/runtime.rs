@@ -1,5 +1,5 @@
 use std::collections::btree_map::Entry as BTreeEntry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -16,8 +16,9 @@ use termoth_daemon::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
-    HookHistoryQuery, MAX_HOOK_EVENTS, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate,
-    PaneSummary, PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MthopPeerSummary, PaneId, PanePidInfo, PaneStatusUpdate, PaneSummary,
+    PendingAskSummary, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -28,6 +29,7 @@ use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runt
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::chrome::REDACTOR_UNAVAILABLE_PLACEHOLDER;
 use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate,
     ResolutionFeedbackKind,
@@ -1486,6 +1488,7 @@ impl DaemonBridge {
                 let cp_event_tx = event_tx.clone();
                 let cp_state = Arc::clone(&cp_refresh);
                 let cp_event_seq = Arc::clone(&control_plane_event_seq);
+                let cp_hooks = HookFeed::new(redactor.clone());
                 let cp_task = rt.spawn(async move {
                     run_control_plane_worker(
                         cp_client,
@@ -1493,6 +1496,7 @@ impl DaemonBridge {
                         cp_state,
                         cp_event_seq,
                         my_generation,
+                        cp_hooks,
                     )
                     .await;
                 });
@@ -2431,30 +2435,115 @@ async fn fetch_and_emit_hooks(
     connection_generation: u64,
     enabled: bool,
     limit: Option<u32>,
-    cursor: &mut Option<HookEventCursor>,
+    feed: &mut HookFeed,
 ) -> bool {
     if !enabled {
         return true;
     }
     let max = u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX);
-    match read_hook_history(client, limit.unwrap_or(max), cursor).await {
-        Ok(update) => event_tx
-            .send(DaemonUiEvent::HookHistorySnapshot {
-                update,
-                connection_generation,
-            })
-            .await
-            .is_ok(),
+    let failed = DaemonUiEvent::HookEventsFailed {
+        connection_generation,
+    };
+    match read_hook_history(client, limit.unwrap_or(max), &mut feed.cursor).await {
+        Ok(update) => {
+            let event = if let Ok(update) = feed.redact(update).await {
+                DaemonUiEvent::HookHistorySnapshot {
+                    update,
+                    connection_generation,
+                }
+            } else {
+                // Nothing was delivered, so the next read starts over.
+                feed.cursor = None;
+                failed
+            };
+            event_tx.send(event).await.is_ok()
+        }
         Err(err) => {
             log_control_plane_rpc_error("list_hook_history", &err);
-            !is_disconnect_error(&err)
-                && event_tx
-                    .send(DaemonUiEvent::HookEventsFailed {
-                        connection_generation,
-                    })
-                    .await
-                    .is_ok()
+            !is_disconnect_error(&err) && event_tx.send(failed).await.is_ok()
         }
+    }
+}
+
+/// What the control-plane worker keeps between reads of the hook history.
+struct HookFeed {
+    redactor: Option<Arc<Redactor>>,
+    cursor: Option<HookEventCursor>,
+    /// Redacted rows of the last listing from a daemon without a cursor, which sends the
+    /// whole history on every read.
+    legacy_rows: HashMap<u64, HookHistoryEntry>,
+}
+
+impl HookFeed {
+    fn new(redactor: Option<Arc<Redactor>>) -> Self {
+        Self {
+            redactor,
+            cursor: None,
+            legacy_rows: HashMap::new(),
+        }
+    }
+
+    /// Redacts a reply on a blocking thread, so that the UI only ever receives redacted rows.
+    async fn redact(
+        &mut self,
+        mut update: HookHistoryUpdate,
+    ) -> Result<HookHistoryUpdate, tokio::task::JoinError> {
+        let redactor = self.redactor.clone();
+        let mut held = std::mem::take(&mut self.legacy_rows);
+        let (update, held) = tokio::task::spawn_blocking(move || {
+            redact_hook_update(redactor.as_deref(), &mut held, &mut update);
+            (update, held)
+        })
+        .await?;
+        self.legacy_rows = held;
+        Ok(update)
+    }
+}
+
+/// Redacts the events of a reply, reusing the rows already in `held`.
+fn redact_hook_update(
+    redactor: Option<&Redactor>,
+    held: &mut HashMap<u64, HookHistoryEntry>,
+    update: &mut HookHistoryUpdate,
+) {
+    let clean = |raw: &str, single_line: bool, max_bytes: usize| match redactor {
+        _ if raw.is_empty() => String::new(),
+        Some(redactor) => redactor.redact_and_sanitize(raw, single_line, max_bytes),
+        None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
+    };
+    let legacy = matches!(
+        update,
+        HookHistoryUpdate::Full {
+            instance_id: None,
+            ..
+        }
+    );
+    for entry in update.events_mut() {
+        if let Some(known) = held.get(&entry.event.hook_event_id)
+            && known.event.created_at_ms == entry.event.created_at_ms
+        {
+            entry.event = known.event.clone();
+            entry.tool.clone_from(&known.tool);
+            continue;
+        }
+        let ev = &mut entry.event;
+        ev.hook_name = clean(&ev.hook_name, true, MAX_PROTOCOL_TAG_BYTES);
+        ev.agent_kind = clean(&ev.agent_kind, true, MAX_PROTOCOL_TAG_BYTES);
+        ev.detail = clean(&ev.detail, false, MAX_PROTOCOL_TEXT_BYTES);
+        ev.outcome = ev
+            .outcome
+            .as_deref()
+            .map(|outcome| clean(outcome, true, MAX_PROTOCOL_TAG_BYTES));
+        if let Some(tool) = entry.tool.as_mut() {
+            tool.0 = clean(&tool.0, true, MAX_PROTOCOL_TAG_BYTES);
+        }
+    }
+    if legacy {
+        *held = update
+            .events_mut()
+            .iter()
+            .map(|entry| (entry.event.hook_event_id, entry.clone()))
+            .collect();
     }
 }
 
@@ -2502,7 +2591,9 @@ async fn read_hook_history(
         let events = run_rpc(client.list_hook_events(Some(limit))).await?;
         return Ok(HookHistoryUpdate::legacy(events, limit));
     };
-    *cursor = newest_hook_cursor(&history);
+    // Taken only once every request has answered: a failed one leaves no cursor, so the
+    // next read lists everything again.
+    let next = newest_hook_cursor(&history);
     let instance_id = history.instance_id;
     let mut events = history.events;
     let mut cut = HistoryCut::None;
@@ -2524,7 +2615,7 @@ async fn read_hook_history(
                     .map(|entry| entry.event.hook_event_id)
                     .collect();
                 // Anything newer than the cursor arrives with the next read.
-                let newest = cursor.map_or(0, |cursor| cursor.hook_event_id);
+                let newest = next.map_or(0, |next| next.hook_event_id);
                 events.extend(approvals.events.into_iter().filter(|entry| {
                     let id = entry.event.hook_event_id;
                     id <= newest && !held.contains(&id)
@@ -2535,6 +2626,7 @@ async fn read_hook_history(
             }
         }
     }
+    *cursor = next;
     Ok(HookHistoryUpdate::Full {
         instance_id: Some(instance_id),
         events,
@@ -2549,10 +2641,10 @@ async fn execute_control_plane_refresh(
     event_seq: &AtomicU64,
     connection_generation: u64,
     req: ControlPlaneRefreshRequest,
-    hook_cursor: &mut Option<HookEventCursor>,
+    hooks: &mut HookFeed,
 ) -> bool {
     if req.mask.hooks_reload {
-        *hook_cursor = None;
+        hooks.cursor = None;
     }
     let (asks_ok, peers_ok, timeline_ok, hooks_ok) = tokio::join!(
         fetch_and_emit_asks(
@@ -2577,7 +2669,7 @@ async fn execute_control_plane_refresh(
             connection_generation,
             req.mask.hooks,
             req.hook_events_limit,
-            hook_cursor,
+            hooks,
         ),
     );
 
@@ -2590,11 +2682,11 @@ async fn run_control_plane_worker(
     refresh_state: Arc<ControlPlaneRefreshState>,
     event_seq: Arc<AtomicU64>,
     connection_generation: u64,
+    mut hooks: HookFeed,
 ) {
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
-    let mut hook_cursor: Option<HookEventCursor> = None;
 
     loop {
         let mut req = refresh_state.take_pending();
@@ -2623,7 +2715,7 @@ async fn run_control_plane_worker(
                 &event_seq,
                 connection_generation,
                 req,
-                &mut hook_cursor,
+                &mut hooks,
             )
             .await
             {
