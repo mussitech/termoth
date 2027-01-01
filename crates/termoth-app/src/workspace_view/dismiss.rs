@@ -100,6 +100,10 @@ impl WorkspaceView {
         })
     }
 
+    pub(super) fn dismiss_dialog_open(&self) -> bool {
+        self.dismiss_dialog().is_some()
+    }
+
     fn can_dismiss(&self) -> bool {
         self.question_dismiss.running.is_none()
             && matches!(
@@ -220,19 +224,11 @@ impl WorkspaceView {
         };
         let (focus, has_age) = (dialog.focus, dialog.age.is_some());
         let confirm = match key {
-            "escape" => {
-                self.enter_repeat_guard
-                    .arm_escape(Instant::now(), cx.compositor_name());
-                false
-            }
+            "escape" => false,
             "enter" | "space" if !held => {
                 // On the age they answer nothing.
                 if focus == DialogFocus::Age {
                     return true;
-                }
-                // Its auto-repeat must not reach what is behind the dialog.
-                if key == "enter" {
-                    self.enter_repeat_guard.arm(Instant::now());
                 }
                 focus == DialogFocus::Confirm
             }
