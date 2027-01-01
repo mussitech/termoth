@@ -221,9 +221,8 @@ impl WorkspaceView {
         let (focus, has_age) = (dialog.focus, dialog.age.is_some());
         let confirm = match key {
             "escape" => {
-                let reports_held = cx.compositor_name() != "X11";
                 self.enter_repeat_guard
-                    .arm_escape(Instant::now(), reports_held);
+                    .arm_escape(Instant::now(), cx.compositor_name());
                 false
             }
             "enter" | "space" if !held => {
