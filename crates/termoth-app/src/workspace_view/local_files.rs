@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::Context;
+use termoth_daemon::Volume;
 use termoth_protocol::PaneId;
 use termoth_ui::{FileAction, FileLink, PathText};
 
@@ -49,20 +50,21 @@ impl WorkspaceView {
         let asked_at = Instant::now();
         let answer = if self.prints_local_paths(pane_id) == Some(true) {
             let (text, cwd) = (path.text.clone(), entry.cwd.clone());
-            let (home, started_in) = (self.home_dir.clone(), entry.started_in.clone());
+            let home = self.home_dir.clone();
             off_thread(move || {
-                let known = [home.as_deref(), started_in.as_deref()];
-                find(&text, cwd.as_deref(), known, network_mounts()?)
+                find(
+                    &text,
+                    cwd.as_deref(),
+                    home.as_deref(),
+                    termoth_daemon::volumes(),
+                )
             })
         } else {
             None
         };
         // The click that may follow is decided on a newer list of processes.
         if let Some(monitor) = self.monitor.as_ref()
-            && self
-                .monitor_state
-                .sample_age()
-                .is_none_or(|age| age >= PROCESSES_AGE)
+            && self.processes_are_old()
         {
             monitor.refresh_now();
         }
@@ -77,7 +79,8 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 let found = match view.prints_local_paths(pane_id) {
                     Some(true) => found,
-                    Some(false) => Some(None),
+                    // A "no" from an old list is not kept: what ran there may have ended.
+                    Some(false) => (!view.processes_are_old()).then_some(None),
                     None => None,
                 };
                 if let Some(Some(file)) = found.as_ref()
@@ -97,6 +100,12 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    fn processes_are_old(&self) -> bool {
+        self.monitor_state
+            .sample_age()
+            .is_none_or(|age| age >= PROCESSES_AGE)
     }
 
     /// Whether a path printed in the pane is one of this machine. `None` while its processes are
@@ -143,16 +152,20 @@ fn off_thread<T: Send + 'static>(
     Some(receiver)
 }
 
-/// What `text` leads to, read in `cwd`. `known` is the home folder and the one the pane was
-/// started in; `cwd` is what the pane printed last, so it allows nothing.
+/// What `text` leads to, read in `cwd`. `volumes` is what the system says is mounted. Without it,
+/// `home` says which volume may be used.
 fn find(
     text: &str,
     cwd: Option<&str>,
-    known: [Option<&str>; 2],
-    network: Vec<PathBuf>,
+    home: Option<&str>,
+    volumes: Option<Vec<Volume>>,
 ) -> Option<FileLink> {
+    // Linux mounts a network folder anywhere, so there nothing is safe without the table.
+    if cfg!(target_os = "linux") && volumes.is_none() {
+        return None;
+    }
     let cwd = cwd.and_then(sanitize_local_cwd);
-    let [home, started_in] = known.map(|dir| dir.and_then(sanitize_local_cwd));
+    let home = home.and_then(sanitize_local_cwd);
     let is_uri = text
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
@@ -167,16 +180,17 @@ fn find(
     let printed = sanitize_local_cwd(&printed)?;
 
     let mut limits = Limits {
-        network,
-        volumes: None,
+        volumes,
+        only: None,
     };
-    // A volume may be a network share. Only those the person already works on are looked at.
-    let volumes = [home, started_in]
-        .into_iter()
-        .flatten()
-        .filter_map(|dir| volume(&limits.real_path(&dir)?))
-        .collect();
-    limits.volumes = Some(volumes);
+    if limits.volumes.is_none() {
+        // A volume may be a network share. Only the home folder's is looked at.
+        let only = home
+            .and_then(|home| volume(&limits.real_path(&home)?))
+            .into_iter()
+            .collect();
+        limits.only = Some(only);
+    }
 
     let path = limits.real_path(&printed)?;
     path.to_str()?;
@@ -195,9 +209,9 @@ enum Step {
 
 /// Where a path may not lead. Every step is checked before the disk is asked about it.
 struct Limits {
-    network: Vec<PathBuf>,
-    /// The volumes that may be used, or `None` for any.
-    volumes: Option<Vec<String>>,
+    volumes: Option<Vec<Volume>>,
+    /// Without a table, the volumes that may be used, or `None` for any.
+    only: Option<Vec<String>>,
 }
 
 impl Limits {
@@ -245,21 +259,26 @@ impl Limits {
     fn refuse(&self, path: &Path) -> bool {
         let folders = folders(path);
         let first = folders.first().map_or("", String::as_str);
-        let automounted = ["net", "network", "afs", ".vol"].contains(&first)
+        // The last three of the first list are other ways into any folder on macOS.
+        let automounted = ["net", "network", "afs", ".vol", ".nofollow", ".resolve"]
+            .contains(&first)
             || (cfg!(target_os = "macos") && first == "home");
         // The disk may fold such a letter into an ASCII one, as `\u{17f}` into `s`.
         let unsure = if first == "system" { 3 } else { 1 };
         let may_read_otherwise =
             cfg!(target_os = "macos") && folders.iter().take(unsure).any(|name| !name.is_ascii());
         let other_volume = self
-            .volumes
+            .only
             .as_ref()
             .is_some_and(|allowed| volume(path).is_some_and(|volume| !allowed.contains(&volume)));
         automounted
             || may_read_otherwise
             || other_volume
             || (cfg!(windows) && volume(path).is_none())
-            || self.network.iter().any(|mount| path.starts_with(mount))
+            || self
+                .volumes
+                .as_ref()
+                .is_some_and(|volumes| !on_local_volume(path, volumes))
     }
 }
 
@@ -310,7 +329,7 @@ fn folders(path: &Path) -> Vec<String> {
     names
 }
 
-/// The drive on Windows, the folder in `/Volumes` on macOS. Linux lists its mounts instead.
+/// The drive on Windows, the folder in `/Volumes` on macOS.
 fn volume(path: &Path) -> Option<String> {
     if cfg!(windows) {
         return match path.components().next()? {
@@ -326,29 +345,29 @@ fn volume(path: &Path) -> Option<String> {
         .flatten()
 }
 
-/// Folders of Linux that are, or would be on a look, on a network. `None` when it cannot be known.
-/// shortcut: macOS has no safe call for its mounts, so there a share mounted outside `/Volumes` is
-/// not refused; list them here once a dependency offers one.
-fn network_mounts() -> Option<Vec<PathBuf>> {
-    if !cfg!(target_os = "linux") {
-        return Some(Vec::new());
+/// Whether `path` is on a disk of this machine, by the table alone. On Windows its drive has to be
+/// one of the local ones. Elsewhere it may not be at or below any volume that is not local.
+fn on_local_volume(path: &Path, volumes: &[Volume]) -> bool {
+    if cfg!(windows) {
+        let drive = volume(path);
+        return drive.is_some()
+            && volumes
+                .iter()
+                .any(|mounted| mounted.local && volume(&mounted.point) == drive);
     }
-    let table = fs::read_to_string("/proc/self/mounts").ok()?;
-    Some(
-        table
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split(' ').skip(1);
-                let (folder, kind) = (fields.next()?, fields.next()?);
-                let remote = ["autofs", "nfs", "cifs", "smb", "fuse.", "afs", "ceph", "9p"]
-                    .iter()
-                    .any(|name| kind.starts_with(name));
-                // The table writes a blank as `\040`.
-                let folder = folder.replace("\\040", " ").replace("\\134", "\\");
-                remote.then(|| PathBuf::from(folder))
-            })
-            .collect(),
-    )
+    let names = folders(path);
+    // macOS folds some letters outside ASCII into others and into ASCII ones, so such a name may
+    // be any name.
+    let may_be = |mounted: &String, name: &String| {
+        mounted == name || (cfg!(target_os = "macos") && !(mounted.is_ascii() && name.is_ascii()))
+    };
+    !volumes
+        .iter()
+        .filter(|mounted| !mounted.local)
+        .any(|mounted| {
+            let point = folders(&mounted.point);
+            point.len() <= names.len() && point.iter().zip(&names).all(|(a, b)| may_be(a, b))
+        })
 }
 
 /// Types whose default app only shows them, or a browser for a page. Shell and Python scripts are
@@ -360,10 +379,6 @@ const SHOWN: &[&str] = &[
     "tsx", "vue", "svelte", "css", "scss", "sass", "less", "sql", "graphql", "proto", "zig",
     "dart", "tex", "cmake", "nix", "tf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
     "heic", "avif", "ico", "svg", "pdf", "html", "htm",
-];
-/// Those of [`SHOWN`] that are not text.
-const NOT_TEXT: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "ico", "pdf",
 ];
 /// Windows may run these with their interpreter.
 const SHOWN_OFF_WINDOWS: &[&str] = &[
@@ -413,12 +428,11 @@ fn action_for(path: &Path, meta: &Metadata) -> Option<FileAction> {
             cfg!(not(windows)) && SHOWN_NAMES_OFF_WINDOWS.contains(&name.as_str())
         }),
     };
-    let is_text = extension.is_none_or(|extension| !NOT_TEXT.contains(&extension.as_str()));
     Some(
         if shown
             && !may_run(meta)
             && !opens_by_attribute(path)
-            && !(is_text && opens_by_content(path))
+            && !opens_by_content(path, extension.as_deref().unwrap_or_default())
         {
             FileAction::Open
         } else {
@@ -438,19 +452,65 @@ fn may_run(_: &Metadata) -> bool {
     false
 }
 
-/// Linux may pick the app by the first bytes when it does not know the name. Elsewhere the name
-/// decides, and reading could fetch a file that is only in the cloud.
-fn opens_by_content(path: &Path) -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
+/// Linux may pick the app by the first bytes, whatever the name says. Elsewhere the name decides,
+/// and reading could fetch a file that is only in the cloud.
+fn opens_by_content(path: &Path, extension: &str) -> bool {
+    cfg!(target_os = "linux") && head(path).is_none_or(|head| !reads_as(&head, extension))
+}
+
+/// Whether the first bytes are those of the type the name says: its signature for an image or a
+/// PDF, and for a text no sign of a program.
+fn reads_as(head: &[u8], extension: &str) -> bool {
+    let starts = |signatures: &[&[u8]]| signatures.iter().any(|magic| head.starts_with(magic));
+    let holds = |at: usize, names: &[&[u8]]| {
+        head.get(at..)
+            .is_some_and(|rest| names.iter().any(|name| rest.starts_with(name)))
+    };
+    match extension {
+        "png" => starts(&[b"\x89PNG\r\n\x1a\n"]),
+        "jpg" | "jpeg" => starts(&[b"\xff\xd8\xff"]),
+        "gif" => starts(&[b"GIF87a", b"GIF89a"]),
+        "webp" => starts(&[b"RIFF"]) && holds(8, &[b"WEBP"]),
+        "bmp" => starts(&[b"BM"]),
+        "tif" | "tiff" => starts(&[b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]),
+        "heic" => {
+            holds(4, &[b"ftyp"])
+                && holds(
+                    8,
+                    &[
+                        b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1",
+                    ],
+                )
+        }
+        "avif" => holds(4, &[b"ftyp"]) && holds(8, &[b"avif", b"avis", b"mif1"]),
+        "ico" => starts(&[b"\0\0\x01\0"]),
+        "pdf" => starts(&[b"%PDF-"]),
+        _ => !head.contains(&0) && !starts(&[b"MZ", b"\x7fELF", b"[Desktop Entry]"]),
+    }
+}
+
+/// The first [`HEAD_BYTES`] of a file. `None` when what is there now is not a file to read.
+fn head(path: &Path) -> Option<Vec<u8>> {
+    let file = open_to_read(path)?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
     let mut head = Vec::new();
-    let read = File::open(path).and_then(|file| file.take(HEAD_BYTES).read_to_end(&mut head));
-    read.is_err()
-        || head.contains(&0)
-        || [b"MZ".as_slice(), b"\x7fELF", b"[Desktop Entry]"]
-            .iter()
-            .any(|magic| head.starts_with(magic))
+    file.take(HEAD_BYTES).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+/// A FIFO or a link put in the file's place since it was looked at neither blocks nor leads away.
+#[cfg(unix)]
+fn open_to_read(path: &Path) -> Option<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    open(path, flags, Mode::empty()).ok().map(File::from)
+}
+
+#[cfg(not(unix))]
+fn open_to_read(path: &Path) -> Option<File> {
+    File::open(path).ok()
 }
 
 /// Whether something attached to the file or folder may choose what opens: an app by name, or the
@@ -533,8 +593,10 @@ mod tests {
         symlink("loop.txt", at("loop.txt"))?;
 
         let cwd = root.0.to_str();
+        let volume = |point, local| Volume { point, local };
+        let volumes = [volume(PathBuf::from("/"), true), volume(at("share"), false)];
         let find = |text: &str| {
-            find(text, cwd, [cwd, None], vec![at("share")]).map(|file| (file.path, file.action))
+            find(text, cwd, cwd, Some(volumes.to_vec())).map(|file| (file.path, file.action))
         };
         let uri = format!("file://localhost{}/page.html", root.0.display());
         for (text, real, action) in [
@@ -576,12 +638,52 @@ mod tests {
         }
         // Refused by name, before any look at the disk.
         let limits = Limits {
-            network: Vec::new(),
-            volumes: Some(Vec::new()),
+            volumes: None,
+            only: Some(Vec::new()),
         };
         for path in ["/net", "/Network/x", "/system/volumes/DATA/net/x"] {
             assert!(limits.refuse(Path::new(path)), "{path}");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_that_is_not_local_is_refused_also_inside_a_local_one() {
+        let volume = |point: &str, local| Volume {
+            point: PathBuf::from(point),
+            local,
+        };
+        let volumes = [
+            volume("/", true),
+            volume("/mnt/disk", true),
+            volume("/mnt/disk/share", false),
+        ];
+        for (path, local) in [
+            ("/srv/a.txt", true),
+            ("/mnt/disk/a.txt", true),
+            ("/mnt/disk/share", false),
+            ("/mnt/disk/share/a.txt", false),
+        ] {
+            assert_eq!(on_local_volume(Path::new(path), &volumes), local, "{path}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_that_is_something_else_is_only_revealed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("termoth-path-content-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let root = Folder(root);
+        let file = root.0.join("logo.png");
+        let action = || action_for(&file, &fs::symlink_metadata(&file).ok()?);
+
+        fs::write(&file, b"\x89PNG\r\n\x1a\n")?;
+        assert_eq!(action(), Some(FileAction::Open));
+        fs::write(&file, b"PK\x03\x04")?;
+        assert_eq!(action(), Some(FileAction::Reveal));
         Ok(())
     }
 
@@ -625,7 +727,7 @@ mod tests {
         }
         let cwd = root.0.to_str().ok_or("not text")?;
         let find = |text: &str| {
-            find(text, Some(cwd), [Some(cwd), None], Vec::new()).map(|file| file.action)
+            find(text, Some(cwd), Some(cwd), termoth_daemon::volumes()).map(|file| file.action)
         };
         assert_eq!(find("a.txt"), Some(FileAction::Open));
         assert_eq!(find("run.js"), Some(FileAction::Reveal));

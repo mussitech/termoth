@@ -729,15 +729,13 @@ impl WorkspaceView {
                 continue;
             };
             let (cols, rows) = (shell.size.cols.max(1), shell.size.rows.max(1));
-            if let Some(entry) = self.ensure_pane_entry(pane, cols, rows, window, cx) {
-                let cwd = shell
+            if let Some(entry) = self.ensure_pane_entry(pane, cols, rows, window, cx)
+                && entry.cwd.is_none()
+            {
+                entry.cwd = shell
                     .cwd
                     .as_ref()
                     .map(|cwd| cwd.to_string_lossy().into_owned());
-                if shell.ours {
-                    entry.started_in.clone_from(&cwd);
-                }
-                entry.cwd = entry.cwd.take().or(cwd);
             }
             if let Some(cwd) = &shell.cwd {
                 self.watch_path(cwd);

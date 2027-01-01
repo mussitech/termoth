@@ -6,6 +6,10 @@
 //! - Windows: current process token SID lookup, SDDL-to-`SecurityDescriptor` conversion for
 //!   owner-only Named Pipe DACLs (`D:P(A;;GA;;;<user-sid>)`), and client-side pipe owner/DACL
 //!   verification via `GetSecurityInfo`.
+//! - [`volumes`]: the mount table (`getfsstat(2)` on macOS, drive types on Windows), which says
+//!   which volumes are on this machine without touching any of them.
+
+use std::path::PathBuf;
 
 #[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
@@ -20,6 +24,125 @@ pub(crate) const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_N
 /// Portable Unix `ELOOP` errno returned by `open(2)` with `O_NOFOLLOW` on a symlink.
 #[cfg(unix)]
 pub(crate) const UNIX_ELOOP: i32 = libc::ELOOP;
+
+/// A mounted volume: where it is, and whether it is on a disk of this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// The folder or drive it is mounted at.
+    pub point: PathBuf,
+    /// `false` for a network or automounted volume, and for one of an unknown kind.
+    pub local: bool,
+}
+
+/// What is mounted, from the kernel's table: no volume is asked anything. `None` when the table
+/// cannot be read whole.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn volumes() -> Option<Vec<Volume>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // SAFETY: with a null buffer of size zero, `getfsstat(2)` only counts the mounts.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    // Room for mounts made since. A table that fills it may be cut short.
+    let room = usize::try_from(count).ok().filter(|count| *count > 0)? + 8;
+    let mut table: Vec<libc::statfs> = std::iter::repeat_with(|| {
+        // SAFETY: `statfs` is a C struct of integers and arrays of them, valid when all zero.
+        unsafe { std::mem::zeroed() }
+    })
+    .take(room)
+    .collect();
+    let bytes = libc::c_int::try_from(std::mem::size_of_val(table.as_slice())).ok()?;
+    // SAFETY: `table` is writable for `bytes` bytes, which is its size.
+    let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    let filled = usize::try_from(filled)
+        .ok()
+        .filter(|filled| (1..room).contains(filled))?;
+    let local = u32::try_from(libc::MNT_LOCAL).ok()?;
+    let automounted = u32::try_from(libc::MNT_AUTOMOUNTED).ok()?;
+    let volume = |mount: &libc::statfs| {
+        let point: Vec<u8> = mount
+            .f_mntonname
+            .iter()
+            .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
+            .take_while(|byte| *byte != 0)
+            .collect();
+        Volume {
+            point: PathBuf::from(OsStr::from_bytes(&point)),
+            local: mount.f_flags & local != 0 && mount.f_flags & automounted == 0,
+        }
+    };
+    Some(table.iter().take(filled).map(volume).collect())
+}
+
+/// What is mounted, from the kernel's table: no volume is asked anything. `None` when the table
+/// cannot be read whole.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn volumes() -> Option<Vec<Volume>> {
+    // Kinds that keep their files on this machine. Any other may be on a network.
+    const LOCAL: &[&str] = &[
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs", "jfs", "reiserfs",
+        "nilfs2", "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "hfs", "hfsplus",
+        "iso9660", "udf", "squashfs", "erofs", "overlay", "ecryptfs", "tmpfs", "ramfs", "devtmpfs",
+    ];
+    let volume = |line: &str| -> Option<Volume> {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        // The table writes a blank, a tab, a new line and a backslash as octal.
+        let point = mount
+            .split(' ')
+            .nth(4)?
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        Some(Volume {
+            point: PathBuf::from(point),
+            local: LOCAL.contains(&filesystem.split(' ').next()?),
+        })
+    };
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let volumes: Vec<Volume> = table.lines().map(volume).collect::<Option<_>>()?;
+    (!volumes.is_empty()).then_some(volumes)
+}
+
+/// The drives and their kinds, which Windows knows without asking them. `None` when it names none.
+#[cfg(windows)]
+#[must_use]
+pub fn volumes() -> Option<Vec<Volume>> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+    };
+
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns one bit for each drive letter.
+    let drives = unsafe { GetLogicalDrives() };
+    let volume = |(bit, letter): (usize, char)| {
+        if drives & (1 << bit) == 0 {
+            return None;
+        }
+        let root = format!("{letter}:\\");
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        Some(Volume {
+            point: PathBuf::from(root),
+            local: matches!(
+                kind,
+                DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+            ),
+        })
+    };
+    let volumes: Vec<Volume> = ('A'..='Z').enumerate().filter_map(volume).collect();
+    (!volumes.is_empty()).then_some(volumes)
+}
+
+/// No table is read on other systems.
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[must_use]
+pub fn volumes() -> Option<Vec<Volume>> {
+    None
+}
 
 #[cfg(windows)]
 pub(crate) mod win {
