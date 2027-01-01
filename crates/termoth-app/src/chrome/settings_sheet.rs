@@ -3,23 +3,26 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, SharedString, Size, StatefulInteractiveElement, Styled,
-    div, ease_out_quint, px,
+    Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful,
+    StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
+use crate::chrome::about::render_about_tab;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::peer_actions::ForgetAge;
+use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, ui_body_font,
-    ui_label_font,
+    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, text_tooltip,
+    ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
+use crate::runtime::DaemonBuild;
 
 /// Canonical OSS command snippet displayed and copied inside `Settings -> Hooks`.
 pub const TERMOTH_HOOK_SETUP_COMMAND: &str =
@@ -64,6 +67,8 @@ pub struct SettingsSheetModel {
     pub active_section: SettingsSection,
     pub daemon_state: DaemonConnectionState,
     pub daemon_embedded: bool,
+    pub daemon_build: DaemonBuild,
+    pub details_copied: bool,
     pub font_size: f32,
     pub reduced_motion: bool,
     pub surface_mode: SurfaceMode,
@@ -72,6 +77,8 @@ pub struct SettingsSheetModel {
     /// The saved age the list starts forgetting closed sessions at.
     pub forget_age: ForgetAge,
     pub hook_events: Vec<SettingsHookEventItem>,
+    /// Scroll position of the open tab.
+    pub scroll: ScrollHandle,
 }
 
 /// Interactive callbacks wired from the Settings & Tools sheet back into `WorkspaceView`.
@@ -86,6 +93,8 @@ pub struct SettingsSheetActions {
     pub on_copy_hook_command: UiAction,
     pub on_refresh_hooks: UiAction,
     pub on_open_inspector: UiAction,
+    pub on_copy_details: UiAction,
+    pub on_open_link: UiCallback<&'static str>,
 }
 
 impl fmt::Debug for SettingsSheetActions {
@@ -205,6 +214,11 @@ pub fn render_settings_sheet(
             SettingsSection::Shortcuts,
             "settings-tab-shortcuts",
             "Shortcuts",
+        ))
+        .child(tab_btn(
+            SettingsSection::About,
+            "settings-tab-about",
+            "About",
         ));
 
     let header = div()
@@ -269,7 +283,8 @@ pub fn render_settings_sheet(
     let body: AnyElement = match model.active_section {
         SettingsSection::General => render_general_tab(theme, model, actions),
         SettingsSection::Hooks => render_hooks_tab(theme, model, actions),
-        SettingsSection::Shortcuts => render_shortcuts_tab(theme),
+        SettingsSection::Shortcuts => render_shortcuts_tab(theme, &model.scroll),
+        SettingsSection::About => render_about_tab(theme, model, actions),
     };
 
     let vw = f32::from(viewport_size.width);
@@ -285,11 +300,33 @@ pub fn render_settings_sheet(
         520.0
     };
 
+    let shown_hint = scroll_hint(&model.scroll);
+    let hint = shown_hint.map(|hint| {
+        let (text, color) = match hint {
+            ScrollHint::Below => ("More below, scroll to read", theme.colors.cursor),
+            ScrollHint::Above => ("More above", theme.colors.apagado),
+        };
+        let (cap_font, cap_size, cap_lh) = caption_font(theme);
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(theme.geometry.spacing_md)
+            .py(px(4.0))
+            .border_t_1()
+            .border_color(chrome_hairline(theme))
+            .font(cap_font)
+            .text_size(cap_size)
+            .line_height(cap_lh)
+            .text_color(color)
+            .child(text)
+    });
+
     let modal_card = div()
         .id("termoth-settings-sheet-card")
         .w(px(card_w))
         .max_w_full()
-        .max_h(px(max_modal_h))
+        // One height for every tab, so nothing moves on a tab switch.
+        .h(px(max_modal_h))
         .min_h(px(0.0))
         .flex()
         .flex_col()
@@ -306,7 +343,9 @@ pub fn render_settings_sheet(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body);
+        .child(body)
+        .children(hint)
+        .child(watch_scroll_hint(&model.scroll, shown_hint));
 
     let modal_card: AnyElement = if theme.source.reduced_motion || !model.animate_enter {
         modal_card.into_any_element()
@@ -356,20 +395,173 @@ pub fn render_settings_sheet(
         .into_any_element()
 }
 
+/// One titled group of rows on a card, divided by hairlines.
+pub(crate) fn settings_section(theme: &TermothTheme, title: &'static str, rows: Vec<Div>) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let card = rows.into_iter().enumerate().fold(
+        div()
+            .w_full()
+            .rounded(px(8.0))
+            .bg(theme.colors.carvao)
+            .border_1()
+            .border_color(chrome_hairline(theme))
+            .flex()
+            .flex_col(),
+        |card, (index, row)| {
+            card.child(if index == 0 {
+                row
+            } else {
+                row.border_t_1().border_color(chrome_hairline(theme))
+            })
+        },
+    );
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .px(px(2.0))
+                .font(cap_font)
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.apagado)
+                .child(title),
+        )
+        .child(card)
+}
+
+/// A row: the title, and under it an optional note. The caller adds the value or control on the
+/// right.
+pub(crate) fn settings_row(
+    theme: &TermothTheme,
+    title: impl Into<SharedString>,
+    note: Option<(SharedString, Hsla)>,
+) -> Div {
+    let (label_font, label_size, label_lh) = ui_label_font(theme);
+    let (body_font, _, _) = ui_body_font(theme);
+    let mut text = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .font(label_font)
+                .text_size(label_size)
+                .line_height(label_lh)
+                .text_color(theme.colors.papel)
+                .child(title.into()),
+        );
+    if let Some((note, color)) = note {
+        text = text.child(
+            div()
+                .font(body_font)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(color)
+                .child(note),
+        );
+    }
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(text)
+}
+
+/// A read-only value on the right of a row, with an optional status dot.
+pub(crate) fn settings_value(theme: &TermothTheme, dot: Option<Hsla>, value: SharedString) -> Div {
+    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let mut right = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
+    if let Some(color) = dot {
+        right = right.child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .flex_shrink_0()
+                .rounded(theme.geometry.radius_pill)
+                .bg(color),
+        );
+    }
+    right.child(
+        div()
+            .font(metric_font)
+            .text_size(metric_size)
+            .line_height(metric_lh)
+            .text_color(theme.colors.texto)
+            .child(value),
+    )
+}
+
+/// A small button on the right of a row; `on` draws a toggle that is on. Every state is styled
+/// here: an element takes one hover style only, so a caller must not add its own.
+pub(crate) fn row_button(
+    theme: &TermothTheme,
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let (bg, border, fg, hover_bg) = if on {
+        (
+            theme.colors.dobra.alpha(0.80),
+            theme.colors.asa.alpha(0.65),
+            theme.colors.papel,
+            theme.colors.dobra,
+        )
+    } else {
+        (
+            theme.colors.grafite,
+            overlay_hairline(theme),
+            theme.colors.texto,
+            theme.colors.papel.alpha(0.10),
+        )
+    };
+    let hover_fg = theme.colors.papel;
+    div()
+        .id(id)
+        .w(px(62.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font(cap_font)
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .child(label)
+}
+
 fn render_general_tab(
     theme: &TermothTheme,
     model: &SettingsSheetModel,
     actions: &SettingsSheetActions,
 ) -> AnyElement {
-    let (label_font, label_size, label_lh) = ui_label_font(theme);
     let label_tabular_font = ui_font(
         TermothTheme::resolve_font_weight(theme.source.typography.ui_label.weight),
         true,
     );
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
-    let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
-
     let (daemon_dot, daemon_text) =
         daemon_status_display(theme, &model.daemon_state, model.daemon_embedded);
     let daemon_ready = matches!(model.daemon_state, DaemonConnectionState::Connected);
@@ -380,201 +572,59 @@ fn render_general_tab(
         "14px".to_owned()
     };
 
-    let status_row = |name: &'static str,
-                      dot: Option<Hsla>,
-                      value: SharedString,
-                      value_color: Hsla,
-                      border_b: bool| {
-        let mut right = div().flex().flex_row().items_center().gap(px(6.0));
-        if let Some(dot_color) = dot {
-            right = right.child(
-                div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .flex_shrink_0()
-                    .rounded(theme.geometry.radius_pill)
-                    .bg(dot_color),
-            );
-        }
-        right = right.child(
-            div()
-                .font(metric_font.clone())
-                .text_size(metric_size)
-                .line_height(metric_lh)
-                .text_color(value_color)
-                .child(value),
-        );
-
-        let mut row = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(9.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .font(body_font.clone())
-                    .text_size(body_size)
-                    .line_height(body_lh)
-                    .text_color(theme.colors.apagado)
-                    .child(name),
-            )
-            .child(right);
-        if border_b {
-            row = row.border_b_1().border_color(chrome_hairline(theme));
-        }
-        row
-    };
-
-    let (shell_dot, shell_label, shell_fg) = if daemon_ready {
-        (
-            theme.colors.luz,
-            SharedString::from("Active · OSC 133 + OSC 7"),
-            theme.colors.texto,
-        )
+    let (env_dot, env_label) = if daemon_ready {
+        (theme.colors.luz, SharedString::from("Active"))
     } else {
         (
             theme.colors.apagado,
             SharedString::from("Waiting for daemon"),
-            theme.colors.apagado,
         )
     };
-    let (agent_env_dot, agent_env_label, agent_env_fg) = if daemon_ready {
-        (
-            theme.colors.luz,
-            SharedString::from("Active · nested session vars stripped"),
-            theme.colors.texto,
-        )
-    } else {
-        (
-            theme.colors.apagado,
-            SharedString::from("Waiting for daemon"),
-            theme.colors.apagado,
-        )
+    let env_value = |id: &'static str, detail: &'static str| {
+        settings_value(theme, Some(env_dot), env_label.clone())
+            .id(id)
+            .tooltip(text_tooltip(theme, vec![detail.into()]))
     };
 
-    let env_card = div()
-        .w_full()
-        .rounded(px(8.0))
-        .bg(theme.colors.carvao)
-        .border_1()
-        .border_color(chrome_hairline(theme))
-        .flex()
-        .flex_col()
-        .child(status_row(
-            "Daemon Connection",
-            Some(daemon_dot),
-            SharedString::from(daemon_text),
-            theme.colors.texto,
-            true,
-        ))
-        .child(status_row(
-            "Shell Integration",
-            Some(shell_dot),
-            shell_label,
-            shell_fg,
-            true,
-        ))
-        .child(status_row(
-            "Clean Agent Env",
-            Some(agent_env_dot),
-            agent_env_label,
-            agent_env_fg,
-            true,
-        ))
-        .child(status_row(
-            "Typography",
-            None,
-            SharedString::from(format!("Figtree · JetBrains Mono {font_size_display}")),
-            theme.colors.texto,
-            false,
-        ));
+    let status = settings_section(
+        theme,
+        "STATUS",
+        vec![
+            settings_row(theme, "Daemon Connection", None).child(settings_value(
+                theme,
+                Some(daemon_dot),
+                daemon_text.into(),
+            )),
+            settings_row(theme, "Shell Integration", None).child(env_value(
+                "settings-shell-integration",
+                "Follows prompts, commands and the current folder (OSC 133 and OSC 7)",
+            )),
+            settings_row(theme, "Clean Agent Env", None).child(env_value(
+                "settings-agent-env",
+                "New shells do not inherit another agent session's variables",
+            )),
+            settings_row(theme, "Typography", None).child(settings_value(
+                theme,
+                None,
+                format!("Figtree · JetBrains Mono {font_size_display}").into(),
+            )),
+        ],
+    );
 
     let on_toggle_motion = Rc::clone(&actions.on_toggle_reduced_motion);
-    let motion_hover = if model.reduced_motion {
-        theme.colors.dobra
-    } else {
-        theme.colors.papel.alpha(0.10)
-    };
-    let motion_card = div()
-        .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(theme.colors.carvao)
-        .border_1()
-        .border_color(chrome_hairline(theme))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .font(label_font.clone())
-                        .text_size(label_size)
-                        .line_height(label_lh)
-                        .text_color(theme.colors.papel)
-                        .child("Reduced Motion"),
-                )
-                .child(
-                    div()
-                        .font(body_font.clone())
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(theme.colors.apagado)
-                        .child("Disables smooth transitions and spring drawer motion"),
-                ),
-        )
-        .child(
-            div()
-                .id("settings-toggle-reduced-motion")
-                .w(px(62.0))
-                .h(px(26.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(if model.reduced_motion {
-                    theme.colors.dobra.alpha(0.80)
-                } else {
-                    theme.colors.noite
-                })
-                .border_1()
-                .border_color(if model.reduced_motion {
-                    theme.colors.asa.alpha(0.65)
-                } else {
-                    overlay_hairline(theme)
-                })
-                .font(metric_font)
-                .text_size(px(11.5))
-                .text_color(if model.reduced_motion {
-                    theme.colors.papel
-                } else {
-                    theme.colors.texto
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(motion_hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle_motion(window, cx);
-                })
-                .child(if model.reduced_motion { "On" } else { "Off" }),
-        );
+    let motion_toggle = row_button(
+        theme,
+        "settings-toggle-reduced-motion",
+        if model.reduced_motion { "On" } else { "Off" },
+        model.reduced_motion,
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        on_toggle_motion(window, cx);
+    });
 
     let age_track = ForgetAge::ALL.into_iter().enumerate().fold(
         segmented_track(theme, false),
@@ -593,43 +643,33 @@ fn render_general_tab(
             )
         },
     );
-    let forget_card = div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(theme.colors.carvao)
-        .border_1()
-        .border_color(chrome_hairline(theme))
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .font(label_font.clone())
-                        .text_size(label_size)
-                        .line_height(label_lh)
-                        .text_color(theme.colors.papel)
-                        .child("Forget Closed Sessions"),
-                )
-                .child(
-                    div()
-                        .font(body_font.clone())
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(theme.colors.apagado)
-                        .child("Default age in the Forget confirmation. Nothing is forgotten by itself."),
-                ),
-        )
-        .child(age_track);
+    let settings = settings_section(
+        theme,
+        "SETTINGS",
+        vec![
+            settings_row(
+                theme,
+                "Reduced Motion",
+                Some((
+                    "Disables smooth transitions and spring drawer motion".into(),
+                    theme.colors.apagado,
+                )),
+            )
+            .child(motion_toggle),
+            settings_row(
+                theme,
+                "Forget Closed Sessions",
+                Some((
+                    "Default age in the Forget confirmation. Nothing is forgotten by itself."
+                        .into(),
+                    theme.colors.apagado,
+                )),
+            )
+            .child(age_track),
+        ],
+    );
 
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let quick_hover_bg = theme.colors.papel.alpha(0.08);
     let quick_hover_fg = theme.colors.papel;
     let quick_btn = |id: &'static str, title: SharedString, hint: SharedString, cb: UiAction| {
@@ -685,6 +725,7 @@ fn render_general_tab(
 
     let quick_actions = div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -726,6 +767,7 @@ fn render_general_tab(
 
     div()
         .id("settings-general-body")
+        .track_scroll(&model.scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -734,9 +776,8 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(theme.geometry.spacing_md)
-        .child(env_card)
-        .child(motion_card)
-        .child(forget_card)
+        .child(settings)
+        .child(status)
         .child(quick_actions)
         .into_any_element()
 }
@@ -1077,6 +1118,7 @@ fn render_hooks_tab(
 
     div()
         .id("settings-hooks-body")
+        .track_scroll(&model.scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -1091,9 +1133,7 @@ fn render_hooks_tab(
         .into_any_element()
 }
 
-fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
-
+fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyElement {
     let entries: [(&'static str, SharedString); 17] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
@@ -1127,49 +1167,27 @@ fn render_shortcuts_tab(theme: &TermothTheme) -> AnyElement {
         ("Focus Pane Down", format_primary_alt_shortcut("↓")),
     ];
 
-    let mut table = div()
-        .w_full()
-        .rounded(px(8.0))
-        .bg(theme.colors.carvao)
-        .border_1()
-        .border_color(chrome_hairline(theme))
-        .flex()
-        .flex_col();
-
-    let total = entries.len() + nav_entries.len();
-    let all_rows = entries.into_iter().chain(nav_entries);
-    for (idx, (label, shortcut)) in all_rows.enumerate() {
-        let mut row = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(7.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .font(body_font.clone())
-                    .text_size(body_size)
-                    .line_height(body_lh)
-                    .text_color(theme.colors.texto)
-                    .child(label),
-            )
-            .child(keycap_badge(theme, shortcut));
-        if idx + 1 < total {
-            row = row.border_b_1().border_color(chrome_hairline(theme));
-        }
-        table = table.child(row);
-    }
+    let rows = |entries: &[(&'static str, SharedString)]| {
+        entries
+            .iter()
+            .map(|(label, shortcut)| {
+                settings_row(theme, *label, None).child(keycap_badge(theme, shortcut.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
 
     div()
         .id("settings-shortcuts-body")
+        .track_scroll(scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
         .p(theme.geometry.spacing_md)
-        .child(table)
+        .flex()
+        .flex_col()
+        .gap(theme.geometry.spacing_md)
+        .child(settings_section(theme, "WORKSPACE", rows(&entries)))
+        .child(settings_section(theme, "PANE FOCUS", rows(&nav_entries)))
         .into_any_element()
 }
