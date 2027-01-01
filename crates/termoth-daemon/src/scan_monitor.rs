@@ -93,6 +93,13 @@ pub(crate) struct ScanMonitor<T> {
     state: Arc<Mutex<State<T>>>,
 }
 
+/// A run that is marked as running and has yet to get its thread. Dropping it ends the run as
+/// failed.
+pub(crate) struct Claim<T> {
+    running: Running<T>,
+    roots: Vec<PathBuf>,
+}
+
 // Written out: deriving them would ask the same of `T`.
 impl<T> Clone for ScanMonitor<T> {
     /// Another handle to the same monitor.
@@ -152,6 +159,13 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
         Arc::strong_count(&self.state) > 1
     }
 
+    /// Drops a result that is too old to be shown.
+    pub(crate) fn drop_stale(&self, stale_after: Duration) {
+        lock(&self.state)
+            .last
+            .take_if(|last| last.finished_at.elapsed() >= stale_after);
+    }
+
     /// Returns the last finished scan without waiting, starting `scan` in the background when
     /// none is running and the last one is older than `interval` or used other roots. `scan`
     /// also gets the previous result.
@@ -161,8 +175,24 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
         roots: Vec<PathBuf>,
         interval: Duration,
         stale_after: Duration,
-        scan: impl FnOnce(&[PathBuf], Option<&T>) -> T + Send + 'static,
+        scan: impl FnOnce(&[PathBuf], Option<Arc<T>>) -> T + Send + 'static,
     ) -> ScanView<T> {
+        let (view, claim) = self.claim(roots, true, interval, stale_after);
+        match claim {
+            Some(claim) => claim.start(thread_name, view, scan),
+            None => view,
+        }
+    }
+
+    /// [`Self::view`] up to the start of the thread: a due scan is marked as running, if
+    /// `may_start`, and handed to the caller to [`Claim::start`]. Starts no thread itself.
+    pub(crate) fn claim(
+        &self,
+        roots: Vec<PathBuf>,
+        may_start: bool,
+        interval: Duration,
+        stale_after: Duration,
+    ) -> (ScanView<T>, Option<Claim<T>>) {
         let mut state = lock(&self.state);
         let recent = state
             .last
@@ -175,7 +205,8 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
             _ if state.failed => ScanView::Failed,
             _ => ScanView::Pending(None),
         };
-        let due = state.running.is_none()
+        let due = may_start
+            && state.running.is_none()
             && state
                 .last
                 .as_ref()
@@ -200,38 +231,46 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
                 });
         }
         drop(state);
-        let Some(sender) = sender else {
-            return view;
-        };
+        let claim = sender.map(|sender| Claim {
+            running: Running {
+                state: Arc::clone(&self.state),
+                finished: None,
+                _done: sender,
+            },
+            roots,
+        });
+        (view, claim)
+    }
+}
 
-        let shared = Arc::clone(&self.state);
+impl<T: Send + Sync + 'static> Claim<T> {
+    /// Starts the thread. `view` is what came with the claim.
+    pub(crate) fn start(
+        self,
+        thread_name: &str,
+        view: ScanView<T>,
+        scan: impl FnOnce(&[PathBuf], Option<Arc<T>>) -> T + Send + 'static,
+    ) -> ScanView<T> {
+        let Self { running, roots } = self;
         let spawned = thread::Builder::new()
             .name(thread_name.to_owned())
             .spawn(move || {
-                let mut running = Running {
-                    state: shared,
-                    finished: None,
-                    _done: sender,
-                };
+                let mut running = running;
                 let before = lock(&running.state)
                     .last
                     .as_ref()
                     .map(|last| Arc::clone(&last.scan));
-                let scan = Arc::new(scan(&roots, before.as_deref()));
+                let scan = Arc::new(scan(&roots, before));
                 running.finished = Some(Finished {
                     roots,
                     scan,
                     finished_at: Instant::now(),
                 });
             });
+        // A thread that did not start dropped `running`, which ended the run as failed.
         let Err(err) = spawned else {
             return view;
         };
-        {
-            let mut state = lock(&self.state);
-            state.running = None;
-            state.failed = true;
-        }
         tracing::warn!(error = %err, thread = thread_name, "could not start a background scan");
         match view {
             ScanView::Pending(_) => ScanView::Failed,
