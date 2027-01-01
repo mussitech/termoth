@@ -1481,7 +1481,7 @@ impl WorkspaceView {
         false
     }
 
-    fn handle_live_sidebar_card_enter(
+    fn handle_live_sidebar_section_enter(
         &mut self,
         tab_id: TabId,
         target_project_id: ProjectId,
@@ -1608,6 +1608,7 @@ impl WorkspaceView {
         if self.sidebar_open != open {
             self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
             self.sidebar_open = open;
+            self.sidebar_clicks.set(ClickSequence::default());
             if !open {
                 self.hovered_sidebar_project = None;
                 self.hovered_sidebar_tab = None;
@@ -6268,6 +6269,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.action_toggle_pin_tab(tab_id);
                             this.sync_focus(window, cx);
@@ -6294,11 +6298,12 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_drag_enter_card: {
+                on_drag_enter_section: {
                     let view = view.clone();
                     Rc::new(move |tab_id, target_project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_sidebar_card_enter(tab_id, target_project_id, cx) {
+                            if this.handle_live_sidebar_section_enter(tab_id, target_project_id, cx)
+                            {
                                 cx.notify();
                             }
                         });
@@ -6441,6 +6446,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.action_new_tab_in_project(project_id, cx);
                             this.sync_focus(window, cx);

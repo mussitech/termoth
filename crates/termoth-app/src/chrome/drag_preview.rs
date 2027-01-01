@@ -49,7 +49,7 @@ pub struct DraggedTab {
     pub badge: SessionBadgeKind,
     pub cursor_state: CursorState,
     pub pinned: bool,
-    pub card_color: WorkspaceColor,
+    pub workspace_color: WorkspaceColor,
 }
 
 /// Drag payload for swapping tiled split panes inside the active tab.
@@ -212,7 +212,7 @@ impl Render for DragPreviewView {
                 let accent = workspace_accent(&theme, ws.color);
                 let (metric_font, _, _) = mono_metric_font(&theme);
 
-                let mut card = div()
+                let mut section = div()
                     .w(sidebar_section_width(&theme))
                     .p(px(4.0))
                     .flex()
@@ -349,7 +349,7 @@ impl Render for DragPreviewView {
                                 .child(SharedString::from(format!("+{remaining} more"))),
                         );
                     }
-                    card = card.child(
+                    section = section.child(
                         div()
                             .w_full()
                             .flex()
@@ -366,10 +366,10 @@ impl Render for DragPreviewView {
                     );
                 }
 
-                card
+                section
             }
             PreviewKind::Tab(tab) => {
-                let surface_bg = workspace_active_surface(&theme, tab.card_color);
+                let surface_bg = workspace_active_surface(&theme, tab.workspace_color);
                 let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
                     div()
                         .w_full()

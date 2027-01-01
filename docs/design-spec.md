@@ -75,7 +75,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
   - `140ms` — micro-interactions (hover background, opacity action reveal, active pill state).
   - `180ms` — surface transitions (popover/menu open and close, focus ring settle).
   - `220ms` — structural layout transitions (sidebar collapse/expand, split drawer motion).
-- **Sidebar accordion:** workspace sections open and close over `160ms` with `ease_out_quint`, retargeting from the current height on rapid toggles. It snaps while any drag is active so drop targets stay put. Sidebar `×`, `⋮` and right-click are ignored if a section is moving at the press or at the release.
+- **Sidebar accordion:** workspace sections open and close over `160ms` with `ease_out_quint`, retargeting from the current height on rapid toggles. It snaps while any drag is active so drop targets stay put. Sidebar `×`, `⋮`, `+`, unpin, the empty-row add and right-click are ignored if a section is moving at the press or at the release.
 - **Mandatory reduced-motion support:** When the OS requests reduced motion, all transition durations resolve to `0ms` and the `NeedsYou` cursor switches from blinking to a steady high-contrast gold (`cursor` `#d9b36a`) indicator.
 
 ## 7. Strict Anti-Patterns
@@ -92,7 +92,7 @@ Sidebar workspace groups are borderless editorial sections directly on `carvao`:
 
 - **Header (`30px`, one row):** collapse chevron, `6px` color dot, name, inline tab count, then the fixed `× ⋮ +` actions (`×` and `⋮` appear on hover in reserved slots). A single click anywhere on the row, name included, toggles the section at once; on a workspace with no tabs it also selects the workspace. Right-click opens the workspace menu, whose first item, **Switch to Workspace**, selects it (disabled for the active one).
 - **Name:** double-click renames inline. The first click toggles the section and the second reverses it from the current height, so the section moves briefly and ends as it started.
-- **Multi-click:** a double-click belongs to where its first press landed, because rows can move under a still pointer. One that began on a name renames that workspace wherever the second click lands, and nothing under the pointer reacts. Tab, pane and empty-canvas double-click actions fire only when both clicks hit the same target.
+- **Multi-click:** rows can move under a still pointer, so a second or later click acts only when it lands on the exact target of the first press (a header outside its name, a name, a row, a button or the empty canvas); otherwise nothing happens. `×` and unpin never act on a second click. Repeated clicks on the same `+` or header keep acting. A double-click that began on a name renames that workspace wherever the second click lands, completing on release so that pressing again and dragging still drags.
 - **Collapsed attention:** an `8px` ring (`erro` for `Stuck`, else `cursor` for `NeedsYou`) when any hidden tab needs attention. It stays visible during inline rename.
 - **Body (expanded only):** an `18px` git subline aligned to the header (icon under the color dot, branch on the name's x; left-packed and never past the right edge of the `+`; plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `2px` rail in the workspace color.
 - **Rows:** only the active tab is tinted (`swatch` at 13% over `carvao`, `papel` at 8% for `default`) with a top-rim highlight and no border; hover uses a fainter tint (6% / 4%).
