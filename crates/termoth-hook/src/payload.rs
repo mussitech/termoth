@@ -47,13 +47,12 @@ const ARG_KEYS: [&str; 7] = [
     "script_args",
 ];
 /// Fields of one group of built-in agent tools that never change what runs or where it writes.
-/// Any field of a call that is neither displayed nor listed here is announced and raises the risk.
+/// Any field of a call that is neither displayed nor listed here is announced and raises the risk,
+/// unless [`is_shown_option`] shows it after the target.
 struct KnownTool {
     names: &'static [&'static str],
     /// Search, read and permission-prompt options: not shown and not announced.
     options: &'static [&'static str],
-    /// Options that change what is read: shown after the target, as `key=value`.
-    shown: &'static [&'static str],
     /// Like `options`, only while the value is a number or a boolean.
     switches: &'static [&'static str],
     /// What a file tool writes: announced, without raising risk if there is a path and no command.
@@ -75,7 +74,6 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
             "run_command",
         ],
         options: &[],
-        shown: &[],
         switches: &["persistent", "tty", "login"],
         data: &[],
         read_only: false,
@@ -83,7 +81,6 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["Read"],
         options: &["pages"],
-        shown: &[],
         switches: &["allow_large"],
         data: &[],
         read_only: true,
@@ -91,7 +88,6 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["Grep", "Glob"],
         options: &["output_mode"],
-        shown: &["pattern", "glob", "type"],
         switches: &[
             "-n",
             "-i",
@@ -109,7 +105,6 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["LS"],
         options: &["ignore"],
-        shown: &[],
         switches: &[],
         data: &[],
         read_only: true,
@@ -117,7 +112,6 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
         names: &["Write", "Edit", "MultiEdit"],
         options: &[],
-        shown: &[],
         switches: &[],
         data: &[
             "content",
@@ -150,6 +144,27 @@ const SCALAR_KEYS: [&str; 9] = [
     "limit",
     "WaitMsBeforeAsync",
     "SafeToAutoRun",
+];
+/// Search terms, shown at any length after the target of a call without a command.
+const SEARCH_KEYS: [&str; 3] = ["pattern", "query", "glob"];
+/// Parts of a key that names content, something to run, a path or more rights, whose string is never an option.
+const GUARDED_KEY_PARTS: [&str; 16] = [
+    "path",
+    "file",
+    "dir",
+    "dest",
+    "content",
+    "body",
+    "text",
+    "data",
+    "code",
+    "script",
+    "shell",
+    "string",
+    "value",
+    "sandbox",
+    "permission",
+    "sudo",
 ];
 /// Fields of an unknown tool that only address something: announced without raising risk.
 const ADDRESS_KEYS: [&str; 4] = ["owner", "repo", "branch", "ref"];
@@ -522,7 +537,7 @@ struct ExtractedPayload {
     tool_name: Option<String>,
     command: Option<ExtractedCommand>,
     target_path: Option<String>,
-    /// The `glob` of the tool input, which selects the files read: rated as a path.
+    /// The glob of the tool input, which selects the files read: rated as a path.
     path_filter: Option<String>,
     explicit_summary: Option<String>,
     /// The whole tool input, displayed when it holds neither a command nor a path.
@@ -802,10 +817,12 @@ pub fn prepare_hook_action(
         let joins = without_marker_kinds(&whole)
             == without_marker_kinds(&redact_json_parts(redactor, input))
             && redact_text(redactor, &shown) == shown;
-        extracted
-            .omissions
-            .rated
-            .push(ExtractedCommand::ShellString(text));
+        if names_something_to_run(input) {
+            extracted
+                .omissions
+                .rated
+                .push(ExtractedCommand::ShellString(text));
+        }
         if !joins {
             extracted.fallback_input = None;
             extracted.omissions.hide("input");
@@ -1057,15 +1074,21 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         }
     }
 
+    let path_filter = tool_input_val
+        .and_then(|input| {
+            // `Glob` selects files by its `pattern`; elsewhere a `pattern` searches content.
+            let glob_tool = tool_name.as_deref() == Some("Glob");
+            input.get(if glob_tool { "pattern" } else { "glob" })
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
     ExtractedPayload {
         json_event_name,
         tool_name,
         command,
         target_path,
-        path_filter: tool_input_val
-            .and_then(|input| input.get("glob"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        path_filter,
         explicit_summary,
         fallback_input,
         omissions,
@@ -1170,26 +1193,23 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     if default_value || bound || summary_text || option {
         return FieldEffect::Quiet;
     }
+    // Another path than the target is never harmless.
+    if PATH_KEYS.contains(&key) {
+        return FieldEffect::Raise;
+    }
     let escalates = matches!(
         key,
         "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
     );
-    let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
-    let shown = !has_command
-        && match call.tool {
-            Some(tool) => tool.shown.contains(&key) && scalar,
-            None => number_or_flag && !escalates && short(key) && value.as_str().is_none_or(short),
-        };
-    if shown {
+    let written = call.tool.is_some_and(|tool| tool.data.contains(&key));
+    if !has_command && scalar && !escalates && !written && is_shown_option(key, value) {
         return FieldEffect::Show;
     }
     let harmless = match call.tool {
         Some(tool) if tool.read_only && !has_command => {
-            let folded = key.to_ascii_lowercase();
             let runs = COMMAND_KEYS.contains(&key)
                 || ARG_KEYS.contains(&key)
-                || folded.contains("command")
-                || folded.contains("cmd")
+                || names_command(key)
                 || key == "shell";
             scalar && !runs && !escalates
         }
@@ -1201,6 +1221,43 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     } else {
         FieldEffect::Raise
     }
+}
+
+fn names_command(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    folded.contains("command") || folded.contains("cmd")
+}
+
+/// Whether a whole input is also rated as a command: one of its keys names something to run. The
+/// text of any other tool, such as a prompt or a search, is prose.
+fn names_something_to_run(input: &Value) -> bool {
+    input.as_object().is_some_and(|map| {
+        map.keys()
+            .any(|key| names_command(key) || key.eq_ignore_ascii_case("sql"))
+    })
+}
+
+/// Whether a scalar field of a call without a command is shown as `key=value`: a search term, a
+/// number or flag, or a short plain string whose key does not name anything guarded.
+fn is_shown_option(key: &str, value: &Value) -> bool {
+    if SEARCH_KEYS.contains(&key) {
+        return true;
+    }
+    let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
+    let Some(text) = value.as_str() else {
+        return short(key);
+    };
+    let folded = key.to_ascii_lowercase();
+    let guarded = TEXT_KEYS.contains(&key)
+        || ARG_KEYS.contains(&key)
+        || names_command(key)
+        || GUARDED_KEY_PARTS.iter().any(|part| folded.contains(part));
+    let number = text.bytes().all(|b| b.is_ascii_digit());
+    let plain = || {
+        text.chars()
+            .all(|c| is_plain(c) && !matches!(c, '/' | '\\' | '~'))
+    };
+    short(key) && short(text) && (number || !guarded && plain())
 }
 
 /// Appends argument fields to the command and records every tool input field left undisplayed.
@@ -1290,7 +1347,11 @@ fn note_omissions(
                 && !INPUT_KEYS.contains(&key)
                 && !root_path_keys.contains(&key)
         });
-    for (key, value) in input_map.into_iter().flatten().chain(flat_fields) {
+    // A fixed order: the map's own depends on the `serde_json` features the build turns on.
+    let mut fields: Vec<(&String, &Value)> =
+        input_map.into_iter().flatten().chain(flat_fields).collect();
+    fields.sort_by_key(|&(key, _)| key);
+    for (key, value) in fields {
         let key = key.as_str();
         if is_dir_key(key) && !is_blank(value) {
             folders.push((key, value));
@@ -1916,7 +1977,8 @@ fn classify_target_path(path: &str, classifier: &RiskClassifier) -> RiskAssessme
 }
 
 /// Whether sanitizing `text` for display removes printable characters, as an escape sequence with a
-/// body does. Colour codes are exempt, and so are invisible characters removed one by one.
+/// body does. Colour codes made of digits and `:` are exempt unless a `#` follows, and so are
+/// invisible characters removed one by one. A `;` ends a shell command, so it is not exempt.
 fn strips_printable_text(text: &str) -> bool {
     fn printable(text: &str) -> impl Iterator<Item = char> {
         text.chars().filter(|&c| {
@@ -1927,11 +1989,10 @@ fn strips_printable_text(text: &str) -> bool {
     let mut pieces = seven_bit.split("\u{1b}[");
     let mut uncoloured = pieces.next().unwrap_or_default().to_owned();
     for piece in pieces {
-        let code_end =
-            piece.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | ':'));
+        let code_end = piece.trim_start_matches(|c: char| c.is_ascii_digit() || c == ':');
         match code_end.strip_prefix('m') {
-            Some(rest) => uncoloured.push_str(rest),
-            None => {
+            Some(rest) if !rest.starts_with('#') => uncoloured.push_str(rest),
+            _ => {
                 uncoloured.push('[');
                 uncoloured.push_str(piece);
             }
@@ -1965,7 +2026,10 @@ fn build_summary(
         (None, None, None, None) => (Some(agent.as_str().to_owned()), event.as_str()),
     };
     let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
-    let subject = line(subject);
+    let mut subject = line(subject);
+    if extracted.explicit_summary.is_none() && redacted_cmd_display.is_none() {
+        subject = quote_before_options(subject, extracted);
+    }
     let Some(head) = head.map(|head| line(&head)) else {
         return (subject, None);
     };
@@ -1976,6 +2040,19 @@ fn build_summary(
     } else {
         (subject, Some("tool name"))
     }
+}
+
+/// Quotes a redacted path with spaces when options follow it, so that they stay apart.
+fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
+    if extracted.target_path.is_none()
+        || extracted.omissions.shown.is_empty()
+        || !path.contains(' ')
+    {
+        return path;
+    }
+    let mut quoted = String::new();
+    append_posix_quoted_arg(&mut quoted, &path);
+    quoted
 }
 
 /// The command text and, when it had to be dropped, the part left out of it.
@@ -2000,6 +2077,7 @@ fn build_redacted_command(
         (Some(cmd), None) => redact_trimmed(cmd, redactor),
         (None, Some(path)) => {
             let safe_path = redact_sanitize_and_bound_line(path, redactor, usize::MAX);
+            let safe_path = quote_before_options(safe_path, extracted);
             match extracted.tool_name.as_deref() {
                 Some(tool) => {
                     let safe_tool = redact_sanitize_and_bound_line(tool, redactor, usize::MAX);
