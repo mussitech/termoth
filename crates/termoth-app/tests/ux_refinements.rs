@@ -141,6 +141,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,
+        daemon_stamped: true,
         workspaces: vec![PersistedWorkspace {
             name: format!("Direct {direct_secret}"),
             root_path: format!("/workspace/{direct_secret}"),

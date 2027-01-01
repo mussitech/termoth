@@ -168,6 +168,9 @@ pub struct PersistedUiState {
     /// Process id of that daemon, only when it reports no instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_pid: Option<u32>,
+    /// `false` only for a file written before the daemon was recorded, even as unknown.
+    #[serde(default)]
+    pub daemon_stamped: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -181,6 +184,7 @@ impl Default for PersistedUiState {
             workspaces: Vec::new(),
             daemon_instance: None,
             daemon_pid: None,
+            daemon_stamped: true,
         }
     }
 }
@@ -252,6 +256,7 @@ impl PersistedUiState {
             workspaces,
             daemon_instance: None,
             daemon_pid: None,
+            daemon_stamped: true,
         }
     }
 
@@ -261,6 +266,9 @@ impl PersistedUiState {
         DaemonStamp {
             instance_id: self.daemon_instance,
             pid: self.daemon_pid,
+            old_format: !self.daemon_stamped
+                && self.daemon_instance.is_none()
+                && self.daemon_pid.is_none(),
         }
     }
 
@@ -268,6 +276,7 @@ impl PersistedUiState {
     pub fn set_daemon_stamp(&mut self, stamp: DaemonStamp) {
         self.daemon_instance = stamp.instance_id;
         self.daemon_pid = stamp.pid;
+        self.daemon_stamped = true;
     }
 
     /// Drops every saved tab, and with it every pane id. Workspaces stay.
@@ -1259,7 +1268,7 @@ mod tests {
         };
         let connected = DaemonStamp {
             instance_id: Some(2),
-            pid: None,
+            ..DaemonStamp::default()
         };
         // Another window renamed the workspace and restarted the daemon.
         let newer = layout("renamed", 2);

@@ -251,17 +251,26 @@ pub struct DaemonStamp {
     pub instance_id: Option<u64>,
     /// Process id, kept only for a daemon that reports no instance id.
     pub pid: Option<u32>,
+    /// Read from a layout file written before daemons were recorded in it.
+    pub old_format: bool,
 }
 
 /// Whether pane ids held for `layout` still name the same terminals on the connected daemon.
 ///
 /// Pane ids restart at 1 in every daemon. Daemons too old to report an instance are the same one
 /// only when both process ids are known and equal, and never after a restart this app asked for.
+///
+/// A file in the old format names no daemon at all. It is trusted once against a daemon without
+/// an instance id, so that upgrading the app does not drop the tabs; the next save records the
+/// daemon. A daemon with an instance id is newer than the one that wrote such a file.
 #[must_use]
 pub fn same_daemon(layout: DaemonStamp, connected: DaemonStamp, restarted: bool) -> bool {
     !restarted
         && match (layout.instance_id, connected.instance_id) {
-            (None, None) => matches!((layout.pid, connected.pid), (Some(a), Some(b)) if a == b),
+            (None, None) => {
+                layout.old_format
+                    || matches!((layout.pid, connected.pid), (Some(a), Some(b)) if a == b)
+            }
             (a, b) => a == b,
         }
 }
@@ -2093,6 +2102,7 @@ async fn identify(client: &DaemonClient) -> Result<(DaemonIdentity, DaemonStamp)
     let stamp = DaemonStamp {
         instance_id: identity.instance_id,
         pid,
+        old_format: false,
     };
     Ok((identity, stamp))
 }
@@ -3024,7 +3034,7 @@ mod tests {
     fn pane_ids_are_trusted_only_for_the_same_daemon_instance() {
         let id = |instance_id| DaemonStamp {
             instance_id,
-            pid: None,
+            ..DaemonStamp::default()
         };
         assert!(same_daemon(id(Some(1)), id(Some(1)), false));
         assert!(!same_daemon(id(Some(1)), id(Some(2)), false));
@@ -3032,8 +3042,8 @@ mod tests {
         assert!(!same_daemon(id(None), id(Some(2)), false));
         // Two daemons without ids: the same one only by a known, equal process id.
         let old = |pid| DaemonStamp {
-            instance_id: None,
             pid: Some(pid),
+            ..DaemonStamp::default()
         };
         assert!(same_daemon(old(10), old(10), false));
         assert!(!same_daemon(old(10), old(10), true));
@@ -3042,6 +3052,19 @@ mod tests {
         assert!(!same_daemon(id(None), id(None), false));
         // Which is not proof that a daemon asked to stop has left.
         assert!(!is_other_daemon(id(None), id(None)));
+
+        // A file in the old format is trusted against a daemon without an instance id only.
+        let file = DaemonStamp {
+            old_format: true,
+            ..DaemonStamp::default()
+        };
+        assert!(same_daemon(file, old(11), false));
+        assert!(same_daemon(file, id(None), false));
+        assert!(!same_daemon(file, id(Some(2)), false));
+        assert!(!same_daemon(file, old(11), true));
+        // A recorded id never falls back to that trust.
+        assert!(!same_daemon(id(Some(1)), old(11), false));
+        assert!(!same_daemon(old(10), id(None), false));
     }
 
     #[test]
