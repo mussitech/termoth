@@ -451,3 +451,36 @@ pub(crate) mod win {
         Ok(())
     }
 }
+
+/// The highest descriptor number [`start_isolated`] goes through.
+// shortcut: one call per number up to the limit; read the open ones instead if a descriptor above
+// this ever shows up.
+#[cfg(unix)]
+const MAX_SWEPT_FD: libc::c_int = 65_536;
+
+/// Makes the child lead its own session (its own process group, and no controlling terminal that an
+/// interactive shell could stop on) and keep only its standard descriptors.
+///
+/// `std` and the libraries here mark what they open close-on-exec, but on macOS some do so only
+/// after opening, so another thread's spawn can slip in between. Descriptors are marked rather
+/// than closed, which leaves the pipe `std` reports a failed exec on working until the exec.
+#[cfg(unix)]
+pub(crate) fn start_isolated(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `getdtablesize` takes no arguments and never fails.
+    let end = unsafe { libc::getdtablesize() }.min(MAX_SWEPT_FD);
+    let isolate = move || {
+        // SAFETY: `setsid` takes no arguments.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in 3..end {
+            // SAFETY: takes plain values; on a number that is not open it only fails.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs between fork and exec, where it only calls `setsid` and `fcntl`,
+    // which are async-signal-safe, and reads `errno`; it allocates and locks nothing.
+    unsafe { command.pre_exec(isolate) };
+}

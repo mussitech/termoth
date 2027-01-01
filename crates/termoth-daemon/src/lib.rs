@@ -24,6 +24,8 @@ mod control_plane;
 mod cwd_probe;
 mod live_text;
 mod lock_file;
+mod mthop_command;
+mod mthop_forget;
 mod offload;
 mod pane_actor;
 mod pane_start;

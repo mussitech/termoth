@@ -44,6 +44,67 @@ pub const MTHOP_BUS_STATE_MIN_MINOR: u16 = 7;
 /// [`ClientMessage::ListMthopPeerLocations`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_PEER_LOCATIONS_MIN_MINOR: u16 = 9;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ForgetMthopSessions`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_FORGET_MIN_MINOR: u16 = 10;
+
+/// One session to forget, as the person saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopForgetRequest {
+    /// [`MthopPeerLocated::key`].
+    pub key: u64,
+    /// `last_used_at_ms` of the summary shown. A session that the daemon's last read, made before
+    /// it runs `mthop`, finds used since, also a new one under the same name, is not forgotten. One
+    /// used after that read can still be.
+    pub last_used_at_ms: u64,
+    /// `pending_messages` of the summary shown. A session that the same read finds with more is not
+    /// forgotten. A message that arrives after that read can be dropped with the session.
+    pub pending_messages: u32,
+}
+
+/// Why the daemon would not forget a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopForgetRefusal {
+    /// Its process still runs.
+    StillOpen,
+    /// Its name is not one that can be given to `mthop`.
+    InvalidName,
+    /// No listed session has this key, or its name left the bus while a command for it failed, as
+    /// with a rename. Keys also change when the daemon restarts.
+    Gone,
+    /// It was used, or got more messages, since it was shown.
+    Changed,
+}
+
+/// What happened to one session of [`ClientMessage::ForgetMthopSessions`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopForgetOutcome {
+    /// `mthop` succeeded and the bus no longer has it.
+    Forgotten,
+    Refused(MthopForgetRefusal),
+    /// A short redacted reason.
+    Failed(String),
+}
+
+impl fmt::Debug for MthopForgetOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Forgotten => f.write_str("Forgotten"),
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopForgetResult {
+    pub key: u64,
+    pub outcome: MthopForgetOutcome,
+}
+
 /// Where an `mthop` session appears to run. The session's process id and last use are what the
 /// `mthop` bus declares; the daemon verifies only that process's ancestry. Good enough to focus a
 /// pane, never proof of who the session is.
@@ -731,6 +792,12 @@ pub enum ClientMessage {
     /// Query the `mthop` peers with the pane each one runs in. Send only when the daemon's
     /// `Pong` reports at least [`MTHOP_PEER_LOCATIONS_MIN_MINOR`].
     ListMthopPeerLocations,
+    /// Have `mthop` forget closed sessions, at most [`MAX_MTHOP_PEERS`]. The daemon finds each name
+    /// in the bus itself. Any process of the same user can ask. Send only when the daemon's `Pong`
+    /// reports at least [`MTHOP_FORGET_MIN_MINOR`].
+    ForgetMthopSessions {
+        sessions: Vec<MthopForgetRequest>,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -791,6 +858,10 @@ impl fmt::Debug for ClientMessage {
             Self::ListPacks => f.write_str("ListPacks"),
             Self::MthopBusState => f.write_str("MthopBusState"),
             Self::ListMthopPeerLocations => f.write_str("ListMthopPeerLocations"),
+            Self::ForgetMthopSessions { sessions } => f
+                .debug_struct("ForgetMthopSessions")
+                .field("sessions_len", &sessions.len())
+                .finish(),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -876,6 +947,7 @@ impl ClientMessage {
             | Self::ListPacks
             | Self::MthopBusState
             | Self::ListMthopPeerLocations
+            | Self::ForgetMthopSessions { .. }
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -989,6 +1061,10 @@ pub enum DaemonMessage {
     /// the order of [`DaemonMessage::MthopPeersList`].
     MthopPeerLocations {
         peers: Vec<MthopPeerLocated>,
+    },
+    /// Reply to [`ClientMessage::ForgetMthopSessions`], one result per session in its order.
+    MthopSessionsForgotten {
+        results: Vec<MthopForgetResult>,
     },
 }
 
@@ -1129,6 +1205,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopPeerLocations")
                 .field("peers_len", &peers.len())
                 .finish(),
+            Self::MthopSessionsForgotten { results } => f
+                .debug_struct("MthopSessionsForgotten")
+                .field("results_len", &results.len())
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1166,6 +1246,7 @@ impl DaemonMessage {
             | Self::PacksList { .. }
             | Self::MthopBusState { .. }
             | Self::MthopPeerLocations { .. }
+            | Self::MthopSessionsForgotten { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }
