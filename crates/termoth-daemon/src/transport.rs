@@ -309,6 +309,9 @@ pub(crate) struct BoundListener {
     endpoint: IpcEndpoint,
     #[cfg(unix)]
     socket_identity: Option<unix_fs::SocketIdentity>,
+    // Declared after `listener` so ownership is released only once the listener is closed.
+    #[cfg(unix)]
+    _endpoint_lock: unix_fs::EndpointLock,
 }
 
 impl fmt::Debug for BoundListener {
@@ -322,10 +325,15 @@ impl fmt::Debug for BoundListener {
 impl BoundListener {
     /// Binds a local IPC listener with owner-only security and stale-socket / duplicate-bind
     /// protection.
+    ///
+    /// Success means this process is the only owner of `endpoint` until the listener is dropped:
+    /// on Unix through an exclusive lock on `<socket>.lock` taken before the stale-socket probe,
+    /// on Windows through `FILE_FLAG_FIRST_PIPE_INSTANCE`. Otherwise fails with
+    /// [`DaemonError::AlreadyRunning`].
     pub(crate) async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
         #[cfg(unix)]
         {
-            unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
+            let endpoint_lock = unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
             let name = endpoint.to_local_socket_name()?;
             let opts = ListenerOptions::new().name(name).reclaim_name(false);
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -354,6 +362,7 @@ impl BoundListener {
                 listener,
                 endpoint,
                 socket_identity: Some(identity),
+                _endpoint_lock: endpoint_lock,
             })
         }
 
@@ -828,10 +837,12 @@ impl ClientOutboundReceiver {
 
 #[cfg(unix)]
 mod unix_fs {
-    use std::fs::{self, DirBuilder, Metadata, Permissions};
+    use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
     use std::io::ErrorKind;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::net::UnixStream;
@@ -953,11 +964,54 @@ mod unix_fs {
         Ok(())
     }
 
-    pub(super) async fn prepare_socket_path(path: &Path) -> Result<(), DaemonError> {
+    /// Exclusive advisory lock making this process the only owner of a socket path. The kernel
+    /// also releases it when the process dies. The lock file is never unlinked, because that
+    /// would let two processes lock different inodes.
+    #[derive(Debug)]
+    pub(super) struct EndpointLock(File);
+
+    impl Drop for EndpointLock {
+        fn drop(&mut self) {
+            // Explicit so a PTY child between `fork` and `exec` cannot keep the lock held.
+            let _ = self.0.unlock();
+        }
+    }
+
+    fn lock_endpoint(path: &Path, euid: u32) -> Result<EndpointLock, DaemonError> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(SOCKET_MODE_OWNER_ONLY)
+            .custom_flags(crate::sys::UNIX_OPEN_NOFOLLOW_NONBLOCK)
+            .open(&lock_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != euid {
+            return Err(DaemonError::UnsafeSocketPath {
+                path: lock_path,
+                reason: "IPC lock path is not a regular file owned by the current effective UID",
+            });
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(EndpointLock(file)),
+            Err(TryLockError::WouldBlock) => {
+                Err(DaemonError::AlreadyRunning(path.display().to_string()))
+            }
+            Err(TryLockError::Error(err)) => Err(DaemonError::Io(err)),
+        }
+    }
+
+    /// Takes ownership of the socket path and clears a stale socket left at it.
+    pub(super) async fn prepare_socket_path(path: &Path) -> Result<EndpointLock, DaemonError> {
         let parent = validate_basic_socket_path(path)?;
         let euid = crate::sys::effective_uid();
 
         ensure_owner_only_dir(parent, euid)?;
+        let lock = lock_endpoint(path, euid)?;
 
         match fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -1034,7 +1088,7 @@ mod unix_fs {
             Err(err) => return Err(DaemonError::Io(err)),
         }
 
-        Ok(())
+        Ok(lock)
     }
 
     fn ensure_owner_only_dir(dir: &Path, euid: u32) -> Result<(), DaemonError> {

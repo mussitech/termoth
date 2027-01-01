@@ -187,10 +187,17 @@ impl fmt::Debug for DaemonServer {
 }
 
 impl DaemonServer {
-    /// Opens the SQLite store, hardens/binds the owner-only IPC listener, and prepares
+    /// Takes ownership of the owner-only IPC endpoint, then opens the SQLite store and prepares
     /// [`DaemonServer`] to accept client connections.
+    ///
+    /// The store is not touched (no migration, supersede, or other write) unless this process owns
+    /// the endpoint, so a duplicate daemon fails with [`DaemonError::AlreadyRunning`] without
+    /// disturbing the live one. Clients connecting during startup wait until
+    /// [`Self::serve_until`] accepts them. If the store fails to open, the endpoint is released.
     pub async fn bind(config: DaemonConfig) -> Result<Self, DaemonError> {
         let redactor = Arc::new(Redactor::new()?);
+        // Must precede every store write.
+        let listener = BoundListener::bind(config.endpoint.clone()).await?;
         let store = StoreHandle::open(&config.store)?;
         let control_plane = Arc::new(ControlPlane::new(
             store.clone(),
@@ -198,7 +205,6 @@ impl DaemonServer {
             config.mthop_db_path.clone(),
             config.workspace_roots.clone(),
         )?);
-        let listener = BoundListener::bind(config.endpoint.clone()).await?;
         let (exited_tx, exited_rx) = mpsc::unbounded_channel();
 
         let pane_slots = Arc::new(Semaphore::new(config.max_panes.max(1)));
