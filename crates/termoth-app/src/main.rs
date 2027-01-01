@@ -72,6 +72,8 @@ macro_rules! define_app_action {
 
 define_app_action!(Quit, "termoth::Quit");
 #[cfg(target_os = "macos")]
+define_app_action!(About, "termoth::About");
+#[cfg(target_os = "macos")]
 define_app_action!(Hide, "termoth::Hide");
 #[cfg(target_os = "macos")]
 define_app_action!(HideOthers, "termoth::HideOthers");
@@ -83,6 +85,21 @@ fn configure_app_menus(cx: &mut App) {
 
     #[cfg(target_os = "macos")]
     {
+        cx.on_action(|_: &About, cx| {
+            // The menu dispatches from inside a window update, where the window cannot be taken.
+            cx.defer(|cx| {
+                let found = cx
+                    .windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<WorkspaceView>());
+                if let Some(window) = found
+                    && let Err(err) =
+                        window.update(cx, |view, window, cx| view.show_about(window, cx))
+                {
+                    tracing::warn!(error = %err, "could not open About");
+                }
+            });
+        });
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -92,6 +109,8 @@ fn configure_app_menus(cx: &mut App) {
             KeyBinding::new("cmd-alt-h", HideOthers, None),
         ]);
         cx.set_menus([Menu::new(APP_NAME).items([
+            MenuItem::action("About Termoth", About),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide Termoth", Hide),

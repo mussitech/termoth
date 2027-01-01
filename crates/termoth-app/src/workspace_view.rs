@@ -34,6 +34,7 @@ use termoth_ui::{
     smart_session_title,
 };
 
+use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -2484,6 +2485,12 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
+    /// Opens Settings on About, for the application menu.
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(SettingsSection::About, window, cx);
+        cx.notify();
+    }
+
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.control_plane.close_settings();
         self.settings_animate_enter = false;
@@ -2885,8 +2892,13 @@ impl WorkspaceView {
     }
 
     fn copy_command(&mut self, command: &'static str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
-        self.copied_command = Some(command);
+        self.copy_text(command.to_owned(), command, cx);
+    }
+
+    /// Copies `text` and marks the button named `key` as used for a moment.
+    fn copy_text(&mut self, text: String, key: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_command = Some(key);
         self._copy_reset_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1800))
@@ -5597,6 +5609,9 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::About => {
+                self.open_settings(SettingsSection::About, window, cx);
+            }
             PaletteCommand::RestartDaemon => {
                 self.open_daemon_restart(window, cx);
                 cx.notify();
@@ -7014,6 +7029,8 @@ impl WorkspaceView {
             active_section: self.control_plane.settings_section,
             daemon_state: self.daemon_state.clone(),
             daemon_embedded: self.daemon_embedded,
+            daemon_build: self.daemon_build.clone(),
+            details_copied: self.copied_command == Some(about::DETAILS_COPIED),
             font_size: self.font_size,
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
@@ -9192,6 +9209,21 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_copy_details: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let daemon = about::daemon_report(
+                                &this.daemon_state,
+                                this.daemon_embedded,
+                                &this.daemon_build,
+                            );
+                            this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
             };
             root = root.child(render_settings_sheet(
                 &theme,
