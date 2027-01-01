@@ -277,7 +277,9 @@ impl WorkspaceView {
             self.open_workspace_close(check.project, now, window, cx);
             return;
         }
-        self.workspace_close = None;
+        if self.workspace_close.take().is_some() {
+            self.enter_repeat_guard.closed_on_answer(Instant::now());
+        }
         self.sync_focus(window, cx);
         if !self.refuse_while_disconnected(cx) {
             self.close_workspace(check.project, window, cx);

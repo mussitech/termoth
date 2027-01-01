@@ -148,6 +148,11 @@ pub(super) struct QuotaState {
 }
 
 impl QuotaState {
+    /// Whether the sheet waits for the resume it asked, and closes when that succeeds.
+    pub(super) const fn awaits_answer(&self) -> bool {
+        matches!(&self.sheet, Sheet::Resume(choice) if choice.sent)
+    }
+
     pub(super) const fn sheet_open(&self) -> bool {
         !matches!(self.sheet, Sheet::Closed)
     }
@@ -402,6 +407,7 @@ impl WorkspaceView {
             Ok(pane_id) => {
                 if in_sheet {
                     // Closed first, so that the new tab can take the focus.
+                    self.enter_repeat_guard.closed_on_answer(Instant::now());
                     self.dismiss_quota(window, cx);
                 }
                 self.show_resumed(pending.asked, pane_id, pane, window, cx);
