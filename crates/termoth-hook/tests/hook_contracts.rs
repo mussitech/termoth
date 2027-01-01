@@ -1211,6 +1211,10 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
     let described = "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "Bash: echo ".len());
     let described_summary = format!("{header} Bash: echo {described}");
 
+    let patch_kept =
+        "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "apply_patch: echo ".len());
+    let patch_summary = format!("{header} apply_patch: echo {patch_kept}");
+
     let deep_dir = format!("/{}", "a".repeat(100));
     let deep_dir_input = serde_json::json!({ "command": "ls", "workdir": deep_dir }).to_string();
     let deep_dir_summary = format!("[in: ...{}] Bash: ls", "a".repeat(40));
@@ -1502,7 +1506,7 @@ sqlite3 app.db"#,
             r#"[not shown: content] mcp__fs__write a.txt"#,
             r#"[not shown: content]
 mcp__fs__write a.txt"#,
-            Elevated,
+            Normal,
         ),
         (
             HookAgent::Codex,
@@ -1736,7 +1740,7 @@ bash_command: d"#,
         (
             HookAgent::Claude,
             "Bash",
-            r#"{"command":"echo \u001b[4m#x"}"#,
+            r#"{"command":"echo \u001b[4m\u0001#x"}"#,
             "Bash: echo #x",
             "echo #x",
             Elevated,
@@ -1774,6 +1778,65 @@ bash_command: d"#,
             late_summary.as_str(),
             late_body.as_str(),
             Elevated,
+        ),
+        // The input is dropped from the text: what it would have said is still rated.
+        (
+            HookAgent::Generic,
+            "mcp__db__call",
+            r#"{"a":"TOKEN='abcd","b":"x'","query":"DROP TABLE users"}"#,
+            "[not shown: input] PermissionRequest mcp__db__call",
+            "[not shown: input]\nmcp__db__call",
+            Critical,
+        ),
+        // A cut patch is announced, unlike a cut command.
+        (
+            HookAgent::Codex,
+            "apply_patch",
+            long_input.as_str(),
+            patch_summary.as_str(),
+            long_body.as_str(),
+            Normal,
+        ),
+        // A shown option is rated as a path, and one naming a secret is not shown.
+        (
+            HookAgent::Generic,
+            "mcp__docs__tag",
+            r#"{"label":"docs/api","path":"a"}"#,
+            "mcp__docs__tag a label=docs/api",
+            "mcp__docs__tag a label=docs/api",
+            Normal,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__docs__export",
+            r#"{"output":".env","path":"a"}"#,
+            "mcp__docs__export a output=.env",
+            "mcp__docs__export a output=.env",
+            Critical,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__vault__open",
+            r#"{"passphrase":"hunter2","path":"a","pin":1234}"#,
+            "[not shown: passphrase, pin] mcp__vault__open a",
+            "[not shown: passphrase, pin]\nmcp__vault__open a",
+            Normal,
+        ),
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"command":"ls","SafeToAutoRun":true}"#,
+            "[not shown: SafeToAutoRun] run_command: ls",
+            "[not shown: SafeToAutoRun]\nls",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"[target: a] ls"}"#,
+            "Bash: [target: a] ls",
+            "\\[target: a] ls",
+            Normal,
         ),
     ] {
         let payload = format!(
