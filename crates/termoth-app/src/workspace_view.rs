@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div,
     Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, ScrollEvent, ScrollHandle, SharedString, Size, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, px,
+    KeyDownEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Size, SpringAnimation,
+    SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -40,7 +41,7 @@ use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
     AgentViewModel, AskedQuestion, ComposerInputOutcome, ComposerPasteError,
     MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction,
-    PeerCursorView, PeerLink, ReportScroll, append_composer_input, append_composer_paste,
+    PeerCursorView, PeerLink, PeerListArea, append_composer_input, append_composer_paste,
     clickable_peer_keys, effective_peer_filter, filter_inline_approvals, group_peers,
     offline_group_shown, peer_action, render_agent_view, resume_refusal_text,
     sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
@@ -158,6 +159,9 @@ pub(crate) const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis
 const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
 /// How long "That pane has closed" stays once the new list is in.
 const PEER_CLOSED_NOTICE_LINGER: Duration = Duration::from_secs(4);
+/// How long a successful forget is said, and how often it is looked at again while held.
+const PEER_FORGOTTEN_LINGER: Duration = Duration::from_secs(5);
+const PEER_FORGOTTEN_HELD_RECHECK: Duration = Duration::from_millis(500);
 
 /// What a tooltip says about one question between agents, redacted.
 struct QuestionText {
@@ -437,6 +441,54 @@ struct DaemonNotice {
     important: bool,
 }
 
+/// What the footer says until its `×`. Each kind has its own slot, so that none replaces another.
+#[derive(Default)]
+struct FooterNotices {
+    /// What a resume answered.
+    resume: Option<String>,
+    /// A resume is taking long; not true once it is answered.
+    resume_slow: bool,
+    /// A restart that failed.
+    restart: Option<DaemonNotice>,
+    /// Latest other daemon error; one slot, so repeats never pile up.
+    daemon: Option<DaemonNotice>,
+    /// An action was refused for lack of a daemon; not true once one answers.
+    offline: bool,
+}
+
+impl FooterNotices {
+    /// A failed restart and a later error are both said.
+    fn daemon_failed(&mut self, notice: DaemonNotice) {
+        if notice.important {
+            self.restart = Some(notice);
+        } else {
+            self.daemon = Some(notice);
+        }
+    }
+
+    /// Errors stay across a lost connection.
+    fn connected(&mut self) {
+        self.offline = false;
+    }
+
+    /// Only the failure of the restart being retried goes.
+    fn retry_restart(&mut self) {
+        self.restart = None;
+    }
+
+    fn text(&self) -> Option<String> {
+        let said = [
+            self.resume.as_deref(),
+            self.resume_slow.then_some(STILL_RESUMING),
+            self.restart.as_ref().map(|notice| notice.text.as_str()),
+            self.daemon.as_ref().map(|notice| notice.text.as_str()),
+            self.offline.then_some(NOT_CONNECTED_NOTICE),
+        ];
+        let said: Vec<&str> = said.into_iter().flatten().collect();
+        (!said.is_empty()).then(|| said.join(" · "))
+    }
+}
+
 /// Puts the person's Reduced Motion choice on the theme; without one the theme stays as it is.
 fn apply_reduced_motion(choice: Option<bool>, cx: &mut App) {
     if let Some(on) = choice {
@@ -467,8 +519,7 @@ pub struct WorkspaceView {
     daemon_error: Option<String>,
     daemon_build: DaemonBuild,
     daemon_restart_dialog: Option<DaemonRestartDialog>,
-    /// Latest non-fatal daemon error; one slot, so repeats never pile up.
-    daemon_notice: Option<DaemonNotice>,
+    notices: FooterNotices,
     /// Daemon the pane ids in `workspace` and `persisted_ui` belong to.
     layout_daemon: DaemonStamp,
     /// A connection must not write the layout, so its automatic first terminal is not saved.
@@ -498,7 +549,7 @@ pub struct WorkspaceView {
     /// The peer the arrow keys are on, by the daemon's key.
     agent_peer_cursor: Option<u64>,
     agent_peer_cursor_view: PeerCursorView,
-    peer_report_scroll: ReportScroll,
+    peer_list_area: PeerListArea,
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
@@ -516,6 +567,11 @@ pub struct WorkspaceView {
     peer_cursor_aim: Option<PeerAction>,
     /// Keys, clicks and wheel moves so far; a double-click counts once.
     presses: u64,
+    /// A pane shown on a workspace that had no terminal: it gets no keys until the person
+    /// clicks, uses a shortcut or goes to it.
+    keyless_pane: Option<PaneId>,
+    /// A press went to a pane: the rest of its click sequence must not reach that terminal.
+    swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
@@ -804,7 +860,7 @@ impl WorkspaceView {
             daemon_error: None,
             daemon_build: DaemonBuild::Current,
             daemon_restart_dialog: None,
-            daemon_notice: None,
+            notices: FooterNotices::default(),
             layout_daemon: persisted_ui.daemon_stamp(),
             hold_spawn_save: false,
             control_plane: ControlPlaneState::default(),
@@ -827,7 +883,7 @@ impl WorkspaceView {
             agent_offline_peers_expanded: false,
             agent_peer_cursor: None,
             agent_peer_cursor_view: PeerCursorView::default(),
-            peer_report_scroll: ReportScroll::default(),
+            peer_list_area: PeerListArea::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
             peer_notice: None,
@@ -837,6 +893,8 @@ impl WorkspaceView {
             peer_press: None,
             peer_cursor_aim: None,
             presses: 0,
+            keyless_pane: None,
+            swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
             agent_composer_draft: String::new(),
             agent_composer_target: None,
@@ -1143,6 +1201,7 @@ impl WorkspaceView {
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane_id) = self.workspace.active_pane()
+            && self.keyless_pane != Some(pane_id)
             && let Some(entry) = self.panes.get(&pane_id)
         {
             let handle = entry.canvas.read(cx).focus_handle();
@@ -2636,9 +2695,11 @@ impl WorkspaceView {
         if !self.workspace.contains_pane(pane_id) {
             return;
         }
-        if trigger == JumpTrigger::Enter {
-            self.enter_repeat_guard.arm(Instant::now());
+        match trigger {
+            JumpTrigger::Enter => self.enter_repeat_guard.arm(Instant::now()),
+            JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
         }
+        self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
         self.control_plane.close_asks_hub();
@@ -3069,11 +3130,8 @@ impl WorkspaceView {
             self.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.daemon.list_mthop_peers();
-        } else if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
-            self.daemon_notice = Some(DaemonNotice {
-                text: text.into(),
-                important: false,
-            });
+        } else {
+            self.notices.resume = Some(text.into());
         }
     }
 
@@ -3131,7 +3189,6 @@ impl WorkspaceView {
     ) {
         // Judged before the tab is added, which may make it the active one.
         let follow = resume_takes_focus(asked, self.person_at(), self.has_modal_or_inline_focus());
-        let had_terminal = self.workspace.active_pane().is_some();
         if !self.workspace.contains_pane(pane_id) {
             let summary = match pane {
                 ResumedPane::Listed(summary) => summary,
@@ -3164,11 +3221,43 @@ impl WorkspaceView {
             self.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
         } else {
             self.resumed_behind = Some(pane_id);
-            if !had_terminal {
-                // The new tab may be all its workspace shows; it still gets no keys.
-                window.focus(&self.focus_handle, cx);
-            }
         }
+    }
+
+    /// Fades a success notice out after a while, unless the pointer is over the list. Dropping
+    /// the task cancels.
+    fn dismiss_peer_report_later(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut wait = PEER_FORGOTTEN_LINGER;
+            let fade = loop {
+                cx.background_executor().timer(wait).await;
+                let fade = this.update_in(cx, |view, window, cx| {
+                    let held = matches!(view.control_plane.surface_mode, SurfaceMode::AgentView)
+                        && view.peer_list_area.holds_pointer(window);
+                    (!held).then(|| {
+                        view.peer_forget.fading = true;
+                        cx.notify();
+                        let theme = cx.global::<TermothTheme>();
+                        if theme.source.reduced_motion {
+                            Duration::ZERO
+                        } else {
+                            theme.motion.surface
+                        }
+                    })
+                });
+                match fade {
+                    Ok(Some(fade)) => break fade,
+                    Ok(None) => wait = PEER_FORGOTTEN_HELD_RECHECK,
+                    Err(_) => return,
+                }
+            };
+            cx.background_executor().timer(fade).await;
+            let _ = this.update(cx, |view, cx| {
+                view.peer_forget.report = None;
+                view.peer_forget.fading = false;
+                cx.notify();
+            });
+        })
     }
 
     fn expire_peer_notice(&mut self, cx: &mut Context<Self>) {
@@ -3382,7 +3471,8 @@ impl WorkspaceView {
         if self.peer_forget.running.is_some() {
             return;
         }
-        self.peer_report_scroll = ReportScroll::default();
+        self.peer_forget.leaving = None;
+        self.peer_forget.fading = false;
         if self.daemon.forget_mthop_sessions(plan.requests()) {
             self.peer_forget.report = None;
             self.peer_forget.running = Some(plan);
@@ -3419,7 +3509,7 @@ impl WorkspaceView {
         }
         self.daemon_state = DaemonConnectionState::Reconnecting;
         self.set_daemon_build(DaemonBuild::Current, window, cx);
-        self.daemon_notice = None;
+        self.notices.retry_restart();
         self.cancel_asks_hub_deny_reason_editing();
         self.asks_hub_action_guard_until = None;
         self.truncated_ask_ids.clear();
@@ -3667,7 +3757,7 @@ impl WorkspaceView {
                 self.daemon_embedded = embedded;
                 self.daemon_error = None;
                 self.set_daemon_build(daemon_build, window, cx);
-                self.daemon_notice = None;
+                self.notices.connected();
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -3686,6 +3776,8 @@ impl WorkspaceView {
                     .workspace
                     .active_project()
                     .map(|p| (p.name.clone(), p.root_path.clone()));
+                let was_bare =
+                    Selection::held(&self.workspace).is_some_and(|selected| selected.bare);
                 let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
                 // A failed read or a dropped layout is no reason to write: another window's file
                 // may be, or is, newer.
@@ -3711,6 +3803,9 @@ impl WorkspaceView {
                         previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
                     if !reselected && !changed {
                         self.select_workspace_with_tabs();
+                    }
+                    if was_bare && reselected {
+                        self.keyless_pane = self.workspace.active_pane();
                     }
                     self.sync_focus(window, cx);
                 }
@@ -3761,7 +3856,6 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
                 self.set_daemon_build(DaemonBuild::Current, window, cx);
-                self.daemon_notice.take_if(|notice| !notice.important);
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -3789,7 +3883,6 @@ impl WorkspaceView {
                 self.daemon_state = DaemonConnectionState::Disconnected;
                 self.daemon_embedded = false;
                 self.set_daemon_build(DaemonBuild::Current, window, cx);
-                self.daemon_notice.take_if(|notice| !notice.important);
                 self.cancel_asks_hub_deny_reason_editing();
                 self.asks_hub_action_guard_until = None;
                 self.truncated_ask_ids.clear();
@@ -3876,8 +3969,7 @@ impl WorkspaceView {
                                 && !self.has_modal_or_inline_focus()
                                 && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
                             {
-                                let handle = canvas.read(cx).focus_handle();
-                                window.focus(&handle, cx);
+                                self.focus_active_canvas(window, cx);
                             }
                             return;
                         }
@@ -4181,9 +4273,11 @@ impl WorkspaceView {
                 connection_generation,
             } => {
                 if self.daemon.is_accepted_generation(connection_generation) {
-                    self.say_about_resume(
-                        "Still resuming: the tab appears when the daemon answers",
-                    );
+                    if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        self.say_about_resume(STILL_RESUMING);
+                    } else {
+                        self.notices.resume_slow = true;
+                    }
                 }
             }
             DaemonUiEvent::MthopResumeFinished {
@@ -4194,6 +4288,9 @@ impl WorkspaceView {
                 let Some(pending) = self.peer_resume.take() else {
                     return;
                 };
+                self.notices.resume_slow = false;
+                self.peer_notice
+                    .take_if(|notice| notice.text.as_ref() == STILL_RESUMING);
                 if self.daemon.is_accepted_generation(connection_generation) {
                     self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
                 } else {
@@ -4202,7 +4299,11 @@ impl WorkspaceView {
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
                 if let Some(plan) = self.peer_forget.running.take() {
-                    self.peer_forget.report = Some(plan.report(&reply, |raw| self.sanitize(raw)));
+                    let report = plan.report(&reply, |raw| self.sanitize(raw));
+                    self.peer_forget.leaving = report
+                        .leaves_by_itself()
+                        .then(|| self.dismiss_peer_report_later(window, cx));
+                    self.peer_forget.report = Some(report);
                     // Forgetting also deletes messages, which may have been open questions.
                     self.daemon.list_mthop_peers_and_asks();
                 }
@@ -4303,10 +4404,7 @@ impl WorkspaceView {
                     text: daemon_error_notice(context, reason),
                     important: context == "restart_daemon",
                 };
-                // A failed restart is not replaced by a later, smaller error.
-                if notice.important || !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
-                    self.daemon_notice = Some(notice);
-                }
+                self.notices.daemon_failed(notice);
                 cx.notify();
             }
         }
@@ -4318,7 +4416,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_panes(existing, None, window, cx);
+        // `None` on an empty tree, where the saved layout picks the selection.
+        let keep = Selection::held(&self.workspace);
+        self.sync_panes(existing, keep, window, cx);
     }
 
     /// Gives each unknown pane a tab, then selects `keep` again, or else what was selected.
@@ -4528,8 +4628,10 @@ impl WorkspaceView {
             self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
         }
-        if let Some(keep) = keep {
-            keep.restore(&mut self.workspace);
+        if let Some(keep) = keep
+            && let Some(pane_id) = keep.restore(&mut self.workspace)
+        {
+            self.keyless_pane = Some(pane_id);
         }
 
         if attached_any {
@@ -5008,12 +5110,7 @@ impl WorkspaceView {
         if self.daemon.accepts_pane_ops() {
             return false;
         }
-        if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
-            self.daemon_notice = Some(DaemonNotice {
-                text: NOT_CONNECTED_NOTICE.to_owned(),
-                important: false,
-            });
-        }
+        self.notices.offline = true;
         cx.notify();
         true
     }
@@ -5654,6 +5751,36 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Gives a terminal shown without the keyboard the keyboard, and sends `keystroke` again so
+    /// that it arrives there. `false` when that terminal is not what is on screen.
+    fn hand_keyboard_over(
+        &mut self,
+        pane_id: PaneId,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace.active_pane() != Some(pane_id)
+            || !self.panes.contains_key(&pane_id)
+            || self.has_modal_or_inline_focus()
+            || !matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+        {
+            return false;
+        }
+        self.focus_active_canvas(window, cx);
+        let mut keystroke = keystroke.clone();
+        // A shortcut never types, whatever character the platform gave its key. Windows reports
+        // AltGr, which does type, as Control.
+        let mods = keystroke.modifiers;
+        if mods.platform || (mods.control && !cfg!(target_os = "windows")) {
+            keystroke.key_char = None;
+        }
+        window.defer(cx, move |window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        });
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -5675,6 +5802,14 @@ impl WorkspaceView {
         if self
             .enter_repeat_guard
             .drops(key == "enter", event.is_held, Instant::now())
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // A shortcut is how the keyboard asks for a tab; plain typing is not.
+        if (mods.platform || mods.control)
+            && let Some(pane_id) = self.keyless_pane.take()
+            && self.hand_keyboard_over(pane_id, &event.keystroke, window, cx)
         {
             cx.stop_propagation();
             return;
@@ -6976,7 +7111,8 @@ impl WorkspaceView {
             forget_age: self.forget_age.age,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
-            report_scroll: self.peer_report_scroll.clone(),
+            peer_report_fading: self.peer_forget.fading,
+            peer_list_area: self.peer_list_area.clone(),
             dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
@@ -7182,11 +7318,11 @@ impl WorkspaceView {
             monitor_open: self.monitor_modal_open,
             daemon_notice: match &self.daemon_build {
                 DaemonBuild::Current => None,
-                DaemonBuild::Unknown => Some(SharedString::from(format!(
-                    "{DAEMON_VERSION_UNKNOWN} · Restart…"
-                ))),
+                DaemonBuild::Unknown => {
+                    Some(SharedString::from(format!("{DAEMON_VERSION_UNKNOWN} ·")))
+                }
                 DaemonBuild::Older(version) => Some(SharedString::from(format!(
-                    "Daemon {version}, app {} · Restart…",
+                    "Daemon {version}, app {} ·",
                     env!("CARGO_PKG_VERSION")
                 ))),
                 DaemonBuild::Newer(version) => Some(SharedString::from(format!(
@@ -7197,10 +7333,7 @@ impl WorkspaceView {
             daemon_restart_offered: self.daemon_build.offers_restart(),
             resumed_behind: self.resumed_behind.is_some(),
             dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
-            error_notice: self
-                .daemon_notice
-                .as_ref()
-                .map(|notice| SharedString::from(notice.text.clone())),
+            error_notice: self.notices.text().map(SharedString::from),
         }
     }
 
@@ -7792,6 +7925,7 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.peer_forget.report = None;
+                        this.peer_forget.leaving = None;
                         cx.notify();
                     });
                 })
@@ -8445,7 +8579,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.daemon_notice = None;
+                        this.notices = FooterNotices::default();
                         cx.notify();
                     });
                 })
@@ -8869,12 +9003,19 @@ impl Render for WorkspaceView {
                 move |_, (), window, _| {
                     let pressed = view.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                        // The second click of a double-click is part of the first.
-                        if phase == DispatchPhase::Capture && event.click_count <= 1 {
-                            let _ = pressed.update(cx, |this, _| {
-                                this.presses = this.presses.wrapping_add(1);
-                            });
+                        if phase != DispatchPhase::Capture {
+                            return;
                         }
+                        let _ = pressed.update(cx, |this, cx| {
+                            this.keyless_pane = None;
+                            // The second click of a double-click is part of the first.
+                            if event.click_count <= 1 {
+                                this.presses = this.presses.wrapping_add(1);
+                                this.swallow_repeat_clicks = false;
+                            } else if this.swallow_repeat_clicks {
+                                cx.stop_propagation();
+                            }
+                        });
                     });
                     window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         let moved = event.delta.pixel_delta(window.line_height());
@@ -8990,6 +9131,7 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
                             let prev_pane = this.workspace.active_pane();
+                            this.swallow_repeat_clicks = true;
                             this.monitor_modal_open = false;
                             if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
                                 this.leave_agent_view_surface();
@@ -9416,6 +9558,7 @@ impl Render for WorkspaceView {
 }
 
 const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
+const STILL_RESUMING: &str = "Still resuming: the tab appears when the daemon answers";
 
 /// What becomes of the composer draft's terminal after the terminals or the selection changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9448,6 +9591,8 @@ fn carried_draft_target(
 struct Selection {
     project: ProjectId,
     tabs: Vec<(ProjectId, TabId)>,
+    /// The selected workspace had no terminal.
+    bare: bool,
 }
 
 impl Selection {
@@ -9466,15 +9611,18 @@ impl Selection {
                 .iter()
                 .map(|p| (p.id, p.active_tab))
                 .collect(),
+            bare: tree.active_pane().is_none(),
         })
     }
 
-    fn restore(self, tree: &mut WorkspaceTree) {
+    /// Returns the pane now shown where there was no terminal, which is not given the keyboard.
+    fn restore(self, tree: &mut WorkspaceTree) -> Option<PaneId> {
         for (project, tab) in self.tabs {
             // Fails for a workspace that had no tab, which keeps the new one.
             let _ = tree.select_tab(project, tab);
         }
         let _ = tree.select_project(self.project);
+        tree.active_pane().filter(|_| self.bare)
     }
 }
 
@@ -9713,7 +9861,34 @@ mod tests {
         assert!(tree.contains_pane(PaneId(2)));
         assert_eq!(tree.active_project_id(), Some(empty));
         assert_eq!(tree.active_pane(), None);
+
+        // A terminal found for the empty workspace is shown there, and reported as keyless.
+        let held = Selection::held(&tree).ok_or("no selection")?;
+        tree.add_tab(empty, TabId(3), "found", PaneId(3))?;
+        assert_eq!(held.restore(&mut tree), Some(PaneId(3)));
+        assert_eq!(tree.active_project_id(), Some(empty));
+        let held = Selection::held(&tree).ok_or("no selection")?;
+        assert_eq!(held.restore(&mut tree), None);
         Ok(())
+    }
+
+    #[test]
+    fn footer_errors_stay_until_dismissed_while_the_missing_daemon_does_not() {
+        let failed = |text: &str| super::DaemonNotice {
+            text: text.to_owned(),
+            important: false,
+        };
+        let mut notices = super::FooterNotices {
+            resume: Some("refused".to_owned()),
+            offline: true,
+            ..super::FooterNotices::default()
+        };
+        notices.daemon_failed(failed("spawn failed"));
+        notices.connected();
+        assert_eq!(notices.text().as_deref(), Some("refused · spawn failed"));
+        // A later error takes the daemon's slot, never the resume's.
+        notices.daemon_failed(failed("split failed"));
+        assert_eq!(notices.text().as_deref(), Some("refused · split failed"));
     }
 
     #[test]

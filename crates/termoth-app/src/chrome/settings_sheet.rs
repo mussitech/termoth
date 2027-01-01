@@ -583,7 +583,7 @@ fn render_general_tab(
     let env_value = |id: &'static str, detail: &'static str| {
         settings_value(theme, Some(env_dot), env_label.clone())
             .id(id)
-            .tooltip(text_tooltip(theme, vec![detail.into()]))
+            .tooltip(text_tooltip(theme, vec![SharedString::from(detail)]))
     };
 
     let status = settings_section(
