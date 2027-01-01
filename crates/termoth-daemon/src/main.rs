@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use termoth_daemon::{
     DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, StoreConfig, init_tracing,
-    wait_for_termination_signal,
+    survive_hangup_when_detached, wait_for_termination_signal,
 };
 use tokio::sync::oneshot;
 
@@ -86,6 +86,8 @@ async fn run_from_args() -> Result<(), DaemonError> {
         Some(path) => StoreConfig::Path(path),
         None => StoreConfig::Default,
     };
+
+    survive_hangup_when_detached();
 
     let config = DaemonConfig::new(endpoint, store)
         .with_default_mthop()
