@@ -1,6 +1,7 @@
 //! Which agent session each terminal was running, so it can be offered again after a restart.
 //!
-//! Only a session name mthop can take, its tool and whether it waits to be offered are stored.
+//! Only a session name mthop can take, its tool, its last use and whether it waits to be offered
+//! or was brought back are stored.
 //! A record is forgotten only when a connected daemon keeps saying, for [`CONFIRM_ENDED`], that
 //! its terminal is alive and the session is not in it. A daemon that shuts down closes its
 //! connections before its terminals, and one that crashes says nothing, so neither forgets.
@@ -20,6 +21,13 @@ use crate::control_plane_state::PeerPlace;
 /// How long a live terminal must be seen without its session before it counts as ended.
 const CONFIRM_ENDED: Duration = Duration::from_secs(15);
 
+/// How far a session's last use may run ahead of its record before the layout is saved for it.
+const USE_SAVED_EVERY_MS: u64 = 2 * 60 * 1000;
+
+/// A session used this much later than recorded was used somewhere else since. Well over what a
+/// record can be behind: [`USE_SAVED_EVERY_MS`] and one look at the sessions.
+const USED_SINCE_MS: u64 = 10 * 60 * 1000;
+
 /// One terminal's session as written to the layout file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RememberedSession {
@@ -29,6 +37,12 @@ pub struct RememberedSession {
     /// Its terminal is gone: offer it until it is resumed or dismissed.
     #[serde(default)]
     pub offered: bool,
+    /// Last use seen while it ran in this terminal, to within [`USE_SAVED_EVERY_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_ms: Option<u64>,
+    /// Brought back here by a resume, so its name stands for the tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed: bool,
 }
 
 impl RememberedSession {
@@ -37,6 +51,16 @@ impl RememberedSession {
             .tool
             .filter(|tool| matches!(tool.as_str(), "claude" | "agy" | "codex"));
         is_forgettable_name(&self.name).then_some(self)
+    }
+
+    /// The name is the same, but something else may have been done under it: the tool is another,
+    /// or it was used well after this terminal last ran it.
+    fn used_since(&self, peer: &MthopPeerSummary) -> bool {
+        let tool = tool_of(peer.agent.as_deref());
+        (self.tool.is_some() && tool.is_some() && self.tool != tool)
+            || self
+                .last_used_at_ms
+                .is_some_and(|seen| peer.last_used_at_ms.saturating_sub(seen) > USED_SINCE_MS)
     }
 }
 
@@ -70,20 +94,30 @@ pub fn lenient_sessions<'de, D: Deserializer<'de>>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
     Resume(MthopResumeRequest),
+    /// Can be resumed, but was used elsewhere since: never without its own click.
+    UsedSince(MthopResumeRequest),
     Blocked(MthopResumeRefusal),
     Forgotten,
     /// Open in that terminal of Termoth.
     Elsewhere(PaneId),
 }
 
-/// What the latest peer list says about `name`. `None` shows no strip.
+/// What the latest peer list says about `session`. `None` shows no strip.
 #[must_use]
-pub fn offer(name: &str, peers: &[MthopPeerSummary], places: &[PeerPlace]) -> Option<Offer> {
+pub fn offer(
+    session: &RememberedSession,
+    peers: &[MthopPeerSummary],
+    places: &[PeerPlace],
+) -> Option<Offer> {
     // Without one place per peer the daemon is too old, and without peers mthop is missing.
     if peers.is_empty() || places.len() != peers.len() {
         return None;
     }
-    let Some((peer, place)) = peers.iter().zip(places).find(|(peer, _)| peer.name == name) else {
+    let Some((peer, place)) = peers
+        .iter()
+        .zip(places)
+        .find(|(peer, _)| peer.name == session.name)
+    else {
         return Some(Offer::Forgotten);
     };
     match place.location {
@@ -92,12 +126,14 @@ pub fn offer(name: &str, peers: &[MthopPeerSummary], places: &[PeerPlace]) -> Op
         _ => return None,
     }
     let resumable = place.resume?;
+    let request = MthopResumeRequest {
+        key: resumable.key,
+        last_used_at_ms: peer.last_used_at_ms,
+    };
     Some(match resumable.blocked {
         Some(why) => Offer::Blocked(why),
-        None => Offer::Resume(MthopResumeRequest {
-            key: resumable.key,
-            last_used_at_ms: peer.last_used_at_ms,
-        }),
+        None if session.used_since(peer) => Offer::UsedSince(request),
+        None => Offer::Resume(request),
     })
 }
 
@@ -170,6 +206,18 @@ impl SessionMemory {
         self.missing_since.clear();
     }
 
+    /// Lets the strip of every terminal not typed in appear, if this peer list has an answer.
+    pub fn show_offers(&mut self, peers: &[MthopPeerSummary], places: &[PeerPlace]) {
+        for (&pane, session) in &self.panes {
+            if session.offered
+                && !self.typed.contains(&pane)
+                && offer(session, peers, places).is_some()
+            {
+                self.shown.insert(pane);
+            }
+        }
+    }
+
     /// Learns from one peer list. `live` are the terminals running now. `true` when a record
     /// changed and the layout has to be saved.
     pub fn observe(
@@ -184,6 +232,7 @@ impl SessionMemory {
         }
         let mut changed = false;
         let mut present: HashSet<PaneId> = HashSet::new();
+        let mut outside: HashSet<&str> = HashSet::new();
         for (peer, place) in peers.iter().zip(places) {
             if peer.status == MthopPeerStatus::Offline
                 || place.location == MthopPeerLocation::Closed
@@ -195,44 +244,57 @@ impl SessionMemory {
                 MthopPeerLocation::InPane(pane) if live.contains(&pane) => Some(pane),
                 _ => None,
             };
-            // Open outside Termoth: nothing here offers it. Open in a terminal: the offers stay
-            // to point there, and other terminals drop what they last saw of it.
-            let elsewhere: Vec<PaneId> = self
+            let Some(pane) = here else {
+                outside.insert(&peer.name);
+                continue;
+            };
+            // The offers stay to point there; other terminals drop what they last saw of it.
+            let moved: Vec<PaneId> = self
                 .panes
                 .iter()
-                .filter(|(pane, session)| {
-                    Some(**pane) != here
-                        && session.name == peer.name
-                        && session.offered != here.is_some()
+                .filter(|(other, session)| {
+                    **other != pane && session.name == peer.name && !session.offered
                 })
-                .map(|(pane, _)| *pane)
+                .map(|(other, _)| *other)
                 .collect();
-            for pane in elsewhere {
-                self.forget(pane);
+            for other in moved {
+                self.forget(other);
                 changed = true;
             }
-            if let Some(pane) = here {
-                present.insert(pane);
-                let session = RememberedSession {
-                    name: peer.name.clone(),
-                    tool: tool_of(peer.agent.as_deref()),
-                    offered: false,
-                };
-                if self.panes.get(&pane) != Some(&session) {
-                    self.forget(pane);
-                    self.panes.insert(pane, session);
-                    changed = true;
-                }
+            present.insert(pane);
+            let known = self
+                .panes
+                .get(&pane)
+                .filter(|known| known.name == peer.name);
+            let seen = known.and_then(|known| known.last_used_at_ms);
+            let used = peer.last_used_at_ms;
+            let session = RememberedSession {
+                name: peer.name.clone(),
+                tool: tool_of(peer.agent.as_deref()),
+                offered: false,
+                // Kept a little behind, so that a busy session does not save at every look.
+                last_used_at_ms: seen
+                    .filter(|seen| seen.abs_diff(used) < USE_SAVED_EVERY_MS)
+                    .or((used > 0).then_some(used)),
+                resumed: known.is_some_and(|known| known.resumed),
+            };
+            if self.panes.get(&pane) != Some(&session) {
+                self.forget(pane);
+                self.panes.insert(pane, session);
+                changed = true;
             }
         }
 
         let mut ended = Vec::new();
         for (&pane, session) in &self.panes {
-            if session.offered {
-                if !self.typed.contains(&pane) && offer(&session.name, peers, places).is_some() {
-                    self.shown.insert(pane);
-                }
-            } else if present.contains(&pane) || !live.contains(&pane) {
+            // An offer leaves once its session stays open outside Termoth; a running session once
+            // it stays gone from its live terminal. One look proves neither.
+            let stands = if session.offered {
+                !outside.contains(session.name.as_str())
+            } else {
+                present.contains(&pane) || !live.contains(&pane)
+            };
+            if stands {
                 self.missing_since.remove(&pane);
             } else if now.duration_since(*self.missing_since.entry(pane).or_insert(now))
                 >= CONFIRM_ENDED
@@ -244,6 +306,7 @@ impl SessionMemory {
             self.forget(pane);
             changed = true;
         }
+        self.show_offers(peers, places);
         changed
     }
 }

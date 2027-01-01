@@ -889,6 +889,8 @@ pub struct ProjectState {
     pub collapsed: bool,
     pub tabs: Vec<TabState>,
     pub active_tab: TabId,
+    /// Stays when its last tab closes, because other tabs of it are still to appear.
+    pub kept_when_empty: bool,
 }
 
 impl ProjectState {
@@ -910,6 +912,7 @@ impl ProjectState {
             collapsed: false,
             tabs: vec![initial_tab],
             active_tab,
+            kept_when_empty: false,
         }
     }
 
@@ -1052,6 +1055,13 @@ impl WorkspaceTree {
         Ok(())
     }
 
+    /// Says which workspaces stay when their last tab closes.
+    pub fn keep_when_empty(&mut self, kept: impl Fn(ProjectId) -> bool) {
+        for project in &mut self.projects {
+            project.kept_when_empty = kept(project.id);
+        }
+    }
+
     /// Adds a new single-pane tab to `project_id` and makes it active.
     pub fn add_tab(
         &mut self,
@@ -1162,7 +1172,8 @@ impl WorkspaceTree {
 
     /// Removes `target` from its split tree, promotes its sibling automatically (zero
     /// degenerate empty splits), updates `active_pane` to a surviving neighbor, or removes
-    /// the empty tab cleanly if `target` was the last pane in that tab.
+    /// the empty tab cleanly if `target` was the last pane in that tab. A project left without tabs
+    /// goes too, unless it is [`ProjectState::kept_when_empty`].
     pub fn close_pane(&mut self, target: PaneId) -> Result<ClosePaneOutcome, LayoutError> {
         let mut location: Option<(usize, usize)> = None;
         'outer: for (p_idx, project) in self.projects.iter().enumerate() {
@@ -1237,6 +1248,9 @@ impl WorkspaceTree {
                                 project.active_tab = fallback_tab.id;
                             }
                         }
+                        project_has_remaining_tabs = true;
+                    } else if project.kept_when_empty {
+                        project.active_tab = TabId(0);
                         project_has_remaining_tabs = true;
                     }
                 }

@@ -536,6 +536,9 @@ pub struct WorkspaceView {
     layout_daemon: DaemonStamp,
     /// A connection must not write the layout, so its automatic first terminal is not saved.
     hold_spawn_save: bool,
+    /// The file may hold a newer layout than this window: only a change the person makes is
+    /// worth writing over it.
+    hold_autosave: Cell<bool>,
     control_plane: ControlPlaneState,
     hook_inspector: HookInspectorState,
     /// Hash of the raw pane titles behind the inspector's pane labels.
@@ -854,14 +857,15 @@ impl WorkspaceView {
         let pid_poll_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
-                let keep_alive = this.update(cx, |view, _| {
+                let keep_alive = this.update(cx, |view, cx| {
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
                             .is_some_and(UiStateSaver::has_unsaved);
-                        if view.resume.poll_is_due(unsaved) {
+                        view.poll_recall(unsaved, cx);
+                        if view.resume.poll_is_due() {
                             view.daemon.list_mthop_peers();
                         }
                     }
@@ -885,6 +889,7 @@ impl WorkspaceView {
             notices: FooterNotices::default(),
             layout_daemon: persisted_ui.daemon_stamp(),
             hold_spawn_save: false,
+            hold_autosave: Cell::new(false),
             control_plane: ControlPlaneState::default(),
             hook_inspector: HookInspectorState::default(),
             hook_labels_key: 0,
@@ -1001,7 +1006,16 @@ impl WorkspaceView {
         !self.persisted_hydrated && self.workspace.projects().is_empty()
     }
 
+    /// Saves a change nobody made by hand.
+    fn autosave_layout(&self) {
+        if !self.hold_autosave.get() {
+            self.schedule_ui_state_save();
+        }
+    }
+
+    /// Saves a change the person made.
     fn schedule_ui_state_save(&self) {
+        self.hold_autosave.set(false);
         let Some(saver) = self.ui_state_saver.as_ref() else {
             return;
         };
@@ -1120,7 +1134,7 @@ impl WorkspaceView {
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
-        self.resume.memory.forget(pane_id);
+        self.resume.pane_closed(pane_id);
         let before_blocking = self
             .is_approval_surface_visible()
             .then(|| self.blocking_ask_order());
@@ -1322,7 +1336,12 @@ impl WorkspaceView {
             .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
             .map(|p| self.sanitized_tab_fallback_title(&p.root_path))
             .unwrap_or_else(|| "Shell".to_owned());
-        smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
+        smart_session_title(
+            self.resumed_name(pane_id),
+            osc.as_deref(),
+            cwd.as_deref(),
+            &fallback,
+        )
     }
 
     fn pane_display_title(&self, pane_id: PaneId) -> String {
@@ -1350,7 +1369,12 @@ impl WorkspaceView {
         } else {
             self.sanitized_tab_fallback_title(&project.root_path)
         };
-        smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
+        smart_session_title(
+            self.resumed_name(tab.active_pane),
+            osc.as_deref(),
+            cwd.as_deref(),
+            &fallback,
+        )
     }
 
     fn tab_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
@@ -3245,7 +3269,7 @@ impl WorkspaceView {
                 let tab_id = self.alloc_tab_id();
                 add_tab_behind(&mut self.workspace, project_id, tab_id, title, pane_id);
             }
-            self.sync_panes(vec![summary], keep, window, cx);
+            self.sync_panes(vec![summary], keep, false, window, cx);
             self.daemon.list_pane_pids();
             self.schedule_ui_state_save();
         }
@@ -3620,12 +3644,12 @@ impl WorkspaceView {
         found.is_some_and(|id| self.workspace.select_project(id).is_ok())
     }
 
-    /// Moves off a workspace with no terminal when another one has some.
+    /// Moves off a workspace with no terminal, now or on its way, when another one has some.
     fn select_workspace_with_tabs(&mut self) {
         if self
             .workspace
             .active_project()
-            .is_some_and(|p| !p.tabs.is_empty())
+            .is_some_and(|p| !p.tabs.is_empty() || self.resume.has_recall(p.id))
         {
             return;
         }
@@ -3828,11 +3852,15 @@ impl WorkspaceView {
                     }
                     None => (None, false),
                 };
+                if rebuild {
+                    self.hold_autosave.set(hold_save);
+                }
                 self.layout_daemon = daemon;
                 // Set aside while the terminals are listed: a reconcile here would judge the
                 // draft against a half-built tree.
                 let pinned = self.agent_composer_target.take();
                 let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
+                self.resume.keep_live_shells(&live);
                 self.sync_existing_panes(existing_panes, window, cx);
                 if rebuild {
                     let reselected =
@@ -3855,7 +3883,6 @@ impl WorkspaceView {
                 let mut auto_spawn = none_live && self.workspace.projects().is_empty();
                 // Saved tabs come back, and then no other terminal is needed.
                 self.resume_recall(cx);
-                auto_spawn |= self.resume.is_spawning();
                 if (changed || none_live)
                     && let Some(project) = self.workspace.active_project()
                     && project.tabs.is_empty()
@@ -3944,6 +3971,9 @@ impl WorkspaceView {
                 if !self.daemon.is_accepted_generation(connection_generation) {
                     return;
                 }
+                if self.defer_pane_list() {
+                    return;
+                }
                 // Asked for to find panes that have no tab; the others stay as they are.
                 let missing: Vec<PaneSummary> = panes
                     .into_iter()
@@ -3953,8 +3983,9 @@ impl WorkspaceView {
                 if !missing.is_empty() {
                     self.sync_existing_panes(missing, window, cx);
                     self.daemon.list_pane_pids();
-                    self.schedule_ui_state_save();
+                    self.autosave_layout();
                 }
+                self.spawn_next_recall(cx);
             }
             DaemonUiEvent::PanePids {
                 daemon_pid,
@@ -4166,7 +4197,7 @@ impl WorkspaceView {
                 self.sync_find_after_pane_switch(prev_pane, cx);
                 self.sync_focus(window, cx);
                 self.daemon.list_pane_pids();
-                self.schedule_ui_state_save();
+                self.autosave_layout();
             }
             DaemonUiEvent::ApprovalRequest {
                 request,
@@ -4476,7 +4507,7 @@ impl WorkspaceView {
     ) {
         // `None` on an empty tree, where the saved layout picks the selection.
         let keep = Selection::held(&self.workspace);
-        self.sync_panes(existing, keep, window, cx);
+        self.sync_panes(existing, keep, true, window, cx);
     }
 
     /// Gives each unknown pane a tab, then selects `keep` again, or else what was selected.
@@ -4484,6 +4515,7 @@ impl WorkspaceView {
         &mut self,
         existing: Vec<PaneSummary>,
         keep: Option<Selection>,
+        for_waiting_tabs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4553,14 +4585,7 @@ impl WorkspaceView {
                             .and_then(|s| s.cwd.as_deref())
                             .and_then(sanitize_local_cwd)
                     })
-                    .unwrap_or_else(|| {
-                        // A workspace with nothing live keeps the folder it was saved with.
-                        if ws.root_path.is_empty() {
-                            self.default_cwd.clone()
-                        } else {
-                            PathBuf::from(&ws.root_path)
-                        }
-                    });
+                    .unwrap_or_else(|| self.default_cwd.clone());
                 self.watch_path(&root_path);
                 let ws_name = if !ws.name.trim().is_empty() && ws.name.trim() != "/" {
                     ws.name.clone()
@@ -4584,7 +4609,7 @@ impl WorkspaceView {
                 }
 
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
-                self.queue_recall(project_id, ws.recall);
+                let mut selected_tab = None;
                 for (persisted_tab, live_panes) in matched_tabs {
                     self.resume.adopt_tab(&persisted_tab, &live_panes);
                     let Some(&first_pane) = live_panes.first() else {
@@ -4616,10 +4641,17 @@ impl WorkspaceView {
                     if persisted_tab.pinned {
                         pinned_tab_ids.push(tab_id);
                     }
+                    if persisted_tab.selected {
+                        selected_tab = Some(tab_id);
+                    }
                 }
                 for pinned_id in pinned_tab_ids {
                     let _ = self.workspace.toggle_pin_tab(pinned_id);
                 }
+                if let Some(tab_id) = selected_tab {
+                    let _ = self.workspace.select_tab(project_id, tab_id);
+                }
+                self.queue_recall(project_id, ws.recall, &summary_by_id);
             }
             if let Some(project_id) = saved_active {
                 let _ = self.workspace.select_project(project_id);
@@ -4635,6 +4667,12 @@ impl WorkspaceView {
         }
 
         let keep = keep.or_else(|| Selection::of(&self.workspace));
+        let waiting = if for_waiting_tabs {
+            self.adopt_recalled(&summary_by_id)
+        } else {
+            BTreeSet::new()
+        };
+        ordered_ids.retain(|pane_id| !waiting.contains(pane_id));
         let mut attached_any = false;
         for pane_id in ordered_ids {
             let Some(summary) = summary_by_id.get(&pane_id) else {
@@ -4692,6 +4730,7 @@ impl WorkspaceView {
         {
             self.keyless_pane = Some(pane_id);
         }
+        self.show_ready_recalls(window, cx);
 
         if attached_any {
             self.reconcile_agent_composer_target();
@@ -5046,7 +5085,8 @@ impl WorkspaceView {
         let resolved_title = self.panes.get(&tab_active_pane).and_then(|entry| {
             let osc = entry.title.as_deref().map(|raw| self.sanitize(raw));
             let cwd = entry.cwd.as_deref().map(|raw| self.sanitize_path(raw));
-            let resolved = smart_session_title(None, osc.as_deref(), cwd.as_deref(), "");
+            let resumed = self.resumed_name(tab_active_pane);
+            let resolved = smart_session_title(resumed, osc.as_deref(), cwd.as_deref(), "");
             (!resolved.is_empty()).then_some(resolved)
         });
 
@@ -5261,7 +5301,8 @@ impl WorkspaceView {
             .workspace
             .projects()
             .iter()
-            .any(|p| p.id == project_id && !p.tabs.is_empty());
+            .any(|p| p.id == project_id && !p.tabs.is_empty())
+            || self.resume.has_shells(project_id);
         if has_panes && self.refuse_while_disconnected(cx) {
             return;
         }
@@ -5270,9 +5311,10 @@ impl WorkspaceView {
             self.hovered_sidebar_project = None;
         }
         let prev_pane = self.workspace.active_pane();
-        let Ok(pane_ids) = self.workspace.close_project(project_id) else {
+        let Ok(mut pane_ids) = self.workspace.close_project(project_id) else {
             return;
         };
+        pane_ids.extend(self.resume.drop_workspace(project_id));
         for pane_id in pane_ids {
             if let Some(removed) = self.panes.remove(&pane_id) {
                 removed
@@ -8951,6 +8993,13 @@ impl Render for WorkspaceView {
                 active_pane,
                 zoomed_pane,
                 pane_count: split_pane_count,
+                width: (window_width
+                    - if self.sidebar_open {
+                        f32::from(theme.geometry.sidebar_width)
+                    } else {
+                        0.0
+                    })
+                .max(0.0),
                 pane_headers: &pane_headers,
                 inline_rename: self.inline_rename.as_ref(),
                 dragging_pane,

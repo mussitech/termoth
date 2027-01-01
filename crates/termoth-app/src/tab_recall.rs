@@ -4,6 +4,7 @@
 //! environment or screen text.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use termoth_protocol::PaneId;
@@ -13,6 +14,7 @@ use termoth_ui::layout::{
 };
 
 use crate::state_persist::{MAX_PERSISTED_TABS_PER_WORKSPACE, PersistedTab};
+use crate::workspace_view::sanitize_local_cwd;
 
 /// One node of a split tree in reading order. The list is flat, so a deep tree never nests the
 /// JSON past what its reader takes.
@@ -174,11 +176,55 @@ pub fn tabs_to_recall(
     open.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
     for (position, tab) in open.iter_mut().enumerate() {
         tab.position = Some(position);
+        // The terminals opened for it went with that daemon.
+        tab.opened.clear();
         for session in tab.sessions.values_mut() {
             session.offered = true;
         }
     }
     open
+}
+
+/// The folder the saved terminal `old` of `tab` opens in.
+#[must_use]
+pub fn folder_of(tab: &PersistedTab, old: u64, root: &Path) -> PathBuf {
+    tab.pane_dirs
+        .get(&old)
+        .and_then(|dir| sanitize_local_cwd(dir))
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
+/// Which live terminals already stand for one of the `waiting` tabs, each given with its
+/// workspace's folder: the recorded ones, and the ones of `unknown` in the folder of a terminal
+/// still to be opened. Those are recorded here, because the app can stop, or an answer get lost,
+/// between a shell opening and the file saying so.
+pub fn adopt_opened(
+    waiting: &mut [(&Path, &mut PersistedTab)],
+    unknown: &[(PaneId, PathBuf)],
+) -> BTreeSet<PaneId> {
+    let mut taken: BTreeSet<PaneId> = waiting
+        .iter()
+        .flat_map(|(_, tab)| tab.opened.values())
+        .map(|&pane| PaneId(pane))
+        .collect();
+    for (pane, folder) in unknown {
+        if taken.contains(pane) {
+            continue;
+        }
+        let found = waiting.iter_mut().any(|(root, tab)| {
+            let free = tab.pane_ids.iter().copied().find(|&old| {
+                !tab.opened.contains_key(&old) && folder_of(tab, old, root) == *folder
+            });
+            if let Some(old) = free {
+                tab.opened.insert(old, pane.0);
+            }
+            free.is_some()
+        });
+        if found {
+            taken.insert(*pane);
+        }
+    }
+    taken
 }
 
 #[cfg(test)]
@@ -218,6 +264,26 @@ mod tests {
         assert!(added.is_ok());
         let expected = join(SplitAxis::Vertical, 0.7, row(leaf(11), leaf(12)), leaf(13));
         assert_eq!(tree.active_tab().map(|tab| &tab.root), Some(&expected));
+    }
+
+    /// The app stopped while reopening tabs: what it opened must not show up as extra tabs.
+    #[test]
+    fn shells_opened_before_a_crash_are_taken_by_the_tab_waiting_for_them() {
+        let mut saved = tab(&[1, 2, 3]);
+        saved.pane_dirs = BTreeMap::from([(2, "/work/b".to_owned())]);
+        saved.opened = BTreeMap::from([(1, 11)]);
+        let json = serde_json::to_string(&saved).unwrap_or_default();
+        let mut split: PersistedTab = serde_json::from_str(&json).unwrap_or_default();
+
+        // 12 started without being recorded; 13 was opened by something else.
+        let unknown = [
+            (PaneId(11), PathBuf::from("/work")),
+            (PaneId(12), PathBuf::from("/work/b")),
+            (PaneId(13), PathBuf::from("/other")),
+        ];
+        let taken = adopt_opened(&mut [(Path::new("/work"), &mut split)], &unknown);
+        assert_eq!(taken, BTreeSet::from([PaneId(11), PaneId(12)]));
+        assert_eq!(split.opened, BTreeMap::from([(1, 11), (2, 12)]));
     }
 
     #[test]

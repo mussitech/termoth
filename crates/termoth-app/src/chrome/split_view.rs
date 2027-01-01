@@ -82,6 +82,8 @@ pub struct SplitViewContext<'a> {
     pub active_pane: PaneId,
     pub zoomed_pane: Option<PaneId>,
     pub pane_count: usize,
+    /// Logical pixels the whole tab is wide.
+    pub width: f32,
     pub pane_headers: &'a HashMap<PaneId, PaneHeaderInfo>,
     pub inline_rename: Option<&'a InlineRenameState>,
     pub dragging_pane: Option<PaneId>,
@@ -117,16 +119,17 @@ pub fn render_split_node(
     if let Some(zoomed_id) = ctx.zoomed_pane
         && node.contains_pane(zoomed_id)
     {
-        return render_pane_leaf(zoomed_id, true, ctx, window, cx);
+        return render_pane_leaf(zoomed_id, true, ctx.width, ctx, window, cx);
     }
 
     let mut path = Vec::new();
-    render_split_node_recursive(node, &mut path, 0, ctx, window, cx)
+    render_split_node_recursive(node, &mut path, 0, ctx.width, ctx, window, cx)
 }
 
 fn render_pane_leaf(
     pane_id: PaneId,
     is_focused: bool,
+    width: f32,
     ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -151,7 +154,7 @@ fn render_pane_leaf(
 
     let theme = ctx.theme;
     let tab_id = ctx.tab_id;
-    let header_bar = render_pane_header_bar(pane_id, is_focused, ctx);
+    let header_bar = render_pane_header_bar(pane_id, is_focused, width, ctx);
     let drop_highlight = theme.colors.luz;
     let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
     let on_finish_drag = Rc::clone(&ctx.pane_actions.on_finish_drag);
@@ -211,6 +214,7 @@ fn render_pane_leaf(
 fn render_pane_header_bar(
     pane_id: PaneId,
     is_focused: bool,
+    width: f32,
     ctx: &SplitViewContext<'_>,
 ) -> AnyElement {
     let theme = ctx.theme;
@@ -267,10 +271,15 @@ fn render_pane_header_bar(
         .inline_rename
         .is_some_and(|r| r.matches(RenameTarget::Pane(pane_id), RenameSurface::PaneHeader));
 
+    let fit = resume
+        .filter(|_| !is_renaming)
+        .map(|resume| resume.fit(width, lone));
+    let split_controls = !lone && fit.is_none_or(|fit| fit.split_controls);
     let title_el = if let Some(resume) = resume
-        && !is_renaming
+        && let Some(fit) = fit
     {
-        render_resume_items(theme, pane_id, resume, &ctx.pane_actions.resume, is_focused)
+        let actions = &ctx.pane_actions.resume;
+        render_resume_items(theme, pane_id, resume, fit, actions, is_focused)
     } else if is_renaming && let Some(rename) = ctx.inline_rename {
         div()
             .flex_1()
@@ -481,7 +490,7 @@ fn render_pane_header_bar(
                 ))
                 .child(title_el),
         )
-        .children((!lone).then(|| {
+        .children(split_controls.then(|| {
             div()
                 .flex_shrink_0()
                 .flex()
@@ -511,6 +520,7 @@ fn render_split_node_recursive(
     node: &SplitNode,
     path: &mut Vec<SplitBranch>,
     depth: usize,
+    width: f32,
     ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -525,7 +535,7 @@ fn render_split_node_recursive(
     match node {
         SplitNode::Leaf(pane_id) => {
             let is_focused = *pane_id == ctx.active_pane;
-            render_pane_leaf(*pane_id, is_focused, ctx, window, cx)
+            render_pane_leaf(*pane_id, is_focused, width, ctx, window, cx)
         }
         SplitNode::Split {
             axis,
@@ -539,15 +549,24 @@ fn render_split_node_recursive(
                 0.5
             };
             let second_ratio = 1.0 - clamped_ratio;
+            let (first_width, second_width) = match axis {
+                SplitAxis::Horizontal => {
+                    let shared = width - f32::from(ctx.theme.geometry.split_divider_visual);
+                    (shared * clamped_ratio, shared * second_ratio)
+                }
+                SplitAxis::Vertical => (width, width),
+            };
             let current_path = path.clone();
             let path_key = format_split_path(&current_path);
 
             path.push(SplitBranch::First);
-            let first_elem = render_split_node_recursive(first, path, depth + 1, ctx, window, cx);
+            let first_elem =
+                render_split_node_recursive(first, path, depth + 1, first_width, ctx, window, cx);
             path.pop();
 
             path.push(SplitBranch::Second);
-            let second_elem = render_split_node_recursive(second, path, depth + 1, ctx, window, cx);
+            let second_elem =
+                render_split_node_recursive(second, path, depth + 1, second_width, ctx, window, cx);
             path.pop();
 
             let first_box = div()

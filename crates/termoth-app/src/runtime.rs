@@ -383,9 +383,9 @@ pub enum DaemonUiEvent {
         panes: Vec<PanePidInfo>,
         connection_generation: u64,
     },
-    /// A newly spawned pane is ready to be placed in the workspace and attached.
     /// A [`SpawnPurpose::Recall`] shell did not start.
     RecallFailed { connection_generation: u64 },
+    /// A newly spawned pane is ready to be placed in the workspace and attached.
     PaneSpawned {
         pane_id: PaneId,
         purpose: SpawnPurpose,

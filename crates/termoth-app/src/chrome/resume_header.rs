@@ -27,12 +27,82 @@ pub enum ResumeButton {
 /// What the header of one terminal says about the session it was running.
 #[derive(Debug, Clone)]
 pub struct ResumeHeader {
-    pub text: SharedString,
+    pub name: SharedString,
+    /// What is said about the session, after its name.
+    pub detail: SharedString,
+    /// The detail says why, or warns: it gives way last instead of first.
+    pub detail_matters: bool,
     pub badge: SessionBadgeKind,
     pub button: ResumeButton,
     /// Two or more can be resumed and this is the first of them.
     pub resume_all: bool,
 }
+
+/// Logical pixels one character of the header's `12px` label takes, rounded up.
+const CHAR_WIDTH: f32 = 6.6;
+/// Padding, tool glyph, its gap, and the `×` button with its gap.
+const ALWAYS_SHOWN_WIDTH: f32 = 16.0 + 18.0 + 6.0 + 29.0;
+const GRIP_WIDTH: f32 = 16.0;
+const SPLIT_CONTROLS_WIDTH: f32 = 103.0;
+/// Under this a name says nothing.
+const MIN_NAME_WIDTH: f32 = 30.0;
+
+/// What a [`ResumeHeader`] shows in the width it has. The tooltip always has the whole line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeFit {
+    pub split_controls: bool,
+    name: bool,
+    detail: bool,
+    resume_all: bool,
+}
+
+fn text_width(text: &str) -> f32 {
+    text.chars().count() as f32 * CHAR_WIDTH
+}
+
+fn button_width(label: &str) -> f32 {
+    text_width(label) + 16.0 + 6.0
+}
+
+impl ResumeHeader {
+    fn resume_label(&self) -> Option<&'static str> {
+        match self.button {
+            ResumeButton::None => None,
+            ResumeButton::Resume | ResumeButton::Offline => Some("Resume"),
+            ResumeButton::Resuming => Some("Resuming…"),
+            ResumeButton::GoThere => Some("Go to it"),
+        }
+    }
+
+    /// What fits in a header `width` wide. What gives way, in order: the split controls, a detail
+    /// that only words the offer, `Resume all` (also in the palette), and the end of the name.
+    /// `lone` is a terminal without split controls.
+    #[must_use]
+    pub fn fit(&self, width: f32, lone: bool) -> ResumeFit {
+        let room = width
+            - ALWAYS_SHOWN_WIDTH
+            - if lone { 0.0 } else { GRIP_WIDTH }
+            - self.resume_label().map_or(0.0, button_width);
+        let name = text_width(&self.name);
+        let detail = text_width(&self.detail) + 6.0;
+        let all = if self.resume_all {
+            button_width(RESUME_ALL)
+        } else {
+            0.0
+        };
+        let whole = name + detail + all;
+        let show_detail = self.detail_matters || room >= whole;
+        ResumeFit {
+            split_controls: room >= whole + SPLIT_CONTROLS_WIDTH,
+            name: !self.detail_matters || room >= detail + MIN_NAME_WIDTH,
+            detail: show_detail,
+            resume_all: self.resume_all
+                && room >= name + all + if show_detail { detail } else { 0.0 },
+        }
+    }
+}
+
+const RESUME_ALL: &str = "Resume all";
 
 /// Callbacks of the buttons in a [`ResumeHeader`].
 pub struct ResumeActions {
@@ -89,11 +159,13 @@ pub fn render_resume_items(
     theme: &TermothTheme,
     pane_id: PaneId,
     header: &ResumeHeader,
+    fit: ResumeFit,
     actions: &ResumeActions,
     is_focused: bool,
 ) -> AnyElement {
     let (label_font, _, _) = ui_label_font(theme);
     let id = pane_id.0;
+    let whole = SharedString::from(format!("{} {}", header.name, header.detail));
     let mut row = div()
         .flex_1()
         .min_w(px(0.0))
@@ -109,23 +181,31 @@ pub fn render_resume_items(
             div()
                 .id(SharedString::from(format!("resume-text-{id}")))
                 .min_w(px(0.0))
-                .truncate()
+                .flex()
+                .flex_row()
+                .gap(px(4.0))
                 .text_color(if is_focused {
                     theme.colors.papel
                 } else {
                     theme.colors.apagado
                 })
-                .tooltip(text_tooltip(theme, vec![header.text.clone()]))
-                .child(header.text.clone()),
+                .tooltip(text_tooltip(theme, vec![whole]))
+                .children(fit.name.then(|| {
+                    // The name gives way before a detail shown beside it.
+                    div()
+                        .min_w(px(0.0))
+                        .flex_shrink(100.0)
+                        .truncate()
+                        .child(header.name.clone())
+                }))
+                .children(
+                    fit.detail
+                        .then(|| div().min_w(px(0.0)).truncate().child(header.detail.clone())),
+                ),
         );
-    let resume = match header.button {
-        ResumeButton::None => None,
-        ResumeButton::Resume => Some(("Resume", Some(&actions.on_resume))),
-        ResumeButton::Resuming => Some(("Resuming…", None)),
-        ResumeButton::GoThere => Some(("Go to it", Some(&actions.on_resume))),
-        ResumeButton::Offline => Some(("Resume", None)),
-    };
-    if let Some((label, action)) = resume {
+    if let Some(label) = header.resume_label() {
+        let action = matches!(header.button, ResumeButton::Resume | ResumeButton::GoThere)
+            .then_some(&actions.on_resume);
         let hint = if header.button == ResumeButton::GoThere {
             "Show the terminal where this session is open"
         } else {
@@ -140,11 +220,11 @@ pub fn render_resume_items(
             action,
         ));
     }
-    if header.resume_all {
+    if fit.resume_all {
         row = row.child(button(
             theme,
             format!("resume-all-{id}"),
-            "Resume all",
+            RESUME_ALL,
             "Open every remembered session, one after another",
             pane_id,
             Some(&actions.on_resume_all),

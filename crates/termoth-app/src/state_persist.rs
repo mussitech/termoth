@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -167,6 +167,24 @@ pub struct PersistedTab {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub pane_dirs: BTreeMap<u64, String>,
+    /// Terminals already opened again while the tab waits in `recall`, by the one they stand for.
+    /// Ids of the daemon the file names.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub opened: BTreeMap<u64, u64>,
+}
+
+impl PersistedTab {
+    /// Bounds the terminals and drops what was saved about any other.
+    fn keep_listed_panes(&mut self) {
+        self.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+        let listed: BTreeSet<u64> = self.pane_ids.iter().copied().collect();
+        self.sessions.retain(|pane, _| listed.contains(pane));
+        self.opened.retain(|pane, _| listed.contains(pane));
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -346,6 +364,7 @@ impl PersistedUiState {
                             position: None,
                             layout: encode_split(&tab.root),
                             pane_dirs: BTreeMap::new(),
+                            opened: BTreeMap::new(),
                         }
                     })
                     .collect();
@@ -422,7 +441,7 @@ impl PersistedUiState {
                     .as_deref()
                     .map(|s| redact_and_cap(redactor, s, MAX_WORKSPACE_NAME_CHARS))
                     .filter(|s| !s.is_empty());
-                tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+                tab.keep_listed_panes();
                 let mut clean_titles = BTreeMap::new();
                 for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
                     let clean = redact_and_cap(redactor, title, MAX_WORKSPACE_NAME_CHARS);
@@ -469,7 +488,7 @@ impl PersistedUiState {
                     .as_deref()
                     .map(|s| sanitize_persisted_label(None, s))
                     .filter(|s| !s.is_empty());
-                tab.pane_ids.truncate(MAX_PERSISTED_PANES_PER_TAB);
+                tab.keep_listed_panes();
                 let mut clean_titles = BTreeMap::new();
                 for (&pane_id, title) in tab.pane_titles.iter().take(MAX_PERSISTED_PANES_PER_TAB) {
                     let clean = sanitize_persisted_label(None, title);
@@ -916,7 +935,7 @@ pub struct LatestLayout {
 }
 
 /// Held by the one window opening the recalled tabs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RecallClaim {
     /// Never read: dropping it releases the lock.
     _lock: Option<fs::File>,
@@ -1007,10 +1026,15 @@ impl UiStateSaver {
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK);
+        }
         // A lock that cannot be taken at all must not cost the tabs.
         let Ok(file) = options.open(self.path.with_file_name("recall.lock")) else {
-            return Some(RecallClaim { _lock: None });
+            return Some(RecallClaim::default());
         };
         match file.try_lock() {
             Err(fs::TryLockError::WouldBlock) => None,

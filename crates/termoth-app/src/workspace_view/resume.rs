@@ -1,27 +1,33 @@
-//! Brings back the agent sessions terminals were running before their daemon went away.
+//! Brings back the tabs, and the agent sessions in them, of a daemon that went away.
+//!
+//! The layout file always holds every tab: the open ones in the tree's order, and in `recall`
+//! each one that waits, is starting or failed, with the terminals already opened for it. So
+//! whatever stops, the next start finds all of them, and no terminal it does not know whose is.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui::{Context, Subscription, Window};
+use gpui::{App, Context, Subscription, Window, px};
+use termoth_daemon::DEFAULT_MAX_PANES;
 use termoth_protocol::{
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneSummary,
     SpawnPaneRequest, TerminalSize, is_shell_or_wrapper,
 };
-use termoth_ui::SessionBadgeKind;
 use termoth_ui::layout::{ProjectId, TabId};
+use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use super::{
-    ATTACH_WITHOUT_RESIZE, JumpTrigger, PendingResume, Selection, WorkspaceView, sanitize_local_cwd,
+    ATTACH_WITHOUT_RESIZE, JumpTrigger, PendingResume, Selection, WorkspaceView,
+    resume_takes_focus, sanitize_local_cwd,
 };
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
 use crate::runtime::{ResumedPane, SpawnPurpose};
 use crate::session_memory::{Offer, RememberedSession, SessionMemory, offer};
-use crate::state_persist::{PersistedTab, PersistedUiState, RecallClaim};
-use crate::tab_recall::{add_split_tab, split_of};
+use crate::state_persist::{PersistedTab, PersistedUiState, RecallClaim, UiStateSaver};
+use crate::tab_recall::{add_split_tab, adopt_opened, folder_of, split_of};
 
 /// Pane id polls between two peer lists asked only to remember sessions: `10s`.
 const PEER_POLL_EVERY: u32 = 5;
@@ -29,12 +35,32 @@ const PEER_POLL_EVERY: u32 = 5;
 /// is for often happens while nobody looks.
 const HIDDEN_PEER_POLL_EVERY: u32 = 30;
 
-/// A saved tab whose terminals are still to be opened.
+/// Terminals that opening saved tabs leaves for the person to open, out of the daemon's limit.
+const PANES_LEFT_FREE: usize = 8;
+
+/// A saved tab whose terminals are still to be opened. It appears once `tab.opened` has them all.
 struct PendingTab {
+    /// Tells it from the others: saved pane ids of two daemons can be equal.
+    serial: u64,
     project: ProjectId,
     tab: PersistedTab,
-    /// Shells opened so far, one per saved terminal in order. The tab appears with the last.
-    started: Vec<(PaneId, TerminalSize, Option<PathBuf>)>,
+}
+
+impl PendingTab {
+    fn missing(&self) -> usize {
+        self.tab
+            .pane_ids
+            .len()
+            .saturating_sub(self.tab.opened.len())
+    }
+}
+
+/// A terminal opened for a tab that has not appeared.
+struct HiddenShell {
+    size: TerminalSize,
+    cwd: Option<PathBuf>,
+    /// Opened by this window, so nothing ran in it yet.
+    ours: bool,
 }
 
 #[derive(Default)]
@@ -43,10 +69,19 @@ pub(super) struct ResumeState {
     pending: VecDeque<PendingTab>,
     /// Tabs whose shell did not start, kept in the file for the next connection.
     failed: Vec<PendingTab>,
-    /// A shell of the first of `pending` was asked for and has not arrived.
-    spawning: bool,
+    next_serial: u64,
+    shells: HashMap<PaneId, HiddenShell>,
+    /// The tab and saved terminal a shell was asked for, until it arrives.
+    spawning: Option<(u64, u64)>,
     /// Held while this window has tabs to open.
     claim: Option<RecallClaim>,
+    /// Another window had the claim when last asked.
+    refused: bool,
+    /// The daemon may have terminals this window does not know: list them before opening more.
+    relist: bool,
+    /// The tab each workspace shows while its saved one waits, and the presses at that moment.
+    standing_in: HashMap<ProjectId, TabId>,
+    presses: u64,
     /// Empty shells opened here for a saved terminal, which resuming may replace.
     fresh: HashSet<PaneId>,
     /// Terminals "Resume all" has still to go through.
@@ -76,12 +111,8 @@ impl ResumeState {
         }
     }
 
-    /// `true` every few polls, when the sessions should be looked at again. `unsaved` keeps the
-    /// claim until what this window opened is in the file.
-    pub(super) fn poll_is_due(&mut self, unsaved: bool) -> bool {
-        if self.pending.is_empty() && !unsaved {
-            self.claim = None;
-        }
+    /// `true` every few polls, when the sessions should be looked at again.
+    pub(super) fn poll_is_due(&mut self) -> bool {
         self.polls = self.polls.wrapping_add(1);
         self.polls.is_multiple_of(if self.hidden {
             HIDDEN_PEER_POLL_EVERY
@@ -100,7 +131,11 @@ impl ResumeState {
         self.memory.clear();
         self.pending.clear();
         self.failed.clear();
-        self.spawning = false;
+        self.shells.clear();
+        self.spawning = None;
+        self.refused = false;
+        self.relist = false;
+        self.standing_in.clear();
         self.fresh.clear();
         self.queue.clear();
         self.seen = None;
@@ -115,14 +150,94 @@ impl ResumeState {
         }
     }
 
-    pub(super) fn is_spawning(&self) -> bool {
-        self.spawning
+    fn waiting(&self) -> impl Iterator<Item = &PendingTab> {
+        self.pending.iter().chain(&self.failed)
     }
 
     pub(super) fn has_recall(&self, project: ProjectId) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| pending.project == project)
+        self.pending.iter().any(|tab| tab.project == project)
+    }
+
+    /// What the file keeps of a workspace's tabs that are not in the tree.
+    fn recall_of(&self, project: ProjectId) -> Vec<PersistedTab> {
+        self.waiting()
+            .filter(|pending| pending.project == project)
+            .map(|pending| pending.tab.clone())
+            .collect()
+    }
+
+    fn queue(
+        &mut self,
+        project: ProjectId,
+        tabs: Vec<PersistedTab>,
+        is_live: impl Fn(PaneId) -> bool,
+    ) {
+        for mut tab in tabs {
+            let mut once = BTreeSet::new();
+            tab.pane_ids.retain(|&pane| once.insert(pane));
+            tab.opened
+                .retain(|old, pane| once.contains(old) && is_live(PaneId(*pane)));
+            if !tab.pane_ids.is_empty() {
+                self.next_serial += 1;
+                self.pending.push_back(PendingTab {
+                    serial: self.next_serial,
+                    project,
+                    tab,
+                });
+            }
+        }
+    }
+
+    /// Takes the right to open the waiting tabs. Without it they stay waiting, and so in the file.
+    fn take_claim(&mut self, saver: Option<&UiStateSaver>) -> bool {
+        if self.claim.is_none() {
+            // Without a file no other window has these tabs.
+            self.claim =
+                saver.map_or_else(|| Some(RecallClaim::default()), UiStateSaver::claim_recall);
+        }
+        self.claim.is_some()
+    }
+
+    /// Forgets the terminals opened for waiting tabs that are not live any more.
+    pub(super) fn keep_live_shells(&mut self, live: &HashSet<PaneId>) {
+        self.shells.retain(|pane, _| live.contains(pane));
+        for waiting in self.pending.iter_mut().chain(&mut self.failed) {
+            waiting
+                .tab
+                .opened
+                .retain(|_, pane| live.contains(&PaneId(*pane)));
+        }
+    }
+
+    pub(super) fn pane_closed(&mut self, closed: PaneId) {
+        self.memory.forget(closed);
+        if self.shells.remove(&closed).is_some() {
+            for waiting in self.pending.iter_mut().chain(&mut self.failed) {
+                waiting.tab.opened.retain(|_, pane| *pane != closed.0);
+            }
+        }
+    }
+
+    pub(super) fn has_shells(&self, project: ProjectId) -> bool {
+        self.waiting()
+            .any(|pending| pending.project == project && !pending.tab.opened.is_empty())
+    }
+
+    /// Drops the waiting tabs of a workspace the person closed. Returns their terminals.
+    pub(super) fn drop_workspace(&mut self, project: ProjectId) -> Vec<PaneId> {
+        let panes: Vec<PaneId> = self
+            .waiting()
+            .filter(|pending| pending.project == project)
+            .flat_map(|pending| pending.tab.opened.values())
+            .map(|&pane| PaneId(pane))
+            .collect();
+        self.pending.retain(|pending| pending.project != project);
+        self.failed.retain(|pending| pending.project != project);
+        self.standing_in.remove(&project);
+        for pane in &panes {
+            self.shells.remove(pane);
+        }
+        panes
     }
 }
 
@@ -151,14 +266,20 @@ impl WorkspaceView {
                     }
                 }
             }
-            saved.recall = self
-                .resume
-                .pending
-                .iter()
-                .chain(&self.resume.failed)
-                .filter(|pending| pending.project == project.id)
-                .map(|pending| pending.tab.clone())
-                .collect();
+            saved.recall = self.resume.recall_of(project.id);
+            // One selected tab: the waiting one, until the person leaves the tab standing in.
+            if saved.recall.iter().any(|tab| tab.selected) {
+                let stands_in =
+                    self.resume.standing_in.get(&project.id) == Some(&project.active_tab);
+                let losing = if stands_in {
+                    &mut saved.tabs
+                } else {
+                    &mut saved.recall
+                };
+                for tab in losing {
+                    tab.selected = false;
+                }
+            }
         }
     }
 
@@ -175,126 +296,163 @@ impl WorkspaceView {
         }
         let now = hasher.finish();
         if self.resume.seen.replace(now).is_some_and(|was| was != now) {
-            self.schedule_ui_state_save();
+            self.autosave_layout();
         }
     }
 
-    /// Takes the saved tabs of a workspace to open, unless another window is doing it.
-    pub(super) fn queue_recall(&mut self, project: ProjectId, tabs: Vec<PersistedTab>) {
-        if tabs.is_empty() {
-            return;
+    /// Takes the saved tabs of a workspace to open. `live` are the daemon's terminals.
+    pub(super) fn queue_recall(
+        &mut self,
+        project: ProjectId,
+        tabs: Vec<PersistedTab>,
+        live: &HashMap<PaneId, PaneSummary>,
+    ) {
+        if tabs.iter().any(|tab| tab.selected)
+            && let Some(shown) = self.workspace.projects().iter().find(|p| p.id == project)
+        {
+            self.resume.standing_in.insert(project, shown.active_tab);
+            self.resume.presses = self.presses;
         }
-        if self.resume.claim.is_none() {
-            self.resume.claim = match self.ui_state_saver.as_ref() {
-                Some(saver) => saver.claim_recall(),
-                None => return,
-            };
-        }
-        if self.resume.claim.is_none() {
-            return;
-        }
-        for mut tab in tabs {
-            let mut once = BTreeSet::new();
-            tab.pane_ids.retain(|&pane| once.insert(pane));
-            if !tab.pane_ids.is_empty() {
-                self.resume.pending.push_back(PendingTab {
-                    project,
-                    tab,
-                    started: Vec::new(),
-                });
-            }
-        }
+        self.resume
+            .queue(project, tabs, |pane| live.contains_key(&pane));
+        self.keep_waiting_workspaces();
+    }
+
+    /// A workspace with tabs still to appear stays when its last open tab closes.
+    fn keep_waiting_workspaces(&mut self) {
+        let waiting: HashSet<ProjectId> = self.resume.waiting().map(|tab| tab.project).collect();
+        self.workspace
+            .keep_when_empty(|project| waiting.contains(&project));
     }
 
     /// Goes on opening the saved tabs on a new connection, failed ones included.
     pub(super) fn resume_recall(&mut self, cx: &mut Context<Self>) {
-        self.resume.spawning = false;
+        self.resume.spawning = None;
         self.resume.pending.extend(self.resume.failed.drain(..));
+        if !self.resume.pending.is_empty() {
+            // Known in time, the offers appear with their tabs.
+            self.daemon.list_mthop_peers();
+        }
         self.spawn_next_recall(cx);
     }
 
-    /// Puts the tab to open next first: what the person is looking at before the rest.
-    fn pick_next_recall(&mut self) {
-        // A tab half open is finished first.
-        if self
-            .resume
-            .pending
-            .front()
-            .is_some_and(|pending| !pending.started.is_empty())
-        {
-            return;
+    /// Goes on with what waited for another window, for a list of terminals or for room, and lets
+    /// other windows have their turn once nothing is left. `unsaved` keeps the claim until what
+    /// this window opened is in the file.
+    pub(super) fn poll_recall(&mut self, unsaved: bool, cx: &mut Context<Self>) {
+        if self.resume.relist || self.next_recall().is_some() {
+            self.spawn_next_recall(cx);
+        } else if self.resume.spawning.is_none() && !unsaved {
+            self.resume.claim = None;
         }
+    }
+
+    /// Whether a list of terminals would catch one on its way to a waiting tab. It is then asked
+    /// for again.
+    pub(super) fn defer_pane_list(&mut self) -> bool {
+        let busy = self.resume.spawning.is_some()
+            || (self.peer_resume.is_some() && self.resume.waiting().next().is_some());
+        self.resume.relist = busy;
+        busy
+    }
+
+    /// The waiting tab to open next: a half open one, then what the person is looking at.
+    fn next_recall(&self) -> Option<usize> {
+        let projects = self.workspace.projects();
+        let shown: usize = projects
+            .iter()
+            .flat_map(|project| &project.tabs)
+            .map(|tab| tab.pane_count())
+            .sum();
+        let open = shown + self.resume.shells.len();
+        let room = DEFAULT_MAX_PANES.saturating_sub(PANES_LEFT_FREE + open);
         let active = self.workspace.active_project_id();
-        let next = self
-            .resume
+        self.resume
             .pending
             .iter()
             .enumerate()
-            .min_by_key(|(_, pending)| (!pending.tab.selected, Some(pending.project) != active))
-            .map(|(index, _)| index);
-        if let Some(tab) = next.and_then(|index| self.resume.pending.remove(index)) {
-            self.resume.pending.push_front(tab);
-        }
+            .filter(|(_, pending)| projects.iter().any(|p| p.id == pending.project))
+            .filter(|(_, pending)| pending.missing() <= room || open == 0)
+            .min_by_key(|(_, pending)| {
+                (
+                    pending.tab.opened.is_empty(),
+                    !pending.tab.selected,
+                    Some(pending.project) != active,
+                )
+            })
+            .map(|(index, _)| index)
     }
 
     /// Asks for the next empty shell of the tabs being reopened. One at a time, so that many
     /// tabs neither start at once nor hold the first back.
     pub(super) fn spawn_next_recall(&mut self, cx: &mut Context<Self>) {
-        if self.resume.spawning {
+        if self.resume.spawning.is_some() {
             return;
         }
-        loop {
-            self.pick_next_recall();
-            let Some(pending) = self.resume.pending.front() else {
-                return;
-            };
-            let root = self
-                .workspace
-                .projects()
-                .iter()
-                .find(|project| project.id == pending.project)
-                .map(|project| project.root_path.clone());
-            let Some(root) = root else {
-                // Its workspace was closed.
-                self.drop_first_recall();
-                continue;
-            };
-            let dir = pending
-                .tab
-                .pane_ids
-                .get(pending.started.len())
-                .and_then(|pane| pending.tab.pane_dirs.get(pane))
-                .and_then(|dir| sanitize_local_cwd(dir))
-                .unwrap_or_else(|| root.clone());
-            let request = SpawnPaneRequest {
-                cwd: Some(dir.to_string_lossy().into_owned()),
-                shell: None,
-                args: Vec::new(),
-                env: Vec::new(),
-                size: self.default_terminal_size(cx),
-            };
-            self.resume.spawning = true;
-            self.daemon
-                .spawn_pane(request, None, SpawnPurpose::Recall { fallback: root });
+        if self.resume.relist {
+            self.daemon.list_panes();
             return;
         }
-    }
-
-    /// Takes the first pending tab out, closing the shells opened for it.
-    fn drop_first_recall(&mut self) -> Option<PendingTab> {
-        let mut pending = self.resume.pending.pop_front()?;
-        for (pane, ..) in pending.started.drain(..) {
-            self.daemon.close_pane(pane, false);
+        let Some(index) = self.next_recall() else {
+            return;
+        };
+        let claimed = self.resume.take_claim(self.ui_state_saver.as_ref());
+        if std::mem::replace(&mut self.resume.refused, !claimed) || !claimed {
+            // Another window is opening these tabs, or was: what it opened is taken first.
+            self.resume.relist = true;
+            if claimed {
+                self.daemon.list_panes();
+            }
+            return;
         }
-        Some(pending)
+        let Some(pending) = self.resume.pending.get(index) else {
+            return;
+        };
+        let Some(&old) = pending
+            .tab
+            .pane_ids
+            .iter()
+            .find(|old| !pending.tab.opened.contains_key(old))
+        else {
+            return;
+        };
+        let root = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|project| project.id == pending.project)
+            .and_then(|project| sanitize_local_cwd(project.root_path.to_str()?))
+            .unwrap_or_else(|| self.default_cwd.clone());
+        let request = SpawnPaneRequest {
+            cwd: Some(
+                folder_of(&pending.tab, old, &root)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            shell: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            size: self.default_terminal_size(cx),
+        };
+        self.resume.spawning = Some((pending.serial, old));
+        self.daemon
+            .spawn_pane(request, None, SpawnPurpose::Recall { fallback: root });
     }
 
     /// A shell did not start: its tab waits for the next connection and the others go on.
     pub(super) fn recall_failed(&mut self, cx: &mut Context<Self>) {
-        self.resume.spawning = false;
-        if let Some(pending) = self.drop_first_recall() {
+        if let Some((serial, _)) = self.resume.spawning.take()
+            && let Some(index) = self
+                .resume
+                .pending
+                .iter()
+                .position(|pending| pending.serial == serial)
+            && let Some(pending) = self.resume.pending.remove(index)
+        {
             self.resume.failed.push(pending);
         }
+        // Only the answer may have been lost.
+        self.resume.relist = true;
         self.spawn_next_recall(cx);
     }
 
@@ -307,66 +465,173 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.resume.spawning = false;
-        let Some(pending) = self.resume.pending.front_mut() else {
-            self.daemon.close_pane(pane_id, false);
-            return;
-        };
-        pending.started.push((pane_id, size, cwd));
-        if pending.started.len() >= pending.tab.pane_ids.len()
-            && let Some(pending) = self.resume.pending.pop_front()
-        {
-            self.show_recalled(pending, window, cx);
+        let asked = self.resume.spawning.take();
+        // Otherwise a list of terminals was faster than this answer.
+        if !self.workspace.contains_pane(pane_id) && !self.resume.shells.contains_key(&pane_id) {
+            let slot = asked.and_then(|(serial, old)| {
+                self.resume
+                    .pending
+                    .iter_mut()
+                    .find(|pending| pending.serial == serial)
+                    .filter(|pending| !pending.tab.opened.contains_key(&old))
+                    .map(|pending| (pending, old))
+            });
+            if let Some((pending, old)) = slot {
+                pending.tab.opened.insert(old, pane_id.0);
+                let ours = true;
+                self.resume
+                    .shells
+                    .insert(pane_id, HiddenShell { size, cwd, ours });
+                self.autosave_layout();
+            } else {
+                // Its workspace was closed.
+                self.daemon.close_pane(pane_id, false);
+            }
         }
+        self.show_ready_recalls(window, cx);
         self.spawn_next_recall(cx);
         if self.resume.pending.is_empty() {
             self.daemon.list_mthop_peers();
         }
     }
 
-    /// Adds a reopened tab in its saved place without moving the person's selection.
-    fn show_recalled(&mut self, pending: PendingTab, window: &mut Window, cx: &mut Context<Self>) {
-        let PendingTab {
-            project,
-            tab,
-            started,
-        } = pending;
-        let mut ids = BTreeMap::new();
-        for (&old, (pane, size, cwd)) in tab.pane_ids.iter().zip(&started) {
-            ids.insert(old, *pane);
-            if let Some(entry) =
-                self.ensure_pane_entry(*pane, size.cols.max(1), size.rows.max(1), window, cx)
-            {
-                entry.cwd = cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
-            }
-            if let Some(cwd) = cwd {
-                self.watch_path(cwd);
+    /// Gives the live terminals that have no tab to the waiting tabs they were opened for.
+    /// Returns the ones that stand for a waiting terminal.
+    pub(super) fn adopt_recalled(
+        &mut self,
+        live: &HashMap<PaneId, PaneSummary>,
+    ) -> BTreeSet<PaneId> {
+        let mut unknown: Vec<(PaneId, PathBuf)> = live
+            .values()
+            .filter(|pane| !self.workspace.contains_pane(pane.pane_id))
+            .filter(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
+            .filter_map(|pane| Some((pane.pane_id, sanitize_local_cwd(pane.cwd.as_deref()?)?)))
+            .collect();
+        unknown.sort();
+        // A terminal that has a tab is never taken, nor closed, for a waiting one.
+        for waiting in self
+            .resume
+            .pending
+            .iter_mut()
+            .chain(&mut self.resume.failed)
+        {
+            let tree = &self.workspace;
+            waiting
+                .tab
+                .opened
+                .retain(|_, pane| !tree.contains_pane(PaneId(*pane)));
+        }
+        let roots: HashMap<ProjectId, PathBuf> = self
+            .workspace
+            .projects()
+            .iter()
+            .map(|project| (project.id, project.root_path.clone()))
+            .collect();
+        let mut waiting: Vec<(&Path, &mut PersistedTab)> = self
+            .resume
+            .pending
+            .iter_mut()
+            .chain(&mut self.resume.failed)
+            .filter_map(|pending| Some((roots.get(&pending.project)?.as_path(), &mut pending.tab)))
+            .collect();
+        let taken = adopt_opened(&mut waiting, &unknown);
+        for pane in taken.iter().filter_map(|pane| live.get(pane)) {
+            self.resume
+                .shells
+                .entry(pane.pane_id)
+                .or_insert_with(|| HiddenShell {
+                    size: pane.size,
+                    cwd: pane.cwd.as_deref().and_then(sanitize_local_cwd),
+                    ours: false,
+                });
+        }
+        taken
+    }
+
+    /// Shows every waiting tab whose terminals are all open.
+    pub(super) fn show_ready_recalls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        loop {
+            let ready = |pending: &PendingTab| pending.missing() == 0;
+            let pending = if let Some(index) = self.resume.pending.iter().position(ready) {
+                self.resume.pending.remove(index)
+            } else if let Some(index) = self.resume.failed.iter().position(ready) {
+                Some(self.resume.failed.remove(index))
+            } else {
+                return;
+            };
+            if let Some(pending) = pending {
+                self.show_recalled(pending, window, cx);
+                self.keep_waiting_workspaces();
             }
         }
-        let Some(root) = split_of(&tab, &ids) else {
-            return;
-        };
-        let folder = started
-            .first()
-            .and_then(|(_, _, cwd)| cwd.clone())
-            .unwrap_or_else(|| self.default_cwd.clone());
+    }
+
+    /// Adds a reopened tab in its saved place. The person's selection moves only from a tab that
+    /// stood in for this one, with nothing done since.
+    fn show_recalled(
+        &mut self,
+        mut pending: PendingTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = pending.project;
+        let mut ids = BTreeMap::new();
+        let mut folder = None;
+        for old in &pending.tab.pane_ids {
+            let Some(&pane) = pending.tab.opened.get(old) else {
+                continue;
+            };
+            let pane = PaneId(pane);
+            ids.insert(*old, pane);
+            let Some(shell) = self.resume.shells.remove(&pane) else {
+                continue;
+            };
+            let (cols, rows) = (shell.size.cols.max(1), shell.size.rows.max(1));
+            if let Some(entry) = self.ensure_pane_entry(pane, cols, rows, window, cx)
+                && entry.cwd.is_none()
+            {
+                entry.cwd = shell
+                    .cwd
+                    .as_ref()
+                    .map(|cwd| cwd.to_string_lossy().into_owned());
+            }
+            if let Some(cwd) = &shell.cwd {
+                self.watch_path(cwd);
+            }
+            if shell.ours {
+                self.resume.fresh.insert(pane);
+            }
+            folder = folder.or(shell.cwd);
+        }
         let tab_id: TabId = self.alloc_tab_id();
-        let title = self.sanitized_tab_fallback_title(&folder);
+        let title =
+            self.sanitized_tab_fallback_title(folder.as_deref().unwrap_or(&self.default_cwd));
+        let stood_in = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.active_tab)
+            .filter(|shown| self.resume.standing_in.get(&project) == Some(shown));
         let held = Selection::held(&self.workspace);
-        if add_split_tab(&mut self.workspace, project, tab_id, title, &root).is_err() {
+        let prev_pane = self.workspace.active_pane();
+        let added = split_of(&pending.tab, &ids).is_some_and(|root| {
+            add_split_tab(&mut self.workspace, project, tab_id, title, &root).is_ok()
+        });
+        if !added {
             for &pane in ids.values() {
-                if !self.workspace.contains_pane(pane) {
-                    self.panes.remove(&pane);
+                let _ = self.workspace.close_pane(pane);
+                self.panes.remove(&pane);
+                // One it did not open may be running something.
+                if self.resume.fresh.remove(&pane) {
                     self.daemon.close_pane(pane, false);
                 }
             }
-            self.resume.failed.push(PendingTab {
-                project,
-                tab,
-                started: Vec::new(),
-            });
+            pending.tab.opened.clear();
+            self.resume.failed.push(pending);
             return;
         }
+        let tab = pending.tab;
         if let Some(custom) = tab.custom_title.clone() {
             let _ = self.workspace.rename_tab(tab_id, Some(custom));
         }
@@ -377,9 +642,7 @@ impl WorkspaceView {
             // Saved places count the tabs still to be opened, which are not there yet.
             let missing = self
                 .resume
-                .pending
-                .iter()
-                .chain(&self.resume.failed)
+                .waiting()
                 .filter(|other| other.project == project)
                 .filter(|other| other.tab.position.is_some_and(|other| other < position))
                 .count();
@@ -390,6 +653,21 @@ impl WorkspaceView {
         if let Some(held) = held {
             held.restore(&mut self.workspace);
         }
+        let active = self.workspace.active_project_id();
+        if let Some(shown) = stood_in {
+            if tab.selected {
+                self.resume.standing_in.remove(&project);
+                if active != Some(project) || self.presses == self.resume.presses {
+                    let _ = self.workspace.select_tab(project, tab_id);
+                }
+                if let Some(active) = active {
+                    let _ = self.workspace.select_project(active);
+                }
+            } else if shown == TabId(0) {
+                // The first tab of a workspace that had none.
+                self.resume.standing_in.insert(project, tab_id);
+            }
+        }
         for (old, &pane) in &ids {
             if let Some(title) = tab.pane_titles.get(old) {
                 let _ = self.workspace.rename_pane(pane, Some(title.clone()));
@@ -397,21 +675,24 @@ impl WorkspaceView {
             if let Some(session) = tab.sessions.get(old) {
                 self.resume.memory.adopt(pane, session.clone());
             }
-            self.resume.fresh.insert(pane);
             self.refresh_tab_metadata_for_pane(pane);
             self.daemon.attach_pane(pane, ATTACH_WITHOUT_RESIZE);
         }
+        self.resume.memory.show_offers(
+            &self.control_plane.mthop_peers,
+            &self.control_plane.mthop_places,
+        );
         if self
             .workspace
             .active_tab()
             .is_some_and(|tab| tab.id == tab_id)
         {
+            self.evict_hidden_tab_images(Some(window), cx);
+            self.sync_find_after_pane_switch(prev_pane, cx);
             self.sync_focus(window, cx);
         }
         self.daemon.list_pane_pids();
-        if !std::mem::take(&mut self.hold_spawn_save) {
-            self.schedule_ui_state_save();
-        }
+        self.autosave_layout();
     }
 
     /// Learns from the latest peer list which terminal runs which session.
@@ -429,14 +710,27 @@ impl WorkspaceView {
             Instant::now(),
         );
         if changed {
-            self.schedule_ui_state_save();
+            let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+            for pane in panes {
+                self.refresh_tab_metadata_for_pane(pane);
+            }
+            self.autosave_layout();
         }
+    }
+
+    /// The session a terminal was resumed with, which names it while it runs.
+    pub(super) fn resumed_name(&self, pane_id: PaneId) -> Option<&str> {
+        self.resume
+            .memory
+            .record(pane_id)
+            .filter(|session| session.resumed && !session.offered)
+            .map(|session| session.name.as_str())
     }
 
     fn offer_for(&self, pane_id: PaneId) -> Option<(&RememberedSession, Option<Offer>)> {
         let session = self.resume.memory.strip(pane_id)?;
         let offer = offer(
-            &session.name,
+            session,
             &self.control_plane.mthop_peers,
             &self.control_plane.mthop_places,
         );
@@ -445,19 +739,24 @@ impl WorkspaceView {
 
     fn request_for(&self, pane_id: PaneId) -> Option<MthopResumeRequest> {
         match self.offer_for(pane_id)?.1? {
-            Offer::Resume(request) => Some(request),
+            Offer::Resume(request) | Offer::UsedSince(request) => Some(request),
             Offer::Blocked(_) | Offer::Forgotten | Offer::Elsewhere(_) => None,
         }
     }
 
-    /// Terminals whose session can be resumed, in the order the sidebar shows them.
+    /// `true` for a session that is still what this terminal was running, as far as can be told.
+    fn resumes_with_all(&self, pane_id: PaneId) -> bool {
+        matches!(self.offer_for(pane_id), Some((_, Some(Offer::Resume(_)))))
+    }
+
+    /// Terminals "Resume all" goes through, in the order the sidebar shows them.
     pub(super) fn resumable_panes(&self) -> Vec<PaneId> {
         self.workspace
             .projects()
             .iter()
             .flat_map(|project| &project.tabs)
             .flat_map(|tab| tab.root.pane_ids())
-            .filter(|&pane| self.request_for(pane).is_some())
+            .filter(|&pane| self.resumes_with_all(pane))
             .collect()
     }
 
@@ -468,13 +767,14 @@ impl WorkspaceView {
         resumable: &[PaneId],
     ) -> Option<ResumeHeader> {
         let (session, offer) = self.offer_for(pane_id)?;
-        let name = &session.name;
-        let was_running = || format!("{name} was running here");
-        let (text, button) = match offer {
-            Some(Offer::Resume(_)) => {
-                let text = match self.resume.memory.error(pane_id) {
-                    Some(error) => format!("{name}: {error}"),
-                    None => was_running(),
+        const WAS_RUNNING: &str = "was running here";
+        // The detail with whether it must be read, and the button.
+        let (detail, matters, button) = match offer {
+            Some(offer @ (Offer::Resume(_) | Offer::UsedSince(_))) => {
+                let (detail, matters) = match self.resume.memory.error(pane_id) {
+                    Some(error) => (error.to_owned(), true),
+                    None if matches!(offer, Offer::UsedSince(_)) => ("used since".to_owned(), true),
+                    None => (WAS_RUNNING.to_owned(), false),
                 };
                 let resuming = self
                     .peer_resume
@@ -484,27 +784,38 @@ impl WorkspaceView {
                 } else {
                     ResumeButton::Resume
                 };
-                (text, button)
+                (detail, matters, button)
             }
             Some(Offer::Blocked(why)) => (
-                format!("{name}: {}", resume_refusal_text(why)),
+                resume_refusal_text(why).to_owned(),
+                true,
                 ResumeButton::None,
             ),
-            Some(Offer::Forgotten) => (format!("mthop no longer knows {name}"), ResumeButton::None),
+            Some(Offer::Forgotten) => (
+                "mthop no longer knows it".to_owned(),
+                true,
+                ResumeButton::None,
+            ),
             Some(Offer::Elsewhere(there))
                 if there != pane_id && self.workspace.contains_pane(there) =>
             {
                 (
-                    format!("{name} is open in another terminal"),
+                    "is open in another terminal".to_owned(),
+                    false,
                     ResumeButton::GoThere,
                 )
             }
             Some(Offer::Elsewhere(_)) => return None,
-            None if !self.daemon.accepts_pane_ops() => (was_running(), ResumeButton::Offline),
+            None if !self.daemon.accepts_pane_ops() => {
+                (WAS_RUNNING.to_owned(), false, ResumeButton::Offline)
+            }
             None => return None,
         };
+        let colon = if matters { ":" } else { "" };
         Some(ResumeHeader {
-            text: text.into(),
+            name: format!("{}{colon}", session.name).into(),
+            detail: detail.into(),
+            detail_matters: matters,
             badge: match session.tool.as_deref() {
                 Some("claude") => SessionBadgeKind::Claude,
                 Some("agy") => SessionBadgeKind::Antigravity,
@@ -542,7 +853,7 @@ impl WorkspaceView {
             return;
         }
         self.resume.memory.clear_error(pane_id);
-        let size = self.default_terminal_size(cx);
+        let size = self.resumed_size(pane_id, cx);
         if self.daemon.resume_mthop_session(request, size) {
             self.peer_resume = Some(PendingResume {
                 key: request.key,
@@ -551,6 +862,26 @@ impl WorkspaceView {
             });
         }
         cx.notify();
+    }
+
+    /// The size a terminal taking this one's place has once the offer, and on a lone terminal the
+    /// header with it, is gone: it starts with it and is not resized again.
+    fn resumed_size(&self, pane_id: PaneId, cx: &App) -> TerminalSize {
+        let lone = self
+            .workspace
+            .projects()
+            .iter()
+            .flat_map(|project| &project.tabs)
+            .any(|tab| tab.pane_count() == 1 && tab.root.contains_pane(pane_id));
+        let header = if lone {
+            cx.global::<TermothTheme>().geometry.pane_header_height
+        } else {
+            px(0.0)
+        };
+        self.panes
+            .get(&pane_id)
+            .and_then(|entry| entry.canvas.read(cx).size_with_extra_height(header))
+            .unwrap_or_else(|| self.default_terminal_size(cx))
     }
 
     pub(super) fn resume_all(&mut self, cx: &mut Context<Self>) {
@@ -564,7 +895,9 @@ impl WorkspaceView {
             let Some(pane) = self.resume.queue.pop_front() else {
                 return;
             };
-            self.resume_here(pane, cx);
+            if self.resumes_with_all(pane) {
+                self.resume_here(pane, cx);
+            }
         }
     }
 
@@ -573,7 +906,8 @@ impl WorkspaceView {
         self.save_moved_layout();
         let resumable = self.resumable_panes();
         let active = self.workspace.active_pane();
-        self.palette.offer_resume_here = active.is_some_and(|pane| resumable.contains(&pane));
+        self.palette.offer_resume_here =
+            active.is_some_and(|pane| self.request_for(pane).is_some());
         self.palette.offer_resume_all = resumable.len() >= 2;
         self.palette.offer_dismiss_resume =
             active.is_some_and(|pane| self.offer_for(pane).is_some());
@@ -636,6 +970,7 @@ impl WorkspaceView {
             .cloned()
             .map(|session| RememberedSession {
                 offered: false,
+                resumed: true,
                 ..session
             });
         let untouched = self.resume.fresh.contains(&slot)
@@ -652,6 +987,8 @@ impl WorkspaceView {
             ResumedPane::Listed(summary) => Some(summary.clone()),
             _ => None,
         };
+        let now = self.person_at();
+        let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
         let replaced = match summary {
             Some(summary) if untouched && self.workspace.replace_pane(slot, new_pane).is_ok() => {
                 self.cleanup_closed_pane_control_plane(slot);
@@ -662,8 +999,12 @@ impl WorkspaceView {
                 }
                 self.last_reported_sizes.remove(&slot);
                 self.daemon.close_pane(slot, false);
+                if !follow && self.workspace.active_pane() == Some(new_pane) {
+                    // What the person types next was not meant for the agent.
+                    self.keyless_pane = Some(new_pane);
+                }
                 let keep = Selection::held(&self.workspace);
-                self.sync_panes(vec![summary], keep, window, cx);
+                self.sync_panes(vec![summary], keep, false, window, cx);
                 self.daemon.list_pane_pids();
                 true
             }
@@ -676,8 +1017,60 @@ impl WorkspaceView {
             self.resume.memory.forget(slot);
             if let Some(session) = session {
                 self.resume.memory.adopt(new_pane, session);
+                self.refresh_tab_metadata_for_pane(new_pane);
             }
             self.schedule_ui_state_save();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_persist::{
+        PersistedWorkspace, StatePersistError, load_ui_state, save_ui_state,
+    };
+
+    /// Two windows start after a restart: the one that may not open the tabs still saves the file.
+    #[test]
+    fn a_window_refused_the_claim_keeps_the_saved_tabs_in_the_file() -> Result<(), StatePersistError>
+    {
+        let dir = std::env::temp_dir().join(format!("termoth-ui-refused-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        let tab = |pane: u64| PersistedTab {
+            pane_ids: vec![pane],
+            custom_title: Some(format!("tab {pane}")),
+            ..PersistedTab::default()
+        };
+        let mut layout = PersistedUiState {
+            workspaces: vec![PersistedWorkspace {
+                recall: vec![tab(1), tab(2)],
+                ..PersistedWorkspace::default()
+            }],
+            ..PersistedUiState::default()
+        };
+        save_ui_state(&path, &layout)?;
+        let before = load_ui_state(&path)?;
+        let open = || {
+            UiStateSaver::spawn(path.clone()).map_err(|source| StatePersistError::Io {
+                path: path.clone(),
+                source,
+            })
+        };
+        let (first, second) = (open()?, open()?);
+        let claim = first.claim_recall();
+        assert!(claim.is_some());
+
+        let mut refused = ResumeState::default();
+        refused.queue(ProjectId(1), vec![tab(1), tab(2)], |_| false);
+        assert!(!refused.take_claim(Some(&second)));
+        layout.workspaces[0].recall = refused.recall_of(ProjectId(1));
+        save_ui_state(&path, &layout)?;
+        assert_eq!(load_ui_state(&path)?, before);
+
+        drop(claim);
+        assert!(refused.take_claim(Some(&second)));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }
