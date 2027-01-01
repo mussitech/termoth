@@ -558,7 +558,7 @@ async fn handle_connection(
     let writer = reader.clone();
     let (outbound, outbound_rx) = ClientOutbound::channel();
     let writer_guard = WriterTaskGuard(Some(tokio::spawn(outbound_rx.run_writer(writer))));
-    let _client_guard = state
+    let client_guard = state
         .control_plane
         .register_client(client_id, outbound.clone());
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
@@ -656,9 +656,26 @@ async fn handle_connection(
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
                             let _conn_permit = conn_permit;
-                            let reply = cp
-                                .submit_approval(request, disc, pending_permit, hook_detail, exact)
-                                .await;
+                            // Dropping a submission cleans it up, as on any lost connection.
+                            let reply = tokio::select! {
+                                biased;
+                                reply = cp.submit_approval(
+                                    request,
+                                    disc,
+                                    pending_permit,
+                                    hook_detail,
+                                    exact,
+                                ) => reply,
+                                () = cp.shutdown_grace_elapsed() => {
+                                    tracing::warn!(
+                                        "refused an approval still unanswered at shutdown"
+                                    );
+                                    DaemonMessage::Error {
+                                        code: "shutting_down".to_owned(),
+                                        message: "daemon is shutting down".to_owned(),
+                                    }
+                                }
+                            };
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
@@ -820,6 +837,9 @@ async fn handle_connection(
         }
     }
 
+    // The writer ends once every sender is gone and its queue is written; the registration
+    // holds one.
+    drop(client_guard);
     drop(outbound);
     writer_guard
         .finish_or_abort(Duration::from_millis(500))
