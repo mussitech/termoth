@@ -3199,18 +3199,34 @@ impl WorkspaceView {
             // The new tab takes the focus: a held `Enter` must not reach its terminal.
             self.enter_repeat_guard.arm(Instant::now());
         }
+        self.send_peer_resume(session, None, cx);
+    }
+
+    /// Asks the daemon to resume from the peer list, on `account` when one was chosen, unless
+    /// a resume is running. `true` once asked.
+    fn send_peer_resume(
+        &mut self,
+        session: MthopResumeRequest,
+        account: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
-            return;
+            return false;
         }
         self.peer_notice = None;
         let size = self.default_terminal_size(cx);
-        if self.daemon.resume_mthop_session(session, size) {
+        let sent = match account {
+            Some(account) => self.daemon.resume_mthop_session_on(session, size, account),
+            None => self.daemon.resume_mthop_session(session, size),
+        };
+        if sent {
             self.peer_resume = Some(PendingResume {
                 key: session.key,
                 asked: self.person_at(),
                 slot: None,
             });
         }
+        sent
     }
 
     /// Says something about a resume where the person can see it: over the peer list, or in the
@@ -3236,34 +3252,25 @@ impl WorkspaceView {
         }
     }
 
-    fn finish_peer_resume(
+    /// The pane a resume from the peer list opened, or why there is none.
+    fn read_resume_outcome(
         &mut self,
-        asked: PersonAt,
         outcome: Result<MthopResumeOutcome, String>,
-        pane: ResumedPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        pane: &ResumedPane,
+    ) -> Result<PaneId, SharedString> {
         match outcome {
             Ok(MthopResumeOutcome::Started(pane_id))
-            | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(pane_id)))) =>
-            {
-                self.show_resumed(asked, pane_id, pane, window, cx);
+            | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(pane_id)))) => {
+                Ok(pane_id)
             }
-            Ok(MthopResumeOutcome::Refused(why)) => {
-                self.say_about_resume(resume_refusal_text(why));
-            }
-            Ok(MthopResumeOutcome::Failed(reason)) => {
-                let reason = self.sanitize(&reason);
-                self.say_about_resume(reason);
-            }
+            Ok(MthopResumeOutcome::Refused(why)) => Err(resume_refusal_text(why).into()),
+            Ok(MthopResumeOutcome::Failed(reason)) => Err(self.sanitize(&reason).into()),
             Err(reason) => {
                 // The request may have gone through all the same.
                 self.daemon.list_panes();
                 // On a lost connection that list is dropped: list again after the next one.
                 self.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                let reason = self.sanitize(&reason);
-                self.say_about_resume(reason);
+                Err(self.sanitize(&reason).into())
             }
         }
     }
@@ -3429,7 +3436,7 @@ impl WorkspaceView {
                 let Some(selected) = selected.filter(|peer| offers_account_resume(peer)) else {
                     return false;
                 };
-                if self.quota.offers_resume() && self.peer_resume.is_none() {
+                if self.daemon.takes_quota() && self.peer_resume.is_none() {
                     let request = MthopResumeRequest {
                         key: selected.key,
                         last_used_at_ms: selected.last_used_at_ms,
@@ -7414,8 +7421,8 @@ impl WorkspaceView {
                 || self.peer_forget.dialog.is_some()
                 || self.update.dialog_open()
                 || self.quota.sheet_open(),
-            quota_low: self.quota.low_accounts(),
-            offer_account_resume: self.quota.offers_resume(),
+            quota_low: self.quota.low_accounts(unix_now_ms()),
+            offer_account_resume: self.daemon.takes_quota(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,

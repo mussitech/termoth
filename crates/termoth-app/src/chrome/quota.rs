@@ -15,8 +15,8 @@ use termoth_ui::TermothTheme;
 use crate::chrome::asks_hub::format_age;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
-    UiAction, UiCallback, caption_font, mono_metric_font, overlay_hairline, ui_body_font,
-    ui_label_font, ui_semibold_font,
+    UiAction, UiCallback, caption_font, mono_metric_font, overlay_hairline, text_tooltip,
+    ui_body_font, ui_label_font, ui_semibold_font,
 };
 
 /// A limit with this percent left or less is labelled.
@@ -34,6 +34,15 @@ pub struct QuotaLimit {
     pub percent_left: Option<u8>,
     pub resets_at_ms: Option<u64>,
     pub resets: String,
+}
+
+impl QuotaLimit {
+    /// `None` also once the window has reset: what is left now waits for the next reading.
+    #[must_use]
+    pub fn percent_left_at(&self, now_ms: u64) -> Option<u8> {
+        self.percent_left
+            .filter(|_| self.resets_at_ms.is_none_or(|at| at > now_ms))
+    }
 }
 
 /// One account of one tool, with all its limits.
@@ -54,23 +63,18 @@ impl fmt::Debug for QuotaAccount {
 }
 
 impl QuotaAccount {
-    /// The limit that stops the account first. `None` when no percent is known.
+    /// What is left of the limit that stops the account first. `None` when no percent is known.
     #[must_use]
-    pub fn tightest(&self) -> Option<&QuotaLimit> {
+    pub fn percent_left(&self, now_ms: u64) -> Option<u8> {
         self.limits
             .iter()
-            .filter(|limit| limit.percent_left.is_some())
-            .min_by_key(|limit| limit.percent_left)
+            .filter_map(|limit| limit.percent_left_at(now_ms))
+            .min()
     }
 
     #[must_use]
-    pub fn percent_left(&self) -> Option<u8> {
-        self.tightest().and_then(|limit| limit.percent_left)
-    }
-
-    #[must_use]
-    pub fn is_low(&self) -> bool {
-        self.percent_left().is_some_and(is_low)
+    pub fn is_low(&self, now_ms: u64) -> bool {
+        self.percent_left(now_ms).is_some_and(is_low)
     }
 }
 
@@ -120,7 +124,11 @@ pub fn group_accounts(entries: &[MthopQuotaEntry]) -> Vec<QuotaAccount> {
 /// The accounts a session of `tool` can be resumed on: the one with most left first, then those
 /// of which nothing is known, then those that reported an error.
 #[must_use]
-pub fn accounts_to_resume_on(accounts: &[QuotaAccount], tool: CodingAgent) -> Vec<&QuotaAccount> {
+pub fn accounts_to_resume_on(
+    accounts: &[QuotaAccount],
+    tool: CodingAgent,
+    now_ms: u64,
+) -> Vec<&QuotaAccount> {
     let mut usable: Vec<&QuotaAccount> = accounts
         .iter()
         .filter(|account| {
@@ -128,8 +136,8 @@ pub fn accounts_to_resume_on(accounts: &[QuotaAccount], tool: CodingAgent) -> Ve
         })
         .collect();
     usable.sort_by(|a, b| {
-        b.percent_left()
-            .cmp(&a.percent_left())
+        b.percent_left(now_ms)
+            .cmp(&a.percent_left(now_ms))
             .then_with(|| a.error.is_some().cmp(&b.error.is_some()))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -144,6 +152,8 @@ pub enum QuotaAnswer {
     Read {
         read_at_ms: u64,
         accounts: Vec<QuotaAccount>,
+        /// Why the latest refresh brought no newer reading.
+        failure: Option<SharedString>,
     },
     NotInstalled,
     TooOld,
@@ -158,6 +168,26 @@ impl QuotaAnswer {
         match self {
             Self::Read { accounts, .. } => accounts,
             _ => &[],
+        }
+    }
+
+    /// What is known once `next` is in: a refresh that fails keeps the reading there is.
+    #[must_use]
+    pub fn followed_by(self, next: Self) -> Self {
+        match (self, next) {
+            (
+                Self::Read {
+                    read_at_ms,
+                    accounts,
+                    ..
+                },
+                Self::Failed(reason),
+            ) => Self::Read {
+                read_at_ms,
+                accounts,
+                failure: Some(reason),
+            },
+            (_, next) => next,
         }
     }
 }
@@ -238,17 +268,39 @@ const fn agent_label(tool: CodingAgent) -> &'static str {
     }
 }
 
-fn limit_label(limit: &QuotaLimit) -> SharedString {
-    let window = match limit.window {
+const fn window_label(window: MthopQuotaWindow) -> &'static str {
+    match window {
         MthopQuotaWindow::FiveHours => "5 hours",
         MthopQuotaWindow::Week => "Week",
         MthopQuotaWindow::Other => "Other limit",
-    };
-    if limit.group.is_empty() {
-        window.into()
-    } else {
-        format!("{} · {window}", limit.group).into()
     }
+}
+
+/// The group, cut when it is long, and the window, which always shows. A label with a group
+/// says both whole in its tooltip.
+fn limit_name(theme: &TermothTheme, id: SharedString, limit: &QuotaLimit) -> Stateful<Div> {
+    let window = window_label(limit.window);
+    let name = div()
+        .id(id)
+        .w(px(108.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .gap(px(3.0));
+    if limit.group.is_empty() {
+        return name.child(window);
+    }
+    name.child(
+        div()
+            .min_w(px(0.0))
+            .truncate()
+            .child(SharedString::from(limit.group.clone())),
+    )
+    .child(div().flex_shrink_0().child(format!("· {window}")))
+    .tooltip(text_tooltip(
+        theme,
+        vec![SharedString::from(format!("{} · {window}", limit.group))],
+    ))
 }
 
 /// When the limit is full again, in plain words; empty when nothing says.
@@ -270,6 +322,14 @@ fn reset_words(limit: &QuotaLimit, now_ms: u64) -> String {
         (0, _) => format!("resets in {hours} h {rest} min"),
         (1, _) => format!("resets in 1 day {hours} h"),
         _ => format!("resets in {days} days {hours} h"),
+    }
+}
+
+/// Why the refresh of the reading on screen failed, once no other one is running.
+fn refresh_failure<'a>(view: &QuotaSheetView<'a>) -> Option<&'a SharedString> {
+    match view.answer {
+        QuotaAnswer::Read { failure, .. } if !view.reading => failure.as_ref(),
+        _ => None,
     }
 }
 
@@ -332,10 +392,10 @@ fn low_label(theme: &TermothTheme) -> Div {
 }
 
 /// One window: its name, a thin bar, the number, a place for the label and the reset.
-fn limit_line(theme: &TermothTheme, limit: &QuotaLimit, now_ms: u64) -> Div {
+fn limit_line(theme: &TermothTheme, id: SharedString, limit: &QuotaLimit, now_ms: u64) -> Div {
     let (cap_font, _, _) = caption_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
-    let percent = limit.percent_left;
+    let percent = limit.percent_left_at(now_ms);
     let low = percent.is_some_and(is_low);
     let fill = f32::from(percent.unwrap_or_default().min(100)) / 100.0;
     div()
@@ -348,13 +408,7 @@ fn limit_line(theme: &TermothTheme, limit: &QuotaLimit, now_ms: u64) -> Div {
         .text_size(px(11.0))
         .line_height(px(15.0))
         .text_color(theme.colors.apagado)
-        .child(
-            div()
-                .w(px(108.0))
-                .flex_shrink_0()
-                .truncate()
-                .child(limit_label(limit)),
-        )
+        .child(limit_name(theme, id, limit))
         .child(
             div()
                 .flex_1()
@@ -420,8 +474,12 @@ fn account_block(theme: &TermothTheme, account: &QuotaAccount, now_ms: u64) -> D
             .text_color(theme.colors.papel)
             .child(SharedString::from(account.name.clone())),
     );
-    for limit in &account.limits {
-        block = block.child(limit_line(theme, limit, now_ms));
+    for (index, limit) in account.limits.iter().enumerate() {
+        let id = format!(
+            "quota-limit-{}\u{1f}{}\u{1f}{index}",
+            account.tool, account.name
+        );
+        block = block.child(limit_line(theme, id.into(), limit, now_ms));
     }
     if let Some(error) = &account.error {
         block = block.child(note(
@@ -490,7 +548,7 @@ pub fn render_quota_sheet(
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
 
     let accounts: Vec<&QuotaAccount> = match view.choice {
-        Some(choice) => accounts_to_resume_on(view.answer.accounts(), choice.tool),
+        Some(choice) => accounts_to_resume_on(view.answer.accounts(), choice.tool, view.now_ms),
         None => view.answer.accounts().iter().collect(),
     };
     // The rows are the list's own children, so that the keys can scroll to one.
@@ -518,9 +576,9 @@ pub fn render_quota_sheet(
         .choice
         .is_some_and(|choice| !choice.sent && !view.other_resume_pending);
     let mut last_tool: Option<&str> = None;
-    for (index, account) in accounts.into_iter().enumerate() {
+    for account in accounts {
         let block = account_block(theme, account, view.now_ms);
-        if view.choice.is_none() {
+        let Some(choice) = view.choice else {
             let heading = (last_tool != Some(account.tool.as_str())).then(|| {
                 div()
                     .font(cap_font.clone())
@@ -542,10 +600,16 @@ pub fn render_quota_sheet(
                     .child(block),
             );
             continue;
-        }
+        };
         let focused = view.focus == QuotaFocus::Account(account.name.clone());
+        // Names the session and the account, so that the click guard starts again when
+        // another account takes this place.
+        let id = format!(
+            "quota-sheet-account-{}\u{1f}{}\u{1f}{}",
+            account.tool, choice.session.key, account.name
+        );
         let mut row = div()
-            .id(SharedString::from(format!("quota-sheet-account-{index}")))
+            .id(SharedString::from(id))
             .w_full()
             .flex_shrink_0()
             .px(px(8.0))
@@ -580,6 +644,30 @@ pub fn render_quota_sheet(
         Some(_) => "Resume on another account",
         None => "Account quota",
     };
+    let age = div()
+        .id("quota-sheet-age")
+        .flex_shrink_0()
+        .font(cap_font.clone())
+        .text_size(cap_size)
+        .line_height(cap_lh);
+    let age = match refresh_failure(view) {
+        Some(reason) => age
+            .text_color(theme.colors.erro)
+            .child(SharedString::from(format!(
+                "{} · refresh failed",
+                reading_age(view)
+            )))
+            .tooltip(text_tooltip(
+                theme,
+                vec![SharedString::from(format!(
+                    "Could not refresh the quota: {reason}"
+                ))],
+            )),
+        None => age
+            .text_color(theme.colors.apagado)
+            .child(reading_age(view)),
+    };
+
     let header = div()
         .w_full()
         .flex_shrink_0()
@@ -598,15 +686,7 @@ pub fn render_quota_sheet(
                 .text_color(theme.colors.papel)
                 .child(title),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .font(cap_font.clone())
-                .text_size(cap_size)
-                .line_height(cap_lh)
-                .text_color(theme.colors.apagado)
-                .child(reading_age(view)),
-        )
+        .child(age)
         .child(header_button(
             theme,
             "quota-sheet-refresh",
@@ -625,6 +705,8 @@ pub fn render_quota_sheet(
     // Which session, and what came of choosing an account for it.
     let session = view.choice.map(|choice| {
         let (said, color) = match &choice.notice {
+            // Still asked: the notice only says that it is taking long.
+            Some(notice) if choice.sent => (notice.clone(), theme.colors.texto),
             Some(notice) => (notice.clone(), theme.colors.erro),
             None if choice.sent => ("Opening…".into(), theme.colors.texto),
             None if view.other_resume_pending => {
@@ -694,9 +776,12 @@ pub fn render_quota_sheet(
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
-            on_dismiss(window, cx);
+            // The second click of a double click that opened the sheet leaves it open.
+            if event.click_count <= 1 {
+                on_dismiss(window, cx);
+            }
         })
         .child(card)
         .into_any_element()
@@ -730,7 +815,7 @@ mod tests {
             entry("other-tool", "agy", true, Some(100)),
             entry("not-usable", "claude", false, Some(100)),
         ]);
-        let order: Vec<&str> = accounts_to_resume_on(&accounts, CodingAgent::Claude)
+        let order: Vec<&str> = accounts_to_resume_on(&accounts, CodingAgent::Claude, 0)
             .into_iter()
             .map(|account| account.name.as_str())
             .collect();

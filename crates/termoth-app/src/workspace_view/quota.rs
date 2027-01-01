@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, Pixels, ScrollHandle, SharedString, Size, WeakEntity, Window};
+use gpui::{AnyElement, Context, Pixels, ScrollHandle, Size, WeakEntity, Window};
 use termoth_protocol::{
     CodingAgent, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
 };
@@ -13,7 +13,7 @@ use super::{
     DaemonConnectionState, NOT_CONNECTED_NOTICE, PendingResume, WorkspaceView, scroll_by_key,
     unix_now_ms,
 };
-use crate::chrome::agent_view::{PeerLink, offers_account_resume, resume_refusal_text};
+use crate::chrome::agent_view::{PeerLink, offers_account_resume};
 use crate::chrome::quota::{
     QuotaAnswer, QuotaFocus, QuotaSheetActions, QuotaSheetView, ResumeChoice,
     accounts_to_resume_on, group_accounts, render_quota_sheet,
@@ -33,6 +33,54 @@ enum Sheet {
     Resume(ResumeChoice),
 }
 
+/// Where the keys are in the sheet, held by account and not by place, and what `Enter` may act
+/// on: only what the person was shown there.
+#[derive(Debug, Default)]
+struct KeyFocus {
+    /// `None` for the first target.
+    at: Option<QuotaFocus>,
+    /// The list moved the keys, and no key has acted on where they are now.
+    moved: bool,
+}
+
+impl KeyFocus {
+    /// The target shown focused: the held one while it is there, else the first.
+    fn shown(&self, targets: &[QuotaFocus]) -> QuotaFocus {
+        self.at
+            .clone()
+            .filter(|at| targets.contains(at))
+            .or_else(|| targets.first().cloned())
+            .unwrap_or(QuotaFocus::Close)
+    }
+
+    /// The person moved the keys.
+    fn put(&mut self, target: QuotaFocus) {
+        self.at = Some(target);
+        self.moved = false;
+    }
+
+    /// The list under the sheet went from `before` to `after`.
+    fn follow(&mut self, before: &[QuotaFocus], after: &[QuotaFocus]) {
+        let was = self.shown(before);
+        let now = self.shown(after);
+        self.moved |= was != now;
+        if matches!(now, QuotaFocus::Account(_)) {
+            self.at = Some(now);
+        } else if self.at.as_ref().is_some_and(|at| !after.contains(at)) {
+            self.at = None;
+        }
+    }
+
+    /// What `Enter` acts on. The first one after the list moved the keys does nothing, so that
+    /// one already on its way cannot resume on an account never seen.
+    fn enter(&mut self, targets: &[QuotaFocus]) -> Option<QuotaFocus> {
+        let shown = self.shown(targets);
+        let moved = self.moved;
+        self.put(shown.clone());
+        (!moved).then_some(shown)
+    }
+}
+
 /// What is known of the quota on this connection, and the sheet that shows it.
 #[derive(Debug, Default)]
 pub(super) struct QuotaState {
@@ -40,7 +88,7 @@ pub(super) struct QuotaState {
     answered: Option<Instant>,
     reading: bool,
     sheet: Sheet,
-    focus: Option<QuotaFocus>,
+    keys: KeyFocus,
     scroll: ScrollHandle,
 }
 
@@ -51,19 +99,14 @@ impl QuotaState {
 
     pub(super) fn close_sheet(&mut self) {
         self.sheet = Sheet::Closed;
-        self.focus = None;
+        self.keys = KeyFocus::default();
     }
 
-    /// A daemon too old to read the quota is too old to resume on an account.
-    pub(super) const fn offers_resume(&self) -> bool {
-        !matches!(self.answer, QuotaAnswer::Unsupported)
-    }
-
-    pub(super) fn low_accounts(&self) -> usize {
+    pub(super) fn low_accounts(&self, now_ms: u64) -> usize {
         self.answer
             .accounts()
             .iter()
-            .filter(|account| account.is_low())
+            .filter(|account| account.is_low(now_ms))
             .count()
     }
 
@@ -84,7 +127,11 @@ impl QuotaState {
         };
         match &self.answer {
             // The wall clock also counts the time the machine was asleep.
-            QuotaAnswer::Read { read_at_ms, .. } => {
+            QuotaAnswer::Read {
+                read_at_ms,
+                failure: None,
+                ..
+            } => {
                 answered.elapsed() >= FRESH_FOR
                     || u128::from(unix_now_ms().saturating_sub(*read_at_ms))
                         >= FRESH_FOR.as_millis()
@@ -95,39 +142,37 @@ impl QuotaState {
     }
 
     /// What the keys can be on, in their order.
-    fn targets(&self) -> Vec<QuotaFocus> {
+    fn targets(&self, now_ms: u64) -> Vec<QuotaFocus> {
         let mut targets: Vec<QuotaFocus> = match &self.sheet {
-            Sheet::Resume(choice) => accounts_to_resume_on(self.answer.accounts(), choice.tool)
-                .into_iter()
-                .map(|account| QuotaFocus::Account(account.name.clone()))
-                .collect(),
+            Sheet::Resume(choice) => {
+                accounts_to_resume_on(self.answer.accounts(), choice.tool, now_ms)
+                    .into_iter()
+                    .map(|account| QuotaFocus::Account(account.name.clone()))
+                    .collect()
+            }
             _ => Vec::new(),
         };
         targets.extend([QuotaFocus::Refresh, QuotaFocus::Close]);
         targets
     }
 
-    /// The target the keys are on: the chosen one while it is there, else the first.
-    fn focused(&self) -> QuotaFocus {
-        let targets = self.targets();
-        self.focus
-            .clone()
-            .filter(|focus| targets.contains(focus))
-            .or_else(|| targets.into_iter().next())
-            .unwrap_or(QuotaFocus::Close)
-    }
-
     fn step_focus(&mut self, forward: bool) {
-        let targets = self.targets();
-        let focused = self.focused();
+        let targets = self.targets(unix_now_ms());
+        let focused = self.keys.shown(&targets);
         let at = targets.iter().position(|target| *target == focused);
         let count = targets.len();
         let next = at.map_or(0, |at| {
             (at + if forward { 1 } else { count.saturating_sub(1) }) % count.max(1)
         });
-        // The account rows come first and are the list's own children.
-        self.scroll.scroll_to_item(next);
-        self.focus = targets.into_iter().nth(next);
+        let Some(target) = targets.into_iter().nth(next) else {
+            return;
+        };
+        // The account rows come first and are the list's own children; the header's buttons
+        // are not in it.
+        if matches!(target, QuotaFocus::Account(_)) {
+            self.scroll.scroll_to_item(next);
+        }
+        self.keys.put(target);
     }
 }
 
@@ -157,7 +202,7 @@ impl WorkspaceView {
     pub(super) fn take_quota(&mut self, quota: Result<Option<MthopQuota>, String>) {
         self.quota.reading = false;
         self.quota.answered = Some(Instant::now());
-        self.quota.answer = match quota {
+        let answer = match quota {
             Ok(Some(MthopQuota::Read {
                 read_at_ms,
                 mut entries,
@@ -175,6 +220,7 @@ impl WorkspaceView {
                 QuotaAnswer::Read {
                     read_at_ms,
                     accounts: group_accounts(&entries),
+                    failure: None,
                 }
             }
             Ok(Some(MthopQuota::NotInstalled)) => QuotaAnswer::NotInstalled,
@@ -184,6 +230,11 @@ impl WorkspaceView {
             }
             Ok(None) => QuotaAnswer::Unsupported,
         };
+        let now_ms = unix_now_ms();
+        let before = self.quota.targets(now_ms);
+        self.quota.answer = std::mem::take(&mut self.quota.answer).followed_by(answer);
+        let after = self.quota.targets(now_ms);
+        self.quota.keys.follow(&before, &after);
     }
 
     pub(super) fn open_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,6 +273,10 @@ impl WorkspaceView {
     fn show_quota_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.quota.sheet = sheet;
+        let targets = self.quota.targets(unix_now_ms());
+        self.quota.keys = KeyFocus::default();
+        // Holds the account that is shown focused from the start.
+        self.quota.keys.follow(&targets, &targets);
         self.quota.scroll = ScrollHandle::new();
         self.read_quota(false);
         self.sync_focus(window, cx);
@@ -239,19 +294,7 @@ impl WorkspaceView {
         if choice.sent || self.peer_resume.is_some() {
             return;
         }
-        let session = choice.session;
-        let sent = !self.refuse_while_disconnected(cx) && {
-            self.peer_notice = None;
-            let size = self.default_terminal_size(cx);
-            self.daemon.resume_mthop_session_on(session, size, account)
-        };
-        if sent {
-            self.peer_resume = Some(PendingResume {
-                key: session.key,
-                asked: self.person_at(),
-                slot: None,
-            });
-        }
+        let sent = self.send_peer_resume(choice.session, Some(account), cx);
         if let Sheet::Resume(choice) = &mut self.quota.sheet {
             choice.sent = sent;
             choice.notice = (!sent).then(|| NOT_CONNECTED_NOTICE.into());
@@ -272,38 +315,32 @@ impl WorkspaceView {
             &self.quota.sheet,
             Sheet::Resume(choice) if choice.sent && choice.session.key == pending.key
         );
-        if in_sheet {
-            let reason: Option<SharedString> = match &outcome {
-                Ok(MthopResumeOutcome::Started(_))
-                | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(_)))) => {
-                    None
+        let refused = match &outcome {
+            Ok(MthopResumeOutcome::Refused(why)) => Some(*why),
+            _ => None,
+        };
+        match self.read_resume_outcome(outcome, &pane) {
+            Ok(pane_id) => {
+                if in_sheet {
+                    // Closed first, so that the new tab can take the focus.
+                    self.dismiss_quota(window, cx);
                 }
-                Ok(MthopResumeOutcome::Refused(why)) => {
-                    if *why == MthopResumeRefusal::UnknownAccount {
-                        self.read_quota(true);
-                    }
+                self.show_resumed(pending.asked, pane_id, pane, window, cx);
+            }
+            Err(reason) if in_sheet => {
+                if refused == Some(MthopResumeRefusal::UnknownAccount) {
+                    self.read_quota(true);
+                }
+                if refused.is_some() {
                     self.daemon.list_mthop_peers();
-                    Some(resume_refusal_text(*why).into())
                 }
-                Ok(MthopResumeOutcome::Failed(reason)) => Some(self.sanitize(reason).into()),
-                Err(reason) => {
-                    // The request may have gone through all the same.
-                    self.daemon.list_panes();
-                    self.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                    Some(self.sanitize(reason).into())
-                }
-            };
-            if let Some(reason) = reason {
                 if let Sheet::Resume(choice) = &mut self.quota.sheet {
                     choice.sent = false;
                     choice.notice = Some(reason);
                 }
-                return;
             }
-            // Closed first, so that the new tab can take the focus.
-            self.dismiss_quota(window, cx);
+            Err(reason) => self.say_about_resume(reason),
         }
-        self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
     }
 
     /// An open sheet captures every key. `false` with none open.
@@ -333,10 +370,12 @@ impl WorkspaceView {
                 if key == "enter" {
                     self.enter_repeat_guard.arm(Instant::now());
                 }
-                match self.quota.focused() {
-                    QuotaFocus::Account(account) => self.resume_on_account(account, cx),
-                    QuotaFocus::Refresh => self.read_quota(true),
-                    QuotaFocus::Close => self.dismiss_quota(window, cx),
+                let targets = self.quota.targets(unix_now_ms());
+                match self.quota.keys.enter(&targets) {
+                    Some(QuotaFocus::Account(account)) => self.resume_on_account(account, cx),
+                    Some(QuotaFocus::Refresh) => self.read_quota(true),
+                    Some(QuotaFocus::Close) => self.dismiss_quota(window, cx),
+                    None => {}
                 }
             }
             _ => {}
@@ -355,11 +394,12 @@ impl WorkspaceView {
             Sheet::Overview => None,
             Sheet::Resume(choice) => Some(choice),
         };
+        let now_ms = unix_now_ms();
         let sheet = QuotaSheetView {
             answer: &self.quota.answer,
             reading: self.quota.reading,
-            now_ms: unix_now_ms(),
-            focus: self.quota.focused(),
+            now_ms,
+            focus: self.quota.keys.shown(&self.quota.targets(now_ms)),
             choice,
             other_resume_pending: self.peer_resume.is_some(),
         };
@@ -396,5 +436,38 @@ impl WorkspaceView {
             &self.quota.scroll,
             &actions,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_acts_only_on_what_was_shown_focused() {
+        let account = |name: &str| QuotaFocus::Account(name.to_owned());
+        let buttons = [QuotaFocus::Refresh, QuotaFocus::Close];
+        let list = |names: &[&str]| -> Vec<QuotaFocus> {
+            let rows = names.iter().map(|name| account(name));
+            rows.chain(buttons.clone()).collect()
+        };
+        let mut keys = KeyFocus::default();
+
+        // The list arrives under an `Enter` already on its way.
+        let first = list(&["a", "b"]);
+        keys.follow(&buttons, &first);
+        assert_eq!(keys.enter(&first), None);
+        assert_eq!(keys.enter(&first), Some(account("a")));
+
+        // Another order: the keys stay on the account.
+        let reordered = list(&["b", "a"]);
+        keys.follow(&first, &reordered);
+        assert_eq!(keys.enter(&reordered), Some(account("a")));
+
+        // The account goes: the next one is shown before it can be acted on.
+        let without = list(&["b"]);
+        keys.follow(&reordered, &without);
+        assert_eq!(keys.enter(&without), None);
+        assert_eq!(keys.enter(&without), Some(account("b")));
     }
 }

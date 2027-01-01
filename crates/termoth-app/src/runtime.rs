@@ -2007,6 +2007,12 @@ impl DaemonBridge {
             .is_some_and(|client| client.takes_mouse())
     }
 
+    /// Whether the connected daemon is known to read the quota and resume on an account.
+    pub fn takes_quota(&self) -> bool {
+        self.unaddressed_client()
+            .is_some_and(|(client, _)| client.takes_quota())
+    }
+
     /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
     pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
         let Some(mut guard) = self.pane_connection() else {

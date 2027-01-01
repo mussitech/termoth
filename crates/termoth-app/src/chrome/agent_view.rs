@@ -2223,15 +2223,16 @@ fn render_peer_place(
 }
 
 /// Whether a closed session's row offers another account: one that can be resumed, of a tool
-/// that is known.
+/// `mthop` has accounts for.
 #[must_use]
 pub fn offers_account_resume(peer: &AgentPeerItem) -> bool {
     peer.link == PeerLink::Resumable
-        && peer
-            .agent
-            .as_deref()
-            .and_then(CodingAgent::from_process_name)
-            .is_some()
+        && matches!(
+            peer.agent
+                .as_deref()
+                .and_then(CodingAgent::from_process_name),
+            Some(CodingAgent::Claude | CodingAgent::Antigravity)
+        )
 }
 
 /// The third line of such a row. `Resume` itself stays one click on the row.

@@ -494,6 +494,15 @@ impl DaemonClient {
         Ok(minor)
     }
 
+    /// Whether the daemon is known to take [`Self::mthop_quota`] and
+    /// [`Self::resume_mthop_session_on`].
+    #[must_use]
+    pub fn takes_quota(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
+    }
+
     /// Whether the daemon is known to take [`Self::mouse_input`].
     #[must_use]
     pub fn takes_mouse(&self) -> bool {
