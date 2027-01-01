@@ -4,15 +4,15 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, MAX_MTHOP_PEERS,
-    MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
-    SpawnPaneRequest,
+    AgentReport, ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent,
+    MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    PaneId, PanePidInfo, PaneStatus, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -59,6 +59,8 @@ struct PaneRegistry {
     shutting_down: bool,
     live: BTreeMap<PaneId, PaneHandle>,
     closing: BTreeMap<PaneId, PaneHandle>,
+    /// What [`ClientMessage::SpawnPaneTagged`] called each live pane.
+    tags: BTreeMap<PaneId, u64>,
 }
 
 struct DaemonState {
@@ -68,6 +70,9 @@ struct DaemonState {
     control_plane: Arc<ControlPlane>,
     cwd_probes: CwdProbes,
     pane_starts: PaneStarts,
+    /// One [`DaemonState::spawn_tagged`] at a time per tag. Held by those who wait, so a start
+    /// that fails or is dropped leaves nothing behind.
+    tag_orders: StdMutex<BTreeMap<u64, Weak<tokio::sync::Mutex<()>>>>,
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     peer_locator: Arc<PeerLocator>,
@@ -109,6 +114,7 @@ impl DaemonState {
         &self,
         request: SpawnPaneRequest,
         initial_title: Option<String>,
+        tag: Option<u64>,
     ) -> Result<PaneId, DaemonError> {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return Err(DaemonError::ShuttingDown);
@@ -175,7 +181,15 @@ impl DaemonState {
                 reg.closing.insert(pane_id, handle.clone());
                 Some(handle)
             } else {
-                reg.live.insert(pane_id, handle);
+                // One that ended already has had its exit handled, and would stay for good.
+                if !handle.has_ended() {
+                    reg.live.insert(pane_id, handle);
+                    // Together with the pane: a list never shows one of them without the other.
+                    if let Some(tag) = tag {
+                        reg.tags.retain(|_, has| *has != tag);
+                        reg.tags.insert(pane_id, tag);
+                    }
+                }
                 None
             }
         };
@@ -187,6 +201,51 @@ impl DaemonState {
         Ok(pane_id)
     }
 
+    /// [`Self::spawn_pane`] for a tag, which has one live pane at most: the first request starts
+    /// it, and one that comes meanwhile or later gets that pane. Its size, folder, program and
+    /// environment are checked and not applied.
+    async fn spawn_tagged(
+        &self,
+        request: SpawnPaneRequest,
+        tag: u64,
+    ) -> Result<PaneId, DaemonError> {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(DaemonError::ShuttingDown);
+        }
+        validate_spawn_request(&request, None)?;
+        let order = self.tag_order(tag);
+        let _held = order.lock().await;
+        if let Some(pane_id) = self.live_pane_tagged(tag).await {
+            return Ok(pane_id);
+        }
+        self.spawn_pane(request, None, Some(tag)).await
+    }
+
+    fn tag_order(&self, tag: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut orders = self
+            .tag_orders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        orders.retain(|_, order| order.strong_count() > 0);
+        if let Some(order) = orders.get(&tag).and_then(Weak::upgrade) {
+            return order;
+        }
+        let order = Arc::default();
+        orders.insert(tag, Arc::downgrade(&order));
+        order
+    }
+
+    /// The pane of `tag` whose process has not ended.
+    async fn live_pane_tagged(&self, tag: u64) -> Option<PaneId> {
+        let (pane_id, handle) = {
+            let reg = self.lock_panes();
+            let (&pane_id, _) = reg.tags.iter().find(|&(_, &has)| has == tag)?;
+            (pane_id, reg.live.get(&pane_id)?.clone())
+        };
+        let summary = handle.summary().await.ok()?;
+        (!matches!(summary.status, PaneStatus::Exited { .. })).then_some(pane_id)
+    }
+
     fn get_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
         self.lock_panes().live.get(&pane_id).cloned()
     }
@@ -194,6 +253,7 @@ impl DaemonState {
     fn begin_close_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
         let mut reg = self.lock_panes();
         let handle = reg.live.remove(&pane_id)?;
+        reg.tags.remove(&pane_id);
         reg.closing.insert(pane_id, handle.clone());
         Some(handle)
     }
@@ -211,6 +271,19 @@ impl DaemonState {
             }
         }
         summaries
+    }
+
+    /// Asks no pane actor, so that a closing one holds up nothing.
+    fn agent_reports(&self) -> Vec<AgentReport> {
+        self.lock_panes()
+            .live
+            .iter()
+            .filter_map(|(&pane_id, handle)| {
+                handle
+                    .activity()
+                    .map(|activity| AgentReport { pane_id, activity })
+            })
+            .collect()
     }
 
     fn list_pane_pids(&self) -> Vec<PanePidInfo> {
@@ -305,6 +378,7 @@ impl DaemonServer {
             control_plane,
             cwd_probes: CwdProbes::default(),
             pane_starts: PaneStarts::default(),
+            tag_orders: StdMutex::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             peer_locator: Arc::new(PeerLocator::new()),
@@ -378,6 +452,7 @@ impl DaemonServer {
                             let mut reg = self.state.lock_panes();
                             reg.live.remove(&pane_id);
                             reg.closing.remove(&pane_id);
+                            reg.tags.remove(&pane_id);
                         }
                         // A locked database holds this for seconds per ask. Shutdown does not
                         // wait: it refuses the asks left over and saves them itself, under one
@@ -919,7 +994,7 @@ async fn run_mthop_request(state: &Arc<DaemonState>, msg: ClientMessage) -> Opti
                     size,
                     &state.cwd_probes,
                     |pane_id| state.get_pane(pane_id).is_some(),
-                    async |request| state.spawn_pane(request, None).await,
+                    async |request| state.spawn_pane(request, None, None).await,
                 )
                 .await
         }
@@ -949,6 +1024,10 @@ async fn dispatch_client_message(
             let panes = state.list_panes().await;
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
         }
+        ClientMessage::ReadAgentReports => {
+            let reports = state.agent_reports();
+            DispatchOutcome::Reply(DaemonMessage::AgentReports { reports })
+        }
         ClientMessage::ListPanePids => {
             let panes = state.list_pane_pids();
             DispatchOutcome::Reply(DaemonMessage::PanePids {
@@ -956,15 +1035,25 @@ async fn dispatch_client_message(
                 panes,
             })
         }
-        ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None).await {
+        ClientMessage::SpawnPane(request) => match state.spawn_pane(request, None, None).await {
             Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
             Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
         },
         ClientMessage::SpawnPaneWithTitle { request, title } => {
-            match state.spawn_pane(request, title).await {
+            match state.spawn_pane(request, title, None).await {
                 Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
                 Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
             }
+        }
+        ClientMessage::SpawnPaneTagged { request, tag } => {
+            match state.spawn_tagged(request, tag).await {
+                Ok(pane_id) => DispatchOutcome::Reply(DaemonMessage::PaneSpawned { pane_id }),
+                Err(err) => DispatchOutcome::Reply(error_reply("spawn_failed", &err)),
+            }
+        }
+        ClientMessage::ListPaneTags => {
+            let tags = state.lock_panes().tags.clone().into_iter().collect();
+            DispatchOutcome::Reply(DaemonMessage::PaneTags { tags })
         }
         ClientMessage::AttachPane { pane_id, size } => {
             let Some(handle) = state.get_pane(pane_id) else {
@@ -982,6 +1071,10 @@ async fn dispatch_client_message(
                 }
                 Err(DaemonError::ClientBackpressure | DaemonError::Disconnected) => {
                     DispatchOutcome::Disconnect
+                }
+                // It ended after the look above.
+                Err(DaemonError::PaneNotFound(_)) => {
+                    DispatchOutcome::Reply(pane_not_found_reply(pane_id))
                 }
                 Err(err) => DispatchOutcome::Reply(error_reply("attach_failed", &err)),
             }

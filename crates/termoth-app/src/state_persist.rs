@@ -176,6 +176,14 @@ pub struct PersistedTab {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub opened: BTreeMap<u64, u64>,
+    /// Tag each terminal still to be opened is asked for with. Written before the request, so
+    /// that the terminal is known even if the answer never came.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub asked: BTreeMap<u64, u64>,
 }
 
 impl PersistedTab {
@@ -185,6 +193,7 @@ impl PersistedTab {
         let listed: BTreeSet<u64> = self.pane_ids.iter().copied().collect();
         self.sessions.retain(|pane, _| listed.contains(pane));
         self.opened.retain(|pane, _| listed.contains(pane));
+        self.asked.retain(|pane, _| listed.contains(pane));
     }
 }
 
@@ -370,6 +379,7 @@ impl PersistedUiState {
                             layout: encode_split(&tab.root),
                             pane_dirs: BTreeMap::new(),
                             opened: BTreeMap::new(),
+                            asked: BTreeMap::new(),
                         }
                     })
                     .collect();
@@ -864,6 +874,13 @@ fn random_temp_nonce(pid: u32, seq: u64) -> (u64, u64) {
     (hi_hasher.finish(), lo_hasher.finish())
 }
 
+/// A number no other terminal has been asked for with.
+#[must_use]
+pub fn random_tag() -> u64 {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    random_temp_nonce(std::process::id(), seq).0
+}
+
 fn create_unique_temp_file(
     target: &Path,
     parent: &Path,
@@ -903,6 +920,8 @@ struct SaverState {
     urgent: bool,
     /// Counts schedules, so a finished write drops only the layout it wrote.
     revision: u64,
+    /// Newest revision the worker wrote or failed to write.
+    tried: u64,
     stopped: bool,
     /// The worker thread has not finished yet.
     running: bool,
@@ -947,6 +966,36 @@ pub struct LatestLayout {
 pub struct RecallClaim {
     /// Never read: dropping it releases the lock.
     _lock: Option<fs::File>,
+}
+
+/// The write of one scheduled layout.
+#[derive(Clone)]
+pub struct LayoutWrite {
+    shared: Arc<SaverShared>,
+    revision: u64,
+}
+
+impl fmt::Debug for LayoutWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LayoutWrite")
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LayoutWrite {
+    /// Blocks until the layout is on disk or could not be written, at most
+    /// [`QUIT_WRITE_TIMEOUT`]. Never for the UI thread.
+    pub fn wait(&self) {
+        let guard = lock(&self.shared.state);
+        drop(
+            self.shared
+                .wake
+                .wait_timeout_while(guard, QUIT_WRITE_TIMEOUT, |state| {
+                    state.running && state.unsaved.is_some() && state.tried < self.revision
+                }),
+        );
+    }
 }
 
 /// Non-blocking, debounced background writer for `workspace-ui.json`.
@@ -1065,11 +1114,15 @@ impl UiStateSaver {
         self.shared.wake.notify_all();
     }
 
-    /// Writes the scheduled layout now: it says what was just opened, which a crash must not lose.
-    pub fn hurry(&self) {
+    /// Writes the scheduled layout now: it says what is being opened, which a crash must not lose.
+    pub fn hurry(&self) -> LayoutWrite {
         let mut guard = lock(&self.shared.state);
         guard.urgent = guard.queued;
         self.shared.wake.notify_all();
+        LayoutWrite {
+            shared: Arc::clone(&self.shared),
+            revision: guard.revision,
+        }
     }
 
     /// Stops the worker after its last write, waiting at most [`QUIT_WRITE_TIMEOUT`].
@@ -1161,6 +1214,8 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
         }
         Err(err) => tracing::warn!(kind = err.kind(), "failed to persist workspace-ui.json"),
     }
+    lock(&shared.state).tried = revision;
+    shared.wake.notify_all();
 }
 
 #[cfg(unix)]

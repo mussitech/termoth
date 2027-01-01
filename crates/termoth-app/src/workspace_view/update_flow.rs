@@ -10,7 +10,6 @@ use termoth_ui::TermothTheme;
 use super::WorkspaceView;
 use crate::chrome::daemon_restart::{DaemonRestartActions, PressGuard, render_confirmation};
 use crate::chrome::footer::DaemonConnectionState;
-use crate::chrome::scroll_hint::scroll_by_key;
 use crate::chrome::update_pill::restart_confirmation;
 use crate::state_persist::{default_ui_state_path, update_choice_path};
 use crate::updates::{
@@ -20,7 +19,7 @@ use crate::updates::{
 
 /// Keyboard focus starts on Cancel.
 pub(super) struct RestartDialog {
-    restart_focused: bool,
+    pub(super) restart_focused: bool,
     presses: PressGuard,
 }
 
@@ -213,14 +212,14 @@ impl WorkspaceView {
         }
     }
 
-    fn cancel_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update.dialog = None;
         self.sync_focus(window, cx);
     }
 
     /// Runs only from the confirmation. Quits the usual way, which writes the layout, and a
     /// helper opens the same bundle again.
-    fn confirm_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update.dialog.take().is_none() {
             return;
         }
@@ -254,40 +253,6 @@ impl WorkspaceView {
         self.update.ready = None;
         self.notices.update = Some(refusal.to_string());
         self.check_installed_build(cx);
-    }
-
-    /// The open confirmation captures every key. `false` with none open.
-    pub(super) fn handle_app_restart_key(
-        &mut self,
-        key: &str,
-        held: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(dialog) = self.update.dialog.as_mut() else {
-            return false;
-        };
-        match key {
-            "escape" => self.cancel_app_restart(window, cx),
-            "enter" | "space" if !held => {
-                let restart = dialog.restart_focused;
-                // Its auto-repeat must not reach what is behind the dialog.
-                if key == "enter" {
-                    self.enter_repeat_guard.arm(Instant::now());
-                }
-                if restart {
-                    self.confirm_app_restart(window, cx);
-                } else {
-                    self.cancel_app_restart(window, cx);
-                }
-            }
-            "tab" | "left" | "right" => dialog.restart_focused = !dialog.restart_focused,
-            "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
-                scroll_by_key(&self.confirmation_scroll, key);
-            }
-            _ => {}
-        }
-        true
     }
 
     pub(super) fn render_app_restart(

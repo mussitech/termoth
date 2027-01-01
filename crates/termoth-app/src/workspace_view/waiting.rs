@@ -10,6 +10,7 @@ use termoth_ui::layout::{ProjectId, TabState};
 
 use super::{JumpTrigger, WorkspaceView, unix_now_ms};
 use crate::attention::{Waiting, next_waiting, pane_waiting};
+use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::sidebar::{SidebarProjectItem, SidebarWaiting, reveal_pane_row};
 use crate::control_plane_state::SurfaceMode;
 
@@ -17,10 +18,20 @@ impl WorkspaceView {
     /// Whether and why `pane_id` waits for the person, for any surface that shows it.
     #[must_use]
     pub fn pane_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
-        let entry = self.panes.get(&pane_id)?;
+        let status = self.panes.get(&pane_id)?.status;
+        self.waiting_with_status(pane_id, status)
+    }
+
+    /// The wait a pending ask makes, leaving out the pane status, which a task inside an agent
+    /// changes too.
+    pub(super) fn pane_ask_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
+        self.waiting_with_status(pane_id, PaneStatus::Idle)
+    }
+
+    fn waiting_with_status(&self, pane_id: PaneId, status: PaneStatus) -> Option<Waiting> {
         pane_waiting(
             pane_id,
-            entry.status,
+            status,
             &self.control_plane.pending_asks,
             |id| self.control_plane.is_optimistic_approval(id),
             self.waiting_seen_ms.get(&pane_id).copied(),
@@ -33,7 +44,7 @@ impl WorkspaceView {
         self.waiting_seen_ms.insert(pane_id, unix_now_ms());
     }
 
-    /// A terminal the daemon no longer lists after a reconnect waits for nobody.
+    /// A terminal the daemon no longer lists after a reconnect has ended, and waits for nobody.
     pub(super) fn drop_dead_pane_status(&mut self, live: &HashSet<PaneId>, cx: &mut Context<Self>) {
         let dead: Vec<PaneId> = self
             .panes
@@ -42,12 +53,13 @@ impl WorkspaceView {
             .copied()
             .collect();
         for pane_id in dead {
-            // Only the wait is dropped; an exit or a failure stays on the pane.
+            // An exit already heard keeps its code.
             if let Some(entry) = self.panes.get_mut(&pane_id)
-                && entry.status == PaneStatus::NeedsYou
+                && !matches!(entry.status, PaneStatus::Exited { .. })
             {
-                entry.status = PaneStatus::Idle;
+                entry.status = PaneStatus::Exited { code: UNKNOWN_EXIT };
             }
+            self.agent_bar.forget(pane_id);
             self.sync_pane_attention(pane_id, cx);
         }
     }
