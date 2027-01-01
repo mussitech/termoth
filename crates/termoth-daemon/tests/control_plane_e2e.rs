@@ -20,10 +20,12 @@ use termoth_hook::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor, HookEventNotice,
-    HookHistoryQuery, KeyModifiers, MouseButton, MouseInput, MousePosition, MthopPeerStatus,
-    PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
+    HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+    encode_frame,
 };
+#[cfg(unix)]
+use termoth_protocol::{KeyModifiers, MouseButton, MouseInput, MousePosition};
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
     AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
