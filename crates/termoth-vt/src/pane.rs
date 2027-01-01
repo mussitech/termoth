@@ -16,6 +16,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use termoth_vt_sys::{
     GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE, GHOSTTY_CELL_CONTENT_BG_COLOR_RGB,
     GHOSTTY_CELL_DATA_CODEPOINT, GHOSTTY_CELL_DATA_COLOR_PALETTE, GHOSTTY_CELL_DATA_COLOR_RGB,
@@ -679,11 +680,14 @@ impl GhosttyPane {
         Ok(value)
     }
 
+    /// The address of a cell's link, borrowed from `scratch` so that cells of one run share one
+    /// allocation.
     fn read_viewport_hyperlink(
-        &mut self,
+        terminal: GhosttyTerminal,
+        scratch: &mut Vec<u8>,
         col: u16,
         viewport_y: i32,
-    ) -> Result<Option<String>, VtError> {
+    ) -> Result<Option<Cow<'_, str>>, VtError> {
         let Ok(row_u32) = u32::try_from(viewport_y) else {
             return Ok(None);
         };
@@ -694,13 +698,12 @@ impl GhosttyPane {
             },
         };
         let mut grid_ref = GhosttyGridRef::default();
-        // SAFETY: `self.terminal.0` is live; `grid_ref` is scoped strictly to this method.
-        let ref_res =
-            unsafe { ghostty_terminal_grid_ref(self.terminal.0, point, &raw mut grid_ref) };
+        // SAFETY: the caller passes its live terminal; `grid_ref` is scoped to this function.
+        let ref_res = unsafe { ghostty_terminal_grid_ref(terminal, point, &raw mut grid_ref) };
         if ref_res != GHOSTTY_SUCCESS {
             return Ok(None);
         }
-        read_grid_ref_hyperlink(&grid_ref, &mut self.hyperlink_scratch)
+        read_grid_ref_hyperlink(&grid_ref, scratch)
     }
 
     fn extract_dirty_row(&mut self, palette: &[GhosttyColorRgb; 256]) -> Result<DirtyRow, VtError> {
@@ -903,7 +906,12 @@ impl GhosttyPane {
             };
 
             let hyperlink = if has_hyperlink && link_bytes <= link_share {
-                self.read_viewport_hyperlink(current_col, viewport_y)?
+                Self::read_viewport_hyperlink(
+                    self.terminal.0,
+                    &mut self.hyperlink_scratch,
+                    current_col,
+                    viewport_y,
+                )?
             } else {
                 None
             };
@@ -925,7 +933,7 @@ impl GhosttyPane {
                     span,
                     text: cell_str,
                     style,
-                    hyperlink,
+                    hyperlink: hyperlink.as_deref(),
                     semantic,
                     selected,
                 },
@@ -1366,7 +1374,7 @@ impl VtEngine for GhosttyPane {
                         span,
                         text: effective,
                         style,
-                        hyperlink,
+                        hyperlink: hyperlink.as_deref(),
                         semantic: map_semantic_kind(semantic_raw),
                         selected: false,
                     },
@@ -1762,7 +1770,7 @@ struct CellAppend<'a> {
     span: u16,
     text: &'a str,
     style: CellStyle,
-    hyperlink: Option<String>,
+    hyperlink: Option<&'a str>,
     semantic: SemanticKind,
     selected: bool,
 }
@@ -1781,7 +1789,7 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         && last.cells == cells
         && last.start_col.saturating_add(last.cell_span) == cell.col
         && last.style == cell.style
-        && last.hyperlink == cell.hyperlink
+        && last.hyperlink.as_deref() == cell.hyperlink
         && last.semantic == cell.semantic
         && last.selected == cell.selected
     {
@@ -1795,7 +1803,7 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         cell_span: cell.span,
         text: cell.text.to_owned(),
         style: cell.style,
-        hyperlink: cell.hyperlink,
+        hyperlink: cell.hyperlink.map(str::to_owned),
         semantic: cell.semantic,
         selected: cell.selected,
         cells,
@@ -1936,10 +1944,10 @@ fn read_cell_utf8(
     })
 }
 
-fn read_grid_ref_hyperlink(
+fn read_grid_ref_hyperlink<'a>(
     grid_ref: &GhosttyGridRef,
-    scratch: &mut Vec<u8>,
-) -> Result<Option<String>, VtError> {
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<Cow<'a, str>>, VtError> {
     let mut needed: usize = 0;
     // SAFETY: `grid_ref` is valid for this query; NULL buffer with 0 len queries required size.
     let res =
@@ -1974,9 +1982,7 @@ fn read_grid_ref_hyperlink(
         "grid_ref_hyperlink_uri",
     )?;
     let bytes = &scratch[..written.min(scratch.len())];
-    let uri = String::from_utf8_lossy(bytes).into_owned();
-    shrink_scratch_if_oversized(scratch);
-    Ok(Some(uri))
+    Ok(Some(String::from_utf8_lossy(bytes)))
 }
 
 fn read_grid_ref_grapheme_string(

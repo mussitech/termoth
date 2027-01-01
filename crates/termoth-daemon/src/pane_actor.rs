@@ -650,11 +650,17 @@ struct PendingKittyState {
     storage_generation: u64,
     placements_generation: u64,
     placements: Vec<KittyPlacement>,
-    images: BTreeMap<u32, KittyImageData>,
-    images_bytes: usize,
-    /// Placed images not held here, with their pixel bytes: they are read again from the terminal
-    /// once there is room.
-    left_out: BTreeMap<u32, usize>,
+    /// Placed images the client has not got, the longest owed first.
+    owed: Vec<OwedImage>,
+}
+
+#[derive(Debug)]
+struct OwedImage {
+    image_id: u32,
+    /// Size of its pixels.
+    bytes: usize,
+    /// `None` where it is not held: it is read again from the terminal once there is room.
+    image: Option<KittyImageData>,
 }
 
 impl PendingKittyState {
@@ -665,69 +671,32 @@ impl PendingKittyState {
         self.placements = incoming.placements[..capped_len].to_vec();
 
         let referenced_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
-        self.images
-            .retain(|image_id, _| referenced_ids.contains(image_id));
-        self.left_out
-            .retain(|image_id, _| referenced_ids.contains(image_id));
-        self.images_bytes = self.images.values().map(|img| img.rgba_pixels.len()).sum();
+        self.owed
+            .retain(|owed| referenced_ids.contains(&owed.image_id));
 
         for img in &incoming.images {
             if !referenced_ids.contains(&img.image_id) {
                 continue;
             }
-            let img_bytes = img.rgba_pixels.len();
-            if img_bytes > MAX_PENDING_KITTY_BYTES {
-                if let Some(prev) = self.images.remove(&img.image_id) {
-                    self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
-                }
-                self.left_out.insert(img.image_id, img_bytes);
-                continue;
-            }
-            if let Some(prev) = self.images.remove(&img.image_id) {
-                self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
-            }
-            while self.images_bytes.saturating_add(img_bytes) > MAX_PENDING_KITTY_BYTES {
-                let Some((evicted_id, evicted)) = self.images.pop_first() else {
-                    break;
-                };
-                self.images_bytes = self.images_bytes.saturating_sub(evicted.rgba_pixels.len());
-                self.left_out.insert(evicted_id, evicted.rgba_pixels.len());
-            }
-            if self.images_bytes.saturating_add(img_bytes) <= MAX_PENDING_KITTY_BYTES {
-                self.images_bytes = self.images_bytes.saturating_add(img_bytes);
-                self.images.insert(img.image_id, img.clone());
-                self.left_out.remove(&img.image_id);
-            } else {
-                self.left_out.insert(img.image_id, img_bytes);
+            let bytes = img.rgba_pixels.len();
+            let next = OwedImage {
+                image_id: img.image_id,
+                bytes,
+                image: (bytes <= MAX_PENDING_KITTY_BYTES).then(|| img.clone()),
+            };
+            // One that changes while owed keeps its turn.
+            match self.owed.iter_mut().find(|o| o.image_id == img.image_id) {
+                Some(owed) => *owed = next,
+                None => self.owed.push(next),
             }
         }
-    }
 
-    /// Reads again the left-out images that fit in `room` beside the ones held.
-    fn restock(&mut self, room: usize, vt: &GhosttyPane) {
-        let mut space = MAX_PENDING_KITTY_BYTES
-            .min(room)
-            .saturating_sub(self.images_bytes);
-        let wanted: Vec<u32> = self
-            .left_out
-            .iter()
-            .filter(|&(_, &bytes)| bytes <= space)
-            .map(|(&image_id, _)| image_id)
-            .collect();
-        for image_id in wanted {
-            let Ok(Some(img)) = vt.kitty_image(image_id) else {
-                self.left_out.remove(&image_id);
-                self.placements.retain(|p| p.image_id != image_id);
-                continue;
-            };
-            let img_bytes = img.rgba_pixels.len();
-            if let Some(left) = space.checked_sub(img_bytes) {
-                space = left;
-                self.images_bytes = self.images_bytes.saturating_add(img_bytes);
-                self.images.insert(image_id, img);
-                self.left_out.remove(&image_id);
-            } else {
-                self.left_out.insert(image_id, img_bytes);
+        let mut space = MAX_PENDING_KITTY_BYTES;
+        for owed in &mut self.owed {
+            let held = owed.image.as_ref().map_or(0, |img| img.rgba_pixels.len());
+            match space.checked_sub(held) {
+                Some(left) => space = left,
+                None => owed.image = None,
             }
         }
     }
@@ -738,24 +707,38 @@ impl PendingKittyState {
     fn next_delta(&mut self, room: usize, vt: &GhosttyPane) -> Option<KittyDelta> {
         let placements_bytes: usize = self.placements.iter().map(wire_size).sum();
         let mut room = room.checked_sub(placements_bytes)?;
-        self.restock(room, vt);
+        let mut space = MAX_PENDING_KITTY_BYTES;
         let mut images = Vec::new();
-        let mut sending = HashSet::new();
-        for (&image_id, img) in &self.images {
-            if let Some(left) = room.checked_sub(img.rgba_pixels.len() + IMAGE_WIRE_BYTES) {
-                room = left;
-                images.push(img.clone());
-                sending.insert(image_id);
+        let mut unsent = HashSet::new();
+        let mut gone = HashSet::new();
+        // Oldest first, so that one that changes all the time cannot starve the others.
+        self.owed.retain_mut(|owed| {
+            let limit = space.min(room.saturating_sub(IMAGE_WIRE_BYTES));
+            let held = owed.image.take();
+            // The recorded size spares reading an image that cannot go.
+            if owed.bytes <= limit {
+                let Some(img) = held.or_else(|| vt.kitty_image(owed.image_id).ok().flatten())
+                else {
+                    gone.insert(owed.image_id);
+                    return false;
+                };
+                owed.bytes = img.rgba_pixels.len();
+                if owed.bytes <= limit {
+                    space -= owed.bytes;
+                    room -= owed.bytes + IMAGE_WIRE_BYTES;
+                    images.push(img.clone());
+                    owed.image = Some(img);
+                    return true;
+                }
             }
-        }
+            unsent.insert(owed.image_id);
+            true
+        });
+        self.placements.retain(|p| !gone.contains(&p.image_id));
         let placements = self
             .placements
             .iter()
-            .filter(|p| {
-                sending.contains(&p.image_id)
-                    || !(self.images.contains_key(&p.image_id)
-                        || self.left_out.contains_key(&p.image_id))
-            })
+            .filter(|p| !unsent.contains(&p.image_id))
             .cloned()
             .collect();
         Some(KittyDelta {
@@ -767,21 +750,17 @@ impl PendingKittyState {
         })
     }
 
-    /// Forgets the images `frame` took to the client. `true` while a later frame has more to take.
-    fn sent(&mut self, frame: &KittyDelta) -> bool {
-        if !frame.changed {
-            return true;
-        }
-        for img in &frame.images {
-            if let Some(prev) = self.images.remove(&img.image_id) {
-                self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
-            }
-        }
-        !self.images.is_empty()
-            || self
-                .left_out
-                .values()
-                .any(|&bytes| bytes <= MAX_PENDING_KITTY_BYTES)
+    /// Forgets the images `frame` took to the client.
+    fn sent(&mut self, frame: &KittyDelta) {
+        let sent: HashSet<u32> = frame.images.iter().map(|img| img.image_id).collect();
+        self.owed.retain(|owed| !sent.contains(&owed.image_id));
+    }
+
+    /// Whether a later frame can take an image still owed.
+    fn has_sendable(&self) -> bool {
+        self.owed
+            .iter()
+            .any(|owed| owed.bytes <= MAX_PENDING_KITTY_BYTES)
     }
 }
 
@@ -830,38 +809,35 @@ impl SubscriberState {
         }
     }
 
-    fn clear_pending(&mut self) {
+    fn clear_rows(&mut self) {
         self.dirty = false;
         self.pending_full = false;
         self.pending_rows.clear();
-        self.pending_kitty = None;
     }
 
-    /// Clears what a frame that went took with it, and keeps the images it had no room for.
+    /// Clears what a frame that went took with it, and keeps what is still owed of the images.
+    ///
+    /// shortcut: after a frame without images that replaced a refused one, they wait for the next
+    /// change of the screen; sending them at once could be refused again, without end.
     fn frame_sent(&mut self, kitty: &KittyDelta) {
-        let owed = if self.text_only {
-            None
-        } else {
-            self.pending_kitty
-                .take()
-                .and_then(|mut pending| pending.sent(kitty).then_some(pending))
+        self.clear_rows();
+        let text_only = std::mem::take(&mut self.text_only);
+        let Some(pending) = &mut self.pending_kitty else {
+            return;
         };
-        self.clear_pending();
-        self.text_only = false;
-        self.owe(owed);
-    }
-
-    fn owe(&mut self, images: Option<PendingKittyState>) {
-        if images.is_some() {
-            self.dirty = true;
-            self.pending_kitty = images;
+        pending.sent(kitty);
+        if kitty.changed && pending.owed.is_empty() {
+            self.pending_kitty = None;
+        } else {
+            // A frame with no room even for the placements leaves them to the next one.
+            self.dirty = !text_only && (!kitty.changed || pending.has_sendable());
         }
     }
 
-    /// Drops a frame that could not be sent. `true` where a whole frame without images is to take
-    /// its place, which `retry` allows.
+    /// Drops the rows of a frame that could not be sent; its images stay owed. `true` where a
+    /// whole frame without images is to take its place, which `retry` allows.
     fn frame_refused(&mut self, retry: bool) -> bool {
-        self.clear_pending();
+        self.clear_rows();
         self.text_only = retry;
         retry
     }
@@ -876,10 +852,7 @@ impl SubscriberState {
         for row in &delta.dirty_rows {
             self.pending_rows.insert(row.viewport_y, row.clone());
         }
-        // A full frame with no images also ends what is still owed of the earlier ones.
-        if delta.kitty.changed
-            || (delta.dirty == RenderDirtyKind::Full && self.pending_kitty.is_some())
-        {
+        if delta.kitty.changed {
             self.pending_kitty
                 .get_or_insert_with(PendingKittyState::default)
                 .merge(&delta.kitty);
@@ -1299,15 +1272,11 @@ impl PaneActor {
 
         let attach_res = (|| {
             let mut full_frame = self.vt.render_full_delta()?;
-            let mut images = None;
-            if full_frame.kitty.changed {
-                let mut pending = PendingKittyState::default();
-                pending.merge(&std::mem::take(&mut full_frame.kitty));
-                full_frame.kitty = pending
-                    .next_delta(kitty_room(&full_frame), &self.vt)
-                    .unwrap_or_default();
-                images = Some(pending);
-            }
+            let mut pending = PendingKittyState::default();
+            pending.merge(&std::mem::take(&mut full_frame.kitty));
+            full_frame.kitty = pending
+                .next_delta(kitty_room(&full_frame), &self.vt)
+                .unwrap_or_default();
             let mut next_meta = self.last_frame_meta.clone();
             next_meta.update_from(&full_frame);
 
@@ -1319,8 +1288,6 @@ impl PaneActor {
                 summary: self.summary(),
             };
             let encoded = encode_pane_snapshot(&payload)?;
-            let owed = images
-                .and_then(|mut pending| pending.sent(&payload.frame.kitty).then_some(pending));
 
             // Enqueue `PaneAttached` directly onto the subscriber's FIFO render channel BEFORE
             // registering the subscriber so no subsequent `RenderDelta(seq + 1)` can ever overtake
@@ -1331,13 +1298,15 @@ impl PaneActor {
                 seq,
             };
             match outbound.try_send_message(req_id, attached_msg)? {
-                OutboundStatus::Sent => Ok((seq, next_meta, key_mode, owed)),
+                OutboundStatus::Sent => {
+                    Ok((seq, next_meta, key_mode, pending, payload.frame.kitty))
+                }
                 OutboundStatus::Full => Err(DaemonError::ClientBackpressure),
                 OutboundStatus::Closed => Err(DaemonError::Disconnected),
             }
         })();
 
-        let (seq, next_meta, key_mode, owed) = match attach_res {
+        let (seq, next_meta, key_mode, pending, sent_kitty) = match attach_res {
             Ok(ok) => ok,
             Err(err) => {
                 // If this failed attach already resized or extracted dirty rows for existing
@@ -1360,9 +1329,10 @@ impl PaneActor {
         self.frame_seq = seq;
 
         let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
-        let owes_images = owed.is_some();
         let mut subscriber = SubscriberState::new(outbound, seq);
-        subscriber.owe(owed);
+        subscriber.pending_kitty = Some(pending);
+        subscriber.frame_sent(&sent_kitty);
+        let owes_images = subscriber.dirty;
         self.subscribers.insert(client_id, subscriber);
 
         if (resized_existing || had_post_resize_hold || extracted_existing || owes_images)

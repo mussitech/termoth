@@ -255,11 +255,11 @@ impl KittyGraphicsBridge {
         self.last_placements_generation = placements_gen;
         self.dirty_from_animation = false;
 
-        let changed = !force_full || !placements.is_empty() || !images.is_empty();
+        // A forced render says what is placed now, also when that is nothing.
         Ok(KittyDelta {
             storage_generation: storage_gen,
             placements_generation: placements_gen,
-            changed,
+            changed: true,
             images,
             placements,
         })

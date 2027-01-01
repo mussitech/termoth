@@ -67,11 +67,13 @@ mod images {
     use std::time::Duration;
 
     use termoth_daemon::{
-        DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, StoreConfig,
+        DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint,
+        StoreConfig,
     };
     use termoth_protocol::{PaneId, SpawnPaneRequest, TerminalSize};
     use termoth_vt::RenderFrameDelta;
     use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
 
     /// Only ends a run that would never pass.
     const PATIENCE: Duration = Duration::from_secs(120);
@@ -141,13 +143,27 @@ mod images {
         .await?
     }
 
-    /// Runs a daemon with one pane that prints `output` once a first client is attached.
-    async fn printed(
-        tag: &str,
-        size: TerminalSize,
-        output: String,
-        done: impl Fn(&Seen) -> bool,
-    ) -> Result<(Seen, Seen, RenderFrameDelta), Box<dyn Error>> {
+    struct Run {
+        _dir: TempDir,
+        endpoint: IpcEndpoint,
+        shutdown: oneshot::Sender<()>,
+        served: JoinHandle<Result<(), DaemonError>>,
+        first: DaemonClient,
+        pane: PaneId,
+    }
+
+    impl Run {
+        async fn end(self) -> Result<(), Box<dyn Error>> {
+            self.first.close_pane(self.pane, true).await?;
+            let _ = self.shutdown.send(());
+            self.served.await??;
+            Ok(())
+        }
+    }
+
+    /// Runs a daemon with one pane and a first client attached. The pane prints `output` once it
+    /// reads a line, and then what it is sent.
+    async fn start(tag: &str, size: TerminalSize, output: String) -> Result<Run, Box<dyn Error>> {
         let dir = TempDir(std::env::temp_dir().join(format!("tmf-{}-{tag}", std::process::id())));
         fs::create_dir_all(&dir.0)?;
         let file = dir.0.join("output");
@@ -158,7 +174,7 @@ mod images {
         let (shutdown, shutdown_rx) = oneshot::channel::<()>();
         let served = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-        let mut first = DaemonClient::connect(&endpoint).await?;
+        let first = DaemonClient::connect(&endpoint).await?;
         let pane = first
             .spawn_pane(
                 SpawnPaneRequest {
@@ -176,20 +192,77 @@ mod images {
             )
             .await?;
         first.attach_pane(pane, size).await?;
-        first.send_input(pane, b"\n".to_vec()).await?;
-        let mut live = Seen::default();
-        watch(&mut first, pane, &mut live, &done).await?;
+        Ok(Run {
+            _dir: dir,
+            endpoint,
+            shutdown,
+            served,
+            first,
+            pane,
+        })
+    }
 
-        let mut second = DaemonClient::connect(&endpoint).await?;
+    /// What a client attached from the start sees of `output`, and one attached after it.
+    async fn printed(
+        tag: &str,
+        size: TerminalSize,
+        output: String,
+        done: impl Fn(&Seen) -> bool,
+    ) -> Result<(Seen, Seen, RenderFrameDelta), Box<dyn Error>> {
+        let mut run = start(tag, size, output).await?;
+        let pane = run.pane;
+        run.first.send_input(pane, b"\n".to_vec()).await?;
+        let mut live = Seen::default();
+        watch(&mut run.first, pane, &mut live, &done).await?;
+
+        let mut second = DaemonClient::connect(&run.endpoint).await?;
         let snapshot = second.attach_pane(pane, size).await?.frame;
         let mut attached = Seen::default();
         attached.apply(&snapshot);
         watch(&mut second, pane, &mut attached, &done).await?;
 
-        first.close_pane(pane, true).await?;
-        let _ = shutdown.send(());
-        served.await??;
+        run.end().await?;
         Ok((live, attached, snapshot))
+    }
+
+    /// Reverse video redraws every row and leaves the images as they are. It reaches a client
+    /// that has not taken the image yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redraw_of_everything_keeps_an_image_still_owed() -> Result<(), Box<dyn Error>> {
+        let size = size(80, 24);
+        let mut run = start("redraw", size, image(64)).await?;
+        let pane = run.pane;
+        // The first client holds its frame back, so that what follows waits for it.
+        run.first.send_input(pane, b"g".to_vec()).await?;
+        let held = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match run.first.recv_event().await {
+                    Some(DaemonEvent::RenderDelta { seq, .. }) => return Ok(seq),
+                    Some(_) => {}
+                    None => return Err("daemon disconnected"),
+                }
+            }
+        })
+        .await??;
+        run.first.send_input(pane, b"\n".to_vec()).await?;
+
+        let mut second = DaemonClient::connect(&run.endpoint).await?;
+        let mut other = Seen::default();
+        other.apply(&second.attach_pane(pane, size).await?.frame);
+        watch(&mut second, pane, &mut other, |seen| seen.placed).await?;
+        // The echo of this line shows `RE^[[mDRAWN`, so only the redraw itself has the word.
+        second
+            .send_input(pane, b"\x1b[?5h\x1b[20;1HRE\x1b[mDRAWN\n".to_vec())
+            .await?;
+        let redrawn = |seen: &Seen| seen.rows.values().any(|row| row.contains("REDRAWN"));
+        watch(&mut second, pane, &mut other, redrawn).await?;
+
+        let mut live = Seen::default();
+        run.first.frame_ack(pane, held).await?;
+        watch(&mut run.first, pane, &mut live, redrawn).await?;
+        assert!(live.image && live.placed);
+
+        run.end().await
     }
 
     fn size(cols: u16, rows: u16) -> TerminalSize {
