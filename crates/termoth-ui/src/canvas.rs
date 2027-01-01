@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Anchor, App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle as GpuiCursorStyle, Edges, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Global,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight, Global,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
@@ -25,12 +25,14 @@ use termoth_vt::{
     UnderlineStyle as VtUnderlineStyle,
 };
 
+mod columns;
 mod mouse;
 mod scrolling;
 
 use self::mouse::ProgramMouse;
 use self::scrolling::Scrolling;
-use crate::fonts::{mono_font, ui_font};
+use crate::cells::walk_cells;
+use crate::fonts::{MONO_FONT_FAMILY, mono_font, terminal_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
 use crate::links::{
     CARD_WIDTH, CONTINUED_INDENT, FileAction, FileLink, LinkTarget, MAX_ADDRESS_LINES, PathText,
@@ -39,7 +41,7 @@ use crate::links::{
 use crate::scroll::WheelRows;
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
-    ViewportSearch, char_cell_width, encode_paste_bytes,
+    ViewportSearch, encode_paste_bytes,
 };
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
@@ -271,6 +273,7 @@ pub struct TerminalCanvas {
     ime_marked_text: Option<String>,
     ime_selected_utf16: Option<Range<usize>>,
     font_size: f32,
+    font_family: SharedString,
     kitty_gpu_cache: BTreeMap<u32, CachedGpuImage>,
     pending_drop_images: Vec<Arc<RenderImage>>,
     last_reported_size: Option<TerminalSize>,
@@ -297,6 +300,7 @@ impl fmt::Debug for TerminalCanvas {
                 &self.ime_marked_text.as_ref().map(String::len),
             )
             .field("font_size", &self.font_size)
+            .field("font_family", &self.font_family)
             .field("kitty_gpu_cached", &self.kitty_gpu_cache.len())
             .field("last_reported_size", &self.last_reported_size)
             .finish_non_exhaustive()
@@ -369,6 +373,7 @@ impl TerminalCanvas {
             ime_marked_text: None,
             ime_selected_utf16: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            font_family: SharedString::new_static(MONO_FONT_FAMILY),
             kitty_gpu_cache: BTreeMap::new(),
             pending_drop_images: Vec::new(),
             last_reported_size: None,
@@ -692,6 +697,14 @@ impl TerminalCanvas {
         let clamped = font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
         if (clamped - self.font_size).abs() > f32::EPSILON {
             self.font_size = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Draws the terminal's text in `family`, which the caller has checked is installed.
+    pub fn set_font_family(&mut self, family: SharedString, cx: &mut Context<Self>) {
+        if family != self.font_family {
+            self.font_family = family;
             cx.notify();
         }
     }
@@ -1655,6 +1668,7 @@ pub struct TerminalGridPrepaintState {
     bar_hitbox: Option<Hitbox>,
     cell_size: Size<Pixels>,
     font_size: Pixels,
+    font: Font,
     theme: TermothTheme,
 }
 
@@ -1736,7 +1750,7 @@ impl Element for TerminalGridElement {
 
         let font_size_f32 = self.canvas.read(cx).font_size;
         let font_size = px(font_size_f32);
-        let base_mono = mono_font(FontWeight::NORMAL);
+        let base_mono = terminal_font(self.canvas.read(cx).font_family.clone(), FontWeight::NORMAL);
         let font_id = window.text_system().resolve_font(&base_mono);
         let cell_width = window
             .text_system()
@@ -1752,6 +1766,7 @@ impl Element for TerminalGridElement {
             bar_hitbox,
             cell_size: size(cell_width, line_height),
             font_size,
+            font: base_mono,
             theme,
         }
     }
@@ -1839,6 +1854,7 @@ impl Element for TerminalGridElement {
             font_size: prepaint.font_size,
         };
         let theme = &prepaint.theme;
+        let base_font = &prepaint.font;
 
         let mut painted_image_ids: Vec<u32> = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1900,7 +1916,14 @@ impl Element for TerminalGridElement {
                 );
 
                 // 8. Shape visible monospace text runs (stripping any `\n` before GPUI shape_line).
-                shape_visible_rows(viewport, metrics, theme, window, &mut shaped_lines);
+                shape_visible_rows(
+                    viewport,
+                    base_font,
+                    metrics,
+                    theme,
+                    window,
+                    &mut shaped_lines,
+                );
 
                 // Collect AboveText Kitty images to paint right after shaped text lines.
                 collect_kitty_layer(
@@ -1916,6 +1939,7 @@ impl Element for TerminalGridElement {
                     viewport,
                     canvas.pane_status,
                     is_focused,
+                    base_font,
                     metrics,
                     theme,
                     window,
@@ -1927,7 +1951,14 @@ impl Element for TerminalGridElement {
                     .as_deref()
                     .filter(|text| !text.is_empty() && viewport.cursor().in_viewport)
                     .and_then(|marked| {
-                        build_ime_preedit_plan(marked, viewport.cursor(), metrics, theme, window)
+                        build_ime_preedit_plan(
+                            marked,
+                            viewport.cursor(),
+                            base_font,
+                            metrics,
+                            theme,
+                            window,
+                        )
                     });
 
                 (shaped_lines, above_text_images, cursor_plan, ime_plan)
@@ -2387,6 +2418,7 @@ fn paint_link_underline(
 
 fn shape_visible_rows(
     viewport: &TerminalViewport,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
@@ -2417,6 +2449,7 @@ fn shape_visible_rows(
         let mut seg_end_col: u16 = 0;
         let mut seg_text = String::new();
         let mut seg_runs: Vec<TextRun> = Vec::new();
+        let mut seg_cells: Vec<columns::Cell> = Vec::new();
 
         for run in &row.runs {
             if run.text.is_empty() {
@@ -2437,9 +2470,9 @@ fn shape_visible_rows(
 
             if seg_start_col.is_some() && run.start_col != seg_end_col {
                 flush_shaped_segment(
-                    seg_start_col,
                     &mut seg_text,
                     &mut seg_runs,
+                    &mut seg_cells,
                     row_y,
                     metrics,
                     window,
@@ -2458,11 +2491,10 @@ fn shape_visible_rows(
                 continue;
             }
 
-            let mut font = mono_font(if run.style.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            });
+            let mut font = base_font.clone();
+            if run.style.bold {
+                font.weight = FontWeight::BOLD;
+            }
             if run.style.italic {
                 font.style = FontStyle::Italic;
             }
@@ -2479,6 +2511,7 @@ fn shape_visible_rows(
                 color: Some(fg),
             });
 
+            columns::push_cells(run, seg_text.len(), &mut seg_cells);
             seg_text.push_str(&sanitized_text);
             seg_runs.push(TextRun {
                 len: sanitized_text.len(),
@@ -2492,9 +2525,9 @@ fn shape_visible_rows(
         }
 
         flush_shaped_segment(
-            seg_start_col,
             &mut seg_text,
             &mut seg_runs,
+            &mut seg_cells,
             row_y,
             metrics,
             window,
@@ -2504,39 +2537,38 @@ fn shape_visible_rows(
 }
 
 fn flush_shaped_segment(
-    seg_start_col: Option<u16>,
     seg_text: &mut String,
     seg_runs: &mut Vec<TextRun>,
+    seg_cells: &mut Vec<columns::Cell>,
     row_y: Pixels,
     metrics: GridPaintMetrics,
     window: &Window,
     out: &mut Vec<(Point<Pixels>, ShapedLine)>,
 ) {
-    let Some(start_col) = seg_start_col else {
-        return;
-    };
-    if seg_text.is_empty() || seg_runs.is_empty() {
-        seg_text.clear();
-        seg_runs.clear();
-        return;
+    if !seg_text.is_empty()
+        && !seg_runs.is_empty()
+        && let Some((col, shaped)) = columns::shape_on_grid(
+            SharedString::from(core::mem::take(seg_text)),
+            seg_runs,
+            seg_cells,
+            metrics.font_size,
+            metrics.cell_w,
+            window,
+        )
+    {
+        let x = metrics.grid_origin.x + px(f32::from(col) * metrics.cell_w.as_f32());
+        out.push((point(x, row_y), shaped));
     }
-
-    let text = SharedString::from(core::mem::take(seg_text));
-    let shaped = window
-        .text_system()
-        .shape_line(text, metrics.font_size, seg_runs, None);
+    seg_text.clear();
     seg_runs.clear();
-    let origin = point(
-        metrics.grid_origin.x + px(f32::from(start_col) * metrics.cell_w.as_f32()),
-        row_y,
-    );
-    out.push((origin, shaped));
+    seg_cells.clear();
 }
 
 fn build_cursor_plan(
     viewport: &TerminalViewport,
     pane_status: PaneStatus,
     is_focused: bool,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &Window,
@@ -2570,11 +2602,10 @@ fn build_cursor_plan(
 
     let under_glyph = if !hollow && cursor.shape == VtCursorStyle::Block {
         cell_glyph.map(|(glyph_str, _, run)| {
-            let mut font = mono_font(if run.style.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            });
+            let mut font = base_font.clone();
+            if run.style.bold {
+                font.weight = FontWeight::BOLD;
+            }
             if run.style.italic {
                 font.style = FontStyle::Italic;
             }
@@ -2664,6 +2695,7 @@ fn paint_cursor_plan(plan: &CursorPaintPlan, line_h: Pixels, window: &mut Window
 fn build_ime_preedit_plan(
     marked: &str,
     cursor: crate::viewport::ViewportCursor,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &Window,
@@ -2682,7 +2714,7 @@ fn build_ime_preedit_plan(
 
     let run = TextRun {
         len: clean.len(),
-        font: mono_font(FontWeight::NORMAL),
+        font: base_font.clone(),
         color: theme.colors.papel,
         background_color: None,
         underline: Some(GpuiUnderlineStyle {
@@ -2712,72 +2744,29 @@ fn cell_char_at(
     col: u16,
 ) -> Option<(String, u16, &CellRun)> {
     let vp_row = viewport.row(row)?;
-    let max_cols = viewport.cols();
     for run in &vp_row.runs {
         let run_end = run.start_col.saturating_add(run.cell_span);
         if col < run.start_col || col >= run_end {
             continue;
         }
 
-        let mut cur_col = run.start_col;
-        let mut active_start: u16 = 0;
-        let mut active_end: u16 = 0;
-        let mut active_base: Option<char> = None;
-        let mut active_cluster = String::new();
-        let mut active_extras: usize = 0;
-        let mut after_zwj = false;
-
-        for ch in run.text.chars() {
-            let w = char_cell_width(ch);
-            if active_base.is_some() && (w == 0 || after_zwj) {
-                after_zwj = ch == '\u{200D}';
-                if col >= active_start
-                    && col < active_end
-                    && active_extras < MAX_COMBINING_MARKS_PER_CELL
-                    && ch != '\n'
-                    && ch != '\r'
-                {
-                    active_cluster.push(ch);
-                    active_extras += 1;
-                }
-                continue;
+        let mut found = None;
+        walk_cells(run, |cell| {
+            if col >= cell.col && col < cell.col.saturating_add(cell.width) {
+                found = Some(cell);
             }
-            if w == 0 {
-                continue;
-            }
-
-            if active_base.is_some() && col >= active_start && col < active_end {
-                break;
-            }
-            if cur_col >= max_cols || cur_col >= run_end {
-                break;
-            }
-
-            let cell_end = cur_col
-                .saturating_add(w)
-                .min(max_cols)
-                .max(cur_col.saturating_add(1));
-            active_start = cur_col;
-            active_end = cell_end;
-            active_base = Some(ch);
-            active_extras = 0;
-            after_zwj = false;
-            if col >= active_start && col < active_end {
-                active_cluster.clear();
-                active_cluster.push(ch);
-            }
-            cur_col = cell_end;
-        }
-
-        if let Some(base) = active_base
-            && col >= active_start
-            && col < active_end
-            && base != ' '
-            && base != '\n'
-            && base != '\r'
+        });
+        if let Some(cell) = found
+            && !cell.text.starts_with([' ', '\n', '\r'])
         {
-            let width = active_end.saturating_sub(active_start).max(1);
-            return Some((active_cluster, width, run));
+            let text = cell
+                .text
+                .chars()
+                .filter(|ch| !matches!(ch, '\n' | '\r'))
+                .take(1 + MAX_COMBINING_MARKS_PER_CELL)
+                .collect();
+            let room = viewport.cols().saturating_sub(cell.col);
+            return Some((text, cell.width.min(room).max(1), run));
         }
     }
     None

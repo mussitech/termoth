@@ -495,8 +495,7 @@ fn total_columns<'a>(widths: impl Iterator<Item = &'a Option<u16>>) -> u32 {
     widths.flatten().map(|&width| u32::from(width)).sum()
 }
 
-/// The characters of a run with their columns. The daemon sends the columns of the run, not of
-/// each character. No character takes more than two, so a run that has two left for every one of
+/// The characters of a run with their columns, read from the columns of the whole run alone. No character takes more than two, so a run that has two left for every one of
 /// uncertain width leaves no doubt. Otherwise the characters of certain width are placed from its
 /// start and from its end, and whatever lies between them shares the columns left, as uncertain.
 fn push_run(line: &mut Vec<Glyph>, run: &CellRun, row: u16) {

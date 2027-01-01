@@ -215,7 +215,7 @@ impl HeldSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termoth_vt::{CellRun, CellStyle, SemanticKind};
+    use termoth_vt::{CellRun, CellStyle, RunCells, SemanticKind};
 
     fn row(id: u64, text: &str) -> ViewportRow {
         ViewportRow {
@@ -228,6 +228,7 @@ mod tests {
                 hyperlink: None,
                 semantic: SemanticKind::Output,
                 selected: false,
+                cells: RunCells::Unmarked,
             }],
             ..ViewportRow::empty()
         }

@@ -5,6 +5,7 @@ mod held_keys;
 mod local_files;
 mod quota;
 mod resume;
+mod terminal_font;
 mod update_flow;
 mod workspace_close;
 
@@ -41,14 +42,15 @@ use termoth_ui::layout::{
     WorkspaceTree,
 };
 use termoth_ui::{
-    DEFAULT_TERMINAL_FONT_SIZE, ScrollCommand, SessionBadgeKind, TerminalCanvas,
-    TerminalCanvasEvent, TerminalViewport, TermothTheme, address_to_open, detect_session_badge,
-    mono_font, pointer_tracker, scroll_shortcut, smart_session_title,
+    ScrollCommand, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent, TerminalViewport,
+    TermothTheme, address_to_open, detect_session_badge, mono_font, pointer_tracker,
+    scroll_shortcut, smart_session_title,
 };
 
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
 use self::resume::ResumeState;
+use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use crate::agent_panes::{PaneBar, pane_bar};
 use crate::chrome::about;
@@ -113,6 +115,7 @@ use crate::chrome::split_view::{
     PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
 };
 use crate::chrome::steady_press::count_presses;
+use crate::chrome::terminal_font_rows::FontCommand;
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
@@ -159,10 +162,6 @@ const MAX_GIT_EVENT_BATCH: usize = 16;
 /// The first line of an agent's question, as a peer row tooltip shows it.
 const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-const MIN_ZOOM_FONT_SIZE: f32 = 10.0;
-const MAX_ZOOM_FONT_SIZE: f32 = 28.0;
-const FONT_ZOOM_STEP: f32 = 1.0;
 
 /// Window after a drag completes or cancels during which synthetic pointer clicks and double-clicks
 /// on chrome tabs, workspace headers, and pane headers are suppressed so mouse-up never triggers
@@ -634,7 +633,7 @@ pub struct WorkspaceView {
     /// Whether sidebar rows were sliding at the latest press on the sidebar.
     pressed_while_moving: bool,
     section_motion: HashMap<ProjectId, SectionMotion>,
-    font_size: f32,
+    terminal_font: TerminalFont,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -680,7 +679,7 @@ impl fmt::Debug for WorkspaceView {
             .field("inline_rename_active", &self.inline_rename.is_some())
             .field("context_menu_open", &self.context_menu.is_some())
             .field("live_drag_active", &self.live_drag.is_some())
-            .field("font_size", &self.font_size)
+            .field("font_size", &self.terminal_font.saved.choice.size())
             .finish_non_exhaustive()
     }
 }
@@ -964,6 +963,7 @@ impl WorkspaceView {
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
+            terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
@@ -984,7 +984,6 @@ impl WorkspaceView {
             sidebar_clicks: Rc::default(),
             pressed_while_moving: false,
             section_motion: HashMap::new(),
-            font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             home_dir,
             last_reported_sizes: HashMap::new(),
@@ -1020,6 +1019,7 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
+        snapshot.terminal_font = self.terminal_font.saved.choice.clone();
         self.write_sessions(&mut snapshot);
         Some(snapshot)
     }
@@ -2745,6 +2745,7 @@ impl WorkspaceView {
         self.settings_scroll = ScrollHandle::new();
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
+        self.open_terminal_font_rows(cx);
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2778,10 +2779,11 @@ impl WorkspaceView {
         }
     }
 
-    fn select_settings_section(&mut self, section: SettingsSection) {
+    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
         self.settings_scroll = ScrollHandle::new();
+        self.open_terminal_font_rows(cx);
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -3789,6 +3791,7 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
+        mine.terminal_font = self.terminal_font.saved.choice.clone();
         // Before reading, so that no other window goes on from what is read here.
         let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
         let saved = self.ui_state_saver.as_ref().map_or(
@@ -3805,6 +3808,11 @@ impl WorkspaceView {
         self.persisted_ui.reduced_motion =
             self.reduced_motion.load(self.persisted_ui.reduced_motion);
         apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
+        self.persisted_ui.terminal_font = self
+            .terminal_font
+            .saved
+            .load(&self.persisted_ui.terminal_font);
+        self.apply_terminal_font(cx);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -5075,7 +5083,6 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<&mut PaneEntry> {
-        let initial_font_size = self.font_size;
         match self.panes.entry(pane_id) {
             Entry::Occupied(entry) => Some(entry.into_mut()),
             Entry::Vacant(slot) => {
@@ -5090,7 +5097,7 @@ impl WorkspaceView {
                 };
                 let canvas = cx.new(|cx| {
                     let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
-                    canvas.set_font_size(initial_font_size, cx);
+                    self.terminal_font.apply_to(&mut canvas, cx);
                     canvas
                 });
                 let canvas_sub =
@@ -5879,33 +5886,6 @@ impl WorkspaceView {
         canvas.update(cx, |canvas, cx| canvas.paste_from_clipboard(cx))
     }
 
-    fn set_workspace_font_size(&mut self, target_size: f32, cx: &mut Context<Self>) {
-        if !target_size.is_finite() {
-            return;
-        }
-        let clamped = target_size.clamp(MIN_ZOOM_FONT_SIZE, MAX_ZOOM_FONT_SIZE);
-        if (clamped - self.font_size).abs() <= f32::EPSILON {
-            return;
-        }
-        self.font_size = clamped;
-        let canvases: Vec<Entity<TerminalCanvas>> = self
-            .panes
-            .values()
-            .map(|entry| entry.canvas.clone())
-            .collect();
-        for canvas in canvases {
-            canvas.update(cx, |canvas, cx| canvas.set_font_size(clamped, cx));
-        }
-    }
-
-    fn action_adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.set_workspace_font_size(self.font_size + delta, cx);
-    }
-
-    fn action_reset_font_size(&mut self, cx: &mut Context<Self>) {
-        self.set_workspace_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
-    }
-
     fn evict_hidden_tab_images(&self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         let visible: HashSet<PaneId> = self
             .workspace
@@ -6201,6 +6181,11 @@ impl WorkspaceView {
                 self.open_find_bar(window, cx);
             }
             PaletteCommand::RestartShell => self.action_restart_shell(cx),
+            PaletteCommand::BiggerText => self.run_font_command(FontCommand::Bigger, cx),
+            PaletteCommand::SmallerText => self.run_font_command(FontCommand::Smaller, cx),
+            PaletteCommand::DefaultTextSize => {
+                self.run_font_command(FontCommand::DefaultSize, cx);
+            }
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -6675,6 +6660,12 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            if let Some(command) = font_zoom_command(mods, key) {
+                self.run_font_command(command, cx);
+                cx.notify();
+            } else if self.handle_terminal_font_key(key, mods, cx) {
+                cx.notify();
+            }
             if !ks.is_modifier_key() {
                 cx.stop_propagation();
             }
@@ -6813,20 +6804,8 @@ impl WorkspaceView {
         }
 
         // Font zoom (`Cmd/Ctrl+Plus`, `Cmd/Ctrl+Minus`, `Cmd/Ctrl+0`).
-        if is_zoom_in_shortcut(mods, key) {
-            self.action_adjust_font_size(FONT_ZOOM_STEP, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if is_zoom_out_shortcut(mods, key) {
-            self.action_adjust_font_size(-FONT_ZOOM_STEP, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if is_zoom_reset_shortcut(mods, key) {
-            self.action_reset_font_size(cx);
+        if let Some(command) = font_zoom_command(mods, key) {
+            self.run_font_command(command, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7655,7 +7634,7 @@ impl WorkspaceView {
         }
     }
 
-    fn build_settings_sheet_model(&self, theme: &TermothTheme) -> SettingsSheetModel {
+    fn build_settings_sheet_model(&self, theme: &TermothTheme, cx: &App) -> SettingsSheetModel {
         let hook_events = self
             .control_plane
             .hook_events
@@ -7708,7 +7687,7 @@ impl WorkspaceView {
             daemon_embedded: self.daemon_embedded,
             daemon_build: self.daemon_build.clone(),
             details_copied: self.copied_command == Some(about::DETAILS_COPIED),
-            font_size: self.font_size,
+            terminal_font: self.terminal_font.model(cx),
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
@@ -9971,7 +9950,7 @@ impl Render for WorkspaceView {
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {
-            let settings_model = self.build_settings_sheet_model(&theme);
+            let settings_model = self.build_settings_sheet_model(&theme, cx);
             let settings_actions = SettingsSheetActions {
                 on_dismiss: {
                     let view = view.clone();
@@ -9986,7 +9965,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |section, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.select_settings_section(section);
+                            this.select_settings_section(section, cx);
                             cx.notify();
                         });
                     })
@@ -9996,6 +9975,15 @@ impl Render for WorkspaceView {
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.toggle_reduced_motion(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_font_command: {
+                    let view = view.clone();
+                    Rc::new(move |command, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_font_command(command, cx);
                             cx.notify();
                         });
                     })
@@ -10462,24 +10450,19 @@ fn is_text_select_all_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
     select_mod && key.eq_ignore_ascii_case("a")
 }
 
-fn is_zoom_modifier(mods: &gpui::Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
+/// `Cmd` on macOS, `Ctrl` elsewhere, with `+`, `-` or `0`.
+fn font_zoom_command(mods: &gpui::Modifiers, key: &str) -> Option<FontCommand> {
+    let zoom = if cfg!(target_os = "macos") {
         mods.platform && !mods.control && !mods.alt
     } else {
         mods.control && !mods.platform && !mods.alt
+    };
+    match key {
+        "+" | "=" if zoom => Some(FontCommand::Bigger),
+        "-" if zoom && !mods.shift => Some(FontCommand::Smaller),
+        "0" if zoom && !mods.shift => Some(FontCommand::DefaultSize),
+        _ => None,
     }
-}
-
-fn is_zoom_in_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && matches!(key, "+" | "=")
-}
-
-fn is_zoom_out_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && !mods.shift && key == "-"
-}
-
-fn is_zoom_reset_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && !mods.shift && key == "0"
 }
 
 fn parse_tab_shortcut_index(key: &str) -> Option<usize> {

@@ -12,8 +12,8 @@ use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, UiAction, UiCallback, bounded_utf8_prefix, chrome_hairline,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, is_disallowed_ui_char, keycap_badge, overlay_hairline,
-    ui_body_font, ui_label_font,
+    format_split_down_shortcut, format_text_size_shortcut, is_disallowed_ui_char, keycap_badge,
+    overlay_hairline, ui_body_font, ui_label_font,
 };
 
 /// Maximum number of characters accepted in the command palette search query.
@@ -53,10 +53,13 @@ pub enum PaletteCommand {
     ResumeHere,
     ResumeAll,
     DismissResume,
+    BiggerText,
+    SmallerText,
+    DefaultTextSize,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 31] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 34] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -88,6 +91,9 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 31] = [
     PaletteCommand::ResumeHere,
     PaletteCommand::ResumeAll,
     PaletteCommand::DismissResume,
+    PaletteCommand::BiggerText,
+    PaletteCommand::SmallerText,
+    PaletteCommand::DefaultTextSize,
 ];
 
 impl PaletteCommand {
@@ -126,6 +132,9 @@ impl PaletteCommand {
             Self::ResumeHere => "Resume Session Here",
             Self::ResumeAll => "Resume All Sessions",
             Self::DismissResume => "Dismiss Session Offer",
+            Self::BiggerText => "Bigger Terminal Text",
+            Self::SmallerText => "Smaller Terminal Text",
+            Self::DefaultTextSize => "Default Terminal Text Size",
         }
     }
 
@@ -152,7 +161,10 @@ impl PaletteCommand {
             Self::ToggleSidebar
             | Self::ToggleSystemMonitor
             | Self::SettingsAndTools
-            | Self::About => "View",
+            | Self::About
+            | Self::BiggerText
+            | Self::SmallerText
+            | Self::DefaultTextSize => "View",
             Self::NextWaitingTab
             | Self::PendingAsksHub
             | Self::HookInspector
@@ -191,6 +203,9 @@ impl PaletteCommand {
             Self::SettingsAndTools => Some(format_primary_shortcut(",")),
             Self::FindInTerminal => Some(format_primary_shortcut("F")),
             Self::RestartShell => Some(format_secondary_shift_shortcut("R")),
+            Self::BiggerText => Some(format_text_size_shortcut("+")),
+            Self::SmallerText => Some(format_text_size_shortcut("-")),
+            Self::DefaultTextSize => Some(format_text_size_shortcut("0")),
             Self::RenameWorkspace
             | Self::RenameTab
             | Self::RenamePane

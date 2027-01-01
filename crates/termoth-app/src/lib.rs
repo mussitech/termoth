@@ -33,5 +33,6 @@ pub mod runtime;
 pub mod session_memory;
 pub mod state_persist;
 pub mod tab_recall;
+pub mod terminal_font;
 pub mod updates;
 pub mod workspace_view;

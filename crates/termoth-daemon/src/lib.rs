@@ -63,7 +63,7 @@ use termoth_redact::RedactError;
 use termoth_store::StoreError;
 use termoth_timeline::TimelineError;
 use termoth_vt::{
-    KeyModeState, PaneConfig, PromptExitCode, RenderFrameDelta, ScrollPosition, VtError,
+    KeyModeState, PaneConfig, PromptExitCode, RenderFrameDelta, RunCells, ScrollPosition, VtError,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -501,14 +501,26 @@ pub fn decode_render_delta(bytes: &[u8]) -> Result<RenderFrameDelta, DaemonError
     Ok(delta)
 }
 
-// The scroll position and the exit codes go after the encoded frame or snapshot: older decoders
-// ignore trailing bytes, and an older daemon sends none.
+/// The runs that are not [`RunCells::Narrow`], as (row in `dirty_rows`, run in the row, mark).
+type RunMarks = Vec<(u32, u32, RunCells)>;
+
+// The scroll position, the exit codes and the run marks go after the encoded frame or snapshot, in
+// that order: older decoders ignore trailing bytes, and an older daemon sends fewer of them.
 fn append_annotations(
     mut bytes: Vec<u8>,
     frame: &RenderFrameDelta,
 ) -> Result<Vec<u8>, DaemonError> {
     if let Some(scroll) = frame.scroll {
         bytes.extend(postcard::to_allocvec(&(scroll, &frame.exit_codes))?);
+        let mut marks = RunMarks::new();
+        for (row, dirty) in (0u32..).zip(&frame.dirty_rows) {
+            for (index, run) in (0u32..).zip(&dirty.runs) {
+                if run.cells != RunCells::Narrow {
+                    marks.push((row, index, run.cells));
+                }
+            }
+        }
+        bytes.extend(postcard::to_allocvec(&marks)?);
     }
     Ok(bytes)
 }
@@ -517,10 +529,27 @@ fn read_annotations(rest: &[u8], frame: &mut RenderFrameDelta) -> Result<(), Dae
     if rest.is_empty() {
         return Ok(());
     }
-    let ((scroll, exit_codes), _): ((ScrollPosition, Vec<PromptExitCode>), _) =
+    let ((scroll, exit_codes), rest): ((ScrollPosition, Vec<PromptExitCode>), _) =
         postcard::take_from_bytes(rest)?;
     frame.scroll = Some(scroll);
     frame.exit_codes = exit_codes;
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let (marks, _): (RunMarks, _) = postcard::take_from_bytes(rest)?;
+    for run in frame.dirty_rows.iter_mut().flat_map(|row| &mut row.runs) {
+        run.cells = RunCells::Narrow;
+    }
+    for (row, index, cells) in marks {
+        let run = usize::try_from(row)
+            .ok()
+            .and_then(|row| frame.dirty_rows.get_mut(row))
+            .zip(usize::try_from(index).ok())
+            .and_then(|(row, index)| row.runs.get_mut(index));
+        if let Some(run) = run {
+            run.cells = cells;
+        }
+    }
     Ok(())
 }
 
@@ -653,7 +682,10 @@ async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termoth_vt::{CursorSnapshot, KittyDelta, RenderColors, RenderDirtyKind};
+    use termoth_vt::{
+        CellRun, CellStyle, CursorSnapshot, DirtyRow, KittyDelta, RenderColors, RenderDirtyKind,
+        SemanticKind,
+    };
 
     #[test]
     fn scroll_position_travels_past_the_frame_older_peers_know() -> Result<(), DaemonError> {
@@ -679,6 +711,24 @@ mod tests {
             total_rows: 100,
         });
         frame.exit_codes.push(PromptExitCode { row: 2, code: 1 });
+        let run = |cells| CellRun {
+            start_col: 0,
+            cell_span: 2,
+            text: "ab".to_owned(),
+            style: CellStyle::default(),
+            hyperlink: None,
+            semantic: SemanticKind::Output,
+            selected: false,
+            cells,
+        };
+        frame.dirty_rows.push(DirtyRow {
+            viewport_y: 0,
+            row_id: [1, 1],
+            soft_wrapped: false,
+            wrap_continuation: false,
+            semantic_prompt: None,
+            runs: vec![run(RunCells::Narrow), run(RunCells::Cluster)],
+        });
         let new = encode_render_delta(&frame)?;
         assert_eq!(decode_render_delta(&new)?, frame);
         // What an older client does with it.

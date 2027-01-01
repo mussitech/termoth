@@ -1,3 +1,4 @@
+use crate::cells::walk_cells;
 use crate::viewport::{TerminalViewport, ViewportRow};
 
 /// Maximum UTF-8 byte length accepted for an OSC 8 hyperlink URI.
@@ -611,113 +612,23 @@ fn classify_word_char(ch: char) -> WordCharClass {
     }
 }
 
-pub(crate) fn char_cell_width(ch: char) -> u16 {
-    let cp = u32::from(ch);
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200D
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0100..=0xE01EF
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
-}
-
 fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
     let mut cells = Vec::new();
     for run in &row.runs {
-        let mut col = run.start_col;
-        let mut last_start = col;
-        let mut last_end = col.saturating_add(1).min(cols);
-        let mut has_base_cell = false;
-        let mut combining_count: usize = 0;
-        let mut after_zwj = false;
-
-        for ch in run.text.chars() {
-            let w = char_cell_width(ch);
-            if has_base_cell && (w == 0 || after_zwj) {
-                after_zwj = ch == '\u{200D}';
-                if combining_count < MAX_COMBINING_MARKS_PER_CELL {
-                    combining_count += 1;
-                    cells.push(PositionedCell {
-                        col_start: last_start,
-                        col_end: last_end,
-                        ch,
-                        is_combining: true,
-                    });
-                }
-                continue;
+        walk_cells(run, |cell| {
+            if cell.col >= cols {
+                return;
             }
-            if w == 0 {
-                continue;
-            }
-            if col >= cols {
-                break;
-            }
-            let end_col = col.saturating_add(w).min(cols);
-            let clamped_end = end_col.max(col.saturating_add(1));
-            cells.push(PositionedCell {
-                col_start: col,
-                col_end: clamped_end,
+            let col_end = cell.col.saturating_add(cell.width).min(cols);
+            let col_end = col_end.max(cell.col.saturating_add(1));
+            let chars = cell.text.chars().take(1 + MAX_COMBINING_MARKS_PER_CELL);
+            cells.extend(chars.enumerate().map(|(index, ch)| PositionedCell {
+                col_start: cell.col,
+                col_end,
                 ch,
-                is_combining: false,
-            });
-            last_start = col;
-            last_end = clamped_end;
-            col = clamped_end;
-            has_base_cell = true;
-            combining_count = 0;
-            after_zwj = false;
-        }
+                is_combining: index > 0,
+            }));
+        });
     }
     cells
 }
