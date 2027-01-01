@@ -23,6 +23,16 @@ const PANE_START_WAIT: Duration = Duration::from_secs(5);
 /// while this many are late; those on time are one to a connection, and are never refused.
 const MAX_PANE_STARTS: usize = 16;
 
+// A client gets a refusal as its message only, and matches on these to tell them apart.
+/// The start was run and is late.
+pub const PANE_START_LATE: &str =
+    "the pane start ran out of time; it may still run briefly before it is closed";
+/// An earlier, same start is late, so this one was not run.
+pub const PANE_START_STUCK: &str = "a pane start with this program, environment and directory has \
+                                    not finished; this one was not run";
+/// Too many starts are late, so this one was not run.
+pub const PANE_START_LIMIT: &str = "too many pane starts have not finished; this one was not run";
+
 type Start = dyn Fn(PtyConfig) -> Result<PtySession, PtyError> + Send + Sync;
 
 /// A started session until its caller takes it. Dropped before that, it is forced closed.
@@ -106,16 +116,9 @@ impl PaneStarts {
             .await
             // Not a PTY error: the client is told nothing more about those.
             .map_err(|cause| match cause {
-                Failed::Late => DaemonError::LimitExceeded(
-                    "the pane start ran out of time; it may still run briefly before it is closed",
-                ),
-                Failed::Stuck => DaemonError::LimitExceeded(
-                    "a pane start with this program, environment and directory has not finished; \
-                     this one was not run",
-                ),
-                Failed::Limit => DaemonError::LimitExceeded(
-                    "too many pane starts have not finished; this one was not run",
-                ),
+                Failed::Late => DaemonError::LimitExceeded(PANE_START_LATE),
+                Failed::Stuck => DaemonError::LimitExceeded(PANE_START_STUCK),
+                Failed::Limit => DaemonError::LimitExceeded(PANE_START_LIMIT),
                 Failed::NotStarted => DaemonError::InternalClosed,
             })?;
         match started?.0.take() {
