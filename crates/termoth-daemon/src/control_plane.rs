@@ -81,9 +81,9 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
 const CAS_RECONCILED_REASON: &str = "approval state reconciled after store CAS conflict";
 const NOT_DELIVERED_REASON: &str = "approval requester already timed out or disconnected";
 
-/// Longest the shutdown spends saving the refusals of all pending approvals. Just under the
-/// database's busy timeout, so a locked database leaves at most one write for the store to wait
-/// for when it closes.
+/// Longest the shutdown spends saving the refusals of all pending approvals, the wait for the
+/// writes already queued included. Just under the database's busy timeout: saving starts after
+/// that wait and goes one write at a time, so it never puts a second write behind a stuck one.
 const SHUTDOWN_SAVE_TIMEOUT: Duration = Duration::from_millis(4_500);
 
 /// How long after shutdown starts an unanswered submission is given up. Shorter than the time
@@ -98,6 +98,8 @@ struct BrokerInner {
     approving: HashSet<ApprovalId>,
     expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
+    /// Refusals the shutdown has still to save: claimed, and no task is writing them.
+    to_save: Vec<ApprovalId>,
     /// Unredacted commands of open approvals: memory only, dropped with their submission. No entry
     /// means the command may no longer be asked for; `None` means the hook sent none.
     exact: HashMap<ApprovalId, Option<ExactCommand>>,
@@ -107,13 +109,39 @@ struct BrokerInner {
 
 impl BrokerInner {
     /// Releases the claim of a transition that was not saved, and says whether its expiry is
-    /// still to be written. At shutdown the claim stays, so nothing writes or decides it again.
+    /// still to be written. At shutdown the claim stays, so it cannot be decided any more.
     fn release_unsaved(&mut self, approval_id: ApprovalId) -> bool {
+        self.approving.remove(&approval_id);
         if self.shutting_down {
             return false;
         }
         self.resolving.remove(&approval_id);
         self.expired_while_resolving.remove(&approval_id)
+    }
+
+    /// [`Self::release_unsaved`] for a claim of a batch: at shutdown it is also refused at once
+    /// and left for the shutdown to save.
+    fn release_batch_claim(&mut self, approval_id: ApprovalId) -> bool {
+        if self.shutting_down {
+            self.refuse_claimed(approval_id);
+        }
+        self.release_unsaved(approval_id)
+    }
+
+    /// Tells the requester of a claimed approval that the daemon refuses it.
+    fn refuse_claimed(&mut self, approval_id: ApprovalId) {
+        self.to_save.push(approval_id);
+        if let Some(waiter) = self.waiters.remove(&approval_id) {
+            let _ = waiter.send(shutdown_refusal(now_unix_u64()));
+        }
+    }
+}
+
+fn shutdown_refusal(resolved_at_ms: u64) -> ApprovalResolution {
+    ApprovalResolution {
+        outcome: ApprovalOutcome::Superseded,
+        reason: Some("daemon shutting down".to_owned()),
+        resolved_at_ms,
     }
 }
 
@@ -584,10 +612,7 @@ impl Drop for SubmitDropGuard {
             None,
             BestEffortStoreExpire,
             ExpirePending,
-            RecordNotDelivered {
-                pane_id: Option<PaneId>,
-                summary: String,
-            },
+            RecordNotDelivered,
         }
 
         let action = {
@@ -607,17 +632,7 @@ impl Drop for SubmitDropGuard {
                 if still_pending {
                     if inner.resolving.contains(&self.approval_id) {
                         inner.expired_while_resolving.insert(self.approval_id);
-                        match inner.state.get(self.approval_id) {
-                            Some(entry) if inner.approving.contains(&self.approval_id) => {
-                                let action = CleanupAction::RecordNotDelivered {
-                                    pane_id: entry.pane_id,
-                                    summary: entry.summary.clone(),
-                                };
-                                inner.approving.remove(&self.approval_id);
-                                action
-                            }
-                            _ => CleanupAction::None,
-                        }
+                        CleanupAction::RecordNotDelivered
                     } else {
                         CleanupAction::ExpirePending
                     }
@@ -629,27 +644,8 @@ impl Drop for SubmitDropGuard {
 
         match action {
             CleanupAction::None => {}
-            CleanupAction::RecordNotDelivered { pane_id, summary } => {
-                // Queued here, behind the approval being written: the task writing it may not
-                // live to report that the command was refused.
-                let now_ms = now_unix_u64();
-                let body = format!("not_delivered: {NOT_DELIVERED_REASON}");
-                let record = self.control_plane.ring_timeline_entry(TimelineEntryParams {
-                    prefix: EventPrefix::ApprovalResolution,
-                    stored_body: TimelineBody::NotDelivered,
-                    pane_id,
-                    actor: TimelineActor::User,
-                    title: &summary,
-                    body: &body,
-                    timestamp_ms: now_ms,
-                });
-                if !self.control_plane.store.try_insert_timeline_event(record) {
-                    tracing::warn!("store queue unavailable; undelivered approval not recorded");
-                    self.control_plane
-                        .lock_broker()
-                        .approving
-                        .insert(self.approval_id);
-                }
+            CleanupAction::RecordNotDelivered => {
+                self.control_plane.record_undelivered(self.approval_id);
             }
             CleanupAction::BestEffortStoreExpire => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -713,9 +709,7 @@ impl Drop for ResolvingGuard<'_> {
         if self.armed {
             let needs_expire = {
                 let mut inner = self.control_plane.lock_broker();
-                inner.resolving.remove(&self.approval_id);
-                inner.approving.remove(&self.approval_id);
-                inner.expired_while_resolving.remove(&self.approval_id)
+                inner.release_unsaved(self.approval_id)
             };
             if needs_expire {
                 self.control_plane.spawn_expire_cleanup(
@@ -739,7 +733,7 @@ impl Drop for ResolvingBatchGuard<'_> {
             {
                 let mut inner = self.control_plane.lock_broker();
                 for id in self.remaining.drain() {
-                    if inner.release_unsaved(id) {
+                    if inner.release_batch_claim(id) {
                         expired_ids.push(id);
                     }
                 }
@@ -955,6 +949,7 @@ impl ControlPlane {
                 approving: HashSet::new(),
                 expired_while_resolving: HashSet::new(),
                 superseded_during_persist: HashMap::new(),
+                to_save: Vec::new(),
                 exact: HashMap::new(),
                 waiters: HashMap::new(),
                 shutting_down: false,
@@ -1509,9 +1504,8 @@ impl ControlPlane {
                 );
                 {
                     let mut inner = self.lock_broker();
-                    inner.resolving.remove(&approval_id);
                     resolving_guard.armed = false;
-                    inner.expired_while_resolving.remove(&approval_id);
+                    inner.release_unsaved(approval_id);
                 }
                 (resolution, false)
             }
@@ -1572,7 +1566,10 @@ impl ControlPlane {
         let payload_sha256 = match claim {
             ExpireClaim::Claimed { payload_sha256 } => payload_sha256,
             ExpireClaim::AlreadyCommitted(existing) => return existing,
-            ExpireClaim::FailClosed => return fallback_timeout,
+            ExpireClaim::FailClosed => {
+                self.record_undelivered(approval_id);
+                return fallback_timeout;
+            }
         };
 
         let mut resolving_guard = ResolvingGuard {
@@ -1634,9 +1631,8 @@ impl ControlPlane {
                     "failed to persist approval timeout resolution"
                 );
                 let mut inner = self.lock_broker();
-                inner.resolving.remove(&approval_id);
                 resolving_guard.armed = false;
-                inner.expired_while_resolving.remove(&approval_id);
+                inner.release_unsaved(approval_id);
                 fallback_timeout
             }
         }
@@ -1828,9 +1824,8 @@ impl ControlPlane {
                     Err(err) => {
                         let needs_expire = {
                             let mut inner = self.lock_broker();
-                            inner.resolving.remove(&approval_id);
                             resolving_guard.armed = false;
-                            inner.expired_while_resolving.remove(&approval_id)
+                            inner.release_unsaved(approval_id)
                         };
                         if needs_expire {
                             self.spawn_expire_cleanup(
@@ -1873,10 +1868,8 @@ impl ControlPlane {
                     Err(err) => {
                         let needs_expire = {
                             let mut inner = self.lock_broker();
-                            inner.resolving.remove(&approval_id);
-                            inner.approving.remove(&approval_id);
                             resolving_guard.armed = false;
-                            inner.expired_while_resolving.remove(&approval_id)
+                            inner.release_unsaved(approval_id)
                         };
                         if needs_expire {
                             self.spawn_expire_cleanup(
@@ -2029,58 +2022,52 @@ impl ControlPlane {
         tokio::time::sleep(SHUTDOWN_ANSWER_GRACE).await;
     }
 
-    /// Supersedes every pending approval across all panes during graceful daemon shutdown.
-    ///
-    /// Requesters are refused first; saving the refusals is then limited to
-    /// [`SHUTDOWN_SAVE_TIMEOUT`] for all of them together. One left unsaved stays claimed, so
-    /// nothing can decide it, and the next start supersedes it in the database.
-    pub(crate) async fn shutdown_all_pending(self: &Arc<Self>) {
-        let now_ms = now_unix_u64();
+    /// Refuses every pending approval at once, for good: from here no claim is released, so none
+    /// can be decided. A decision already being saved is left to finish.
+    pub(crate) fn refuse_all_pending(&self) {
         self.stopping.send_replace(true);
-        let claims = {
+        let mut inner = self.lock_broker();
+        inner.shutting_down = true;
+        inner.exact.clear();
+        for id in inner.state.all_pending_ids() {
+            if inner.persisting.contains(&id) {
+                inner
+                    .superseded_during_persist
+                    .insert(id, "daemon shutting down".to_owned());
+            } else if inner.resolving.insert(id) {
+                inner.refuse_claimed(id);
+            }
+        }
+    }
+
+    /// Saves the refusals of [`Self::refuse_all_pending`], within [`SHUTDOWN_SAVE_TIMEOUT`] for
+    /// all of them together. One left unsaved stays claimed, and the next start supersedes it in
+    /// the database.
+    pub(crate) async fn save_refusals(self: &Arc<Self>) {
+        let now_ms = now_unix_u64();
+        let claims: Vec<ClaimedTransition> = {
             let mut inner = self.lock_broker();
-            inner.shutting_down = true;
-            inner.exact.clear();
-            let candidates = inner.state.all_pending_ids();
-            let mut out = Vec::with_capacity(candidates.len());
-            for id in candidates {
-                if inner.persisting.contains(&id) {
-                    inner
-                        .superseded_during_persist
-                        .insert(id, "daemon shutting down".to_owned());
-                    continue;
-                }
-                if inner.resolving.contains(&id) {
-                    continue;
-                }
-                let Some(payload_sha256) = inner.state.get(id).map(|e| e.payload_sha256) else {
-                    continue;
-                };
-                inner.resolving.insert(id);
-                out.push(ClaimedTransition {
-                    approval_id: id,
-                    payload_sha256,
-                    resolution: ApprovalResolution {
-                        outcome: ApprovalOutcome::Superseded,
-                        reason: Some("daemon shutting down".to_owned()),
-                        resolved_at_ms: now_ms,
-                    },
-                });
-            }
-            for claim in &out {
-                if let Some(waiter) = inner.waiters.remove(&claim.approval_id) {
-                    let _ = waiter.send(claim.resolution.clone());
-                }
-            }
-            out
+            std::mem::take(&mut inner.to_save)
+                .into_iter()
+                .filter_map(|id| {
+                    let entry = inner.state.get(id)?;
+                    matches!(entry.state, ApprovalState::Pending).then(|| ClaimedTransition {
+                        approval_id: id,
+                        payload_sha256: entry.payload_sha256,
+                        resolution: shutdown_refusal(now_ms),
+                    })
+                })
+                .collect()
         };
 
         let claimed: Vec<ApprovalId> = claims.iter().map(|claim| claim.approval_id).collect();
         // Giving up drops the commit. A claim it has not saved stays held.
-        let _ = tokio::time::timeout(
-            SHUTDOWN_SAVE_TIMEOUT,
-            self.commit_claimed_transitions(claims),
-        )
+        let _ = tokio::time::timeout(SHUTDOWN_SAVE_TIMEOUT, async {
+            // Returns once the writes already queued are done.
+            if self.store.flush().await.is_ok() {
+                self.commit_claimed_transitions(claims).await;
+            }
+        })
         .await;
 
         let unsaved: Vec<ApprovalId> = {
@@ -2178,7 +2165,7 @@ impl ControlPlane {
                     let needs_expire = {
                         let mut inner = self.lock_broker();
                         guard.remaining.remove(&claim.approval_id);
-                        inner.release_unsaved(claim.approval_id)
+                        inner.release_batch_claim(claim.approval_id)
                     };
                     if needs_expire {
                         self.spawn_expire_cleanup(
@@ -2628,15 +2615,57 @@ impl ControlPlane {
         }
     }
 
+    /// Records, once, that an approval being saved will reach nobody. Queued behind that write:
+    /// the task writing it may not live to report it.
+    fn record_undelivered(&self, approval_id: ApprovalId) {
+        let (pane_id, summary) = {
+            let inner = self.lock_broker();
+            match inner.state.get(approval_id) {
+                Some(entry) if inner.approving.contains(&approval_id) => {
+                    (entry.pane_id, entry.summary.clone())
+                }
+                _ => return,
+            }
+        };
+        let body = format!("not_delivered: {NOT_DELIVERED_REASON}");
+        let (event, record) = self.timeline_entry(TimelineEntryParams {
+            prefix: EventPrefix::ApprovalResolution,
+            stored_body: TimelineBody::NotDelivered,
+            pane_id,
+            actor: TimelineActor::User,
+            title: &summary,
+            body: &body,
+            timestamp_ms: now_unix_u64(),
+        });
+        {
+            let mut inner = self.lock_broker();
+            // Gone: the task saving the approval has reported it in the meantime.
+            if !inner.approving.contains(&approval_id) {
+                return;
+            }
+            if !self.store.try_insert_timeline_event(record) {
+                // Left marked, so the task saving the approval records it.
+                tracing::warn!("store queue unavailable; undelivered approval not recorded yet");
+                return;
+            }
+            inner.approving.remove(&approval_id);
+        }
+        self.lock_timeline().push(event);
+    }
+
     async fn record_timeline_best_effort(&self, entry: TimelineEntryParams<'_>) {
-        let record = self.ring_timeline_entry(entry);
+        let (event, record) = self.timeline_entry(entry);
+        self.lock_timeline().push(event);
         if let Err(err) = self.store.insert_timeline_event(record).await {
             tracing::warn!(error = %err, "failed to persist control-plane timeline event");
         }
     }
 
-    /// Puts the event in the ring and returns what is left to store of it.
-    fn ring_timeline_entry(&self, entry: TimelineEntryParams<'_>) -> NewTimelineEventRecord {
+    /// The event for the ring and what is stored of it.
+    fn timeline_entry(
+        &self,
+        entry: TimelineEntryParams<'_>,
+    ) -> (TimelineEvent, NewTimelineEventRecord) {
         let stored_id = self.next_event_id(entry.prefix, entry.timestamp_ms);
         let event_id = stored_id.to_string();
         let safe_title =
@@ -2658,12 +2687,7 @@ impl ControlPlane {
                 timestamp_ms: entry.timestamp_ms,
             },
         );
-        {
-            let mut ring = self.lock_timeline();
-            ring.push(timeline_event);
-        }
-
-        NewTimelineEventRecord {
+        let record = NewTimelineEventRecord {
             event_id: stored_id,
             pane_id: entry.pane_id.map(|id| id.0),
             actor: map_store_actor(entry.actor),
@@ -2674,7 +2698,8 @@ impl ControlPlane {
             diff_additions: 0,
             diff_deletions: 0,
             timestamp_ms: entry.timestamp_ms,
-        }
+        };
+        (timeline_event, record)
     }
 }
 

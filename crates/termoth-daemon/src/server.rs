@@ -362,19 +362,20 @@ impl DaemonServer {
                             reg.closing.remove(&pane_id);
                         }
                         // A locked database holds this for seconds per ask. Shutdown does not
-                        // wait: it takes the asks left over, under its own limit for all.
+                        // wait: it refuses the asks left over and saves them itself, under one
+                        // limit for all.
+                        let control_plane = Arc::clone(&self.state.control_plane);
+                        let superseded = control_plane.supersede_for_pane(pane_id, "pane exited");
+                        tokio::pin!(superseded);
                         tokio::select! {
                             biased;
-                            _ = &mut shutdown_rx => {
-                                self.state.request_shutdown();
-                                break;
-                            }
-                            () = &mut shutdown_notified => break,
-                            () = self
-                                .state
-                                .control_plane
-                                .supersede_for_pane(pane_id, "pane exited") => {}
+                            _ = &mut shutdown_rx => self.state.request_shutdown(),
+                            () = &mut shutdown_notified => {}
+                            () = &mut superseded => continue,
                         }
+                        // While the wait still holds its claims, so that none is released.
+                        control_plane.refuse_all_pending();
+                        break;
                     }
                 }
 
@@ -433,14 +434,15 @@ impl DaemonServer {
         self.state.lock_panes().shutting_down = true;
         self.state.request_shutdown();
 
+        // Refused before anything here waits, so that none can be approved meanwhile.
+        self.state.control_plane.refuse_all_pending();
+
         if let Some(watcher) = self.mthop_watcher.take() {
             watcher.stop().await;
         }
 
-        // Supersede all pending interactive approvals deterministically before draining
-        // connections so waiting hooks receive their `Superseded` outcome cleanly and SQLite
-        // records clean outcomes.
-        self.state.control_plane.shutdown_all_pending().await;
+        // Saved before draining connections, so SQLite records clean outcomes.
+        self.state.control_plane.save_refusals().await;
 
         // Signal all tracked client connection tasks to flush in-flight replies (including
         // `ApprovalSubmissionOutcome::Superseded`) and close cleanly before draining `panes`.
@@ -818,8 +820,8 @@ async fn handle_connection(
         }
     }
 
-    // On client disconnect (as opposed to graceful daemon shutdown where `shutdown_all_pending`
-    // has already superseded approvals), signal in-flight `SubmitApproval` tasks to expire
+    // On client disconnect (as opposed to graceful daemon shutdown where `refuse_all_pending`
+    // has already refused approvals), signal in-flight `SubmitApproval` tasks to expire
     // cleanly and commit `TimedOut` to SQLite before tearing down the connection.
     if !state.connections_draining.load(Ordering::Acquire) {
         let _ = disconnect_tx.send(true);
