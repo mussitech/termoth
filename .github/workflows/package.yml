@@ -60,23 +60,12 @@ jobs:
             libxkbcommon-x11-dev \
             pkg-config
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      # Downloads only: the package command wipes its own build output every run,
-      # so caching target/ would cost quota and save nothing.
-      - name: Cache Cargo downloads
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: package-${{ matrix.name }}
-          cache-targets: false
-
-      - name: Cache Zig toolchain (linux x86_64)
+      # Required CI restores this cache entry without hashing it again. It is saved
+      # here, before any Cargo cache or build script can change the compiler.
+      - name: Restore Zig toolchain (linux x86_64)
         if: runner.os == 'Linux'
         id: zig-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/termoth/zig/0.17.1-x86_64-linux
           key: zig-0.17.1-x86_64-linux-3581863e3cbc
@@ -93,6 +82,27 @@ jobs:
           echo "${ZIG_LINUX_X64_SHA256}  $tmp_dir/zig.tar.xz" | sha256sum -c -
           mkdir -p "$zig_dir"
           tar -xJf "$tmp_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+
+      - name: Save verified Zig toolchain (on cache miss)
+        if: runner.os == 'Linux' && steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/zig/0.17.1-x86_64-linux
+          key: zig-0.17.1-x86_64-linux-3581863e3cbc
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # Downloads only: the package command wipes its own build output every run,
+      # so caching target/ would cost quota and save nothing. This cache is saved after
+      # build scripts run, so its key must stay different from every key in ci.yml.
+      - name: Cache Cargo downloads
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: package-${{ matrix.name }}
+          cache-targets: false
 
       # artifacts.toml has no Linux digest yet, so on Linux the package command
       # accepts only a build from the pinned source, not a prebuilt library.

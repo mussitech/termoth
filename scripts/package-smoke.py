@@ -10,6 +10,7 @@ Every wait has a limit. The app window is not started.
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -18,11 +19,17 @@ import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
+
+# tomllib and hashlib.file_digest need 3.11; the tarfile data filter needs 3.11.4.
+if sys.version_info < (3, 11, 4):
+    sys.exit("package smoke failed: Python 3.11.4 or newer is required")
+
+import tomllib
 
 REPO = Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
-EXE = ".exe" if WINDOWS else ""
 
 START_LIMIT = 30.0
 STOP_LIMIT = 30.0
@@ -36,12 +43,54 @@ class SmokeError(Exception):
     """A check failed."""
 
 
+FAILURES = (
+    SmokeError,
+    subprocess.SubprocessError,
+    OSError,
+    EOFError,
+    RuntimeError,
+    ValueError,
+    tarfile.TarError,
+    zipfile.BadZipFile,
+    zlib.error,
+)
+
+
+def target_dir() -> Path:
+    """Return the Cargo target directory."""
+    return Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target").absolute()
+
+
+def without_paths(text: str, work: Path) -> str:
+    """Replace local directories, in any spelling, with fixed names."""
+    names = (
+        (work, "<work>"),
+        (work.parent, "<temp>"),
+        (target_dir(), "<target>"),
+        (REPO, "<checkout>"),
+        (Path.home(), "<home>"),
+    )
+    for path, name in names:
+        if path == Path(path.anchor):
+            continue
+        # Error messages may hold the path as is, with / or with escaped backslashes.
+        for spelling in {str(path), path.as_posix(), str(path).replace("\\", "\\\\")}:
+            text = re.sub(re.escape(spelling), name, text, flags=re.IGNORECASE)
+    return text
+
+
 def verified_archive() -> Path:
     """Return the one built archive, after matching it against SHA256SUMS."""
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target")
-    sums = sorted((target / "package").glob("termoth-*/SHA256SUMS"))
+    manifest = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
+    version = manifest["workspace"]["package"]["version"]
+    # The folder is termoth-<version>-<os>-<arch>; older versions may sit next to it.
+    folder = re.compile(rf"termoth-{re.escape(version)}-[^-]+-[^-]+")
+    found = (target_dir() / "package").glob("termoth-*/SHA256SUMS")
+    sums = [path for path in found if folder.fullmatch(path.parent.name)]
     if len(sums) != 1:
-        raise SmokeError(f"expected one package, found {len(sums)}; run cargo xtask package")
+        raise SmokeError(
+            f"expected one package of {version}, found {len(sums)}; run cargo xtask package"
+        )
     lines = sums[0].read_text(encoding="utf-8").splitlines()
     if len(lines) != 1:
         raise SmokeError(f"expected one line in SHA256SUMS, found {len(lines)}")
@@ -183,8 +232,8 @@ def run(work: Path) -> None:
         daemon = subprocess.Popen(
             [daemon_path, "--socket", endpoint, "--db", database],
             cwd=work,
-            # Keeps the daemon away from a real peer bus when run on a workstation.
-            env={**os.environ, "MTHOP_HOME": str(work / "no-peer-bus")},
+            # Fixed log level, and no contact with a real peer bus on a workstation.
+            env={**os.environ, "RUST_LOG": "info", "MTHOP_HOME": str(work / "no-peer-bus")},
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -207,14 +256,26 @@ def run(work: Path) -> None:
             raise SmokeError("the daemon left its socket behind")
         wait_until_gone(root)
         print("daemon stopped cleanly, no process left behind")
-    except (SmokeError, subprocess.SubprocessError):
-        print("--- daemon log ---", file=sys.stderr)
-        print(log_path.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+    except FAILURES:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        print("--- daemon log ---", without_paths(log_text, work), sep="\n", file=sys.stderr)
         raise
     finally:
         if daemon.poll() is None:
             daemon.kill()
             daemon.wait(timeout=EXIT_LIMIT)
+
+
+def remove(work: Path) -> None:
+    """Remove the work directory; Windows may hold a file for a moment."""
+    deadline = time.monotonic() + EXIT_LIMIT
+    while work.exists():
+        try:
+            shutil.rmtree(work)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(POLL)
 
 
 def main() -> int:
@@ -224,13 +285,20 @@ def main() -> int:
         print("package smoke failed: the temporary directory is in the checkout", file=sys.stderr)
         return 1
     work = Path(tempfile.mkdtemp(prefix="termoth-smoke-", dir=base))
+    failures = []
     try:
         run(work)
-    except (SmokeError, subprocess.SubprocessError, OSError) as error:
-        print(f"package smoke failed: {error}", file=sys.stderr)
-        return 1
+    except FAILURES as error:
+        failures.append(f"{type(error).__name__}: {error}")
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        try:
+            remove(work)
+        except OSError as error:
+            failures.append(f"could not remove the work directory: {error}")
+    for failure in failures:
+        print(f"package smoke failed: {without_paths(failure, work)}", file=sys.stderr)
+    if failures:
+        return 1
     print("package smoke passed")
     return 0
 

@@ -3,12 +3,6 @@ name: VT Artifacts
 # Builds the archives and keeps them as workflow artifacts. Publishes nothing.
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Version tag to build (must match pinned VT_VERSION, e.g. vt-v1.1.0)."
-        required: true
-        type: string
-        default: "vt-v1.1.0"
 
 permissions:
   contents: read
@@ -34,32 +28,8 @@ env:
   ZIG_LINUX_X64_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 
 jobs:
-  validate:
-    name: validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Validate version tag
-        env:
-          TAG: ${{ inputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="$TAG"
-          if [[ ! "$tag" =~ ^vt-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid tag '$tag' (expected vt-vX.Y.Z)." >&2
-            exit 1
-          fi
-
-          expected="vt-v${VT_VERSION}"
-          if [[ "$tag" != "$expected" ]]; then
-            echo "Tag '$tag' does not match pinned VT_VERSION '$VT_VERSION' (expected '$expected')." >&2
-            exit 1
-          fi
-
   build-linux:
     name: build-linux
-    needs: [validate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -148,7 +118,6 @@ jobs:
 
   mirror-official:
     name: mirror-official
-    needs: [validate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
