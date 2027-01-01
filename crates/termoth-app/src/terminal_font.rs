@@ -1,6 +1,6 @@
 //! The terminal's font and text size: what is saved, and which installed fonts can draw a grid.
 
-use gpui::{SharedString, TextSystem, font, px};
+use gpui::{FontId, FontWeight, SharedString, TextSystem, px};
 use serde::{Deserialize, Deserializer, Serialize};
 use termoth_ui::{MONO_FONT_FAMILY, NERD_SYMBOLS_FONT_FAMILY, terminal_font};
 
@@ -101,25 +101,26 @@ impl SavedTerminalFont {
     }
 }
 
-/// Whether the text system draws with this very family and not with a stand-in for it.
-#[must_use]
-pub fn is_font_installed(text_system: &TextSystem, family: &str) -> bool {
-    let wanted = terminal_font(family.to_owned().into(), gpui::FontWeight::NORMAL);
+/// The font the terminals draw `family` with, unless the text system has only a stand-in for it.
+/// The load is kept by GPUI, so the search, the list and the terminals share it.
+fn find_font(text_system: &TextSystem, family: &SharedString) -> Option<FontId> {
+    let wanted = terminal_font(family.clone(), FontWeight::NORMAL);
     let id = text_system.resolve_font(&wanted);
     text_system
         .get_font_for_id(id)
         .is_some_and(|found| found.family == wanted.family)
+        .then_some(id)
+}
+
+#[must_use]
+pub fn is_font_installed(text_system: &TextSystem, family: &str) -> bool {
+    find_font(text_system, &family.to_owned().into()).is_some()
 }
 
 fn is_monospaced(text_system: &TextSystem, family: &SharedString) -> bool {
-    let wanted = font(family.clone());
-    let id = text_system.resolve_font(&wanted);
-    if !text_system
-        .get_font_for_id(id)
-        .is_some_and(|found| found.family == wanted.family)
-    {
+    let Some(id) = find_font(text_system, family) else {
         return false;
-    }
+    };
     let advance = |ch| {
         text_system
             .advance(id, px(16.0), ch)
@@ -134,21 +135,26 @@ fn is_monospaced(text_system: &TextSystem, family: &SharedString) -> bool {
         .all(|ch| advance(ch).is_some_and(|width| (width - first).abs() < 0.01))
 }
 
-/// The monospaced families on this machine, the bundled default first. Loads every installed
-/// family, so call it off the UI thread.
-#[must_use]
-pub fn monospaced_families(text_system: &TextSystem) -> Vec<SharedString> {
-    let default = SharedString::new_static(MONO_FONT_FAMILY);
-    let others = text_system
-        .all_font_names()
-        .into_iter()
+/// The monospaced families on this machine, the bundled default first. Loading a family holds
+/// GPUI's font lock, which drawing needs too, so call it off the UI thread with a `pause` that
+/// lets drawing in between two families.
+pub async fn monospaced_families<P: Future<Output = ()>>(
+    text_system: &TextSystem,
+    mut pause: impl FnMut() -> P,
+) -> Vec<SharedString> {
+    let mut found = vec![SharedString::new_static(MONO_FONT_FAMILY)];
+    for name in text_system.all_font_names() {
         // A leading dot marks the system's private faces.
-        .filter(|name| {
-            !name.starts_with('.') && name != MONO_FONT_FAMILY && name != NERD_SYMBOLS_FONT_FAMILY
-        })
-        .map(SharedString::from)
-        .filter(|name| is_monospaced(text_system, name));
-    std::iter::once(default).chain(others).collect()
+        if name.starts_with('.') || name == MONO_FONT_FAMILY || name == NERD_SYMBOLS_FONT_FAMILY {
+            continue;
+        }
+        let name = SharedString::from(name);
+        if is_monospaced(text_system, &name) {
+            found.push(name);
+        }
+        pause().await;
+    }
+    found
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use termoth_vt::{
     UnderlineStyle as VtUnderlineStyle,
 };
 
+mod columns;
 mod mouse;
 mod scrolling;
 
@@ -2449,6 +2450,7 @@ fn shape_visible_rows(
         let mut seg_end_col: u16 = 0;
         let mut seg_text = String::new();
         let mut seg_runs: Vec<TextRun> = Vec::new();
+        let mut seg_cells: Vec<columns::Cell> = Vec::new();
 
         for run in &row.runs {
             if run.text.is_empty() {
@@ -2469,9 +2471,9 @@ fn shape_visible_rows(
 
             if seg_start_col.is_some() && run.start_col != seg_end_col {
                 flush_shaped_segment(
-                    seg_start_col,
                     &mut seg_text,
                     &mut seg_runs,
+                    &mut seg_cells,
                     row_y,
                     metrics,
                     window,
@@ -2510,6 +2512,12 @@ fn shape_visible_rows(
                 color: Some(fg),
             });
 
+            columns::push_cells(
+                &sanitized_text,
+                seg_text.len(),
+                run.start_col,
+                &mut seg_cells,
+            );
             seg_text.push_str(&sanitized_text);
             seg_runs.push(TextRun {
                 len: sanitized_text.len(),
@@ -2523,9 +2531,9 @@ fn shape_visible_rows(
         }
 
         flush_shaped_segment(
-            seg_start_col,
             &mut seg_text,
             &mut seg_runs,
+            &mut seg_cells,
             row_y,
             metrics,
             window,
@@ -2535,33 +2543,31 @@ fn shape_visible_rows(
 }
 
 fn flush_shaped_segment(
-    seg_start_col: Option<u16>,
     seg_text: &mut String,
     seg_runs: &mut Vec<TextRun>,
+    seg_cells: &mut Vec<columns::Cell>,
     row_y: Pixels,
     metrics: GridPaintMetrics,
     window: &Window,
     out: &mut Vec<(Point<Pixels>, ShapedLine)>,
 ) {
-    let Some(start_col) = seg_start_col else {
-        return;
-    };
-    if seg_text.is_empty() || seg_runs.is_empty() {
-        seg_text.clear();
-        seg_runs.clear();
-        return;
+    if !seg_text.is_empty() && !seg_runs.is_empty() {
+        columns::shape_on_grid(
+            SharedString::from(core::mem::take(seg_text)),
+            seg_runs,
+            seg_cells,
+            metrics.font_size,
+            metrics.cell_w,
+            window,
+            |col, shaped| {
+                let x = metrics.grid_origin.x + px(f32::from(col) * metrics.cell_w.as_f32());
+                out.push((point(x, row_y), shaped));
+            },
+        );
     }
-
-    let text = SharedString::from(core::mem::take(seg_text));
-    let shaped = window
-        .text_system()
-        .shape_line(text, metrics.font_size, seg_runs, None);
+    seg_text.clear();
     seg_runs.clear();
-    let origin = point(
-        metrics.grid_origin.x + px(f32::from(start_col) * metrics.cell_w.as_f32()),
-        row_y,
-    );
-    out.push((origin, shaped));
+    seg_cells.clear();
 }
 
 fn build_cursor_plan(

@@ -2676,10 +2676,11 @@ impl WorkspaceView {
         }
     }
 
-    fn select_settings_section(&mut self, section: SettingsSection) {
+    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
         self.settings_scroll = ScrollHandle::new();
+        self.open_terminal_font_rows(cx);
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -6406,16 +6407,7 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
-            let font_command = if is_zoom_in_shortcut(mods, key) {
-                Some(FontCommand::Bigger)
-            } else if is_zoom_out_shortcut(mods, key) {
-                Some(FontCommand::Smaller)
-            } else if is_zoom_reset_shortcut(mods, key) {
-                Some(FontCommand::DefaultSize)
-            } else {
-                None
-            };
-            if let Some(command) = font_command {
+            if let Some(command) = font_zoom_command(mods, key) {
                 self.run_font_command(command, cx);
                 cx.notify();
             } else if self.handle_terminal_font_key(key, mods, cx) {
@@ -6553,20 +6545,8 @@ impl WorkspaceView {
         }
 
         // Font zoom (`Cmd/Ctrl+Plus`, `Cmd/Ctrl+Minus`, `Cmd/Ctrl+0`).
-        if is_zoom_in_shortcut(mods, key) {
-            self.run_font_command(FontCommand::Bigger, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if is_zoom_out_shortcut(mods, key) {
-            self.run_font_command(FontCommand::Smaller, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if is_zoom_reset_shortcut(mods, key) {
-            self.run_font_command(FontCommand::DefaultSize, cx);
+        if let Some(command) = font_zoom_command(mods, key) {
+            self.run_font_command(command, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7392,7 +7372,7 @@ impl WorkspaceView {
         }
     }
 
-    fn build_settings_sheet_model(&self, theme: &TermothTheme) -> SettingsSheetModel {
+    fn build_settings_sheet_model(&self, theme: &TermothTheme, cx: &App) -> SettingsSheetModel {
         let hook_events = self
             .control_plane
             .hook_events
@@ -7445,7 +7425,7 @@ impl WorkspaceView {
             daemon_embedded: self.daemon_embedded,
             daemon_build: self.daemon_build.clone(),
             details_copied: self.copied_command == Some(about::DETAILS_COPIED),
-            terminal_font: self.terminal_font.model(),
+            terminal_font: self.terminal_font.model(cx),
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
@@ -9644,7 +9624,7 @@ impl Render for WorkspaceView {
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {
-            let settings_model = self.build_settings_sheet_model(&theme);
+            let settings_model = self.build_settings_sheet_model(&theme, cx);
             let settings_actions = SettingsSheetActions {
                 on_dismiss: {
                     let view = view.clone();
@@ -9659,7 +9639,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |section, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.select_settings_section(section);
+                            this.select_settings_section(section, cx);
                             cx.notify();
                         });
                     })
@@ -10138,24 +10118,19 @@ fn is_text_select_all_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
     select_mod && key.eq_ignore_ascii_case("a")
 }
 
-fn is_zoom_modifier(mods: &gpui::Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
+/// `Cmd` on macOS, `Ctrl` elsewhere, with `+`, `-` or `0`.
+fn font_zoom_command(mods: &gpui::Modifiers, key: &str) -> Option<FontCommand> {
+    let zoom = if cfg!(target_os = "macos") {
         mods.platform && !mods.control && !mods.alt
     } else {
         mods.control && !mods.platform && !mods.alt
+    };
+    match key {
+        "+" | "=" if zoom => Some(FontCommand::Bigger),
+        "-" if zoom && !mods.shift => Some(FontCommand::Smaller),
+        "0" if zoom && !mods.shift => Some(FontCommand::DefaultSize),
+        _ => None,
     }
-}
-
-fn is_zoom_in_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && matches!(key, "+" | "=")
-}
-
-fn is_zoom_out_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && !mods.shift && key == "-"
-}
-
-fn is_zoom_reset_shortcut(mods: &gpui::Modifiers, key: &str) -> bool {
-    is_zoom_modifier(mods) && !mods.shift && key == "0"
 }
 
 fn parse_tab_shortcut_index(key: &str) -> Option<usize> {

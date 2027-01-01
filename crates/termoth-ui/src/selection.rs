@@ -630,6 +630,14 @@ pub(crate) fn char_cell_width(ch: char) -> u16 {
     if matches!(
         cp,
         0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
             | 0x2329..=0x232A
             | 0x2614..=0x2615
             | 0x2648..=0x2653

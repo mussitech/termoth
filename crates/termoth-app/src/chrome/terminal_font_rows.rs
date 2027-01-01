@@ -4,11 +4,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
-    ease_out_quint, font, px,
+    Animation, AnimationExt, AnyElement, Div, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, div, ease_out_quint, px,
 };
-use termoth_ui::{MONO_FONT_FAMILY, TermothTheme};
+use termoth_ui::{MONO_FONT_FAMILY, TermothTheme, terminal_font};
 
 use crate::chrome::settings_sheet::{row_button, settings_row, settings_section};
 use crate::chrome::{UiCallback, caption_font, mono_metric_font, overlay_hairline, ui_body_font};
@@ -39,6 +39,8 @@ pub struct TerminalFontModel {
     pub family: SharedString,
     /// The chosen family, when it is not installed.
     pub missing: Option<SharedString>,
+    /// The family the keyboard is on, before it is applied.
+    pub highlight: Option<SharedString>,
     /// `None` while the fonts are being looked for.
     pub installed: Option<Rc<[SharedString]>>,
     pub focus: Option<FontControl>,
@@ -146,7 +148,7 @@ fn family_list(
     let hover_bg = theme.colors.papel.alpha(0.06);
 
     let rows = families.iter().enumerate().map(|(index, family)| {
-        let selected = *family == model.family;
+        let selected = family == model.highlight.as_ref().unwrap_or(&model.family);
         let on_command = Rc::clone(on_command);
         let picked = family.clone();
         let mut row = div()
@@ -172,7 +174,7 @@ fn family_list(
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .font(font(family.clone()))
+                    .font(terminal_font(family.clone(), FontWeight::NORMAL))
                     .text_size(body_size)
                     .line_height(body_lh)
                     .text_color(theme.colors.papel)
@@ -263,7 +265,7 @@ pub(crate) fn terminal_font_section(
             theme.colors.cursor,
         ),
         None => (
-            "Monospaced fonts installed on this machine.".into(),
+            "Monospaced fonts installed on this machine. A new one appears after a restart.".into(),
             theme.colors.apagado,
         ),
     };
