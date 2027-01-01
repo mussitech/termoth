@@ -256,6 +256,38 @@ mod tests {
     }
 
     #[test]
+    fn agent_names_the_pane_over_what_it_spawns_until_it_exits() {
+        let record = |pid: u32, parent: u32, name: &str| ProcessRecord {
+            pid,
+            parent_pid: Some(parent),
+            name: name.to_owned(),
+            cpu_percent: 1.0,
+            rss_bytes: 10,
+        };
+        let mut records = vec![
+            record(100, 1, "-zsh"),
+            record(101, 100, "node"),
+            record(102, 101, "agy"),
+            record(103, 102, "caffeinate"),
+        ];
+        let targets = [PaneTarget {
+            pane_id: PaneId(1),
+            shell_pid: Some(100),
+        }];
+        let pane = |records: &[ProcessRecord]| {
+            aggregate_process_tree(records, 10, None, &targets)
+                .panes
+                .into_iter()
+                .next()
+                .map(|p| (p.foreground_process, p.process_count, p.rss_bytes))
+        };
+
+        assert_eq!(pane(&records), Some((Some("agy".to_owned()), 4, 40)));
+        records.truncate(1);
+        assert_eq!(pane(&records), Some((Some("zsh".to_owned()), 1, 10)));
+    }
+
+    #[test]
     fn aggregate_process_tree_is_immune_to_pid_cycles_and_control_chars() {
         assert_eq!(sanitize_process_name("\x1b-zsh").as_deref(), Some("zsh"));
         assert_eq!(

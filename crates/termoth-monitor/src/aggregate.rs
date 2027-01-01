@@ -1,5 +1,8 @@
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use termoth_protocol::{CodingAgent, is_shell_or_wrapper};
 
 use crate::{PaneResourceUsage, PaneTarget};
 
@@ -108,30 +111,6 @@ pub(crate) fn normalize_targets(mut targets: Vec<PaneTarget>) -> Vec<PaneTarget>
     targets
 }
 
-/// Returns `true` if `sanitized_name` identifies a generic shell or terminal wrapper rather than
-/// a user-facing foreground command.
-#[must_use]
-pub(crate) fn is_shell_or_wrapper(sanitized_name: &str) -> bool {
-    let lower = sanitized_name.to_ascii_lowercase();
-    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
-    matches!(
-        base,
-        "zsh"
-            | "bash"
-            | "sh"
-            | "dash"
-            | "fish"
-            | "nu"
-            | "pwsh"
-            | "powershell"
-            | "cmd"
-            | "login"
-            | "conhost"
-            | "openconsole"
-            | "script"
-    )
-}
-
 #[must_use]
 pub(crate) fn sanitize_non_negative_f32(value: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
@@ -214,6 +193,8 @@ pub fn aggregate_process_tree(
         let mut cpu_percent_sum = 0.0f64;
         let mut root_name: Option<String> = None;
         let mut best_foreground: Option<(usize, u64, u32, String)> = None;
+        // The agent nearest the shell names the pane, whatever it spawns below itself.
+        let mut nearest_agent: Option<(usize, u64, u32, String)> = None;
 
         if let Some(root_pid) = target.shell_pid
             && root_pid != app_pid
@@ -243,6 +224,15 @@ pub fn aggregate_process_tree(
                 if let Some(name) = sanitize_process_name(&rec.name) {
                     if depth == 0 && root_name.is_none() {
                         root_name = Some(name.clone());
+                    }
+                    if CodingAgent::from_process_name(&name).is_some() {
+                        let rank = (Reverse(depth), rec.rss_bytes, rec.pid);
+                        if nearest_agent
+                            .as_ref()
+                            .is_none_or(|(d, rss, pid, _)| rank > (Reverse(*d), *rss, *pid))
+                        {
+                            nearest_agent = Some((depth, rec.rss_bytes, rec.pid, name.clone()));
+                        }
                     }
                     if !is_shell_or_wrapper(&name) {
                         let rank = (depth, rec.rss_bytes, rec.pid);
@@ -277,7 +267,10 @@ pub fn aggregate_process_tree(
             }
         }
 
-        let foreground_process = best_foreground.map(|(_, _, _, name)| name).or(root_name);
+        let foreground_process = nearest_agent
+            .map(|(_, _, _, name)| name)
+            .or_else(|| best_foreground.map(|(_, _, _, name)| name))
+            .or(root_name);
         let cpu_percent = cpu_percent_sum.clamp(0.0, MAX_CPU_PERCENT) as f32;
 
         panes.push(PaneResourceUsage {
