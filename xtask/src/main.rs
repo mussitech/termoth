@@ -144,19 +144,37 @@ fn print_usage() {
            cargo xtask bundle-macos [--release|--debug|--profile <name>] [--target-dir <dir>] [--out <dir>] [--install]\n\
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
            cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n\
-           cargo xtask package [--profile <name>] [--target-dir <dir>] [--out <dir>]\n"
+           cargo xtask package [--out <dir>]\n"
     );
 }
 
 fn workspace_root() -> Result<PathBuf, Box<dyn Error>> {
     // `cargo run`/`cargo test` set this at run time. Prefer it: a binary reused from a shared target
     // directory may have been compiled in a checkout that no longer exists.
-    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
-        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
-    manifest_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "could not resolve workspace root from CARGO_MANIFEST_DIR".into())
+    let candidates = [
+        env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.parent().map(Path::to_path_buf))
+        .find(|root| is_termoth_workspace(root))
+        .ok_or_else(|| "could not resolve the Termoth workspace root".into())
+}
+
+fn is_termoth_workspace(root: &Path) -> bool {
+    let Ok(Ok(manifest)) =
+        fs::read_to_string(root.join("Cargo.toml")).map(|raw| raw.parse::<toml::Table>())
+    else {
+        return false;
+    };
+    let members = manifest
+        .get("workspace")
+        .and_then(|v| v.get("members"))
+        .and_then(|v| v.as_array());
+    let has = |name: &str| members.is_some_and(|m| m.iter().any(|v| v.as_str() == Some(name)));
+    has("xtask") && has("crates/termoth-app") && root.join("xtask/Cargo.toml").is_file()
 }
 
 fn load_vt_manifest(root: &Path) -> Result<Manifest, Box<dyn Error>> {
@@ -1091,7 +1109,9 @@ fn conpty_source() -> Result<(String, String), Box<dyn Error>> {
     let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
         "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
     )?;
-    Ok((override_url, override_sha.trim().to_ascii_lowercase()))
+    let override_sha = override_sha.trim().to_ascii_lowercase();
+    validate_sha256_lowercase(&override_sha)?;
+    Ok((override_url, override_sha))
 }
 
 fn conpty_archive_name(expected_sha: &str) -> String {
@@ -1380,7 +1400,7 @@ fn validate_tar_listing(
     archive_path: &Path,
     symlink_policy: SymlinkPolicy,
 ) -> Result<(), Box<dyn Error>> {
-    let list_out = Command::new(tar)
+    let list_out = tar_command(tar)
         .arg(list_flag)
         .arg(archive_path)
         .output()
@@ -1403,7 +1423,7 @@ fn validate_tar_listing(
         validate_archive_entry_path(entry)?;
     }
 
-    let verbose_out = Command::new(tar)
+    let verbose_out = tar_command(tar)
         .arg(verbose_flag)
         .arg(archive_path)
         .output()
@@ -1549,6 +1569,22 @@ fn verify_tree_recursive(
     Ok(())
 }
 
+fn system_tar_exe() -> PathBuf {
+    if cfg!(windows) {
+        windows_system_tar_exe()
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/bin/tar")
+    } else {
+        PathBuf::from("tar")
+    }
+}
+
+fn tar_command(tar: &Path) -> Command {
+    let mut command = Command::new(tar);
+    command.env_remove("TAR_OPTIONS");
+    command
+}
+
 fn windows_system_tar_exe() -> PathBuf {
     let sysroot = non_empty_env("SystemRoot")
         .or_else(|| non_empty_env("SYSTEMROOT"))
@@ -1582,14 +1618,14 @@ fn extract_archive(
         "zip" => {
             if cfg!(windows) {
                 let tar_exe = windows_system_tar_exe();
-                let has_tar_exe = Command::new(&tar_exe)
+                let has_tar_exe = tar_command(&tar_exe)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if has_tar_exe {
                     validate_tar_listing(&tar_exe, "-tf", "-tvf", archive_path, symlink_policy)?;
-                    let tar_status = Command::new(&tar_exe)
+                    let tar_status = tar_command(&tar_exe)
                         .arg("-xf")
                         .arg(archive_path)
                         .arg("-C")
@@ -1641,13 +1677,9 @@ fn extract_archive(
             Ok(())
         }
         "tar.gz" => {
-            let tar = if cfg!(windows) {
-                windows_system_tar_exe()
-            } else {
-                PathBuf::from("tar")
-            };
+            let tar = system_tar_exe();
             validate_tar_listing(&tar, "-tzf", "-tvzf", archive_path, symlink_policy)?;
-            let status = Command::new(&tar)
+            let status = tar_command(&tar)
                 .arg("-xzf")
                 .arg(archive_path)
                 .arg("-C")
