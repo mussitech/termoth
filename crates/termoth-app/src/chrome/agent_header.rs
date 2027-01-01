@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, ease_out_quint, px,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, ease_out_quint, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::CursorState;
@@ -29,41 +29,55 @@ pub struct AgentHeader {
     pub clock: Option<Entity<ElapsedClock>>,
 }
 
-/// How long the agent has worked, by the wall clock, so that sleep counts. It draws again once a
-/// second, only while it is drawn.
+/// The one tick of every [`ElapsedClock`], at each whole second of the wall clock, so that many
+/// clocks draw the window once. It is armed by a clock being drawn, and stops when none is.
+#[derive(Debug, Default)]
+pub struct ClockTick {
+    task: Option<Task<()>>,
+}
+
+impl ClockTick {
+    fn arm(&mut self, cx: &mut Context<Self>) {
+        if self.task.is_some() {
+            return;
+        }
+        let rest = Duration::from_millis(1_000 - unix_now_ms() % 1_000);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(rest).await;
+            let _ = this.update(cx, |tick, cx| {
+                tick.task = None;
+                cx.notify();
+            });
+        }));
+    }
+}
+
+/// How long the agent has worked, by the wall clock, so that sleep counts.
 #[derive(Debug)]
 pub struct ElapsedClock {
     since_ms: u64,
-    tick: Option<Task<()>>,
+    tick: Entity<ClockTick>,
+    _on_tick: Subscription,
 }
 
 impl ElapsedClock {
     #[must_use]
-    pub const fn new(since_ms: u64) -> Self {
+    pub fn new(since_ms: u64, tick: Entity<ClockTick>, cx: &mut Context<Self>) -> Self {
+        let on_tick = cx.observe(&tick, |_, _, cx| cx.notify());
         Self {
             since_ms,
-            tick: None,
+            tick,
+            _on_tick: on_tick,
         }
     }
 }
 
 impl Render for ElapsedClock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tick.update(cx, ClockTick::arm);
+        // Counted in whole seconds of the wall clock, so that every clock changes on the tick.
         // Zero, never less, while a clock set back is behind the start.
-        let elapsed = Duration::from_millis(unix_now_ms().saturating_sub(self.since_ms));
-        if self.tick.is_none() {
-            let rest =
-                Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos()));
-            self.tick = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(rest).await;
-                // A clock nobody draws any more is not asked to draw, and stops here.
-                let _ = this.update(cx, |clock, cx| {
-                    clock.tick = None;
-                    cx.notify();
-                });
-            }));
-        }
-        let secs = elapsed.as_secs();
+        let secs = (unix_now_ms() / 1_000).saturating_sub(self.since_ms / 1_000);
         SharedString::from(match secs {
             0..60 => format!("{secs}s"),
             60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
@@ -104,7 +118,8 @@ const GAP: f32 = 6.0;
 const MIN_NAME_WIDTH: f32 = 24.0;
 /// A longer name is cut before the tool or the time gives way for it.
 const KEPT_NAME_WIDTH: f32 = 96.0;
-/// The widest short state, which the split controls leave room for whatever the state is.
+/// The widest short state, which the grip and the split controls leave room for whatever the
+/// state is, so that no state change moves the icon and the name.
 const WIDEST_SHORT_STATE: f32 = 8.0 * SMALL_CHAR_WIDTH + 12.0 + GAP;
 
 /// What an [`AgentHeader`] shows in the width it has.
@@ -136,7 +151,7 @@ impl AgentHeader {
         let room = width - ALWAYS_SHOWN_WIDTH;
         let split_controls = !lone
             && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE + SPLIT_CONTROLS_WIDTH;
-        let grip = !lone && room - GRIP_WIDTH >= MIN_NAME_WIDTH + self.state_width(Wording::Short);
+        let grip = !lone && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE;
         let room = room
             - if grip { GRIP_WIDTH } else { 0.0 }
             - if split_controls {
@@ -230,7 +245,7 @@ pub fn render_agent_items(
                     div()
                         .flex_shrink_0()
                         .text_size(px(11.0))
-                        .text_color(quiet.alpha(0.75))
+                        .text_color(quiet)
                         .child(tool)
                 })),
         );
@@ -276,6 +291,9 @@ pub fn render_agent_items(
             div()
                 .w(px(CLOCK_WIDTH))
                 .flex_shrink_0()
+                // Ends where every other state ends, and grows to the left as it counts.
+                .flex()
+                .justify_end()
                 .font(metric_font)
                 .text_size(px(11.0))
                 .text_color(quiet)

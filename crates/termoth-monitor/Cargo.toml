@@ -12,6 +12,7 @@ publish = false
 async-channel.workspace = true
 sysinfo.workspace = true
 termoth-protocol = { path = "../termoth-protocol" }
+termoth-pty = { path = "../termoth-pty" }
 
 [lints]
 workspace = true

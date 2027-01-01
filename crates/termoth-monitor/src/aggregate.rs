@@ -147,18 +147,21 @@ pub fn aggregate_process_tree(
     daemon_pid: Option<u32>,
     targets: &[PaneTarget],
 ) -> ProcessTreeAggregate {
-    aggregate_with_current_names(records, app_pid, daemon_pid, targets, |_| None)
+    aggregate_with_current_names(records, app_pid, daemon_pid, targets, |_| None, |_| None)
 }
 
 /// [`aggregate_process_tree`] for records whose names may be stale: a process keeps the name it was
 /// first seen with, even after `exec`. `current_name` is asked only inside pane trees. It names the
 /// pane in place of a shell or a wrapper; for `shows_another_place` either name counts.
+/// `started_at_ms` is asked only about the process of each pane's agent: the `start_time` of a
+/// record is in whole seconds, too coarse to tell what was said before it from what it said.
 pub(crate) fn aggregate_with_current_names(
     records: &[ProcessRecord],
     app_pid: u32,
     daemon_pid: Option<u32>,
     targets: &[PaneTarget],
     current_name: impl Fn(u32) -> Option<String>,
+    started_at_ms: impl Fn(u32) -> Option<u64>,
 ) -> ProcessTreeAggregate {
     let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(records.len());
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -291,10 +294,9 @@ pub(crate) fn aggregate_with_current_names(
             }
         }
 
-        let agent_started_at = nearest_agent
+        let agent_started_at_ms = nearest_agent
             .as_ref()
-            .map(|(_, start, _, _)| *start)
-            .filter(|start| *start > 0);
+            .and_then(|(_, _, pid, _)| started_at_ms(*pid));
         let foreground_process = nearest_agent
             .map(|(_, _, _, name)| name)
             .or_else(|| best_foreground.map(|(_, _, _, name)| name))
@@ -305,7 +307,7 @@ pub(crate) fn aggregate_with_current_names(
             pane_id: target.pane_id,
             shell_pid: target.shell_pid,
             foreground_process,
-            agent_started_at,
+            agent_started_at_ms,
             shows_another_place: elsewhere,
             process_count,
             cpu_percent,

@@ -51,9 +51,9 @@ pub struct PaneResourceUsage {
     pub pane_id: PaneId,
     pub shell_pid: Option<u32>,
     pub foreground_process: Option<String>,
-    /// Start of the coding agent's process in this pane, in seconds since the Unix epoch.
-    /// `None` without an agent, or when the OS does not say.
-    pub agent_started_at: Option<u64>,
+    /// Start of the coding agent's process in this pane, in Unix milliseconds. `None` without an
+    /// agent, or when the OS does not say.
+    pub agent_started_at_ms: Option<u64>,
     /// A process of the tree may print what comes from another machine, container or session, or
     /// is unknown.
     pub shows_another_place: bool,
@@ -305,10 +305,14 @@ mod tests {
         assert!(elsewhere(&records));
         records.pop();
         // `mosh` starts as `perl`, and the name first seen stays.
-        let renamed =
-            aggregate::aggregate_with_current_names(&records, 10, None, &targets, |pid| {
-                (pid == 101).then(|| "mosh-client".to_owned())
-            });
+        let renamed = aggregate::aggregate_with_current_names(
+            &records,
+            10,
+            None,
+            &targets,
+            |pid| (pid == 101).then(|| "mosh-client".to_owned()),
+            |_| None,
+        );
         assert!(renamed.panes.iter().any(|pane| pane.shows_another_place));
         // What lies below the deepest process looked at is unknown.
         let last = 100 + MAX_TREE_DEPTH as u32;

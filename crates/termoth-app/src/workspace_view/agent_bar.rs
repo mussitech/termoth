@@ -10,7 +10,7 @@ use termoth_ui::{SessionBadgeKind, smart_session_title};
 
 use super::WorkspaceView;
 use crate::agent_panes::{AgentPanes, AgentState, Reported, agent_state};
-use crate::chrome::agent_header::{AgentHeader, ElapsedClock};
+use crate::chrome::agent_header::{AgentHeader, ClockTick, ElapsedClock};
 use crate::control_plane_state::is_ask_resolvable;
 
 #[derive(Debug, Default)]
@@ -18,6 +18,8 @@ pub(super) struct AgentBar {
     pub(super) panes: AgentPanes,
     /// One clock for each running turn, by when it began.
     clocks: HashMap<PaneId, (u64, Entity<ElapsedClock>)>,
+    /// Shared by the clocks, made with the first.
+    tick: Option<Entity<ClockTick>>,
 }
 
 impl AgentBar {
@@ -36,7 +38,7 @@ impl WorkspaceView {
             self.agent_bar.panes.observe(
                 pane_id,
                 usage.and_then(|usage| usage.foreground_process.as_deref()),
-                usage.and_then(|usage| usage.agent_started_at),
+                usage.and_then(|usage| usage.agent_started_at_ms),
                 now,
             );
         }
@@ -51,7 +53,11 @@ impl WorkspaceView {
 
     /// Keeps a clock for each terminal shown here whose agent is working, and no other.
     fn sync_agent_clocks(&mut self, cx: &mut Context<Self>) {
-        let AgentBar { panes, clocks } = &mut self.agent_bar;
+        let AgentBar {
+            panes,
+            clocks,
+            tick,
+        } = &mut self.agent_bar;
         clocks.retain(|&pane_id, _| {
             self.panes.contains_key(&pane_id)
                 && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
@@ -62,7 +68,10 @@ impl WorkspaceView {
                     .get(&pane_id)
                     .is_none_or(|(began, _)| *began != since_ms)
             {
-                let clock = cx.new(|_| ElapsedClock::new(since_ms));
+                let tick = tick
+                    .get_or_insert_with(|| cx.new(|_| ClockTick::default()))
+                    .clone();
+                let clock = cx.new(|cx| ElapsedClock::new(since_ms, tick, cx));
                 clocks.insert(pane_id, (since_ms, clock));
             }
         }

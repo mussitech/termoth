@@ -112,12 +112,12 @@ pub struct AgentPanes {
 impl AgentPanes {
     /// Takes one process sample. A terminal the sample says nothing about keeps what it had, so
     /// that a missed look does not move its rows twice.
-    /// `started_at` is the start of the agent's process, in seconds since the Unix epoch.
+    /// `started_ms` is the start of the agent's process, in Unix milliseconds.
     pub fn observe(
         &mut self,
         pane: PaneId,
         process: Option<&str>,
-        started_at: Option<u64>,
+        started_ms: Option<u64>,
         now: Instant,
     ) {
         let Some(process) = process else {
@@ -128,7 +128,7 @@ impl AgentPanes {
                 pane,
                 AgentPane {
                     kind,
-                    started_ms: started_at.map(|secs| secs.saturating_mul(1_000)),
+                    started_ms,
                     expected_until: None,
                 },
             );
@@ -253,22 +253,21 @@ mod tests {
     fn a_report_counts_only_for_the_agent_process_it_came_from() {
         let mut agents = AgentPanes::default();
         let now = Instant::now();
-        let turn = AgentReport {
+        let said = |at_ms| AgentReport {
             pane_id: PANE,
-            activity: AgentActivity::Working { since_ms: 100_000 },
+            activity: AgentActivity::Waiting { at_ms },
         };
-        // The first report may come before the sample that sees the agent: it began at 100s.
-        agents.set_reports(&[turn]);
+        // The first report may come before the sample that sees the agent.
+        agents.set_reports(&[said(100_110)]);
         assert_eq!(agents.reported(PANE), None);
-        agents.observe(PANE, Some("claude"), Some(99), now);
-        assert!(matches!(
-            agents.reported(PANE),
-            Some(Reported::Working { .. })
-        ));
-        // That process ended and another took its place. Read again after any length of sleep,
-        // the old report is no newer.
-        agents.observe(PANE, Some("claude"), Some(200), now);
-        agents.set_reports(&[turn]);
+        agents.observe(PANE, Some("claude"), Some(99_000), now);
+        assert_eq!(agents.reported(PANE), Some(Reported::Waiting));
+        // That process ended and another started in the same second as its last report.
+        agents.observe(PANE, Some("claude"), Some(100_147), now);
+        agents.set_reports(&[said(100_110)]);
         assert_eq!(agents.reported(PANE), None);
+        // The new one's own report, right after it started.
+        agents.set_reports(&[said(100_150)]);
+        assert_eq!(agents.reported(PANE), Some(Reported::Waiting));
     }
 }
