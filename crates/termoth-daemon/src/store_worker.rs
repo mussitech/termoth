@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
@@ -80,6 +80,13 @@ enum StoreOp {
     Close(oneshot::Sender<()>),
 }
 
+/// A store together with the database lock that protects it. Fields drop in declaration order, so
+/// SQLite is closed before the lock is released on every path, early failures included.
+struct OwnedStore {
+    store: Store,
+    _lock: Option<LockFile>,
+}
+
 /// Asynchronous FIFO handle to the daemon's serialized [`Store`] writer worker.
 ///
 /// All SQLite I/O runs off Tokio's async worker threads while preserving strict causal order
@@ -114,17 +121,21 @@ impl StoreHandle {
         };
         termoth_store::prepare_database_dir(&path)?;
         let lock = lock_database(&path)?;
-        Self::start(Store::open(&path)?, Some(lock))
+        Self::start(OwnedStore {
+            store: Store::open(&path)?,
+            _lock: Some(lock),
+        })
     }
 
     /// Wraps an already-opened [`Store`] inside a dedicated background writer worker. Takes no
     /// database lock; daemons use [`Self::open`].
     pub fn from_store(store: Store) -> Result<Self, DaemonError> {
-        Self::start(store, None)
+        Self::start(OwnedStore { store, _lock: None })
     }
 
-    fn start(store: Store, lock: Option<LockFile>) -> Result<Self, DaemonError> {
-        ensure_default_hierarchy(&store)?;
+    fn start(owned: OwnedStore) -> Result<Self, DaemonError> {
+        let store = &owned.store;
+        ensure_default_hierarchy(store)?;
         let superseded = store.supersede_stale_pending_approvals(now_unix_ms())?;
         if let Some(err) = superseded.event_error {
             tracing::warn!(
@@ -154,11 +165,10 @@ impl StoreHandle {
                         closed = Some(reply);
                         break;
                     }
-                    execute_store_op(&store, &mut active_blocks, &mut approval_starts, op);
+                    execute_store_op(&owned.store, &mut active_blocks, &mut approval_starts, op);
                 }
                 // SQLite closes before another daemon may open the database.
-                drop(store);
-                drop(lock);
+                drop(owned);
                 if let Some(reply) = closed {
                     let _ = reply.send(());
                 }
@@ -390,9 +400,21 @@ impl StoreHandle {
 }
 
 fn lock_database(path: &Path) -> Result<LockFile, DaemonError> {
-    let mut lock_path = path.as_os_str().to_owned();
-    lock_path.push(".daemon-lock");
-    LockFile::try_acquire(&PathBuf::from(lock_path))?
+    // Resolved, so that every spelling of the database path names the same lock file.
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return Err(DaemonError::Store(StoreError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "database path must name a file",
+        }));
+    };
+    let mut lock_name = file_name.to_owned();
+    lock_name.push(".daemon-lock");
+    let dir = std::fs::canonicalize(parent).map_err(|source| DaemonError::LockFailed {
+        lock: "database",
+        path: parent.join(&lock_name),
+        source,
+    })?;
+    LockFile::try_acquire("database", &dir.join(lock_name))?
         .ok_or_else(|| DaemonError::DatabaseInUse(path.to_path_buf()))
 }
 

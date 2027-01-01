@@ -438,7 +438,8 @@ fn reconcile_cas_false(
 
 /// Formats an IPC-safe error message without echoing raw local filesystem paths or terminal
 /// escape sequences.
-pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
+#[must_use]
+pub fn sanitize_ipc_error_message(err: &DaemonError) -> String {
     match err {
         DaemonError::Io(io_err) => format!("IPC I/O error ({:?})", io_err.kind()),
         DaemonError::Pty(_) => "PTY session error".to_owned(),
@@ -448,7 +449,12 @@ pub(crate) fn sanitize_ipc_error_message(err: &DaemonError) -> String {
         DaemonError::DatabaseInUse(_) => {
             "another termothd instance already owns the database".to_owned()
         }
-        DaemonError::UnsafeLockFile { reason, .. } => format!("unsafe lock file: {reason}"),
+        DaemonError::UnsafeLockFile { lock, reason, .. } => {
+            format!("unsafe {lock} lock file: {reason}")
+        }
+        DaemonError::LockFailed { lock, source, .. } => {
+            format!("cannot use the {lock} lock file ({:?})", source.kind())
+        }
         DaemonError::ListenFailed { source, .. } => {
             format!("failed to listen on the IPC endpoint ({:?})", source.kind())
         }

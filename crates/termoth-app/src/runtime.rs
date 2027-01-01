@@ -12,6 +12,7 @@ use std::time::Duration;
 use gpui::Global;
 use termoth_daemon::{
     AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer,
+    sanitize_ipc_error_message,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventNotice, HookEventSummary,
@@ -49,7 +50,8 @@ pub const SIDEBAR_TOGGLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
 const MAX_RESIZE_HOLD: Duration = Duration::from_secs(2);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
-const OWNER_CONNECT_ATTEMPTS: usize = 100;
+const OWNER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const OWNER_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
 const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1012,7 +1014,7 @@ impl DaemonBridge {
                         let _ = event_tx
                             .send(DaemonUiEvent::ConnectionFailed {
                                 connection_generation: my_generation,
-                                message: err.to_string(),
+                                message: connection_failure_message(&err),
                             })
                             .await;
                     }
@@ -1794,6 +1796,7 @@ fn safe_daemon_error_kind(err: &DaemonError) -> &'static str {
         DaemonError::AlreadyRunning(_) => "already_running",
         DaemonError::DatabaseInUse(_) => "database_in_use",
         DaemonError::UnsafeLockFile { .. } => "unsafe_lock_file",
+        DaemonError::LockFailed { .. } => "lock_failed",
         DaemonError::ListenFailed { .. } => "listen_failed",
         DaemonError::InvalidEndpoint { .. } => "invalid_endpoint",
         DaemonError::Disconnected => "disconnected",
@@ -1806,6 +1809,18 @@ fn safe_daemon_error_kind(err: &DaemonError) -> &'static str {
         DaemonError::InputBackpressure(_) => "input_backpressure",
         DaemonError::ClientBackpressure => "client_backpressure",
         DaemonError::InternalClosed => "internal_closed",
+    }
+}
+
+/// Connection failure text for the UI. Endpoint and lock errors drop the local paths they carry.
+fn connection_failure_message(err: &DaemonError) -> String {
+    match err {
+        DaemonError::AlreadyRunning(_)
+        | DaemonError::DatabaseInUse(_)
+        | DaemonError::UnsafeLockFile { .. }
+        | DaemonError::LockFailed { .. }
+        | DaemonError::ListenFailed { .. } => sanitize_ipc_error_message(err),
+        other => other.to_string(),
     }
 }
 
@@ -2481,64 +2496,81 @@ async fn connect_or_start_daemon(rt: &TokioHandle) -> Result<ConnectedDaemon, Da
         }
     }
 
-    let config = DaemonConfig::with_defaults()?;
-    match DaemonServer::bind(config).await {
-        Ok(server) => {
-            tracing::info!(
-                endpoint = %server.endpoint(),
-                "running in-process embedded termothd server"
-            );
-            let (shutdown_tx, shutdown_rx) = oneshot::channel();
-            let server_task = rt.spawn(async move {
-                if let Err(err) = server.serve_until(shutdown_rx).await {
-                    tracing::warn!(error = %err, "embedded termothd stopped with error");
-                }
-            });
+    start_embedded_or_join_owner(rt).await
+}
 
-            let mut last_err: Option<DaemonError> = None;
-            for attempt in 0..EMBEDDED_CONNECT_ATTEMPTS {
-                if attempt > 0 {
-                    tokio::time::sleep(EMBEDDED_CONNECT_RETRY_DELAY).await;
-                }
-                match DaemonClient::connect_default().await {
-                    Ok(client) => {
-                        return Ok(ConnectedDaemon {
-                            client,
-                            embedded: Some((shutdown_tx, server_task)),
-                        });
-                    }
-                    Err(err) if is_embedded_retryable_error(&err) => {
-                        last_err = Some(err);
-                    }
-                    Err(err) => {
-                        await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
-                        return Err(err);
-                    }
-                }
-            }
-            await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
-            Err(last_err.unwrap_or(DaemonError::Disconnected))
+/// Starts the in-process daemon, or joins the one that owns the endpoint or the database.
+///
+/// An owner listens only once its store is open, and may instead be shutting down. So until
+/// [`OWNER_WAIT_TIMEOUT`] this alternates between connecting to it and binding again.
+async fn start_embedded_or_join_owner(rt: &TokioHandle) -> Result<ConnectedDaemon, DaemonError> {
+    let config = DaemonConfig::with_defaults()?;
+    let deadline = tokio::time::Instant::now() + OWNER_WAIT_TIMEOUT;
+    // A failed connect that says more than "nothing is listening".
+    let mut connect_err = None;
+    loop {
+        let owned = match DaemonServer::bind(config.clone()).await {
+            Ok(server) => return connect_embedded(rt, server).await,
+            Err(err @ (DaemonError::AlreadyRunning(_) | DaemonError::DatabaseInUse(_))) => err,
+            Err(err) => return Err(err),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(connect_err.unwrap_or(owned));
         }
-        Err(owned @ DaemonError::AlreadyRunning(_)) => {
-            // The owner listens only once its store is open, so give it time to get there.
-            for _ in 0..OWNER_CONNECT_ATTEMPTS {
-                match DaemonClient::connect_default().await {
-                    Ok(client) => {
-                        return Ok(ConnectedDaemon {
-                            client,
-                            embedded: None,
-                        });
-                    }
-                    Err(err) if is_post_spawn_retryable_error(&err) => {
-                        tokio::time::sleep(SIBLING_CONNECT_RETRY_DELAY).await;
-                    }
-                    Err(err) => return Err(err),
-                }
+        tokio::time::sleep(OWNER_RETRY_DELAY).await;
+        match DaemonClient::connect_default().await {
+            Ok(client) => {
+                return Ok(ConnectedDaemon {
+                    client,
+                    embedded: None,
+                });
             }
-            Err(owned)
+            Err(err) if is_post_spawn_retryable_error(&err) => {
+                connect_err = (!is_no_listener_error(&err)).then_some(err);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
+}
+
+async fn connect_embedded(
+    rt: &TokioHandle,
+    server: DaemonServer,
+) -> Result<ConnectedDaemon, DaemonError> {
+    tracing::info!(
+        endpoint = %server.endpoint(),
+        "running in-process embedded termothd server"
+    );
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_task = rt.spawn(async move {
+        if let Err(err) = server.serve_until(shutdown_rx).await {
+            tracing::warn!(error = %err, "embedded termothd stopped with error");
+        }
+    });
+
+    let mut last_err: Option<DaemonError> = None;
+    for attempt in 0..EMBEDDED_CONNECT_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(EMBEDDED_CONNECT_RETRY_DELAY).await;
+        }
+        match DaemonClient::connect_default().await {
+            Ok(client) => {
+                return Ok(ConnectedDaemon {
+                    client,
+                    embedded: Some((shutdown_tx, server_task)),
+                });
+            }
+            Err(err) if is_embedded_retryable_error(&err) => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
+                return Err(err);
+            }
+        }
+    }
+    await_embedded_shutdown(Some(shutdown_tx), Some(server_task)).await;
+    Err(last_err.unwrap_or(DaemonError::Disconnected))
 }
 
 #[cfg(test)]

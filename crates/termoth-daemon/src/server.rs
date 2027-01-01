@@ -200,14 +200,15 @@ impl DaemonServer {
         // Claimed first, so a duplicate daemon learns it should connect instead.
         let claim = EndpointClaim::acquire(config.endpoint.clone()).await?;
         let store = StoreHandle::open(&config.store)?;
-        let control_plane = Arc::new(ControlPlane::new(
+        let started = ControlPlane::new(
             store.clone(),
             Arc::clone(&redactor),
             config.mthop_db_path.clone(),
             config.workspace_roots.clone(),
-        )?);
-        let listener = match claim.listen() {
-            Ok(listener) => listener,
+        )
+        .and_then(|control_plane| Ok((Arc::new(control_plane), claim.listen()?)));
+        let (control_plane, listener) = match started {
+            Ok(started) => started,
             Err(err) => {
                 // Release the database before reporting, so a retry can open it.
                 let _ = store.close().await;

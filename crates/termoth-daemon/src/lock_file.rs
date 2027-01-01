@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::DaemonError;
 
@@ -20,15 +20,34 @@ impl Drop for LockFile {
 
 impl LockFile {
     /// Locks `path`, creating it owner-only if absent. Returns `None` while another holder has
-    /// it. The caller must have checked the parent directory.
-    pub(crate) fn try_acquire(path: &Path) -> Result<Option<Self>, DaemonError> {
+    /// it. `lock` names what the file protects in errors. The caller must have checked the parent
+    /// directory.
+    pub(crate) fn try_acquire(
+        lock: &'static str,
+        path: &Path,
+    ) -> Result<Option<Self>, DaemonError> {
+        Self::open_and_lock(path).map_err(|failure| match failure {
+            Failure::Unsafe(reason) => DaemonError::UnsafeLockFile {
+                lock,
+                path: path.to_path_buf(),
+                reason,
+            },
+            Failure::Io(source) => DaemonError::LockFailed {
+                lock,
+                path: path.to_path_buf(),
+                source,
+            },
+        })
+    }
+
+    fn open_and_lock(path: &Path) -> Result<Option<Self>, Failure> {
         match fs::symlink_metadata(path) {
             Ok(meta) if !meta.file_type().is_file() => {
-                return Err(unsafe_lock(path, "lock path is not a regular file"));
+                return Err(Failure::Unsafe("lock path is not a regular file"));
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(DaemonError::Io(err)),
+            Err(err) => return Err(err.into()),
         }
 
         let mut options = OpenOptions::new();
@@ -51,12 +70,12 @@ impl LockFile {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options.open(path)?;
-        verify_opened(path, &file)?;
+        verify_opened(&file)?;
 
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(err)) => return Err(DaemonError::Io(err)),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
         }
         let lock = Self(file);
         verify_still_named(path, &lock.0)?;
@@ -64,59 +83,98 @@ impl LockFile {
     }
 }
 
-fn unsafe_lock(path: &Path, reason: &'static str) -> DaemonError {
-    DaemonError::UnsafeLockFile {
-        path: PathBuf::from(path),
-        reason,
+/// Why a lock file could not be used, before the caller's context is attached.
+enum Failure {
+    Unsafe(&'static str),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
     }
 }
 
 #[cfg(unix)]
-fn verify_opened(path: &Path, file: &File) -> Result<(), DaemonError> {
-    use std::os::unix::fs::MetadataExt as _;
+fn verify_opened(file: &File) -> Result<(), Failure> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(unsafe_lock(path, "lock path is not a regular file"));
+        return Err(Failure::Unsafe("lock path is not a regular file"));
     }
     if meta.uid() != crate::sys::effective_uid() {
-        return Err(unsafe_lock(path, "lock file is owned by another user"));
+        return Err(Failure::Unsafe("lock file is owned by another user"));
     }
     if meta.nlink() != 1 {
-        return Err(unsafe_lock(
-            path,
-            "lock file has unexpected hard-link count",
-        ));
+        return Err(Failure::Unsafe("lock file has unexpected hard-link count"));
     }
     if meta.mode() & 0o077 != 0 {
-        return Err(unsafe_lock(path, "lock file grants group or other access"));
+        // Through the descriptor, so the change cannot be redirected to another file.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if file.metadata()?.mode() & 0o077 != 0 {
+            return Err(Failure::Unsafe("lock file grants group or other access"));
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn verify_opened(path: &Path, file: &File) -> Result<(), DaemonError> {
+fn verify_opened(file: &File) -> Result<(), Failure> {
     let meta = file.metadata()?;
     // A reparse point opened as itself reports neither a file nor a directory.
     if !meta.is_file() {
-        return Err(unsafe_lock(path, "lock path is not a regular file"));
+        return Err(Failure::Unsafe("lock path is not a regular file"));
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn verify_still_named(path: &Path, file: &File) -> Result<(), DaemonError> {
+fn verify_still_named(path: &Path, file: &File) -> Result<(), Failure> {
     use std::os::unix::fs::MetadataExt as _;
 
     let locked = file.metadata()?;
     let named = fs::symlink_metadata(path)?;
     if (named.dev(), named.ino()) != (locked.dev(), locked.ino()) {
-        return Err(unsafe_lock(path, "lock path changed while it was locked"));
+        return Err(Failure::Unsafe("lock path changed while it was locked"));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn verify_still_named(_path: &Path, _file: &File) -> Result<(), DaemonError> {
+fn verify_still_named(_path: &Path, _file: &File) -> Result<(), Failure> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::error::Error;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn loose_lock_file_is_tightened_but_never_through_a_hard_link() -> Result<(), Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!("termoth-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let loose = dir.join("loose.lock");
+        let target = dir.join("target");
+        let linked = dir.join("linked.lock");
+        for file in [&loose, &target] {
+            fs::write(file, b"")?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        fs::hard_link(&target, &linked)?;
+        let mode = |file: &Path| fs::metadata(file).map(|meta| meta.permissions().mode() & 0o777);
+
+        let held = LockFile::try_acquire("database", &loose)?;
+        let refused = LockFile::try_acquire("database", &linked);
+
+        assert!(held.is_some());
+        assert_eq!(mode(&loose)?, 0o600);
+        assert!(matches!(refused, Err(DaemonError::UnsafeLockFile { .. })));
+        assert_eq!(mode(&target)?, 0o644);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

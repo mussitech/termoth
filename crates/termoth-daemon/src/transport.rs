@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::DaemonError;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use crate::lock_file::LockFile;
 
 /// Bounded per-connection channel capacity for control & event lanes.
@@ -308,12 +308,13 @@ fn normalize_windows_pipe_name(raw: &str) -> String {
 /// Exclusive ownership of an endpoint before anything listens on it, so a daemon can prepare its
 /// state while clients still see no listener.
 ///
-/// Ownership is a lock file: `<socket>.lock` on Unix, and one per pipe name under the user's local
-/// state directory on Windows. A live listener that holds no lock is detected by connecting to it.
+/// On Unix ownership is the lock file `<socket>.lock`. Windows needs no file: a live listener is
+/// detected by connecting to it, and of two daemons starting together the database lock, or the
+/// exclusive first pipe instance when their databases differ, lets only one listen.
 #[derive(Debug)]
 pub(crate) struct EndpointClaim {
     endpoint: IpcEndpoint,
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     lock: LockFile,
 }
 
@@ -329,15 +330,8 @@ impl EndpointClaim {
         #[cfg(windows)]
         {
             validate_windows_pipe_name(&endpoint.pipe_name)?;
-            let lock_path = termoth_store::default_db_path()?
-                .with_file_name("run")
-                .join(format!("pipe-{}.lock", endpoint.pipe_name));
-            termoth_store::prepare_database_dir(&lock_path)?;
-            let Some(lock) = LockFile::try_acquire(&lock_path)? else {
-                return Err(DaemonError::AlreadyRunning(endpoint.to_string()));
-            };
             probe_live_pipe(&endpoint)?;
-            Ok(Self { endpoint, lock })
+            Ok(Self { endpoint })
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -390,7 +384,7 @@ impl EndpointClaim {
         {
             use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
 
-            let Self { endpoint, lock } = self;
+            let Self { endpoint } = self;
             let sd = crate::sys::win::current_user_owner_only_sd()?;
             let name = endpoint.to_local_socket_name()?;
             // `interprocess`'s `PipeListenerOptions::new()` sets `accept_remote: false`
@@ -411,11 +405,7 @@ impl EndpointClaim {
                         }
                     }
                 })?;
-            Ok(BoundListener {
-                listener,
-                endpoint,
-                _endpoint_lock: lock,
-            })
+            Ok(BoundListener { listener, endpoint })
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -428,7 +418,7 @@ impl EndpointClaim {
     }
 }
 
-/// Detects a server that holds no lock without creating a pipe instance of our own.
+/// Detects a live server without creating a pipe instance of our own.
 #[cfg(windows)]
 fn probe_live_pipe(endpoint: &IpcEndpoint) -> Result<(), DaemonError> {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -457,7 +447,7 @@ pub(crate) struct BoundListener {
     #[cfg(unix)]
     socket_identity: Option<unix_fs::SocketIdentity>,
     // Declared after `listener` so ownership is released only once the listener is closed.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     _endpoint_lock: LockFile,
 }
 
@@ -1042,7 +1032,7 @@ mod unix_fs {
     fn lock_socket_path(path: &Path) -> Result<LockFile, DaemonError> {
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        LockFile::try_acquire(&PathBuf::from(lock_path))?
+        LockFile::try_acquire("endpoint", &PathBuf::from(lock_path))?
             .ok_or_else(|| DaemonError::AlreadyRunning(path.display().to_string()))
     }
 
