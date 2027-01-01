@@ -13,6 +13,7 @@ impl WorkspaceView {
             history_mib: self.daemon_settings.history(),
             approval_wait_secs: self.daemon_settings.approval_wait(),
             daemon_takes: self.daemon.daemon_takes_settings(),
+            unsaved: self.daemon_unsaved,
             focus: self.terminal_font.focus,
         }
     }
@@ -29,16 +30,17 @@ impl WorkspaceView {
         command: DaemonSettingsCommand,
         cx: &mut Context<Self>,
     ) {
-        let unchanged = match command {
-            DaemonSettingsCommand::History(mib) => self.daemon_settings.history() == mib,
-            DaemonSettingsCommand::ApprovalWait(secs) => {
-                self.daemon_settings.approval_wait() == secs
-            }
-        };
-        if unchanged || !self.daemon.choose_daemon_setting(command) {
-            return;
+        // The file is the truth: this window's copy may be behind it.
+        let held = self
+            .daemon
+            .saved_daemon_settings()
+            .is_some_and(|saved| saved.holds(command));
+        let saved = held || self.daemon.choose_daemon_setting(command);
+        self.daemon_unsaved.set(command, !saved);
+        if saved {
+            self.daemon_settings.apply(command);
         }
-        self.daemon_settings.apply(command);
+        self.read_daemon_settings();
         cx.notify();
     }
 

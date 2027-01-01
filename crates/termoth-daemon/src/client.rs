@@ -533,7 +533,8 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
     }
 
-    /// Replaces the daemon's settings. `false` from a daemon too old to take them.
+    /// Sets the values given; the daemon keeps the absent ones. `false` from a daemon too old to
+    /// take them.
     pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
         if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
             return Ok(false);

@@ -1,11 +1,12 @@
 //! Keeps the daemon on the saved settings, over every connection.
 
-use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
+use std::sync::Mutex as StdMutex;
 
 use termoth_daemon::DaemonClient;
 use termoth_protocol::DaemonSettings;
 
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
+use crate::state_persist::lock;
 
 #[derive(Debug, Default)]
 pub(crate) struct SettingsLink {
@@ -17,10 +18,6 @@ pub(crate) struct SettingsLink {
     takes: StdMutex<Option<bool>>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
-}
-
-fn lock<T>(value: &StdMutex<T>) -> MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SettingsLink {

@@ -5,9 +5,25 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::UiCallback;
 use crate::chrome::segmented::segmented_choices;
-use crate::chrome::settings_sheet::settings_row;
+use crate::chrome::settings_sheet::settings_row_with_problem;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
+
+/// The rows whose last choice could not be saved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DaemonUnsaved {
+    history: bool,
+    approval_wait: bool,
+}
+
+impl DaemonUnsaved {
+    pub fn set(&mut self, command: DaemonSettingsCommand, unsaved: bool) {
+        match command {
+            DaemonSettingsCommand::History(_) => self.history = unsaved,
+            DaemonSettingsCommand::ApprovalWait(_) => self.approval_wait = unsaved,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DaemonRowsModel {
@@ -15,10 +31,12 @@ pub struct DaemonRowsModel {
     pub approval_wait_secs: u16,
     /// `None` while no daemon has said.
     pub daemon_takes: Option<bool>,
+    pub unsaved: DaemonUnsaved,
     pub focus: Option<TerminalControl>,
 }
 
 const OLD_DAEMON: &str = "Needs a restart of the daemon, which closes every terminal.";
+const UNSAVED: &str = "Could not save the choice.";
 
 fn history_lines(mib: u16) -> &'static str {
     // Measured with libghostty-vt at 80 columns.
@@ -50,7 +68,7 @@ fn choice_row(
     model: &DaemonRowsModel,
     (title, id): (&'static str, &'static str),
     note: SharedString,
-    control: TerminalControl,
+    (control, unsaved): (TerminalControl, bool),
     choices: impl IntoIterator<Item = Choice>,
     on_command: &UiCallback<DaemonSettingsCommand>,
 ) -> Div {
@@ -64,7 +82,12 @@ fn choice_row(
         .w_full()
         .flex()
         .flex_col()
-        .child(settings_row(theme, title, Some((note, color))))
+        .child(settings_row_with_problem(
+            theme,
+            title,
+            Some((note, color)),
+            unsaved.then(|| UNSAVED.into()),
+        ))
         .child(div().flex().px(px(12.0)).pb(px(10.0)).child(track))
 }
 
@@ -84,7 +107,7 @@ pub(crate) fn daemon_rows(
             history_lines(mib)
         )
         .into(),
-        TerminalControl::History,
+        (TerminalControl::History, model.unsaved.history),
         HISTORY_SIZES.map(|size| {
             (
                 format!("{size} MB").into(),
@@ -99,7 +122,7 @@ pub(crate) fn daemon_rows(
         model,
         ("Approvals wait for an answer", "settings-approval-wait"),
         WAIT_NOTE.into(),
-        TerminalControl::ApprovalWait,
+        (TerminalControl::ApprovalWait, model.unsaved.approval_wait),
         APPROVAL_WAITS.map(|secs| {
             (
                 wait_label(secs),

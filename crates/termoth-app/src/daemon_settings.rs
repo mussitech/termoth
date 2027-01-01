@@ -42,6 +42,14 @@ impl DaemonSettingsChoice {
         self.approval_wait_secs.unwrap_or(DEFAULT_APPROVAL_WAIT)
     }
 
+    /// Whether exactly this value was already chosen.
+    #[must_use]
+    pub fn holds(&self, command: DaemonSettingsCommand) -> bool {
+        let mut with = *self;
+        with.apply(command);
+        with == *self
+    }
+
     pub fn apply(&mut self, command: DaemonSettingsCommand) {
         match command {
             DaemonSettingsCommand::History(mib) => self.history_mib = Some(mib),

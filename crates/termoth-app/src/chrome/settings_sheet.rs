@@ -16,7 +16,7 @@ use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::new_terminal_rows::{NewTerminalsModel, new_terminal_rows};
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::scroll_hint::scroll_fade;
-use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::segmented::{segment, segmented_choices, segmented_track};
 use crate::chrome::terminal_font_rows::{FontCommand, TerminalFontModel, terminal_font_rows};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
@@ -458,7 +458,7 @@ pub(crate) fn settings_row(
 }
 
 /// A `problem` is drawn over the note, which keeps its room so that nothing below moves.
-fn settings_row_with_problem(
+pub(crate) fn settings_row_with_problem(
     theme: &TermothTheme,
     title: impl Into<SharedString>,
     note: Option<(SharedString, Hsla)>,
@@ -673,22 +673,12 @@ fn render_general_tab(
         on_toggle_updates(window, cx);
     });
 
-    let age_track = ForgetAge::ALL.into_iter().enumerate().fold(
-        segmented_track(theme, false),
-        |track, (index, age)| {
-            let on_select = Rc::clone(&actions.on_select_forget_age);
-            let id = SharedString::from(format!("settings-forget-age-{index}"));
-            track.child(
-                segment(theme, id, age.label(), age == model.forget_age)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_select(age, window, cx);
-                    }),
-            )
-        },
+    let age_track = segmented_choices(
+        theme,
+        false,
+        "settings-forget-age",
+        ForgetAge::ALL.map(|age| (age.label().into(), age == model.forget_age, age)),
+        &actions.on_select_forget_age,
     );
     let settings = settings_section(
         theme,

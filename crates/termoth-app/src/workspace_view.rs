@@ -81,6 +81,7 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
+use crate::chrome::daemon_rows::DaemonUnsaved;
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -644,6 +645,7 @@ pub struct WorkspaceView {
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
     daemon_settings: DaemonSettingsChoice,
+    daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -979,6 +981,7 @@ impl WorkspaceView {
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
             daemon_settings,
+            daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
