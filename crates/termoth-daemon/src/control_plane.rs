@@ -542,6 +542,7 @@ impl Drop for ClientRegistrationGuard {
 struct SubmitDropGuard {
     control_plane: Arc<ControlPlane>,
     approval_id: ApprovalId,
+    pane_id: Option<PaneId>,
     payload_sha256: [u8; 32],
     armed: bool,
 }
@@ -596,7 +597,8 @@ impl Drop for SubmitDropGuard {
                     let digest = self.payload_sha256;
                     let now_ms = now_unix_u64();
                     let control_plane = Arc::clone(&self.control_plane);
-                    let id = self.approval_id;
+                    // Pane ids start at 1: zero stands for a request without a pane.
+                    let pane_id = self.pane_id.unwrap_or(PaneId(0));
                     handle.spawn(async move {
                         let _permit = permit;
                         let resolved = store
@@ -609,12 +611,17 @@ impl Drop for SubmitDropGuard {
                             .await;
                         // The request is already rolled back: nothing retries this write.
                         match resolved {
-                            // An approval event was recorded: tell the clients.
-                            Ok(true) => control_plane.broadcast(DaemonMessage::ApprovalResolved {
-                                approval_id: id,
-                                applied: false,
-                                reason: None,
-                            }),
+                            // An approval event was recorded: tell the clients to read the
+                            // history again. Not as a resolution, which a client would report
+                            // to a person who was never asked.
+                            Ok(true) => control_plane.broadcast(DaemonMessage::HookEventNotice(
+                                HookEventNotice {
+                                    pane_id,
+                                    hook_name: String::new(),
+                                    detail: String::new(),
+                                    timestamp_ms: now_ms,
+                                },
+                            )),
                             Ok(false) => {}
                             Err(_) => store.forget_wait(approval_id.0),
                         }
@@ -1188,6 +1195,7 @@ impl ControlPlane {
         let mut drop_guard = SubmitDropGuard {
             control_plane: Arc::clone(self),
             approval_id,
+            pane_id: request.pane_id,
             payload_sha256,
             armed: true,
         };
@@ -2747,10 +2755,12 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
+    use std::task::{Context, Waker};
+
     use termoth_adapters::PackAsk;
 
     use super::*;
-    use crate::StoreConfig;
+    use crate::{StoreConfig, read_framed};
 
     #[test]
     fn a_hook_history_cut_by_size_says_so() {
@@ -2855,6 +2865,64 @@ mod tests {
         assert_eq!(stalled_reads.load(Ordering::SeqCst), 1);
 
         drop(release);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submission_dropped_while_it_is_stored_sends_the_history_notice()
+    -> Result<(), Box<dyn Error>> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let store = StoreHandle::open(&StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(store, redactor, None, Vec::new())?);
+        let (_disconnect, disconnect_rx) = watch::channel(false);
+
+        // One poll stops at the store write. Repeated in case the write had already finished.
+        loop {
+            let request = SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "codex".to_owned(),
+                hook_event: "PreToolUse".to_owned(),
+                summary: "Inspect status".to_owned(),
+                redacted_command: "git status".to_owned(),
+                payload_sha256: [7; 32],
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "routine check".to_owned(),
+                timeout_ms: 30_000,
+            };
+            let permit = control_plane.try_acquire_pending_slot()?;
+            let mut submit = Box::pin(control_plane.submit_approval(
+                request,
+                disconnect_rx.clone(),
+                permit,
+                None,
+            ));
+            let _ = submit
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let storing = !control_plane.lock_broker().persisting.is_empty();
+            drop(submit);
+            if storing {
+                break;
+            }
+            // Refills the task budget, without which a poll can stop before the write.
+            tokio::task::yield_now().await;
+        }
+
+        let (outbound, receiver) = ClientOutbound::channel();
+        let _registration = control_plane.register_client(1, outbound);
+        let (writer, mut reader) = tokio::io::duplex(4096);
+        tokio::spawn(receiver.run_writer(writer));
+        let notice = tokio::time::timeout(LIMIT, async {
+            while let Some((_, frame)) = read_framed::<_, DaemonMessage>(&mut reader).await? {
+                if let DaemonMessage::HookEventNotice(notice) = frame.payload {
+                    return Ok(Some(notice));
+                }
+            }
+            Ok::<_, DaemonError>(None)
+        })
+        .await??;
+        assert_eq!(notice.map(|notice| notice.pane_id), Some(PaneId(0)));
         Ok(())
     }
 

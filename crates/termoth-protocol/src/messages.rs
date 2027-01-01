@@ -302,6 +302,9 @@ impl fmt::Debug for ApprovalRequest {
 
 /// External or shell-integration hook event emitted into a pane timeline.
 ///
+/// One with an empty `hook_name` and `detail` only says that the hook history changed; its
+/// `pane_id` is zero when no pane is involved.
+///
 /// Free-text fields (`hook_name`, `detail`) are redacted in [`fmt::Debug`] output (printing
 /// byte lengths only) so structured logs never leak hook payloads.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -171,13 +171,14 @@ const FILTER_KEYS: [&str; 6] = [
 const MAX_BRACE_GLOB_BYTES: usize = 256;
 const MAX_BRACE_ALTERNATIVES: usize = 32;
 /// Last words of a key that holds prose, which is never shown as an option or rated as a path.
-const PROSE_WORDS: [&str; 9] = [
+const PROSE_WORDS: [&str; 10] = [
     "message",
     "body",
     "text",
     "comment",
     "description",
     "content",
+    "contents",
     "prompt",
     "title",
     "summary",
@@ -568,6 +569,8 @@ struct Omissions {
     dirs: Vec<(String, String)>,
     /// Raw names of fields whose values are not displayed.
     hidden: Vec<String>,
+    /// Names of `hidden` fields with a blank value, which the notice lists last.
+    blank: Vec<String>,
     /// Set when a hidden field could change what runs.
     risky: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
@@ -596,6 +599,8 @@ struct ExtractedPayload {
     json_event_name: Option<String>,
     tool_name: Option<String>,
     command: Option<ExtractedCommand>,
+    /// `command` is the text or list input of a tool that is not a shell, so it may not be one.
+    command_unconfirmed: bool,
     /// The command without separately supplied arguments.
     bare_command: Option<ExtractedCommand>,
     target_path: Option<String>,
@@ -840,6 +845,28 @@ pub fn prepare_hook_action(
     redactor: &Redactor,
     classifier: &RiskClassifier,
 ) -> Result<PreparedHook, HookPayloadError> {
+    prepare_with_detail(
+        raw_stdin,
+        agent,
+        event_override,
+        pane_id,
+        timeout_ms,
+        redactor,
+        classifier,
+    )
+    .map(|(prepared, _)| prepared)
+}
+
+/// [`prepare_hook_action`] with the tool name and what the summary holds.
+pub(crate) fn prepare_with_detail(
+    raw_stdin: &[u8],
+    agent: HookAgent,
+    event_override: Option<&HookEventKind>,
+    pane_id: Option<PaneId>,
+    timeout_ms: u64,
+    redactor: &Redactor,
+    classifier: &RiskClassifier,
+) -> Result<(PreparedHook, HookDetail), HookPayloadError> {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         return Err(HookPayloadError::StdinTooLarge {
             max_bytes: MAX_HOOK_STDIN_BYTES,
@@ -901,13 +928,18 @@ pub fn prepare_hook_action(
         .command
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
-    let (summary, summary_dropped) = build_summary(
+    let (summary, kind, summary_dropped) = build_summary(
         agent,
         &event,
         &extracted,
         redacted_cmd_display.as_deref(),
         redactor,
     );
+    let tool = extracted
+        .tool_name
+        .as_deref()
+        .map(|tool| redact_sanitize_and_bound_line(tool, redactor, MAX_PROTOCOL_TAG_BYTES));
+    let detail = HookDetail { kind, tool };
     // The summary never carries Termoth's own target prefix.
     let mut summary = escape_target_imitation(summary, redactor);
     let (mut redacted_command, command_dropped) =
@@ -939,11 +971,12 @@ pub fn prepare_hook_action(
                 timestamp_ms: current_unix_timestamp_ms(),
             }
         });
-        return Ok(PreparedHook::Informational {
+        let prepared = PreparedHook::Informational {
             agent,
             event,
             notice,
-        });
+        };
+        return Ok((prepared, detail));
     }
 
     let mut omissions = std::mem::take(&mut extracted.omissions);
@@ -1081,11 +1114,12 @@ pub fn prepare_hook_action(
         timeout_ms: clamped_timeout_ms,
     };
 
-    Ok(PreparedHook::Approval {
+    let prepared = PreparedHook::Approval {
         agent,
         event,
         request,
-    })
+    };
+    Ok((prepared, detail))
 }
 
 fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
@@ -1143,6 +1177,10 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         );
     }
 
+    let command_unconfirmed = !command_from_root
+        && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
+        && !tool_name.as_deref().is_some_and(is_shell_tool);
+
     // With neither command nor path, the display is the whole serialized input.
     let input_shown_whole = command.is_none() && target_path.is_none() && fallback_input.is_some();
     let bare_command = command.clone();
@@ -1186,12 +1224,21 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
         json_event_name,
         tool_name,
         command,
+        command_unconfirmed,
         bare_command,
         target_path,
         explicit_summary,
         fallback_input,
         omissions,
     }
+}
+
+/// Whether a tool runs commands: the first group of [`KNOWN_TOOLS`], without the patch tool.
+fn is_shell_tool(name: &str) -> bool {
+    name != "apply_patch"
+        && KNOWN_TOOLS
+            .first()
+            .is_some_and(|shells| shells.names.contains(&name))
 }
 
 fn is_blank(value: &Value) -> bool {
@@ -1556,10 +1603,13 @@ fn note_omissions(
         if displayed || is_blank(value) && !empties {
             continue;
         }
-        // Outside the bulk keys a blank value is only said, so that it never moves the level.
-        if is_blank(value) && !BULK_KEYS.contains(&key) {
-            omissions.hidden.push(key.to_owned());
-            continue;
+        if is_blank(value) {
+            omissions.blank.push(key.to_owned());
+            // Outside the bulk keys a blank value is only said, so that it never moves the level.
+            if !BULK_KEYS.contains(&key) {
+                omissions.hidden.push(key.to_owned());
+                continue;
+            }
         }
         let effect = field_effect(call, has_command, key, value);
         // What is announced instead of shown is still rated.
@@ -2260,28 +2310,49 @@ fn strips_printable_text(text: &str) -> bool {
     !printable(&stripped).eq(printable(&uncoloured))
 }
 
-/// The one-line summary and, when it had to be dropped, the part left out of it.
+/// The one-line summary, what its text is and, when it had to be dropped, the part left out of it.
 fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
-) -> (String, Option<&'static str>) {
-    let (head, subject) = match (
+) -> (String, HookDetailKind, Option<&'static str>) {
+    let command_kind = if extracted.command_unconfirmed {
+        HookDetailKind::Unknown
+    } else {
+        HookDetailKind::Command
+    };
+    let (head, subject, kind) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
         redacted_cmd_display,
         extracted.target_path.as_deref(),
     ) {
-        (Some(tool), Some(desc), _, _) => (Some(format!("{tool}:")), desc),
-        (Some(tool), None, None, Some(path)) => (Some(tool.to_owned()), path),
-        (Some(tool), None, Some(cmd), _) => (Some(format!("{tool}:")), cmd),
-        (None, Some(desc), _, _) => (None, desc),
-        (None, None, Some(cmd), _) => (None, cmd),
-        (None, None, None, Some(path)) => (Some(event.as_str().to_owned()), path),
-        (Some(tool), None, None, None) => (Some(event.as_str().to_owned()), tool),
-        (None, None, None, None) => (Some(agent.as_str().to_owned()), event.as_str()),
+        (Some(tool), Some(desc), _, _) => {
+            (Some(format!("{tool}:")), desc, HookDetailKind::Description)
+        }
+        (Some(tool), None, None, Some(path)) => {
+            (Some(tool.to_owned()), path, HookDetailKind::Unknown)
+        }
+        (Some(tool), None, Some(cmd), _) => (Some(format!("{tool}:")), cmd, command_kind),
+        (None, Some(desc), _, _) => (None, desc, HookDetailKind::Description),
+        (None, None, Some(cmd), _) => (None, cmd, command_kind),
+        (None, None, None, Some(path)) => (
+            Some(event.as_str().to_owned()),
+            path,
+            HookDetailKind::Unknown,
+        ),
+        (Some(tool), None, None, None) => (
+            Some(event.as_str().to_owned()),
+            tool,
+            HookDetailKind::Unknown,
+        ),
+        (None, None, None, None) => (
+            Some(agent.as_str().to_owned()),
+            event.as_str(),
+            HookDetailKind::Unknown,
+        ),
     };
     let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
     let mut subject = line(subject);
@@ -2289,30 +2360,15 @@ fn build_summary(
         subject = quote_before_options(subject, extracted);
     }
     let Some(head) = head.map(|head| line(&head)) else {
-        return (subject, None);
+        return (subject, kind, None);
     };
     if subject.is_empty() {
-        (head, None)
+        (head, kind, None)
     } else if joins_cleanly(redactor, &[&head, &subject], " ") {
-        (format!("{head} {subject}"), None)
+        (format!("{head} {subject}"), kind, None)
     } else {
-        (subject, Some("tool name"))
+        (subject, kind, Some("tool name"))
     }
-}
-
-/// Says what the summary of [`build_raw_summary`] holds, and names the tool.
-pub(crate) fn hook_detail(raw_stdin: &[u8], redactor: &Redactor) -> Option<HookDetail> {
-    let root: Value = serde_json::from_slice(raw_stdin).ok()?;
-    let extracted = extract_fields(root.as_object()?);
-    let kind = match (&extracted.explicit_summary, &extracted.command) {
-        (Some(_), _) => HookDetailKind::Description,
-        (None, Some(_)) => HookDetailKind::Command,
-        (None, None) => HookDetailKind::Unknown,
-    };
-    let tool = extracted
-        .tool_name
-        .map(|tool| redact_sanitize_and_bound_line(&tool, redactor, MAX_PROTOCOL_TAG_BYTES));
-    Some(HookDetail { kind, tool })
 }
 
 /// Quotes a redacted path with spaces when options follow it, so that they stay apart.
@@ -2449,9 +2505,11 @@ fn announcement(
             format!("[in: {dir}]")
         }
     }));
-    let mut names: Vec<String> = omissions
-        .hidden
-        .iter()
+    // Blank fields go last, so that a cut list keeps the names of fields with a value.
+    let mut ordered: Vec<&String> = omissions.hidden.iter().collect();
+    ordered.sort_by_key(|&name| omissions.blank.contains(name));
+    let mut names: Vec<String> = ordered
+        .into_iter()
         .take(MAX_ANNOUNCED_NAMES)
         .map(|name| label(name))
         .collect();

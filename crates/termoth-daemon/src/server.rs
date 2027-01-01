@@ -960,7 +960,7 @@ async fn dispatch_client_message(
                 .await
             {
                 Ok(history) => DispatchOutcome::Reply(DaemonMessage::HookHistoryList(history)),
-                Err(err) => DispatchOutcome::Reply(error_reply("hook_events_failed", &err)),
+                Err(err) => DispatchOutcome::Reply(error_reply("hooks_failed", &err)),
             }
         }
         ClientMessage::ListHookEvents { limit } => {

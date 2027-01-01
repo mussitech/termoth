@@ -176,8 +176,9 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     #[cfg(unix)]
     run_marked_command(&client, &mut events, pane_id).await?;
 
-    // Approvals through the real hook: a command, a file path, and an unknown tool whose input
-    // is kept as JSON. The first is denied with a reason, the others are approved.
+    // Approvals through the real hook: a described command, a file path, an unknown tool whose
+    // input is kept as JSON, and a bare command. The first is denied with a reason, the others
+    // are approved.
     let payloads = [
         json!({
             "hook_event_name": "PermissionRequest",
@@ -197,6 +198,11 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
             "hook_event_name": "PermissionRequest",
             "tool_name": MARKER,
             "tool_input": { MARKER: MARKER },
+        }),
+        json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": { "command": format!("echo {MARKER}") },
         }),
     ];
     for (index, payload) in payloads.into_iter().enumerate() {
@@ -280,6 +286,11 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     assert!(history.events.iter().any(|entry| {
         entry.tool.as_ref().is_some_and(|tool| tool.0 == MARKER) && entry.risk_level.is_some()
     }));
+    for kind in [HookDetailKind::Command, HookDetailKind::Description] {
+        assert!(history.events.iter().any(|entry| {
+            entry.tool.as_ref().is_some_and(|tool| tool.0 == "Bash") && entry.detail_kind == kind
+        }));
+    }
     let timeline = client.list_timeline(None, 100).await?;
     assert!(timeline.iter().any(|ev| ev.summary.contains(MARKER)));
 
