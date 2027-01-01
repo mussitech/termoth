@@ -139,6 +139,29 @@ impl BrokerInner {
         }
     }
 
+    /// Claims the expiry of an approval its requester no longer waits for. `None` when there is
+    /// nothing for this caller to save.
+    fn claim_expiry(&mut self, approval_id: ApprovalId) -> Option<[u8; 32]> {
+        if self.persisting.contains(&approval_id) {
+            return None;
+        }
+        if self.resolving.contains(&approval_id) {
+            // Another task is mid-SQLite-CAS resolution: mark `expired_while_resolving`
+            // and remove the waiter, so the resolving task either reports `applied: false`
+            // on `Ok(true)` or spawns bounded cleanup on `Err`/cancellation.
+            self.expired_while_resolving.insert(approval_id);
+            self.waiters.remove(&approval_id);
+            return None;
+        }
+        let entry = self.state.get(approval_id)?;
+        if !matches!(entry.state, ApprovalState::Pending) {
+            return None;
+        }
+        let digest = entry.payload_sha256;
+        self.resolving.insert(approval_id);
+        Some(digest)
+    }
+
     /// Releases the claim of a transition that was not saved, and says whether its expiry is
     /// still to be written. At shutdown the claim stays, so it cannot be decided any more.
     fn release_unsaved(&mut self, approval_id: ApprovalId) -> bool {
@@ -1428,20 +1451,6 @@ impl ControlPlane {
             }
         };
 
-        // The channel alone decides who won. Once it is closed a send fails, and the sender
-        // records the decision as not delivered; one sent before that is what the hook gets.
-        // Refusals are sent with their commit, so a committed one is never lost here.
-        let wait_outcome = match wait_outcome {
-            WaitOutcome::GivenUp(reason) => {
-                waiter_rx.close();
-                match waiter_rx.try_recv() {
-                    Ok(resolution) => WaitOutcome::Resolved(resolution),
-                    Err(_) => WaitOutcome::GivenUp(reason),
-                }
-            }
-            other => other,
-        };
-
         match wait_outcome {
             WaitOutcome::Resolved(resolution) => {
                 drop_guard.armed = false;
@@ -1452,13 +1461,12 @@ impl ControlPlane {
                 }
             }
             WaitOutcome::GivenUp(reason) => {
-                self.expire_pending_approval(approval_id, reason).await;
+                let resolution = self.give_up(approval_id, &mut waiter_rx, reason).await;
                 drop_guard.armed = false;
-                // Nothing was sent, so not even an approval committed in the meantime.
                 DaemonMessage::ApprovalSubmissionOutcome {
                     approval_id,
-                    outcome: ApprovalOutcome::TimedOut,
-                    reason: Some(reason.to_owned()),
+                    outcome: resolution.outcome,
+                    reason: resolution.reason,
                 }
             }
             WaitOutcome::ChannelClosed => {
@@ -1546,43 +1554,56 @@ impl ControlPlane {
         }
     }
 
-    /// Saves the expiry of an approval its requester no longer waits for. It answers nobody who
-    /// gave up: that answer is always `TimedOut`, whatever is committed here or elsewhere.
+    /// Gives up the wait and returns what the requester is answered. The channel closes under the
+    /// lock that claims the expiry, so each decision lands wholly before or after: one already
+    /// sent is the answer (a refusal is sent with its commit), and any later one is not sent and
+    /// is recorded as not delivered. An approval committed but not yet sent is not sent either.
+    async fn give_up(
+        self: &Arc<Self>,
+        approval_id: ApprovalId,
+        waiter_rx: &mut oneshot::Receiver<ApprovalResolution>,
+        reason: &str,
+    ) -> ApprovalResolution {
+        let claim = {
+            let mut inner = self.lock_broker();
+            waiter_rx.close();
+            if let Ok(sent) = waiter_rx.try_recv() {
+                return sent;
+            }
+            inner.claim_expiry(approval_id)
+        };
+        self.save_expiry(approval_id, reason, claim).await;
+        ApprovalResolution {
+            outcome: ApprovalOutcome::TimedOut,
+            reason: Some(reason.to_owned()),
+            resolved_at_ms: now_unix_u64(),
+        }
+    }
+
+    /// Expires an approval whose submission is gone.
     async fn expire_pending_approval(self: &Arc<Self>, approval_id: ApprovalId, reason: &str) {
+        let claim = self.lock_broker().claim_expiry(approval_id);
+        self.save_expiry(approval_id, reason, claim).await;
+    }
+
+    /// Saves the expiry claimed by [`BrokerInner::claim_expiry`].
+    async fn save_expiry(
+        self: &Arc<Self>,
+        approval_id: ApprovalId,
+        reason: &str,
+        claim: Option<[u8; 32]>,
+    ) {
+        // Nothing to save here. Only an approval still being saved gets recorded as undelivered.
+        let Some(payload_sha256) = claim else {
+            self.record_undelivered(approval_id);
+            return;
+        };
+
         let now_ms = now_unix_u64();
         let fallback_timeout = ApprovalResolution {
             outcome: ApprovalOutcome::TimedOut,
             reason: Some(reason.to_owned()),
             resolved_at_ms: now_ms,
-        };
-
-        let claim = {
-            let mut inner = self.lock_broker();
-            if inner.persisting.contains(&approval_id) {
-                None
-            } else if inner.resolving.contains(&approval_id) {
-                // Another task is mid-SQLite-CAS resolution: mark `expired_while_resolving`
-                // and remove the waiter, so the resolving task either reports `applied: false`
-                // on `Ok(true)` or spawns bounded cleanup on `Err`/cancellation.
-                inner.expired_while_resolving.insert(approval_id);
-                inner.waiters.remove(&approval_id);
-                None
-            } else {
-                match inner.state.get(approval_id) {
-                    Some(entry) if matches!(entry.state, ApprovalState::Pending) => {
-                        let digest = entry.payload_sha256;
-                        inner.resolving.insert(approval_id);
-                        Some(digest)
-                    }
-                    _ => None,
-                }
-            }
-        };
-
-        // Nothing to save here. Only an approval still being saved gets recorded as undelivered.
-        let Some(payload_sha256) = claim else {
-            self.record_undelivered(approval_id);
-            return;
         };
 
         let mut resolving_guard = ResolvingGuard {
@@ -2056,6 +2077,11 @@ impl ControlPlane {
         let now_ms = now_unix_u64();
         let claims: Vec<ClaimedTransition> = {
             let mut inner = self.lock_broker();
+            // Nothing claimed, so nothing to wait for: waiting for the store can take the whole
+            // limit on a locked database. A person's decision still being saved is claimed too.
+            if inner.resolving.is_empty() {
+                return;
+            }
             std::mem::take(&mut inner.to_save)
                 .into_iter()
                 .filter_map(|id| {
@@ -2068,11 +2094,6 @@ impl ControlPlane {
                 })
                 .collect()
         };
-        // Waiting for the store can take the whole limit on a locked database.
-        if claims.is_empty() {
-            return;
-        }
-
         let claimed: Vec<ApprovalId> = claims.iter().map(|claim| claim.approval_id).collect();
         // Giving up drops the commit. A claim it has not saved stays held.
         let _ = tokio::time::timeout(SHUTDOWN_SAVE_TIMEOUT, async {
@@ -3086,6 +3107,50 @@ mod tests {
         Ok(())
     }
 
+    fn status_request() -> SubmitApprovalRequest {
+        SubmitApprovalRequest {
+            pane_id: None,
+            agent_kind: "codex".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: "Inspect status".to_owned(),
+            redacted_command: "git status".to_owned(),
+            payload_sha256: [7; 32],
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: "routine check".to_owned(),
+            timeout_ms: 30_000,
+        }
+    }
+
+    /// A refusal committed after the requester's wait ended and before it gives up: a running
+    /// submission cannot be paused there, so this drives [`ControlPlane::give_up`] itself.
+    async fn refuse_then_give_up() -> Result<(ApprovalOutcome, bool), Box<dyn Error>> {
+        let store = StoreHandle::open(&StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(store, redactor, None, Vec::new())?);
+        let prepared = ApprovalBrokerState::prepare_submission(
+            &control_plane.redactor,
+            &control_plane.risk_classifier,
+            &status_request(),
+        );
+        let resolution = ApprovalResolution {
+            outcome: ApprovalOutcome::Denied,
+            reason: None,
+            resolved_at_ms: now_unix_u64(),
+        };
+        let (waiter, mut waiter_rx) = oneshot::channel();
+        let (approval_id, handoff) = {
+            let mut inner = control_plane.lock_broker();
+            let (approval_id, _) = inner.state.submit_prepared(prepared, now_unix_u64())?;
+            inner.waiters.insert(approval_id, waiter);
+            let handoff = inner.commit_decision(approval_id, &resolution);
+            (approval_id, handoff)
+        };
+        let answer = control_plane
+            .give_up(approval_id, &mut waiter_rx, "approval request timed out")
+            .await;
+        Ok((answer.outcome, matches!(handoff, Handoff::Settled(true))))
+    }
+
     /// Commits `decision` for a waiting requester, which then gives up before anything else
     /// happens. Returns what the requester is answered and whether the decision reached it.
     async fn give_up_after_commit(
@@ -3099,19 +3164,8 @@ mod tests {
         let permit = control_plane.try_acquire_pending_slot()?;
         let submitter = Arc::clone(&control_plane);
         let submit = tokio::spawn(async move {
-            let request = SubmitApprovalRequest {
-                pane_id: None,
-                agent_kind: "codex".to_owned(),
-                hook_event: "PreToolUse".to_owned(),
-                summary: "Inspect status".to_owned(),
-                redacted_command: "git status".to_owned(),
-                payload_sha256: [7; 32],
-                risk_level: ApprovalRiskLevel::Normal,
-                reason: "routine check".to_owned(),
-                timeout_ms: 30_000,
-            };
             submitter
-                .submit_approval(request, disconnect_rx, permit, None, None)
+                .submit_approval(status_request(), disconnect_rx, permit, None, None)
                 .await
         });
 
@@ -3154,6 +3208,10 @@ mod tests {
         );
         assert_eq!(
             give_up_after_commit(ApprovalOutcome::Denied).await?,
+            (ApprovalOutcome::Denied, true)
+        );
+        assert_eq!(
+            refuse_then_give_up().await?,
             (ApprovalOutcome::Denied, true)
         );
         Ok(())
