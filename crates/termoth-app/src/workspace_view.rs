@@ -1,5 +1,6 @@
 mod resume;
 mod update_flow;
+mod workspace_close;
 
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -572,6 +573,7 @@ pub struct WorkspaceView {
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
+    workspace_close: Option<workspace_close::CloseDialog>,
     /// Set while the peer list header says why a click did not go through.
     peer_notice: Option<PeerNotice>,
     /// No other resume is asked for while one is pending.
@@ -923,6 +925,7 @@ impl WorkspaceView {
             peer_list_area: PeerListArea::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
+            workspace_close: None,
             peer_notice: None,
             peer_resume: None,
             resumed_behind: None,
@@ -1252,6 +1255,7 @@ impl WorkspaceView {
             || self.daemon_restart_dialog.is_some()
             || self.peer_forget.dialog.is_some()
             || self.update.dialog_open()
+            || self.workspace_close.is_some()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1281,6 +1285,7 @@ impl WorkspaceView {
         self.palette.close();
         self.daemon_restart_dialog = None;
         self.peer_forget.dialog = None;
+        self.workspace_close = None;
         self.update.close_dialog();
         self.monitor_modal_open = false;
         self.inline_rename = None;
@@ -3126,7 +3131,11 @@ impl WorkspaceView {
         // A confirmation never carries over to another connection.
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
-        if self.daemon_restart_dialog.take().is_some() || forget.is_some() || app_restart.is_some()
+        let close = self.workspace_close.take();
+        if self.daemon_restart_dialog.take().is_some()
+            || forget.is_some()
+            || app_restart.is_some()
+            || close.is_some()
         {
             self.sync_focus(window, cx);
         }
@@ -3785,6 +3794,7 @@ impl WorkspaceView {
                     || self.daemon_restart_dialog.is_some()
                     || self.peer_forget.dialog.is_some()
                     || self.update.dialog_open()
+                    || self.workspace_close.is_some()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -5405,6 +5415,18 @@ impl WorkspaceView {
         if has_panes && self.refuse_while_disconnected(cx) {
             return;
         }
+        if !self.ask_to_close_workspace(project_id, window, cx) {
+            self.close_workspace(project_id, window, cx);
+        }
+    }
+
+    /// Ends everything in the workspace; whoever calls has asked where asking was due.
+    fn close_workspace(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_or_commit_rename_before_close(Some(project_id), None, None, window, cx);
         if self.hovered_sidebar_project == Some(project_id) {
             self.hovered_sidebar_project = None;
@@ -6054,6 +6076,7 @@ impl WorkspaceView {
         }
 
         if self.handle_app_restart_key(key, event.is_held, window, cx)
+            || self.handle_workspace_close_key(key, event.is_held, window, cx)
             || self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx)
         {
             cx.stop_propagation();
@@ -7366,7 +7389,8 @@ impl WorkspaceView {
             peer_list_area: self.peer_list_area.clone(),
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
-                || self.update.dialog_open(),
+                || self.update.dialog_open()
+                || self.workspace_close.is_some(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
@@ -7597,7 +7621,8 @@ impl WorkspaceView {
             resumed_behind: self.resumed_behind.is_some(),
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
-                || self.update.dialog_open(),
+                || self.update.dialog_open()
+                || self.workspace_close.is_some(),
             error_notice: self.notices.text().map(SharedString::from),
         }
     }
@@ -9884,6 +9909,7 @@ impl Render for WorkspaceView {
         }
 
         root = root.children(self.render_app_restart(&theme, view.clone()));
+        root = root.children(self.render_workspace_close(&theme, view.clone()));
 
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {

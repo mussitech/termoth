@@ -274,6 +274,17 @@ impl ResumeState {
             .any(|pending| pending.project == project && !pending.tab.opened.is_empty())
     }
 
+    /// The terminals of a workspace's waiting tabs, each with whether this window opened it, so
+    /// that nothing ran in it.
+    pub(super) fn shells_of(&self, project: ProjectId) -> Vec<(PaneId, bool)> {
+        self.waiting()
+            .filter(|pending| pending.project == project)
+            .flat_map(|pending| pending.tab.opened.values())
+            .map(|&pane| PaneId(pane))
+            .map(|pane| (pane, self.shells.get(&pane).is_some_and(|shell| shell.ours)))
+            .collect()
+    }
+
     /// Drops the waiting tabs of a workspace the person closed. Returns their terminals, without
     /// any that has a tab in `tree`.
     pub(super) fn drop_workspace(

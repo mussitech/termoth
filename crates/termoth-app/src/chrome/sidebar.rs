@@ -284,6 +284,10 @@ const ROW_GAP: f32 = 3.0;
 const FULL_NEW_WORKSPACE_MIN_WIDTH: f32 = 244.0;
 /// Room under the list for its marker, kept while empty so the list never moves.
 const WAITING_STRIP_HEIGHT: f32 = 20.0;
+/// Side padding of the `WORKSPACES` header.
+const HEADER_SIDE_PAD: f32 = 15.0;
+/// The header button when it is only its `+`.
+const NEW_WS_BUTTON_WIDTH: f32 = 24.0;
 
 const HEADER_PAD_LEFT: f32 = 6.0;
 const HEADER_PAD_RIGHT: f32 = 3.0;
@@ -691,9 +695,18 @@ pub fn render_sidebar(
         .text_color(theme.colors.texto)
         .cursor_pointer()
         .hover(move |s| s.bg(header_hover_bg).text_color(header_hover_fg));
+    // The lone `+` sits in the column of the workspaces' `+` under it.
+    let header_pad_right = if compact_new_ws {
+        theme.geometry.spacing_sm
+            + px(SECTION_BORDER_WIDTH
+                + HEADER_PAD_RIGHT
+                + (ACTION_SIZE - NEW_WS_BUTTON_WIDTH) / 2.0)
+    } else {
+        px(HEADER_SIDE_PAD)
+    };
     let new_ws_button = if compact_new_ws {
         new_ws_button
-            .w(px(24.0))
+            .w(px(NEW_WS_BUTTON_WIDTH))
             .tooltip(text_tooltip(
                 theme,
                 vec![SharedString::from("New Workspace")],
@@ -705,7 +718,8 @@ pub fn render_sidebar(
     let header = div()
         .w_full()
         .flex_shrink_0()
-        .px(px(15.0))
+        .pl(px(HEADER_SIDE_PAD))
+        .pr(header_pad_right)
         .pt(theme.geometry.spacing_sm)
         .pb(px(6.0))
         .flex()
@@ -1021,6 +1035,15 @@ pub fn render_sidebar(
         //   pill floating over the end of the title. The name keeps that room at rest and gives
         //   it up, ending in an ellipsis, only while the pill is there.
         let mut hover_actions = None;
+        // On a narrow sidebar the count and both buttons leave no room for the name, so `×` stays
+        // in the menu.
+        let offers_close = waiting_chip_el.is_none()
+            || theme.geometry.sidebar_width >= px(FULL_NEW_WORKSPACE_MIN_WIDTH);
+        let pill_width = if offers_close {
+            HOVER_PILL_WIDTH
+        } else {
+            ACTION_SIZE
+        };
         // Without a count, `⋮` sits against `+`, reaching past the title into the gap.
         let pill_right = if waiting_chip_el.is_some() {
             0.0
@@ -1113,7 +1136,7 @@ pub fn render_sidebar(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(close_btn)
+                        .children(offers_close.then_some(close_btn))
                         .child(menu_btn),
                 );
             }
@@ -1131,7 +1154,7 @@ pub fn render_sidebar(
         };
 
         if hover_actions.is_some() {
-            title_block = title_block.pr(px(HOVER_PILL_WIDTH + pill_right + HOVER_ACTION_GAP));
+            title_block = title_block.pr(px(pill_width + pill_right + HOVER_ACTION_GAP));
         }
 
         let clicks_header_press = Rc::clone(&actions.clicks);
