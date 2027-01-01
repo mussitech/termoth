@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, DispatchPhase, Div, Font, FontWeight, Hsla,
@@ -528,6 +529,7 @@ impl PeerListArea {
 pub struct PeerCursorView {
     reveal: Rc<Cell<bool>>,
     out_of_view: Rc<Cell<bool>>,
+    scrolled_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl PeerCursorView {
@@ -540,6 +542,16 @@ impl PeerCursorView {
     #[must_use]
     pub fn is_out_of_view(&self) -> bool {
         self.out_of_view.get()
+    }
+
+    /// `true` from [`Self::reveal`] until the row is drawn: where it is, is not yet known.
+    pub(crate) fn reveal_is_pending(&self) -> bool {
+        self.reveal.get()
+    }
+
+    /// When a reveal last moved the list, once.
+    pub(crate) fn take_scrolled_at(&self) -> Option<Instant> {
+        self.scrolled_at.take()
     }
 
     /// Fills the selected row and notes where it lands in `scroll`.
@@ -556,6 +568,7 @@ impl PeerCursorView {
                     let offset = scroll.offset();
                     scroll.set_offset(point(offset.x, offset.y + px(delta)));
                     view.out_of_view.set(false);
+                    view.scrolled_at.set(Some(Instant::now()));
                     window.request_animation_frame();
                 } else {
                     view.out_of_view.set(delta != 0.0);
