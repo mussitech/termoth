@@ -31,8 +31,9 @@ use crate::control_plane_state::is_ask_resolvable;
 pub const MAX_COMPOSER_DRAFT_BYTES: usize = 4096;
 
 /// Available content width threshold (in logical pixels) at or above which Agent View renders its
-/// two-column layout (`268px` roster + `flex_1` stream); below this threshold the roster stacks
-/// above the stream with a bounded height so narrow `640×420` windows never clip or overflow.
+/// two-column layout (`268px` roster + `flex_1` stream); below this threshold Agent View renders
+/// inline approvals, the sessions/peers roster, and the activity timeline inside a single unified
+/// vertical scroll container so narrow `640×420` windows never clip or stack competing scroll boxes.
 pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
@@ -392,6 +393,10 @@ impl fmt::Debug for AgentViewActions {
     }
 }
 
+const fn plural_noun(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
+}
+
 const fn actor_label(actor: TimelineActor) -> &'static str {
     match actor {
         TimelineActor::User => "user",
@@ -613,8 +618,12 @@ fn render_context_bar(
                 .line_height(px(15.0))
                 .text_color(theme.colors.apagado)
                 .child(SharedString::from(format!(
-                    "{} sessions · {} mthop · {} asks",
-                    model.total_panes, model.total_peers, model.total_pending_asks
+                    "{} {} · {} mthop · {} {}",
+                    model.total_panes,
+                    plural_noun(model.total_panes, "session", "sessions"),
+                    model.total_peers,
+                    model.total_pending_asks,
+                    plural_noun(model.total_pending_asks, "ask", "asks"),
                 ))),
         );
     }
@@ -789,14 +798,11 @@ fn render_context_bar(
         )
 }
 
-fn render_roster_column(
+fn render_roster_sections(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    is_wide: bool,
-    stacked_max_h: f32,
-    scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
-) -> Div {
+) -> (Div, Div) {
     let (label_font, _, _) = ui_label_font(theme);
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
@@ -1240,6 +1246,16 @@ fn render_roster_column(
         }
     }
 
+    (sessions_section, peers_section)
+}
+
+fn render_wide_roster_column(
+    theme: &TermothTheme,
+    model: &AgentViewModel,
+    scroll_handle: &ScrollHandle,
+    actions: &AgentViewActions,
+) -> Div {
+    let (sessions_section, peers_section) = render_roster_sections(theme, model, actions);
     let scroll_list = div()
         .id("agent-view-roster-scroll")
         .size_full()
@@ -1253,29 +1269,16 @@ fn render_roster_column(
         .child(sessions_section)
         .child(peers_section);
 
-    if is_wide {
-        div()
-            .w(px(ROSTER_WIDE_WIDTH_PX))
-            .h_full()
-            .min_h(px(0.0))
-            .flex_shrink_0()
-            .bg(theme.colors.carvao)
-            .border_r_1()
-            .border_color(chrome_hairline(theme))
-            .overflow_hidden()
-            .child(scroll_list)
-    } else {
-        div()
-            .w_full()
-            .h(px(stacked_max_h))
-            .min_h(px(0.0))
-            .flex_shrink_0()
-            .bg(theme.colors.carvao)
-            .border_b_1()
-            .border_color(chrome_hairline(theme))
-            .overflow_hidden()
-            .child(scroll_list)
-    }
+    div()
+        .w(px(ROSTER_WIDE_WIDTH_PX))
+        .h_full()
+        .min_h(px(0.0))
+        .flex_shrink_0()
+        .bg(theme.colors.carvao)
+        .border_r_1()
+        .border_color(chrome_hairline(theme))
+        .overflow_hidden()
+        .child(scroll_list)
 }
 
 fn render_inline_approvals_strip(
@@ -1585,8 +1588,9 @@ fn render_timeline_section(
                         .line_height(px(14.0))
                         .text_color(theme.colors.apagado)
                         .child(SharedString::from(format!(
-                            "{} events",
-                            model.timeline.len()
+                            "{} {}",
+                            model.timeline.len(),
+                            plural_noun(model.timeline.len(), "event", "events")
                         ))),
                 ),
         );
@@ -2267,66 +2271,56 @@ pub fn render_agent_view(
     actions: &AgentViewActions,
 ) -> AnyElement {
     let content_w = f32::from(content_size.width);
-    let content_h = f32::from(content_size.height);
     let is_wide = !content_w.is_finite() || content_w >= AGENT_VIEW_WIDE_BREAKPOINT_PX;
-    let stacked_roster_h = if content_h.is_finite() {
-        ((content_h - 84.0) * 0.36).clamp(84.0, 168.0)
-    } else {
-        136.0
-    };
 
     let context_bar = render_context_bar(theme, model, content_w, actions);
-    let roster_col = render_roster_column(
-        theme,
-        model,
-        is_wide,
-        stacked_roster_h,
-        roster_scroll_handle,
-        actions,
-    );
-
-    let mut stream_inner = div()
-        .id("agent-view-stream-scroll")
-        .size_full()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .track_scroll(stream_scroll_handle)
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0));
-
-    if let Some(fb) = model.feedback.as_ref() {
-        stream_inner = stream_inner.child(
-            render_feedback_banner(
-                theme,
-                fb,
-                "agent-view",
-                Rc::clone(&actions.on_dismiss_feedback),
-            )
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .border_1(),
-        );
-    }
-
-    if let Some(approvals_strip) =
-        render_inline_approvals_strip(theme, &model.inline_approvals, content_w, actions)
-    {
-        stream_inner = stream_inner.child(approvals_strip);
-    }
-
-    stream_inner = stream_inner.child(render_timeline_section(theme, model, actions));
-
-    let stream_col = div()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .bg(theme.colors.noite)
-        .child(stream_inner);
+    let feedback_banner = model.feedback.as_ref().map(|fb| {
+        render_feedback_banner(
+            theme,
+            fb,
+            "agent-view",
+            Rc::clone(&actions.on_dismiss_feedback),
+        )
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+    });
+    let approvals_strip =
+        render_inline_approvals_strip(theme, &model.inline_approvals, content_w, actions);
+    let timeline_section = render_timeline_section(theme, model, actions);
 
     let body = if is_wide {
+        let roster_col = render_wide_roster_column(theme, model, roster_scroll_handle, actions);
+
+        let mut stream_inner = div()
+            .id("agent-view-stream-scroll")
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(stream_scroll_handle)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if let Some(banner) = feedback_banner {
+            stream_inner = stream_inner.child(banner);
+        }
+
+        if let Some(strip) = approvals_strip {
+            stream_inner = stream_inner.child(strip);
+        }
+
+        stream_inner = stream_inner.child(timeline_section);
+
+        let stream_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .bg(theme.colors.noite)
+            .child(stream_inner);
+
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -2338,16 +2332,71 @@ pub fn render_agent_view(
             .child(roster_col)
             .child(stream_col)
     } else {
+        let (sessions_section, peers_section) = render_roster_sections(theme, model, actions);
+
+        let mut stacked_scroll = div()
+            .id("agent-view-stream-scroll")
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(stream_scroll_handle)
+            .flex()
+            .flex_col();
+
+        if feedback_banner.is_some() || approvals_strip.is_some() {
+            let mut approvals_band = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_shrink_0()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .border_b_1()
+                .border_color(chrome_hairline(theme));
+            if let Some(banner) = feedback_banner {
+                approvals_band = approvals_band.child(banner);
+            }
+            if let Some(strip) = approvals_strip {
+                approvals_band = approvals_band.child(strip);
+            }
+            stacked_scroll = stacked_scroll.child(approvals_band);
+        }
+
+        let stacked_roster = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(10.0))
+            .bg(theme.colors.carvao)
+            .border_b_1()
+            .border_color(chrome_hairline(theme))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(sessions_section)
+            .child(peers_section);
+
+        let stacked_timeline = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .child(timeline_section);
+
+        stacked_scroll = stacked_scroll.child(stacked_roster).child(stacked_timeline);
+
         div()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .w_full()
-            .flex()
-            .flex_col()
             .overflow_hidden()
-            .child(roster_col)
-            .child(stream_col)
+            .bg(theme.colors.noite)
+            .child(stacked_scroll)
     };
 
     let composer = render_bottom_composer(theme, model, content_w, actions);

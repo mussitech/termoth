@@ -822,16 +822,17 @@ impl ControlPlaneState {
         }
     }
 
-    /// Opens the Pending Asks Hub and explicitly initializes selection to the first ask when no
-    /// valid ask is currently selected.
+    /// Opens the Pending Asks Hub.
+    ///
+    /// On a fresh open (`!was_open`), resets selection to the top highest-priority ask
+    /// (`pending_asks.first()`, clearing any stale deny-reason draft when selection changes) so a
+    /// newly arrived blocking `P0`/`P1` ask is immediately focused instead of a previously
+    /// hydrated lower-priority item. While already open, preserves the current selection and
+    /// never silently auto-promotes a disappeared ask.
     pub fn open_asks_hub(&mut self) {
+        let was_open = self.asks_hub.open;
         self.asks_hub.open = true;
-        let selected_still_present = self
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
-            .is_some_and(|id| self.pending_asks.iter().any(|ask| ask.ask_id == id));
-        if !selected_still_present {
+        if !was_open {
             let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
             if self.asks_hub.selected_ask_id != next_selection {
                 self.asks_hub.selected_ask_id = next_selection;
@@ -2148,6 +2149,48 @@ mod tests {
             state.asks_hub.selected_ask_id.as_deref(),
             Some("approval-103")
         );
+
+        // When a lower-priority P2 ask is hydrated while closed and a P0 blocking ask arrives
+        // before opening, fresh `open_asks_hub()` focuses P0 (`first()`) and clears any stale
+        // deny-reason draft, while calling `open_asks_hub()` while already open preserves the
+        // user's selection (and never promotes `None`).
+        state.close_asks_hub();
+        let p2_mthop = make_ask(
+            "mthop-201",
+            PendingAskPriority::P2Reply,
+            PendingAskSource::MthopMessage,
+            Some(PaneId(2)),
+            None,
+            None,
+            400,
+        );
+        let p0_blocking = make_ask(
+            "approval-202",
+            PendingAskPriority::P0Critical,
+            PendingAskSource::HookApproval,
+            Some(PaneId(2)),
+            Some(ApprovalId(202)),
+            Some(sample_digest(0x44)),
+            500,
+        );
+        state.apply_pending_asks(vec![p2_mthop.clone()], 4);
+        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
+        state.asks_hub.set_deny_reason_draft("stale closed draft");
+        state.apply_pending_asks(vec![p2_mthop, p0_blocking], 5);
+        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
+        state.open_asks_hub();
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-202")
+        );
+        assert!(state.asks_hub.deny_reason_draft.is_empty());
+
+        assert!(state.select_ask("mthop-201"));
+        state.open_asks_hub();
+        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
+        state.asks_hub.selected_ask_id = None;
+        state.open_asks_hub();
+        assert_eq!(state.asks_hub.selected_ask_id, None);
 
         Ok(())
     }
