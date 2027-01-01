@@ -192,6 +192,21 @@ pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// The directory `root` names, following links, so that everything under it can be checked as
+/// under any other real directory.
+pub(crate) fn resolve_root_directory(root: &Path) -> Result<PathBuf, AdapterError> {
+    validate_absolute_local_dir_path(root)?;
+    let resolved = fs::canonicalize(root)?;
+    // Windows resolves to a `\\?\C:\` path, which the checks would take for a network one.
+    #[cfg(windows)]
+    let resolved = match resolved.to_str().and_then(|raw| raw.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => resolved,
+    };
+    validate_real_directory(&resolved)?;
+    Ok(resolved)
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UnixFileIdentity {
@@ -299,13 +314,6 @@ pub(crate) fn read_bounded_utf8_file(
 ) -> Result<String, AdapterError> {
     let (file, open_meta) = open_verified_regular_file(path)?;
     read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)
-}
-
-/// The identity of `path`, only if [`read_bounded_utf8_file`] can read it.
-pub(crate) fn readable_file_key(path: &Path, max_bytes: usize) -> Result<FileKey, AdapterError> {
-    let (file, open_meta) = open_verified_regular_file(path)?;
-    read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)?;
-    file_key(path, &open_meta)
 }
 
 fn read_open_utf8_file(

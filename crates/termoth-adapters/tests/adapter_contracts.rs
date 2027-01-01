@@ -11,7 +11,7 @@ use serde_json::json;
 use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
-    MAX_PACK_ASKS_PER_PACK, MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher,
+    MAX_PACK_ASKS, MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher,
     WatchFileKind, load_packs_from_dir, load_workflow_pack_file, parse_decision_entries,
     parse_decisions_markdown, parse_work_state_markdown, parse_workflow_pack, read_decisions_file,
     read_work_state_file, scan_packs,
@@ -1648,6 +1648,26 @@ path = 'docs\..\outside.md'
         );
     }
 
+    // One pack may use all a scan offers: every open item of four worktrees, and no notice.
+    let lone = tmp.path().join("lone-packs");
+    fs::create_dir_all(&lone)?;
+    fs::write(
+        lone.join("lone.toml"),
+        "[pack]\nid = \"lone\"\nname = \"Lone\"\nversion = \"1\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"open.md\"\n",
+    )?;
+    let mut trees = Vec::new();
+    for tree in 0..4 {
+        let dir = tmp.path().join(format!("tree-{tree}"));
+        fs::create_dir_all(&dir)?;
+        let items: String = (0..5).map(|item| format!("- Open {item}\n")).collect();
+        fs::write(dir.join("open.md"), items)?;
+        trees.push(dir);
+    }
+    let scan = scan_packs(&lone, &trees, &[], 1, &redactor);
+    assert_eq!(scan.asks.len(), 20, "{:?}", scan.asks);
+    assert!(scan.asks.iter().all(|ask| !ask.roots.is_empty()));
+
     // Two packs sharing a file both get its asks, and what a limit hides is counted.
     let (packs_dir, ws) = (
         tmp.path().join("shared-packs"),
@@ -1655,7 +1675,7 @@ path = 'docs\..\outside.md'
     );
     fs::create_dir_all(&packs_dir)?;
     fs::create_dir_all(&ws)?;
-    let items: String = (0..=MAX_PACK_ASKS_PER_PACK)
+    let items: String = (0..=MAX_PACK_ASKS / 2)
         .map(|index| format!("- Question {index}\n"))
         .collect();
     fs::write(
@@ -1677,7 +1697,7 @@ path = 'docs\..\outside.md'
             .asks
             .iter()
             .filter(|ask| ask.summary.title.starts_with(prefix));
-        assert_eq!(shown.count(), MAX_PACK_ASKS_PER_PACK);
+        assert_eq!(shown.count(), MAX_PACK_ASKS / 2);
     }
     assert_eq!(
         scan.asks[0].summary.title,
@@ -1694,17 +1714,18 @@ path = 'docs\..\outside.md'
     let quiet = tmp.path().join("quiet-ws");
     fs::create_dir_all(&busy)?;
     fs::create_dir_all(&quiet)?;
-    // Almost a whole pack's share of bytes, and more asks than a pack may show.
+    // Almost the largest file, and more asks than a scan may show.
     let huge = format!("- Busy huge\n{}", " ".repeat(MAX_MARKDOWN_BYTES - 16));
     fs::write(busy.join("shared.md"), huge)?;
     let many = |root: &str| -> String {
-        (0..=MAX_PACK_ASKS_PER_PACK)
+        (0..=MAX_PACK_ASKS)
             .map(|index| format!("- {root} {index}\n"))
             .collect()
     };
     fs::write(busy.join("small.md"), many("Busy"))?;
     fs::write(quiet.join("shared.md"), many("Quiet"))?;
-    let ids = ["a", "b", "c", "d", "e"];
+    // One huge file per pack is more than a scan may read.
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
     for id in ids {
         fs::write(
             packs_dir.join(format!("{id}.toml")),
@@ -1720,11 +1741,10 @@ path = 'docs\..\outside.md'
     for id in ids {
         assert!(has(format!("[pack {id}] Quiet 0")));
         assert!(has(format!("[pack {id}] Busy 0")));
-        // The huge file no longer fits after the other root's, and is counted.
-        assert!(has(format!(
-            "Workflow packs: {id} has 1 watched files not read"
-        )));
     }
+    assert!(has(
+        "Workflow packs: 2 watched files not read in 2 packs".to_owned()
+    ));
     assert!(
         scan.asks
             .iter()
@@ -1842,7 +1862,16 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
     std::os::unix::fs::symlink(&outside, root.join("linked"))?;
     std::os::unix::fs::symlink(outside.join("d.md"), root.join("soft.md"))?;
     fs::hard_link(outside.join("d.md"), root.join("hard.md"))?;
-    for (id, path) in [("a", "linked/d.md"), ("b", "soft.md"), ("c", "hard.md")] {
+    fs::write(root.join("own.md"), "- Own question\n")?;
+    // A root may itself be a link, and names the same directory as its target.
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    for (id, path) in [
+        ("a", "linked/d.md"),
+        ("b", "soft.md"),
+        ("c", "hard.md"),
+        ("d", "own.md"),
+    ] {
         fs::write(
             packs.join(format!("{id}.toml")),
             format!(
@@ -1852,22 +1881,30 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
         )?;
     }
 
-    let scan = scan_packs(&packs, &[root], &[], 1, &Redactor::new()?);
+    let roots = [alias.clone(), root.clone(), base.join("missing")];
+    let scan = scan_packs(&packs, &roots, &[], 1, &Redactor::new()?);
 
-    // Only notices, which come from no root.
-    assert!(
-        scan.asks.iter().all(|ask| ask.root.is_none()),
-        "escaped the root: {:?}",
-        scan.asks
+    // The own file, listed once for both names, and one notice. Nothing from outside.
+    let listed: Vec<_> = scan
+        .asks
+        .iter()
+        .map(|ask| (ask.summary.title.as_str(), ask.roots.clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "Workflow packs: 3 watched files not read in 3 packs",
+                Vec::new()
+            ),
+            ("[pack d] Own question", vec![alias, root]),
+        ]
     );
-    for id in ["a", "b", "c"] {
-        let title = format!("Workflow packs: {id} has 1 watched files not read");
-        assert!(scan.asks.iter().any(|ask| ask.summary.title == title));
-    }
-    assert_eq!(scan.packs.len(), 3);
+    assert_eq!(scan.packs.len(), 4);
     assert!(
         scan.packs
             .iter()
+            .take(3)
             .all(|pack| pack.detail.contains("not permitted")),
         "every refusal must be reported"
     );
