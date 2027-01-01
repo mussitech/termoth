@@ -389,7 +389,7 @@ impl RiskClassifier {
     /// `DELETE FROM` whose `WHERE` is on a later line. The exceptions: SQL in the arguments of a git
     /// metadata command, such as a one-line `git commit -m`, is not matched, and a line that is just
     /// a quoted JSON key and value is no deploy command. A continued command that cannot be joined
-    /// whole counts as not fully read, see [`continued_lines`].
+    /// whole may count as not fully read, see [`continued_lines`].
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
     /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
@@ -873,7 +873,8 @@ fn push_finding(
     });
 }
 
-/// A danger that only line readings found, at its level before the cap and on its first line.
+/// A danger a line reading found and that was not yet reported then, at its level before the cap
+/// and on its first line. One from an inline script may repeat a danger found later in the text.
 struct LineFinding {
     finding: RiskFinding,
     label: &'static str,
@@ -958,7 +959,8 @@ impl ExpansionBudget {
         }
     }
 
-    /// Keeps what one line reading found. A danger that `reported` already has is left out.
+    /// Keeps what one line reading found. A danger that `reported` already has is left out; for an
+    /// inline script, `reported` does not yet cover the text after it.
     fn keep_line_findings(
         &mut self,
         found: Vec<RiskFinding>,
@@ -1139,8 +1141,16 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
 /// Each physical line of `text` alone and, when a trailing backslash continues it, together with
 /// the lines it continues onto, each with its line number counted from 1. Joins that start in the
 /// middle of a continued command are charged to `reread_bytes`. A join left incomplete sets `cut`,
-/// unless the reading of the whole text surely read it: with no quote, `#` or doubled backslash at
-/// a line end, nothing there can hide a command.
+/// unless the text has no quote, `#` or doubled backslash at a line end, as then the reading of the
+/// whole text is taken to have read it.
+///
+/// A line that a backslash continues is read joined with the next one, never with the dangling
+/// backslash: `git push origin +\` followed by `  main` is `Normal`, like the joined command,
+/// although `git push origin +\` on its own is `Critical`.
+///
+/// Known limit: the caller turns a lone CR into a line break, so a backslash before it continues the
+/// line here, but not in the reading of the whole text, nor in a shell. A very long run of those
+/// between two parts of a command is not flagged as not fully read.
 fn continued_lines<'a>(
     text: &'a str,
     reread_bytes: &mut usize,
