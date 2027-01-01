@@ -21,7 +21,7 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
   ```
 
   Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
-- **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run.
+- **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run. While the daemon runs, it also reads the Markdown files a pack watches (`[[watch_files]]`) and lists the decisions pending in them in Pending Asks.
 
 **Check every request in the agent's own terminal before you approve it.** That terminal has the full request; Termoth's approval screen shows only a summary:
 
@@ -38,6 +38,7 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
 | Command palette | `⌘K` | `Ctrl+Shift+K` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
+| Hook Inspector | `⌘⇧H` | `Ctrl+Alt+Shift+H` |
 
 `termoth --help` lists the command-line commands.
 
