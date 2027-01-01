@@ -56,6 +56,9 @@ pub struct MthopForgetRequest {
     /// `last_used_at_ms` of the summary shown. A session used since, also a new one under the same
     /// name, is not forgotten.
     pub last_used_at_ms: u64,
+    /// `pending_messages` of the summary shown, which `mthop` drops with the session. One with more
+    /// by now is not forgotten.
+    pub pending_messages: u32,
 }
 
 /// Why the daemon would not forget a session.
@@ -65,16 +68,17 @@ pub enum MthopForgetRefusal {
     StillOpen,
     /// Its name is not one that can be given to `mthop`.
     InvalidName,
-    /// No listed session has this key. Keys also change when the daemon restarts.
+    /// No listed session has this key, or its name left the bus while a command for it failed, as
+    /// with a rename. Keys also change when the daemon restarts.
     Gone,
-    /// It was used since it was shown.
+    /// It was used, or got more messages, since it was shown.
     Changed,
 }
 
 /// What happened to one session of [`ClientMessage::ForgetMthopSessions`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopForgetOutcome {
-    /// The bus no longer has it.
+    /// `mthop` succeeded and the bus no longer has it.
     Forgotten,
     Refused(MthopForgetRefusal),
     /// A short redacted reason.

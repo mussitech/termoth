@@ -1,6 +1,6 @@
 //! Forgets closed `mthop` sessions through `mthop forget`.
 //!
-//! A client names a session by the key it was shown and by when that session was last used. The
+//! A client names a session by the key it was shown and by what was shown of it. The
 //! name given to `mthop` comes from a read of the bus made right before, never from the client, and
 //! whether it worked is read from the bus again.
 
@@ -64,7 +64,7 @@ impl MthopForgetter {
         let Some((db_path, home)) = bus.and_then(|path| Some((path, path.parent()?))) else {
             return all("no mthop bus is configured");
         };
-        let Some(mut turn) = self.runner.try_begin() else {
+        let Some(mut turn) = self.runner.begin().await else {
             return all("another mthop command is running");
         };
         const UNREADABLE: &str = "could not read the mthop bus";
@@ -78,6 +78,9 @@ impl MthopForgetter {
             return unsent(verdicts, err);
         }
         // Finding the program can take a while, so look again right before running it.
+        // shortcut: a session used or messaged between this read and `mthop`'s own transaction is
+        // still removed (`mthop` itself refuses one that is running); pass it on when `mthop
+        // forget` accepts a "used at" condition per name.
         let Some(verdicts) = judge(db_path, wanted).await else {
             return all(UNREADABLE);
         };
@@ -108,10 +111,11 @@ impl MthopForgetter {
                 };
                 match after.as_ref().and_then(|after| after.get(&name)) {
                     None => failed("could not read the mthop bus to confirm"),
-                    Some(None) => MthopForgetOutcome::Forgotten,
+                    Some(None) if exit_ok => MthopForgetOutcome::Forgotten,
+                    // Renamed, or removed by someone else: not shown to be this command's doing.
+                    Some(None) => refused(MthopForgetRefusal::Gone),
                     Some(Some(row)) => {
-                        let changed = row.used_at_ms != wanted.last_used_at_ms;
-                        match (changed, row.open) {
+                        match (changed(row, wanted), row.open) {
                             // A new session has taken the name since `mthop` removed the old one.
                             (true, _) if exit_ok => MthopForgetOutcome::Forgotten,
                             (_, true) => refused(MthopForgetRefusal::StillOpen),
@@ -168,6 +172,11 @@ fn is_forgettable_name(name: &str) -> bool {
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+/// Whether the person confirmed something else than what is there now.
+fn changed(row: &MthopSessionRow, wanted: &MthopForgetRequest) -> bool {
+    row.used_at_ms != wanted.last_used_at_ms || row.pending_messages > wanted.pending_messages
+}
+
 fn verdict(listed: &[MthopSessionRow], wanted: &MthopForgetRequest) -> Verdict {
     let Some(row) = listed.iter().find(|row| row.key == wanted.key) else {
         return Err(refused(MthopForgetRefusal::Gone));
@@ -176,7 +185,7 @@ fn verdict(listed: &[MthopSessionRow], wanted: &MthopForgetRequest) -> Verdict {
         Err(refused(MthopForgetRefusal::InvalidName))
     } else if row.open {
         Err(refused(MthopForgetRefusal::StillOpen))
-    } else if row.used_at_ms != wanted.last_used_at_ms {
+    } else if changed(row, wanted) {
         Err(refused(MthopForgetRefusal::Changed))
     } else {
         Ok(row.name.clone())
@@ -229,13 +238,18 @@ mod tests {
     use std::error::Error;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::Write as _;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rusqlite::Connection;
+    use tokio::sync::{Notify, oneshot};
 
     use super::*;
+    use crate::mthop_command::Limit;
+
+    /// Only ends a test that would hang.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -260,6 +274,7 @@ mod tests {
             db.execute_batch(
                 "CREATE TABLE sessions (name TEXT PRIMARY KEY, pid INTEGER NOT NULL, \
                  listener_pid INTEGER, agent TEXT, used_at INTEGER NOT NULL, limit_text TEXT); \
+                 CREATE TABLE messages (recipient TEXT NOT NULL, delivered_at INTEGER); \
                  PRAGMA user_version = 5;",
             )?;
             for &(name, pid, used_at) in rows {
@@ -296,7 +311,7 @@ mod tests {
             Ok(())
         }
 
-        fn forgetter(&self, limit: Duration) -> Result<MthopForgetter, Box<dyn Error>> {
+        fn forgetter(&self, limit: Limit) -> Result<MthopForgetter, Box<dyn Error>> {
             let env = [
                 ("MTHOP_SESSION", "someone"),
                 ("ANTIGRAVITY_CONVERSATION_ID", "some-conversation"),
@@ -318,6 +333,7 @@ mod tests {
             Ok(MthopForgetRequest {
                 key: row.key,
                 last_used_at_ms: row.used_at_ms,
+                pending_messages: row.pending_messages,
             })
         }
     }
@@ -334,11 +350,11 @@ mod tests {
             ("a;reboot", 0, 1_000),
             ("All", 0, 1_000),
         ];
-        // Removes only `done`, and reports a failure all the same.
+        // Removes only `done`, and says so of the other.
         let mthop = "printf '%s\\n' \"$@\" > \"$MTHOP_HOME/args\"\n\
                      /usr/bin/env > \"$MTHOP_HOME/env\"\n\
                      /bin/cp \"$MTHOP_HOME/after.db\" \"$MTHOP_HOME/bus.db\"\n\
-                     echo 'mthop: kept one' >&2\nexit 1";
+                     echo 'mthop: kept one' >&2";
         let sandbox = Sandbox::new("names", mthop, &rows)?;
         let after = sandbox.root.join("after.db");
         fs::copy(sandbox.root.join("bus.db"), &after)?;
@@ -353,9 +369,10 @@ mod tests {
         wanted.push(MthopForgetRequest {
             key: 1,
             last_used_at_ms: 1_000,
+            pending_messages: 0,
         });
         let results = sandbox
-            .forgetter(Duration::from_secs(30))?
+            .forgetter(Limit::After(HANG_GUARD))?
             .forget(wanted)
             .await;
 
@@ -383,25 +400,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_mthop_is_killed_with_what_it_started() -> TestResult {
-        let mthop = "/bin/sleep 60 &\necho $! > \"$MTHOP_HOME/sleeper\"\nwait";
-        let sandbox = Sandbox::new("hung", mthop, &[("done", 0, 1_000)])?;
+    async fn a_session_renamed_under_mthop_is_not_called_forgotten() -> TestResult {
+        let mthop = "/bin/cp \"$MTHOP_HOME/after.db\" \"$MTHOP_HOME/bus.db\"\n\
+                     echo 'mthop: no such session' >&2\nexit 1";
+        let sandbox = Sandbox::new("renamed", mthop, &[("done", 0, 1_000)])?;
+        let after = sandbox.root.join("after.db");
+        fs::copy(sandbox.root.join("bus.db"), &after)?;
+        Connection::open(&after)?.execute("UPDATE sessions SET name = 'other'", [])?;
         let wanted = vec![sandbox.shown("done")?];
         let results = sandbox
-            .forgetter(Duration::from_secs(3))?
+            .forgetter(Limit::After(HANG_GUARD))?
             .forget(wanted)
             .await;
 
+        assert_eq!(results[0].outcome, refused(MthopForgetRefusal::Gone));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hung_mthop_is_killed_with_what_it_started() -> TestResult {
+        // Both the shell and its child hold the pipe `alive`, so it ends only once both are gone.
+        let mthop = "exec 3>\"$MTHOP_HOME/alive\"\n/bin/sleep 600 >&3 &\necho ready >&3\nwait";
+        let sandbox = Sandbox::new("hung", mthop, &[("done", 0, 1_000)])?;
+        let alive = sandbox.root.join("alive");
+        assert!(Command::new("mkfifo").arg(&alive).status()?.success());
+        let (ready_tx, ready) = oneshot::channel();
+        let (gone_tx, gone) = oneshot::channel();
+        std::thread::spawn(move || -> std::io::Result<()> {
+            let mut alive = BufReader::new(fs::File::open(alive)?);
+            alive.read_line(&mut String::new())?;
+            let _ = ready_tx.send(());
+            alive.read_to_end(&mut Vec::new())?;
+            let _ = gone_tx.send(());
+            Ok(())
+        });
+        let wanted = vec![sandbox.shown("done")?];
+        let expire = Arc::new(Notify::new());
+        let forgetter = sandbox.forgetter(Limit::Signal(Arc::clone(&expire)))?;
+        let forgetting = tokio::spawn(async move { forgetter.forget(wanted).await });
+        tokio::time::timeout(HANG_GUARD, ready).await??;
+        expire.notify_one();
+
+        let results = forgetting.await?;
         assert_eq!(results[0].outcome, failed(&RunError::TimedOut.to_string()));
-        let sleeper: u32 = fs::read_to_string(sandbox.root.join("sleeper"))?
-            .trim()
-            .parse()?;
-        // Reaped by whoever adopted it, shortly after the kill.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while termoth_pty::process_exists(sleeper) {
-            assert!(Instant::now() < deadline, "the grandchild survived");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(HANG_GUARD, gone).await??;
         Ok(())
     }
 }

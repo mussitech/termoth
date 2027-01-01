@@ -6,14 +6,20 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use termoth_pty::{default_shell, is_scrubbed_nested_agent_env_key};
+use termoth_pty::{default_shell, is_executable_file, is_scrubbed_nested_agent_env_key};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, MutexGuard};
 
 /// Long enough for a login shell with a slow profile.
 const SHELL_LIMIT: Duration = Duration::from_secs(10);
 const COMMAND_LIMIT: Duration = Duration::from_secs(15);
+/// How long a request waits for the command before it.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// For each step that only reads the disk, which a stalled mount can hang.
+// shortcut: a hung step keeps its blocking thread; search in a child process if stalled mounts
+// turn out to happen.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// For output still in the pipes after the program ended; something it left behind may hold them.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Kept of each output stream; the rest is read and dropped.
@@ -47,6 +53,8 @@ pub(crate) enum RunError {
     NoPath,
     #[error("mthop was not found in your shell's PATH")]
     NotInstalled,
+    #[error("searching your shell's PATH took too long")]
+    SlowPath,
     #[error("mthop could not be started")]
     NotStarted,
     #[error("mthop did not finish in time and was stopped")]
@@ -71,8 +79,27 @@ impl std::fmt::Debug for Output {
 #[derive(Debug, Clone)]
 struct Program {
     path: PathBuf,
-    /// The login shell's `PATH`: `mthop` needs `node` from it.
+    /// The absolute entries of the login shell's `PATH`: `mthop` needs `node` from it.
     search_path: OsString,
+}
+
+/// When a running program has had its time.
+#[derive(Debug, Clone)]
+pub(crate) enum Limit {
+    After(Duration),
+    /// Lets a test end the time itself.
+    #[cfg(test)]
+    Signal(std::sync::Arc<tokio::sync::Notify>),
+}
+
+impl Limit {
+    async fn expired(&self) {
+        match self {
+            Self::After(time) => tokio::time::sleep(*time).await,
+            #[cfg(test)]
+            Self::Signal(signal) => signal.notified().await,
+        }
+    }
 }
 
 pub(crate) struct MthopRunner {
@@ -80,7 +107,7 @@ pub(crate) struct MthopRunner {
     shell: Option<PathBuf>,
     /// What children inherit, before the agent session variables are taken out.
     env: Vec<(OsString, OsString)>,
-    command_limit: Duration,
+    command_limit: Limit,
     /// Where `mthop` was found. Held for a whole [`Turn`], so one command runs at a time.
     program: Mutex<Option<Program>>,
 }
@@ -104,7 +131,7 @@ impl MthopRunner {
         Self {
             shell: None,
             env: std::env::vars_os().collect(),
-            command_limit: COMMAND_LIMIT,
+            command_limit: Limit::After(COMMAND_LIMIT),
             program: Mutex::new(None),
         }
     }
@@ -113,7 +140,7 @@ impl MthopRunner {
     pub(crate) fn with_shell(
         shell: PathBuf,
         env: Vec<(OsString, OsString)>,
-        command_limit: Duration,
+        command_limit: Limit,
     ) -> Self {
         Self {
             shell: Some(shell),
@@ -123,9 +150,11 @@ impl MthopRunner {
         }
     }
 
-    /// `None` while another command runs.
-    pub(crate) fn try_begin(&self) -> Option<Turn<'_>> {
-        let program = self.program.try_lock().ok()?;
+    /// `None` when another command does not end within [`LOCK_WAIT`].
+    pub(crate) async fn begin(&self) -> Option<Turn<'_>> {
+        let program = tokio::time::timeout(LOCK_WAIT, self.program.lock())
+            .await
+            .ok()?;
         Some(Turn {
             runner: self,
             program,
@@ -135,6 +164,14 @@ impl MthopRunner {
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         command.env_clear();
+        // Never a folder others can write to: a program may load what it finds where it runs.
+        let home = self
+            .env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .map(|(_, value)| Path::new(value))
+            .filter(|home| home.is_absolute() && home.is_dir());
+        command.current_dir(home.unwrap_or_else(|| Path::new("/")));
         for (key, value) in &self.env {
             if !key.to_str().is_some_and(is_scrubbed_nested_agent_env_key) {
                 command.env(key, value);
@@ -153,16 +190,20 @@ impl MthopRunner {
         }
         let shell = match self.shell.clone() {
             Some(shell) => shell,
-            None => tokio::task::spawn_blocking(|| default_shell().map(|shell| shell.path))
-                .await
-                .ok()
-                .flatten()
-                .ok_or(RunError::NoPath)?,
+            None => tokio::time::timeout(
+                LOOKUP_LIMIT,
+                tokio::task::spawn_blocking(|| default_shell().map(|shell| shell.path)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .ok_or(RunError::NoPath)?,
         };
         let mut command = self.command(&shell);
         // Interactive too: version managers set `PATH` in the profile of interactive shells.
         command.args(["-i", "-l", "-c", PRINT_PATH]);
-        let output = run_bounded(command, SHELL_LIMIT)
+        let output = run_bounded(command, &Limit::After(SHELL_LIMIT))
             .await
             .map_err(|_| RunError::NoPath)?;
         let text = String::from_utf8_lossy(&output.stdout);
@@ -171,22 +212,30 @@ impl MthopRunner {
             .and_then(|(head, _)| head.rsplit_once(PATH_MARKER))
             .map(|(_, path)| OsString::from(path))
             .ok_or(RunError::NoPath)?;
-        tokio::task::spawn_blocking(move || {
-            std::env::split_paths(&search_path)
+        let search = tokio::task::spawn_blocking(move || {
+            // A relative or empty entry would be read against the folder the program runs in.
+            let dirs: Vec<PathBuf> = std::env::split_paths(&search_path)
                 .filter(|dir| dir.is_absolute())
+                .collect();
+            let path = dirs
+                .iter()
                 .map(|dir| dir.join("mthop"))
-                .find(|path| is_executable(path))
-                .map(|path| Program { path, search_path })
-        })
-        .await
-        .ok()
-        .flatten()
-        .ok_or(RunError::NotInstalled)
+                .find(|path| is_executable_file(path))?;
+            let search_path = std::env::join_paths(dirs).ok()?;
+            Some(Program { path, search_path })
+        });
+        tokio::time::timeout(LOOKUP_LIMIT, search)
+            .await
+            .map_err(|_| RunError::SlowPath)?
+            .ok()
+            .flatten()
+            .ok_or(RunError::NotInstalled)
     }
 }
 
 impl Turn<'_> {
-    /// Finds `mthop`, once. A miss is looked up again next time, as it may get installed.
+    /// Finds `mthop`, and keeps it until a run fails. A miss is looked up again next time, as it
+    /// may get installed.
     pub(crate) async fn locate(&mut self) -> Result<(), RunError> {
         if self.program.is_none() {
             *self.program = Some(self.runner.find().await?);
@@ -206,72 +255,83 @@ impl Turn<'_> {
         child
             .args(command.args())
             .env("PATH", &program.search_path)
-            .env("MTHOP_HOME", mthop_home)
-            .current_dir(mthop_home);
-        let result = run_bounded(child, self.runner.command_limit).await;
-        if matches!(result, Err(RunError::NotStarted)) {
-            // It may have moved, as with an upgrade of `node`.
+            .env("MTHOP_HOME", mthop_home);
+        let result = run_bounded(child, &self.runner.command_limit).await;
+        if !result.as_ref().is_ok_and(|output| output.status.success()) {
+            // What was found may be what failed: `mthop` or `node` moved or replaced, which shows
+            // as an exit of 126 or 127, or as an error of its own from a `node` too old.
             *self.program = None;
         }
         result
     }
 }
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
+/// A running program, whose process group is killed whole if this is dropped before the leader
+/// was reaped: on a time limit, a dropped or panicking run, or the daemon stopping.
+struct Group(Child);
+
+impl Group {
+    /// Nothing once the leader was reaped, as its id may name another process by then.
+    fn kill(&self) {
+        kill_group(self.0.id());
     }
 }
 
-/// Runs to the end or to `limit`, with no input and bounded output, in a process group of its own
-/// that is killed whole when the time is up.
-async fn run_bounded(mut command: Command, limit: Duration) -> Result<Output, RunError> {
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Runs to the end or to `limit`, with no input and bounded output, in a process group of its own.
+async fn run_bounded(mut command: Command, limit: &Limit) -> Result<Output, RunError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    crate::sys::start_own_session(command.as_std_mut());
-    let mut child = command.spawn().map_err(|_| RunError::NotStarted)?;
-    let pid = child.id();
-    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+    crate::sys::start_isolated(command.as_std_mut());
+    let mut group = Group(command.spawn().map_err(|_| RunError::NotStarted)?);
+    let (Some(out), Some(err)) = (group.0.stdout.take(), group.0.stderr.take()) else {
         return Err(RunError::NotStarted);
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let ended = tokio::time::timeout(limit, async {
+    let ended = {
         let drain = async {
             tokio::join!(keep(out, &mut stdout), keep(err, &mut stderr));
         };
         tokio::pin!(drain);
-        tokio::select! {
-            status = child.wait() => {
-                let _ = tokio::time::timeout(DRAIN_GRACE, drain).await;
-                status
+        let ended = async {
+            tokio::select! {
+                status = group.0.wait() => (status, false),
+                () = &mut drain => (group.0.wait().await, true),
             }
-            () = &mut drain => child.wait().await,
+        };
+        let ended = tokio::select! {
+            ended = ended => Some(ended),
+            () = limit.expired() => None,
+        };
+        match ended {
+            Some((status, drained)) => {
+                if !drained {
+                    let _ = tokio::time::timeout(DRAIN_GRACE, drain).await;
+                }
+                Some(status)
+            }
+            None => None,
         }
-    })
-    .await;
+    };
     match ended {
-        Ok(Ok(status)) => Ok(Output {
+        Some(Ok(status)) => Ok(Output {
             status,
             stdout,
             stderr,
         }),
-        Ok(Err(_)) => Err(RunError::NotStarted),
-        Err(_) => {
-            kill_group(pid);
-            let _ = child.kill().await;
+        Some(Err(_)) => Err(RunError::NotStarted),
+        None => {
+            group.kill();
+            let _ = group.0.kill().await;
             Err(RunError::TimedOut)
         }
     }

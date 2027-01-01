@@ -36,6 +36,8 @@ use crate::{DaemonConfig, DaemonError};
 
 const MAX_KEY_EVENT_LEN: usize = 64;
 const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
+/// One runs at a time; the rest wait for it, briefly.
+const MAX_INFLIGHT_FORGETS_PER_CONN: usize = 4;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about
@@ -558,6 +560,7 @@ async fn handle_connection(
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let conn_submit_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS_PER_CONN));
     let mut pending_submits: JoinSet<()> = JoinSet::new();
+    let conn_forget_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_FORGETS_PER_CONN));
     let mut attached_panes: HashSet<PaneId> = HashSet::new();
     let mut shutdown_requested_by_client = false;
 
@@ -656,22 +659,47 @@ async fn handle_connection(
                         });
                     }
                     ClientMessage::ForgetMthopSessions { sessions } => {
+                        let slot = if sessions.len() > MAX_MTHOP_PEERS {
+                            Err((
+                                "too_many_sessions",
+                                format!("at most {MAX_MTHOP_PEERS} sessions in one request"),
+                            ))
+                        } else {
+                            Arc::clone(&conn_forget_slots)
+                                .try_acquire_owned()
+                                .map_err(|_| {
+                                    (
+                                        "too_many_pending_forgets",
+                                        format!(
+                                            "maximum in-flight forget requests per connection reached ({MAX_INFLIGHT_FORGETS_PER_CONN})"
+                                        ),
+                                    )
+                                })
+                        };
+                        let slot = match slot {
+                            Ok(slot) => slot,
+                            Err((code, message)) => {
+                                drop(sessions);
+                                let reply = DaemonMessage::Error {
+                                    code: code.to_owned(),
+                                    message,
+                                };
+                                match outbound.send_reply(req_id, reply).await {
+                                    Ok(OutboundStatus::Sent) => continue,
+                                    Ok(OutboundStatus::Full | OutboundStatus::Closed) | Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
                         // Runs a program, so it must not hold up this connection. Not tied to it
                         // either: what was confirmed still happens if the client leaves.
                         let forgetter = Arc::clone(&state.mthop_forgetter);
                         let out = outbound.clone();
                         tokio::spawn(async move {
-                            let reply = if sessions.len() > MAX_MTHOP_PEERS {
-                                DaemonMessage::Error {
-                                    code: "too_many_sessions".to_owned(),
-                                    message: format!(
-                                        "at most {MAX_MTHOP_PEERS} sessions in one request"
-                                    ),
-                                }
-                            } else {
-                                let results = forgetter.forget(sessions).await;
-                                DaemonMessage::MthopSessionsForgotten { results }
-                            };
+                            let _slot = slot;
+                            let results = forgetter.forget(sessions).await;
+                            let reply = DaemonMessage::MthopSessionsForgotten { results };
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }

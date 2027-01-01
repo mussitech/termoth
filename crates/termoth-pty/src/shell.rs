@@ -156,8 +156,10 @@ fn unix_shell_display_name(path: &Path, kind: ShellKind) -> String {
     }
 }
 
+/// Whether `path` is a file, or a link to one, that may be run.
 #[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     match std::fs::metadata(path) {
@@ -296,8 +298,10 @@ fn first_existing_file(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| is_executable_file(p))
 }
 
-#[cfg(windows)]
-fn is_executable_file(path: &Path) -> bool {
+/// Whether `path` is a file.
+#[cfg(not(unix))]
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
