@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fmt;
 
-use regex_automata::MatchKind as RegexMatchKind;
 use regex_automata::meta::{Builder as MetaBuilder, Config as MetaConfig, Regex as MetaRegex};
+use regex_automata::{Input, MatchKind as RegexMatchKind};
 use serde::{Deserialize, Serialize};
 
 use crate::RedactError;
@@ -42,52 +42,6 @@ const REASON_NOT_FULLY_READ: &str = "Command was not fully read";
 
 /// Added to every other `Elevated` reason of a cut reading, as only one reason may be shown.
 const NOTE_NOT_FULLY_READ: &str = " (command was not fully read)";
-
-/// Programs that run the SQL they are given. Naming one makes a line reading take bare words as SQL.
-const SQL_CLIENTS: &[&str] = &[
-    "bq",
-    "clickhouse",
-    "cockroach",
-    "duckdb",
-    "mariadb",
-    "mysql",
-    "psql",
-    "snowsql",
-    "sqlcmd",
-    "sqlite",
-    "sqlite3",
-    "sqlplus",
-];
-
-/// Commands the classifier knows, or that write through a redirect: a capitalised one is no prose.
-const KNOWN_COMMANDS: &[&str] = &[
-    "ash",
-    "bash",
-    "cat",
-    "chmod",
-    "chown",
-    "cmd",
-    "cp",
-    "dash",
-    "dd",
-    "echo",
-    "fish",
-    "git",
-    "install",
-    "ksh",
-    "ln",
-    "mv",
-    "perl",
-    "powershell",
-    "printf",
-    "pwsh",
-    "rm",
-    "sed",
-    "sh",
-    "tee",
-    "truncate",
-    "zsh",
-];
 
 /// Maximum number of tokens retained in a single expanded token sequence.
 const MAX_EXPANDED_TOKENS: usize = 4_096;
@@ -274,7 +228,6 @@ impl RiskClassifier {
                 text: Cow::Borrowed(arg.as_ref()),
                 was_quoted: true,
                 is_redirect: false,
-                maybe_prose: false,
             })
             .collect();
         if !tokens.iter().any(|tok| !tok.text.trim().is_empty()) {
@@ -423,26 +376,26 @@ impl RiskClassifier {
     /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
     /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
     ///
-    /// A line may as well be prose or an argument, so what only these readings find is at most
-    /// `Elevated` and its reason names the line, numbered as shown: leading blank lines dropped and
-    /// a lone CR ending a line. Redaction that folds several lines into one is not known here.
-    /// Findings only accumulate, so the level never drops.
+    /// A line reading rates the line as if it were a command and matches SQL on the whole of it,
+    /// whatever its first word is. It may as well be prose or an argument, so what only these
+    /// readings find is at most `Elevated` and its reason names the line, numbered as shown: leading
+    /// blank lines dropped and a lone CR ending a line. Redaction that folds several lines into one
+    /// is not known here. Findings only accumulate, so the level never drops.
     ///
-    /// To keep everyday text quiet:
-    /// - `->` and `=>` after a capitalised word that is no known command are no redirect, except
-    ///   onto a block device;
-    /// - a word that is a deploy command only for saying "deploy" is not one when it is a key, or
-    ///   is capitalised or a data file and no `./` or `/` path;
-    /// - SQL is matched in closed quoted words, in segments whose quotes are all closed, and in any
-    ///   segment when the text names a SQL client or the segment starts with the statement.
+    /// Accepted false alarms: text that looks like a dangerous command on a line of a multi-line
+    /// request, such as a commit message, a description, a YAML entry or a heredoc, including a
+    /// `DELETE FROM` whose `WHERE` is on a later line. The only exceptions: `TRUNCATE` counts only
+    /// before `TABLE` or on a line with a `;`, and a line that is just a quoted JSON key and value
+    /// is no deploy command. A continued command that cannot be joined whole counts as not fully
+    /// read, see [`continued_lines`].
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
     /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
     /// three times under each of two quote rules, all in linear time. All line readings share one
     /// expansion budget; once it is spent they go on without expanding.
     ///
-    /// Accepted: a line of quoted text that is itself a dangerous command is reported. Other gaps
-    /// within one line, obfuscation and PowerShell backtick continuation are not covered.
+    /// Known gaps: text after a closing quote on the same line, heredoc parsing, obfuscation and
+    /// PowerShell backtick continuation are not covered.
     fn evaluate_extra_readings(
         &self,
         text: &str,
@@ -465,7 +418,6 @@ impl RiskClassifier {
         if !nested {
             budget.switch_readings();
         }
-        budget.sql_client |= names_sql_client(&text);
         let label = if depth == 0 {
             "Line"
         } else {
@@ -484,6 +436,9 @@ impl RiskClassifier {
                 {
                     self.read_command(&rest, ansi, depth, budget, &mut found, &mut found_highest);
                 }
+            }
+            if is_json_entry(unit) {
+                found.retain(|finding| finding.category != RiskCategory::ProductionDeploy);
             }
             // A script inside a line reading is named by the line of the outer one.
             if nested {
@@ -529,11 +484,14 @@ impl RiskClassifier {
             }
         }
 
+        if budget.extra {
+            self.match_line_sql(&preprocessed, findings, highest);
+        }
+
         let (segments, open_quote) =
             split_command_segments(&preprocessed, ansi, &mut budget.stopped);
-        let closed = open_quote.is_none();
         for segment in segments {
-            self.evaluate_segment(segment, closed, depth, budget, findings, highest);
+            self.evaluate_segment(segment, depth, budget, findings, highest);
         }
         let Some(open) = open_quote else {
             return Vec::new();
@@ -553,10 +511,38 @@ impl RiskClassifier {
         rests
     }
 
+    /// Matches SQL on the whole line of a line reading. Without a `;`, `TRUNCATE` counts only
+    /// before `TABLE`, as it is also an everyday English verb.
+    fn match_line_sql(&self, line: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
+        let terminated = line.contains(';');
+        let mut from = 0usize;
+        while let Some(found) = self.sql_regex.find(Input::new(line).range(from..)) {
+            let mut words = line
+                .get(found.range())
+                .unwrap_or_default()
+                .split_whitespace();
+            let prose = !terminated
+                && words
+                    .next()
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case("truncate"))
+                && !words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("table"));
+            // A match that is skipped may overlap the start of another statement.
+            from = if prose {
+                found.start() + 1
+            } else {
+                found.end()
+            };
+            if !prose && let Some(rule) = SQL_RISK_RULES.get(found.pattern().as_usize()) {
+                push_finding(findings, highest, rule.level, rule.category, rule.reason);
+            }
+        }
+    }
+
     fn evaluate_segment(
         &self,
         segment: &str,
-        closed: bool,
         depth: u8,
         budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
@@ -572,7 +558,6 @@ impl RiskClassifier {
         let mut iter = tokens.into_iter().peekable();
         while let Some(tok) = iter.next() {
             if tok.is_redirect {
-                let arrow = budget.extra && tok.maybe_prose && opens_like_prose(&cmd_tokens);
                 if let Some(target) = iter.next_if(|next| !next.is_redirect) {
                     let target_text = target.text.as_ref();
                     if !target_text.starts_with('&') && target_text != "-" {
@@ -584,7 +569,7 @@ impl RiskClassifier {
                                 RiskCategory::RawDiskWrite,
                                 REASON_RAW_DISK_WRITE,
                             );
-                        } else if !arrow {
+                        } else {
                             self.merge_path_assessment(target_text, findings, highest);
                         }
                     }
@@ -594,16 +579,7 @@ impl RiskClassifier {
             cmd_tokens.push(tok);
         }
 
-        // SQL in `$'...'`, among escaped quotes or without quotes is split over several words.
-        let statement = ["DELETE ", "DROP ", "TRUNCATE "]
-            .iter()
-            .any(|verb| segment.starts_with(verb));
-        let read_raw = !budget.extra
-            || budget.sql_client
-            || statement
-            || (closed && segment.contains(['\'', '"']));
-        let raw = read_raw.then_some((segment, closed));
-        self.evaluate_tokens(&cmd_tokens, raw, depth, budget, findings, highest);
+        self.evaluate_tokens(&cmd_tokens, Some(segment), depth, budget, findings, highest);
     }
 
     fn evaluate_extra_tokens(
@@ -647,8 +623,7 @@ impl RiskClassifier {
     fn evaluate_tokens(
         &self,
         cmd_tokens: &[SegmentToken<'_>],
-        // The segment as written, and whether no quote was left open around it.
-        raw_segment: Option<(&str, bool)>,
+        raw_segment: Option<&str>,
         depth: u8,
         budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
@@ -695,21 +670,16 @@ impl RiskClassifier {
                     "commit" | "tag" | "log" | "shortlog" | "notes"
                 )
             });
-        if !is_git_metadata_cmd {
-            if let Some((segment, closed)) = raw_segment {
+        // A line reading has matched SQL on the whole line already.
+        if !is_git_metadata_cmd && !budget.extra {
+            if let Some(segment) = raw_segment {
                 for matched in self.sql_regex.find_iter(segment) {
-                    // Behind an open quote, the `WHERE` of a `DELETE` may be on a later line.
-                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize())
-                        && (!budget.extra || closed || rule.level == RiskLevel::Critical)
-                    {
+                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
                     }
                 }
             }
-            for tok in cmd_tokens
-                .iter()
-                .filter(|tok| !(budget.extra && tok.maybe_prose))
-            {
+            for tok in cmd_tokens {
                 for matched in self.sql_regex.find_iter(tok.text.as_ref()) {
                     if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
@@ -881,14 +851,7 @@ impl RiskClassifier {
             _ => {}
         }
 
-        // Only the words that are deploy commands for saying "deploy", never a known tool.
-        let not_a_command = budget.extra
-            && is_deploy_word(&verb)
-            && (args.first().is_some_and(|arg| arg.text == ":")
-                || cmd_tokens
-                    .get(verb_idx)
-                    .is_some_and(|tok| is_key_or_prose(&tok.text, &verb)));
-        if !not_a_command && is_production_deploy_command(&verb, args) {
+        if is_production_deploy_command(&verb, args) {
             push_finding(
                 findings,
                 highest,
@@ -977,51 +940,18 @@ fn push_line_findings(
     }
 }
 
-fn names_sql_client(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
-            SQL_CLIENTS
-                .iter()
-                .any(|client| word.eq_ignore_ascii_case(client))
-        })
-}
-
-/// Whether the words before an arrow read as prose: the first one, past list markers, is
-/// capitalised and is no known command.
-fn opens_like_prose(words: &[SegmentToken<'_>]) -> bool {
-    words
-        .iter()
-        .map(|word| word.text.as_ref())
-        .find(|word| !matches!(*word, "-" | "*"))
-        .is_some_and(|first| {
-            first.starts_with(|c: char| c.is_ascii_uppercase())
-                && !KNOWN_COMMANDS
-                    .iter()
-                    .any(|command| first.eq_ignore_ascii_case(command))
-        })
-}
-
-/// Whether `word`, whose lowercased file name is `verb`, is a JSON or YAML key, prose or a data
-/// file rather than a command. A `./` or `/` path is run as written.
-fn is_key_or_prose(word: &str, verb: &str) -> bool {
-    if verb.contains(':') {
-        return true;
-    }
-    if word.starts_with("./") || word.starts_with('/') {
-        return false;
-    }
-    is_data_file_name(verb)
-        || word
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
-}
-
-/// Whether a lowercased file name is that of data or documentation, which a shell does not run.
-fn is_data_file_name(name: &str) -> bool {
-    [".json", ".md", ".toml", ".txt", ".yaml", ".yml"]
-        .iter()
-        .any(|extension| name.ends_with(extension))
+/// Whether the whole line is a quoted JSON key and a quoted value, such as
+/// `"deploy": "production",`, with nothing inside them that a shell would run.
+fn is_json_entry(line: &str) -> bool {
+    let line = line.trim();
+    let line = line.strip_suffix(',').unwrap_or(line);
+    let is_plain_string = |text: &str| {
+        text.strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|inner| !inner.contains(['"', '\\', '$', '`']))
+    };
+    line.split_once(':')
+        .is_some_and(|(key, value)| is_plain_string(key) && is_plain_string(value.trim_start()))
 }
 
 struct ExpansionBudget {
@@ -1036,8 +966,6 @@ struct ExpansionBudget {
     spare_bytes: usize,
     /// Bytes left for reading again from the middle of continued commands.
     reread_bytes: usize,
-    /// The text given to some line reading names a SQL client.
-    sql_client: bool,
     /// One entry per danger that line readings found.
     line_findings: Vec<LineFinding>,
     /// How many lines had such a danger, and the last of them.
@@ -1055,7 +983,6 @@ impl ExpansionBudget {
             spare_expansions: MAX_TOTAL_EXPANSIONS,
             spare_bytes: MAX_TOTAL_EXPANSION_BYTES,
             reread_bytes: MAX_TOTAL_EXPANSION_BYTES,
-            sql_client: false,
             line_findings: Vec::new(),
             flagged_lines: 0,
             last_flagged: None,
@@ -1213,9 +1140,6 @@ struct SegmentToken<'a> {
     text: Cow<'a, str>,
     was_quoted: bool,
     is_redirect: bool,
-    /// A line reading takes this for prose: a word whose quote never closes, or the `>` of `->` and
-    /// `=>`.
-    maybe_prose: bool,
 }
 
 impl SegmentToken<'_> {
@@ -1228,7 +1152,6 @@ impl SegmentToken<'_> {
             text: Cow::Owned(self.text.into_owned()),
             was_quoted: self.was_quoted,
             is_redirect: self.is_redirect,
-            maybe_prose: self.maybe_prose,
         }
     }
 }
@@ -1247,7 +1170,8 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
 /// Each physical line of `text` alone and, when a trailing backslash continues it, together with
 /// the lines it continues onto, each with its line number counted from 1. Joins that start in the
 /// middle of a continued command are charged to `reread_bytes`. A join left incomplete sets `cut`,
-/// unless the reading of the whole text had nothing before it that could hide it.
+/// unless the reading of the whole text surely read it: with no quote, `#` or doubled backslash at
+/// a line end, nothing there can hide a command.
 fn continued_lines<'a>(
     text: &'a str,
     reread_bytes: &mut usize,
@@ -1258,15 +1182,12 @@ fn continued_lines<'a>(
     let mut units = Vec::with_capacity(lines.len());
     let mut start = 0usize;
     let mut mid_command = false;
-    // A quote or a comment earlier on may have hidden lines from the reading of the whole text.
-    let mut hideable = text.contains("$'");
+    let surely_read = !text.contains(['\'', '"', '#']) && !text.contains("\\\\\n");
     for (first, line) in lines.iter().enumerate() {
-        let may_be_hidden = hideable || line.trim_start().starts_with('#');
-        hideable |= line.contains(['\'', '"', '#']);
         let mut end = start;
         for (count, next) in lines.iter().skip(first).enumerate() {
             if count == MAX_CONTINUED_LINES {
-                *cut |= may_be_hidden;
+                *cut |= !surely_read;
                 break;
             }
             end += next.len();
@@ -1284,7 +1205,7 @@ fn continued_lines<'a>(
                 *reread_bytes = left;
                 units.extend(text.get(start..end).map(numbered));
             } else {
-                *cut |= may_be_hidden;
+                *cut |= !surely_read;
             }
         }
         mid_command = continues(line);
@@ -1805,11 +1726,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                     text: Cow::Borrowed(op),
                     was_quoted: false,
                     is_redirect: true,
-                    maybe_prose: b == b'>'
-                        && matches!(
-                            i.checked_sub(1).and_then(|prev| bytes.get(prev)),
-                            Some(b'-' | b'=')
-                        ),
                 });
             }
             i = next_i;
@@ -1819,7 +1735,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
         let started_with_quote = b == b'\'' || b == b'"';
         let start = i;
         let mut owned: Option<String> = None;
-        let mut unclosed = false;
 
         while let Some(&c) = bytes.get(i) {
             if c.is_ascii_whitespace() || c == b'>' {
@@ -1841,8 +1756,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 }
                 if bytes.get(i) == Some(&b'\'') {
                     i += 1;
-                } else {
-                    unclosed = true;
                 }
                 continue;
             }
@@ -1850,7 +1763,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 let buf = owned
                     .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
                 i += 1;
-                let mut closed = false;
                 while let Some(&q) = bytes.get(i) {
                     if q == b'\\'
                         && let Some(&next) = bytes.get(i + 1)
@@ -1869,7 +1781,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                     }
                     if q == b'"' {
                         i += 1;
-                        closed = true;
                         break;
                     }
                     if let Some(ch) = segment.get(i..).and_then(|s| s.chars().next()) {
@@ -1879,7 +1790,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                         break;
                     }
                 }
-                unclosed |= !closed;
                 continue;
             }
             if c == b'\\'
@@ -1917,7 +1827,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 text: Cow::Owned(buf),
                 was_quoted: started_with_quote,
                 is_redirect: false,
-                maybe_prose: unclosed,
             });
         } else if let Some(word) = segment.get(start..i)
             && !word.is_empty()
@@ -1926,7 +1835,6 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 text: Cow::Borrowed(word),
                 was_quoted: false,
                 is_redirect: false,
-                maybe_prose: false,
             });
         }
     }
@@ -2353,7 +2261,6 @@ fn push_env_split_tokens(
             text: Cow::Owned("env".to_owned()),
             was_quoted: false,
             is_redirect: false,
-            maybe_prose: false,
         });
         total_bytes = total_bytes.saturating_add(env_prefix_cost);
     }
@@ -2377,7 +2284,6 @@ fn push_env_split_tokens(
                         text: Cow::Owned(prefix.to_owned()),
                         was_quoted: tok.was_quoted,
                         is_redirect: tok.is_redirect,
-                        maybe_prose: tok.maybe_prose,
                     });
                 }
             }

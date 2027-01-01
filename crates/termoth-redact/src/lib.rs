@@ -575,15 +575,40 @@ mod tests {
                 "git log # don't\npsql -c $'-- it\\'s old\\n DROP TABLE users'",
                 "Line 2: ",
             ),
-            ("# don't\nDocs/deploy-production.sh", "Line 2: "),
+            ("# don't\n../Deploy-production.sh", "Line 2: "),
+            ("# don't\n./deploy.sh : production", "Line 2: "),
             ("# don't\nTerraform destroy -auto-approve", "Line 2: "),
             ("# don't\n/srv/Deploy-production.txt", "Line 2: "),
             ("# don't\ncat disk.img ->/dev/sda", "Line 2: "),
-            ("# don't\ncat key ->.env", "Line 2: "),
+            ("# don't\nLC_ALL=C sort key ->.env", "Line 2: "),
+            ("# don't\nX=>.env", "Line 2: "),
             ("git log # don't\necho DROP TABLE users | psql", "Line 2: "),
             (
-                "git log # don't\ndb <<SQL\nDROP TABLE users;\nSQL",
+                "git log # don't\ndb <<SQL\ndrop table users;\nSQL",
                 "Line 3: ",
+            ),
+            (
+                "git log # don't\npsql -c \"DELETE FROM users;\n\"",
+                "Line 2: ",
+            ),
+            ("git log # don't\ntruncate table logs", "Line 2: "),
+            ("git log # don't\ndb -e 'truncate logs;'", "Line 2: "),
+            // Text that looks like a command is rated as one.
+            (
+                "gh workflow run \\\n  .github/workflows/deploy-production.yml",
+                "Line 2: ",
+            ),
+            (
+                "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
+                "Line 1: ",
+            ),
+            (
+                "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
+                "Line 3: ",
+            ),
+            (
+                "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
+                "Line 2: ",
             ),
             ("\n\n# don't\rrm -rf /", "Line 2: "),
             (
@@ -596,6 +621,11 @@ mod tests {
         let cut = [
             (nested, unread),
             ("eval eval eval eval ls".to_owned(), unread),
+            (
+                // Too many continued lines to join, and the first join hides `rm`.
+                format!("echo a\\\\\nrm \\\n{}-rf /", "  \\\n".repeat(70)),
+                unread,
+            ),
             (
                 "git reset --hard\neval eval eval eval ls".to_owned(),
                 unread,
@@ -637,7 +667,8 @@ mod tests {
                 .is_some_and(|reason| reason.starts_with("Line 3 (and 1 more): "))
         );
 
-        // Everyday multi-line requests stay Normal.
+        // Everyday multi-line requests stay Normal, and many arrows are read in linear time.
+        let arrows = format!("ls\n{}", "->x ".repeat(250_000));
         let long = format!("echo \\\n{}end", "  a \\\n".repeat(70));
         let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
         let after_expansions = format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17));
@@ -649,11 +680,8 @@ mod tests {
             after_expansions.as_str(),
             long.as_str(),
             "curl -d '{\n  \"deploy\": \"production\"\n}' https://example.com",
-            "gh workflow run \\\n  .github/workflows/deploy-production.yml",
             "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
-            "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
-            "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
-            "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
+            arrows.as_str(),
         ] {
             let verdict = classifier.classify_command(command);
             assert!(verdict.is_safe(), "for `{command:.120}`: {verdict:?}");
