@@ -4134,6 +4134,7 @@ impl WorkspaceView {
                     self.daemon.detach_pane(pane_id);
                     return;
                 }
+                self.resume.pane_shown(pane_id);
                 let seq = attached.seq;
                 let cols = attached.frame.cols.max(1);
                 let rows = attached.frame.rows.max(1);

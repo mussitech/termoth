@@ -122,6 +122,8 @@ pub(super) struct ResumeState {
     fresh: HashSet<PaneId>,
     /// Shells that took the place of one that ended before it could be shown.
     reopened: HashSet<PaneId>,
+    /// Terminals attached to here at least once. Outlives a lost connection.
+    shown: HashSet<PaneId>,
     /// Terminals whose tab was closed here, which the file of another window may still have.
     closed: HashSet<PaneId>,
     /// Terminals "Resume all" has still to go through.
@@ -166,6 +168,16 @@ impl ResumeState {
         self.queue.clear();
     }
 
+    pub(super) fn pane_shown(&mut self, pane_id: PaneId) {
+        self.shown.insert(pane_id);
+    }
+
+    /// Only a terminal never shown here may get a new shell in its place: the others have a
+    /// last screen to keep.
+    fn may_replace(&self, pane_id: PaneId) -> bool {
+        !self.shown.contains(&pane_id)
+    }
+
     /// Everything here is tied to one daemon's terminal ids. `has_turn` says whether the layout
     /// that follows was read with the claim held.
     pub(super) fn reset(&mut self, has_turn: bool) {
@@ -175,6 +187,7 @@ impl ResumeState {
         self.shells.clear();
         self.tags_written = None;
         self.reopened.clear();
+        self.shown.clear();
         self.closed.clear();
         self.spawning = None;
         self.follows = !has_turn;
@@ -936,8 +949,9 @@ impl WorkspaceView {
         self.autosave_layout();
     }
 
-    /// A terminal shown here ended before it could be attached to, so nobody told how. A fresh
-    /// shell takes its place, once: if that one ends the same way, the place stays as ended.
+    /// A terminal to attach to has ended, so nobody told how. One already shown here stays as
+    /// ended. For one never shown a fresh shell takes its place, once: if that one ends the same
+    /// way, the place stays as ended.
     pub(super) fn replace_gone(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         let Some(project) = self
             .workspace
@@ -955,10 +969,16 @@ impl WorkspaceView {
         let ended = PaneStatus::Exited { code: UNKNOWN_EXIT };
         let mut cwd = None;
         if let Some(entry) = self.panes.get_mut(&pane_id) {
-            entry.status = ended;
+            // An exit already heard keeps its code.
+            if !matches!(entry.status, PaneStatus::Exited { .. }) {
+                entry.status = ended;
+            }
             cwd = entry.cwd.as_deref().and_then(sanitize_local_cwd);
         }
         self.sync_pane_attention(pane_id, cx);
+        if !self.resume.may_replace(pane_id) {
+            return;
+        }
         if self.resume.reopened.contains(&pane_id) {
             self.notices.daemon_failed(DaemonNotice {
                 text: "A terminal ended right after it was opened".to_owned(),
@@ -1006,6 +1026,10 @@ impl WorkspaceView {
         if self.workspace.replace_pane(dead, pane_id).is_err() {
             self.daemon.list_panes();
             return;
+        }
+        if self.keyless_pane == Some(dead) {
+            // Typing was not meant for the shell that takes its place either.
+            self.keyless_pane = Some(pane_id);
         }
         let session = self.resume.memory.record(dead).cloned();
         self.forget_replaced(dead, window, cx);
@@ -1400,6 +1424,16 @@ mod tests {
             pane_ids: panes.to_vec(),
             ..PersistedTab::default()
         }
+    }
+
+    #[test]
+    fn only_a_terminal_never_shown_here_may_be_replaced() {
+        let mut state = ResumeState::default();
+        state.pane_shown(PaneId(11));
+        // The connection drops, and comes back to the same daemon.
+        state.connection_lost();
+        assert!(!state.may_replace(PaneId(11)));
+        assert!(state.may_replace(PaneId(12)));
     }
 
     /// One shell of a split keeps ending while the other lives.
