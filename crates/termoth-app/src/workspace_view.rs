@@ -1,6 +1,7 @@
 mod agent_bar;
 mod deny_field;
 mod dismiss;
+mod held_keys;
 mod local_files;
 mod quota;
 mod resume;
@@ -141,6 +142,7 @@ use crate::state_persist::{
     default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
+use held_keys::{ArrowDown, EnterRepeatGuard};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -171,9 +173,6 @@ pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
 /// Pending Asks Hub is open, blocking Approve/Deny actions so a race can never hijack a
 /// keystroke or click.
 pub(crate) const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
-/// Longer than the usual delay before a held key repeats (X11 defaults to 660 ms).
-// shortcut: a longer custom delay gets through; read the system's setting if someone has one.
-const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
 /// How long "That pane has closed" stays once the new list is in.
 const PEER_CLOSED_NOTICE_LINGER: Duration = Duration::from_secs(4);
 /// How long a successful forget is said, and how often it is looked at again while held.
@@ -193,101 +192,6 @@ enum JumpTrigger {
     Pointer,
     /// A shortcut or a sidebar control: no key or click of it can repeat into the terminal.
     Direct,
-}
-
-/// Keeps the `Enter` that made a jump, or the key that acted in a sheet, from reaching what
-/// comes next while it auto-repeats. It cannot trust `is_held`: gpui on X11 never sets it, and
-/// on macOS it is `false` on the repeats of keys that go through the input context, as `Escape`.
-#[derive(Debug, Default)]
-struct EnterRepeatGuard {
-    /// The last press it counts from; `None` when it is off.
-    last_press: Option<Instant>,
-    /// The key it counts.
-    key: &'static str,
-    /// Whether only the release of the key ends the guard.
-    until_release: bool,
-}
-
-impl EnterRepeatGuard {
-    /// `Enter` and `Space` can be armed after their release, as when a jump ends later, so a
-    /// quiet gap ends their guard.
-    fn arm(&mut self, now: Instant) {
-        self.arm_key(now, "enter", false);
-    }
-
-    fn arm_space(&mut self, now: Instant) {
-        self.arm_key(now, "space", false);
-    }
-
-    /// So that a held `Escape` closes only what it closed first. It is armed by the press, so
-    /// its release is still to come. On X11 gpui may send one between two repeats, so there
-    /// the quiet gap ends the guard.
-    fn arm_escape(&mut self, now: Instant, compositor: &str) {
-        self.arm_key(now, "escape", compositor != "X11");
-    }
-
-    fn arm_key(&mut self, now: Instant, key: &'static str, until_release: bool) {
-        self.last_press = Some(now);
-        self.key = key;
-        self.until_release = until_release;
-    }
-
-    fn released(&mut self, key: &str) {
-        if self.until_release && key == self.key {
-            self.last_press = None;
-        }
-    }
-
-    /// A release may never reach a window that lost the focus, so from here the quiet gap ends
-    /// the guard of `Escape`. The gap starts again, for a key still held when the focus returns.
-    fn focus_changed(&mut self, now: Instant) {
-        if self.key == "escape" && self.last_press.is_some() {
-            self.last_press = Some(now);
-            self.until_release = false;
-        }
-    }
-
-    /// A mouse press does not stop a held `Escape` from repeating.
-    fn clicked(&mut self) {
-        if self.key != "escape" {
-            self.last_press = None;
-        }
-    }
-
-    /// Whether to drop this key press. A dropped one extends the guard; another key ends it.
-    fn drops(&mut self, key: &str, is_held: bool, now: Instant) -> bool {
-        let Some(last) = self.last_press else {
-            return false;
-        };
-        let soon = now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP;
-        // shortcut: on X11 a key whose first repeat comes after the gap gets through; ask the
-        // X server for its repeat state if someone meets that.
-        let repeat = key == self.key && (is_held || self.until_release || soon);
-        self.last_press = repeat.then_some(now);
-        repeat
-    }
-}
-
-/// The arrow that is down, to tell a repeat of one where `is_held` does not: on macOS.
-#[derive(Debug, Default)]
-struct ArrowDown(Option<&'static str>);
-
-impl ArrowDown {
-    /// Whether this press of `key` is a repeat of an arrow.
-    fn repeats(&mut self, key: &str, is_held: bool) -> bool {
-        let arrow = match key {
-            "up" => "up",
-            "down" => "down",
-            _ => return false,
-        };
-        self.0.replace(arrow) == Some(arrow) || is_held
-    }
-
-    fn released(&mut self, key: &str) {
-        if self.0 == Some(key) {
-            self.0 = None;
-        }
-    }
 }
 
 /// What the person is on, and how much they have done: taken when a resume is asked for and
@@ -684,6 +588,8 @@ pub struct WorkspaceView {
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
     arrow_down: ArrowDown,
+    /// Whether `Cmd` was down at the latest change of the modifiers.
+    command_down: bool,
     /// When each waiting pane was seen to start waiting.
     waiting_seen_ms: HashMap<PaneId, u64>,
     agent_bar: AgentBar,
@@ -813,7 +719,7 @@ impl WorkspaceView {
             }
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            this.enter_repeat_guard.focus_changed(Instant::now());
+            this.enter_repeat_guard.release_may_be_lost(Instant::now());
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -944,7 +850,9 @@ impl WorkspaceView {
                     };
                     entity.update(app, |view, cx| {
                         for ev in batch {
-                            view.handle_daemon_event(ev, window, cx);
+                            view.watch_awaited_dialog(|view| {
+                                view.handle_daemon_event(ev, window, cx)
+                            });
                         }
                         cx.notify();
                     });
@@ -1034,6 +942,7 @@ impl WorkspaceView {
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
             arrow_down: ArrowDown::default(),
+            command_down: false,
             waiting_seen_ms: HashMap::new(),
             agent_bar: AgentBar::default(),
             sidebar_scroll: ScrollHandle::new(),
@@ -1346,17 +1255,58 @@ impl WorkspaceView {
 
     /// A menu or modal layered over the chrome.
     fn has_overlay(&self) -> bool {
-        self.context_menu.is_some()
-            || self.palette.open
-            || self.monitor_modal_open
-            || self.control_plane.asks_hub.open
-            || self.control_plane.settings_open
-            || self.control_plane.inspector_open
-            || self.daemon_restart_dialog.is_some()
-            || self.peer_forget.dialog.is_some()
-            || self.update.dialog_open()
-            || self.quota.sheet_open()
-            || self.workspace_close.is_some()
+        self.overlays().contains(&true)
+    }
+
+    /// Each menu or modal, whether it is open. A new one goes here: it then takes the focus
+    /// from the terminal, and a held key that closes it stops there.
+    fn overlays(&self) -> [bool; 11] {
+        [
+            self.context_menu.is_some(),
+            self.palette.open,
+            self.monitor_modal_open,
+            self.control_plane.asks_hub.open,
+            self.control_plane.settings_open,
+            self.control_plane.inspector_open,
+            self.daemon_restart_dialog.is_some(),
+            self.peer_forget.dialog.is_some(),
+            self.update.dialog_open(),
+            self.quota.sheet_open(),
+            self.workspace_close.is_some(),
+        ]
+    }
+
+    /// Everything a key can close or answer: the overlays and what is not one of them.
+    fn open_to_keys(&self) -> impl Iterator<Item = bool> + use<> {
+        self.overlays().into_iter().chain([
+            self.inline_rename.is_some(),
+            self.find_bar.open,
+            self.live_drag.is_some(),
+            // Over the asks list, and in it.
+            self.dismiss_dialog_open(),
+            self.asks_hub_deny.editing().is_some(),
+            // What `Escape` clears in the Agent View, one at a time.
+            self.agent_peer_cursor.is_some(),
+            !self.agent_peer_filter.query.is_empty(),
+            self.agent_peer_filter_focused,
+        ])
+    }
+
+    /// Whether a dialog stays open for an answer still to come. What is not a key press and
+    /// can remove it runs inside `watch_awaited_dialog`.
+    fn awaits_answer(&self) -> bool {
+        (self.workspace_close.is_some() && self.workspace_close_check.is_some())
+            || self.quota.awaits_answer()
+    }
+
+    /// Runs `change`, and notes a dialog that awaited an answer and that it removed, as a
+    /// press may still be on its way to it.
+    fn watch_awaited_dialog(&mut self, change: impl FnOnce(&mut Self)) {
+        let awaited = self.awaits_answer();
+        change(self);
+        if awaited && self.workspace_close.is_none() && !self.quota.sheet_open() {
+            self.enter_repeat_guard.closed_on_answer(Instant::now());
+        }
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3646,10 +3596,6 @@ impl WorkspaceView {
                 if focus == DialogFocus::Age {
                     return true;
                 }
-                // Its auto-repeat must not reach what is behind the dialog.
-                if key == "enter" {
-                    self.enter_repeat_guard.arm(Instant::now());
-                }
                 focus == DialogFocus::Confirm
             }
             "left" | "right" if focus == DialogFocus::Age => {
@@ -3680,10 +3626,6 @@ impl WorkspaceView {
             }
             _ => return true,
         };
-        if key == "escape" && matches!(open, Confirmation::ForgetPeers) {
-            self.enter_repeat_guard
-                .arm_escape(Instant::now(), cx.compositor_name());
-        }
         match (open, confirm) {
             (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
             (Confirmation::AppRestart, false) => self.cancel_app_restart(window, cx),
@@ -6294,7 +6236,46 @@ impl WorkspaceView {
         true
     }
 
+    /// Every key passes here before the terminal. One that closed or answered something, or
+    /// was pressed while a dialog awaited its answer, is guarded here, so that its repeats do
+    /// not reach what was behind.
     fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        // A dialog that awaits an answer closed the rest, so what is open or focused now is
+        // newer.
+        let aimed = self.has_modal_or_inline_focus()
+            || self.agent_composer_focused
+            || self.agent_peer_filter_focused;
+        // Aimed at a dialog that has just closed on its answer.
+        if self
+            .enter_repeat_guard
+            .late_for_answer(key, mods, aimed, Instant::now())
+        {
+            self.enter_repeat_guard
+                .arm_pressed(key, Instant::now(), cx.compositor_name());
+            cx.stop_propagation();
+            return;
+        }
+        let awaited = self.awaits_answer();
+        let open: Vec<bool> = self.open_to_keys().collect();
+        self.route_key_down(event, window, cx);
+        let closed = open
+            .into_iter()
+            .zip(self.open_to_keys())
+            .any(|(was, is)| was && !is);
+        if awaited || self.awaits_answer() || closed {
+            self.enter_repeat_guard
+                .arm_pressed(key, Instant::now(), cx.compositor_name());
+        }
+    }
+
+    fn route_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -6303,7 +6284,7 @@ impl WorkspaceView {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
-        let arrow_repeats = self.arrow_down.repeats(key, event.is_held);
+        let arrow_repeats = self.arrow_down.repeats(key, event.is_held, Instant::now());
 
         // 0. Escape cancels an active live-reordering drag and restores pre-drag order cleanly.
         if key == "escape" && self.live_drag.is_some() {
@@ -9775,6 +9756,12 @@ impl Render for WorkspaceView {
             // The card and hand of a link follow the modifier, also over a pane without focus.
             .on_modifiers_changed(
                 cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    // The release of a key let go while `Cmd` was down never comes.
+                    if this.command_down && !event.modifiers.platform {
+                        this.enter_repeat_guard.release_may_be_lost(Instant::now());
+                        this.arrow_down.release_may_be_lost(Instant::now());
+                    }
+                    this.command_down = event.modifiers.platform;
                     for pane in this.panes.values() {
                         pane.canvas.update(cx, |canvas, cx| {
                             canvas.modifiers_changed(event.modifiers, window, cx);
@@ -10606,45 +10593,6 @@ mod tests {
         // A later error takes the daemon's slot, never the resume's.
         notices.daemon_failed(failed("split failed"));
         assert_eq!(notices.text().as_deref(), Some("refused · split failed"));
-    }
-
-    #[test]
-    fn the_enter_that_made_a_jump_never_reaches_the_terminal_by_repeating() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut guard = EnterRepeatGuard::default();
-
-        // X11 repeats arrive as not held: the first after 660 ms, then every 40 ms.
-        guard.arm(at(0));
-        for ms in [660, 700, 740, 1500] {
-            assert!(guard.drops("enter", false, at(ms)), "repeat at {ms} ms");
-        }
-        // A press after a quiet gap is a new one, and ends the guard.
-        assert!(!guard.drops("enter", false, at(2400)));
-        assert!(!guard.drops("enter", false, at(2401)));
-
-        // A repeat marked as held is dropped however late it comes.
-        guard.arm(at(3000));
-        assert!(guard.drops("enter", true, at(5000)));
-
-        // Another key ends it.
-        assert!(!guard.drops("a", false, at(5010)));
-        assert!(!guard.drops("enter", false, at(5020)));
-
-        // A held Escape arrives on macOS as not held: only its release ends the guard.
-        guard.arm_escape(at(6000), "");
-        guard.clicked();
-        for ms in [6500, 8000, 12000] {
-            assert!(guard.drops("escape", false, at(ms)), "repeat at {ms} ms");
-        }
-        guard.released("escape");
-        assert!(!guard.drops("escape", false, at(12001)));
-
-        // On X11 a release may be false, so the quiet gap ends it.
-        guard.arm_escape(at(13000), "X11");
-        guard.released("escape");
-        assert!(guard.drops("escape", false, at(13660)));
-        assert!(!guard.drops("escape", false, at(15000)));
     }
 
     #[test]
