@@ -1,0 +1,103 @@
+//! The rows of Settings' `SESSIONS`: what the daemon applies.
+
+use std::rc::Rc;
+
+use gpui::{
+    Div, InteractiveElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
+};
+use termoth_ui::TermothTheme;
+
+use crate::chrome::UiCallback;
+use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::settings_sheet::settings_row;
+use crate::chrome::terminal_font_rows::TerminalControl;
+use crate::daemon_settings::{DaemonSettingsCommand, HISTORY_SIZES};
+
+#[derive(Debug, Clone, Copy)]
+pub struct DaemonRowsModel {
+    pub history_mib: u16,
+    /// `None` while no daemon has said.
+    pub daemon_takes: Option<bool>,
+    pub focus: Option<TerminalControl>,
+}
+
+const OLD_DAEMON: &str = "Needs a restart of the daemon, which closes every terminal.";
+
+fn history_lines(mib: u16) -> &'static str {
+    // Measured with libghostty-vt at 80 columns.
+    match mib {
+        8 => "11,000",
+        16 => "23,000",
+        64 => "96,000",
+        128 => "190,000",
+        _ => "47,000",
+    }
+}
+
+/// One segment: what it reads, whether it is the choice, and what it asks for.
+type Choice = (SharedString, bool, DaemonSettingsCommand);
+
+/// A row with its choices on a line of their own, so that the note never moves them.
+fn choice_row(
+    theme: &TermothTheme,
+    model: &DaemonRowsModel,
+    (title, id): (&'static str, &'static str),
+    note: SharedString,
+    control: TerminalControl,
+    choices: impl IntoIterator<Item = Choice>,
+    on_command: &UiCallback<DaemonSettingsCommand>,
+) -> Div {
+    let (note, color) = if model.daemon_takes == Some(false) {
+        (OLD_DAEMON.into(), theme.colors.cursor)
+    } else {
+        (note, theme.colors.apagado)
+    };
+    let track = choices.into_iter().enumerate().fold(
+        segmented_track(theme, model.focus == Some(control)),
+        |track, (index, (label, selected, command))| {
+            let on_command = Rc::clone(on_command);
+            track.child(
+                segment(theme, (id, index), label, selected)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_command(command, window, cx);
+                    }),
+            )
+        },
+    );
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(settings_row(theme, title, Some((note, color))))
+        .child(div().flex().px(px(12.0)).pb(px(10.0)).child(track))
+}
+
+pub(crate) fn daemon_rows(
+    theme: &TermothTheme,
+    model: &DaemonRowsModel,
+    on_command: &UiCallback<DaemonSettingsCommand>,
+) -> Vec<Div> {
+    let mib = model.history_mib;
+    vec![choice_row(
+        theme,
+        model,
+        ("History of each terminal", "settings-history"),
+        format!(
+            "About {} lines at 80 columns, up to {mib} MB of memory. For new terminals.",
+            history_lines(mib)
+        )
+        .into(),
+        TerminalControl::History,
+        HISTORY_SIZES.map(|size| {
+            (
+                format!("{size} MB").into(),
+                size == mib,
+                DaemonSettingsCommand::History(size),
+            )
+        }),
+        on_command,
+    )]
+}

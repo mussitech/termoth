@@ -19,13 +19,14 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
-    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
-    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
-    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
-    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
-    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, DaemonSettings, HookEventCursor,
+    HookEventNotice, HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR,
+    MTHOP_RESUME_MIN_MINOR, MouseButton, MouseInput, MthopBusState, MthopForgetRequest,
+    MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopQuota, MthopResumeOutcome,
+    MthopResumeRefusal, MthopResumeRequest, MthopSessionAccount, PaneId, PanePidInfo, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize,
+    TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -42,6 +43,7 @@ use crate::control_plane_state::{
     ResolutionFeedbackKind,
 };
 use crate::exact_view::{ExactReply, ExactTarget};
+use crate::settings_link::SettingsLink;
 use crate::state_persist::LayoutWrite;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -72,7 +74,7 @@ const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
 /// Looks in a row at a daemon that answers but cannot be used before waiting stops.
 const WAIT_UNUSABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// The daemon runs programs to forget sessions, which can take most of a minute.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -1319,6 +1321,7 @@ pub struct DaemonBridge {
     redactor: Option<Arc<Redactor>>,
     /// A [`Self::read_agent_reports`] has not answered yet.
     reading_agent_reports: Arc<AtomicBool>,
+    settings: Arc<SettingsLink>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1357,6 +1360,7 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
+            settings: Arc::default(),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1372,6 +1376,28 @@ impl DaemonBridge {
             .embedded_task
             .as_ref()
             .is_some_and(|task| !task.is_finished())
+    }
+
+    /// The settings the daemon is to have, sent now and on every later connection.
+    pub fn set_daemon_settings(&self, settings: DaemonSettings) {
+        // Stored before the client is looked for: a connection made in between sends it.
+        self.settings.want(settings);
+        let client = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone();
+        if let Some(client) = client {
+            let link = Arc::clone(&self.settings);
+            self.rt.spawn(async move { link.send(&client).await });
+        }
+    }
+
+    /// Whether the daemon takes the settings; `None` while no daemon has said.
+    #[must_use]
+    pub fn daemon_takes_settings(&self) -> Option<bool> {
+        self.settings.taken()
     }
 
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
@@ -1418,6 +1444,7 @@ impl DaemonBridge {
         let state = Arc::clone(&self.state);
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
+        let settings = Arc::clone(&self.settings);
 
         let mut guard = self
             .state
@@ -1668,6 +1695,9 @@ impl DaemonBridge {
                 }
                 std::mem::take(&mut guard.daemon_stopped)
             };
+
+            // Before `Connected`, after which this window opens terminals.
+            settings.send(&client).await;
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -4145,6 +4175,7 @@ mod tests {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor: None,
             reading_agent_reports: Arc::default(),
+            settings: Arc::default(),
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 

@@ -214,12 +214,23 @@ impl WorkspaceView {
         self.schedule_ui_state_save();
     }
 
-    /// Brings the rows of `control` into view: the font ones are the first of the tab, the
-    /// others end the same section. The `Shell` row may be taller than what is left, so its
+    /// Brings the rows of `control` into view: the font ones are the first of the tab, the shell
+    /// and folder ones end the same section, and the history is in the next. The `Shell` row may
+    /// be taller than what is left, so its
     /// title stays clear of the top fade.
     fn reveal_terminal_control(&self, control: TerminalControl, cx: &App) {
         let hidden = match control {
             TerminalControl::Size | TerminalControl::Family => px(0.0),
+            // The second section: enough to show all of it.
+            TerminalControl::History => {
+                let padding = cx.global::<TermothTheme>().geometry.spacing_md;
+                let heights = [0, 1]
+                    .map(|index| self.settings_scroll.bounds_for_item(index))
+                    .into_iter()
+                    .flatten()
+                    .fold(padding * 3.0, |sum, section| sum + section.size.height);
+                (heights - self.settings_scroll.bounds().size.height).max(px(0.0))
+            }
             TerminalControl::Shell | TerminalControl::Folder => {
                 let padding = cx.global::<TermothTheme>().geometry.spacing_md;
                 self.settings_scroll
@@ -258,12 +269,13 @@ impl WorkspaceView {
             return false;
         }
         if key == "tab" {
-            use TerminalControl::{Family, Folder, Shell, Size};
+            use TerminalControl::{Family, Folder, History, Shell, Size};
             let next = match (self.terminal_font.focus, mods.shift) {
-                (None | Some(Folder), false) | (Some(Family), true) => Size,
+                (None | Some(History), false) | (Some(Family), true) => Size,
                 (Some(Size), false) | (Some(Shell), true) => Family,
                 (Some(Family), false) | (Some(Folder), true) => Shell,
-                (Some(Shell), false) | (None | Some(Size), true) => Folder,
+                (Some(Shell), false) | (Some(History), true) => Folder,
+                (Some(Folder), false) | (None | Some(Size), true) => History,
             };
             self.terminal_font.focus = Some(next);
             self.reveal_terminal_control(next, cx);
@@ -301,6 +313,9 @@ impl WorkspaceView {
             }
             (Some(TerminalControl::Folder), "left" | "right" | "up" | "down" | "home" | "end") => {
                 self.step_start_folder(key, cx);
+            }
+            (Some(TerminalControl::History), "left" | "right" | "up" | "down" | "home" | "end") => {
+                self.step_history(key, cx);
             }
             (Some(TerminalControl::Family), "enter") if self.terminal_font.highlight.is_some() => {
                 self.apply_highlighted_font(cx);

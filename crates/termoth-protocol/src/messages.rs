@@ -2,7 +2,7 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExactCommand, HookHistory, HookHistoryQuery, Lane};
+use crate::{DaemonSettings, ExactCommand, HookHistory, HookHistoryQuery, Lane};
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
 ///
@@ -1248,6 +1248,9 @@ pub enum ClientMessage {
     /// [`DaemonMessage::MthopSessionAccounts`]. Send only when the daemon's `Pong` reports at
     /// least [`MTHOP_SESSION_ACCOUNTS_MIN_MINOR`].
     ListMthopSessionAccounts,
+    /// Replaces the settings of the daemon, answered with [`DaemonMessage::Ack`]. Send only when
+    /// the daemon's `Pong` reports at least [`crate::DAEMON_SETTINGS_MIN_MINOR`].
+    SetDaemonSettings(DaemonSettings),
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1334,6 +1337,9 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
+            Self::SetDaemonSettings(settings) => {
+                f.debug_tuple("SetDaemonSettings").field(settings).finish()
+            }
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1445,6 +1451,7 @@ impl ClientMessage {
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
             | Self::ListMthopSessionAccounts
+            | Self::SetDaemonSettings(_)
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }

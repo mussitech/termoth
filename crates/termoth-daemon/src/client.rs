@@ -5,16 +5,17 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
-    DAEMON_INFO_MIN_MINOR, DaemonMessage, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand,
-    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
-    LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
-    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
-    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
-    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
-    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary,
-    PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
+    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
+    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR,
+    MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState, MthopDismissReply,
+    MthopDismissRequest, MthopDismissSupport, MthopForgetRequest, MthopForgetResult,
+    MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable, MthopResumeOutcome,
+    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary, PaneId, PanePidInfo,
+    PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -530,6 +531,20 @@ impl DaemonClient {
         self.daemon_minor
             .get()
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
+    }
+
+    /// Replaces the daemon's settings. `false` from a daemon too old to take them.
+    pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(false);
+        }
+        match self
+            .request(ClientMessage::SetDaemonSettings(settings))
+            .await?
+        {
+            DaemonMessage::Ack => Ok(true),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
     }
 
     /// What each pane's program says it is doing. `None` from a daemon too old to say.

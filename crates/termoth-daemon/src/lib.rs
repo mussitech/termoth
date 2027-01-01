@@ -39,6 +39,7 @@ mod peer_pane;
 mod program_turn;
 mod scan_monitor;
 mod server;
+mod settings;
 mod store_worker;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
 // isolated to `sys.rs`.

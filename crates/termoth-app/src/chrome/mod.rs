@@ -8,6 +8,7 @@ pub mod asks_hub;
 pub mod click_sequence;
 pub mod context_menu;
 pub mod daemon_restart;
+pub mod daemon_rows;
 pub mod drag_preview;
 pub mod exact_command;
 pub mod find_bar;

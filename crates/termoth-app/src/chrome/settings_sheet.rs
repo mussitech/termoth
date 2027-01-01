@@ -10,6 +10,7 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::about::render_about_tab;
+use crate::chrome::daemon_rows::{DaemonRowsModel, daemon_rows};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::new_terminal_rows::{NewTerminalsModel, new_terminal_rows};
@@ -24,6 +25,7 @@ use crate::chrome::{
     overlay_hairline, text_tooltip, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
+use crate::daemon_settings::DaemonSettingsCommand;
 use crate::new_terminals::NewTerminalCommand;
 use crate::runtime::DaemonBuild;
 
@@ -74,6 +76,7 @@ pub struct SettingsSheetModel {
     pub details_copied: bool,
     pub terminal_font: TerminalFontModel,
     pub new_terminals: NewTerminalsModel,
+    pub daemon_rows: DaemonRowsModel,
     pub reduced_motion: bool,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
@@ -101,6 +104,7 @@ pub struct SettingsSheetActions {
     pub on_toggle_reduced_motion: UiAction,
     pub on_font_command: UiCallback<FontCommand>,
     pub on_new_terminal_command: UiCallback<NewTerminalCommand>,
+    pub on_daemon_settings_command: UiCallback<DaemonSettingsCommand>,
     pub on_select_forget_age: UiCallback<ForgetAge>,
     pub on_open_asks_hub: UiAction,
     pub on_toggle_surface_mode: UiAction,
@@ -842,6 +846,15 @@ fn render_general_tab(
                     &actions.on_new_terminal_command,
                 ))
                 .collect(),
+        ))
+        .child(settings_section(
+            theme,
+            "SESSIONS",
+            daemon_rows(
+                theme,
+                &model.daemon_rows,
+                &actions.on_daemon_settings_command,
+            ),
         ))
         .child(settings)
         .child(status)
