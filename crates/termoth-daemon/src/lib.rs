@@ -504,8 +504,8 @@ pub fn decode_render_delta(bytes: &[u8]) -> Result<RenderFrameDelta, DaemonError
 /// The runs that are not [`RunCells::Narrow`], as (row in `dirty_rows`, run in the row, mark).
 type RunMarks = Vec<(u32, u32, RunCells)>;
 
-// The scroll position, the exit codes and the run marks go after the encoded frame or snapshot, in
-// that order: older decoders ignore trailing bytes, and an older daemon sends fewer of them.
+// The scroll position, the exit codes, the run marks and the search's selected match go after the
+// encoded frame or snapshot, in that order: older decoders ignore trailing bytes, and an older daemon sends fewer of them.
 fn append_annotations(
     mut bytes: Vec<u8>,
     frame: &RenderFrameDelta,
@@ -521,6 +521,7 @@ fn append_annotations(
             }
         }
         bytes.extend(postcard::to_allocvec(&marks)?);
+        bytes.extend(postcard::to_allocvec(&frame.find)?);
     }
     Ok(bytes)
 }
@@ -536,7 +537,10 @@ fn read_annotations(rest: &[u8], frame: &mut RenderFrameDelta) -> Result<(), Dae
     if rest.is_empty() {
         return Ok(());
     }
-    let (marks, _): (RunMarks, _) = postcard::take_from_bytes(rest)?;
+    let (marks, rest): (RunMarks, _) = postcard::take_from_bytes(rest)?;
+    if !rest.is_empty() {
+        (frame.find, _) = postcard::take_from_bytes(rest)?;
+    }
     for run in frame.dirty_rows.iter_mut().flat_map(|row| &mut row.runs) {
         run.cells = RunCells::Narrow;
     }
@@ -682,6 +686,7 @@ async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termoth_protocol::FindMatch;
     use termoth_vt::{
         CellRun, CellStyle, CursorSnapshot, DirtyRow, KittyDelta, RenderColors, RenderDirtyKind,
         SemanticKind,
@@ -701,6 +706,7 @@ mod tests {
             kitty: KittyDelta::default(),
             scroll: None,
             exit_codes: Vec::new(),
+            find: None,
         };
         // What an older daemon sends.
         let old = postcard::to_allocvec(&frame)?;
@@ -711,6 +717,13 @@ mod tests {
             total_rows: 100,
         });
         frame.exit_codes.push(PromptExitCode { row: 2, code: 1 });
+        frame.find = Some(FindMatch {
+            index: 1,
+            row: 40,
+            col: 2,
+            end_row: 40,
+            end_col: 5,
+        });
         let run = |cells| CellRun {
             start_col: 0,
             cell_span: 2,

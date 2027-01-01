@@ -592,6 +592,8 @@ impl GhosttyPane {
             }
         };
 
+        let find = self.find_mark()?;
+
         // Explicitly consume dirty flags after all dirty rows and images have been copied out.
         // SAFETY: `self.render_state.0` is live.
         check_result(
@@ -631,6 +633,7 @@ impl GhosttyPane {
             kitty,
             scroll: Some(scroll),
             exit_codes,
+            find,
         })
     }
 

@@ -20,10 +20,14 @@ const MAX_PROMPT_MARKS: usize = 256;
 type RowAddress = (*mut core::ffi::c_void, u16);
 
 fn first_cell(tag: GhosttyPointTag, y: u32) -> GhosttyPoint {
+    cell(tag, 0, y)
+}
+
+fn cell(tag: GhosttyPointTag, x: u16, y: u32) -> GhosttyPoint {
     GhosttyPoint {
         tag,
         value: GhosttyPointValue {
-            coordinate: GhosttyPointCoordinate { x: 0, y },
+            coordinate: GhosttyPointCoordinate { x, y },
         },
     }
 }
@@ -43,8 +47,23 @@ impl TrackedRow {
     /// # Safety
     /// As [`TrackedRow::at_active_row`].
     pub(crate) unsafe fn at(terminal: GhosttyTerminal, tag: GhosttyPointTag, y: u32) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::at_cell(terminal, tag, 0, y) }
+    }
+
+    /// As [`TrackedRow::at`], on the cell in column `x`: the terminal moves it with its text,
+    /// also when a new width breaks the lines elsewhere.
+    ///
+    /// # Safety
+    /// As [`TrackedRow::at_active_row`].
+    pub(crate) unsafe fn at_cell(
+        terminal: GhosttyTerminal,
+        tag: GhosttyPointTag,
+        x: u16,
+        y: u32,
+    ) -> Self {
         let mut raw: GhosttyTrackedGridRef = ptr::null_mut();
-        let point = first_cell(tag, y);
+        let point = cell(tag, x, y);
         // SAFETY: `terminal` is live; on failure `raw` stays or is set to null, which every
         // tracked reference function accepts.
         let _ = unsafe { ghostty_terminal_grid_ref_track(terminal, point, &raw mut raw) };
@@ -53,12 +72,17 @@ impl TrackedRow {
 
     /// Where the row is now, counted from the oldest retained one; `None` once it is gone.
     pub(crate) fn screen_row(&self) -> Option<u32> {
+        self.screen_cell().map(|(_, row)| row)
+    }
+
+    /// The column and row where the cell is now, as [`TrackedRow::screen_row`] counts rows.
+    pub(crate) fn screen_cell(&self) -> Option<(u16, u32)> {
         let mut at = GhosttyPointCoordinate::default();
         // SAFETY: the handle is owned and not freed.
         let res = unsafe {
             ghostty_tracked_grid_ref_point(self.0, GHOSTTY_POINT_TAG_SCREEN, &raw mut at)
         };
-        (res == GHOSTTY_SUCCESS).then_some(at.y)
+        (res == GHOSTTY_SUCCESS).then_some((at.x, at.y))
     }
 
     /// `None` once the row was erased or discarded.

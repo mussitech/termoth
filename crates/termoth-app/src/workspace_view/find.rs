@@ -136,7 +136,7 @@ impl WorkspaceView {
             self.find_bar.show_screen_summary(summary);
             return;
         }
-        canvas.update(cx, |canvas, cx| canvas.follow_history_match(None, cx));
+        canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         if empty {
             self.close_daemon_search();
             self.find_bar.status = FindStatus::Idle;
@@ -227,7 +227,9 @@ impl WorkspaceView {
                     more,
                 };
                 if let Some(canvas) = canvas {
-                    canvas.update(cx, |canvas, cx| canvas.follow_history_match(selected, cx));
+                    canvas.update(cx, |canvas, cx| {
+                        canvas.follow_history_match(selected.is_some(), cx)
+                    });
                 }
             }
             FindReply::Answered(FindOutcome::Stopped) => {
@@ -258,7 +260,7 @@ impl WorkspaceView {
         self.find_search.wanted.pane = None;
         self.find_bar.screen_only = false;
         if let Some(canvas) = self.active_canvas() {
-            canvas.update(cx, |canvas, cx| canvas.follow_history_match(None, cx));
+            canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         }
         self.find_bar.status = if self.find_bar.query.is_empty() {
             FindStatus::Idle

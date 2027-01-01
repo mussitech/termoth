@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
-    AgentActivity, DaemonMessage, FindOutcome, FindStep, HookEventNotice, MouseInput, PaneId,
-    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest,
-    TerminalSize,
+    AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice, MouseInput,
+    PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo,
+    SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -641,6 +641,7 @@ struct FrameMeta {
     colors: RenderColors,
     scroll: Option<ScrollPosition>,
     exit_codes: Vec<PromptExitCode>,
+    find: Option<FindMatch>,
 }
 
 impl FrameMeta {
@@ -654,6 +655,7 @@ impl FrameMeta {
             colors: RenderColors::default(),
             scroll: None,
             exit_codes: Vec::new(),
+            find: None,
         }
     }
 
@@ -666,6 +668,7 @@ impl FrameMeta {
         self.colors = delta.colors;
         self.scroll = delta.scroll;
         self.exit_codes.clone_from(&delta.exit_codes);
+        self.find = delta.find;
     }
 }
 
@@ -1425,6 +1428,11 @@ impl PaneActor {
         self.has_vt_dirty = true;
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
+        self.flush_if_ready();
+    }
+
+    /// Renders now unless output is held back or no client can take a frame.
+    fn flush_if_ready(&mut self) {
         if self.sync_hold_deadline.is_none()
             && self.post_resize_hold_deadline.is_none()
             && self
@@ -1481,6 +1489,9 @@ impl PaneActor {
                 if !self.vt.alt_screen_active().unwrap_or(true) {
                     self.viewport_may_have_moved(before);
                 }
+                // The selected match may be another one on the same view.
+                self.has_vt_dirty = true;
+                self.flush_if_ready();
             }
             Err(err) => {
                 tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search error");
@@ -1585,10 +1596,11 @@ impl PaneActor {
             Ok(delta) => {
                 self.has_vt_dirty = false;
                 self.force_full_next_render = false;
-                // Output under a scrolled viewport changes no visible row, only the position, and
-                // the end of a command only its code.
+                // Output under a scrolled viewport changes no visible row, only the position, the
+                // end of a command only its code, and a search only its selected match.
                 let annotated = delta.scroll != self.last_frame_meta.scroll
-                    || delta.exit_codes != self.last_frame_meta.exit_codes;
+                    || delta.exit_codes != self.last_frame_meta.exit_codes
+                    || delta.find != self.last_frame_meta.find;
                 self.last_frame_meta.update_from(&delta);
                 if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed || annotated {
                     for sub in self.subscribers.values_mut() {
@@ -1613,6 +1625,7 @@ impl PaneActor {
 
         self.extract_dirty_into_subscribers();
 
+        let searcher = self.find.as_ref().map(|job| job.client_id);
         let mut closed_clients = Vec::new();
         for (&client_id, sub) in &mut self.subscribers {
             if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
@@ -1645,6 +1658,10 @@ impl PaneActor {
                 kitty,
                 scroll: self.last_frame_meta.scroll,
                 exit_codes: self.last_frame_meta.exit_codes.clone(),
+                find: self
+                    .last_frame_meta
+                    .find
+                    .filter(|_| searcher == Some(client_id)),
             };
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {

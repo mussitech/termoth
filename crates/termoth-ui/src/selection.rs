@@ -386,8 +386,9 @@ enum Chosen {
     /// One of the visible ones, moved by [`ViewportSearch::next_match`].
     #[default]
     Visible,
-    /// The one the daemon selected in the whole history, on its rows.
-    History(Option<FindMatch>),
+    /// The one the daemon selected in the whole history, where the last frame has it; none
+    /// while `false`, until the daemon has answered for what is typed.
+    History(bool),
 }
 
 /// Bounded in-viewport text search state with active match navigation.
@@ -485,7 +486,7 @@ impl ViewportSearch {
     }
 
     /// Marks the daemon's selected match instead of one of the visible ones.
-    pub fn follow_history(&mut self, selected: Option<FindMatch>) {
+    pub fn follow_history(&mut self, selected: bool) {
         self.chosen = Chosen::History(selected);
     }
 
@@ -510,7 +511,10 @@ impl ViewportSearch {
                     .collect()
             }
             Chosen::History(selected) => {
-                let chosen = selected.map_or_else(Vec::new, |hit| self.spans_of(hit, viewport));
+                let chosen = viewport
+                    .find_mark()
+                    .filter(|_| selected)
+                    .map_or_else(Vec::new, |hit| self.spans_of(hit, viewport));
                 let covered = |span: &SearchMatch| {
                     chosen.iter().any(|c| {
                         c.row == span.row
@@ -528,8 +532,8 @@ impl ViewportSearch {
         }
     }
 
-    /// The visible part of `hit`. Empty when the text there is no longer part of the query: output
-    /// or discarded history moved the rows since the daemon answered.
+    /// The visible part of `hit`. Empty when the text there is no longer part of the query: a
+    /// program drew over it.
     fn spans_of(&self, hit: FindMatch, viewport: &TerminalViewport) -> Vec<SearchMatch> {
         let Some(position) = viewport.scroll() else {
             return Vec::new();

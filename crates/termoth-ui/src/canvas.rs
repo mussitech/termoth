@@ -17,7 +17,7 @@ use gpui::{
     size, transparent_black,
 };
 use smallvec::smallvec;
-use termoth_protocol::{FindMatch, MouseInput, PaneId, PaneStatus, ScrollTo, TerminalSize};
+use termoth_protocol::{MouseInput, PaneId, PaneStatus, ScrollTo, TerminalSize};
 use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
@@ -799,10 +799,36 @@ impl TerminalCanvas {
         self.search.match_summary()
     }
 
-    /// Marks the match the daemon selected in the whole history, on the rows of its answer.
-    pub fn follow_history_match(&mut self, selected: Option<FindMatch>, cx: &mut Context<Self>) {
+    /// Marks the match the daemon selected in the whole history, where its frames have it; none
+    /// while `selected` is `false`.
+    pub fn follow_history_match(&mut self, selected: bool, cx: &mut Context<Self>) {
         self.search.follow_history(selected);
         cx.notify();
+    }
+
+    /// Where the selected match is drawn, from the canvas's corner, and the canvas's height.
+    #[must_use]
+    pub fn chosen_match_area(&self) -> (Option<Bounds<Pixels>>, Pixels) {
+        let cell = self.last_cell_size;
+        let area = self
+            .search
+            .highlights(&self.viewport)
+            .into_iter()
+            .filter(|&(_, chosen)| chosen)
+            .map(|(span, _)| {
+                let x = CANVAS_PADDING_X + f32::from(span.col_start) * cell.width.as_f32();
+                let y = CANVAS_PADDING_Y + f32::from(span.row) * cell.height.as_f32();
+                let width = f32::from(span.col_end.saturating_sub(span.col_start));
+                Bounds::new(
+                    point(px(x), px(y)),
+                    size(px(width * cell.width.as_f32()), cell.height),
+                )
+            })
+            .reduce(|all, next| all.union(&next));
+        let height = self
+            .last_bounds
+            .map_or(px(0.0), |bounds| bounds.size.height);
+        (area, height)
     }
 
     /// Marks one of the visible matches, moved by [`Self::search_next`].

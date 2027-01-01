@@ -59,6 +59,29 @@ struct Anchor {
     text: String,
 }
 
+/// The selected match, followed through output, discarded history and a new width.
+struct Mark {
+    index: u32,
+    alt: bool,
+    first: TrackedRow,
+    last: TrackedRow,
+}
+
+impl Mark {
+    /// `None` once either end is gone.
+    fn now(&self) -> Option<FindMatch> {
+        let (col, row) = self.first.screen_cell()?;
+        let (last_col, end_row) = self.last.screen_cell()?;
+        Some(FindMatch {
+            index: self.index,
+            row,
+            col,
+            end_row,
+            end_col: last_col.saturating_add(1),
+        })
+    }
+}
+
 /// What the terminal holds now, in rows counted from the oldest retained one.
 struct View {
     cols: u16,
@@ -87,6 +110,7 @@ pub(crate) struct Search {
     /// it is retained.
     dropped: Option<u64>,
     selected: Option<(u64, u16)>,
+    mark: Option<Mark>,
 }
 
 /// Lower case, with the Greek final sigma as the other sigma.
@@ -206,6 +230,18 @@ impl GhosttyPane {
 
     pub fn find_close(&mut self) {
         self.search = None;
+    }
+
+    /// Where the selected match is now, for the frame being rendered. `None` without one, on the
+    /// other screen, or once its rows are gone.
+    pub(crate) fn find_mark(&self) -> Result<Option<FindMatch>, VtError> {
+        let Some(mark) = self.search.as_ref().and_then(|search| search.mark.as_ref()) else {
+            return Ok(None);
+        };
+        if mark.alt != self.alt_screen_active()? {
+            return Ok(None);
+        }
+        Ok(mark.now())
     }
 
     /// The columns or rows the terminal has now. A program changes the columns by itself (modes 40
@@ -337,6 +373,7 @@ impl Search {
             hits: VecDeque::new(),
             dropped: None,
             selected: None,
+            mark: None,
         }
     }
 
@@ -515,6 +552,7 @@ impl Search {
             };
             let Some((index, hit)) = picked.and_then(|index| Some((index, *all.get(index)?)))
             else {
+                self.mark = None;
                 return Ok(FindOutcome::Found {
                     total: 0,
                     more,
@@ -531,14 +569,28 @@ impl Search {
 
         let row = u32::try_from(hit.row - self.base).unwrap_or(u32::MAX);
         let end_row = u32::try_from(hit.end_row - self.base).unwrap_or(u32::MAX);
-        if !self.shape.is_some_and(|shape| shape.alt) && (row < top || end_row >= top + rows) {
+        let alt = self.shape.is_some_and(|shape| shape.alt);
+        let index = u32::try_from(index + 1).unwrap_or(MAX_FIND_MATCHES);
+        let terminal = pane.raw_terminal();
+        // SAFETY: the terminal is live and the search is dropped before its allocator.
+        self.mark = Some(unsafe {
+            let tag = GHOSTTY_POINT_TAG_SCREEN;
+            let last_col = hit.end_col.saturating_sub(1);
+            Mark {
+                index,
+                alt,
+                first: TrackedRow::at_cell(terminal, tag, hit.col, row),
+                last: TrackedRow::at_cell(terminal, tag, last_col, end_row),
+            }
+        });
+        if !alt && (row < top || end_row >= top + rows) {
             pane.scroll_to_row(row.saturating_sub(rows / 2))?;
         }
         Ok(FindOutcome::Found {
             total: u32::try_from(all.len()).unwrap_or(MAX_FIND_MATCHES),
             more,
             selected: Some(FindMatch {
-                index: u32::try_from(index + 1).unwrap_or(MAX_FIND_MATCHES),
+                index,
                 row,
                 col: hit.col,
                 end_row,
