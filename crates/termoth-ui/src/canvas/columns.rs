@@ -42,19 +42,35 @@ fn is_right_to_left(ch: char) -> bool {
     )
 }
 
+/// Whether the character is an accent stacked on its letter. Its glyph may sit a little left of
+/// the letter's without being drawn before it, so it does not say where a cell starts.
+fn is_stacked_accent(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 /// Where a stretch of a shaped line has to move to stay on the grid: the byte its text starts
 /// at, and how far its glyphs go.
 type Shift = (usize, f32);
 
 /// The shifts a shaped line needs, one for each cell at which it leaves the grid. `xs` holds, by
-/// byte of the text, where the glyph starting there landed.
+/// byte of the text, where the leftmost glyph starting there landed. A cell starts at the
+/// leftmost of all its glyphs: a vowel sign may be drawn before the letter it is typed after.
 fn shifts(cells: &[Cell], xs: &[Option<f32>], cell_w: f32) -> Vec<Shift> {
     let first_col = cells.first().map_or(0, |&(_, col)| col);
     let mut shifts = Vec::new();
     let mut anchor: Option<(f32, u16)> = None;
-    for &(at, col) in cells {
+    for (i, &(at, col)) in cells.iter().enumerate() {
+        let end = cells.get(i + 1).map_or(xs.len(), |&(next, _)| next);
+        let glyphs = xs.get(at..end).into_iter().flatten().flatten();
         // A ligature has one glyph for several cells.
-        let Some(x) = xs.get(at).copied().flatten() else {
+        let Some(x) = glyphs.copied().reduce(f32::min) else {
             continue;
         };
         if let Some((from_x, from_col)) = anchor {
@@ -117,8 +133,12 @@ pub(super) fn shape_on_grid(
     }
     let mut xs = vec![None; line.text.len()];
     for glyph in line.runs.iter().flat_map(|run| run.glyphs.iter()) {
-        if let Some(x) = xs.get_mut(glyph.index) {
-            x.get_or_insert(glyph.position.x.as_f32());
+        let rest = line.text.get(glyph.index..).unwrap_or_default();
+        if !rest.starts_with(is_stacked_accent)
+            && let Some(x) = xs.get_mut(glyph.index)
+        {
+            let at = glyph.position.x.as_f32();
+            *x = Some(x.map_or(at, |other: f32| other.min(at)));
         }
     }
     let shifts = shifts(cells, &xs, cell_w.as_f32());
