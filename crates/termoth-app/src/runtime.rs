@@ -4,7 +4,6 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -12,7 +11,7 @@ use std::time::Duration;
 use gpui::Global;
 use termoth_daemon::{
     AttachedPane, DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity,
-    DaemonServer, sanitize_ipc_error_message,
+    DaemonServer, detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, HookEventNotice, HookEventSummary,
@@ -2880,18 +2879,7 @@ async fn connect_or_start_daemon(rt: &TokioHandle) -> Result<ConnectedDaemon, Da
 
     if let Some((daemon_bin, safe_cwd)) = sibling_daemon_binary() {
         tracing::info!(binary = %daemon_bin.display(), "spawning sibling termothd daemon");
-        let mut std_cmd = Command::new(&daemon_bin);
-        std_cmd
-            .current_dir(&safe_cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let std_cmd = detached_daemon_command(&daemon_bin, &safe_cwd);
 
         match tokio::process::Command::from(std_cmd).spawn() {
             Ok(child) => {
