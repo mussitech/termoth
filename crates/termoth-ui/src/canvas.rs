@@ -32,7 +32,10 @@ use self::mouse::ProgramMouse;
 use self::scrolling::Scrolling;
 use crate::fonts::{mono_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
-use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
+use crate::links::{
+    CARD_WIDTH, CONTINUED_INDENT, FileAction, FileLink, LinkTarget, MAX_ADDRESS_LINES, PathText,
+    ViewportLink, file_line, link_at, link_card_within, path_at,
+};
 use crate::scroll::WheelRows;
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
@@ -67,13 +70,21 @@ const RAIL_LEFT_INSET: f32 = 8.0;
 const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 /// How long a card brought by new output must be on screen before a press opens its link.
 const LINK_CARD_SETTLE: Duration = Duration::from_millis(300);
-/// Room over a link that fits the tallest tooltip.
-const LINK_TOOLTIP_ROOM: f32 = 400.0;
+/// How long the pointer rests on what may be a path before the disk is asked about it.
+const PATH_CHECK_DELAY: Duration = Duration::from_millis(60);
+/// Between a link and its card, and between the card and the window's edge.
+const LINK_CARD_GAP: f32 = 4.0;
+/// Padding and border of the card, top and bottom.
+const LINK_CARD_FRAME: f32 = 12.0;
 
 #[cfg(target_os = "macos")]
 const OPEN_LINK_HINT: &str = "⌘ click to open";
 #[cfg(not(target_os = "macos"))]
 const OPEN_LINK_HINT: &str = "Ctrl click to open";
+#[cfg(target_os = "macos")]
+const REVEAL_LINK_HINT: &str = "⌘ click to show";
+#[cfg(not(target_os = "macos"))]
+const REVEAL_LINK_HINT: &str = "Ctrl click to show";
 const REFUSED_LINK_HINT: &str = "Termoth does not open this kind of link";
 
 /// Whether the modifier that opens links is held. On macOS Ctrl+click is a right click.
@@ -140,6 +151,15 @@ struct LinkHover {
     _delay: Task<()>,
 }
 
+/// Text under the pointer that may be a path, and what the disk said.
+struct PathCheck {
+    at: GridPoint,
+    path: PathText,
+    /// `None` until the answer comes; then the file, if there is one to link to.
+    answer: Option<Option<FileLink>>,
+    _ask: Task<()>,
+}
+
 fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
     point(
         bounds.origin.x + px(CANVAS_PADDING_X),
@@ -172,6 +192,11 @@ pub enum TerminalCanvasEvent {
     Resize(TerminalSize),
     /// User activated a sanitized link (OSC 8 or printed address) with the link modifier held.
     OpenHyperlink(String),
+    /// The pointer rests on what may be a path. [`TerminalCanvas::path_answered`] or
+    /// [`TerminalCanvas::path_unanswered`] takes the answer.
+    FindPath(PathText),
+    /// User activated a path with the link modifier held, whose card showed `shown`.
+    OpenPath { path: PathText, shown: FileLink },
     /// Terminal canvas gained keyboard focus.
     Focused(PaneId),
     /// Signed scroll delta in terminal lines (positive = up into scrollback, negative = down).
@@ -193,6 +218,12 @@ impl fmt::Debug for TerminalCanvasEvent {
             Self::OpenHyperlink(uri) => f
                 .debug_struct("OpenHyperlink")
                 .field("uri_len", &uri.len())
+                .finish(),
+            Self::FindPath(path) => f.debug_tuple("FindPath").field(path).finish(),
+            Self::OpenPath { path, shown } => f
+                .debug_struct("OpenPath")
+                .field("path", path)
+                .field("shown", shown)
                 .finish(),
             Self::Focused(pane_id) => f.debug_tuple("Focused").field(pane_id).finish(),
             Self::ScrollLines(lines) => f.debug_tuple("ScrollLines").field(lines).finish(),
@@ -221,6 +252,8 @@ pub struct TerminalCanvas {
     _activation: Option<Subscription>,
     search: ViewportSearch,
     link_hover: Option<LinkHover>,
+    /// Only for the text last pointed at.
+    path_check: Option<PathCheck>,
     /// The link a modified press landed on; it opens if the release lands on it too.
     link_press: Option<ViewportLink>,
     /// The link of the card last drawn, and since when; only it can be pressed open.
@@ -306,7 +339,11 @@ impl TerminalCanvas {
         let keystrokes = cx.intercept_keystrokes(move |event, _, cx| {
             if !is_bare_modifier_key(&event.keystroke.key.to_ascii_lowercase()) {
                 // A dropped canvas has no card left to take away.
-                let _ = this.update(cx, Self::dismiss_link_hover);
+                let _ = this.update(cx, |canvas, cx| {
+                    // A command may change the files, or the machine.
+                    canvas.path_check = None;
+                    canvas.dismiss_link_hover(cx);
+                });
             }
         });
         Self {
@@ -321,6 +358,7 @@ impl TerminalCanvas {
             _activation: None,
             search: ViewportSearch::new(),
             link_hover: None,
+            path_check: None,
             link_press: None,
             link_card: None,
             pointer_row: None,
@@ -373,9 +411,99 @@ impl TerminalCanvas {
         }
     }
 
+    /// The link on a cell: an address, or a path that was found.
+    fn link_under(&self, at: GridPoint) -> Option<ViewportLink> {
+        let link = link_at(&self.viewport, at.row, at.col);
+        if link.as_ref().is_some_and(|link| link.target.opens()) {
+            return link;
+        }
+        let Some(path) = path_at(&self.viewport, at.row, at.col) else {
+            return link;
+        };
+        let check = self
+            .path_check
+            .as_ref()
+            .filter(|check| check.path == path)?;
+        match check.answer.as_ref()? {
+            Some(file) => Some(ViewportLink {
+                target: LinkTarget::File(file.clone()),
+                spans: path.spans,
+            }),
+            None => link,
+        }
+    }
+
+    /// Asks about the path at the pointer, once it rests there. Only the last one counts.
+    fn check_path(&mut self, at: Option<GridPoint>, cx: &mut Context<Self>) {
+        let Some(at) = at else {
+            // A button went down, or the pointer left. A pressed link still needs its answer.
+            if self.link_press.is_none() {
+                self.path_check = None;
+            }
+            return;
+        };
+        let Some(path) = path_at(&self.viewport, at.row, at.col) else {
+            self.path_check = None;
+            return;
+        };
+        if let Some(check) = self.path_check.as_mut().filter(|check| check.path == path) {
+            check.at = at;
+            return;
+        }
+        let asked = path.clone();
+        let ask = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATH_CHECK_DELAY).await;
+            // A dropped canvas needs no answer.
+            let _ = this.update(cx, |_, cx| cx.emit(TerminalCanvasEvent::FindPath(asked)));
+        });
+        self.path_check = Some(PathCheck {
+            at,
+            path,
+            answer: None,
+            _ask: ask,
+        });
+    }
+
+    /// Takes what [`TerminalCanvasEvent::FindPath`] asked for: `file` when `path` is a link.
+    pub fn path_answered(
+        &mut self,
+        path: &PathText,
+        file: Option<FileLink>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(check) = self.path_check.as_mut().filter(|check| check.path == *path) else {
+            return;
+        };
+        check.answer = Some(file.filter(|file| file_line(file).is_some()));
+        let at = check.at;
+        // Painting takes the link away again if the pointer is no longer on it.
+        if path_at(&self.viewport, at.row, at.col).as_ref() == Some(path)
+            && self.hover_link(Some(at), cx)
+        {
+            cx.notify();
+        }
+    }
+
+    /// Forgets the question about `path`, which cannot be answered now: the next move of the
+    /// pointer asks again.
+    pub fn path_unanswered(&mut self, path: &PathText, cx: &mut Context<Self>) {
+        if self
+            .path_check
+            .take_if(|check| check.path == *path)
+            .is_some()
+            && self
+                .link_hover
+                .as_ref()
+                .is_some_and(|hover| matches!(hover.link.target, LinkTarget::File(_)))
+        {
+            self.dismiss_link_hover(cx);
+        }
+    }
+
     /// Follows the pointer onto or off a link. Returns `true` when what is shown changed.
     fn hover_link(&mut self, at: Option<GridPoint>, cx: &mut Context<Self>) -> bool {
-        let found = at.and_then(|at| Some((at, link_at(&self.viewport, at.row, at.col)?)));
+        self.check_path(at, cx);
+        let found = at.and_then(|at| Some((at, self.link_under(at)?)));
         if let Some(at) = at
             && self.pointer_row != Some(at.row)
         {
@@ -431,17 +559,12 @@ impl TerminalCanvas {
         let top = origin.y.as_f32() + f32::from(first_row) * line_h;
         let bottom = origin.y.as_f32() + (f32::from(last_row) + 1.0) * line_h;
         let below = window.viewport_size().height.as_f32() - bottom;
-        let (anchor, y) = if top >= LINK_TOOLTIP_ROOM || top >= below {
-            (Anchor::BottomLeft, top - 4.0)
-        } else {
-            (Anchor::TopLeft, bottom + 4.0)
-        };
 
-        let hint = match hover.link.target {
-            LinkTarget::Open(_) => OPEN_LINK_HINT,
+        let hint = match &hover.link.target {
+            LinkTarget::File(file) if file.action == FileAction::Reveal => REVEAL_LINK_HINT,
+            LinkTarget::Open(_) | LinkTarget::File(_) => OPEN_LINK_HINT,
             LinkTarget::Refused(_) => REFUSED_LINK_HINT,
         };
-        let text = link_card(&hover.link.target);
         let typography = &theme.source.typography;
         let (mono, body, caption) = (
             typography.mono_metric,
@@ -451,6 +574,29 @@ impl TerminalCanvas {
         let (mono_size, mono_line) = TermothTheme::type_style_metrics(mono);
         let (open_size, open_line) = TermothTheme::type_style_metrics(body);
         let (hint_size, hint_line) = TermothTheme::type_style_metrics(caption);
+        // The card never covers its link: it goes where it fits whole, else where there is more
+        // room with less of the address. Without room for the rest there is no card, and so
+        // nothing to open.
+        let (above, below) = (top - 2.0 * LINK_CARD_GAP, below - 2.0 * LINK_CARD_GAP);
+        let card_within = |address_lines: usize| {
+            let text = link_card_within(&hover.link.target, address_lines);
+            let mono_lines =
+                text.written.len() + usize::from(text.sets.is_some()) + text.address.len();
+            let height = LINK_CARD_FRAME
+                + open_line.as_f32() * text.opens.len() as f32
+                + mono_line.as_f32() * mono_lines as f32
+                + hint_line.as_f32();
+            (text, height)
+        };
+        let (text, height) = (1..=MAX_ADDRESS_LINES)
+            .rev()
+            .map(card_within)
+            .find(|(_, height)| *height <= above.max(below))?;
+        let (anchor, y) = if height <= above {
+            (Anchor::BottomLeft, top - LINK_CARD_GAP)
+        } else {
+            (Anchor::TopLeft, bottom + LINK_CARD_GAP)
+        };
         // One line of text at a set height: a tall or wide glyph is clipped, never pushes.
         let line = |text: String, height: Pixels| {
             div()
@@ -465,7 +611,10 @@ impl TerminalCanvas {
                 .font(mono_font(TermothTheme::resolve_font_weight(mono.weight)))
                 .text_size(size)
                 .text_color(color)
-                .children(lines.into_iter().map(|text| line(text, height)))
+                .children(lines.into_iter().enumerate().map(|(index, text)| {
+                    let indent = if index == 0 { 0 } else { CONTINUED_INDENT };
+                    line(text, height).pl(size * (0.6 * indent as f32))
+                }))
         };
         let card = div()
             .w(px(CARD_WIDTH))
@@ -778,9 +927,11 @@ impl TerminalCanvas {
             self.clear_selection_state();
         }
         // Output that moves or rewrites the hovered link takes its tooltip away.
-        if self.link_hover.as_ref().is_some_and(|hover| {
-            link_at(&self.viewport, hover.at.row, hover.at.col).as_ref() != Some(&hover.link)
-        }) {
+        if self
+            .link_hover
+            .as_ref()
+            .is_some_and(|hover| self.link_under(hover.at).as_ref() != Some(&hover.link))
+        {
             self.link_hover = None;
             self.rewritten_under_pointer = true;
         }
@@ -1037,8 +1188,8 @@ impl TerminalCanvas {
         // output that swaps the text just before the click opens nothing.
         if opens_links(event.modifiers)
             && let Some(link_pt) = self.point_in_grid(event.position)
-            && let Some(link) = link_at(&self.viewport, link_pt.row, link_pt.col)
-            && matches!(link.target, LinkTarget::Open(_))
+            && let Some(link) = self.link_under(link_pt)
+            && link.target.opens()
         {
             self.selection_dragging = false;
             if event.click_count > 1 && opened.as_ref() == Some(&link) {
@@ -1198,10 +1349,20 @@ impl TerminalCanvas {
         self.end_drag();
         if let Some(pressed) = self.link_press.take()
             && let Some(pt) = self.point_in_grid(event.position)
-            && link_at(&self.viewport, pt.row, pt.col).as_ref() == Some(&pressed)
-            && let LinkTarget::Open(uri) = &pressed.target
+            && self.link_under(pt).as_ref() == Some(&pressed)
         {
-            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri.clone()));
+            match &pressed.target {
+                LinkTarget::Open(uri) => cx.emit(TerminalCanvasEvent::OpenHyperlink(uri.clone())),
+                LinkTarget::File(shown) => {
+                    if let Some(path) = path_at(&self.viewport, pt.row, pt.col) {
+                        cx.emit(TerminalCanvasEvent::OpenPath {
+                            path,
+                            shown: shown.clone(),
+                        });
+                    }
+                }
+                LinkTarget::Refused(_) => {}
+            }
             self.link_opened = Some(pressed);
             // The card comes back, so the next press needs no pointer move.
             if self.hover_link(Some(pt), cx) {
@@ -1643,7 +1804,7 @@ impl Element for TerminalGridElement {
             let openable = canvas
                 .link_hover
                 .as_ref()
-                .is_some_and(|hover| matches!(hover.link.target, LinkTarget::Open(_)));
+                .is_some_and(|hover| hover.link.target.opens());
             let program_owns = canvas.holds_button() || canvas.program_owns_mouse(modifiers);
             (canvas.link_hover.is_some(), openable, program_owns)
         });
@@ -2204,7 +2365,7 @@ fn paint_link_underline(
     window: &mut Window,
 ) {
     let color = match link.target {
-        LinkTarget::Open(_) => theme.colors.asa,
+        LinkTarget::Open(_) | LinkTarget::File(_) => theme.colors.asa,
         LinkTarget::Refused(_) => theme.colors.apagado,
     };
     let cell_w = metrics.cell_w.as_f32();

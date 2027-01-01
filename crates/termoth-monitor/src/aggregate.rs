@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use termoth_protocol::{CodingAgent, is_shell_or_wrapper};
+use termoth_protocol::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 
 use crate::{PaneResourceUsage, PaneTarget};
 
@@ -151,8 +151,8 @@ pub fn aggregate_process_tree(
 }
 
 /// [`aggregate_process_tree`] for records whose names may be stale: a process keeps the name it was
-/// first seen with, even after `exec`. A process that execs is a shell or a wrapper, so
-/// `current_name` is asked only about those, and only inside pane trees.
+/// first seen with, even after `exec`. `current_name` is asked only inside pane trees. It names the
+/// pane in place of a shell or a wrapper; for `shows_another_place` either name counts.
 pub(crate) fn aggregate_with_current_names(
     records: &[ProcessRecord],
     app_pid: u32,
@@ -206,6 +206,7 @@ pub(crate) fn aggregate_with_current_names(
         let mut process_count = 0usize;
         let mut rss_bytes = 0u64;
         let mut cpu_percent_sum = 0.0f64;
+        let mut elsewhere = false;
         let mut root_name: Option<String> = None;
         let mut best_foreground: Option<(usize, u64, u32, String)> = None;
         // The agent nearest the shell names the pane, whatever it spawns below itself.
@@ -237,13 +238,13 @@ pub(crate) fn aggregate_with_current_names(
                         (cpu_percent_sum + f64::from(rec.cpu_percent)).min(MAX_CPU_PERCENT);
                 }
 
-                let name = sanitize_process_name(&rec.name).map(|name| {
-                    if !is_shell_or_wrapper(&name) {
-                        return name;
-                    }
-                    current_name(pid)
-                        .and_then(|current| sanitize_process_name(&current))
-                        .unwrap_or(name)
+                let first_name = sanitize_process_name(&rec.name);
+                let current = current_name(pid).and_then(|current| sanitize_process_name(&current));
+                elsewhere |= first_name.as_deref().is_none_or(shows_another_place)
+                    || current.as_deref().is_some_and(shows_another_place);
+                let name = first_name.map(|name| match current {
+                    Some(current) if is_shell_or_wrapper(&name) => current,
+                    _ => name,
                 });
                 if let Some(name) = name {
                     if depth == 0 && root_name.is_none() {
@@ -271,16 +272,15 @@ pub(crate) fn aggregate_with_current_names(
                     }
                 }
 
-                if depth < MAX_TREE_DEPTH
-                    && enqueued_nodes < MAX_SUBTREE_NODES
-                    && let Some(children) = children_by_parent.get(&pid)
-                {
+                if let Some(children) = children_by_parent.get(&pid) {
                     for &child_pid in children {
-                        if enqueued_nodes >= MAX_SUBTREE_NODES {
-                            break;
-                        }
                         if child_pid == app_pid || Some(child_pid) == daemon_pid {
                             continue;
+                        }
+                        if depth >= MAX_TREE_DEPTH || enqueued_nodes >= MAX_SUBTREE_NODES {
+                            // Those left out are unknown.
+                            elsewhere = true;
+                            break;
                         }
                         if claimed_pids.insert(child_pid) {
                             enqueued_nodes += 1;
@@ -306,6 +306,7 @@ pub(crate) fn aggregate_with_current_names(
             shell_pid: target.shell_pid,
             foreground_process,
             agent_started_at,
+            shows_another_place: elsewhere,
             process_count,
             cpu_percent,
             rss_bytes,
