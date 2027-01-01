@@ -61,7 +61,7 @@ jobs:
             pkg-config
 
       # The cache holds the original archive. Its pinned digest is checked on every
-      # run, hit or miss, before any Cargo cache or build script runs.
+      # run, hit or miss, before any build script runs.
       - name: Restore Zig archive (linux x86_64)
         if: runner.os == 'Linux'
         id: zig-cache
@@ -104,16 +104,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      # Downloads only: the package command wipes its own build output every run,
-      # so caching target/ would cost quota and save nothing. This cache is saved after
-      # build scripts run, so its key must stay different from every key in ci.yml.
-      - name: Cache Cargo downloads
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: package-${{ matrix.name }}
-          cache-targets: false
-          cache-bin: false
-
       # artifacts.toml has no Linux digest yet, so on Linux the package command
       # accepts only a build from the pinned source, not a prebuilt library.
       - name: Select the pinned libghostty-vt source on Linux
@@ -126,6 +116,7 @@ jobs:
             echo "TERMOTH_VT_ZIG=$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux/zig"
           } >> "$GITHUB_ENV"
 
+      # No Cargo cache: a package must not be built from files another run could write.
       - name: Fetch crates (the package build is offline)
         run: cargo fetch --locked
 
