@@ -6369,6 +6369,7 @@ dependencies = [
  "async-channel",
  "embed-resource",
  "gpui",
+ "rustix",
  "serde",
  "serde_json",
  "termoth-daemon",

@@ -1,3 +1,4 @@
+mod local_files;
 mod resume;
 mod terminal_font;
 mod update_flow;
@@ -35,7 +36,7 @@ use termoth_ui::layout::{
 };
 use termoth_ui::{
     ScrollCommand, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent, TerminalViewport,
-    TermothTheme, detect_session_badge, mono_font, pointer_tracker, sanitize_hyperlink_uri,
+    TermothTheme, address_to_open, detect_session_badge, mono_font, pointer_tracker,
     scroll_shortcut, smart_session_title,
 };
 
@@ -3776,11 +3777,15 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::OpenHyperlink(uri) => {
-                if let Some(safe_uri) = sanitize_hyperlink_uri(uri) {
-                    cx.open_url(&safe_uri);
+                if let Some(address) = address_to_open(uri) {
+                    cx.open_url(&address);
                 } else {
                     tracing::debug!("blocked disallowed OSC 8 hyperlink URI");
                 }
+            }
+            TerminalCanvasEvent::FindPath(path) => self.find_path(pane_id, path, None, cx),
+            TerminalCanvasEvent::OpenPath { path, shown } => {
+                self.find_path(pane_id, path, Some(shown.clone()), cx);
             }
             TerminalCanvasEvent::ScrollLines(lines) => {
                 if self.palette.open
