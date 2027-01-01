@@ -1,15 +1,17 @@
 use std::error::Error;
 
+use gpui::http_client::Url;
 use termoth_protocol::PaneId;
 use termoth_ui::{
-    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, MAX_BADGE_SCAN_BYTES,
-    MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_SEARCH_MATCHES,
-    MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO,
-    MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, MAX_VIEWPORT_TEXT_BYTES,
-    MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode, SessionBadgeKind,
-    SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection, TerminalViewport,
-    ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge, encode_paste_bytes,
-    hyperlink_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
+    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, LinkTarget,
+    MAX_BADGE_SCAN_BYTES, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES,
+    MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH,
+    MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
+    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
+    SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
+    TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge,
+    encode_paste_bytes, link_at, link_card, sanitize_hyperlink_uri, shape_mono_run,
+    smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -580,6 +582,7 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         "https://[/",
         "https://[]/",
         "https://[::1]:99999/",
+        "https://***/x",
         "https://evil%2eexample.com/",
         "https://example.com/\x00null",
         "https://example.com/\x07bell",
@@ -610,6 +613,137 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // What the card cannot show whole is not opened: the real host and every recipient.
+    let label = "a".repeat(60);
+    let long_host = [label.as_str(); 5].join(".");
+    let hidden = [
+        format!("mailto:support@evil.com,{long_host},x%40good.com"),
+        format!("mailto:x@{long_host}"),
+        format!("https://good.com@evil.com:{}443/", "0".repeat(260)),
+        format!("https://1.2.3.0x{}4/", "0".repeat(100)),
+        format!("https://{long_host}/"),
+        // Invisible characters the parser drops, in a host short enough for DNS.
+        format!("https://{}evil.com/", "\u{ad}\u{34f}".repeat(2)),
+        format!("https://[{}1]/", "0000:".repeat(40)),
+        "mailto:a@evil.com,boss%40evil.com".to_owned(),
+        "mailto:a,boss%40evil.com,@good.com".to_owned(),
+        "mailto:a;b@good.com".to_owned(),
+        "mailto:a%2Cb@good.com".to_owned(),
+        "mailto:a%3bb@good.com".to_owned(),
+        "mailto:boss%40evil.com@good.com".to_owned(),
+        // More than the card can name whole.
+        format!("mailto:{}@good.com", "a".repeat(500)),
+        // Headers that add recipients, however short, and line breaks that start a header.
+        "mailto:a@good.com?to=c@d.test".to_owned(),
+        "mailto:a@good.com?%20CC%20=c@d.test".to_owned(),
+        "mailto:a@good.com?subject=x%0d%0abcc:c@d.test".to_owned(),
+        "mailto:a%0A@good.com".to_owned(),
+        // Hosts that are read otherwise than written.
+        "https://0x7f000001/".to_owned(),
+        "https://1.2.3.4./".to_owned(),
+        "https://\u{ff47}ood.com/".to_owned(),
+        format!("mailto:a@good.com?body={}&%62cc=c@d.test", "x".repeat(300)),
+    ];
+    for uri in &hidden {
+        assert_eq!(sanitize_hyperlink_uri(uri), None, "{uri:?}");
+    }
+
+    // Whatever else is long, what opens shows its host and recipient whole.
+    let host = [label.as_str(); 4].join(".");
+    for (uri, whole) in [
+        (
+            format!("https://{}@{host}:65535/{label}", "good.com".repeat(40)),
+            format!("Opens {host}:65535"),
+        ),
+        (
+            format!("mailto:{label}@{host}?body={}", "x".repeat(300)),
+            format!("Writes to {label}@{host}"),
+        ),
+    ] {
+        assert_eq!(sanitize_hyperlink_uri(&uri).as_ref(), Some(&uri));
+        assert_eq!(link_card(&LinkTarget::Open(uri)).opens.concat(), whole);
+    }
+
+    // The rule itself: the first line of the card names what the address parser opens.
+    let thai = "\u{e01}".repeat(30);
+    let thai_ascii = Url::parse(&format!("https://{thai}.com/"))?;
+    let thai_ascii = thai_ascii.host_str().ok_or("no host")?;
+    for (uri, opens) in [
+        (
+            "https://good.com@evil.com/".to_owned(),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            format!("https://good.com{}@evil.com/", "\u{1242b}".repeat(165)),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            format!(
+                "https://good.com{}@evil.com/",
+                "\u{2800}\u{ad}\u{34f}".repeat(30)
+            ),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            "https://good.com:000443@evil.com:00443/".to_owned(),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            "http://good.com@evil.com:08443/x".to_owned(),
+            "Opens evil.com:8443".to_owned(),
+        ),
+        (
+            "https://[2001:DB8::1]:8080/".to_owned(),
+            "Opens [2001:db8::1]:8080".to_owned(),
+        ),
+        (
+            "https://[2001:0db8::1]/".to_owned(),
+            "Opens [2001:db8::1]".to_owned(),
+        ),
+        (
+            "https://Evil.com./".to_owned(),
+            "Opens evil.com.".to_owned(),
+        ),
+        (
+            "https://xn--e1afmkfd.xn--p1ai/".to_owned(),
+            "Opens xn--e1afmkfd.xn--p1ai".to_owned(),
+        ),
+        (
+            "https://\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.\u{440}\u{444}/".to_owned(),
+            "Opens xn--e1afmkfd.xn--p1ai".to_owned(),
+        ),
+        // DNS counts the ASCII form: this label is 90 bytes as written.
+        (
+            format!("https://{thai}.com/"),
+            format!("Opens {thai_ascii}"),
+        ),
+    ] {
+        assert_eq!(sanitize_hyperlink_uri(&uri).as_ref(), Some(&uri), "{uri:?}");
+        let parsed = Url::parse(&uri)?;
+        let host = parsed.host_str().ok_or("no host")?;
+        let port = parsed
+            .port()
+            .map_or_else(String::new, |port| format!(":{port}"));
+        assert_eq!(format!("Opens {host}{port}"), opens);
+        let card = link_card(&LinkTarget::Open(uri));
+        assert_eq!(card.opens.concat(), opens);
+        assert!(card.address.len() <= 6);
+    }
+    let mail = "mailto:a@example.com?subject=hi&body=1%0A2";
+    assert_eq!(sanitize_hyperlink_uri(mail).as_deref(), Some(mail));
+    let card = link_card(&LinkTarget::Open(mail.to_owned()));
+    assert_eq!(card.opens.concat(), "Writes to a@example.com");
+    assert_eq!(card.sets.as_deref(), Some("Also sets: subject, body"));
+    // A host as written never stands alone, where it could pass for the destination.
+    let lookalike = "https://\u{435}x\u{430}mple.com/".to_owned();
+    assert_eq!(
+        link_card(&LinkTarget::Open(lookalike)).written.concat(),
+        "Written as \u{435}x\u{430}mple.com"
+    );
+    // A refused address never says that it opens.
+    let refused = link_card(&LinkTarget::Refused("https://good.com\\@evil.com/".into()));
+    assert!(refused.opens.is_empty());
+
     // Enforce URI length cap.
     let oversized = format!(
         "https://example.com/{}",
@@ -639,11 +773,90 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         kitty: KittyDelta::default(),
     })?;
     assert_eq!(
-        hyperlink_at(&viewport, 0, 2),
-        Some("https://example.com/docs".to_owned())
+        link_at(&viewport, 0, 2).map(|link| link.target),
+        Some(LinkTarget::Open("https://example.com/docs".to_owned()))
     );
-    assert_eq!(hyperlink_at(&viewport, 0, 4), None);
-    assert_eq!(hyperlink_at(&viewport, 1, 1), None);
+    assert_eq!(link_at(&viewport, 0, 4), None);
+    assert!(matches!(
+        link_at(&viewport, 1, 1).map(|link| link.target),
+        Some(LinkTarget::Refused(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn printed_link_bounds_and_refusal_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(20, 8, 10, 20))?;
+    let mut viewport = TerminalViewport::new(20, 8)?;
+    // A wide character before a bracketed address that wraps, then addresses never to open.
+    pane.feed(
+        concat!(
+            "\u{6f22}(https://example.com/a_(b)/long).\r\n",
+            "https://a.test/\\x\r\n",
+            "\x1b]8;;file:///etc/hosts\x1b\\https://ok.test\x1b]8;;\x1b\\",
+        )
+        .as_bytes(),
+    )?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+
+    let link = link_at(&viewport, 1, 0).ok_or("wrapped address not found")?;
+    assert_eq!(
+        link.target,
+        LinkTarget::Open("https://example.com/a_(b)/long".to_owned())
+    );
+    // Columns 3 of the first row (after the wide character and bracket) to the end of the path.
+    assert!(!link.contains(0, 2) && link.contains(0, 3));
+    assert!(link.contains(1, 12) && !link.contains(1, 13));
+    assert_eq!(link_at(&viewport, 0, 2), None);
+    assert_eq!(link_at(&viewport, 1, 13), None);
+
+    // A backslash refuses the whole address, never a shorter one.
+    assert_eq!(link_at(&viewport, 2, 0), None);
+    // The declared link wins over the printed text and is only shown.
+    let declared = link_at(&viewport, 3, 0).ok_or("declared link not found")?;
+    assert!(matches!(declared.target, LinkTarget::Refused(_)));
+
+    // Emoji that the width tables get wrong shift no column and cut no address; a mark that
+    // cannot be placed makes the address no link at all.
+    let mut pane = GhosttyPane::new(GridSizePx::new(20, 4, 10, 20))?;
+    let mut viewport = TerminalViewport::new(20, 4)?;
+    pane.feed("\u{26a0}\u{fe0f} https://a.test/abcd\r\nhttps://a.test/e\u{301}".as_bytes())?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    let open = LinkTarget::Open("https://a.test/abcd".to_owned());
+    let link = link_at(&viewport, 1, 1).ok_or("address after an emoji not found")?;
+    assert_eq!(link.target, open);
+    assert!(!link.contains(0, 2) && link.contains(0, 3));
+    assert_eq!(link_at(&viewport, 2, 0), None);
+
+    // Emoji and kana on both sides leave no doubt when each takes its two columns.
+    for line in [
+        "\u{2705} https://a.test/x \u{1f680}",
+        "\u{30b5}\u{30fc}\u{30d0}\u{30fc} https://a.test/x \u{30b5}\u{30fc}\u{30d0}\u{30fc}",
+    ] {
+        let mut pane = GhosttyPane::new(GridSizePx::new(40, 2, 10, 20))?;
+        let mut viewport = TerminalViewport::new(40, 2)?;
+        pane.feed(line.as_bytes())?;
+        viewport.apply_delta(&pane.render_delta()?)?;
+        let col = if line.starts_with('\u{2705}') { 3 } else { 9 };
+        let link = link_at(&viewport, 0, col).ok_or("address between wide characters")?;
+        assert_eq!(link.target, LinkTarget::Open("https://a.test/x".to_owned()));
+        assert!(!link.contains(0, col - 1) && link.contains(0, col + 15));
+        assert!(!link.contains(0, col + 16));
+    }
+
+    // The address under what opens: blank look-alikes are written out, and a long one is cut.
+    let card = |uri: String| link_card(&LinkTarget::Open(uri));
+    assert_eq!(
+        card("https://good.test\u{2800}@evil.test/".to_owned())
+            .address
+            .concat(),
+        "https://good.test‹U+2800›@evil.test/"
+    );
+    let mail = card(format!("mailto:a/b@evil.test?body={}", "x".repeat(300)));
+    assert!(mail.address.concat().starts_with("mailto:a/b@evil.test?"));
+    assert!(mail.address.concat().ends_with('…'));
+    assert_eq!(mail.sets.as_deref(), Some("Also sets: body"));
 
     Ok(())
 }

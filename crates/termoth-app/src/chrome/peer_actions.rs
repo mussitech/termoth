@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use gpui::Task;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use termoth_protocol::{MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest};
 
@@ -29,6 +30,9 @@ pub fn is_forgettable_name(name: &str) -> bool {
 }
 
 const FORGET_DIALOG_ID: &str = "forget-sessions";
+
+/// The names the notice's tooltip lists before it counts the rest.
+const SUMMARY_NAMES: usize = 10;
 
 /// A closed session as the person saw it. `name` is already sanitised.
 #[derive(Clone, PartialEq, Eq)]
@@ -248,18 +252,17 @@ impl ForgetPlan {
             1 => format!("1 message sent to {to} was never delivered and will be deleted."),
             n => format!("{n} messages sent to {to} were never delivered and will be deleted."),
         };
+        // What is lost comes before the names, which may be many.
         ConfirmationText {
             id: FORGET_DIALOG_ID,
             title: title.into(),
-            body: body.into(),
+            body: format!(
+                "{deleted} An agent waiting for an answer from {to} is told that none will come. \
+                 {body}"
+            )
+            .into(),
             names,
-            after: Some(
-                format!(
-                    "{deleted} An agent waiting for an answer from {to} is told that none will \
-                     come. {history} The conversation files are not touched."
-                )
-                .into(),
-            ),
+            after: Some(format!("{history} The conversation files are not touched.").into()),
             confirm: confirm.into(),
             confirm_enabled: true,
             destructive: true,
@@ -293,28 +296,27 @@ impl ForgetPlan {
             MthopForgetReply::Answered(results) => results,
             MthopForgetReply::Unsupported => {
                 return ForgetReport::nothing_forgotten(
-                    "Nothing was forgotten: this daemon is too old to forget sessions.",
+                    "Nothing was forgotten: this daemon is too old.",
                 );
             }
             MthopForgetReply::TooManySessions => {
                 return ForgetReport::nothing_forgotten(
-                    "Nothing was forgotten: too many sessions in one request.",
+                    "Nothing was forgotten: too many sessions at once.",
                 );
             }
             MthopForgetReply::TooManyPending => {
                 return ForgetReport::nothing_forgotten(
-                    "Nothing was forgotten: earlier forget requests are still running.",
+                    "Nothing was forgotten: earlier requests still run.",
                 );
             }
             MthopForgetReply::NoAnswer => {
                 return ForgetReport::unknown(
-                    "Forget sessions: the daemon did not answer in time, so the result is \
-                     unknown. Check the list.",
+                    "Forget: no answer in time, result unknown. Check the list.",
                 );
             }
             MthopForgetReply::Failed(raw) => {
                 return ForgetReport::unknown(format!(
-                    "Forget sessions: the result is unknown ({}). Check the list.",
+                    "Forget: result unknown, check the list ({}).",
                     reason(raw)
                 ));
             }
@@ -325,33 +327,36 @@ impl ForgetPlan {
                 .iter()
                 .find(|result| result.key == target.request.key)
                 .map(|result| &result.outcome);
-            let sentence = match outcome {
+            let (refused, why) = match outcome {
                 Some(MthopForgetOutcome::Forgotten) => {
                     report.forgotten.push(target.name.clone());
                     continue;
                 }
                 Some(MthopForgetOutcome::Refused(why)) => match why {
-                    MthopForgetRefusal::StillOpen => "Not forgotten, still open:".to_owned(),
+                    MthopForgetRefusal::StillOpen => (true, "still open".to_owned()),
                     MthopForgetRefusal::InvalidName => {
-                        "Not forgotten, mthop cannot be given this name:".to_owned()
+                        (true, "mthop cannot be given the name".to_owned())
                     }
-                    MthopForgetRefusal::Gone => "Not confirmed, no longer listed under this name \
-                                                 (renamed, removed, or the daemon restarted):"
-                        .to_owned(),
+                    MthopForgetRefusal::Gone => (
+                        false,
+                        "no longer listed (renamed, removed, or the daemon restarted)".to_owned(),
+                    ),
                     MthopForgetRefusal::Changed => {
-                        "Not forgotten, used or got more messages since you saw it:".to_owned()
+                        (true, "used or messaged since you saw it".to_owned())
                     }
                 },
                 // The daemon also fails one it ran `mthop` for and could not read back.
-                Some(MthopForgetOutcome::Failed(raw)) => {
-                    format!("Not confirmed as forgotten ({}):", reason(raw))
-                }
-                None => "The daemon gave no answer for:".to_owned(),
+                Some(MthopForgetOutcome::Failed(raw)) => (false, reason(raw)),
+                None => (false, "the daemon gave no answer".to_owned()),
             };
             let name = target.name.clone();
-            match report.kept.iter_mut().find(|(said, _)| *said == sentence) {
-                Some((_, names)) => names.push(name),
-                None => report.kept.push((sentence, vec![name])),
+            match report.kept.iter_mut().find(|kept| kept.why == why) {
+                Some(kept) => kept.names.push(name),
+                None => report.kept.push(KeptSessions {
+                    refused,
+                    why,
+                    names: vec![name],
+                }),
             }
         }
         report
@@ -388,13 +393,65 @@ impl ForgetNotice {
     }
 }
 
+/// The sessions not reported as forgotten for one reason.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeptSessions {
+    /// Whether the daemon says it left them; otherwise what happened to them is not confirmed.
+    pub refused: bool,
+    pub why: String,
+    pub names: Vec<String>,
+}
+
+/// Prints no name and no reason, which may carry the daemon's text.
+impl fmt::Debug for KeptSessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptSessions")
+            .field("refused", &self.refused)
+            .field("names_len", &self.names.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A report as its notice says it: one line, and what its tooltip says.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ForgetSummary {
+    pub line: String,
+    pub tooltip: Vec<String>,
+}
+
+impl fmt::Debug for ForgetSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForgetSummary")
+            .field("line_len", &self.line.len())
+            .field("tooltip_len", &self.tooltip.len())
+            .finish()
+    }
+}
+
+/// The name of a lone session, or how many there are.
+fn one_or_count(names: &[String]) -> String {
+    match names {
+        [one] => one.clone(),
+        many => format!("{} sessions", many.len()),
+    }
+}
+
+/// At most [`SUMMARY_NAMES`] of `names`, the rest counted.
+fn list_names(lines: &mut Vec<String>, names: &[String]) {
+    lines.extend(names.iter().take(SUMMARY_NAMES).cloned());
+    let more = names.len().saturating_sub(SUMMARY_NAMES);
+    if more > 0 {
+        lines.push(format!("{more} more"));
+    }
+}
+
 /// How a request ended. Names are kept apart from the app's sentences.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ForgetReport {
     /// The names the daemon reports as forgotten, and no others.
     pub forgotten: Vec<String>,
-    /// Every other session of an answer: each sentence once, with the names it is about.
-    pub kept: Vec<(String, Vec<String>)>,
+    /// Every other session of an answer: each reason once, with the names it is about.
+    pub kept: Vec<KeptSessions>,
     /// Set, with no names, when there was no answer per session.
     pub notice: Option<ForgetNotice>,
 }
@@ -408,6 +465,72 @@ impl ForgetReport {
     #[must_use]
     pub fn unknown(text: impl Into<String>) -> Self {
         Self::notice(ForgetNotice::ResultUnknown(text.into()))
+    }
+
+    /// Whether all that was asked was done, which needs nothing from the person.
+    #[must_use]
+    pub fn leaves_by_itself(&self) -> bool {
+        self.notice.is_none() && self.kept.is_empty() && !self.forgotten.is_empty()
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> ForgetSummary {
+        if let Some(notice) = &self.notice {
+            return ForgetSummary {
+                line: notice.text().to_owned(),
+                tooltip: vec![notice.text().to_owned()],
+            };
+        }
+        let mut tooltip = Vec::new();
+        if self.kept.is_empty() {
+            let line = format!("Forgotten {}", one_or_count(&self.forgotten));
+            tooltip.push(line.clone());
+            // A lone name is already in the line.
+            if self.forgotten.len() > 1 {
+                list_names(&mut tooltip, &self.forgotten);
+            }
+            return ForgetSummary { line, tooltip };
+        }
+        let not = if self.kept.iter().all(|kept| kept.refused) {
+            "not forgotten"
+        } else {
+            "not confirmed as forgotten"
+        };
+        let left: Vec<String> = self
+            .kept
+            .iter()
+            .flat_map(|kept| kept.names.iter().cloned())
+            .collect();
+        let why: Vec<&str> = self.kept.iter().map(|kept| kept.why.as_str()).collect();
+        let why = why.join("; ");
+        let line = if self.forgotten.is_empty() {
+            let mut not = not.to_owned();
+            if let Some(first) = not.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{not}, {why}: {}", one_or_count(&left))
+        } else {
+            format!(
+                "Forgotten {}, {not} {}: {why}",
+                self.forgotten.len(),
+                left.len()
+            )
+        };
+        // Not the line: each name and reason is said once.
+        if !self.forgotten.is_empty() {
+            tooltip.push("Forgotten:".to_owned());
+            list_names(&mut tooltip, &self.forgotten);
+        }
+        for kept in &self.kept {
+            let not = if kept.refused {
+                "Not forgotten"
+            } else {
+                "Not confirmed as forgotten"
+            };
+            tooltip.push(format!("{not}, {}:", kept.why));
+            list_names(&mut tooltip, &kept.names);
+        }
+        ForgetSummary { line, tooltip }
     }
 
     fn notice(notice: ForgetNotice) -> Self {
@@ -438,6 +561,10 @@ pub struct PeerForget {
     pub running: Option<ForgetPlan>,
     /// How the last request ended.
     pub report: Option<ForgetReport>,
+    /// Takes a successful report down. Dropping it cancels.
+    pub leaving: Option<Task<()>>,
+    /// The successful report is fading out.
+    pub fading: bool,
 }
 
 /// What the keyboard is on in a confirmation.
@@ -598,7 +725,7 @@ mod tests {
         assert_eq!(listed[..2], ["peer-9", "peer-10"]);
         assert!(text.names[..2].iter().all(|listed| listed.note.is_some()));
         assert!(text.names[2..].iter().all(|listed| listed.note.is_none()));
-        assert!(text.after.is_some_and(|after| after.contains("40")));
+        assert!(text.body.contains("40"));
     }
 
     #[test]
@@ -643,7 +770,7 @@ mod tests {
         let kept: Vec<_> = report
             .kept
             .iter()
-            .flat_map(|(_, names)| names.clone())
+            .flat_map(|kept| kept.names.clone())
             .collect();
         let others: Vec<_> = (2..=7).map(|key| format!("peer-{key}")).collect();
         assert_eq!(kept, others);

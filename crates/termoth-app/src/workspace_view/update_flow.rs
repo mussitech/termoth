@@ -252,7 +252,7 @@ impl WorkspaceView {
         };
         self.update.updates.installed_newer = false;
         self.update.ready = None;
-        self.say_in_footer(refusal);
+        self.notices.update = Some(refusal.to_string());
         self.check_installed_build(cx);
     }
 
