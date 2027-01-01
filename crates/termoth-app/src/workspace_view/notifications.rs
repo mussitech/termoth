@@ -1,28 +1,35 @@
 //! The view's side of [`crate::notify`], and the keyboard on the rows of
 //! [`crate::chrome::attention_rows`].
 
+use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
+use gpui::{AnyWindowHandle, App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
 use termoth_protocol::PaneId;
 
 use super::reduced_motion::Motion;
-use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
-use crate::agent_panes::{AgentState, agent_state};
+use super::{DaemonConnectionState, JumpTrigger, WorkspaceView, unix_now_ms};
 use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, AttentionModel};
 use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::control_plane_state::SettingsSection;
-use crate::notify::{Notice, Notifier, pane_of_tag, waits};
+use crate::notify::{Clicked, Notice, Notifier, clicked, waits};
+use crate::notify_windows::SharedWindows;
 use crate::reduced_motion::MotionChoice;
-use crate::state_persist::SavedSwitch;
+use crate::state_persist::default_ui_state_path;
 use crate::system::{Permission, ask_notification_permission};
 
 #[derive(Debug)]
 pub(super) struct Notifications {
-    /// Off until the person turns it on.
-    pub(super) saved: SavedSwitch,
+    /// The setting as this window last read it. Off until the person turns it on.
+    on: bool,
+    windows: SharedWindows,
     notifier: Notifier,
+    /// The window a click comes to, once it is drawn.
+    window: Option<AnyWindowHandle>,
+    listening: bool,
+    /// A click that came before the daemon had said what waits.
+    clicked: Option<String>,
     permission: Option<Permission>,
     focus: Option<AttentionControl>,
     row: ScrollHandle,
@@ -30,10 +37,22 @@ pub(super) struct Notifications {
 }
 
 impl Notifications {
-    pub(super) fn new(choice: Option<bool>) -> Self {
+    pub(super) fn new() -> Self {
+        let dir = default_ui_state_path()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.join("notify")));
+        Self::in_dir(dir)
+    }
+
+    fn in_dir(dir: Option<PathBuf>) -> Self {
+        let mut windows = SharedWindows::new(dir);
         Self {
-            saved: SavedSwitch::new(choice),
+            on: windows.on(),
+            windows,
             notifier: Notifier::default(),
+            window: None,
+            listening: false,
+            clicked: None,
             permission: None,
             focus: None,
             row: ScrollHandle::new(),
@@ -41,13 +60,13 @@ impl Notifications {
         }
     }
 
-    fn on(&self) -> bool {
-        self.saved.choice == Some(true)
+    pub(super) fn set_front(&mut self, active: bool) {
+        self.windows.set_front(active);
     }
 
     pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
         AttentionModel {
-            notify: self.on(),
+            notify: self.on,
             permission: self.permission,
             focus: self.focus,
             notify_row: self.row.clone(),
@@ -55,6 +74,11 @@ impl Notifications {
             system_motion: motion.system,
             motion_row: motion.row.clone(),
         }
+    }
+
+    /// What takes back all that this window shows.
+    fn withdraw_all(&mut self) -> Vec<Notice> {
+        self.notifier.clear(&mut self.windows.turn())
     }
 }
 
@@ -68,55 +92,122 @@ fn post(notices: Vec<Notice>, cx: &mut App) {
 }
 
 impl WorkspaceView {
-    /// A click on a notification shows its terminal, and does nothing else.
-    pub(super) fn listen_for_notification_clicks(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let window = window.window_handle();
+    /// Called once the window is there.
+    pub(super) fn attach_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications.window = Some(window.window_handle());
+        self.notifications.set_front(window.is_window_active());
+        if self.notifications.on {
+            self.listen_for_notification_clicks(cx);
+        }
+    }
+
+    /// Only once the setting is on, so that the system is not touched before.
+    fn listen_for_notification_clicks(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.notifications.window else {
+            return;
+        };
+        if std::mem::replace(&mut self.notifications.listening, true) {
+            return;
+        }
         let view = cx.weak_entity();
         cx.on_system_notification_response(move |response, cx| {
             let view = view.clone();
             let _ = window.update(cx, move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.open_notification(&response.tag, window, cx);
+                    this.open_notification(response.tag.to_string(), window, cx);
                 });
             });
         });
     }
 
-    fn open_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click on a notification shows what it is about, and does nothing else.
+    fn open_notification(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
         cx.activate(true);
         window.activate_window();
+        self.notifications.clicked = Some(tag);
+        self.open_clicked_notification(window, cx);
+    }
+
+    /// Goes to what was clicked, once the daemon has said what waits. A target that is gone
+    /// leaves the window as it is.
+    pub(super) fn open_clicked_notification(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected)
+            || !self.control_plane.has_snapshot()
+        {
+            return;
+        }
+        let Some(target) = self
+            .notifications
+            .clicked
+            .take()
+            .and_then(|tag| clicked(&tag))
+        else {
+            return;
+        };
+        let (pane, list) = match target {
+            Clicked::Wait { run, .. } if run != self.daemon_run() => return,
+            Clicked::Wait {
+                pane: Some(pane), ..
+            } if self.workspace.contains_pane(pane) => (Some(pane), false),
+            Clicked::Wait {
+                pane: None,
+                approval: true,
+                ..
+            } => (None, true),
+            Clicked::Wait { .. } => return,
+            Clicked::More => (
+                None,
+                !self
+                    .panes
+                    .keys()
+                    .any(|&pane| self.pane_needs_you(pane).is_some()),
+            ),
+        };
+        self.dismiss_inline_rename_if_active(window, cx);
         if self.control_plane.settings_open {
             self.close_settings(window, cx);
         }
         self.close_transient_overlays(cx);
-        match pane_of_tag(tag) {
-            Some(pane) => self.jump_to_waiting(pane, JumpTrigger::Direct, window, cx),
-            None => self.go_to_next_waiting(None, JumpTrigger::Direct, window, cx),
+        match pane {
+            Some(pane) => self.jump_to_waiting(pane, JumpTrigger::Enter, window, cx),
+            None if list => self.open_asks_hub(window, cx),
+            None => self.go_to_next_waiting(None, JumpTrigger::Enter, window, cx),
         }
+        // The system may have opened it with `Enter` or `Space`, still held.
+        self.enter_repeat_guard.arm_opening(Instant::now());
         cx.notify();
     }
 
+    /// The daemon run that pane and approval ids belong to.
+    fn daemon_run(&self) -> u64 {
+        let daemon = self.layout_daemon;
+        daemon
+            .instance_id
+            .or(daemon.pid.map(u64::from))
+            .unwrap_or(0)
+    }
+
     /// Tells the system of the waits that began, and takes back those that ended.
-    pub(super) fn sync_notifications(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // Without a daemon no wait is known to have ended.
-        if !self.notifications.on()
+    pub(super) fn sync_notifications(&mut self, cx: &mut Context<Self>) {
+        // Until this connection lists its asks, no wait is known to have ended.
+        if !self.notifications.on
             || !matches!(self.daemon_state, DaemonConnectionState::Connected)
+            || !self.control_plane.has_snapshot()
         {
             return;
         }
+        let Some(connection) = self.control_plane.active_connection_generation() else {
+            return;
+        };
         let answering: Vec<PaneId> = self
             .panes
             .keys()
             .copied()
-            .filter(|&pane| {
-                self.agent_kind(pane).is_some()
-                    && agent_state(self.pane_waiting(pane), self.agent_bar.panes.reported(pane))
-                        == Some(AgentState::WaitingForYou)
-            })
+            .filter(|&pane| self.agent_kind(pane).is_some() && self.pane_needs_you(pane).is_some())
             .collect();
         let waits = waits(&self.control_plane.pending_asks, &answering, |pane| {
             let workspace = pane.and_then(|pane| {
@@ -130,29 +221,58 @@ impl WorkspaceView {
                 workspace.map_or_else(String::new, |p| self.sanitize(&p.name)),
             )
         });
-        let may_send = !window.is_window_active();
-        let notices = self
-            .notifications
-            .notifier
-            .update(Instant::now(), &waits, may_send);
+        let run = self.daemon_run();
+        let notices = self.notifications.notifier.update(
+            unix_now_ms(),
+            run,
+            connection,
+            &waits,
+            &mut self.notifications.windows.turn(),
+        );
         post(notices, cx);
     }
 
-    fn set_notifications(&mut self, on: bool, window: &Window, cx: &mut Context<Self>) {
-        if on == self.notifications.on() {
+    /// Takes up a change of the setting made in another window.
+    pub(super) fn refresh_notification_choice(&mut self, cx: &mut Context<Self>) {
+        let on = self.notifications.windows.on();
+        if on == self.notifications.on {
             return;
         }
-        let unsaved = self.layout_pending();
-        self.notifications.saved.choose(on, unsaved);
-        self.schedule_ui_state_save();
+        self.notifications.on = on;
         if on {
-            self.ask_to_notify(cx);
-            self.sync_notifications(window, cx);
+            self.listen_for_notification_clicks(cx);
         } else {
             self.notifications.permission = None;
-            post(self.notifications.notifier.clear(), cx);
+            let notices = self.notifications.withdraw_all();
+            post(notices, cx);
         }
         cx.notify();
+    }
+
+    /// Takes back what this window shows, as it goes away.
+    pub(super) fn take_back_notifications(&mut self, cx: &mut App) -> Vec<Task<()>> {
+        self.notifications.on = false;
+        self.notifications
+            .withdraw_all()
+            .into_iter()
+            .filter_map(|notice| match notice {
+                Notice::Dismiss(tag) => Some(cx.dismiss_system_notification(&tag)),
+                Notice::Show(_) => None,
+            })
+            .collect()
+    }
+
+    fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.refresh_notification_choice(cx);
+        if on == self.notifications.on {
+            return;
+        }
+        self.notifications.windows.choose(on);
+        self.refresh_notification_choice(cx);
+        if on {
+            self.ask_to_notify(cx);
+            self.sync_notifications(cx);
+        }
     }
 
     fn ask_to_notify(&mut self, cx: &mut Context<Self>) {
@@ -173,7 +293,7 @@ impl WorkspaceView {
     /// The window is in front again, maybe from the system's settings. A refusal means the system
     /// already asked, so asking again shows no dialog.
     pub(super) fn recheck_notification_refusal(&mut self, cx: &mut Context<Self>) {
-        if self.notifications.on() && self.notifications.permission == Some(Permission::Refused) {
+        if self.notifications.on && self.notifications.permission == Some(Permission::Refused) {
             self.ask_to_notify(cx);
         }
     }
@@ -182,8 +302,8 @@ impl WorkspaceView {
     pub(super) fn open_attention_rows(&mut self, cx: &mut Context<Self>) {
         self.notifications.focus = None;
         self.refresh_system_motion(cx);
-        if self.notifications.on()
-            && self.control_plane.settings_section == SettingsSection::General
+        self.refresh_notification_choice(cx);
+        if self.notifications.on && self.control_plane.settings_section == SettingsSection::General
         {
             self.ask_to_notify(cx);
         }
@@ -192,11 +312,10 @@ impl WorkspaceView {
     pub(super) fn run_attention_command(
         &mut self,
         command: AttentionCommand,
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
         match command {
-            AttentionCommand::Notify(on) => self.set_notifications(on, window, cx),
+            AttentionCommand::Notify(on) => self.set_notifications(on, cx),
             AttentionCommand::Motion(choice) => self.choose_motion(choice, cx),
         }
     }
@@ -207,7 +326,6 @@ impl WorkspaceView {
         &mut self,
         key: &str,
         mods: &Modifiers,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.control_plane.settings_section != SettingsSection::General
@@ -242,10 +360,10 @@ impl WorkspaceView {
                 return self.handle_terminal_font_key(key, mods, cx);
             }
             (AttentionControl::Notify, "left" | "up" | "home") => {
-                self.set_notifications(false, window, cx);
+                self.set_notifications(false, cx);
             }
             (AttentionControl::Notify, "right" | "down" | "end") => {
-                self.set_notifications(true, window, cx);
+                self.set_notifications(true, cx);
             }
             (AttentionControl::Motion, "left" | "up" | "right" | "down" | "home" | "end") => {
                 self.step_motion(key, cx);

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::reduced_motion::{MotionChoice, saved_motion};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
@@ -267,24 +267,12 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub reduced_motion: Option<MotionChoice>,
-    /// Whether to notify when an agent waits, as the person chose; absent until they do.
-    #[serde(
-        default,
-        deserialize_with = "bool_or_none",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub notify_when_waiting: Option<bool>,
     /// The terminal's font and text size, as the person chose them.
     #[serde(flatten)]
     pub terminal_font: TerminalFontChoice,
     /// The shell and folder of new terminals, as the person chose them.
     #[serde(flatten)]
     pub new_terminals: NewTerminalChoice,
-}
-
-/// A value that is not a boolean counts as never chosen instead of failing the file.
-fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
 /// A saved choice of one window, on or off unless said otherwise. While `None` the default stands.
@@ -333,7 +321,6 @@ impl Default for PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
-            notify_when_waiting: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }
@@ -419,7 +406,6 @@ impl PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
-            notify_when_waiting: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }

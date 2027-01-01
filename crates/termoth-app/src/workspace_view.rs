@@ -721,6 +721,8 @@ impl WorkspaceView {
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.enter_repeat_guard.release_may_be_lost(Instant::now());
+            this.notifications.set_front(window.is_window_active());
+            this.refresh_notification_choice(cx);
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -736,15 +738,26 @@ impl WorkspaceView {
         let exact_view_sub = cx.observe_self(|this, _| this.sync_exact_command());
 
         // Quitting does not always drop the view, so the saver is finished here too.
-        let app_quit_sub = cx.on_app_quit(|this, _| {
+        let app_quit_sub = cx.on_app_quit(|this, cx| {
             this.save_before_quit();
-            std::future::ready(())
+            let taken_back = this.take_back_notifications(cx);
+            async move {
+                for dismissed in taken_back {
+                    dismissed.await;
+                }
+            }
         });
         // With its window closed the view is gone before the app quits.
-        cx.on_release(|this, _| this.save_before_quit()).detach();
+        cx.on_release(|this, cx| {
+            this.save_before_quit();
+            for dismissed in this.take_back_notifications(cx) {
+                dismissed.detach();
+            }
+        })
+        .detach();
         // Looked for at once, so that Settings rarely opens without the shells.
         cx.defer_in(window, |this, _, cx| this.find_shells(cx));
-        cx.defer_in(window, Self::listen_for_notification_clicks);
+        cx.defer_in(window, Self::attach_notifications);
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -874,6 +887,8 @@ impl WorkspaceView {
             loop {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
                 let keep_alive = this.update(cx, |view, cx| {
+                    view.refresh_notification_choice(cx);
+                    view.sync_notifications(cx);
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
                         if view.agent_bar.panes.any() {
@@ -970,7 +985,7 @@ impl WorkspaceView {
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             reduced_motion,
-            notifications: Notifications::new(persisted_ui.notify_when_waiting),
+            notifications: Notifications::new(),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
             update: UpdateFlow::start(cx),
@@ -1028,7 +1043,6 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.saved.choice;
-        snapshot.notify_when_waiting = self.notifications.saved.choice;
         snapshot.terminal_font = self.terminal_font.saved.choice.clone();
         snapshot.new_terminals = self.new_terminals.saved.choice.clone();
         self.write_sessions(&mut snapshot);
@@ -3794,7 +3808,6 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.saved.choice;
-        mine.notify_when_waiting = self.notifications.saved.choice;
         mine.terminal_font = self.terminal_font.saved.choice.clone();
         mine.new_terminals = self.new_terminals.saved.choice.clone();
         // Before reading, so that no other window goes on from what is read here.
@@ -3813,10 +3826,6 @@ impl WorkspaceView {
         self.persisted_ui.reduced_motion = self
             .reduced_motion
             .load(self.persisted_ui.reduced_motion, cx);
-        self.persisted_ui.notify_when_waiting = self
-            .notifications
-            .saved
-            .load(self.persisted_ui.notify_when_waiting);
         self.persisted_ui.terminal_font = self
             .terminal_font
             .saved
@@ -4817,7 +4826,8 @@ impl WorkspaceView {
                 cx.notify();
             }
         }
-        self.sync_notifications(window, cx);
+        self.open_clicked_notification(window, cx);
+        self.sync_notifications(cx);
     }
 
     fn sync_existing_panes(
@@ -6687,7 +6697,7 @@ impl WorkspaceView {
             if let Some(command) = font_zoom_command(mods, key) {
                 self.run_font_command(command, cx);
                 cx.notify();
-            } else if self.handle_attention_key(key, mods, window, cx)
+            } else if self.handle_attention_key(key, mods, cx)
                 || self.handle_terminal_font_key(key, mods, cx)
             {
                 cx.notify();
@@ -9999,9 +10009,9 @@ impl Render for WorkspaceView {
                 },
                 on_attention: {
                     let view = view.clone();
-                    Rc::new(move |command, window, cx| {
+                    Rc::new(move |command, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.run_attention_command(command, window, cx);
+                            this.run_attention_command(command, cx);
                         });
                     })
                 },
