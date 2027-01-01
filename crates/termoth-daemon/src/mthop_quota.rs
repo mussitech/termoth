@@ -13,7 +13,7 @@ use termoth_redact::Redactor;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::mthop_command::{MthopRunner, Output, RunError};
+use crate::mthop_command::{MthopRunner, Output, RunError, version};
 
 /// `mthop` asks every account's tool at once and gives each 30 seconds.
 const USAGE_LIMIT: Duration = Duration::from_secs(45);
@@ -23,7 +23,7 @@ const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 /// The least time between two runs, also when a refresh is asked for or a run failed.
 const REFRESH_GAP: Duration = Duration::from_secs(30);
 /// The first `mthop` with `usage --json`.
-const USAGE_SINCE: (u32, u32) = (0, 2);
+const USAGE_SINCE: (u32, u32, u32) = (0, 2, 0);
 const MAX_ENTRIES: usize = 256;
 const MAX_ACCOUNT_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 200;
@@ -104,15 +104,14 @@ impl Inner {
             return read;
         }
         let args = ["--version"];
-        let version = self.runner.read_only(&program, &args, home);
-        let version = tokio::time::timeout(VERSION_LIMIT, version)
+        let asked = self.runner.read_only(&program, &args, home);
+        let found = tokio::time::timeout(VERSION_LIMIT, asked)
             .await
             .ok()
             .and_then(Result::ok)
-            .filter(|output| output.status.success())
-            .and_then(|output| major_minor(&output.stdout));
-        match version {
-            Some(version) if version < USAGE_SINCE => MthopQuota::TooOld,
+            .and_then(|output| version(&output));
+        match found {
+            Some(found) if found < USAGE_SINCE => MthopQuota::TooOld,
             _ => failed("mthop did not report the usage"),
         }
     }
@@ -278,12 +277,6 @@ impl MthopQuotaReader {
     }
 }
 
-/// Of `mthop --version`, a plain semver.
-fn major_minor(stdout: &[u8]) -> Option<(u32, u32)> {
-    let mut parts = std::str::from_utf8(stdout).ok()?.trim().split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-}
-
 /// A name that cannot be read as an option or as anything but itself.
 fn is_account_name(name: &str) -> bool {
     name.len() <= MAX_ACCOUNT_BYTES
@@ -302,12 +295,10 @@ fn failed(reason: &str) -> MthopQuota {
 mod tests {
     use std::error::Error;
     use std::fs;
-    use std::io::Write as _;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
 
     use super::*;
     use crate::mthop_command::Limit;
+    use crate::mthop_command::testing::script;
 
     struct Sandbox(PathBuf);
 
@@ -315,23 +306,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    /// Written by a child, so no thread of this process ever holds it open for writing while
-    /// another forks.
-    fn script(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
-        let mut writer = Command::new("/bin/sh")
-            .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let mut input = writer.stdin.take().ok_or("no stdin")?;
-        writeln!(input, "#!/bin/sh\n{body}")?;
-        drop(input);
-        if !writer.wait()?.success() {
-            return Err("could not write a script".into());
-        }
-        Ok(())
     }
 
     #[tokio::test]

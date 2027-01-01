@@ -1,4 +1,4 @@
-//! Runs `mthop forget` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
+//! Runs `mthop forget`, `mthop close` and what only reads, and finds `mthop`. `mthop`'s own commands are the only way
 //! Termoth changes what is on the bus. The commands run here are a fixed list, and the program gets its arguments
 //! directly, never through a shell string. `mthop resume` is not run here: it needs a terminal, so
 //! `mthop_resume` starts it in a new pane.
@@ -36,15 +36,35 @@ const PRINT_PATH: &str = r#"printf '\n__TERMOTH_PATH__%s__TERMOTH_PATH__\n' "$PA
 pub(crate) enum MthopCommand<'a> {
     /// `mthop forget -- <names>`.
     Forget(&'a [String]),
+    /// `mthop close -- <ids>`.
+    Close(&'a [String]),
+    /// `mthop --version`.
+    Version,
 }
 
 impl<'a> MthopCommand<'a> {
     fn args(self) -> impl Iterator<Item = &'a str> {
-        let Self::Forget(names) = self;
-        ["forget", "--"]
-            .into_iter()
-            .chain(names.iter().map(String::as_str))
+        let (fixed, values): (&[&str], &[String]) = match self {
+            Self::Forget(names) => (&["forget", "--"], names),
+            Self::Close(ids) => (&["close", "--"], ids),
+            Self::Version => (&["--version"], &[]),
+        };
+        fixed
+            .iter()
+            .copied()
+            .chain(values.iter().map(String::as_str))
     }
+}
+
+/// Of `mthop --version`, a plain `major.minor.patch`; `None` for anything else.
+pub(crate) fn version(output: &Output) -> Option<(u32, u32, u32)> {
+    if !output.status.success() {
+        return None;
+    }
+    let mut parts = std::str::from_utf8(&output.stdout).ok()?.trim().split('.');
+    let mut next = || parts.next()?.parse().ok();
+    let version = (next()?, next()?, next()?);
+    parts.next().is_none().then_some(version)
 }
 
 /// Why `mthop` gave no result. The texts are shown to the person.
@@ -271,6 +291,11 @@ impl MthopRunner {
 }
 
 impl Turn<'_> {
+    /// Has the next run look `mthop` up again.
+    pub(crate) fn look_again(&mut self) {
+        *self.program = None;
+    }
+
     /// Finds `mthop`, and keeps it until a run fails. A miss is looked up again next time, as it
     /// may get installed.
     pub(crate) async fn locate(&mut self) -> Result<(), RunError> {
@@ -300,6 +325,32 @@ impl Turn<'_> {
             *self.program = None;
         }
         result
+    }
+}
+
+/// For the tests that make up a shell and an `mthop`.
+#[cfg(all(test, unix))]
+pub(crate) mod testing {
+    use std::error::Error;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Written by a child, so no thread of this process ever holds it open for writing while
+    /// another forks, which would make running it fail.
+    pub(crate) fn script(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = writer.stdin.take().ok_or("no stdin")?;
+        writeln!(input, "#!/bin/sh\n{body}")?;
+        drop(input);
+        if !writer.wait()?.success() {
+            return Err("could not write a script".into());
+        }
+        Ok(())
     }
 }
 

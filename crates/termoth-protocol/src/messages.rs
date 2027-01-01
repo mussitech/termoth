@@ -58,6 +58,138 @@ pub const MTHOP_RESUME_MIN_MINOR: u16 = 11;
 /// [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_QUOTA_MIN_MINOR: u16 = 12;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadMthopDismissSupport`] and [`ClientMessage::DismissMthopQuestions`]. Same
+/// rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_DISMISS_MIN_MINOR: u16 = 13;
+
+/// Whether the daemon can have `mthop` close questions.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopDismissSupport {
+    Available,
+    NotInstalled,
+    /// `mthop` is older than 0.2.1.
+    TooOld,
+    /// A short fixed reason.
+    Failed(String),
+}
+
+impl fmt::Debug for MthopDismissSupport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Available => f.write_str("Available"),
+            Self::NotInstalled => f.write_str("NotInstalled"),
+            Self::TooOld => f.write_str("TooOld"),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
+/// One open question to close, as the person saw it: these three fields of its
+/// [`PendingAskSummary`], unchanged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopDismissRequest {
+    pub ask_id: String,
+    /// Who asked whom.
+    pub title: String,
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for MthopDismissRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopDismissRequest")
+            .field("ask_id_len", &self.ask_id.len())
+            .field("title_len", &self.title.len())
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
+}
+
+/// Why the daemon would not close a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopDismissRefusal {
+    /// The bus has no question with this id.
+    Gone,
+    Answered,
+    /// No reply was expected any more.
+    AlreadyClosed,
+    /// Who asked whom, or when, is not what was shown, as after a rename.
+    Changed,
+}
+
+/// What happened to one question of [`ClientMessage::DismissMthopQuestions`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopDismissOutcome {
+    /// It was open, `mthop` was run, and the bus no longer expects a reply.
+    Closed,
+    Refused(MthopDismissRefusal),
+    /// A short fixed reason.
+    Failed(String),
+}
+
+impl fmt::Debug for MthopDismissOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("Closed"),
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopDismissResult {
+    pub ask_id: String,
+    pub outcome: MthopDismissOutcome,
+}
+
+impl fmt::Debug for MthopDismissResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopDismissResult")
+            .field("ask_id_len", &self.ask_id.len())
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
+/// What happened to [`ClientMessage::DismissMthopQuestions`] as a whole.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopDismissReply {
+    /// One result per question, in the order asked.
+    Done(Vec<MthopDismissResult>),
+    NotInstalled,
+    /// `mthop` is older than 0.2.1.
+    TooOld,
+    /// Another dismissal is running.
+    Busy,
+    /// Nothing was sent to `mthop`. A short fixed reason.
+    Failed(String),
+}
+
+impl fmt::Debug for MthopDismissReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Done(results) => f
+                .debug_struct("Done")
+                .field("results_len", &results.len())
+                .finish(),
+            Self::NotInstalled => f.write_str("NotInstalled"),
+            Self::TooOld => f.write_str("TooOld"),
+            Self::Busy => f.write_str("Busy"),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
 /// Which of a plan's limits an entry is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopQuotaWindow {
@@ -267,6 +399,9 @@ pub enum MthopBusState {
 /// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
 /// [`crate::MAX_FRAME_BYTES`] before payload allocation.
 pub const MAX_PENDING_ASKS: usize = 256;
+
+/// Maximum number of questions in one [`ClientMessage::DismissMthopQuestions`]: all a list holds.
+pub const MAX_MTHOP_DISMISS: usize = MAX_PENDING_ASKS;
 
 /// Maximum number of [`MthopPeerSummary`] entries returned in a single [`DaemonMessage::MthopPeersList`].
 ///
@@ -950,6 +1085,17 @@ pub enum ClientMessage {
         size: TerminalSize,
         account: String,
     },
+    /// Whether questions can be closed, answered with [`DaemonMessage::MthopDismissSupport`].
+    /// Runs `mthop --version`, so the reply can take some seconds. Send only when the daemon's
+    /// `Pong` reports at least [`MTHOP_DISMISS_MIN_MINOR`].
+    ReadMthopDismissSupport,
+    /// Have `mthop` stop waiting for a reply to open questions, at most [`MAX_MTHOP_DISMISS`],
+    /// answered with [`DaemonMessage::MthopQuestionsDismissed`]. The daemon checks each against
+    /// the bus first; each session that asked is told by `mthop`. Same version rule as
+    /// [`ClientMessage::ReadMthopDismissSupport`].
+    DismissMthopQuestions {
+        questions: Vec<MthopDismissRequest>,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1023,6 +1169,11 @@ impl fmt::Debug for ClientMessage {
                 .debug_struct("ResumeMthopSessionOn")
                 .field("session", session)
                 .finish_non_exhaustive(),
+            Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
+            Self::DismissMthopQuestions { questions } => f
+                .debug_struct("DismissMthopQuestions")
+                .field("questions_len", &questions.len())
+                .finish(),
             Self::ForgetMthopSessions { sessions } => f
                 .debug_struct("ForgetMthopSessions")
                 .field("sessions_len", &sessions.len())
@@ -1117,6 +1268,8 @@ impl ClientMessage {
             | Self::ResumeMthopSession { .. }
             | Self::ReadMthopQuota { .. }
             | Self::ResumeMthopSessionOn { .. }
+            | Self::ReadMthopDismissSupport
+            | Self::DismissMthopQuestions { .. }
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1246,6 +1399,14 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::ReadMthopQuota`].
     MthopQuota {
         quota: MthopQuota,
+    },
+    /// Reply to [`ClientMessage::ReadMthopDismissSupport`].
+    MthopDismissSupport {
+        support: MthopDismissSupport,
+    },
+    /// Reply to [`ClientMessage::DismissMthopQuestions`].
+    MthopQuestionsDismissed {
+        reply: MthopDismissReply,
     },
 }
 
@@ -1395,6 +1556,14 @@ impl fmt::Debug for DaemonMessage {
                 .field("outcome", outcome)
                 .finish(),
             Self::MthopQuota { .. } => f.debug_struct("MthopQuota").finish_non_exhaustive(),
+            Self::MthopDismissSupport { support } => f
+                .debug_struct("MthopDismissSupport")
+                .field("support", support)
+                .finish(),
+            Self::MthopQuestionsDismissed { reply } => f
+                .debug_struct("MthopQuestionsDismissed")
+                .field("reply", reply)
+                .finish(),
             Self::MthopSessionsForgotten { results } => f
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
@@ -1440,6 +1609,8 @@ impl DaemonMessage {
             | Self::MthopResumableSessions { .. }
             | Self::MthopSessionResumed { .. }
             | Self::MthopQuota { .. }
+            | Self::MthopDismissSupport { .. }
+            | Self::MthopQuestionsDismissed { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

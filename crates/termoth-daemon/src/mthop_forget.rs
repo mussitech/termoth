@@ -239,8 +239,8 @@ mod tests {
     use std::error::Error;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::process::{Command, Stdio};
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::process::Command;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rusqlite::Connection;
@@ -248,6 +248,7 @@ mod tests {
 
     use super::*;
     use crate::mthop_command::Limit;
+    use crate::mthop_command::testing::script;
 
     /// Only ends a test that would hang.
     const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -284,10 +285,10 @@ mod tests {
                     (name, pid, i64::try_from(used_at)?),
                 )?;
             }
-            sandbox.script("bin/mthop", mthop)?;
+            script(&sandbox.root.join("bin/mthop"), mthop)?;
             let bin = sandbox.root.join("bin");
-            sandbox.script(
-                "shell",
+            script(
+                &sandbox.root.join("shell"),
                 &format!(
                     "echo 'profile noise'\nprintf '{0}%s{0}\\n' '{1}'",
                     "__TERMOTH_PATH__",
@@ -295,21 +296,6 @@ mod tests {
                 ),
             )?;
             Ok(sandbox)
-        }
-
-        /// Written by a child, so no thread of this process ever holds it open for writing while
-        /// another forks, which would make running it fail.
-        fn script(&self, name: &str, body: &str) -> TestResult {
-            let mut writer = Command::new("/bin/sh")
-                .args(["-c", "cat > \"$0\" && chmod +x \"$0\""])
-                .arg(self.root.join(name))
-                .stdin(Stdio::piped())
-                .spawn()?;
-            let mut input = writer.stdin.take().ok_or("no stdin")?;
-            writeln!(input, "#!/bin/sh\n{body}")?;
-            drop(input);
-            assert!(writer.wait()?.success());
-            Ok(())
         }
 
         fn forgetter(&self, limit: Limit) -> Result<MthopForgetter, Box<dyn Error>> {
