@@ -8,10 +8,12 @@ There are **no published downloads yet**: you build it from source.
 
 No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README names them, run them by their full path, such as `target/release/termoth` (`target\release\termoth.exe` on Windows).
 
+On Windows, Termoth cannot resume or forget [mthop](https://www.npmjs.com/package/mthop) sessions yet.
+
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down. Drag the sidebar edge, or the edge of the Agent View roster, to set its width.
 - **Scroll history.** The wheel, the trackpad and `Shift+PageUp`, `PageDown`, `Home` or `End` move through a terminal's past output. The daemon holds the history in memory, up to 32 MiB per terminal. In a full-screen program the wheel sends arrow keys instead.
 - **Links.** Hold `⌘` (macOS) or `Ctrl` (Linux, Windows) and click an `http`, `https` or `mailto` link to open it. Hovering shows where it leads.
-- **Mouse in programs.** A program that asks for the mouse gets clicks, drags, motion and the wheel. Hold `Shift` to select text or scroll the history instead.
+- **Mouse in programs.** A program that asks for the mouse gets clicks, drags, motion and the wheel. Hold `Shift` to select text instead; outside a full-screen program, `Shift` and the wheel scroll the history.
 - **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
   - A daemon that is already running does not pick up a rebuild. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again. On Windows, close the app and shut the daemon down before you rebuild, because running programs cannot be replaced.
   - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
@@ -161,7 +163,7 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`workspace-ui.json` keeps what is needed to reopen tabs: titles, layout, local folders and the names of mthop sessions, with no commands or screen text.
+`workspace-ui.json` keeps what is needed to reopen tabs (titles, layout, local folders, and each mthop session's name, tool, last use and whether it is still to be offered or was resumed) and UI preferences such as panel widths, with no commands or screen text.
 
 `state.db` keeps no command text. Nothing an agent or a shell sends as text is written to it: no command, arguments, paths, folders, tool input, pane or notification titles, or reasons. What it keeps:
 
