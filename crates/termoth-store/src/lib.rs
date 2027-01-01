@@ -12,15 +12,17 @@
 //!   (inheriting the current user's profile ACLs) and rejects symlinks and NTFS
 //!   reparse points / directory junctions in pure safe Rust (`#![forbid(unsafe_code)]`).
 //! - Connection safety enables `PRAGMA trusted_schema = OFF`,
-//!   `PRAGMA foreign_keys = ON`, and `PRAGMA secure_delete = ON`. Steady-state
-//!   opens at `CURRENT_SCHEMA_VERSION` avoid taking a write lock; migrations run
+//!   `PRAGMA foreign_keys = ON`, and `PRAGMA secure_delete = ON`, and runs no trigger or view
+//!   stored in the file. Steady-state
+//!   opens of a database with every table avoid taking a write lock; table migrations run
 //!   inside `BEGIN IMMEDIATE` transactions only when upgrading, and databases
 //!   with `PRAGMA user_version > CURRENT_SCHEMA_VERSION` are refused fail-closed
 //!   without modifying the file.
 //! - No command, argument, path, working directory, title, summary or reason sent by an agent
-//!   or a shell is written: the write types in [`closed`] cannot carry it. Rows written by older
-//!   versions are left as they are.
+//!   or a shell is written: the write types in [`closed`] cannot carry it. Text that older
+//!   versions wrote is removed by [`Store::clear_stored_text`].
 
+mod clear_text;
 pub mod closed;
 mod fs_security;
 mod migrations;
@@ -33,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
+pub use clear_text::ClearTextError;
 pub use closed::{
     AgentTag, EventPrefix, HookPoint, HookSource, NOT_KEPT, NewApprovalRecord, NewCommandBlock,
     NewHookEventRecord, NewNotification, NewPane, NewProject, NewTimelineEventRecord, NewWorkspace,

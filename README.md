@@ -153,7 +153,7 @@ The command remaps local build paths and refuses to produce an archive if it sti
 - An activity timeline of up to 10,000 events and up to 5,000 hook events, with the same fields.
 - Terminal activity, which has no limit: pane status, command start and end times and exit codes, and when notifications arrived.
 
-The text of requests, the timeline and hook events stays in the daemon's memory while it runs (the newest 2,000 timeline events, and 5,000 events and 12 MiB of text each for requests and for other hooks). After the daemon restarts, the history shows `command not kept` in its place. Rows written by earlier versions keep their text, with only known secret patterns redacted, until they are pruned or replaced (a new pane that reuses an id clears the old title and folder) or you delete the file.
+The text of requests, the timeline and hook events stays in the daemon's memory while it runs (the newest 2,000 timeline events, and 5,000 events and 12 MiB of text each for requests and for other hooks). After the daemon restarts, the history shows `command not kept` in its place. Earlier versions did write that text, with only known secret patterns redacted. At its first start, a newer daemon removes it from the existing rows, compacts the database and empties its write-ahead log, before it accepts clients. This cannot be undone, and it does not reach copies you or your system made of the file. If it fails (full disk, database in use or damaged), the daemon runs anyway, logs a warning and tries again at its next start. A database it has created or finished clearing has a newer schema version, which earlier versions refuse to open.
 
 ## More
 

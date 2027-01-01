@@ -1007,11 +1007,20 @@ fn each_final_approval_state_writes_one_hook_event() -> Result<(), Box<dyn Error
         assert_eq!(ev.detail, format!("other: {NOT_KEPT}"));
     }
 
-    // A failing event write must not hold back the decision.
-    Connection::open(&db_path)?.execute_batch(
-        "CREATE TRIGGER refuse_hook_events BEFORE INSERT ON hook_events
-         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )?;
+    // A failing event write must not hold back the decision. The store runs no trigger, so the
+    // table is replaced by one with a required column that no insert fills.
+    let refuse_hook_events = |conflict: &str| {
+        Connection::open(&db_path).and_then(|raw| {
+            raw.execute_batch(&format!(
+                "DROP TABLE hook_events;
+                 CREATE TABLE hook_events (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT, pane_id, agent_kind, hook_name,
+                     detail, exit_code, duration_ms, outcome, timestamp_ms,
+                     refused TEXT NOT NULL ON CONFLICT {conflict});"
+            ))
+        })
+    };
+    refuse_hook_events("ABORT")?;
     store.record_approval(&record(6))?;
     let commit =
         store.resolve_approval_cas_waited(6, &digest, ApprovalOutcome::Denied, 6_000, Some(1))?;
@@ -1021,11 +1030,7 @@ fn each_final_approval_state_writes_one_hook_event() -> Result<(), Box<dyn Error
     assert_eq!(stored.outcome, Some(ApprovalOutcome::Denied));
 
     // Same when the failure aborts the whole transaction, not only the insert.
-    Connection::open(&db_path)?.execute_batch(
-        "DROP TRIGGER refuse_hook_events;
-         CREATE TRIGGER refuse_hook_events BEFORE INSERT ON hook_events
-         BEGIN SELECT RAISE(ROLLBACK, 'refused'); END;",
-    )?;
+    refuse_hook_events("ROLLBACK")?;
     store.record_approval(&record(7))?;
     let commit =
         store.resolve_approval_cas_waited(7, &digest, ApprovalOutcome::Approved, 7_000, Some(1))?;
