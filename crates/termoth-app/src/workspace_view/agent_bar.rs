@@ -155,9 +155,6 @@ impl WorkspaceView {
         };
         self.open_asks_hub(window, cx);
         if self.control_plane.asks_hub.selected_ask_id.as_deref() != Some(ask_id.as_str()) {
-            self.park_deny_reason();
-            self.cancel_asks_hub_deny_reason_editing();
-            self.asks_hub_deny.act();
             self.control_plane.select_ask(&ask_id);
             self.scroll_asks_hub_to_selected();
         }

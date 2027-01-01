@@ -108,13 +108,19 @@ impl WorkspaceView {
             )
     }
 
-    /// A question as the confirmation shows it, cleaned.
-    fn question_target(&self, ask: &PendingAskSummary) -> DismissTarget {
+    /// A question as the confirmation shows it, cleaned. Its text is cleaned only for the
+    /// dialog that shows it.
+    fn question_target(&self, ask: &PendingAskSummary, quoted: bool) -> DismissTarget {
         let (name, asked) = match agent_question_parties(ask, &self.control_plane.mthop_peers) {
             Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
             None => (self.sanitize(&ask.title), None),
         };
-        DismissTarget::new(ask, name, asked, &self.sanitize(&ask.detail))
+        let question = if quoted {
+            self.sanitize(&ask.detail)
+        } else {
+            String::new()
+        };
+        DismissTarget::new(ask, name, asked, &question)
     }
 
     /// Opens the confirmation about one question, or, without an id, about the old ones.
@@ -123,7 +129,7 @@ impl WorkspaceView {
             return;
         }
         let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
-            self.question_target(ask)
+            self.question_target(ask, ask_id == Some(ask.ask_id.as_str()))
         });
         let presses = PressGuard::new(Instant::now());
         let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
@@ -215,7 +221,9 @@ impl WorkspaceView {
         let (focus, has_age) = (dialog.focus, dialog.age.is_some());
         let confirm = match key {
             "escape" => {
-                self.enter_repeat_guard.arm_escape(Instant::now());
+                let reports_held = cx.compositor_name() != "X11";
+                self.enter_repeat_guard
+                    .arm_escape(Instant::now(), reports_held);
                 false
             }
             "enter" | "space" if !held => {

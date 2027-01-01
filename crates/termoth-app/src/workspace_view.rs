@@ -204,6 +204,8 @@ struct EnterRepeatGuard {
     last_press: Option<Instant>,
     /// The key it counts.
     key: &'static str,
+    /// Whether the platform marks the repeats of a held `Escape`.
+    reports_held: bool,
 }
 
 impl EnterRepeatGuard {
@@ -218,39 +220,29 @@ impl EnterRepeatGuard {
     }
 
     /// So that a held `Escape` closes only what it closed first.
-    fn arm_escape(&mut self, now: Instant) {
+    fn arm_escape(&mut self, now: Instant, reports_held: bool) {
         self.last_press = Some(now);
         self.key = "escape";
+        self.reports_held = reports_held;
     }
 
     fn disarm(&mut self) {
         self.last_press = None;
     }
 
-    /// Whether to drop this key press. A dropped one extends the guard; any other ends it.
+    /// Whether to drop this key press. A dropped one extends the guard, but not for `Escape`,
+    /// which people press again on purpose; any other press ends it.
     fn drops(&mut self, key: &str, is_held: bool, now: Instant) -> bool {
         let Some(last) = self.last_press else {
             return false;
         };
-        let repeat = key == self.key
-            && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
-        self.last_press = repeat.then_some(now);
+        let soon = now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP;
+        let escape = self.key == "escape";
+        // shortcut: on X11 an Escape held past the gap repeats into what is behind; ask the X
+        // server for its repeat state if someone meets that.
+        let repeat = key == self.key && (is_held || (soon && !(escape && self.reports_held)));
+        self.last_press = repeat.then_some(if escape { last } else { now });
         repeat
-    }
-}
-
-/// A deny reason set aside while the asks list is closed. Its text is never logged.
-struct ParkedDenyReason {
-    ask_id: String,
-    payload_sha256: Option<[u8; 32]>,
-    draft: String,
-}
-
-impl std::fmt::Debug for ParkedDenyReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParkedDenyReason")
-            .field("draft_len", &self.draft.len())
-            .finish_non_exhaustive()
     }
 }
 
@@ -674,8 +666,6 @@ pub struct WorkspaceView {
     reduced_motion: SavedSwitch,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
-    /// Deny reason set aside when the asks list closed, for the next time it opens.
-    parked_deny_reason: Option<ParkedDenyReason>,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -1020,7 +1010,6 @@ impl WorkspaceView {
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
-            parked_deny_reason: None,
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -1363,9 +1352,8 @@ impl WorkspaceView {
         }
         self.question_dismiss.close_dialog();
         if self.control_plane.asks_hub.open {
-            self.park_deny_reason();
-            self.control_plane.close_asks_hub();
             self.cancel_asks_hub_deny_reason_editing();
+            self.control_plane.close_asks_hub();
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
             }
@@ -2646,7 +2634,8 @@ impl WorkspaceView {
 
     /// Closes the deny field for anything but the person ending it.
     fn cancel_asks_hub_deny_reason_editing(&mut self) {
-        self.asks_hub_deny.close();
+        self.asks_hub_deny
+            .close(&self.control_plane.asks_hub.deny_reason_draft);
         self.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
@@ -2663,17 +2652,6 @@ impl WorkspaceView {
             .and_then(|ask| ask.payload_sha256)
     }
 
-    /// Keeps the text while its approval is still there, for the next opening of the list.
-    fn park_deny_reason(&mut self) {
-        if let Some(ask_id) = self.sync_asks_hub_deny_reason_editing() {
-            self.parked_deny_reason = Some(ParkedDenyReason {
-                payload_sha256: self.payload_of(&ask_id),
-                draft: self.control_plane.asks_hub.deny_reason_draft.clone(),
-                ask_id,
-            });
-        }
-    }
-
     /// A click on an ask. On another one it closes the field, and the shortcuts then wait for
     /// one more act.
     fn act_on_ask(&mut self, ask_id: &str) {
@@ -2683,43 +2661,54 @@ impl WorkspaceView {
         }
     }
 
-    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
-        let editing_id = self.asks_hub_deny.editing()?;
-        let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
-            == Some(editing_id)
-            && self.ask_is_actionable(editing_id);
-        if still_valid {
-            Some(editing_id.to_owned())
-        } else {
-            self.cancel_asks_hub_deny_reason_editing();
-            None
+    /// Only the person asks for the field: "Deny with reason…".
+    fn begin_deny_reason(&mut self, ask_id: String) {
+        self.act_on_ask(&ask_id);
+        if !self.control_plane.select_ask(&ask_id)
+            || !self.ask_is_actionable(&ask_id)
+            || self.asks_hub_deny.editing() == Some(ask_id.as_str())
+        {
+            return;
         }
+        self.control_plane.asks_hub.clear_deny_reason_draft();
+        let payload = self.payload_of(&ask_id);
+        if let Some(kept) = self.asks_hub_deny.open(ask_id, payload) {
+            self.control_plane.asks_hub.set_deny_reason_draft(&kept);
+        }
+    }
+
+    /// Run after every change to the pending asks: a field and a kept text go with their
+    /// approval and its command.
+    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
+        let editing = self.asks_hub_deny.editing().map(str::to_owned);
+        let editing = editing.filter(|id| {
+            let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
+                == Some(id.as_str())
+                && self.ask_is_actionable(id)
+                && self.payload_of(id) == self.asks_hub_deny.payload_sha256();
+            if !still_valid {
+                self.cancel_asks_hub_deny_reason_editing();
+            }
+            still_valid
+        });
+        // Until the first snapshot of a connection an approval not listed may still be open.
+        if self.control_plane.has_snapshot() {
+            let asks = &self.control_plane.pending_asks;
+            self.asks_hub_deny.forget_unless(|ask_id, payload| {
+                asks.iter()
+                    .any(|ask| ask.ask_id == ask_id && ask.payload_sha256 == payload)
+            });
+        }
+        editing
     }
 
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.control_plane.open_asks_hub();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
-        self.cancel_asks_hub_deny_reason_editing();
-        let mut lost = false;
-        if let Some(parked) = self.parked_deny_reason.take() {
-            // Another daemon numbers its approvals again: the command must be the same too.
-            if self.payload_of(&parked.ask_id) == parked.payload_sha256
-                && self.ask_is_actionable(&parked.ask_id)
-                && self.control_plane.select_ask(&parked.ask_id)
-            {
-                self.control_plane
-                    .asks_hub
-                    .set_deny_reason_draft(&parked.draft);
-                self.asks_hub_deny.open(parked.ask_id);
-            } else {
-                lost = true;
-            }
-        }
-        if self.asks_hub_deny.editing().is_none() {
-            // Opening the list is a new act, unless the text it should show is gone.
-            self.asks_hub_deny.hold_keys(lost);
-        }
+        self.asks_hub_deny
+            .list_opened(&self.control_plane.asks_hub.deny_reason_draft);
+        self.control_plane.asks_hub.clear_deny_reason_draft();
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
         self.dismiss_on_hub_opened(cx);
@@ -2730,9 +2719,8 @@ impl WorkspaceView {
     }
 
     fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.park_deny_reason();
-        self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
+        self.control_plane.close_asks_hub();
         if !self.is_approval_surface_visible() {
             self.asks_hub_action_guard_until = None;
         }
@@ -2770,7 +2758,7 @@ impl WorkspaceView {
 
     /// Opens Settings on About, for the application menu.
     pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings closes what is open: a rename is committed, a deny reason is set aside.
+        // Settings closes what is open: a rename is committed, the asks list closes.
         self.dismiss_inline_rename_if_active(window, cx);
         self.open_settings(SettingsSection::About, window, cx);
         cx.notify();
@@ -2905,9 +2893,8 @@ impl WorkspaceView {
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
-        self.park_deny_reason();
-        self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
+        self.control_plane.close_asks_hub();
         self.clear_agent_composer();
         self.reset_peer_list_state();
         self.quota.close_sheet();
@@ -3647,7 +3634,9 @@ impl WorkspaceView {
             _ => return true,
         };
         if key == "escape" && matches!(open, Confirmation::ForgetPeers) {
-            self.enter_repeat_guard.arm_escape(Instant::now());
+            let reports_held = cx.compositor_name() != "X11";
+            self.enter_repeat_guard
+                .arm_escape(Instant::now(), reports_held);
         }
         match (open, confirm) {
             (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
@@ -9888,15 +9877,8 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.select_ask(&ask_id)
-                                && this.ask_is_actionable(&ask_id)
-                            {
-                                if this.asks_hub_deny.editing() != Some(ask_id.as_str()) {
-                                    this.control_plane.asks_hub.clear_deny_reason_draft();
-                                }
-                                this.asks_hub_deny.open(ask_id);
-                                cx.notify();
-                            }
+                            this.begin_deny_reason(ask_id);
+                            cx.notify();
                         });
                     })
                 },

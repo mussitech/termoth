@@ -216,7 +216,7 @@ fn footer_legend_text(model: &AsksHubModel) -> String {
         return "↵ send deny · Esc cancel".to_owned();
     }
     if model.keys_held {
-        return "The deny reason closed. Press ↑↓ or click an ask to use the keys · Esc close"
+        return "Deny reason closed. Click the ask you want, or move with ↑↓ · Esc close"
             .to_owned();
     }
     let mut keys = Vec::new();
