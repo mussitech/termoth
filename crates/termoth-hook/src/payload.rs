@@ -287,6 +287,8 @@ const MAX_RATED_COMMAND_LINES: usize = 32;
 /// unescaped one is Termoth's.
 const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
 const MAX_ANNOUNCED_NAMES: usize = 6;
+/// Announced when the shown text loses control, bidirectional or invisible characters.
+const HIDDEN_CHARACTERS: &str = "hidden characters";
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
 /// Supported external coding agent CLIs invoking `termoth-hook`.
@@ -724,6 +726,65 @@ fn collapse_single_line_whitespace(input: &str) -> String {
     out
 }
 
+/// The strings of the root and the tool input that were read, trimmed, as one of `shown`.
+fn untrimmed<'a>(
+    root: &'a Map<String, Value>,
+    shown: [&'a Option<String>; 3],
+) -> impl Iterator<Item = &'a str> {
+    let input = INPUT_KEYS.into_iter().find_map(|key| root.get(key));
+    std::iter::once(root)
+        .chain(input.and_then(Value::as_object))
+        .flat_map(Map::values)
+        .filter_map(Value::as_str)
+        .filter(move |raw| shown.iter().any(|s| s.as_deref() == Some(raw.trim())))
+}
+
+const fn is_emoji(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+            | '\u{2194}'..='\u{21aa}'
+            | '\u{231a}'..='\u{23fa}'
+            | '\u{24c2}'
+            | '\u{25aa}'..='\u{27bf}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2b05}'..='\u{2b55}'
+            | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
+}
+
+/// Whether `text` holds a character that is not seen in the shown text: a control, bidirectional or
+/// invisible one. A tab, a line break, and the variation selector or joiner of an emoji are not.
+fn has_hidden_characters(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut previous = None;
+    let mut after_emoji = false;
+    while let Some(ch) = chars.next() {
+        let hidden = match ch {
+            '\t' | '\n' => false,
+            '\r' => chars.peek() != Some(&'\n'),
+            '\u{fe0e}' | '\u{fe0f}' => {
+                // A digit, `#` or `*` takes one only in a keycap.
+                !(after_emoji
+                    || matches!(previous, Some('0'..='9' | '#' | '*'))
+                        && chars.peek() == Some(&'\u{20e3}'))
+            }
+            '\u{200d}' => !(after_emoji && chars.peek().copied().is_some_and(is_emoji)),
+            '\u{2028}' | '\u{2029}' => true,
+            _ => is_unsafe_invisible_or_control(ch),
+        };
+        if hidden {
+            return true;
+        }
+        if !matches!(ch, '\u{fe0e}' | '\u{fe0f}') {
+            after_emoji = is_emoji(ch);
+        }
+        previous = Some(ch);
+    }
+    false
+}
+
 /// Redacts, single-line sanitizes, and UTF-8 truncates text AFTER redaction so secrets spanning a
 /// truncation boundary are never partially exposed.
 #[must_use]
@@ -1009,7 +1070,7 @@ fn prepare_reading(
         .map(|tool| redact_sanitize_and_bound_line(tool, redactor, MAX_PROTOCOL_TAG_BYTES));
     let detail = HookDetail { kind, tool };
     // The summary never carries Termoth's own target prefix.
-    let mut summary = escape_target_imitation(summary, redactor);
+    let mut summary = escape_target_lines(&summary, false, redactor);
     let (mut redacted_command, command_dropped) =
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
     if !extracted.omissions.shown.is_empty() {
@@ -1020,6 +1081,7 @@ fn prepare_reading(
             && joins_cleanly(redactor, &[&redacted_command, &options], " ")
         {
             summary = format!("{summary} {line}");
+            let options = escape_target_lines(&options, true, redactor);
             redacted_command = format!("{redacted_command} {options}");
         } else {
             extracted.omissions.hide("options");
@@ -1085,6 +1147,27 @@ fn prepare_reading(
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
         .any(|part| strips_printable_text(part));
+    // Sanitizing leaves no trace of a hidden character, so it is said. Read on the text as received.
+    let shown_text = extracted
+        .command
+        .iter()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+        .flat_map(ExtractedCommand::words)
+        .chain(&whole_input)
+        .chain(&omissions.shown)
+        .map(String::as_str)
+        .chain(untrimmed(
+            root,
+            [
+                &extracted.tool_name,
+                &extracted.target_path,
+                &extracted.explicit_summary,
+            ],
+        ))
+        .any(has_hidden_characters);
+    if shown_text {
+        omissions.hide(HIDDEN_CHARACTERS);
+    }
     let texts = compose_texts(
         &mut omissions,
         escape_untrusted(&redacted_command, redactor),
@@ -1481,6 +1564,10 @@ pub(crate) fn is_shell_tool(name: &str) -> bool {
         && KNOWN_TOOLS
             .first()
             .is_some_and(|shells| shells.names.contains(&name))
+}
+
+pub(crate) fn is_known_tool(name: &str) -> bool {
+    KNOWN_TOOLS.iter().any(|tool| tool.names.contains(&name))
 }
 
 pub(crate) fn is_blank(value: &Value) -> bool {
@@ -1994,15 +2081,30 @@ fn opens_with(text: &str, openers: &[&str]) -> bool {
     openers.iter().any(|opener| head.starts_with(opener))
 }
 
-/// Escapes a leading `[target:` in text that does not start with Termoth's own target prefix.
-fn escape_target_imitation(text: String, redactor: &Redactor) -> String {
-    let imitates = text
-        .strip_prefix('[')
-        .is_some_and(|rest| opens_with(rest, &["target:"]));
-    if imitates {
-        redact_text(redactor, &format!("\\{text}"))
+/// Escapes `[target:` at the start of any line of text. `skip_first` leaves the first line, for text
+/// that starts with Termoth's own target prefix or does not start a line.
+fn escape_target_lines(text: &str, skip_first: bool, redactor: &Redactor) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let imitates = !(skip_first && index == 0)
+                && line
+                    .trim_start()
+                    .strip_prefix('[')
+                    .is_some_and(|rest| opens_with(rest, &["target:"]));
+            if imitates {
+                line.replacen('[', "\\[", 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    let escaped = lines.join("\n");
+    if escaped == text {
+        escaped
     } else {
-        text
+        redact_text(redactor, &escaped)
     }
 }
 
@@ -2556,7 +2658,7 @@ fn strips_printable_text(text: &str) -> bool {
     !printable(&stripped).eq(printable(&uncoloured))
 }
 
-/// The one-line summary, what its text is and, when it had to be dropped, the part left out of it.
+/// The summary, one line except for the line breaks of a command, what its text is and, when it had to be dropped, the part left out of it.
 fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
@@ -2601,7 +2703,12 @@ fn build_summary(
         ),
     };
     let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
-    let mut subject = line(subject);
+    // A command keeps its line breaks, so that it never reads as one command.
+    let mut subject = if extracted.explicit_summary.is_none() && redacted_cmd_display.is_some() {
+        redact_text(redactor, subject).trim().to_owned()
+    } else {
+        line(subject)
+    };
     if extracted.explicit_summary.is_none() && redacted_cmd_display.is_none() {
         subject = quote_before_options(subject, extracted);
     }
@@ -2684,7 +2791,7 @@ fn build_redacted_command(
     if redacted_cmd_display.is_none() {
         rest = quote_before_options(rest, extracted);
     }
-    let escaped = |text| escape_target_imitation(text, redactor);
+    let escaped = |text: String| escape_target_lines(&text, false, redactor);
     let Some((head, name)) = head else {
         return (escaped(rest), None);
     };
@@ -2697,7 +2804,7 @@ fn build_redacted_command(
     } else {
         return (escaped(rest), Some(name));
     };
-    (if own_prefix { text } else { escaped(text) }, None)
+    (escape_target_lines(&text, own_prefix, redactor), None)
 }
 
 /// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
@@ -2751,10 +2858,16 @@ fn announcement(
             format!("[in: {dir}]")
         }
     }));
-    // A `CommandLine` goes first and blank fields last, so that a cut list keeps the names that
+    // A `CommandLine` goes first, then hidden characters, and blank fields last, so that a cut list keeps the names that
     // matter most.
     let mut ordered: Vec<&String> = omissions.hidden.iter().collect();
-    ordered.sort_by_key(|&name| (!is_command_line_key(name), omissions.blank.contains(name)));
+    ordered.sort_by_key(|&name| {
+        (
+            !is_command_line_key(name),
+            name != HIDDEN_CHARACTERS,
+            omissions.blank.contains(name),
+        )
+    });
     let mut names: Vec<String> = ordered
         .into_iter()
         .take(MAX_ANNOUNCED_NAMES)
@@ -2839,7 +2952,8 @@ fn compose_texts(
     let mut shown = 0usize;
     for (key, cmd) in &omissions.conflicting {
         let display = cmd.format_redacted_display(redactor);
-        let line = format!("{key}: {}", escape_untrusted(display.trim(), redactor));
+        let display = escape_target_lines(display.trim(), true, redactor);
+        let line = format!("{key}: {}", escape_untrusted(&display, redactor));
         // The second separator stops a match left open by the text above from taking the label.
         let separator = ["\n", "\n| "]
             .into_iter()
@@ -2867,8 +2981,9 @@ fn compose_texts(
     };
     if !clean(&body, "\n") || !clean(&line, " ") {
         // Name nothing taken from the request.
-        let had_fields = !omissions.hidden.is_empty();
-        omissions.hidden.clear();
+        let fields = omissions.hidden.len();
+        omissions.hidden.retain(|name| name == HIDDEN_CHARACTERS);
+        let had_fields = omissions.hidden.len() < fields;
         if !omissions.dirs.is_empty() {
             omissions.dirs.clear();
             omissions.hide("folder");
