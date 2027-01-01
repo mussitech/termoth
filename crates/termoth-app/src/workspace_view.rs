@@ -753,11 +753,10 @@ impl WorkspaceView {
         // Quitting does not always drop the view, so the saver is finished here too.
         let app_quit_sub = cx.on_app_quit(|this, _| {
             this.save_before_quit();
-            if let Some(saver) = this.ui_state_saver.as_ref() {
-                saver.finish();
-            }
             std::future::ready(())
         });
+        // With its window closed the view is gone before the app quits.
+        cx.on_release(|this, _| this.save_before_quit()).detach();
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -3710,7 +3709,9 @@ impl WorkspaceView {
             .workspaces
             .iter()
             .flat_map(|ws| &ws.recall);
-        let settled = recall.into_iter().all(|tab| tab.opened.is_empty());
+        let settled = recall
+            .into_iter()
+            .all(|tab| tab.opened.is_empty() && tab.asked.is_empty());
         self.resume.reset(has_turn && settled);
         self.section_motion.clear();
         self.hovered_sidebar_project = None;
@@ -3919,6 +3920,7 @@ impl WorkspaceView {
         match event {
             DaemonUiEvent::Connected {
                 existing_panes,
+                pane_tags,
                 embedded,
                 daemon_build,
                 daemon,
@@ -3984,6 +3986,8 @@ impl WorkspaceView {
                 // draft against a half-built tree.
                 let pinned = self.agent_composer_target.take();
                 let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
+                self.resume.set_tags(pane_tags);
+                self.resume.retry_failed();
                 if !rebuild {
                     self.follow_file(|pane| live.contains(&pane));
                 }
@@ -4099,6 +4103,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::PaneList {
                 panes,
+                pane_tags,
                 asked_at,
                 connection_generation,
             } => {
@@ -4113,6 +4118,7 @@ impl WorkspaceView {
                     .filter(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
                     .map(|pane| pane.pane_id)
                     .collect();
+                self.resume.set_tags(pane_tags);
                 self.follow_file(|pane| live.contains(&pane));
                 // Asked for to find panes that have no tab; the others stay as they are.
                 let missing: Vec<PaneSummary> = panes
@@ -4162,6 +4168,14 @@ impl WorkspaceView {
                     self.recall_failed(cx);
                 }
             }
+            DaemonUiEvent::PaneGone {
+                pane_id,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.replace_gone(pane_id, cx);
+                }
+            }
             DaemonUiEvent::PaneAttached {
                 attached,
                 connection_generation,
@@ -4178,6 +4192,7 @@ impl WorkspaceView {
                     self.daemon.detach_pane(pane_id);
                     return;
                 }
+                self.resume.pane_shown(pane_id);
                 let seq = attached.seq;
                 let cols = attached.frame.cols.max(1);
                 let rows = attached.frame.rows.max(1);
@@ -4976,6 +4991,10 @@ impl WorkspaceView {
             self.place_recalled(pane_id, initial_size, initial_cwd, window, cx);
             return;
         }
+        if let SpawnPurpose::Reopen { dead, .. } = purpose {
+            self.place_reopened(dead, pane_id, initial_size, initial_cwd, window, cx);
+            return;
+        }
         let prev_pane = self.workspace.active_pane();
         let cols = initial_size.cols.max(1);
         let rows = initial_size.rows.max(1);
@@ -5090,7 +5109,7 @@ impl WorkspaceView {
                     .workspace
                     .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
             }
-            SpawnPurpose::Recall { .. } => {}
+            SpawnPurpose::Recall { .. } | SpawnPurpose::Reopen { .. } => {}
             SpawnPurpose::Restart { replacing_pane } => {
                 self.cleanup_closed_pane_control_plane(replacing_pane);
                 if self

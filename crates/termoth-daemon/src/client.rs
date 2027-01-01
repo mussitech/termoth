@@ -11,9 +11,9 @@ use termoth_protocol::{
     MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseInput,
     MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
-    MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
-    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    MthopResumeOutcome, MthopResumeRequest, PANE_TAGS_MIN_MINOR, PackSummary, PaneId, PanePidInfo,
+    PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -409,6 +409,34 @@ impl DaemonClient {
         match self.request(msg).await? {
             DaemonMessage::PaneSpawned { pane_id } => Ok(pane_id),
             other => Err(unexpected_reply("PaneSpawned", &other)),
+        }
+    }
+
+    /// Spawns a pane that [`Self::list_pane_tags`] tells by `tag` from now on. A daemon too old
+    /// for that opens it all the same, without the tag.
+    pub async fn spawn_pane_tagged(
+        &self,
+        request: SpawnPaneRequest,
+        tag: u64,
+    ) -> Result<PaneId, DaemonError> {
+        if self.daemon_minor().await? < PANE_TAGS_MIN_MINOR {
+            return self.spawn_pane(request, None).await;
+        }
+        let msg = ClientMessage::SpawnPaneTagged { request, tag };
+        match self.request(msg).await? {
+            DaemonMessage::PaneSpawned { pane_id } => Ok(pane_id),
+            other => Err(unexpected_reply("PaneSpawned", &other)),
+        }
+    }
+
+    /// The live panes opened by [`Self::spawn_pane_tagged`]; none from a daemon too old for tags.
+    pub async fn list_pane_tags(&self) -> Result<Vec<(PaneId, u64)>, DaemonError> {
+        if self.daemon_minor().await? < PANE_TAGS_MIN_MINOR {
+            return Ok(Vec::new());
+        }
+        match self.request(ClientMessage::ListPaneTags).await? {
+            DaemonMessage::PaneTags { tags } => Ok(tags),
+            other => Err(unexpected_reply("PaneTags", &other)),
         }
     }
 
@@ -944,7 +972,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopSessionResumed { .. }
         | DaemonMessage::MthopQuota { .. }
         | DaemonMessage::MthopDismissSupport { .. }
-        | DaemonMessage::MthopQuestionsDismissed { .. } => None,
+        | DaemonMessage::MthopQuestionsDismissed { .. }
+        | DaemonMessage::PaneTags { .. } => None,
     }
 }
 
@@ -983,6 +1012,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopResumableSessions { .. } => "MthopResumableSessions",
         DaemonMessage::MthopSessionResumed { .. } => "MthopSessionResumed",
         DaemonMessage::MthopQuota { .. } => "MthopQuota",
+        DaemonMessage::PaneTags { .. } => "PaneTags",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
