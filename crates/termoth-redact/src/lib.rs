@@ -551,7 +551,6 @@ mod tests {
             ("# note \\\nrm \\\n -rf /", Critical),
             ("echo a\\\\\nrm \\\n-rf /", Critical),
             ("echo safe \\\r\nrm -rf /", Critical),
-            ("echo \"a\nb\"; rm -rf /", Critical),
             ("cat <<EOF\ndon't\nEOF\nrm -rf /", Critical),
             (r"echo $'it\'s'; rm -rf /", Critical),
             (nested.as_str(), Elevated),
@@ -567,9 +566,44 @@ mod tests {
                 Normal,
             ),
             ("echo \"Copy .env.example -> .env\nthen edit it\"", Normal),
+            (
+                "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
+                Normal,
+            ),
+            (
+                "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
+                Normal,
+            ),
+            (
+                "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
+                Normal,
+            ),
+            (
+                "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
+                Normal,
+            ),
+            (
+                "git commit -m \"Notes\n\nMake sure we deploy to production by hand.\"",
+                Normal,
+            ),
+            ("# don't\nmake deploy-production", Critical),
+            ("# don't\necho \"a\nb\"; rm -rf \"/\"", Critical),
+            (
+                "# don't\ngit commit -m \"Fix\n\nBody\" && git push --force origin \"$BRANCH\"",
+                Critical,
+            ),
+            ("chmod 777 /srv # \\\n--reference=x", Critical),
         ]
         .map(|(command, level)| (command.to_owned(), level));
         let long = [
+            (
+                // The line readings spend their expansions long before the last line.
+                format!(
+                    "# don't\n{}\nrm -rf /",
+                    "env -Sa a= a= a= a= a= \\\n".repeat(1_000)
+                ),
+                Critical,
+            ),
             (
                 format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
                 Elevated,

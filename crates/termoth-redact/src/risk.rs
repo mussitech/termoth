@@ -20,10 +20,12 @@ const MAX_SUBCOMMAND_DEPTH: u8 = 3;
 /// payloads.
 const MAX_ENCODED_COMMAND_BYTES: usize = 256 * 1024;
 
-/// Maximum total recursive subcommand/wrapper evaluations per top-level classify call.
+/// Maximum recursive subcommand/wrapper evaluations per classify call. The reading of the whole text
+/// has this many, and the line readings share as many again.
 const MAX_TOTAL_EXPANSIONS: usize = 32;
 
-/// Maximum cumulative bytes evaluated across all recursive expansions per classify call.
+/// Maximum cumulative bytes of recursive expansions per classify call, counted like
+/// [`MAX_TOTAL_EXPANSIONS`]. Also bounds the re-reading of the middle of continued commands.
 const MAX_TOTAL_EXPANSION_BYTES: usize = 512 * 1024;
 
 /// Maximum bytes inspected from any single expanded subcommand or token sequence.
@@ -222,6 +224,7 @@ impl RiskClassifier {
                 text: Cow::Borrowed(arg.as_ref()),
                 was_quoted: true,
                 is_redirect: false,
+                maybe_prose: false,
             })
             .collect();
         if !tokens.iter().any(|tok| !tok.text.trim().is_empty()) {
@@ -359,8 +362,15 @@ impl RiskClassifier {
 
     /// Reads again what the reading of the whole text can miss. There, a comment, apostrophe,
     /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
-    /// its own, from a clean quote state, with the lines a trailing backslash joins to it. Findings
-    /// only accumulate, so these readings can only raise the level.
+    /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
+    /// Findings only accumulate, so these readings can only raise the level. A line may be prose, so
+    /// they count SQL only in closed quotes, and take neither `->` for a redirect nor a capitalised
+    /// word for a deploy command.
+    ///
+    /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
+    /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
+    /// three times under each of two quote rules, all in linear time. All line readings share one
+    /// expansion budget; once it is spent they go on without expanding.
     ///
     /// Accepted: a line of quoted text that is itself a dangerous command is reported. Other gaps
     /// within one line, obfuscation and PowerShell backtick continuation are not covered.
@@ -376,43 +386,29 @@ impl RiskClassifier {
         if !multiline && !text.contains("$'") {
             return;
         }
-        for unit in continued_lines(text, &mut budget.stopped) {
+        let nested = budget.extra;
+        if !nested {
+            budget.switch_readings();
+        }
+        for unit in continued_lines(text, &mut budget.reread_bytes, &mut budget.stopped) {
             for ansi in [false, true] {
                 let wanted = if ansi { unit.contains("$'") } else { multiline };
                 if !wanted {
                     continue;
                 }
-                // Each line has a budget of its own, which its nested scripts share.
-                if budget.extra {
-                    self.read_line(unit, ansi, depth, budget, findings, highest);
-                } else {
-                    let mut own = ExpansionBudget::new();
-                    own.extra = true;
-                    self.read_line(unit, ansi, depth, &mut own, findings, highest);
-                    budget.stopped |= own.stopped;
+                for rest in self.read_command(unit, ansi, depth, budget, findings, highest) {
+                    self.read_command(&rest, ansi, depth, budget, findings, highest);
                 }
             }
         }
-    }
-
-    /// Reads one line and, when it ends inside a quote, also what follows the first command
-    /// separator after that quote, which may have closed on this line.
-    fn read_line(
-        &self,
-        line: &str,
-        ansi: bool,
-        depth: u8,
-        budget: &mut ExpansionBudget,
-        findings: &mut Vec<RiskFinding>,
-        highest: &mut RiskLevel,
-    ) {
-        if let Some(rest) = self.read_command(line, ansi, depth, budget, findings, highest) {
-            self.read_command(&rest, ansi, depth, budget, findings, highest);
+        if !nested {
+            budget.switch_readings();
         }
     }
 
-    /// Rates `command` as shell text. Returns what follows the first command separator after a
-    /// quote that never closes.
+    /// Rates `command` as shell text. When it ends inside a quote, returns what follows the first
+    /// command separator after that quote and after the first quote of its kind, which may close a
+    /// string an earlier line opened.
     fn read_command(
         &self,
         command: &str,
@@ -421,10 +417,10 @@ impl RiskClassifier {
         budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
         highest: &mut RiskLevel,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         let preprocessed = preprocess_command(command);
         if preprocessed.trim().is_empty() {
-            return None;
+            return Vec::new();
         }
 
         // Cross-segment pipe / process-substitution checks run on the full preprocessed command.
@@ -439,9 +435,22 @@ impl RiskClassifier {
         for segment in segments {
             self.evaluate_segment(segment, depth, budget, findings, highest);
         }
-        let quoted = preprocessed.get(open_quote? + 1..)?;
-        let (_, rest) = quoted.split_once([';', '&', '|'])?;
-        Some(rest.to_owned())
+        let Some(open) = open_quote else {
+            return Vec::new();
+        };
+        let first = preprocessed
+            .get(open..)
+            .and_then(|tail| tail.chars().next())
+            .and_then(|quote| preprocessed.find(quote))
+            .filter(|&first| first < open);
+        let mut rests: Vec<String> = [first, Some(open)]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| preprocessed.get(at + 1..)?.split_once([';', '&', '|']))
+            .map(|(_, rest)| rest.to_owned())
+            .collect();
+        rests.dedup();
+        rests
     }
 
     fn evaluate_segment(
@@ -462,7 +471,10 @@ impl RiskClassifier {
         let mut iter = tokens.into_iter().peekable();
         while let Some(tok) = iter.next() {
             if tok.is_redirect {
-                if let Some(target) = iter.next_if(|next| !next.is_redirect) {
+                let arrow = budget.extra && tok.maybe_prose;
+                if let Some(target) = iter.next_if(|next| !next.is_redirect)
+                    && !arrow
+                {
                     let target_text = target.text.as_ref();
                     if !target_text.starts_with('&') && target_text != "-" {
                         if is_raw_block_device(target_text) {
@@ -575,14 +587,17 @@ impl RiskClassifier {
                 )
             });
         if !is_git_metadata_cmd {
-            if let Some(segment) = raw_segment {
+            if let Some(segment) = raw_segment.filter(|_| !budget.extra) {
                 for matched in self.sql_regex.find_iter(segment) {
                     if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
                     }
                 }
             }
-            for tok in cmd_tokens {
+            for tok in cmd_tokens
+                .iter()
+                .filter(|tok| !(budget.extra && tok.maybe_prose))
+            {
                 for matched in self.sql_regex.find_iter(tok.text.as_ref()) {
                     if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
@@ -754,7 +769,11 @@ impl RiskClassifier {
             _ => {}
         }
 
-        if is_production_deploy_command(&verb, args) {
+        let prose = budget.extra
+            && cmd_tokens
+                .get(verb_idx)
+                .is_some_and(|tok| tok.text.starts_with(|c: char| c.is_ascii_uppercase()));
+        if !prose && is_production_deploy_command(&verb, args) {
             push_finding(
                 findings,
                 highest,
@@ -810,10 +829,15 @@ fn push_finding(
 struct ExpansionBudget {
     remaining_expansions: usize,
     remaining_bytes: usize,
-    /// A limit cut this reading short.
+    /// A limit cut a reading short.
     stopped: bool,
-    /// Used by an extra reading of one line.
+    /// The line readings are running, not the reading of the whole text.
     extra: bool,
+    /// Expansions and bytes of the readings that are not running.
+    spare_expansions: usize,
+    spare_bytes: usize,
+    /// Bytes left for reading again from the middle of continued commands.
+    reread_bytes: usize,
 }
 
 impl ExpansionBudget {
@@ -823,7 +847,17 @@ impl ExpansionBudget {
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
             stopped: false,
             extra: false,
+            spare_expansions: MAX_TOTAL_EXPANSIONS,
+            spare_bytes: MAX_TOTAL_EXPANSION_BYTES,
+            reread_bytes: MAX_TOTAL_EXPANSION_BYTES,
         }
+    }
+
+    /// Changes between the budget of the whole-text reading and the one of the line readings.
+    const fn switch_readings(&mut self) {
+        std::mem::swap(&mut self.remaining_expansions, &mut self.spare_expansions);
+        std::mem::swap(&mut self.remaining_bytes, &mut self.spare_bytes);
+        self.extra = !self.extra;
     }
 
     const fn can_expand(&self) -> bool {
@@ -929,6 +963,9 @@ struct SegmentToken<'a> {
     text: Cow<'a, str>,
     was_quoted: bool,
     is_redirect: bool,
+    /// A line reading takes this for prose: a word whose quote never closes, or the `>` of `->` and
+    /// `=>`.
+    maybe_prose: bool,
 }
 
 impl SegmentToken<'_> {
@@ -941,6 +978,7 @@ impl SegmentToken<'_> {
             text: Cow::Owned(self.text.into_owned()),
             was_quoted: self.was_quoted,
             is_redirect: self.is_redirect,
+            maybe_prose: self.maybe_prose,
         }
     }
 }
@@ -956,12 +994,15 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
     input.get(..end).unwrap_or_default()
 }
 
-/// Each physical line of `text`, together with the lines it continues onto through a trailing
-/// backslash.
-fn continued_lines<'a>(text: &'a str, cut: &mut bool) -> Vec<&'a str> {
+/// Each physical line of `text` alone and, when a trailing backslash continues it, together with
+/// the lines it continues onto. Joins that start in the middle of a continued command are charged to
+/// `reread_bytes`.
+fn continued_lines<'a>(text: &'a str, reread_bytes: &mut usize, cut: &mut bool) -> Vec<&'a str> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let continues = |line: &str| line.ends_with("\\\n") || line.ends_with("\\\r\n");
     let mut units = Vec::with_capacity(lines.len());
     let mut start = 0usize;
+    let mut mid_command = false;
     for (first, line) in lines.iter().enumerate() {
         let mut end = start;
         for (count, next) in lines.iter().skip(first).enumerate() {
@@ -970,11 +1011,23 @@ fn continued_lines<'a>(text: &'a str, cut: &mut bool) -> Vec<&'a str> {
                 break;
             }
             end += next.len();
-            if !(next.ends_with("\\\n") || next.ends_with("\\\r\n")) {
+            if !continues(next) {
                 break;
             }
         }
-        units.extend(text.get(start..end));
+        units.extend(text.get(start..start + line.len()));
+        let joined = end - start;
+        if joined > line.len() {
+            if !mid_command {
+                units.extend(text.get(start..end));
+            } else if let Some(left) = reread_bytes.checked_sub(joined) {
+                *reread_bytes = left;
+                units.extend(text.get(start..end));
+            } else {
+                *cut = true;
+            }
+        }
+        mid_command = continues(line);
         start += line.len();
     }
     units
@@ -1492,6 +1545,11 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                     text: Cow::Borrowed(op),
                     was_quoted: false,
                     is_redirect: true,
+                    maybe_prose: b == b'>'
+                        && matches!(
+                            i.checked_sub(1).and_then(|prev| bytes.get(prev)),
+                            Some(b'-' | b'=')
+                        ),
                 });
             }
             i = next_i;
@@ -1501,6 +1559,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
         let started_with_quote = b == b'\'' || b == b'"';
         let start = i;
         let mut owned: Option<String> = None;
+        let mut unclosed = false;
 
         while let Some(&c) = bytes.get(i) {
             if c.is_ascii_whitespace() || c == b'>' {
@@ -1522,6 +1581,8 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 }
                 if bytes.get(i) == Some(&b'\'') {
                     i += 1;
+                } else {
+                    unclosed = true;
                 }
                 continue;
             }
@@ -1529,6 +1590,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 let buf = owned
                     .get_or_insert_with(|| segment.get(start..i).unwrap_or_default().to_owned());
                 i += 1;
+                let mut closed = false;
                 while let Some(&q) = bytes.get(i) {
                     if q == b'\\'
                         && let Some(&next) = bytes.get(i + 1)
@@ -1547,6 +1609,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                     }
                     if q == b'"' {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     if let Some(ch) = segment.get(i..).and_then(|s| s.chars().next()) {
@@ -1556,6 +1619,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                         break;
                     }
                 }
+                unclosed |= !closed;
                 continue;
             }
             if c == b'\\'
@@ -1593,6 +1657,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 text: Cow::Owned(buf),
                 was_quoted: started_with_quote,
                 is_redirect: false,
+                maybe_prose: unclosed,
             });
         } else if let Some(word) = segment.get(start..i)
             && !word.is_empty()
@@ -1601,6 +1666,7 @@ fn tokenize_segment(segment: &str) -> Vec<SegmentToken<'_>> {
                 text: Cow::Borrowed(word),
                 was_quoted: false,
                 is_redirect: false,
+                maybe_prose: false,
             });
         }
     }
@@ -2027,6 +2093,7 @@ fn push_env_split_tokens(
             text: Cow::Owned("env".to_owned()),
             was_quoted: false,
             is_redirect: false,
+            maybe_prose: false,
         });
         total_bytes = total_bytes.saturating_add(env_prefix_cost);
     }
@@ -2050,6 +2117,7 @@ fn push_env_split_tokens(
                         text: Cow::Owned(prefix.to_owned()),
                         was_quoted: tok.was_quoted,
                         is_redirect: tok.is_redirect,
+                        maybe_prose: tok.maybe_prose,
                     });
                 }
             }
