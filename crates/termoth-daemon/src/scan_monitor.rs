@@ -8,7 +8,8 @@
 //! - a result is shown for at most [`SCAN_STALE_AFTER`] after its scan finished;
 //! - a scan that has not returned after that long is reported as stuck. It is never replaced, so
 //!   it costs one thread, and it does not hold up shutdown;
-//! - once a wait for a scan has run out, nobody is offered to wait for that scan again;
+//! - once a wait for a scan has run out, or it has run as long as a wait may last, nobody is
+//!   offered to wait for it;
 //! - a scan that panicked or never started is reported as failed until one succeeds.
 
 use std::fmt;
@@ -20,12 +21,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub(crate) const SCAN_STALE_AFTER: Duration = Duration::from_secs(30);
+/// The longest a caller waits for a scan.
+pub(crate) const FIRST_SCAN_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub(crate) enum ScanView<T> {
     Ready(Arc<T>),
-    /// No recent result yet; one is on its way. Holds the means to wait for it, unless a wait
-    /// for it already ran out.
+    /// No recent result yet; one is on its way. Holds the means to wait for it, unless it is
+    /// already overdue.
     Pending(Option<Waiting<T>>),
     Stuck,
     Failed,
@@ -136,17 +139,12 @@ impl<T> Drop for Running<T> {
 }
 
 impl<T: Send + Sync + 'static> ScanMonitor<T> {
-    /// Whether a scan was started and has not returned.
-    pub(crate) fn is_running(&self) -> bool {
-        lock(&self.state).running.is_some()
-    }
-
-    /// Whether a scan missed a wait, or has run for `after`, and has still not returned.
+    /// Whether a scan has run for `after` and has still not returned.
     pub(crate) fn is_overdue(&self, after: Duration) -> bool {
         lock(&self.state)
             .running
             .as_ref()
-            .is_some_and(|run| run.missed || run.since.elapsed() >= after)
+            .is_some_and(|run| run.since.elapsed() >= after)
     }
 
     /// Whether another handle, a scan thread or a waiter still holds this monitor.
@@ -195,7 +193,7 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
             *waiting = state
                 .running
                 .as_ref()
-                .filter(|run| !run.missed)
+                .filter(|run| !run.missed && run.since.elapsed() < FIRST_SCAN_WAIT)
                 .map(|run| Waiting {
                     state: Arc::clone(&self.state),
                     done: run.done.clone(),
@@ -261,7 +259,7 @@ mod tests {
         let ScanView::Pending(Some(waiting)) = first else {
             return Err(format!("no wait offered for a first scan: {first:?}").into());
         };
-        assert!(monitor.is_running());
+        assert!(monitor.is_overdue(Duration::ZERO));
         assert!(waiting.result(LIMIT).is_none());
         let after_miss = monitor.view("scan", Vec::new(), Duration::ZERO, LIMIT, |_, _| ());
         assert!(
