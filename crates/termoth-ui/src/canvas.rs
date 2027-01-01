@@ -192,7 +192,8 @@ pub enum TerminalCanvasEvent {
     Resize(TerminalSize),
     /// User activated a sanitized link (OSC 8 or printed address) with the link modifier held.
     OpenHyperlink(String),
-    /// The pointer rests on what may be a path. [`TerminalCanvas::path_answered`] takes the answer.
+    /// The pointer rests on what may be a path. [`TerminalCanvas::path_answered`] or
+    /// [`TerminalCanvas::path_unanswered`] takes the answer.
     FindPath(PathText),
     /// User activated a path with the link modifier held, whose card showed `shown`.
     OpenPath { path: PathText, shown: FileLink },
@@ -480,6 +481,22 @@ impl TerminalCanvas {
             && self.hover_link(Some(at), cx)
         {
             cx.notify();
+        }
+    }
+
+    /// Forgets the question about `path`, which cannot be answered now: the next move of the
+    /// pointer asks again.
+    pub fn path_unanswered(&mut self, path: &PathText, cx: &mut Context<Self>) {
+        if self
+            .path_check
+            .take_if(|check| check.path == *path)
+            .is_some()
+            && self
+                .link_hover
+                .as_ref()
+                .is_some_and(|hover| matches!(hover.link.target, LinkTarget::File(_)))
+        {
+            self.dismiss_link_hover(cx);
         }
     }
 

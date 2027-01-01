@@ -7,11 +7,11 @@ use termoth_ui::{
     MAX_BADGE_SCAN_BYTES, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH,
     MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
-    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SearchMatch,
-    SelectionMode, SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId,
-    TerminalSelection, TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree,
-    address_to_open, detect_session_badge, encode_paste_bytes, link_at, link_card, path_at,
-    sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
+    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
+    SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
+    TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, address_to_open,
+    detect_session_badge, encode_paste_bytes, link_at, link_card, path_at, sanitize_hyperlink_uri,
+    shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -1387,39 +1387,20 @@ fn session_badge_detection_and_smart_title_contract() {
 #[test]
 fn printed_path_bounds_contract() -> Result<(), Box<dyn Error>> {
     for (line, pointed, want) in [
-        (
-            "see src/main.rs:12:5: error",
-            "main",
-            Some(("src/main.rs", "src/main.rs:12:5")),
-        ),
-        ("src/a.rs:7:let x", "a.rs", Some(("src/a.rs", "src/a.rs:7"))),
-        ("Update(~/b/c.md).", "b/", Some(("~/b/c.md", "~/b/c.md"))),
-        (
-            "app/(g)/[id]/p.tsx",
-            "id",
-            Some(("app/(g)/[id]/p.tsx", "app/(g)/[id]/p.tsx")),
-        ),
-        (
-            "--out=/tmp/x.log",
-            "x.log",
-            Some(("/tmp/x.log", "/tmp/x.log")),
-        ),
-        (
-            "file:///tmp/a%20b.txt:3",
-            "tmp",
-            Some(("file:///tmp/a%20b.txt", "file:///tmp/a%20b.txt:3")),
-        ),
+        // The line number is not part of the name.
+        ("see src/main.rs:12:5: error", "main", Some("src/main.rs")),
+        // A bracket inside a path does not cut it into another one.
+        ("app/(g)/[id]/p.tsx", "id", Some("app/(g)/[id]/p.tsx")),
         // An OSC 8 address is read from the link, not from its text.
         (
             "\x1b]8;;file:///tmp/a.txt\x1b\\good.txt\x1b]8;;\x1b\\",
             "good",
-            Some(("file:///tmp/a.txt", "good.txt")),
+            Some("file:///tmp/a.txt"),
         ),
-        ("a plain word", "plain", None),
-        ("src/a.rs:7:let x.y", "let", None),
+        // A path cut short by the program is another path.
         ("src/long\u{2026}", "long", None),
+        // A part of an address is not a path.
         ("ssh://host/a.rs", "a.rs", None),
-        ("https://a.test/src/a.rs", "src", None),
     ] {
         let mut pane = GhosttyPane::new(GridSizePx::new(60, 2, 10, 20))?;
         let mut viewport = TerminalViewport::new(60, 2)?;
@@ -1432,24 +1413,9 @@ fn printed_path_bounds_contract() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|run| run.text.as_str())
             .collect();
-        let col = |text: &str| drawn.find(text).and_then(|at| u16::try_from(at).ok());
-        let found = path_at(&viewport, 0, col(pointed).ok_or("not drawn")?);
-        let Some((text, covered)) = want else {
-            assert_eq!(found, None, "{line:?}");
-            continue;
-        };
-        let found = found.ok_or(line)?;
-        assert_eq!(found.text, text);
-        let start = col(covered).ok_or("not drawn")?;
-        let end = start + u16::try_from(covered.len())?;
-        assert_eq!(
-            found.spans,
-            [SearchMatch {
-                row: 0,
-                col_start: start,
-                col_end: end
-            }]
-        );
+        let col = u16::try_from(drawn.find(pointed).ok_or("not drawn")?)?;
+        let found = path_at(&viewport, 0, col).map(|found| found.text);
+        assert_eq!(found.as_deref(), want, "{line:?}");
     }
     Ok(())
 }

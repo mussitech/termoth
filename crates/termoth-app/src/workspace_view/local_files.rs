@@ -5,7 +5,8 @@
 //! for the click. Only what an app merely shows is opened; the rest is selected in the file manager.
 
 use std::ffi::OsString;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -24,6 +25,10 @@ const MAX_CHECKS: usize = 4;
 const MAX_STEPS: usize = 64;
 /// A click whose answer takes longer opens nothing: the person has moved on.
 const CLICK_LIMIT: Duration = Duration::from_secs(2);
+/// A list of processes older than this is asked for again.
+const PROCESSES_AGE: Duration = Duration::from_secs(1);
+/// Bytes read to tell a text from a program.
+const HEAD_BYTES: u64 = 4096;
 
 static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,24 +47,40 @@ impl WorkspaceView {
         };
         let canvas = entry.canvas.downgrade();
         let asked_at = Instant::now();
-        let answer = self.prints_local_paths(pane_id).then(|| {
-            let (text, cwd, home) = (path.text.clone(), entry.cwd.clone(), self.home_dir.clone());
-            off_thread(move || find(&text, cwd.as_deref(), home.as_deref()))
-        });
+        let answer = if self.prints_local_paths(pane_id) == Some(true) {
+            let (text, cwd) = (path.text.clone(), entry.cwd.clone());
+            let (home, started_in) = (self.home_dir.clone(), entry.started_in.clone());
+            off_thread(move || {
+                let known = [home.as_deref(), started_in.as_deref()];
+                find(&text, cwd.as_deref(), known, network_mounts()?)
+            })
+        } else {
+            None
+        };
         // The click that may follow is decided on a newer list of processes.
-        if let Some(monitor) = self.monitor.as_ref() {
+        if let Some(monitor) = self.monitor.as_ref()
+            && self
+                .monitor_state
+                .sample_age()
+                .is_none_or(|age| age >= PROCESSES_AGE)
+        {
             monitor.refresh_now();
         }
         let path = path.clone();
         cx.spawn(async move |this, cx| {
-            let file = match answer.flatten() {
-                Some(answer) => answer.recv().await.ok().flatten(),
+            // `None` while it cannot be told.
+            let found = match answer {
+                Some(answer) => answer.recv().await.ok(),
                 None => None,
             };
             // A closed window or pane needs no answer.
             let _ = this.update(cx, |view, cx| {
-                let file = file.filter(|_| view.prints_local_paths(pane_id));
-                if let Some(file) = file.as_ref()
+                let found = match view.prints_local_paths(pane_id) {
+                    Some(true) => found,
+                    Some(false) => Some(None),
+                    None => None,
+                };
+                if let Some(Some(file)) = found.as_ref()
                     && shown.as_ref() == Some(file)
                     && asked_at.elapsed() < CLICK_LIMIT
                 {
@@ -69,18 +90,20 @@ impl WorkspaceView {
                         FileAction::Reveal => cx.reveal_path(&file.path),
                     }
                 }
-                let _ = canvas.update(cx, |canvas, cx| canvas.path_answered(&path, file, cx));
+                let _ = canvas.update(cx, |canvas, cx| match found {
+                    Some(file) => canvas.path_answered(&path, file, cx),
+                    None => canvas.path_unanswered(&path, cx),
+                });
             });
         })
         .detach();
     }
 
-    /// Whether a path printed in the pane is one of this machine. Not when its processes are
+    /// Whether a path printed in the pane is one of this machine. `None` while its processes are
     /// unknown.
-    fn prints_local_paths(&self, pane_id: PaneId) -> bool {
-        self.monitor_state
-            .pane_usage(pane_id)
-            .is_some_and(|usage| usage.process_count > 0 && !usage.shows_another_place)
+    fn prints_local_paths(&self, pane_id: PaneId) -> Option<bool> {
+        let usage = self.monitor_state.pane_usage(pane_id)?;
+        (usage.process_count > 0).then_some(!usage.shows_another_place)
     }
 }
 
@@ -120,19 +143,16 @@ fn off_thread<T: Send + 'static>(
     Some(receiver)
 }
 
-/// What `text` leads to, read in `cwd`.
-fn find(text: &str, cwd: Option<&str>, home: Option<&str>) -> Option<FileLink> {
-    find_past(text, cwd, home, network_mounts()?)
-}
-
-fn find_past(
+/// What `text` leads to, read in `cwd`. `known` is the home folder and the one the pane was
+/// started in; `cwd` is what the pane printed last, so it allows nothing.
+fn find(
     text: &str,
     cwd: Option<&str>,
-    home: Option<&str>,
+    known: [Option<&str>; 2],
     network: Vec<PathBuf>,
 ) -> Option<FileLink> {
     let cwd = cwd.and_then(sanitize_local_cwd);
-    let home = home.and_then(sanitize_local_cwd);
+    let [home, started_in] = known.map(|dir| dir.and_then(sanitize_local_cwd));
     let is_uri = text
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
@@ -151,7 +171,7 @@ fn find_past(
         volumes: None,
     };
     // A volume may be a network share. Only those the person already works on are looked at.
-    let volumes = [cwd, home]
+    let volumes = [home, started_in]
         .into_iter()
         .flatten()
         .filter_map(|dir| volume(&limits.real_path(&dir)?))
@@ -162,6 +182,15 @@ fn find_past(
     path.to_str()?;
     let action = action_for(&path, &fs::symlink_metadata(&path).ok()?)?;
     Some(FileLink { path, action })
+}
+
+/// A part of a path, as it was first read. Windows would read a name such as `Z:a.txt` as a drive
+/// if it were parsed again on its own.
+enum Step {
+    Up,
+    /// A drive or the root.
+    Root(OsString),
+    Name(OsString),
 }
 
 /// Where a path may not lead. Every step is checked before the disk is asked about it.
@@ -181,19 +210,27 @@ impl Limits {
             let Some(step) = todo.pop() else {
                 return Some(real);
             };
-            match Path::new(&step).components().next()? {
-                Component::CurDir => continue,
-                Component::ParentDir => {
+            match step {
+                Step::Up => {
                     real.pop();
                     continue;
                 }
-                Component::Prefix(_) | Component::RootDir => {
-                    real.push(&step);
+                Step::Root(root) => {
+                    real.push(root);
+                    if self.refuse(&real) {
+                        return None;
+                    }
                     continue;
                 }
-                Component::Normal(_) => real.push(&step),
+                Step::Name(name) => {
+                    // `C:name` starts from a folder that only Windows knows.
+                    if !real.has_root() || (cfg!(windows) && reads_otherwise(&name)) {
+                        return None;
+                    }
+                    real.push(name);
+                }
             }
-            if self.refuse(&real) || (cfg!(windows) && reads_otherwise(&step)) {
+            if self.refuse(&real) {
                 return None;
             }
             if fs::symlink_metadata(&real).ok()?.is_symlink() {
@@ -206,14 +243,20 @@ impl Limits {
     }
 
     fn refuse(&self, path: &Path) -> bool {
-        let first = first_folder(path);
-        let automounted = ["net", "network", "afs", ".vol"].contains(&first.as_str())
+        let folders = folders(path);
+        let first = folders.first().map_or("", String::as_str);
+        let automounted = ["net", "network", "afs", ".vol"].contains(&first)
             || (cfg!(target_os = "macos") && first == "home");
+        // The disk may fold such a letter into an ASCII one, as `\u{17f}` into `s`.
+        let unsure = if first == "system" { 3 } else { 1 };
+        let may_read_otherwise =
+            cfg!(target_os = "macos") && folders.iter().take(unsure).any(|name| !name.is_ascii());
         let other_volume = self
             .volumes
             .as_ref()
             .is_some_and(|allowed| volume(path).is_some_and(|volume| !allowed.contains(&volume)));
         automounted
+            || may_read_otherwise
             || other_volume
             || (cfg!(windows) && volume(path).is_none())
             || self.network.iter().any(|mount| path.starts_with(mount))
@@ -221,7 +264,7 @@ impl Limits {
 }
 
 /// The parts of `path`, last first.
-fn steps(path: &Path) -> Vec<OsString> {
+fn steps(path: &Path) -> Vec<Step> {
     // Windows gives the target of a link as `\\?\C:\...`.
     let plain = path
         .to_str()
@@ -229,9 +272,16 @@ fn steps(path: &Path) -> Vec<OsString> {
         .and_then(|text| text.strip_prefix(r"\\?\"))
         .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
         .map_or(path, Path::new);
-    let mut steps: Vec<OsString> = plain
+    let mut steps: Vec<Step> = plain
         .components()
-        .map(|part| part.as_os_str().to_owned())
+        .filter_map(|part| match part {
+            Component::CurDir => None,
+            Component::ParentDir => Some(Step::Up),
+            Component::Prefix(_) | Component::RootDir => {
+                Some(Step::Root(part.as_os_str().to_owned()))
+            }
+            Component::Normal(name) => Some(Step::Name(name.to_owned())),
+        })
         .collect();
     steps.reverse();
     steps
@@ -244,23 +294,20 @@ fn reads_otherwise(name: &OsString) -> bool {
         .is_none_or(|name| name.ends_with(['.', ' ']) || name.contains(':'))
 }
 
-fn folders(path: &Path) -> impl Iterator<Item = String> {
-    // The same folders under another name on macOS.
-    let path = path
-        .strip_prefix("/System/Volumes/Data")
-        .unwrap_or(path)
-        .to_path_buf();
-    path.components()
+/// The names of `path` in lower case.
+fn folders(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = path
+        .components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-}
-
-fn first_folder(path: &Path) -> String {
-    folders(path).next().unwrap_or_default()
+        .collect();
+    // The same folders under another name on macOS.
+    while names.iter().take(3).eq(["system", "volumes", "data"]) {
+        names.drain(..3);
+    }
+    names
 }
 
 /// The drive on Windows, the folder in `/Volumes` on macOS. Linux lists its mounts instead.
@@ -273,13 +320,15 @@ fn volume(path: &Path) -> Option<String> {
             _ => None,
         };
     }
-    let mut folders = folders(path);
+    let mut folders = folders(path).into_iter();
     (cfg!(target_os = "macos") && folders.next()? == "volumes")
         .then(|| folders.next())
         .flatten()
 }
 
 /// Folders of Linux that are, or would be on a look, on a network. `None` when it cannot be known.
+/// shortcut: macOS has no safe call for its mounts, so there a share mounted outside `/Volumes` is
+/// not refused; list them here once a dependency offers one.
 fn network_mounts() -> Option<Vec<PathBuf>> {
     if !cfg!(target_os = "linux") {
         return Some(Vec::new());
@@ -312,6 +361,10 @@ const SHOWN: &[&str] = &[
     "dart", "tex", "cmake", "nix", "tf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
     "heic", "avif", "ico", "svg", "pdf", "html", "htm",
 ];
+/// Those of [`SHOWN`] that are not text.
+const NOT_TEXT: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "ico", "pdf",
+];
 /// Windows may run these with their interpreter.
 const SHOWN_OFF_WINDOWS: &[&str] = &[
     "js", "mjs", "cjs", "jsx", "rb", "pl", "php", "lua", "hs", "ex", "exs", "erl",
@@ -339,7 +392,8 @@ fn action_for(path: &Path, meta: &Metadata) -> Option<FileAction> {
         // macOS opens a package (`.app`, `.workflow`) as a program or a document. One may lack
         // the extension, but not `Contents`.
         let package = extension.is_some()
-            || (cfg!(target_os = "macos") && fs::symlink_metadata(path.join("Contents")).is_ok());
+            || (cfg!(target_os = "macos") && fs::symlink_metadata(path.join("Contents")).is_ok())
+            || opens_by_attribute(path);
         return Some(if package {
             FileAction::Reveal
         } else {
@@ -359,11 +413,18 @@ fn action_for(path: &Path, meta: &Metadata) -> Option<FileAction> {
             cfg!(not(windows)) && SHOWN_NAMES_OFF_WINDOWS.contains(&name.as_str())
         }),
     };
-    Some(if shown && !may_run(meta) {
-        FileAction::Open
-    } else {
-        FileAction::Reveal
-    })
+    let is_text = extension.is_none_or(|extension| !NOT_TEXT.contains(&extension.as_str()));
+    Some(
+        if shown
+            && !may_run(meta)
+            && !opens_by_attribute(path)
+            && !(is_text && opens_by_content(path))
+        {
+            FileAction::Open
+        } else {
+            FileAction::Reveal
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -377,10 +438,59 @@ fn may_run(_: &Metadata) -> bool {
     false
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+/// Linux may pick the app by the first bytes when it does not know the name. Elsewhere the name
+/// decides, and reading could fetch a file that is only in the cloud.
+fn opens_by_content(path: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let mut head = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(HEAD_BYTES).read_to_end(&mut head));
+    read.is_err()
+        || head.contains(&0)
+        || [b"MZ".as_slice(), b"\x7fELF", b"[Desktop Entry]"]
+            .iter()
+            .any(|magic| head.starts_with(magic))
+}
 
+/// Whether something attached to the file or folder may choose what opens: an app by name, or the
+/// mark of an alias. Also when it cannot be read.
+#[cfg(target_os = "macos")]
+fn opens_by_attribute(path: &Path) -> bool {
+    let mut names = [0; 4096];
+    let Ok(len) = rustix::fs::listxattr(path, &mut names) else {
+        return true;
+    };
+    names
+        .get(..len)
+        .unwrap_or_default()
+        .split(|byte| *byte == 0)
+        .any(|name| match name {
+            b"com.apple.LaunchServices.OpenWith" | b"com.apple.ResourceFork" => true,
+            b"com.apple.FinderInfo" => !holds_only_a_colour(path),
+            _ => false,
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn opens_by_attribute(_: &Path) -> bool {
+    false
+}
+
+/// A Finder tag also sets the three colour bits here. Any other bit may mark an alias or a package.
+#[cfg(target_os = "macos")]
+fn holds_only_a_colour(path: &Path) -> bool {
+    const COLOUR: u8 = 0x0e;
+    let mut info = [0; 32];
+    rustix::fs::getxattr(path, "com.apple.FinderInfo", &mut info) == Ok(info.len())
+        && info
+            .iter()
+            .enumerate()
+            .all(|(at, byte)| *byte == 0 || (at == 9 && byte & !COLOUR == 0))
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
 
     struct Folder(PathBuf);
@@ -391,9 +501,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_what_an_app_shows_is_opened_and_no_network_folder_is_reached()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
         let root = fs::canonicalize(std::env::temp_dir())?
             .join(format!("termoth-path-links-{}", std::process::id()));
         fs::create_dir_all(root.join("src"))?;
@@ -411,6 +524,7 @@ mod tests {
         ] {
             fs::write(at(name), "")?;
         }
+        fs::write(at("LICENSE"), "\x7fELF")?;
         fs::set_permissions(at("tool.txt"), fs::Permissions::from_mode(0o755))?;
         symlink(at("run.command"), at("notes.txt"))?;
         symlink("src/a.rs", at("linked.command"))?;
@@ -420,7 +534,7 @@ mod tests {
 
         let cwd = root.0.to_str();
         let find = |text: &str| {
-            find_past(text, cwd, cwd, vec![at("share")]).map(|file| (file.path, file.action))
+            find(text, cwd, [cwd, None], vec![at("share")]).map(|file| (file.path, file.action))
         };
         let uri = format!("file://localhost{}/page.html", root.0.display());
         for (text, real, action) in [
@@ -432,6 +546,15 @@ mod tests {
             ("run.command", "run.command", FileAction::Reveal),
             ("run.sh", "run.sh", FileAction::Reveal),
             ("tool.txt", "tool.txt", FileAction::Reveal),
+            (
+                "LICENSE",
+                "LICENSE",
+                if cfg!(target_os = "linux") {
+                    FileAction::Reveal
+                } else {
+                    FileAction::Open
+                },
+            ),
             // The real file decides, whatever the link is called.
             ("notes.txt", "run.command", FileAction::Reveal),
             ("linked.command", "src/a.rs", FileAction::Open),
@@ -456,7 +579,72 @@ mod tests {
             network: Vec::new(),
             volumes: Some(Vec::new()),
         };
-        assert!(limits.refuse(Path::new("/net")) && limits.refuse(Path::new("/Network/x")));
+        for path in ["/net", "/Network/x", "/system/volumes/DATA/net/x"] {
+            assert!(limits.refuse(Path::new(path)), "{path}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_names_its_own_app_is_only_revealed() -> Result<(), Box<dyn std::error::Error>> {
+        use rustix::fs::{XattrFlags, setxattr};
+
+        let root = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("termoth-path-attributes-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let root = Folder(root);
+        let file = root.0.join("a.txt");
+        fs::write(&file, "")?;
+        let action = || action_for(&file, &fs::symlink_metadata(&file).ok()?);
+
+        let mut info = [0; 32];
+        info[9] = 0x0e;
+        setxattr(&file, "com.apple.FinderInfo", &info, XattrFlags::empty())?;
+        assert_eq!(action(), Some(FileAction::Open));
+        info[8] = 0x80;
+        setxattr(&file, "com.apple.FinderInfo", &info, XattrFlags::empty())?;
+        assert_eq!(action(), Some(FileAction::Reveal));
+
+        fs::remove_file(&file)?;
+        fs::write(&file, "")?;
+        let open_with = "com.apple.LaunchServices.OpenWith";
+        setxattr(&file, open_with, b"x", XattrFlags::empty())?;
+        assert_eq!(action(), Some(FileAction::Reveal));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_windows_reads_otherwise_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("termoth-path-links-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let root = Folder(root);
+        for name in ["a.txt", "a.txt:b", "run.js"] {
+            fs::write(root.0.join(name), "")?;
+        }
+        let cwd = root.0.to_str().ok_or("not text")?;
+        let find = |text: &str| {
+            find(text, Some(cwd), [Some(cwd), None], Vec::new()).map(|file| file.action)
+        };
+        assert_eq!(find("a.txt"), Some(FileAction::Open));
+        assert_eq!(find("run.js"), Some(FileAction::Reveal));
+
+        // Read as a drive, this name leads to a file that exists: tests run in the crate's folder.
+        let here = std::env::current_dir()?;
+        let drive = here
+            .to_str()
+            .and_then(|here| here.get(..1))
+            .ok_or("no drive")?;
+        assert!(Path::new(&format!("{drive}:Cargo.toml")).exists());
+        for text in [
+            format!("file:///{cwd}/{drive}%3ACargo.toml"),
+            "a.txt:b".to_owned(),
+            "a.txt.".to_owned(),
+            format!(r"\\?\{cwd}\a.txt"),
+        ] {
+            assert_eq!(find(&text), None, "{text}");
+        }
         Ok(())
     }
 }

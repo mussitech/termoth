@@ -301,6 +301,19 @@ mod tests {
         records.push(record(104, 103, "ssh"));
         assert!(elsewhere(&records));
         records.pop();
+        // `mosh` starts as `perl`, and the name first seen stays.
+        let renamed =
+            aggregate::aggregate_with_current_names(&records, 10, None, &targets, |pid| {
+                (pid == 101).then(|| "mosh-client".to_owned())
+            });
+        assert!(renamed.panes.iter().any(|pane| pane.shows_another_place));
+        // What lies below the deepest process looked at is unknown.
+        let last = 100 + MAX_TREE_DEPTH as u32;
+        let mut deep = vec![record(100, 1, "zsh")];
+        deep.extend((101..=last).map(|pid| record(pid, pid - 1, "node")));
+        assert!(!elsewhere(&deep));
+        deep.push(record(last + 1, last, "node"));
+        assert!(elsewhere(&deep));
 
         assert_eq!(pane(&records), Some((Some("agy".to_owned()), 4, 40)));
         records.truncate(1);

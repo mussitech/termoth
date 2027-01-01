@@ -264,6 +264,8 @@ struct PaneEntry {
     status: PaneStatus,
     title: Option<String>,
     cwd: Option<String>,
+    /// The folder its shell was started in, when this app started it. Output cannot change it.
+    started_in: Option<String>,
     last_exit_code: Option<i32>,
     last_applied_seq: Option<u64>,
 }
@@ -4900,6 +4902,7 @@ impl WorkspaceView {
                     status: PaneStatus::Idle,
                     title: None,
                     cwd: None,
+                    started_in: None,
                     last_exit_code: None,
                     last_applied_seq: None,
                 }))
@@ -4931,10 +4934,11 @@ impl WorkspaceView {
             .and_then(Path::to_str)
             .and_then(sanitize_local_cwd);
         if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx)
-            && entry.cwd.is_none()
             && let Some(cwd) = valid_initial_cwd.as_ref()
         {
-            entry.cwd = Some(cwd.to_string_lossy().into_owned());
+            let cwd = cwd.to_string_lossy().into_owned();
+            entry.started_in = Some(cwd.clone());
+            entry.cwd.get_or_insert(cwd);
         }
         if let Some(cwd) = valid_initial_cwd.as_ref() {
             self.watch_path(cwd);
