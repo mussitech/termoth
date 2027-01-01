@@ -6,7 +6,7 @@ use super::*;
 // The nested build inherits only the variables below. Compiler, wrapper, linker, profile and
 // native-library overrides are dropped with everything else.
 
-/// Finding cargo, rustup and the tools they start.
+/// Finding cargo's home and the tools the build starts.
 const ENV_ALL: &[&str] = &["PATH", "CARGO_HOME", "RUSTUP_HOME"];
 /// Home for rustup and cargo, and the temporary directory for `rustc` and `cc`.
 const ENV_UNIX: &[&str] = &["HOME", "TMPDIR"];
@@ -47,18 +47,8 @@ const ENV_WINDOWS: &[&str] = &[
     "LIB",
     "LIBPATH",
 ];
-/// Only where no `libghostty-vt` archive is pinned (Linux): how `termoth-vt-sys` is told where to
-/// get the library.
-const ENV_UNPINNED_VT: &[&str] = &[
-    "TERMOTH_VT_PREBUILT_DIR",
-    "TERMOTH_VT_FROM_SOURCE",
-    "TERMOTH_VT_ARTIFACT_URL",
-    "TERMOTH_VT_ARTIFACT_SHA256",
-    "TERMOTH_VT_CACHE_DIR",
-    "TERMOTH_VT_ZIG",
-    "ZIG",
-    "XDG_CACHE_HOME",
-];
+/// Only while no `libghostty-vt` archive is pinned (Linux): which Zig builds it from source.
+const ENV_UNPINNED_VT: &[&str] = &["TERMOTH_VT_ZIG", "ZIG"];
 
 /// Config tables that cannot change what gets built or where it goes.
 const HARMLESS_TABLES: &[&str] = &[
@@ -93,10 +83,66 @@ const OVERRIDDEN_BUILD_KEYS: &[&str] = &[
 ];
 const OVERRIDDEN_TARGET_KEYS: &[&str] = &["rustdocflags", "runner", "rustflags"];
 const HARMLESS_RESOLVER_KEYS: &[&str] = &["incompatible-publish-age", "incompatible-rust-versions"];
+/// Restored on Unix through `CARGO_TARGET_<triple>_LINKER`. Not on Windows, where naming a linker
+/// would replace the compiler's own MSVC discovery.
+const UNIX_LINKER: &str = "cc";
+
+/// The compiler and cargo of one toolchain, by absolute path. A bare `rustc` may be a rustup proxy,
+/// which picks a toolchain from the folder each crate is compiled in.
+#[derive(Debug)]
+pub(super) struct Toolchain {
+    cargo: PathBuf,
+    rustc: PathBuf,
+}
+
+impl Toolchain {
+    /// The toolchain `rustc` resolves to in the workspace root, which must be the pinned one.
+    pub(super) fn resolve(root: &Path) -> Result<Self, Box<dyn Error>> {
+        let pin: toml::Table = fs::read_to_string(root.join("rust-toolchain.toml"))?.parse()?;
+        let pinned = pin
+            .get("toolchain")
+            .and_then(|v| v.get("channel"))
+            .and_then(|v| v.as_str())
+            .ok_or("rust-toolchain.toml is missing [toolchain].channel")?;
+        let output = |program: &Path, args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let out = Command::new(program)
+                .current_dir(root)
+                .args(args)
+                .output()
+                .map_err(|err| format!("failed to run {}: {err}", program.display()))?;
+            if !out.status.success() {
+                return Err(format!("{} failed with {}", program.display(), out.status).into());
+            }
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let sysroot = output(Path::new("rustc"), &["--print", "sysroot"])?;
+        let bin = Path::new(&sysroot).join("bin");
+        let tool = |name: &str| bin.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        let toolchain = Self {
+            cargo: tool("cargo"),
+            rustc: tool("rustc"),
+        };
+        if !toolchain.cargo.is_absolute() || !toolchain.cargo.is_file() {
+            return Err(format!("no cargo next to the compiler in {}", bin.display()).into());
+        }
+        let version = output(&toolchain.rustc, &["-V"])?;
+        if version.split_whitespace().nth(1) != Some(pinned) {
+            return Err(format!(
+                "package needs Rust {pinned} (rust-toolchain.toml), but {} is '{version}'",
+                toolchain.rustc.display()
+            )
+            .into());
+        }
+        println!("Toolchain: {version} at {}", toolchain.rustc.display());
+        Ok(toolchain)
+    }
+}
 
 /// The cargo home the nested build uses: `CARGO_HOME`, else the one under the home cargo reads.
 pub(super) fn cargo_home(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(custom) = non_empty_env("CARGO_HOME") {
+    if let Some(custom) = env::var_os("CARGO_HOME").filter(|value| !value.is_empty()) {
+        // Falling back would check and remap another home than the one cargo uses.
+        let custom = custom.to_str().ok_or("CARGO_HOME is not valid UTF-8")?;
         return Ok(root.join(custom));
     }
     let (first, second) = match cfg!(windows) {
@@ -109,9 +155,10 @@ pub(super) fn cargo_home(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
         .ok_or_else(|| "HOME/USERPROFILE is unset; cannot find the cargo home".into())
 }
 
-/// The first setting in a cargo config file that neither the command line nor the environment can
-/// override. `[env]` and `[target]` entries reach build scripts and the linker even after
-/// `env_clear`, so they are refused rather than guessed about.
+/// The first setting in a cargo config file that package does not override. `[env]` and `[target]`
+/// entries reach build scripts and the linker even after `env_clear`, so they are refused rather
+/// than guessed about. So is all of `[source]`: a replacement directory is only checked against its
+/// own file list, which does not tie its code to `Cargo.lock`.
 fn unforceable_key(config: &toml::Table, triple: &str) -> Option<String> {
     let table = |value: &toml::Value| value.as_table().cloned().unwrap_or_default();
     let unknown = |value: &toml::Value, allowed: &[&str]| {
@@ -129,7 +176,11 @@ fn unforceable_key(config: &toml::Table, triple: &str) -> Option<String> {
             .iter()
             .filter(|(name, _)| *name == triple || name.starts_with("cfg("))
             .find_map(|(name, settings)| {
-                unknown(settings, OVERRIDDEN_TARGET_KEYS).map(|k| format!("target.{name}.{k}"))
+                let mut allowed = OVERRIDDEN_TARGET_KEYS.to_vec();
+                if cfg!(unix) {
+                    allowed.push("linker");
+                }
+                unknown(settings, &allowed).map(|k| format!("target.{name}.{k}"))
             }),
         other => (!HARMLESS_TABLES.contains(&other)).then(|| other.to_owned()),
     })
@@ -141,8 +192,11 @@ pub(super) fn check_cargo_config(
     cargo_home: &Path,
     triple: &str,
 ) -> Result<(), Box<dyn Error>> {
+    // Cargo walks up from its resolved working directory.
+    let real = fs::canonicalize(root)?;
     let dirs = root
         .ancestors()
+        .chain(real.ancestors())
         .map(|dir| dir.join(".cargo"))
         .chain([cargo_home.to_path_buf()]);
     for dir in dirs {
@@ -166,7 +220,7 @@ pub(super) fn check_cargo_config(
                 .map_err(|_| format!("cannot parse cargo config {}", path.display()))?;
             if let Some(key) = unforceable_key(&config, triple) {
                 return Err(format!(
-                    "cargo config {} sets `{key}`, which package cannot override; \
+                    "cargo config {} sets `{key}`, which package does not override; \
                      remove it for this run",
                     path.display()
                 )
@@ -175,6 +229,22 @@ pub(super) fn check_cargo_config(
         }
     }
     Ok(())
+}
+
+// `/dev/null` is not a directory and Windows forbids `<`, so no checkout, home or cache can be
+// spelled like a replacement and make the scan refuse a clean binary.
+const REMAP_CARGO: &str = "/dev/null/<cargo>";
+const REMAP_ROOT: &str = "/dev/null/<termoth>";
+const REMAP_BUILD: &str = "/dev/null/<build>";
+const REMAP_RUSTUP: &str = "/dev/null/<rustup>";
+const REMAP_HOME: &str = "/dev/null/<home>";
+
+/// Drops the verbatim prefix `canonicalize` adds on Windows.
+fn plain_spelling(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
 }
 
 /// Local directories that must not appear in shipped files, paired with their replacement.
@@ -192,16 +262,16 @@ pub(super) fn path_remaps(
         return Err("HOME/USERPROFILE is unset; cannot check binaries for local paths".into());
     }
     let mut dirs = vec![
-        (cargo_home(&package.root)?, "/cargo"),
-        (package.root.clone(), "/termoth"),
-        (package.build_dir.clone(), "/build"),
+        (cargo_home(&package.root)?, REMAP_CARGO),
+        (package.root.clone(), REMAP_ROOT),
+        (package.build_dir.clone(), REMAP_BUILD),
     ];
     if let Some(rustup) = non_empty_env("RUSTUP_HOME") {
-        dirs.push((PathBuf::from(rustup), "/rustup"));
+        dirs.push((PathBuf::from(rustup), REMAP_RUSTUP));
     }
     for home in homes {
-        dirs.push((home.join(".cargo"), "/cargo"));
-        dirs.push((home, "/user-home"));
+        dirs.push((home.join(".cargo"), REMAP_CARGO));
+        dirs.push((home, REMAP_HOME));
     }
 
     let mut remaps = Vec::new();
@@ -215,8 +285,8 @@ pub(super) fn path_remaps(
             let text = spelling
                 .to_str()
                 .ok_or("local build path is not valid UTF-8")?;
-            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-            if !is_bare_root(text) {
+            let text = plain_spelling(text);
+            if !is_bare_root(&text) {
                 remaps.push((text.trim_end_matches(['/', '\\']).to_owned(), replacement));
             }
         }
@@ -226,27 +296,10 @@ pub(super) fn path_remaps(
     Ok(remaps)
 }
 
-pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
-    let remaps = path_remaps(package)?;
-    let mut rustflags: Vec<String> = remaps
-        .iter()
-        .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
-        .collect();
-    if package.triple.ends_with("-msvc") {
-        rustflags.push("-Ctarget-feature=+crt-static".to_owned());
-        // Records the PDB file name only, not the build directory.
-        rustflags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_owned());
-    }
-
-    let mut cargo = Command::new(non_empty_env("CARGO").unwrap_or_else(|| "cargo".to_owned()));
-    cargo
-        .current_dir(&package.root)
-        .args(["build", "--release", "--locked", "--offline"])
-        .args(["--target", package.triple, "--target-dir"])
-        .arg(&package.build_dir);
-    for name in CRATES {
-        cargo.args(["-p", name]);
-    }
+/// Cargo from the resolved toolchain, with only the allowed part of the caller's environment.
+fn nested_cargo(package: &Package) -> Command {
+    let mut cargo = Command::new(&package.toolchain.cargo);
+    cargo.current_dir(&package.root);
 
     let system = match env::consts::OS {
         "windows" => ENV_WINDOWS,
@@ -267,14 +320,55 @@ pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
 
     // Environment variables outrank config files. Empty wrappers disable a configured one.
     cargo
-        .env("RUSTC", "rustc")
+        .env("RUSTC", &package.toolchain.rustc)
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_BUILD_BUILD_DIR", &package.build_dir)
+        .env("TERMOTH_VT_CACHE_DIR", package.build_dir.join("vt-cache"));
+    if package.vt.is_none() {
+        cargo.env("TERMOTH_VT_FROM_SOURCE", "1");
+    }
+    if cfg!(unix) {
+        let triple = package.triple.to_ascii_uppercase().replace('-', "_");
+        cargo.env(format!("CARGO_TARGET_{triple}_LINKER"), UNIX_LINKER);
+    }
+    cargo
+}
+
+/// Fails before anything is locked or deleted if the offline build would miss a dependency.
+pub(super) fn check_dependencies(package: &Package) -> Result<(), Box<dyn Error>> {
+    let status = nested_cargo(package)
+        .args(["fetch", "--locked", "--offline", "--target", package.triple])
+        .status()?;
+    if !status.success() {
+        return Err(
+            "dependencies are not all available offline: run `cargo fetch --locked` first".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
+    let remaps = path_remaps(package)?;
+    let mut rustflags: Vec<String> = remaps
+        .iter()
+        .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
+        .collect();
+    if package.triple.ends_with("-msvc") {
+        rustflags.push("-Ctarget-feature=+crt-static".to_owned());
+        // Records the PDB file name only, not the build directory.
+        rustflags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_owned());
+    }
+
+    let mut cargo = nested_cargo(package);
+    cargo
+        .args(["build", "--release", "--locked", "--offline"])
+        .args(["--target", package.triple, "--target-dir"])
+        .arg(&package.build_dir)
         .env("CARGO_ENCODED_RUSTFLAGS", rustflags.join("\x1f"));
-    if package.vt.is_some() {
-        cargo.env("TERMOTH_VT_CACHE_DIR", package.build_dir.join("vt-cache"));
+    for name in CRATES {
+        cargo.args(["-p", name]);
     }
     if !package.triple.ends_with("-msvc") {
         // `__FILE__` in C code built by `cc`; the flags are shell-quoted so spaces survive.
@@ -296,4 +390,28 @@ pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
         return Err(format!("release build failed with {status}").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_that_changes_what_is_built_is_refused() -> Result<(), Box<dyn Error>> {
+        let refused = |text: &str| -> Result<bool, Box<dyn Error>> {
+            Ok(unforceable_key(&text.parse()?, "t").is_some())
+        };
+        for text in [
+            "[env]\nA = 'b'",
+            "paths = ['p']",
+            "[patch.crates-io]\na = { path = 'p' }",
+            "[source.crates-io]\nreplace-with = 'v'",
+            "[target.t.z]\nrustc-link-lib = ['z']",
+        ] {
+            assert!(refused(text)?, "{text}");
+        }
+        // Overridden through the environment on Unix only.
+        assert_eq!(refused("[target.t]\nlinker = 'l'")?, !cfg!(unix));
+        Ok(())
+    }
 }

@@ -147,7 +147,9 @@ fn print_usage() {
            cargo xtask package [--out <dir>]\n\
          \n\
          package: --out itself must not be a symlink. Symlinked parent directories are followed,\n\
-         and the resolved location must be outside the package build directory.\n"
+         and the resolved location must be outside the package build directory. The build is\n\
+         offline: run `cargo fetch --locked` first. On Linux, set TERMOTH_VT_FROM_SOURCE=1 until\n\
+         a libghostty-vt archive is pinned.\n"
     );
 }
 

@@ -1,14 +1,18 @@
 //! `cargo xtask package`: builds the release binaries for the host and archives them.
 //!
-//! Nothing is downloaded, installed or published. The command ships only what its own clean build
-//! produced, refuses binaries that still carry local build paths, and swaps a complete
-//! `<out>/termoth-<version>-<os>-<arch>/` folder (archive plus `SHA256SUMS`) into place.
+//! Nothing is installed or published. The command ships only what its own clean build produced,
+//! refuses binaries that still carry local build paths, and swaps a complete
+//! `<out>/termoth-<version>-<os>-<arch>/` folder (archive plus `SHA256SUMS`) into place. It
+//! downloads nothing itself; on Linux, until a library digest is pinned, `termoth-vt-sys` fetches
+//! the digest-pinned `libghostty-vt` sources and builds them.
 
 mod nested;
 mod scan;
 
 use super::*;
-use nested::{build_binaries, cargo_home, check_cargo_config, path_remaps};
+use nested::{
+    Toolchain, build_binaries, cargo_home, check_cargo_config, check_dependencies, path_remaps,
+};
 use scan::scan_for_prefixes;
 
 const SUMS_FILE: &str = "SHA256SUMS";
@@ -23,6 +27,7 @@ const MARKER_TEXT: &str = "created by cargo xtask package\n";
 const STAGE_PREFIX: &str = ".termoth-package.stage.";
 const OLD_PREFIX: &str = ".termoth-package.old.";
 const RUNTIME_LIBRARIES_FILE: &str = "RUNTIME_LIBRARIES.txt";
+const SOURCE_FILE: &str = "SOURCE.txt";
 const VT_OVERRIDES: &[&str] = &[
     "TERMOTH_VT_PREBUILT_DIR",
     "TERMOTH_VT_FROM_SOURCE",
@@ -60,7 +65,10 @@ struct Package {
     version: String,
     triple: &'static str,
     build_dir: PathBuf,
-    /// `None` on targets without a pinned `libghostty-vt` archive (Linux).
+    toolchain: Toolchain,
+    /// Commit and tree state of the packaged checkout.
+    source: String,
+    /// `None` while no `libghostty-vt` archive is pinned (Linux): it is built from source.
     vt: Option<(CachedArchive, TargetSpec, String)>,
     conpty: Option<CachedArchive>,
 }
@@ -82,7 +90,9 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     let version = workspace_version(&root)?;
     check_metadata_versions(&root, &version)?;
 
-    print_source_state(&root);
+    let source = source_state(&root);
+    print!("Source:\n{source}");
+    let toolchain = Toolchain::resolve(&root)?;
 
     let triple = default_host_target()?;
     let target_dir = std::path::absolute(
@@ -102,9 +112,12 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
         version,
         triple,
         build_dir,
+        toolchain,
+        source,
         vt,
         conpty,
     };
+    check_dependencies(&package)?;
 
     let name = format!(
         "termoth-{}-{}-{}",
@@ -112,8 +125,7 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
         env::consts::OS,
         triple.split('-').next().unwrap_or(env::consts::ARCH)
     );
-    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-    let archive_name = format!("{name}.{extension}");
+    let archive_name = archive_file_name(&name);
 
     // Both locks are held until the package is published, so a second run cannot rebuild under
     // our feet. The output is checked before anything in the build directory is deleted.
@@ -132,8 +144,8 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Says which source is being packaged. Informational: a dirty tree is not refused.
-fn print_source_state(root: &Path) {
+/// Which source is being packaged. Informational: a dirty tree is not refused.
+fn source_state(root: &Path) -> String {
     let git = |args: &[&str]| {
         Command::new("git")
             .arg("--no-optional-locks")
@@ -153,11 +165,16 @@ fn print_source_state(root: &Path) {
         true => "clean",
         false => "dirty",
     });
-    println!(
-        "Source: commit {} (tree {})",
+    format!(
+        "commit {}\ntree {}\n",
         commit.as_deref().unwrap_or("unknown"),
         state.unwrap_or("unknown")
-    );
+    )
+}
+
+fn archive_file_name(name: &str) -> String {
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    format!("{name}.{extension}")
 }
 
 /// Strips trailing separators first: `symlink_metadata("link/")` would follow the link.
@@ -207,15 +224,25 @@ fn cached_vt(
         .targets
         .get(triple)
         .ok_or_else(|| format!("target '{triple}' is not defined in artifacts.toml"))?;
-    // Linux has no pinned archive yet, so `termoth-vt-sys` resolves the static library itself.
     if spec.sha256.is_empty() {
-        if triple.contains("-linux-") {
-            return Ok(None);
+        if !triple.contains("-linux-") {
+            return Err(format!(
+                "artifacts.toml pins no digest for '{triple}'; only Linux may build without one"
+            )
+            .into());
         }
-        return Err(format!(
-            "artifacts.toml pins no digest for '{triple}'; only Linux may build without one"
-        )
-        .into());
+        // Without a pinned archive, only the from-source route checks what gets linked.
+        let mut unchecked = VT_OVERRIDES.to_vec();
+        unchecked.retain(|name| *name != "TERMOTH_VT_FROM_SOURCE");
+        refuse_overrides(&unchecked)?;
+        if env::var_os("TERMOTH_VT_FROM_SOURCE").is_none_or(|value| value != "1") {
+            return Err(format!(
+                "no libghostty-vt archive is pinned for '{triple}': set TERMOTH_VT_FROM_SOURCE=1 \
+                 to build it from the pinned sources (needs Zig and curl)"
+            )
+            .into());
+        }
+        return Ok(None);
     }
     refuse_overrides(VT_OVERRIDES)?;
     validate_sha256_lowercase(&spec.sha256)?;
@@ -262,7 +289,17 @@ fn lock_dir(dir: &Path, name: &str) -> Result<File, Box<dyn Error>> {
         .truncate(false)
         .write(true)
         .open(&path)?;
-    file.lock()?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            println!(
+                "Waiting for another package run to release {}",
+                path.display()
+            );
+            file.lock()?;
+        }
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
     Ok(file)
 }
 
@@ -348,6 +385,9 @@ fn stage_and_archive(
     for parts in LICENSE_FILES {
         stage_repo_file(&package.root, parts, &top, parts, 0o644)?;
     }
+    let source = top.join(SOURCE_FILE);
+    fs::write(&source, &package.source)?;
+    set_unix_mode(&source, 0o644)?;
 
     let prefixes: Vec<String> = path_remaps(package)?
         .into_iter()
@@ -530,68 +570,30 @@ fn workspace_version(root: &Path) -> Result<String, Box<dyn Error>> {
     Ok(version.to_owned())
 }
 
-/// The macOS plist and Windows resource script repeat the version by hand.
+/// The macOS plist repeats the version by hand and `bundle-macos` copies it verbatim. The Windows
+/// resource is checked by the `termoth-app` build script.
 fn check_metadata_versions(root: &Path, version: &str) -> Result<(), Box<dyn Error>> {
     let plist = fs::read_to_string(root.join("assets/macos/Info.plist"))?;
-    let rc = fs::read_to_string(root.join("assets/windows/termoth.rc"))?;
-    let numeric = version.split(['-', '+']).next().unwrap_or(version);
-    let commas = format!("{},0", numeric.replace('.', ","));
+    let pre_release = version.contains('-');
 
-    let plist_value = |key: &str| {
-        plist
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let found = plist
             .split_once(&format!("<key>{key}</key>"))
             .and_then(|(_, rest)| rest.split_once("<string>"))
             .and_then(|(_, rest)| rest.split_once("</string>"))
-            .map(|(value, _)| value.trim().to_owned())
-    };
-    let rc_number = |key: &str| {
-        rc.lines()
-            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix(' '))
-            .map(|value| value.trim().to_owned())
-    };
-    let rc_string = |key: &str| {
-        rc.split_once(&format!("VALUE \"{key}\", \""))
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(value, _)| value.to_owned())
-    };
-
-    let fields = [
-        (
-            "Info.plist CFBundleShortVersionString",
-            plist_value("CFBundleShortVersionString"),
-            version.to_owned(),
-        ),
-        (
-            "Info.plist CFBundleVersion",
-            plist_value("CFBundleVersion"),
-            version.to_owned(),
-        ),
-        (
-            "termoth.rc FILEVERSION",
-            rc_number("FILEVERSION"),
-            commas.clone(),
-        ),
-        (
-            "termoth.rc PRODUCTVERSION",
-            rc_number("PRODUCTVERSION"),
-            commas,
-        ),
-        (
-            "termoth.rc FileVersion",
-            rc_string("FileVersion"),
-            format!("{numeric}.0"),
-        ),
-        (
-            "termoth.rc ProductVersion",
-            rc_string("ProductVersion"),
-            version.to_owned(),
-        ),
-    ];
-    for (label, found, expected) in fields {
-        if found.as_deref() != Some(expected.as_str()) {
+            .map(|(value, _)| value.trim());
+        // A build number has to be numeric, so a pre-release cannot repeat its version there.
+        let numeric_build = pre_release
+            && key == "CFBundleVersion"
+            && found.is_some_and(|value| {
+                value
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            });
+        if found != Some(version) && !numeric_build {
             return Err(format!(
-                "version mismatch: {label} is '{}' but the workspace version {version} requires '{expected}'",
-                found.as_deref().unwrap_or("<missing>")
+                "version mismatch: Info.plist {key} is '{}' but the workspace version is {version}",
+                found.unwrap_or("<missing>")
             )
             .into());
         }
@@ -704,25 +706,36 @@ fn has_marker(dir: &Path) -> bool {
 
 /// A package folder may be replaced only if it holds exactly what this tool writes.
 fn ensure_replaceable(dir: &Path, archive_name: &str) -> Result<(), Box<dyn Error>> {
-    let mut ours = has_marker(dir);
-    if ours {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let expected = [MARKER_FILE, SUMS_FILE, archive_name]
-                .iter()
-                .any(|file| name == *file);
-            ours &= expected && entry.file_type()?.is_file();
+    let refusal = |reason: String| format!("refusing to replace {}: {reason}", dir.display());
+    if !has_marker(dir) {
+        return Err(refusal("package did not create it".to_owned()).into());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let expected = [MARKER_FILE, SUMS_FILE, archive_name]
+            .iter()
+            .any(|file| name == *file);
+        if !expected || !entry.file_type()?.is_file() {
+            return Err(refusal(format!("package did not create {name:?} in it")).into());
         }
     }
-    if !ours {
-        return Err(format!(
-            "refusing to replace {}: it holds content that package did not create",
-            dir.display()
-        )
-        .into());
-    }
     Ok(())
+}
+
+fn sums_line(sha256: &str, archive_name: &str) -> String {
+    format!("{sha256}  {archive_name}\n")
+}
+
+/// Whether the archive in `dir` is the one its `SHA256SUMS` describes.
+fn is_intact(dir: &Path, archive_name: &str) -> bool {
+    let archive = dir.join(archive_name);
+    let sums = dir.join(SUMS_FILE);
+    is_regular_file_not_symlink(&archive)
+        && is_regular_file_not_symlink(&sums)
+        && sha256_file(&archive).is_ok_and(|sha| {
+            fs::read_to_string(&sums).is_ok_and(|text| text == sums_line(&sha, archive_name))
+        })
 }
 
 /// Deletes the files this tool wrote; the directory survives if anything else is in it.
@@ -830,11 +843,16 @@ impl Output {
             {
                 // A run that stopped between the two renames left the only good copy here.
                 let target = self.dir.join(name);
-                if fs::symlink_metadata(&target).is_err() {
+                let archive_name = archive_file_name(name);
+                if fs::symlink_metadata(&target).is_ok() {
+                    remove_package_dir(&path, &archive_name);
+                } else if is_intact(&path, &archive_name) {
                     fs::rename(&path, &target)?;
                 } else {
-                    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-                    remove_package_dir(&path, &format!("{name}.{extension}"));
+                    println!(
+                        "Not restoring {}: its archive does not match {SUMS_FILE}",
+                        path.display()
+                    );
                 }
             }
         }
@@ -860,10 +878,7 @@ impl Output {
             fs::rename(&archive, &packaged)?;
             set_unix_mode(&packaged, 0o644)?;
             let sums = payload.join(SUMS_FILE);
-            fs::write(
-                &sums,
-                format!("{}  {archive_name}\n", sha256_file(&packaged)?),
-            )?;
+            fs::write(&sums, sums_line(&sha256_file(&packaged)?, archive_name))?;
             set_unix_mode(&sums, 0o644)?;
             self.swap_into_place(&payload)
         });
@@ -985,10 +1000,18 @@ mod tests {
         let aside = out.join(format!("{OLD_PREFIX}pkg.1"));
         fs::create_dir(&aside)?;
         write_marker(&aside)?;
-        fs::write(aside.join("pkg.tar.gz"), b"good")?;
+        let name = archive_file_name("pkg");
+        fs::write(aside.join(&name), b"good")?;
+        let sums = sums_line(&sha256_file(&aside.join(&name))?, &name);
 
+        // Without matching checksums it stays aside.
+        fs::write(aside.join(SUMS_FILE), "stale")?;
+        drop(open(&out)?);
+        assert!(!out.join("pkg").exists());
+
+        fs::write(aside.join(SUMS_FILE), sums)?;
         let _output = open(&out)?;
-        assert_eq!(fs::read(out.join("pkg").join("pkg.tar.gz"))?, b"good");
+        assert_eq!(fs::read(out.join("pkg").join(&name))?, b"good");
         assert!(!aside.exists());
         remove_path_cleanly(&out)
     }
