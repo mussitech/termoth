@@ -421,8 +421,8 @@ impl Element for ExactBlock {
             offset,
             band_top..band_bottom,
         );
-        // The first frame of the command moves what is under it: a complete one folds the payload
-        // preview, and any one may be taller or shorter than the loading block was.
+        // The first frame of the command may be taller or shorter than the loading block was,
+        // which moves what is under it.
         let loading = block_height(
             &ExactContent::Loading,
             self.surface,
@@ -431,8 +431,7 @@ impl Element for ExactBlock {
             bounds.size.width,
             window,
         );
-        let resized = lines.missing_notice().is_none()
-            || (f32::from(bounds.size.height) - loading).abs() > 1.0;
+        let resized = (f32::from(bounds.size.height) - loading).abs() > 1.0;
         lines.note_drawn(self.surface, resized.then(Instant::now));
         lines.set_paging(
             self.surface,

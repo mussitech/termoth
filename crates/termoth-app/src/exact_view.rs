@@ -102,7 +102,7 @@ struct Surface {
     paging: Option<Paging>,
     /// The command was drawn here at least once.
     drawn: bool,
-    /// When drawing it first changed the height of its card.
+    /// When drawing it first changed the block's height.
     resized_at: Option<Instant>,
 }
 
@@ -580,7 +580,7 @@ impl ExactViewState {
         max > px(0.0)
     }
 
-    /// Whether the command, on being drawn, changed the height of its card less than `window` ago.
+    /// Whether the command, on being drawn, resized its block less than `window` ago.
     #[must_use]
     pub fn resized_within(&self, window: Duration) -> bool {
         let Some((_, ExactContent::Ready(lines))) = &self.held else {

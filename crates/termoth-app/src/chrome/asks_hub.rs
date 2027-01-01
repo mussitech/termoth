@@ -658,8 +658,7 @@ pub(crate) fn render_ask_expanded(
 }
 
 /// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
-/// `MAX_INSPECT_LINES` (`512`) line rendering, and explicit truncation warning footer. Only the
-/// header is drawn while the complete exact command is on the same card.
+/// `MAX_INSPECT_LINES` (`512`) line rendering, and explicit truncation warning footer.
 pub(crate) fn render_cas_inspect_box(
     theme: &TermothTheme,
     item: &AsksHubAskItem,
@@ -684,10 +683,6 @@ pub(crate) fn render_cas_inspect_box(
         },
     );
     let is_truncated = truncation.is_truncated();
-    let folded = matches!(
-        &item.exact,
-        Some(ExactContent::Ready(lines)) if lines.missing_notice().is_none()
-    );
     let warn_accent = if escalated {
         theme.colors.erro
     } else {
@@ -721,6 +716,8 @@ pub(crate) fn render_cas_inspect_box(
         let mut header_row = div()
             .w_full()
             .flex_shrink_0()
+            .pb(px(4.0))
+            .border_b_1()
             .border_color(chrome_hairline(theme))
             .flex()
             .flex_row()
@@ -749,9 +746,6 @@ pub(crate) fn render_cas_inspect_box(
                         "CAS VERIFIED PAYLOAD"
                     }),
             );
-        if !folded {
-            header_row = header_row.pb(px(4.0)).border_b_1();
-        }
         if let Some(prefix) = item.sha256_short_prefix.as_ref() {
             header_row = header_row.child(
                 div()
@@ -766,8 +760,7 @@ pub(crate) fn render_cas_inspect_box(
         inspect_box = inspect_box.child(header_row);
     }
 
-    let drawn_lines = if folded { 0 } else { MAX_INSPECT_LINES };
-    for line in payload_text.split('\n').take(drawn_lines) {
+    for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
         inspect_box = inspect_box.child(
             div()
                 .w_full()
@@ -785,7 +778,7 @@ pub(crate) fn render_cas_inspect_box(
         );
     }
 
-    if is_truncated && !folded {
+    if is_truncated {
         let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
             (true, true) => SharedString::from(format!(
                 "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
