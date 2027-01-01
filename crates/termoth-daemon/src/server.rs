@@ -853,7 +853,7 @@ async fn dispatch_client_message(
         }
         ClientMessage::ListPacks => {
             let active_cwds = active_pane_cwds(state).await;
-            let packs = state.control_plane.list_packs(active_cwds).await;
+            let packs = state.control_plane.list_packs(active_cwds);
             DispatchOutcome::Reply(DaemonMessage::PacksList { packs })
         }
         ClientMessage::ListMthopPeers => {

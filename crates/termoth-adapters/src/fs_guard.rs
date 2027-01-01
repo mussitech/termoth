@@ -276,13 +276,14 @@ pub(crate) fn read_bounded_utf8_file(
     max_bytes: usize,
 ) -> Result<String, AdapterError> {
     let (file, open_meta) = open_verified_regular_file(path)?;
-    read_open_utf8_file(file, &open_meta, max_bytes)
+    read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)
 }
 
 fn read_open_utf8_file(
     file: File,
     open_meta: &Metadata,
     max_bytes: usize,
+    spent: &mut usize,
 ) -> Result<String, AdapterError> {
     let max_u64 = max_bytes as u64;
     if open_meta.len() > max_u64 {
@@ -295,7 +296,9 @@ fn read_open_utf8_file(
     let initial_cap = usize::try_from(open_meta.len()).unwrap_or(0).min(max_bytes);
     let mut buf = Vec::with_capacity(initial_cap);
     let read_limit = max_u64.saturating_add(1);
-    file.take(read_limit).read_to_end(&mut buf)?;
+    let read = file.take(read_limit).read_to_end(&mut buf);
+    *spent = spent.saturating_add(buf.len());
+    read?;
     if buf.len() > max_bytes {
         return Err(AdapterError::FileTooLarge {
             actual: buf.len() as u64,
@@ -328,11 +331,17 @@ fn checked_path_under(root: &Path, relative: &Path) -> Result<PathBuf, AdapterEr
 }
 
 /// [`read_bounded_utf8_file`] for a path that must stay under `root`, checked at read time.
-/// Hard-linked files are refused too, since they can name a file outside the root.
+/// `spent` grows by every byte read, also when the result is an error.
+///
+/// Unix also refuses hard-linked files, since they can name a file outside the root, and compares
+/// the file identity after the read. Windows only repeats the link and reparse-point checks after
+/// the read: hard links are accepted there, and a directory swapped for a link and back during the
+/// read goes unnoticed.
 pub(crate) fn read_bounded_utf8_file_under(
     root: &Path,
     relative: &Path,
     max_bytes: usize,
+    spent: &mut usize,
 ) -> Result<String, AdapterError> {
     let path = checked_path_under(root, relative)?;
     let (file, open_meta) = open_verified_regular_file(&path)?;
@@ -342,7 +351,7 @@ pub(crate) fn read_bounded_utf8_file_under(
             reason: "hard-linked files are not permitted",
         });
     }
-    let content = read_open_utf8_file(file, &open_meta, max_bytes)?;
+    let content = read_open_utf8_file(file, &open_meta, max_bytes, spent)?;
     // A directory swapped for a symlink between the check and the open is caught here: the
     // symlink-free path must still name the file that was read.
     checked_path_under(root, relative)?;

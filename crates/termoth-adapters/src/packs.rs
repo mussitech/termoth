@@ -1,4 +1,5 @@
 use core::fmt;
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -353,6 +354,18 @@ fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {
     for (idx, wf) in pack.watch_files.iter_mut().enumerate() {
         validate_watch_file(wf, idx)?;
     }
+    let mut paths = HashSet::new();
+    for (idx, wf) in pack.watch_files.iter().enumerate() {
+        let normalized: PathBuf = Path::new(&wf.path)
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir))
+            .collect();
+        if !paths.insert(normalized.as_os_str().to_ascii_lowercase()) {
+            return Err(AdapterError::InvalidPack {
+                reason: format!("watch_files[{idx}].path is listed twice"),
+            });
+        }
+    }
 
     Ok(())
 }
@@ -504,6 +517,18 @@ fn unsafe_watch_path_reason(path_str: &str) -> Option<&'static str> {
             .is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'.'))
     }) {
         return Some("must not contain '..' path traversal");
+    }
+    if path_str
+        .split(['/', '\\'])
+        .any(|segment| segment != "." && segment.starts_with('.'))
+    {
+        return Some("must not name hidden files or directories");
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Some("must name a '.md' file");
     }
     None
 }

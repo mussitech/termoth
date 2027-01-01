@@ -22,6 +22,7 @@
 mod client;
 mod control_plane;
 mod lock_file;
+mod pack_monitor;
 mod pane_actor;
 mod server;
 mod store_worker;

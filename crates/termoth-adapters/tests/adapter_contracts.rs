@@ -11,10 +11,10 @@ use serde_json::json;
 use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
-    MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
-    load_packs_from_dir, load_workflow_pack_file, parse_decision_entries, parse_decisions_markdown,
-    parse_work_state_markdown, parse_workflow_pack, read_decisions_file, read_work_state_file,
-    scan_packs,
+    MAX_PACK_ASKS_PER_PACK, MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher,
+    WatchFileKind, load_packs_from_dir, load_workflow_pack_file, parse_decision_entries,
+    parse_decisions_markdown, parse_work_state_markdown, parse_workflow_pack, read_decisions_file,
+    read_work_state_file, scan_packs,
 };
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
@@ -1631,6 +1631,9 @@ path = 'docs\..\outside.md'
         r#""docs/.. /state.md""#,
         r#""docs/.. ./state.md""#,
         r#""docs/.../state.md""#,
+        r#"".ssh/state.md""#,
+        r#""docs/.hidden.md""#,
+        r#""docs/state.txt""#,
     ] {
         let bad_watch_toml = format!(
             "[pack]\nid = \"bad-watch\"\nname = \"Bad Watch\"\nversion = \"0.1.0\"\n\n\
@@ -1644,6 +1647,41 @@ path = 'docs\..\outside.md'
             "expected InvalidPack for watch path {bad_watch_toml_value}"
         );
     }
+
+    // Two packs sharing a file both get its asks, and what a limit hides is counted.
+    let (packs_dir, ws) = (
+        tmp.path().join("shared-packs"),
+        tmp.path().join("shared-ws"),
+    );
+    fs::create_dir_all(&packs_dir)?;
+    fs::create_dir_all(&ws)?;
+    let items: String = (0..=MAX_PACK_ASKS_PER_PACK)
+        .map(|index| format!("- Question {index}\n"))
+        .collect();
+    fs::write(
+        ws.join("shared.md"),
+        format!("## Decisions pending\n{items}"),
+    )?;
+    for (id, kind) in [("a", "decisions"), ("b", "work_state")] {
+        fs::write(
+            packs_dir.join(format!("{id}.toml")),
+            format!(
+                "[pack]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\n\
+                 [[watch_files]]\nkind = \"{kind}\"\npath = \"shared.md\"\n"
+            ),
+        )?;
+    }
+    let scan = scan_packs(&packs_dir, &[ws], &[], 1, &redactor);
+    for prefix in ["[pack a] ", "[pack b] "] {
+        let shown = scan.asks.iter().filter(|ask| ask.title.starts_with(prefix));
+        assert_eq!(shown.count(), MAX_PACK_ASKS_PER_PACK);
+    }
+    assert_eq!(scan.asks[0].title, "Workflow packs: 2 more not shown");
+    assert!(
+        scan.packs
+            .iter()
+            .all(|pack| pack.detail == "asks not shown: 1")
+    );
 
     let empty_cmd_toml = r#"
 [pack]
@@ -1719,9 +1757,9 @@ command = "   "
 #[cfg(unix)]
 #[test]
 fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dyn Error>> {
-    let tmp = std::env::temp_dir().join(format!("tmc-pack-escape-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let (packs, root, outside) = (tmp.join("packs"), tmp.join("ws"), tmp.join("outside"));
+    let tmp = TempDir::new("pack-escape")?;
+    let base = tmp.path();
+    let (packs, root, outside) = (base.join("packs"), base.join("ws"), base.join("outside"));
     for dir in [&packs, &root, &outside] {
         fs::create_dir_all(dir)?;
     }
@@ -1740,7 +1778,6 @@ fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dy
     }
 
     let scan = scan_packs(&packs, &[root], &[], 1, &Redactor::new()?);
-    fs::remove_dir_all(&tmp)?;
 
     assert!(scan.asks.is_empty(), "escaped the root: {:?}", scan.asks);
     assert_eq!(scan.packs.len(), 3);

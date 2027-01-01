@@ -4,10 +4,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use termoth_adapters::{
-    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, PackScan, read_decisions_file,
+    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, notice_ask, read_decisions_file,
     scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
@@ -32,6 +32,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot,
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
+use crate::pack_monitor::{PACK_STALE_AFTER, PackMonitor, PackView};
 use crate::pane_actor::ClientId;
 use crate::store_worker::{StoreHandle, now_unix_u64};
 use crate::transport::{ClientOutbound, OutboundStatus};
@@ -541,12 +542,6 @@ struct TimelineEntryParams<'a> {
     timestamp_ms: u64,
 }
 
-struct PackCache {
-    scanned_at: Instant,
-    roots: Vec<PathBuf>,
-    scan: Arc<PackScan>,
-}
-
 /// Daemon control-plane coordinator owning the CAS approval broker, timeline ring,
 /// read-only `mthop` v5 snapshot reader, workspace pending-decisions aggregator,
 /// and connected-client event broadcaster.
@@ -566,7 +561,7 @@ pub(crate) struct ControlPlane {
     workspace_roots: Vec<PathBuf>,
     packs_dir: Option<PathBuf>,
     pack_scan_interval: Duration,
-    pack_cache: Arc<AsyncMutex<Option<PackCache>>>,
+    pack_monitor: PackMonitor,
 }
 
 impl fmt::Debug for ControlPlane {
@@ -627,7 +622,7 @@ impl ControlPlane {
             workspace_roots,
             packs_dir: None,
             pack_scan_interval: Duration::ZERO,
-            pack_cache: Arc::new(AsyncMutex::new(None)),
+            pack_monitor: PackMonitor::default(),
         })
     }
 
@@ -1947,8 +1942,15 @@ impl ControlPlane {
         asks.extend(decision_asks);
 
         // Appended last so the stable sort keeps a pack behind every other ask of its tier.
-        if let Some(scan) = self.pack_scan(roots).await {
-            asks.extend(scan.asks.iter().cloned());
+        match self.pack_view(roots) {
+            Some(PackView::Ready(scan)) => asks.extend(scan.asks.iter().cloned()),
+            Some(PackView::Stuck) => asks.push(notice_ask(
+                "stuck",
+                "Workflow packs: scan is not finishing".to_owned(),
+                "Pack asks are hidden until a watched folder answers again.",
+                now_unix_u64(),
+            )),
+            Some(PackView::Pending) | None => {}
         }
 
         // Rust's `sort_by_key` is a stable sort: preserves internal priority-tier ordering
@@ -2022,53 +2024,43 @@ impl ControlPlane {
         Ok(merged)
     }
 
-    /// Lists the workflow pack files with their load status and caps.
-    pub(crate) async fn list_packs(&self, active_pane_cwds: Vec<PathBuf>) -> Vec<PackSummary> {
-        let roots = self.decision_roots(active_pane_cwds);
-        self.pack_scan(roots)
-            .await
-            .map_or_else(Vec::new, |scan| scan.packs.clone())
+    /// Lists the workflow pack files with their load status and caps, from the last finished
+    /// scan.
+    pub(crate) fn list_packs(&self, active_pane_cwds: Vec<PathBuf>) -> Vec<PackSummary> {
+        match self.pack_view(self.decision_roots(active_pane_cwds)) {
+            Some(PackView::Ready(scan)) => scan.packs.clone(),
+            Some(PackView::Stuck) => vec![PackSummary {
+                file_name: String::new(),
+                status: PackStatus::Invalid,
+                id: String::new(),
+                name: String::new(),
+                version: String::new(),
+                detail: "workflow pack scan is not finishing".to_owned(),
+                day_limit: None,
+                night_limit: None,
+            }],
+            Some(PackView::Pending) | None => Vec::new(),
+        }
     }
 
-    /// Returns the cached pack scan, refreshing it when it is older than the scan interval or the
-    /// roots changed. Nothing here is persisted.
-    async fn pack_scan(&self, roots: Vec<PathBuf>) -> Option<Arc<PackScan>> {
+    /// The last finished pack scan, refreshed in the background. Nothing here is persisted.
+    fn pack_view(&self, roots: Vec<PathBuf>) -> Option<PackView> {
         let packs_dir = self.packs_dir.clone()?;
-        // The guard moves into the blocking task so a cancelled request cannot start a second scan.
-        let mut cache = Arc::clone(&self.pack_cache).lock_owned().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.roots == roots
-            && cached.scanned_at.elapsed() < self.pack_scan_interval
-        {
-            return Some(Arc::clone(&cached.scan));
-        }
         let redactor = Arc::clone(&self.redactor);
-        let now_ms = now_unix_u64();
-        tokio::task::spawn_blocking(move || {
-            let scan = Arc::new(scan_packs(
-                &packs_dir,
-                &roots,
-                DECISION_FILE_CANDIDATES,
-                now_ms,
-                &redactor,
-            ));
-            let invalid = invalid_pack_count(&scan);
-            if invalid > 0
-                && cache
-                    .as_ref()
-                    .is_none_or(|old| invalid_pack_count(&old.scan) != invalid)
-            {
-                tracing::warn!(invalid, "some workflow pack files are invalid");
-            }
-            *cache = Some(PackCache {
-                scanned_at: Instant::now(),
-                roots,
-                scan: Arc::clone(&scan),
-            });
-            scan
-        })
-        .await
-        .ok()
+        Some(self.pack_monitor.view(
+            roots,
+            self.pack_scan_interval,
+            PACK_STALE_AFTER,
+            move |roots| {
+                scan_packs(
+                    &packs_dir,
+                    roots,
+                    DECISION_FILE_CANDIDATES,
+                    now_unix_u64(),
+                    &redactor,
+                )
+            },
+        ))
     }
 
     /// Configured workspace roots, then live pane directories, bounded and deduplicated.
@@ -2165,13 +2157,6 @@ impl ControlPlane {
             tracing::warn!(error = %err, "failed to persist control-plane timeline event");
         }
     }
-}
-
-fn invalid_pack_count(scan: &PackScan) -> usize {
-    scan.packs
-        .iter()
-        .filter(|pack| pack.status == PackStatus::Invalid)
-        .count()
 }
 
 fn read_decision_files_from_roots(

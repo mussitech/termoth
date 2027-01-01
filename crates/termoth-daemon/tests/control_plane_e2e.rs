@@ -20,8 +20,8 @@ use termoth_hook::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PackStatus, PaneId,
-    PendingAskPriority, PendingAskSource, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
-    TimelineActor, encode_frame,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -1730,6 +1730,23 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+async fn poll_asks(
+    client: &DaemonClient,
+    done: impl Fn(&[PendingAskSummary]) -> bool,
+) -> Result<Vec<PendingAskSummary>, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let asks = client.list_pending_asks().await?;
+        if done(&asks) {
+            return Ok(asks);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("pending asks never settled: {asks:?}").into());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
 -> Result<(), Box<dyn Error>> {
@@ -1759,7 +1776,8 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let client = DaemonClient::connect(&endpoint).await?;
 
-    let asks = client.list_pending_asks().await?;
+    // Packs are scanned in the background, so a change shows up a poll or so later.
+    let asks = poll_asks(&client, |asks| !asks.is_empty()).await?;
     assert_eq!(asks.len(), 1, "expected one pack ask: {asks:?}");
     assert_eq!(asks[0].source, PendingAskSource::DecisionFile);
     assert_eq!(asks[0].priority, PendingAskPriority::P3Decision);
@@ -1780,9 +1798,11 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
     );
 
     fs::write(&decisions, "- [x] Ship it? | yes / no | yes\n")?;
-    assert!(client.list_pending_asks().await?.is_empty());
+    poll_asks(&client, <[PendingAskSummary]>::is_empty).await?;
+    fs::write(&decisions, "- Ship it? | yes / no | yes\n")?;
+    poll_asks(&client, |asks| !asks.is_empty()).await?;
     fs::remove_file(&decisions)?;
-    assert!(client.list_pending_asks().await?.is_empty());
+    poll_asks(&client, <[PendingAskSummary]>::is_empty).await?;
 
     client.shutdown().await?;
     drop(client);
