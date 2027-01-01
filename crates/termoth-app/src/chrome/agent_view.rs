@@ -3609,6 +3609,7 @@ pub fn render_agent_view(
             theme,
             fb,
             "agent-view",
+            false,
             Rc::clone(&actions.on_dismiss_feedback),
         )
         .px(px(10.0))
