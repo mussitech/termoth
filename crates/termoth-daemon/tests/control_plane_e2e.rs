@@ -994,13 +994,15 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
             pane_id: PaneId(7),
             hook_name: "claude:PostToolUse".to_owned(),
             detail: format!("tool completed aws={fake_aws} gh={fake_gh}"),
-            timestamp_ms: 1_767_158_600_000,
+            // Future-dated: the daemon clamps it to its own clock.
+            timestamp_ms: 4_000_000_000_000_000,
         })
         .await?;
 
     let notice =
         wait_for_hook_notice(&mut events, "claude:PostToolUse", Duration::from_secs(10)).await?;
     assert_eq!(notice.pane_id, PaneId(7));
+    assert!(notice.timestamp_ms < 4_000_000_000_000_000);
     assert!(!notice.detail.contains(&fake_aws));
     assert!(!notice.detail.contains(&fake_gh));
     assert!(notice.detail.contains(&expected_aws_tag));
@@ -1405,7 +1407,14 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         })
         .await?;
 
-    let hook_events = observer.list_hook_events(Some(10)).await?;
+    let (approval_events, hook_events): (Vec<_>, Vec<_>) = observer
+        .list_hook_events(Some(100))
+        .await?
+        .into_iter()
+        .partition(|ev| ev.outcome.is_some());
+    // One event per approval resolved above, each with how long its requester waited.
+    assert_eq!(approval_events.len(), 1 + persisted_hook_cases.len());
+    assert!(approval_events.iter().all(|ev| ev.duration_ms.is_some()));
     assert_eq!(hook_events.len(), 2);
     assert_eq!(hook_events[0].hook_name, "codex:PostToolUse");
     assert_eq!(hook_events[0].agent_kind, "codex");
