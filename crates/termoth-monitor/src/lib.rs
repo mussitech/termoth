@@ -4,12 +4,13 @@
 //!
 //! Security and performance invariants:
 //! - Pure-Rust (`#![forbid(unsafe_code)]`).
-//! - Never queries process command lines (`argv`) or environment variables (`environ`) so secrets
-//!   owned by unrelated host processes are never read.
+//! - Never causes process command lines (`argv`) or environment variables (`environ`) to be read,
+//!   so secrets owned by unrelated host processes stay where they are.
 //! - Subtree traversal is iterative with visited tracking, cross-pane deduplication, and strict
 //!   node/depth bounds ([`MAX_SUBTREE_NODES`], [`MAX_TREE_DEPTH`]) so PID cycles cannot hang.
 
 mod aggregate;
+mod processes;
 mod sampler;
 
 use termoth_protocol::{PaneId, PanePidInfo};
@@ -304,6 +305,10 @@ mod tests {
         records.push(record(104, 103, "ssh"));
         assert!(elsewhere(&records));
         records.pop();
+        // Read through a link, GNU screen carries its version.
+        records.push(record(104, 103, "screen-5.0.0"));
+        assert!(elsewhere(&records));
+        records.pop();
         // `mosh` starts as `perl`, and the name first seen stays.
         let renamed = aggregate::aggregate_with_current_names(
             &records,
@@ -314,6 +319,21 @@ mod tests {
             |_| None,
         );
         assert!(renamed.panes.iter().any(|pane| pane.shows_another_place));
+        // A version manager's shim is seen before it execs the agent.
+        let shimmed = aggregate::aggregate_with_current_names(
+            &records,
+            10,
+            None,
+            &targets,
+            |pid| (pid == 101).then(|| "claude".to_owned()),
+            |_| None,
+        );
+        assert!(
+            shimmed
+                .panes
+                .iter()
+                .any(|pane| pane.foreground_process.as_deref() == Some("claude"))
+        );
         // What lies below the deepest process looked at is unknown.
         let last = 100 + MAX_TREE_DEPTH as u32;
         let mut deep = vec![record(100, 1, "zsh")];
@@ -325,63 +345,6 @@ mod tests {
         assert_eq!(pane(&records), Some((Some("agy".to_owned()), 4, 40)));
         records.truncate(1);
         assert_eq!(pane(&records), Some((Some("zsh".to_owned()), 1, 10)));
-    }
-
-    /// A child shell that execs must be renamed: `sysinfo` alone keeps the name `sh` for good.
-    #[cfg(unix)]
-    #[test]
-    fn sampler_names_a_shell_after_what_it_execs() -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        let dir = std::env::temp_dir().join(format!("termoth-monitor-exec-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let agent = dir.join("agy");
-        std::os::unix::fs::symlink("/bin/cat", &agent)?;
-        // Dropping `stdin` ends the child on every path: first the shell, then the `cat` it becomes.
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "read go; exec \"$0\""])
-            .arg(&agent)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
-
-        let mut sampler = ResourceSampler::new();
-        let targets = [PaneTarget {
-            pane_id: PaneId(1),
-            shell_pid: Some(child.id()),
-        }];
-        let mut name = || {
-            sampler
-                .sample(None, &targets)
-                .panes
-                .into_iter()
-                .next()
-                .and_then(|pane| pane.foreground_process)
-        };
-        let before = name();
-        stdin.write_all(b"go\n")?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut after = name();
-        while after.as_deref() != Some("agy") && Instant::now() < deadline {
-            std::thread::yield_now();
-            after = name();
-        }
-        drop(stdin);
-        child.wait()?;
-        std::fs::remove_dir_all(&dir)?;
-
-        // macOS `/bin/sh` is itself a launcher for another shell.
-        assert!(
-            before
-                .as_deref()
-                .is_some_and(termoth_protocol::is_shell_or_wrapper),
-            "{before:?}"
-        );
-        assert_eq!(after.as_deref(), Some("agy"));
-        Ok(())
     }
 
     #[test]

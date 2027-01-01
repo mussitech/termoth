@@ -6,15 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use sysinfo::{
-    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
-    UpdateKind,
-};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, System};
 use termoth_pty::process_lineage_reader;
 
-use crate::aggregate::{
-    ProcessRecord, aggregate_with_current_names, normalize_targets, sanitize_percent,
-};
+use crate::aggregate::{aggregate_with_current_names, normalize_targets, sanitize_percent};
+use crate::processes::ProcessTable;
 use crate::{PaneTarget, SystemMonitorSnapshot};
 
 /// Default polling interval for [`MonitorService`] background telemetry collection.
@@ -32,14 +28,44 @@ pub const SNAPSHOT_CHANNEL_CAPACITY: usize = 8;
 /// Bounded capacity for wakeup signals sent to the [`MonitorService`] worker thread.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 
-/// Reusable cross-platform resource sampler backed by a single [`sysinfo::System`] instance.
+/// Reusable cross-platform resource sampler.
 ///
-/// Refreshes strictly CPU usage, host RAM totals, and per-process CPU/RSS/name/parent metadata.
-/// Command-line arguments (`cmd`) and environment variables (`environ`) are never queried so
-/// secrets passed to other host processes are never read.
+/// Reads host CPU and RAM, and for each process its CPU, RSS, name, parent and start time. It
+/// never causes the arguments or environment of any process to be read, so secrets passed to
+/// other host processes stay where they are. On macOS `sysinfo` reads only the host totals,
+/// because its process refresh always reads both.
 pub struct ResourceSampler {
     system: System,
+    processes: ProcessTable,
     app_pid: u32,
+    #[cfg(target_os = "linux")]
+    start_times: StartTimes,
+}
+
+/// The first start time seen of each agent, by pid, with the raw ticks it came from. Linux gives
+/// no Unix time: working one out again would move it whenever the clock is set.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct StartTimes(std::collections::HashMap<u32, (u64, u64)>);
+
+#[cfg(target_os = "linux")]
+impl StartTimes {
+    fn get(&mut self, pid: u32, now_ms: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let ticks = termoth_pty::process_start_ticks(pid)?;
+        if let Some(&(first_ticks, started_at_ms)) = self.0.get(&pid)
+            && first_ticks == ticks
+        {
+            return Some(started_at_ms);
+        }
+        let started_at_ms = now_ms()?;
+        self.0.insert(pid, (ticks, started_at_ms));
+        Some(started_at_ms)
+    }
+
+    fn keep(&mut self, records: &[crate::ProcessRecord]) {
+        let live: std::collections::HashSet<u32> = records.iter().map(|rec| rec.pid).collect();
+        self.0.retain(|pid, _| live.contains(pid));
+    }
 }
 
 impl fmt::Debug for ResourceSampler {
@@ -69,7 +95,10 @@ impl ResourceSampler {
     pub fn with_app_pid(app_pid: u32) -> Self {
         Self {
             system: System::new(),
+            processes: ProcessTable::new(),
             app_pid,
+            #[cfg(target_os = "linux")]
+            start_times: StartTimes::default(),
         }
     }
 
@@ -85,36 +114,25 @@ impl ResourceSampler {
             .refresh_cpu_specifics(CpuRefreshKind::new().with_cpu_usage());
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-        let mut refresh = ProcessRefreshKind::new().with_cpu().with_memory();
-        // See `current_name`. sysinfo reads this path on every refresh and only keeps it, except where
-        // macOS refuses a process's arguments: there keeping it costs one more `proc_pidpath` call.
-        if cfg!(target_os = "macos") {
-            refresh = refresh.with_exe(UpdateKind::Always);
-        }
-        self.system
-            .refresh_processes_specifics(ProcessesToUpdate::All, refresh);
+        let records = self.processes.records(&mut self.system);
 
-        let processes = self.system.processes();
-        let mut records = Vec::with_capacity(processes.len());
-        for (pid, process) in processes {
-            records.push(ProcessRecord {
-                pid: pid.as_u32(),
-                parent_pid: process.parent().map(Pid::as_u32),
-                name: process.name().to_string_lossy().into_owned(),
-                start_time: process.start_time(),
-                cpu_percent: process.cpu_usage(),
-                rss_bytes: process.memory(),
-            });
-        }
-
+        #[cfg(target_os = "linux")]
+        self.start_times.keep(&records);
         let lineage = process_lineage_reader();
+        #[cfg(target_os = "linux")]
+        let started_at_ms = |pid| {
+            self.start_times
+                .get(pid, || lineage(pid).map(|process| process.started_at_ms))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let started_at_ms = |pid| lineage(pid).map(|process| process.started_at_ms);
         let aggregated = aggregate_with_current_names(
             &records,
             self.app_pid,
             daemon_pid,
             targets,
-            |pid| self.current_name(pid),
-            |pid| lineage(pid).map(|process| process.started_at_ms),
+            |pid| self.processes.current_name(&self.system, pid),
+            started_at_ms,
         );
 
         SystemMonitorSnapshot {
@@ -130,25 +148,6 @@ impl ResourceSampler {
             daemon_cpu_percent: aggregated.daemon_cpu_percent,
             panes: aggregated.panes,
         }
-    }
-
-    /// The name of `pid` now. `sysinfo` sets a name when it first sees a pid and keeps it through
-    /// `exec`. Both sources here name a symlink by the path given to `exec`, not by its target.
-    #[cfg(target_os = "macos")]
-    fn current_name(&self, pid: u32) -> Option<String> {
-        let exe = self.system.process(Pid::from_u32(pid))?.exe()?;
-        Some(exe.file_name()?.to_string_lossy().into_owned())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn current_name(&self, pid: u32) -> Option<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
-    }
-
-    /// Windows has no `exec`: a process keeps its image for life.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn current_name(&self, _pid: u32) -> Option<String> {
-        None
     }
 }
 
@@ -378,5 +377,75 @@ fn run_monitor_loop(
             Ok(MonitorSignal::TargetsUpdated | MonitorSignal::RefreshNow)
             | Err(RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    use termoth_protocol::PaneId;
+
+    use super::*;
+
+    /// A child shell that execs must be renamed, and its parent, memory and CPU read.
+    #[test]
+    fn sampler_reads_a_child_under_load_and_renames_it_after_exec()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Without the line, `read` fails and the shell exits instead of starting the load.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read go && exec /usr/bin/yes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+
+        let mut sampler = ResourceSampler::new();
+        let targets = [PaneTarget {
+            pane_id: PaneId(1),
+            shell_pid: Some(child.id()),
+        }];
+        let mut pane = || sampler.sample(None, &targets).panes.into_iter().next();
+        let before = pane().and_then(|pane| pane.foreground_process);
+        stdin.write_all(b"go\n")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut after = pane();
+        while after.as_ref().is_none_or(|pane| {
+            pane.foreground_process.as_deref() != Some("yes") || pane.cpu_percent <= 0.0
+        }) && Instant::now() < deadline
+        {
+            thread::yield_now();
+            after = pane();
+        }
+        let record = sampler
+            .processes
+            .records(&mut sampler.system)
+            .into_iter()
+            .find(|record| record.pid == child.id());
+        child.kill()?;
+        child.wait()?;
+
+        // macOS `/bin/sh` is itself a launcher for another shell.
+        assert!(
+            before
+                .as_deref()
+                .is_some_and(termoth_protocol::is_shell_or_wrapper),
+            "{before:?}"
+        );
+        let after = after.ok_or("no pane")?;
+        assert_eq!(after.foreground_process.as_deref(), Some("yes"));
+        assert!(after.cpu_percent > 0.0 && after.rss_bytes > 0, "{after:?}");
+        assert_eq!(
+            record.and_then(|record| record.parent_pid),
+            Some(std::process::id())
+        );
+        // Older `claude` installs are a link to a file named by its version.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            crate::processes::name_of_path("/a/claude/versions/2.1.5".as_ref()).as_deref(),
+            Some("claude")
+        );
+        Ok(())
     }
 }
