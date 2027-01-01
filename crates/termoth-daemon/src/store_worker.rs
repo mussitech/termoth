@@ -4,14 +4,15 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, HookEventRecord, NewApprovalRecord, NewCommandBlock,
-    NewHookEventRecord, NewNotification, NewPane, NewProject, NewTimelineEventRecord, NewWorkspace,
-    PaneStatus as StorePaneStatus, RowId, Store, StoreError, TimelineEventRecord, default_db_path,
+    ApprovalOutcome as StoreApprovalOutcome, HookEventQuery, HookEventRecord, NewApprovalRecord,
+    NewCommandBlock, NewHookEventRecord, NewNotification, NewPane, NewProject,
+    NewTimelineEventRecord, NewWorkspace, PaneStatus as StorePaneStatus, RowId, Store, StoreError,
+    TimelineEventRecord, default_db_path,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::control_plane::sanitize_ipc_error_message;
-use crate::live_text::{LiveHookCache, LiveHookText};
+use crate::live_text::{LiveHookCache, LiveHookMeta, LiveHookText};
 use crate::lock_file::LockFile;
 use crate::{DaemonError, StoreConfig};
 
@@ -38,6 +39,13 @@ struct WorkerState {
     active_blocks: HashMap<u64, i64>,
     pending_waits: BTreeMap<u64, PendingWait>,
     live_hooks: LiveHookCache,
+}
+
+/// Stored hook events with what memory still holds about each.
+pub(crate) struct StoredHookPage {
+    pub(crate) rows: Vec<(HookEventRecord, Option<LiveHookMeta>)>,
+    pub(crate) more: bool,
+    pub(crate) after_lost: bool,
 }
 
 enum StoreOp {
@@ -90,8 +98,8 @@ enum StoreOp {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     ListHookEvents {
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<HookEventRecord>, StoreError>>,
+        query: HookEventQuery,
+        reply: oneshot::Sender<Result<StoredHookPage, StoreError>>,
     },
     Flush(oneshot::Sender<()>),
     Close(oneshot::Sender<()>),
@@ -384,15 +392,15 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
-    /// Lists up to `limit` most recent persisted hook execution events, newest first.
+    /// Lists persisted hook execution events, newest first, with the text still held in memory.
     pub(crate) async fn list_hook_events(
         &self,
-        limit: usize,
-    ) -> Result<Vec<HookEventRecord>, DaemonError> {
+        query: HookEventQuery,
+    ) -> Result<StoredHookPage, DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(StoreOp::ListHookEvents {
-                limit,
+                query,
                 reply: reply_tx,
             })
             .await
@@ -624,12 +632,18 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
             });
             let _ = reply.send(res);
         }
-        StoreOp::ListHookEvents { limit, reply } => {
-            let res = store.list_hook_events(limit).map(|mut records| {
-                for record in &mut records {
-                    state.live_hooks.restore(record);
-                }
-                records
+        StoreOp::ListHookEvents { query, reply } => {
+            let res = store.query_hook_events(query).map(|page| StoredHookPage {
+                rows: page
+                    .events
+                    .into_iter()
+                    .map(|mut record| {
+                        let meta = state.live_hooks.restore(&mut record);
+                        (record, meta)
+                    })
+                    .collect(),
+                more: page.more,
+                after_lost: page.after_lost,
             });
             let _ = reply.send(res);
         }

@@ -7,8 +7,8 @@ use clap::ValueEnum;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use termoth_protocol::{
-    ApprovalRiskLevel, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
+    ApprovalRiskLevel, HookDetail, HookDetailKind, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, PaneId, SubmitApprovalRequest,
 };
 use termoth_redact::{
     RedactError, Redactor, RiskAssessment, RiskClassifier, RiskLevel,
@@ -1089,6 +1089,21 @@ fn build_raw_summary(
         (Some(tool), None, None, None) => format!("{} {tool}", event.as_str()),
         (None, None, None, None) => format!("{} {}", agent.as_str(), event.as_str()),
     }
+}
+
+/// Says what the summary of [`build_raw_summary`] holds, and names the tool.
+pub(crate) fn hook_detail(raw_stdin: &[u8], redactor: &Redactor) -> Option<HookDetail> {
+    let root: Value = serde_json::from_slice(raw_stdin).ok()?;
+    let extracted = extract_fields(root.as_object()?);
+    let kind = match (&extracted.explicit_summary, &extracted.command) {
+        (Some(_), _) => HookDetailKind::Description,
+        (None, Some(_)) => HookDetailKind::Command,
+        (None, None) => HookDetailKind::Unknown,
+    };
+    let tool = extracted
+        .tool_name
+        .map(|tool| redact_sanitize_and_bound_line(&tool, redactor, MAX_PROTOCOL_TAG_BYTES));
+    Some(HookDetail { kind, tool })
 }
 
 fn build_redacted_command(

@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, KeyEvent, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
-    SpawnPaneRequest,
+    ClientMessage, ClientRequest, DaemonMessage, HookDetail, KeyEvent, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PaneId, PanePidInfo, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -563,7 +563,7 @@ async fn handle_connection(
                 break 'conn;
             }
 
-            let mut read_fut = std::pin::pin!(read_framed::<_, ClientMessage>(&mut reader));
+            let mut read_fut = std::pin::pin!(read_framed::<_, ClientRequest>(&mut reader));
             loop {
                 tokio::select! {
                     biased;
@@ -579,7 +579,11 @@ async fn handle_connection(
         match frame_res {
             Ok(Some((_lane, env))) => {
                 let req_id = env.req_id;
-                match env.payload {
+                let ClientRequest {
+                    message,
+                    hook_detail,
+                } = env.payload;
+                match message {
                     ClientMessage::Shutdown => {
                         let _ = outbound
                             .send_reply(req_id, DaemonMessage::ShutdownAck)
@@ -634,7 +638,9 @@ async fn handle_connection(
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
                             let _conn_permit = conn_permit;
-                            let reply = cp.submit_approval(request, disc, pending_permit).await;
+                            let reply = cp
+                                .submit_approval(request, disc, pending_permit, hook_detail)
+                                .await;
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
@@ -643,6 +649,7 @@ async fn handle_connection(
                             client_id,
                             req_id,
                             msg,
+                            hook_detail,
                             &state,
                             &outbound,
                             &mut attached_panes,
@@ -731,6 +738,7 @@ async fn dispatch_client_message(
     client_id: ClientId,
     req_id: u64,
     msg: ClientMessage,
+    hook_detail: Option<HookDetail>,
     state: &Arc<DaemonState>,
     outbound: &ClientOutbound,
     attached_panes: &mut HashSet<PaneId>,
@@ -879,7 +887,11 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::EmitHookEvent(notice) => {
-            match state.control_plane.emit_hook_event(notice).await {
+            match state
+                .control_plane
+                .emit_hook_event(notice, hook_detail)
+                .await
+            {
                 Ok(()) => DispatchOutcome::Reply(DaemonMessage::Ack),
                 Err(err @ DaemonError::InvalidRequest(_)) => {
                     DispatchOutcome::Reply(error_reply("invalid_request", &err))
@@ -939,6 +951,16 @@ async fn dispatch_client_message(
             match state.control_plane.list_timeline(pane_id, limit).await {
                 Ok(events) => DispatchOutcome::Reply(DaemonMessage::TimelineList { events }),
                 Err(err) => DispatchOutcome::Reply(error_reply("timeline_failed", &err)),
+            }
+        }
+        ClientMessage::ListHookHistory(query) => {
+            match state
+                .control_plane
+                .hook_history(query, state.instance_id)
+                .await
+            {
+                Ok(history) => DispatchOutcome::Reply(DaemonMessage::HookHistoryList(history)),
+                Err(err) => DispatchOutcome::Reply(error_reply("hook_events_failed", &err)),
             }
         }
         ClientMessage::ListHookEvents { limit } => {

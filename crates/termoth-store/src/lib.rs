@@ -47,8 +47,9 @@ pub use models::{
     TimelineDiffOrigin, TimelineEventRecord, Workspace,
 };
 pub use v2_queries::{
-    ApprovalCommit, MAX_HOOK_EVENTS, MAX_PENDING_ASKS, MAX_STORED_HOOK_EVENTS,
-    MAX_STORED_RESOLVED_APPROVALS, MAX_STORED_TIMELINE_EVENTS, MAX_TIMELINE_EVENTS,
+    ApprovalCommit, HookEventPage, HookEventQuery, MAX_HOOK_EVENTS, MAX_PENDING_ASKS,
+    MAX_STORED_HOOK_EVENTS, MAX_STORED_RESOLVED_APPROVALS, MAX_STORED_TIMELINE_EVENTS,
+    MAX_TIMELINE_EVENTS,
 };
 
 /// Errors returned while opening, migrating, hardening, or querying [`Store`].

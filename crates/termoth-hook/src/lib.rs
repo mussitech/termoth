@@ -98,6 +98,8 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
         }
     };
 
+    let hook_detail = payload::hook_detail(raw_stdin, &redactor);
+
     let endpoint = match &options.endpoint {
         Some(ep) => ep.clone(),
         None => match default_ipc_endpoint() {
@@ -117,7 +119,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
             if let Some(notice) = notice {
                 let timeout =
                     Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
-                if let Err(err) = emit_hook_event(&endpoint, notice, timeout).await {
+                if let Err(err) = emit_hook_event(&endpoint, notice, hook_detail, timeout).await {
                     tracing::debug!(
                         error = %err,
                         "informational hook event delivery failed; returning passthrough"
@@ -130,7 +132,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
             agent,
             event,
             request,
-        } => match submit_approval(&endpoint, request).await {
+        } => match submit_approval(&endpoint, request, hook_detail).await {
             Ok(result) => format_decision_json_with_redactor(
                 agent,
                 &event,

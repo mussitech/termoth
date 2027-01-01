@@ -49,6 +49,25 @@ pub struct ApprovalCommit {
     pub event_seq: Option<i64>,
 }
 
+/// Which hook events to list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookEventQuery {
+    pub limit: usize,
+    pub approvals_only: bool,
+    /// Only events inserted after this `seq`.
+    pub after_seq: Option<i64>,
+}
+
+/// Hook events matching a [`HookEventQuery`].
+#[derive(Debug)]
+pub struct HookEventPage {
+    pub events: Vec<HookEventRecord>,
+    /// More events match than the limit let through.
+    pub more: bool,
+    /// The row at `after_seq` is no longer kept, so `events` ignores it.
+    pub after_lost: bool,
+}
+
 struct CasUpdate<'a> {
     approval_id: i64,
     expected_payload_sha256: &'a [u8; 32],
@@ -663,23 +682,58 @@ impl Store {
 
     /// Lists up to `min(limit, MAX_HOOK_EVENTS)` most recent hook execution events, newest first.
     pub fn list_hook_events(&self, limit: usize) -> Result<Vec<HookEventRecord>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let bounded = clamp_limit(limit.min(MAX_HOOK_EVENTS));
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, pane_id, agent_kind, hook_name, detail,
-                    exit_code, duration_ms, outcome, timestamp_ms
-             FROM hook_events
-             ORDER BY timestamp_ms DESC, seq DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![bounded], decode_raw_hook_event)?;
+        let query = HookEventQuery {
+            limit,
+            ..HookEventQuery::default()
+        };
+        Ok(self.query_hook_events(query)?.events)
+    }
+
+    /// Lists hook events, newest first: by time, or by insertion when `after_seq` is still kept.
+    pub fn query_hook_events(&self, query: HookEventQuery) -> Result<HookEventPage, StoreError> {
+        let limit = query.limit.min(MAX_HOOK_EVENTS);
+        // One row past the limit tells whether any were left out.
+        let fetch = clamp_limit(limit + 1);
+        let after_seq = match query.after_seq {
+            Some(seq) => self
+                .conn
+                .prepare_cached("SELECT seq FROM hook_events WHERE seq = ?1")?
+                .query_row(params![seq], |row| row.get::<_, i64>(0))
+                .optional()?,
+            None => None,
+        };
         let mut events = Vec::new();
-        for row in rows {
-            events.push(row?.into_hook_event()?);
+        {
+            let mut stmt = self.conn.prepare_cached(if after_seq.is_some() {
+                "SELECT seq, pane_id, agent_kind, hook_name, detail,
+                        exit_code, duration_ms, outcome, timestamp_ms
+                 FROM hook_events
+                 WHERE seq > ?3 AND (NOT ?2 OR outcome IS NOT NULL)
+                 ORDER BY seq DESC
+                 LIMIT ?1"
+            } else {
+                "SELECT seq, pane_id, agent_kind, hook_name, detail,
+                        exit_code, duration_ms, outcome, timestamp_ms
+                 FROM hook_events
+                 WHERE ?3 IS NULL AND (NOT ?2 OR outcome IS NOT NULL)
+                 ORDER BY timestamp_ms DESC, seq DESC
+                 LIMIT ?1"
+            })?;
+            let rows = stmt.query_map(
+                params![fetch, query.approvals_only, after_seq],
+                decode_raw_hook_event,
+            )?;
+            for row in rows {
+                events.push(row?.into_hook_event()?);
+            }
         }
-        Ok(events)
+        let more = events.len() > limit;
+        events.truncate(limit);
+        Ok(HookEventPage {
+            events,
+            more,
+            after_lost: query.after_seq.is_some() && after_seq.is_none(),
+        })
     }
 
     /// Retains at most `max_rows` last inserted hook events per class (approval and external),

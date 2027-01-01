@@ -11,19 +11,20 @@ use termoth_adapters::{
     read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage,
-    HookEventNotice, HookEventSummary, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary,
-    PackStatus, PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, HookDetail,
+    HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
+    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PackStatus, PackSummary,
+    PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, ToolLabel,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
     AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    EventPrefix, HookEventRecord, HookPoint, HookSource, NewApprovalRecord, NewHookEventRecord,
-    NewTimelineEventRecord, StoreError, TimelineActor as StoreTimelineActor, TimelineBody,
-    TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId, TimelineEventRecord,
-    TimelineKind, TimelineLabel, ToolName,
+    EventPrefix, HookEventQuery, HookEventRecord, HookPoint, HookSource, NewApprovalRecord,
+    NewHookEventRecord, NewTimelineEventRecord, StoreError, TimelineActor as StoreTimelineActor,
+    TimelineBody, TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId,
+    TimelineEventRecord, TimelineKind, TimelineLabel, ToolName,
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
@@ -33,7 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot,
 use tokio::task::JoinHandle;
 
 use crate::DaemonError;
-use crate::live_text::LiveHookText;
+use crate::live_text::{LiveHookMeta, LiveHookText};
 use crate::pane_actor::ClientId;
 use crate::scan_monitor::{
     Claim, FIRST_SCAN_WAIT, SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting,
@@ -594,6 +595,8 @@ impl Drop for SubmitDropGuard {
                     let approval_id = self.approval_id;
                     let digest = self.payload_sha256;
                     let now_ms = now_unix_u64();
+                    let control_plane = Arc::clone(&self.control_plane);
+                    let id = self.approval_id;
                     handle.spawn(async move {
                         let _permit = permit;
                         let resolved = store
@@ -605,8 +608,15 @@ impl Drop for SubmitDropGuard {
                             )
                             .await;
                         // The request is already rolled back: nothing retries this write.
-                        if resolved.is_err() {
-                            store.forget_wait(approval_id.0);
+                        match resolved {
+                            // An approval event was recorded: tell the clients.
+                            Ok(true) => control_plane.broadcast(DaemonMessage::ApprovalResolved {
+                                approval_id: id,
+                                applied: false,
+                                reason: None,
+                            }),
+                            Ok(false) => {}
+                            Err(_) => store.forget_wait(approval_id.0),
                         }
                     });
                 } else {
@@ -1029,6 +1039,7 @@ impl ControlPlane {
         mut request: SubmitApprovalRequest,
         mut disconnect_rx: watch::Receiver<bool>,
         _pending_permit: OwnedSemaphorePermit,
+        hook_detail: Option<HookDetail>,
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1089,6 +1100,8 @@ impl ControlPlane {
                 message: "approval metadata must not be empty after redaction".to_owned(),
             };
         }
+
+        let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
 
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1160,6 +1173,10 @@ impl ControlPlane {
                 hook_name: format!("{}:{}", pending.agent_kind, pending.hook_event),
                 agent_kind: pending.agent_kind,
                 detail: pending.summary,
+                meta: LiveHookMeta {
+                    hook: hook_detail,
+                    risk_level: Some(pending.risk_level),
+                },
             };
             (approval_id, wire_request, new_record, live_text)
         };
@@ -2041,7 +2058,11 @@ impl ControlPlane {
     /// Redacts an external or shell hook event, records it (`hook_events` + `timeline_events`)
     /// without its text, keeps the text in memory ([`TimelineRing`] and the hook text cache), and
     /// broadcasts it.
-    pub(crate) async fn emit_hook_event(&self, notice: HookEventNotice) -> Result<(), DaemonError> {
+    pub(crate) async fn emit_hook_event(
+        &self,
+        notice: HookEventNotice,
+        hook_detail: Option<HookDetail>,
+    ) -> Result<(), DaemonError> {
         if notice.hook_name.len() > MAX_CONTROL_PLANE_INPUT_BYTES
             || notice.detail.len() > MAX_CONTROL_PLANE_INPUT_BYTES
         {
@@ -2110,6 +2131,10 @@ impl ControlPlane {
                     agent_kind,
                     hook_name: hook_name.clone(),
                     detail: detail.clone(),
+                    meta: LiveHookMeta {
+                        hook: sanitize_hook_detail(&self.redactor, hook_detail),
+                        risk_level: None,
+                    },
                 },
             )
             .await?;
@@ -2139,41 +2164,66 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Lists recent hook execution events from SQLite's `hook_events` table, with the text this
-    /// process still holds in memory
-    /// (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below `MAX_FRAME_BYTES`).
+    /// The events of [`Self::hook_history`] without what only newer clients read.
     pub(crate) async fn list_hook_events(
         &self,
         limit: Option<u32>,
     ) -> Result<Vec<HookEventSummary>, DaemonError> {
-        let requested = limit.map_or(MAX_HOOK_EVENTS, |n| {
+        let query = HookHistoryQuery {
+            limit,
+            ..HookHistoryQuery::default()
+        };
+        let history = self.hook_history(query, 0).await?;
+        Ok(history
+            .events
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    /// Lists hook execution events from SQLite's `hook_events` table, with the text this process
+    /// still holds in memory (newest first, up to [`MAX_HOOK_EVENTS`] and bounded safely below
+    /// `MAX_FRAME_BYTES`). `instance_id` is this daemon's.
+    pub(crate) async fn hook_history(
+        &self,
+        query: HookHistoryQuery,
+        instance_id: u64,
+    ) -> Result<HookHistory, DaemonError> {
+        let limit = query.limit.map_or(MAX_HOOK_EVENTS, |n| {
             usize::try_from(n)
                 .unwrap_or(MAX_HOOK_EVENTS)
                 .min(MAX_HOOK_EVENTS)
         });
-        if requested == 0 {
-            return Ok(Vec::new());
-        }
-
-        let stored = self.store.list_hook_events(requested).await?;
-        let mut out = Vec::with_capacity(stored.len());
-        let mut approx_bytes = 0usize;
-        for record in stored {
-            let summary = hook_record_to_summary(&self.redactor, record);
-            let entry_bytes = summary.hook_name.len()
-                + summary.agent_kind.len()
-                + summary.detail.len()
-                + summary.outcome.as_ref().map_or(0, String::len)
-                + 64;
-            if !out.is_empty()
-                && approx_bytes.saturating_add(entry_bytes) > MAX_HOOK_LIST_PAYLOAD_BYTES
-            {
-                break;
+        let after_seq = query
+            .after
+            .filter(|cursor| cursor.instance_id == instance_id)
+            .and_then(|cursor| i64::try_from(cursor.hook_event_id).ok());
+        let page = self
+            .store
+            .list_hook_events(HookEventQuery {
+                limit,
+                approvals_only: query.approvals_only,
+                after_seq,
+            })
+            .await?;
+        let entries = page.rows.into_iter().map(|(record, meta)| {
+            let recorded_by = meta.is_some().then_some(instance_id);
+            let meta = meta.unwrap_or_default();
+            HookHistoryEntry {
+                event: hook_record_to_summary(&self.redactor, record),
+                instance_id: recorded_by,
+                tool: meta.hook.tool.map(ToolLabel),
+                risk_level: meta.risk_level,
+                detail_kind: meta.hook.kind,
             }
-            approx_bytes = approx_bytes.saturating_add(entry_bytes);
-            out.push(summary);
-        }
-        Ok(out)
+        });
+        let (events, cut) = take_within_bytes(entries, MAX_HOOK_LIST_PAYLOAD_BYTES);
+        Ok(HookHistory {
+            instance_id,
+            events,
+            truncated: page.more || cut,
+            reset: page.after_lost || (query.after.is_some() && after_seq.is_none()),
+        })
     }
 
     /// Collects and deterministically merges all pending asks across P0..P3:
@@ -2639,6 +2689,42 @@ fn timeline_record_to_summary(
     }
 }
 
+/// Redacts and bounds the tool name a hook client sent.
+fn sanitize_hook_detail(redactor: &Redactor, detail: Option<HookDetail>) -> HookDetail {
+    let mut detail = detail.unwrap_or_default();
+    detail.tool = detail
+        .tool
+        .filter(|tool| tool.len() <= MAX_CONTROL_PLANE_INPUT_BYTES)
+        .map(|tool| redactor.redact_and_sanitize(&tool, true, MAX_PROTOCOL_TAG_BYTES))
+        .filter(|tool| !tool.trim().is_empty());
+    detail
+}
+
+/// Takes entries up to about `max_bytes` of text, and at least one. The flag says whether any
+/// were left out.
+fn take_within_bytes(
+    entries: impl Iterator<Item = HookHistoryEntry>,
+    max_bytes: usize,
+) -> (Vec<HookHistoryEntry>, bool) {
+    let mut out = Vec::new();
+    let mut approx_bytes = 0usize;
+    for entry in entries {
+        let event = &entry.event;
+        let entry_bytes = event.hook_name.len()
+            + event.agent_kind.len()
+            + event.detail.len()
+            + event.outcome.as_ref().map_or(0, String::len)
+            + entry.tool.as_ref().map_or(0, |tool| tool.0.len())
+            + 80;
+        if !out.is_empty() && approx_bytes.saturating_add(entry_bytes) > max_bytes {
+            return (out, true);
+        }
+        approx_bytes = approx_bytes.saturating_add(entry_bytes);
+        out.push(entry);
+    }
+    (out, false)
+}
+
 fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookEventSummary {
     HookEventSummary {
         hook_event_id: u64::try_from(record.seq).unwrap_or(0),
@@ -2665,6 +2751,29 @@ mod tests {
 
     use super::*;
     use crate::StoreConfig;
+
+    #[test]
+    fn a_hook_history_cut_by_size_says_so() {
+        let entry = HookHistoryEntry {
+            event: HookEventSummary {
+                hook_event_id: 1,
+                pane_id: None,
+                hook_name: String::new(),
+                agent_kind: String::new(),
+                detail: "x".repeat(100),
+                outcome: None,
+                exit_code: None,
+                duration_ms: None,
+                created_at_ms: 0,
+            },
+            instance_id: None,
+            tool: None,
+            risk_level: None,
+            detail_kind: Default::default(),
+        };
+        let (kept, cut) = take_within_bytes(vec![entry; 3].into_iter(), 400);
+        assert_eq!((kept.len(), cut), (2, true));
+    }
 
     #[tokio::test]
     async fn a_decision_read_that_never_returns_holds_back_nothing() -> Result<(), Box<dyn Error>> {
@@ -2709,7 +2818,7 @@ mod tests {
                 timeout_ms: 30_000,
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit)
+                .submit_approval(request, disconnect_rx, permit, None)
                 .await
         });
 

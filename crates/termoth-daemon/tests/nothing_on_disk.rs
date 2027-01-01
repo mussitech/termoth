@@ -18,8 +18,8 @@ use termoth_daemon::{
 };
 use termoth_hook::{HookAgent, HookRunOptions, compute_payload_sha256, execute_hook_bytes};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, ApprovalRiskLevel, HookEventNotice, PaneId,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    ApprovalDecision, ApprovalRequest, ApprovalRiskLevel, HookDetailKind, HookEventNotice,
+    HookHistoryQuery, PaneId, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
 };
 use termoth_store::{NOT_KEPT, Store};
 use tokio::sync::oneshot;
@@ -272,6 +272,14 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
             .iter()
             .any(|ev| ev.outcome.is_none() && ev.hook_name == MARKER)
     );
+    // The unknown tool name is held in memory like the rest of the text.
+    let history = client
+        .list_hook_history(HookHistoryQuery::default())
+        .await?
+        .ok_or("expected hook history")?;
+    assert!(history.events.iter().any(|entry| {
+        entry.tool.as_ref().is_some_and(|tool| tool.0 == MARKER) && entry.risk_level.is_some()
+    }));
     let timeline = client.list_timeline(None, 100).await?;
     assert!(timeline.iter().any(|ev| ev.summary.contains(MARKER)));
 
@@ -294,6 +302,16 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     let hooks = client.list_hook_events(Some(100)).await?;
     assert!(!hooks.is_empty());
     assert!(hooks.iter().all(|ev| ev.detail.ends_with(NOT_KEPT)));
+    let history = client
+        .list_hook_history(HookHistoryQuery::default())
+        .await?
+        .ok_or("expected hook history")?;
+    assert!(history.events.iter().all(|entry| {
+        entry.instance_id.is_none()
+            && entry.tool.is_none()
+            && entry.risk_level.is_none()
+            && entry.detail_kind == HookDetailKind::Unknown
+    }));
     let timeline = client.list_timeline(None, 100).await?;
     assert!(!timeline.is_empty());
     assert!(timeline.iter().all(|ev| ev.summary.ends_with(NOT_KEPT)));
