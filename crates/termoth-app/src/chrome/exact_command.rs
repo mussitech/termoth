@@ -450,9 +450,9 @@ impl Element for ExactBlock {
         let hidden = on_screen.below + on_screen.clipped;
         let unit = if hidden == 1 { "line" } else { "lines" };
         let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
-            // Rows cut off at the top only take these lines off screen with them.
+            let key = if on_screen.page_down { "PgDn" } else { "PgUp" };
             (
-                format!("{hidden} {unit} outside the visible area · PgDn"),
+                format!("{hidden} {unit} outside the visible area · {key}"),
                 style.warning,
             )
         } else if hidden > 0 {

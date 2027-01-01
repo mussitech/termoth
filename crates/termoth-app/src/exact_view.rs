@@ -285,6 +285,9 @@ pub struct RowsOnScreen {
     pub below: usize,
     /// Rows of the block's current view that are off screen, at the top or the bottom.
     pub clipped: usize,
+    /// PageDown would move something: the block's rows while at least one is on screen, else the
+    /// list around it while the view is cut off at the bottom.
+    pub page_down: bool,
 }
 
 /// `band` is the part of the row area that is on screen, measured from the top of that area.
@@ -306,7 +309,13 @@ pub fn rows_on_screen(
                 || (top + row_height).min(viewport_height) > band.end + 0.5
         })
         .count();
-    RowsOnScreen { below, clipped }
+    let paged = below > 0 && band.end - band.start >= row_height - 0.5;
+    let page_down = paged || viewport_height - band.end > 0.5;
+    RowsOnScreen {
+        below,
+        clipped,
+        page_down,
+    }
 }
 
 fn is_combining(ch: char) -> bool {
@@ -705,20 +714,36 @@ mod tests {
     fn a_row_off_screen_is_never_counted_as_shown() {
         // In a view of 10 rows: rows scrolled past, visible band in rows, rows to scroll to,
         // rows clipped.
-        for (case, rows, past, top, bottom, below, clipped) in [
-            ("whole block visible", 10, 0, 0, 10, 0, 0),
-            ("bottom clipped", 10, 0, 0, 4, 0, 6),
-            ("top clipped", 10, 0, 4, 10, 0, 4),
-            ("scrolled to the end, clipped", 20, 10, 0, 4, 0, 6),
-            ("more to scroll, clipped", 20, 0, 0, 4, 10, 6),
-            ("outside, under the list", 10, 0, 0, 0, 0, 10),
-            ("outside, over the list", 10, 0, 10, 10, 0, 10),
+        // The last column is whether PageDown moves something; the status names PageUp when not.
+        for (case, rows, past, top, bottom, below, clipped, page_down) in [
+            ("whole block visible", 10, 0, 0, 10, 0, 0, false),
+            ("bottom clipped", 10, 0, 0, 4, 0, 6, true),
+            ("top clipped", 10, 0, 4, 10, 0, 4, false),
+            ("scrolled to the end, clipped", 20, 10, 0, 4, 0, 6, true),
+            ("more to scroll, clipped", 20, 0, 0, 4, 10, 6, true),
+            ("more to scroll, top clipped", 20, 0, 4, 10, 10, 4, true),
+            ("outside, under the list", 10, 0, 0, 0, 0, 10, true),
+            ("outside, over the list", 10, 0, 10, 10, 0, 10, false),
+            (
+                "outside, over the list, more to scroll",
+                20,
+                0,
+                10,
+                10,
+                10,
+                10,
+                false,
+            ),
         ] {
             let row = 16.0;
             let at = |rows: u16| f32::from(rows) * row;
             assert_eq!(
                 rows_on_screen(rows, row, at(10), -at(past), at(top)..at(bottom)),
-                RowsOnScreen { below, clipped },
+                RowsOnScreen {
+                    below,
+                    clipped,
+                    page_down
+                },
                 "{case}"
             );
         }
