@@ -66,6 +66,7 @@ pub struct ListedShell {
 }
 
 /// What `/etc/shells` may name that is no shell: they refuse a login or run something else.
+#[cfg(unix)]
 const NOT_SHELLS: [&str; 12] = [
     "nologin",
     "false",
