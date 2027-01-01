@@ -30,8 +30,10 @@ fn narrow(bytes: &[u8], skip: usize) -> Vec<u8> {
     let units: Vec<u16> = bytes
         .get(skip..)
         .unwrap_or_default()
-        .chunks_exact(2)
-        .filter_map(|pair| <[u8; 2]>::try_from(pair).ok())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
         .map(u16::from_le_bytes)
         .collect();
     String::from_utf16_lossy(&units).into_bytes()

@@ -59,6 +59,14 @@ struct CachedArchive {
     sha256: String,
 }
 
+/// The pinned `libghostty-vt` archive for the host target.
+#[derive(Debug)]
+struct CachedVt {
+    archive: CachedArchive,
+    spec: TargetSpec,
+    version: String,
+}
+
 #[derive(Debug)]
 struct Package {
     root: PathBuf,
@@ -70,7 +78,7 @@ struct Package {
     /// Commit and tree state, read before anything was resolved from the checkout.
     source: String,
     /// `None` while no `libghostty-vt` archive is pinned (Linux): it is built from source.
-    vt: Option<(CachedArchive, TargetSpec, String)>,
+    vt: Option<CachedVt>,
     conpty: Option<CachedArchive>,
 }
 
@@ -252,10 +260,7 @@ fn require_cached(
     })
 }
 
-fn cached_vt(
-    root: &Path,
-    triple: &str,
-) -> Result<Option<(CachedArchive, TargetSpec, String)>, Box<dyn Error>> {
+fn cached_vt(root: &Path, triple: &str) -> Result<Option<CachedVt>, Box<dyn Error>> {
     let manifest = load_vt_manifest(root)?;
     let spec = manifest
         .targets
@@ -287,7 +292,11 @@ fn cached_vt(
         .join(&manifest.version)
         .join(&spec.filename);
     let archive = require_cached(path, &spec.sha256, "run `cargo xtask fetch-vt` first")?;
-    Ok(Some((archive, spec.clone(), manifest.version)))
+    Ok(Some(CachedVt {
+        archive,
+        spec: spec.clone(),
+        version: manifest.version,
+    }))
 }
 
 fn cached_conpty() -> Result<CachedArchive, Box<dyn Error>> {
@@ -364,7 +373,12 @@ fn clean_build_dir(package: &Package) -> Result<(), Box<dyn Error>> {
     for stale in [package.triple, "release", "vt-cache"] {
         remove_path_cleanly(&dir.join(stale))?;
     }
-    if let Some((archive, spec, version)) = &package.vt {
+    if let Some(CachedVt {
+        archive,
+        spec,
+        version,
+    }) = &package.vt
+    {
         // A private cache makes `termoth-vt-sys` extract afresh from the verified archive.
         let cache = dir.join("vt-cache").join(version);
         fs::create_dir_all(&cache)?;
@@ -383,10 +397,14 @@ fn stage_and_archive(
 
     // The verified DLL must be in place before any built binary is executed.
     let dll = match &package.vt {
-        Some((cached, spec, version)) if cfg!(windows) => {
+        Some(CachedVt {
+            archive,
+            spec,
+            version,
+        }) if cfg!(windows) => {
             let extracted = work.join("vt");
             extract_cached(
-                cached,
+                archive,
                 &spec.archive_kind,
                 SymlinkPolicy::AllowWithinDestination,
                 &extracted,
