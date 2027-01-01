@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Anchor, App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle as GpuiCursorStyle, Edges, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Global,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight, Global,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
@@ -30,7 +30,7 @@ mod scrolling;
 
 use self::mouse::ProgramMouse;
 use self::scrolling::Scrolling;
-use crate::fonts::{mono_font, ui_font};
+use crate::fonts::{MONO_FONT_FAMILY, mono_font, terminal_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
 use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
 use crate::scroll::WheelRows;
@@ -238,6 +238,7 @@ pub struct TerminalCanvas {
     ime_marked_text: Option<String>,
     ime_selected_utf16: Option<Range<usize>>,
     font_size: f32,
+    font_family: SharedString,
     kitty_gpu_cache: BTreeMap<u32, CachedGpuImage>,
     pending_drop_images: Vec<Arc<RenderImage>>,
     last_reported_size: Option<TerminalSize>,
@@ -264,6 +265,7 @@ impl fmt::Debug for TerminalCanvas {
                 &self.ime_marked_text.as_ref().map(String::len),
             )
             .field("font_size", &self.font_size)
+            .field("font_family", &self.font_family)
             .field("kitty_gpu_cached", &self.kitty_gpu_cache.len())
             .field("last_reported_size", &self.last_reported_size)
             .finish_non_exhaustive()
@@ -331,6 +333,7 @@ impl TerminalCanvas {
             ime_marked_text: None,
             ime_selected_utf16: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            font_family: SharedString::new_static(MONO_FONT_FAMILY),
             kitty_gpu_cache: BTreeMap::new(),
             pending_drop_images: Vec::new(),
             last_reported_size: None,
@@ -543,6 +546,14 @@ impl TerminalCanvas {
         let clamped = font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
         if (clamped - self.font_size).abs() > f32::EPSILON {
             self.font_size = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Draws the terminal's text in `family`, which the caller has checked is installed.
+    pub fn set_font_family(&mut self, family: SharedString, cx: &mut Context<Self>) {
+        if family != self.font_family {
+            self.font_family = family;
             cx.notify();
         }
     }
@@ -1496,6 +1507,7 @@ pub struct TerminalGridPrepaintState {
     bar_hitbox: Option<Hitbox>,
     cell_size: Size<Pixels>,
     font_size: Pixels,
+    font: Font,
     theme: TermothTheme,
 }
 
@@ -1577,7 +1589,7 @@ impl Element for TerminalGridElement {
 
         let font_size_f32 = self.canvas.read(cx).font_size;
         let font_size = px(font_size_f32);
-        let base_mono = mono_font(FontWeight::NORMAL);
+        let base_mono = terminal_font(self.canvas.read(cx).font_family.clone(), FontWeight::NORMAL);
         let font_id = window.text_system().resolve_font(&base_mono);
         let cell_width = window
             .text_system()
@@ -1593,6 +1605,7 @@ impl Element for TerminalGridElement {
             bar_hitbox,
             cell_size: size(cell_width, line_height),
             font_size,
+            font: base_mono,
             theme,
         }
     }
@@ -1680,6 +1693,7 @@ impl Element for TerminalGridElement {
             font_size: prepaint.font_size,
         };
         let theme = &prepaint.theme;
+        let base_font = &prepaint.font;
 
         let mut painted_image_ids: Vec<u32> = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1741,7 +1755,14 @@ impl Element for TerminalGridElement {
                 );
 
                 // 8. Shape visible monospace text runs (stripping any `\n` before GPUI shape_line).
-                shape_visible_rows(viewport, metrics, theme, window, &mut shaped_lines);
+                shape_visible_rows(
+                    viewport,
+                    base_font,
+                    metrics,
+                    theme,
+                    window,
+                    &mut shaped_lines,
+                );
 
                 // Collect AboveText Kitty images to paint right after shaped text lines.
                 collect_kitty_layer(
@@ -1757,6 +1778,7 @@ impl Element for TerminalGridElement {
                     viewport,
                     canvas.pane_status,
                     is_focused,
+                    base_font,
                     metrics,
                     theme,
                     window,
@@ -1768,7 +1790,14 @@ impl Element for TerminalGridElement {
                     .as_deref()
                     .filter(|text| !text.is_empty() && viewport.cursor().in_viewport)
                     .and_then(|marked| {
-                        build_ime_preedit_plan(marked, viewport.cursor(), metrics, theme, window)
+                        build_ime_preedit_plan(
+                            marked,
+                            viewport.cursor(),
+                            base_font,
+                            metrics,
+                            theme,
+                            window,
+                        )
                     });
 
                 (shaped_lines, above_text_images, cursor_plan, ime_plan)
@@ -2228,6 +2257,7 @@ fn paint_link_underline(
 
 fn shape_visible_rows(
     viewport: &TerminalViewport,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
@@ -2299,11 +2329,10 @@ fn shape_visible_rows(
                 continue;
             }
 
-            let mut font = mono_font(if run.style.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            });
+            let mut font = base_font.clone();
+            if run.style.bold {
+                font.weight = FontWeight::BOLD;
+            }
             if run.style.italic {
                 font.style = FontStyle::Italic;
             }
@@ -2378,6 +2407,7 @@ fn build_cursor_plan(
     viewport: &TerminalViewport,
     pane_status: PaneStatus,
     is_focused: bool,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &Window,
@@ -2411,11 +2441,10 @@ fn build_cursor_plan(
 
     let under_glyph = if !hollow && cursor.shape == VtCursorStyle::Block {
         cell_glyph.map(|(glyph_str, _, run)| {
-            let mut font = mono_font(if run.style.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            });
+            let mut font = base_font.clone();
+            if run.style.bold {
+                font.weight = FontWeight::BOLD;
+            }
             if run.style.italic {
                 font.style = FontStyle::Italic;
             }
@@ -2505,6 +2534,7 @@ fn paint_cursor_plan(plan: &CursorPaintPlan, line_h: Pixels, window: &mut Window
 fn build_ime_preedit_plan(
     marked: &str,
     cursor: crate::viewport::ViewportCursor,
+    base_font: &Font,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &Window,
@@ -2523,7 +2553,7 @@ fn build_ime_preedit_plan(
 
     let run = TextRun {
         len: clean.len(),
-        font: mono_font(FontWeight::NORMAL),
+        font: base_font.clone(),
         color: theme.colors.papel,
         background_color: None,
         underline: Some(GpuiUnderlineStyle {

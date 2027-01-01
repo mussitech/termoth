@@ -23,6 +23,7 @@ use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
 use crate::session_memory::{RememberedSession, lenient_sessions};
 use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
+use crate::terminal_font::TerminalFontChoice;
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -255,6 +256,9 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub reduced_motion: Option<bool>,
+    /// The terminal's font and text size, as the person chose them.
+    #[serde(flatten)]
+    pub terminal_font: TerminalFontChoice,
 }
 
 /// A value that is not a boolean counts as never chosen instead of failing the file.
@@ -308,6 +312,7 @@ impl Default for PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            terminal_font: TerminalFontChoice::default(),
         }
     }
 }
@@ -390,6 +395,7 @@ impl PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            terminal_font: TerminalFontChoice::default(),
         }
     }
 

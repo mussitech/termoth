@@ -54,6 +54,8 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | `mono_shortcut` | JetBrains Mono | `11px` | `14px` | 500 | Yes |
 | `mono_metric` | JetBrains Mono | `12px` | `16px` | 500 | Yes |
 
+`terminal_default` is the default of the terminal grid. The person can pick its family and size (section 16); the app's own text never follows. The line height keeps the `20 / 14` ratio, rounded to a whole pixel, and the cell width is the font's advance.
+
 ## 5. Chrome Geometry & Radii
 
 | Region / Property | Value | Notes |
@@ -279,7 +281,12 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Tabs:** `General`, `Hooks`, `Shortcuts`, `About`.
 - **Rows:** `General`, `Shortcuts` and `About` group rows on a `carvao` card under a caption; `Hooks` keeps its own layout. A row is a title, an optional note under it, and one value or control on the right.
 - **Reduced Motion:** saved with the layout once the person chooses.
-- **General:** `SETTINGS` (what can be changed, including `Check for updates`, on by default), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
+- **General:** `TERMINAL` (text size and font), then `SETTINGS` (what can be changed, including `Check for updates`, on by default), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
+- **Text Size:** `−`, the value, `+` and `Default`; whole pixels from `10` to `28`, `14` by default. `⌘+` `⌘-` `⌘0` (`Ctrl` on Windows and Linux) do the same anywhere, this sheet included, and are in the Shortcuts tab and the command palette.
+- **Font:** the monospaced families installed on the machine, `JetBrains Mono` first and marked `Default`, each name drawn in its own font. The list is five rows tall from the start and scrolls inside; it is filled off the UI thread, with `Looking for monospaced fonts…` until then, and fades in over `140ms` (at once with Reduced Motion). A family is monospaced when `M`, `i`, `W`, `.` and `0` advance the same. A saved family that is not installed stays saved, the terminals use `JetBrains Mono` and the note says so, in the warning color.
+- **Keyboard:** `Tab` and `Shift+Tab` go between Text Size and Font, shown by an `asa` ring. On Text Size, `←` `→` (or `-` `+`) change it and `0` resets it; on Font, `↑` `↓` `Home` `End` pick, at once.
+- **Saved:** with the layout, once the person chooses. A value that is missing or wrong counts as the default.
+- **Applying:** every open terminal changes at once and its program is resized once per step; a hidden tab is resized when shown. A change of rows or columns clears the selection, as a window resize does.
 - **About:** icon, name and one line on what Termoth is; `THIS BUILD` (version with the short commit, the daemon's version, `Copy details`); `CREDITS`; `LINKS`.
 - **Build:** the commit is set when the app is compiled. A build outside a git checkout shows the version alone. A commit does not say whether the tree had uncommitted changes.
 - **Daemon version:** only version numbers are compared. A difference is said in words, in the accent color.
