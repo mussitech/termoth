@@ -56,6 +56,8 @@ struct KnownTool {
     switches: &'static [&'static str],
     /// What a file tool writes: announced, without raising risk if there is a path and no command.
     data: &'static [&'static str],
+    /// Only searches or reads: any other plain field is announced without raising risk.
+    read_only: bool,
 }
 const KNOWN_TOOLS: [KnownTool; 5] = [
     KnownTool {
@@ -70,15 +72,17 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
             "apply_patch",
             "run_command",
         ],
-        options: &["prefix_rule"],
+        options: &[],
         switches: &["persistent", "tty", "login"],
         data: &[],
+        read_only: false,
     },
     KnownTool {
         names: &["Read"],
         options: &["pages"],
-        switches: &[],
+        switches: &["allow_large"],
         data: &[],
+        read_only: true,
     },
     KnownTool {
         names: &["Grep", "Glob"],
@@ -86,6 +90,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
         switches: &[
             "-n",
             "-i",
+            "-o",
             "-A",
             "-B",
             "-C",
@@ -94,12 +99,14 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
             "multiline",
         ],
         data: &[],
+        read_only: true,
     },
     KnownTool {
         names: &["LS"],
         options: &["ignore"],
         switches: &[],
         data: &[],
+        read_only: true,
     },
     KnownTool {
         names: &["Write", "Edit", "MultiEdit"],
@@ -112,6 +119,7 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
             "replace_all",
             "edits",
         ],
+        read_only: false,
     },
 ];
 /// Text about a call: quiet for a known tool, or for any tool when it is the summary's own text.
@@ -139,18 +147,50 @@ const SCALAR_KEYS: [&str; 9] = [
 /// Fields of an unknown tool that only address something: announced without raising risk.
 const ADDRESS_KEYS: [&str; 4] = ["owner", "repo", "branch", "ref"];
 /// `shell` values that name a standard shell.
-const STANDARD_SHELLS: [&str; 11] = [
+const STANDARD_SHELLS: [&str; 21] = [
     "bash",
     "zsh",
     "sh",
     "fish",
     "pwsh",
     "powershell",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
     "/bin/bash",
     "/bin/zsh",
     "/bin/sh",
+    "/bin/fish",
     "/usr/bin/bash",
     "/usr/bin/zsh",
+    "/usr/bin/fish",
+    "/usr/local/bin/fish",
+    "/opt/homebrew/bin/fish",
+    r"C:\Program Files\PowerShell\7\pwsh.exe",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    r"C:\Windows\System32\cmd.exe",
+];
+/// Root keys that describe the hook call itself. In the flat shape, where the command sits at the
+/// root, every other root key is a field of the call.
+const ENVELOPE_KEYS: [&str; 18] = [
+    "hook_event_name",
+    "hookEventName",
+    "event",
+    "tool_name",
+    "toolName",
+    "tool",
+    "toolCall",
+    "tool_call",
+    "session_id",
+    "sessionId",
+    "transcript_path",
+    "cwd",
+    "permission_mode",
+    "tool_use_id",
+    "turn_id",
+    "model",
+    "notification",
+    "stop_reason",
 ];
 /// Working folder keys, compared without case, `_` or `-`.
 const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
@@ -441,8 +481,9 @@ struct Omissions {
     hidden: Vec<String>,
     /// Set when a hidden field could change what runs.
     risky: bool,
-    /// Space-joined views of commands with a separately supplied argument string, rated only.
-    spaced: Vec<ExtractedCommand>,
+    /// Other views of what runs, rated and never shown: space-joined commands with separately
+    /// supplied arguments, and a whole input before redaction.
+    rated: Vec<ExtractedCommand>,
 }
 
 impl Omissions {
@@ -462,7 +503,8 @@ struct ExtractedPayload {
     command: Option<ExtractedCommand>,
     target_path: Option<String>,
     explicit_summary: Option<String>,
-    fallback_input: Option<String>,
+    /// The whole tool input, displayed when it holds neither a command nor a path.
+    fallback_input: Option<Value>,
     omissions: Omissions,
 }
 
@@ -490,10 +532,7 @@ impl fmt::Debug for ExtractedPayload {
                 "explicit_summary_len",
                 &self.explicit_summary.as_ref().map(String::len),
             )
-            .field(
-                "fallback_input_len",
-                &self.fallback_input.as_ref().map(String::len),
-            )
+            .field("has_fallback_input", &self.fallback_input.is_some())
             .field("conflicting_count", &self.omissions.conflicting.len())
             .field("hidden_count", &self.omissions.hidden.len())
             .finish()
@@ -566,14 +605,6 @@ fn collapse_single_line_whitespace(input: &str) -> String {
     out
 }
 
-/// Sanitizes text into a clean single line free of ANSI escape sequences, C0/C1 control
-/// characters, and Unicode BiDi/invisible format characters.
-#[must_use]
-pub(crate) fn sanitize_single_line(input: &str) -> String {
-    let stripped = strip_terminal_escapes_and_invisibles(input, true);
-    collapse_single_line_whitespace(&stripped)
-}
-
 /// Redacts, single-line sanitizes, and UTF-8 truncates text AFTER redaction so secrets spanning a
 /// truncation boundary are never partially exposed.
 #[must_use]
@@ -642,13 +673,45 @@ fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
         .to_owned()
 }
 
-/// Whether the daemon, which redacts each approval text whole and also without its line breaks,
-/// redacts `head` and `tail` joined by `separator` exactly as it redacts them apart.
-fn joins_cleanly(redactor: &Redactor, head: &str, separator: &str, tail: &str) -> bool {
-    let redact = |text: &str| redactor.redact_and_sanitize(text, false, usize::MAX);
-    head.is_empty()
-        || redact(&format!("{head}{separator}{tail}"))
-            == format!("{}{separator}{}", redact(head), redact(tail))
+fn redact_text(redactor: &Redactor, text: &str) -> String {
+    redactor.redact_and_sanitize(text, false, usize::MAX)
+}
+
+// The daemon redacts each approval text whole, so a "secret" opened in one part could close in a
+// later one and swallow what lies between. Every text composed of several parts is compared, as
+// sent, with the same text built from parts redacted alone.
+
+/// The check for parts joined by `separator`.
+fn joins_cleanly(redactor: &Redactor, parts: &[&str], separator: &str) -> bool {
+    let alone: Vec<String> = parts
+        .iter()
+        .map(|part| redact_text(redactor, part))
+        .collect();
+    redact_text(redactor, &parts.join(separator)) == alone.join(separator)
+}
+
+/// `value` serialized with every key and scalar redacted alone, for the same check on JSON.
+fn redact_json_parts(redactor: &Redactor, value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(key, item)| {
+                    let key = redact_text(redactor, &Value::from(key.as_str()).to_string());
+                    format!("{key}:{}", redact_json_parts(redactor, item))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| redact_json_parts(redactor, item))
+                .collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => redact_text(redactor, &value.to_string()),
+    }
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -688,12 +751,35 @@ pub fn prepare_hook_action(
         },
     };
 
+    // A whole input is rated before redaction, and dropped if redacting it as one text differs.
+    if extracted.command.is_none()
+        && extracted.target_path.is_none()
+        && let Some(input) = &extracted.fallback_input
+    {
+        let text = input.to_string();
+        let joins = redact_text(redactor, &text) == redact_json_parts(redactor, input);
+        extracted
+            .omissions
+            .rated
+            .push(ExtractedCommand::ShellString(text));
+        if !joins {
+            extracted.fallback_input = None;
+            extracted.omissions.hide("input");
+        }
+    }
+
     let redacted_cmd_display = extracted
         .command
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
-    let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
-    let (redacted_command, path_dropped) =
+    let (summary, summary_dropped) = build_summary(
+        agent,
+        &event,
+        &extracted,
+        redacted_cmd_display.as_deref(),
+        redactor,
+    );
+    let (redacted_command, command_dropped) =
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
 
     if !event.requires_approval() {
@@ -701,14 +787,7 @@ pub fn prepare_hook_action(
             let raw_hook_name = format!("{}:{}", agent.as_str(), event.as_str());
             let hook_name =
                 redact_sanitize_and_bound_line(&raw_hook_name, redactor, MAX_PROTOCOL_TAG_BYTES);
-            let detail = if raw_summary.is_empty() {
-                truncate_utf8_bytes(
-                    &sanitize_single_line(&redacted_command),
-                    MAX_PROTOCOL_TEXT_BYTES,
-                )
-            } else {
-                redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES)
-            };
+            let detail = truncate_utf8_bytes(&summary, MAX_PROTOCOL_TEXT_BYTES);
             HookEventNotice {
                 pane_id,
                 hook_name,
@@ -726,7 +805,7 @@ pub fn prepare_hook_action(
     let mut omissions = std::mem::take(&mut extracted.omissions);
     // The highest assessment wins; the order keeps the primary command's reason on a tie.
     let cmd_assessment = omissions
-        .spaced
+        .rated
         .iter()
         .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd).rev())
         .chain(extracted.command.as_ref())
@@ -758,14 +837,21 @@ pub fn prepare_hook_action(
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    if path_dropped {
-        omissions.hide("target path");
+    let dropped_too = summary_dropped.filter(|name| command_dropped != Some(*name));
+    for name in command_dropped.into_iter().chain(dropped_too) {
+        omissions.hide(name);
     }
-    let full_summary = redact_sanitize_and_bound_line(&raw_summary, redactor, usize::MAX);
+    // A path shown with part of it redacted is not fully shown; the marker stands in the text.
+    omissions.risky |= extracted.target_path.as_deref().is_some_and(|path| {
+        redactor
+            .redact_and_sanitize_with_count(path, true, usize::MAX)
+            .1
+            > 0
+    });
     let texts = compose_texts(
         &mut omissions,
         escape_notice_openers(&redacted_command),
-        &escape_notice_openers(&full_summary),
+        &escape_notice_openers(&summary),
         redactor,
     );
     if highest_level < RiskLevel::Elevated
@@ -815,12 +901,8 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
                 target_path = first_non_empty_str(input_map, &PATH_KEYS);
                 explicit_summary =
                     first_non_empty_str(input_map, &["description", "summary", "title", "message"]);
-                if command.is_none()
-                    && target_path.is_none()
-                    && let Ok(serialized) = serde_json::to_string(input_val)
-                    && serialized != "{}"
-                {
-                    fallback_input = Some(serialized);
+                if command.is_none() && target_path.is_none() && !input_map.is_empty() {
+                    fallback_input = Some(input_val.clone());
                 }
             }
             Value::String(s) if !s.trim().is_empty() => {
@@ -928,13 +1010,7 @@ fn note_other_inputs(
     {
         omissions.hide(key);
     }
-    // `toolCall` is an unread input only while no input field holds anything.
-    let calls: &[&str] = if chosen.is_none_or(is_blank) {
-        &["toolCall", "tool_call"]
-    } else {
-        &[]
-    };
-    for key in INPUT_KEYS.iter().chain(calls) {
+    for key in INPUT_KEYS.iter().chain(&["toolCall", "tool_call"]) {
         if let Some(value) = root.get(*key)
             && Some(*key) != input_key
             && Some(value) != chosen
@@ -980,6 +1056,10 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     let text = TEXT_KEYS.contains(&key)
         && (call.tool.is_some() && scalar
             || call.summary.is_some() && value.as_str().map(str::trim) == call.summary);
+    // A proposed lasting permission: said, but the request itself is unchanged.
+    if key == "prefix_rule" && call.tool.is_some() {
+        return FieldEffect::Announce;
+    }
     let option = call.tool.is_some_and(|tool| {
         tool.options.contains(&key) && !value.is_object()
             || tool.switches.contains(&key) && number_or_flag
@@ -988,10 +1068,18 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
         return FieldEffect::Quiet;
     }
     let harmless = match call.tool {
-        Some(tool) => tool.data.contains(&key) && call.target_path.is_some(),
-        None => ADDRESS_KEYS.contains(&key) && scalar,
+        Some(tool) if tool.read_only => {
+            let runs = COMMAND_KEYS.contains(&key) || ARG_KEYS.contains(&key);
+            let escalates = matches!(
+                key,
+                "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
+            );
+            scalar && !runs && !escalates
+        }
+        Some(tool) => tool.data.contains(&key) && call.target_path.is_some() && !has_command,
+        None => ADDRESS_KEYS.contains(&key) && scalar && !has_command,
     };
-    if harmless && !has_command {
+    if harmless {
         FieldEffect::Announce
     } else {
         FieldEffect::Raise
@@ -1074,7 +1162,18 @@ fn note_omissions(
     }
 
     let mut folders: Vec<(&str, &Value)> = Vec::new();
-    for (key, value) in input_map.into_iter().flatten() {
+    // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
+    let flat_fields = (command_from_root && has_command)
+        .then_some(root)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            let key = key.as_str();
+            !ENVELOPE_KEYS.contains(&key)
+                && !INPUT_KEYS.contains(&key)
+                && !root_path_keys.contains(&key)
+        });
+    for (key, value) in input_map.into_iter().flatten().chain(flat_fields) {
         let key = key.as_str();
         if is_dir_key(key) && !is_blank(value) {
             folders.push((key, value));
@@ -1115,12 +1214,13 @@ fn note_omissions(
         .map(|(key, cmd)| (key, with_tails(cmd)))
         .collect();
     let command = command.map(with_tails);
-    if tails.iter().any(|tail| matches!(tail, ArgTail::Text(_))) {
-        omissions.spaced = command
-            .iter()
-            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
-            .filter_map(ExtractedCommand::spaced)
-            .collect();
+    if !tails.is_empty() {
+        omissions.rated.extend(
+            command
+                .iter()
+                .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+                .filter_map(ExtractedCommand::spaced),
+        );
     }
     command
 }
@@ -1166,6 +1266,7 @@ fn escape_notice_openers(text: &str) -> String {
                 .unwrap_or_default()
                 .chars()
                 .filter(|c| !c.is_whitespace())
+                .map(|c| c.to_ascii_lowercase())
                 .take(12)
                 .collect();
             if NOTICE_OPENERS.iter().any(|opener| head.starts_with(opener)) {
@@ -1676,34 +1777,49 @@ fn classify_target_path(path: &str, classifier: &RiskClassifier) -> RiskAssessme
     }
 }
 
-fn build_raw_summary(
+/// The one-line summary and, when it had to be dropped, the part left out of it.
+fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
-) -> String {
-    match (
+    redactor: &Redactor,
+) -> (String, Option<&'static str>) {
+    let (head, subject) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
         redacted_cmd_display,
         extracted.target_path.as_deref(),
     ) {
-        (Some(tool), Some(desc), _, _) => format!("{tool}: {desc}"),
-        (Some(tool), None, None, Some(path)) => format!("{tool} {path}"),
-        (Some(tool), None, Some(cmd), _) => format!("{tool}: {cmd}"),
-        (None, Some(desc), _, _) => desc.to_owned(),
-        (None, None, Some(cmd), _) => cmd.to_owned(),
-        (None, None, None, Some(path)) => format!("{} {path}", event.as_str()),
-        (Some(tool), None, None, None) => format!("{} {tool}", event.as_str()),
-        (None, None, None, None) => format!("{} {}", agent.as_str(), event.as_str()),
+        (Some(tool), Some(desc), _, _) => (Some(format!("{tool}:")), desc),
+        (Some(tool), None, None, Some(path)) => (Some(tool.to_owned()), path),
+        (Some(tool), None, Some(cmd), _) => (Some(format!("{tool}:")), cmd),
+        (None, Some(desc), _, _) => (None, desc),
+        (None, None, Some(cmd), _) => (None, cmd),
+        (None, None, None, Some(path)) => (Some(event.as_str().to_owned()), path),
+        (Some(tool), None, None, None) => (Some(event.as_str().to_owned()), tool),
+        (None, None, None, None) => (Some(agent.as_str().to_owned()), event.as_str()),
+    };
+    let line = |part: &str| redact_sanitize_and_bound_line(part, redactor, usize::MAX);
+    let subject = line(subject);
+    let Some(head) = head.map(|head| line(&head)) else {
+        return (subject, None);
+    };
+    if subject.is_empty() {
+        (head, None)
+    } else if joins_cleanly(redactor, &[&head, &subject], " ") {
+        (format!("{head} {subject}"), None)
+    } else {
+        (subject, Some("tool name"))
     }
 }
 
+/// The command text and, when it had to be dropped, the part left out of it.
 fn build_redacted_command(
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
-) -> (String, bool) {
+) -> (String, Option<&'static str>) {
     let text = match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
@@ -1711,10 +1827,10 @@ fn build_redacted_command(
             let prefix = format!("[target: {safe_path}]");
             if safe_cmd.is_empty() {
                 prefix
-            } else if joins_cleanly(redactor, &prefix, " ", &safe_cmd) {
+            } else if joins_cleanly(redactor, &[&prefix, &safe_cmd], " ") {
                 format!("{prefix} {safe_cmd}")
             } else {
-                return (safe_cmd, true);
+                return (safe_cmd, Some("target path"));
             }
         }
         (Some(cmd), None) => redact_trimmed(cmd, redactor),
@@ -1723,14 +1839,17 @@ fn build_redacted_command(
             match extracted.tool_name.as_deref() {
                 Some(tool) => {
                     let safe_tool = redact_sanitize_and_bound_line(tool, redactor, usize::MAX);
+                    if !joins_cleanly(redactor, &[&safe_tool, &safe_path], " ") {
+                        return (safe_path, Some("tool name"));
+                    }
                     format!("{safe_tool} {safe_path}")
                 }
                 None => safe_path,
             }
         }
         (None, None) => {
-            let fallback = extracted
-                .fallback_input
+            let input = extracted.fallback_input.as_ref().map(Value::to_string);
+            let fallback = input
                 .as_deref()
                 .or(extracted.explicit_summary.as_deref())
                 .or(extracted.tool_name.as_deref())
@@ -1738,13 +1857,18 @@ fn build_redacted_command(
             redact_trimmed(fallback, redactor)
         }
     };
-    (text, false)
+    (text, None)
 }
 
 /// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
 ///
 /// It is always the first line of the command text and the start of the summary.
-fn announcement(omissions: &Omissions, cut: bool, dir_bytes: usize, redactor: &Redactor) -> String {
+fn announcement(
+    omissions: &Omissions,
+    cut: bool,
+    dir_bytes: usize,
+    redactor: &Redactor,
+) -> Vec<String> {
     let label = |name: &str| {
         let safe: String = redactor
             .redact_and_sanitize(name, true, usize::MAX)
@@ -1776,7 +1900,13 @@ fn announcement(omissions: &Omissions, cut: bool, dir_bytes: usize, redactor: &R
     }
     parts.extend(omissions.dirs.iter().map(|(_, dir)| {
         if dir.len() > dir_bytes {
-            format!("[in: ...{}]", suffix_utf8_bytes(dir, dir_bytes))
+            let tail = suffix_utf8_bytes(dir, dir_bytes);
+            // A cut can leave a `]` that would close the notice early.
+            if brackets_balanced(tail) {
+                format!("[in: ...{tail}]")
+            } else {
+                format!("[in: ...{}]", tail.replace(['[', ']'], "?"))
+            }
         } else {
             format!("[in: {dir}]")
         }
@@ -1797,24 +1927,47 @@ fn announcement(omissions: &Omissions, cut: bool, dir_bytes: usize, redactor: &R
     if !names.is_empty() {
         parts.push(format!("[not shown: {}]", names.join(", ")));
     }
-    parts.join(" ")
+    parts
 }
 
-/// A notice line and the part of its text that fits after it.
+/// A notice line, its parts, and the part of its text that fits after it.
 struct Fitted {
+    parts: Vec<String>,
     notice: String,
     kept: String,
     cut: bool,
 }
 
 fn fit(omissions: &Omissions, text: &str, dir_bytes: usize, redactor: &Redactor) -> Fitted {
-    let mut notice = announcement(omissions, false, dir_bytes, redactor);
-    let cut = text.len() > room_after(&notice);
+    let mut parts = announcement(omissions, false, dir_bytes, redactor);
+    let cut = text.len() > room_after(&parts.join(" "));
     if cut {
-        notice = announcement(omissions, true, dir_bytes, redactor);
+        parts = announcement(omissions, true, dir_bytes, redactor);
     }
+    let notice = parts.join(" ");
     let kept = truncate_utf8_bytes(text, room_after(&notice));
-    Fitted { notice, kept, cut }
+    Fitted {
+        parts,
+        notice,
+        kept,
+        cut,
+    }
+}
+
+/// A folder the notice line may name: it cannot quote, assign, or close or forge a notice.
+fn is_shown_dir(dir: &str, redactor: &Redactor) -> bool {
+    dir.chars().all(|c| is_plain(c) || "@()+[]&,#".contains(c))
+        && brackets_balanced(dir)
+        && escape_notice_openers(dir) == dir
+        && redactor.redact_and_sanitize(dir, true, usize::MAX) == dir
+}
+
+fn brackets_balanced(text: &str) -> bool {
+    text.chars().try_fold(0usize, |depth, c| match c {
+        '[' => Some(depth + 1),
+        ']' => depth.checked_sub(1),
+        _ => Some(depth),
+    }) == Some(0)
 }
 
 /// The two approval texts as sent to the daemon.
@@ -1824,8 +1977,7 @@ struct ApprovalTexts {
     command_cut: bool,
 }
 
-/// Lays out the command and summary behind the notice line. Nothing placed before other text may
-/// change how the daemon redacts it, or a folder, name or first command could swallow what follows.
+/// Lays out the command and summary behind the notice line.
 fn compose_texts(
     omissions: &mut Omissions,
     mut command: String,
@@ -1833,11 +1985,7 @@ fn compose_texts(
     redactor: &Redactor,
 ) -> ApprovalTexts {
     for (key, dir) in std::mem::take(&mut omissions.dirs) {
-        if dir
-            .chars()
-            .all(|c| is_plain(c) || matches!(c, '@' | '(' | ')' | '+'))
-            && redactor.redact_and_sanitize(&dir, true, usize::MAX) == dir
-        {
+        if is_shown_dir(&dir, redactor) {
             omissions.dirs.push((key, dir));
         } else {
             omissions.hide(key);
@@ -1853,7 +2001,7 @@ fn compose_texts(
         let separator = ["\n", "\n| "]
             .into_iter()
             .filter(|_| shown < MAX_SHOWN_CONFLICTS)
-            .find(|separator| joins_cleanly(redactor, &command, separator, &line));
+            .find(|separator| joins_cleanly(redactor, &[&command, &line], separator));
         if let Some(separator) = separator {
             command.push_str(separator);
             command.push_str(&line);
@@ -1868,9 +2016,13 @@ fn compose_texts(
 
     let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
     let mut line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
-    if !joins_cleanly(redactor, &body.notice, "\n", &body.kept)
-        || !joins_cleanly(redactor, &line.notice, " ", &line.kept)
-    {
+    let clean = |fitted: &Fitted, separator: &str| {
+        let parts: Vec<&str> = fitted.parts.iter().map(String::as_str).collect();
+        parts.is_empty()
+            || joins_cleanly(redactor, &parts, " ")
+                && joins_cleanly(redactor, &[&fitted.notice, &fitted.kept], separator)
+    };
+    if !clean(&body, "\n") || !clean(&line, " ") {
         // Name nothing taken from the request.
         let had_fields = !omissions.hidden.is_empty();
         omissions.hidden.clear();
