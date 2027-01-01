@@ -2434,7 +2434,11 @@ impl WorkspaceView {
         }
     }
 
-    fn send_agent_composer_input(&mut self, expected_target: PaneId) -> bool {
+    fn send_agent_composer_input(
+        &mut self,
+        expected_target: PaneId,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
             || self.has_modal_or_inline_focus()
         {
@@ -2467,6 +2471,11 @@ impl WorkspaceView {
         let mut bytes = Vec::with_capacity(cleaned.len().saturating_add(1));
         bytes.extend_from_slice(cleaned.as_bytes());
         bytes.push(b'\r');
+        if let Some(entry) = self.panes.get(&expected_target) {
+            entry
+                .canvas
+                .update(cx, |canvas, _| canvas.forget_pending_scrolls());
+        }
         if self.daemon.send_input_async(expected_target, bytes) {
             self.agent_composer_draft.clear();
             self.agent_composer_notice = None;
@@ -4963,9 +4972,6 @@ impl WorkspaceView {
         if let Some(canvas) = target_canvas {
             canvas.update(cx, |canvas, cx| {
                 canvas.set_pane_status(effective_status, cx);
-                if last_exit_code.is_some() {
-                    canvas.set_latest_command_exit_code(last_exit_code, cx);
-                }
             });
         }
         if let Some(cwd) = new_cwd.as_deref() {
@@ -6606,7 +6612,7 @@ impl WorkspaceView {
                         && !mods.shift
                     {
                         if let Some(expected_target) = self.agent_composer_target {
-                            if self.send_agent_composer_input(expected_target) {
+                            if self.send_agent_composer_input(expected_target, cx) {
                                 cx.notify();
                             }
                         } else {
@@ -8050,7 +8056,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |expected_target, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.send_agent_composer_input(expected_target) {
+                        if this.send_agent_composer_input(expected_target, cx) {
                             cx.notify();
                         }
                     });

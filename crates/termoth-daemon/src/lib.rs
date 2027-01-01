@@ -31,6 +31,7 @@ mod mthop_quota;
 mod mthop_resume;
 mod offload;
 mod pane_actor;
+mod pane_scroll;
 mod pane_start;
 mod peer_pane;
 mod scan_monitor;
@@ -58,7 +59,9 @@ use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
 use termoth_redact::RedactError;
 use termoth_store::StoreError;
 use termoth_timeline::TimelineError;
-use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, ScrollPosition, VtError};
+use termoth_vt::{
+    KeyModeState, PaneConfig, PromptExitCode, RenderFrameDelta, ScrollPosition, VtError,
+};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
@@ -471,46 +474,49 @@ impl fmt::Debug for DaemonEvent {
 
 /// Encodes a [`PaneSnapshotPayload`] into compact binary bytes for `DaemonMessage::PaneAttached`.
 pub fn encode_pane_snapshot(payload: &PaneSnapshotPayload) -> Result<Vec<u8>, DaemonError> {
-    append_scroll(postcard::to_allocvec(payload)?, payload.frame.scroll)
+    append_annotations(postcard::to_allocvec(payload)?, &payload.frame)
 }
 
 /// Decodes a [`PaneSnapshotPayload`] from `DaemonMessage::PaneAttached::snapshot`.
 pub fn decode_pane_snapshot(bytes: &[u8]) -> Result<PaneSnapshotPayload, DaemonError> {
     let (mut payload, rest): (PaneSnapshotPayload, _) = postcard::take_from_bytes(bytes)?;
-    payload.frame.scroll = trailing_scroll(rest)?;
+    read_annotations(rest, &mut payload.frame)?;
     Ok(payload)
 }
 
 /// Encodes a [`RenderFrameDelta`] into compact binary bytes for `RenderDeltaPayload::encoded_cells`.
 pub fn encode_render_delta(delta: &RenderFrameDelta) -> Result<Vec<u8>, DaemonError> {
-    append_scroll(postcard::to_allocvec(delta)?, delta.scroll)
+    append_annotations(postcard::to_allocvec(delta)?, delta)
 }
 
 /// Decodes a [`RenderFrameDelta`] from `RenderDeltaPayload::encoded_cells`.
 pub fn decode_render_delta(bytes: &[u8]) -> Result<RenderFrameDelta, DaemonError> {
     let (mut delta, rest): (RenderFrameDelta, _) = postcard::take_from_bytes(bytes)?;
-    delta.scroll = trailing_scroll(rest)?;
+    read_annotations(rest, &mut delta)?;
     Ok(delta)
 }
 
-// The scroll position goes after the encoded frame or snapshot: older decoders ignore trailing
-// bytes, and an older daemon sends none.
-fn append_scroll(
+// The scroll position and the exit codes go after the encoded frame or snapshot: older decoders
+// ignore trailing bytes, and an older daemon sends none.
+fn append_annotations(
     mut bytes: Vec<u8>,
-    scroll: Option<ScrollPosition>,
+    frame: &RenderFrameDelta,
 ) -> Result<Vec<u8>, DaemonError> {
-    if let Some(scroll) = scroll {
-        bytes.extend(postcard::to_allocvec(&scroll)?);
+    if let Some(scroll) = frame.scroll {
+        bytes.extend(postcard::to_allocvec(&(scroll, &frame.exit_codes))?);
     }
     Ok(bytes)
 }
 
-fn trailing_scroll(rest: &[u8]) -> Result<Option<ScrollPosition>, DaemonError> {
+fn read_annotations(rest: &[u8], frame: &mut RenderFrameDelta) -> Result<(), DaemonError> {
     if rest.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
-    let (scroll, _) = postcard::take_from_bytes(rest)?;
-    Ok(Some(scroll))
+    let ((scroll, exit_codes), _): ((ScrollPosition, Vec<PromptExitCode>), _) =
+        postcard::take_from_bytes(rest)?;
+    frame.scroll = Some(scroll);
+    frame.exit_codes = exit_codes;
+    Ok(())
 }
 
 /// Encodes a [`KeyModeState`] into compact binary bytes for `DaemonMessage::KeyModeChanged`.
@@ -657,6 +663,7 @@ mod tests {
             dirty_rows: Vec::new(),
             kitty: KittyDelta::default(),
             scroll: None,
+            exit_codes: Vec::new(),
         };
         // What an older daemon sends.
         let old = postcard::to_allocvec(&frame)?;
@@ -666,6 +673,7 @@ mod tests {
             offset_from_bottom: 3,
             total_rows: 100,
         });
+        frame.exit_codes.push(PromptExitCode { row: 2, code: 1 });
         let new = encode_render_delta(&frame)?;
         assert_eq!(decode_render_delta(&new)?, frame);
         // What an older client does with it.

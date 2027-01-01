@@ -1008,7 +1008,7 @@ async fn dispatch_client_message(
             let Some(handle) = state.get_pane(pane_id) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
-            match handle.scroll(to).await {
+            match handle.scroll(client_id, to) {
                 Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
             }

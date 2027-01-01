@@ -602,6 +602,8 @@ fn vt_scrolled_viewport_stays_on_its_rows() -> Result<(), Box<dyn Error>> {
     feed_lines(&mut pane, 200)?;
 
     pane.scroll_viewport(-50)?;
+    let frame = pane.render_delta()?;
+    assert_eq!(frame.scroll, Some(pane.scroll_position()?));
     let reading = top_row_text(&mut pane)?;
     assert_eq!(pane.scroll_position()?.offset_from_bottom, 50);
     feed_lines(&mut pane, 10)?;

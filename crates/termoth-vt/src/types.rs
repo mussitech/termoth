@@ -205,6 +205,13 @@ pub struct ScrollPosition {
     pub total_rows: u32,
 }
 
+/// The exit code of the command typed at a prompt, by the prompt's first viewport row.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptExitCode {
+    pub row: u16,
+    pub code: i32,
+}
+
 /// Incremental render frame delta produced by [`crate::VtEngine::render_delta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderFrameDelta {
@@ -221,6 +228,10 @@ pub struct RenderFrameDelta {
     /// clients and daemons share: `termoth-daemon` carries it after the frame's bytes.
     #[serde(skip)]
     pub scroll: Option<ScrollPosition>,
+    /// Every known exit code of a visible prompt, not only the changed ones. A prompt missing here
+    /// has no known result. Travels like `scroll`.
+    #[serde(skip)]
+    pub exit_codes: Vec<PromptExitCode>,
 }
 
 /// Owned snapshot of one logical screen row (scrollback or active area).

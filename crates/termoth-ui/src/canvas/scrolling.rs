@@ -87,6 +87,8 @@ impl TerminalCanvas {
 
     fn scroll_answered(&mut self, cx: &mut Context<Self>) {
         let Some(position) = self.history() else {
+            // No frame of this screen answers, and what was pending was for the other one.
+            self.scrolling.requests = ScrollRequests::default();
             return;
         };
         if let Some(next) = self
@@ -105,8 +107,13 @@ impl TerminalCanvas {
             .filter(|_| !self.viewport.alt_screen())
     }
 
-    pub(super) fn emit_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// For input sent to this pane from elsewhere, which returns it to the bottom too.
+    pub fn forget_pending_scrolls(&mut self) {
         self.scrolling.requests.forget_pending();
+    }
+
+    pub(super) fn emit_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.forget_pending_scrolls();
         cx.emit(TerminalCanvasEvent::Input(bytes));
     }
 
@@ -146,7 +153,7 @@ impl TerminalCanvas {
         // and must not release a request computed from a position that has not moved yet.
         let offset =
             |scroll: Option<ScrollPosition>| scroll.map(|scroll| scroll.offset_from_bottom);
-        if moved && offset(before) != offset(now) {
+        if self.history().is_none() || (moved && offset(before) != offset(now)) {
             self.scroll_answered(cx);
         }
     }

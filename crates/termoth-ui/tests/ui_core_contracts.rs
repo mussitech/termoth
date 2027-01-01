@@ -227,6 +227,42 @@ fn split_tree_layout_focus_and_promotion_invariants() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn exit_codes_stay_on_their_own_command_while_scrolled_back() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(40, 6, 10, 20))?;
+    let mut viewport = TerminalViewport::new(40, 6)?;
+    let run = |name: &str, lines: usize| {
+        let output = "out\r\n".repeat(lines);
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07{output}")
+    };
+    pane.feed(run("fails", 1).as_bytes())?;
+    pane.feed(b"\x1b]133;D;1\x07")?;
+    pane.feed(run("works", 10).as_bytes())?;
+
+    // "works" ends off screen, while "fails" is read at the top of the history.
+    pane.scroll_to_top()?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    pane.feed(b"\x1b]133;D;0\x07")?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    let codes = |viewport: &TerminalViewport| -> Vec<Option<i32>> {
+        let blocks = viewport.command_blocks().iter();
+        blocks.map(|block| block.exit_code).collect()
+    };
+    assert_eq!(codes(&viewport), [Some(1), Some(0)]);
+
+    // A command that is still running has no code, least of all the one before it.
+    pane.feed(run("runs", 0).as_bytes())?;
+    pane.scroll_to_bottom()?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    assert_eq!(codes(&viewport), [None]);
+
+    pane.resize(GridSizePx::new(30, 8, 10, 20))?;
+    pane.scroll_to_top()?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+    assert_eq!(codes(&viewport), [Some(1), Some(0)]);
+    Ok(())
+}
+
+#[test]
 fn ghostty_pane_to_viewport_delta_and_kitty_lru_eviction_contract() -> Result<(), Box<dyn Error>> {
     let mut pane = GhosttyPane::new(GridSizePx::new(40, 12, 10, 20))?;
     // 32-byte Kitty cache budget holds exactly two 2x2 RGBA8 images (16 bytes each).
@@ -276,7 +312,6 @@ fn ghostty_pane_to_viewport_delta_and_kitty_lru_eviction_contract() -> Result<()
         !viewport.command_blocks().is_empty(),
         "expected visible OSC 133 command block marker"
     );
-    viewport.set_latest_command_exit_code(Some(0));
 
     // Verify 0-RTT local KeyEncoder syncs Kitty disambiguate mode (`CSI > 1 u`).
     let mut ctrl_c = KeyEventInput::press(KeyCode::C, KeyMods::CTRL);
@@ -332,10 +367,10 @@ fn ghostty_pane_to_viewport_delta_and_kitty_lru_eviction_contract() -> Result<()
         "resized viewport must mirror new terminal output"
     );
 
-    // Resize clears stale exit codes from pre-resize command blocks.
+    // A resize keeps the exit code on its command.
     assert_eq!(
         viewport.command_blocks().last().and_then(|b| b.exit_code),
-        None
+        Some(0)
     );
 
     // Hidden-pane zero-GPU contract: evict_all_images() releases 100% of cached Kitty bytes
@@ -457,6 +492,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
             placements: vec![synthetic_placement(7)],
         },
         scroll: None,
+        exit_codes: Vec::new(),
     };
     viewport.apply_delta(&seed)?;
 
@@ -502,6 +538,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
             placements: vec![synthetic_placement(7)],
         },
         scroll: None,
+        exit_codes: Vec::new(),
     };
     viewport.apply_delta(&hostile_kitty)?;
     assert_eq!(viewport.cached_kitty_bytes(), 16);
@@ -524,6 +561,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
         dirty_rows: oversized_rows,
         kitty: KittyDelta::default(),
         scroll: None,
+        exit_codes: Vec::new(),
     })?;
     assert!(viewport.retained_text_bytes() <= MAX_VIEWPORT_TEXT_BYTES);
 
@@ -775,6 +813,7 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         ],
         kitty: KittyDelta::default(),
         scroll: None,
+        exit_codes: Vec::new(),
     })?;
     assert_eq!(
         link_at(&viewport, 0, 2).map(|link| link.target),
@@ -966,6 +1005,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         ],
         kitty: KittyDelta::default(),
         scroll: None,
+        exit_codes: Vec::new(),
     })?;
 
     // Reverse drag (head < anchor) normalizes cleanly and trims per-line trailing spaces.
@@ -1083,6 +1123,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         dirty_rows: dense_rows,
         kitty: KittyDelta::default(),
         scroll: None,
+        exit_codes: Vec::new(),
     })?;
     search.set_query("a", true);
     search.recompute(&dense);

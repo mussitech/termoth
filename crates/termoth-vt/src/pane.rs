@@ -558,6 +558,16 @@ impl GhosttyPane {
         let synchronized_output = self.query_mode(GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)?;
         let active_screen_alt = self.alt_screen_active()?;
         let scroll = self.scroll_position()?;
+        let exit_codes = if active_screen_alt {
+            Vec::new()
+        } else {
+            // SAFETY: the live terminal is the one whose callbacks recorded the marks.
+            unsafe {
+                self.effect_sink
+                    .prompt_marks()
+                    .visible_exit_codes(self.terminal.0, rows)
+            }
+        };
 
         // Explicitly consume dirty flags after all dirty rows and images have been copied out.
         // SAFETY: `self.render_state.0` is live.
@@ -597,6 +607,7 @@ impl GhosttyPane {
             dirty_rows,
             kitty,
             scroll: Some(scroll),
+            exit_codes,
         })
     }
 

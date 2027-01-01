@@ -12,9 +12,9 @@ use gpui::{
     IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Subscription,
-    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle, Window,
-    anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative, size,
-    transparent_black,
+    Task, TextAlign, TextRun, TouchPhase, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle,
+    Window, anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative,
+    size, transparent_black,
 };
 use smallvec::smallvec;
 use termoth_protocol::{PaneId, PaneStatus, ScrollTo, TerminalSize};
@@ -31,6 +31,7 @@ use self::scrolling::Scrolling;
 use crate::fonts::{mono_font, ui_font};
 use crate::held_selection::{HeldSelection, HistoryPoint, Screen};
 use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
+use crate::scroll::WheelRows;
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
     ViewportSearch, char_cell_width, encode_paste_bytes,
@@ -591,12 +592,6 @@ impl TerminalCanvas {
             self.pane_status = status;
             cx.notify();
         }
-    }
-
-    /// Attaches an OSC 133;D exit code to the latest visible command block rail.
-    pub fn set_latest_command_exit_code(&mut self, exit_code: Option<i32>, cx: &mut Context<Self>) {
-        self.viewport.set_latest_command_exit_code(exit_code);
-        cx.notify();
     }
 
     /// Sets the in-viewport search query and recomputes bounded match highlights.
@@ -1189,6 +1184,9 @@ impl TerminalCanvas {
             }
         };
 
+        if event.touch_phase == TouchPhase::Started {
+            self.scrolling.wheel = WheelRows::default();
+        }
         let lines = self.scrolling.wheel.add(rows);
         if lines != 0 {
             self.dismiss_link_hover(cx);
@@ -1644,18 +1642,7 @@ impl Element for TerminalGridElement {
 
                 // 3. Subtle 2px left-rail OSC 133 command block indicators (main screen only).
                 if !viewport.alt_screen() {
-                    paint_command_block_rails(
-                        viewport.command_blocks(),
-                        // Scrolled back, the last block on screen is not the running one.
-                        if viewport.scrolled_back() {
-                            PaneStatus::Idle
-                        } else {
-                            canvas.pane_status
-                        },
-                        metrics,
-                        theme,
-                        window,
-                    );
+                    paint_command_block_rails(viewport.command_blocks(), metrics, theme, window);
                 }
 
                 // 4. Coalesced cell backgrounds.
@@ -1973,29 +1960,19 @@ fn collect_kitty_layer(
 
 fn paint_command_block_rails(
     blocks: &[CommandBlockMarker],
-    pane_status: PaneStatus,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
 ) {
     let rail_w = theme.geometry.command_block_rail;
     let rail_x = metrics.canvas_bounds.origin.x + px(RAIL_LEFT_INSET);
-    let last_idx = blocks.len().saturating_sub(1);
 
-    for (idx, block) in blocks.iter().enumerate() {
+    for block in blocks {
+        // Without a known result, as while it runs, a command has no colour of its own.
         let color = match block.exit_code {
-            Some(code) if code != 0 => theme.colors.erro,
-            Some(_) => theme.colors.asa,
-            None => {
-                let is_active = block.has_input
-                    || block.has_output
-                    || (idx == last_idx && pane_status == PaneStatus::Working);
-                if is_active {
-                    theme.colors.asa
-                } else {
-                    theme.colors.linha
-                }
-            }
+            Some(0) => theme.colors.asa,
+            Some(_) => theme.colors.erro,
+            None => theme.colors.linha,
         };
 
         let span_rows = block

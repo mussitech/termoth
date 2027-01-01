@@ -29,6 +29,10 @@ pub(crate) struct WheelRows {
 impl WheelRows {
     /// Takes a movement in rows and returns the whole rows reached, with its sign.
     pub(crate) fn add(&mut self, rows: f32) -> i32 {
+        // Turning back starts from nothing, not from what was left of the other direction.
+        if self.remainder * rows < 0.0 {
+            self.remainder = 0.0;
+        }
         let next = self.remainder + rows;
         if !next.is_finite() {
             self.remainder = 0.0;

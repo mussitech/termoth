@@ -5,11 +5,15 @@
 
 use std::collections::BTreeMap;
 
+use termoth_vt::CellRun;
+
 use crate::selection::{GridPoint, SelectionMode, TerminalSelection};
 use crate::viewport::ViewportRow;
 
 /// Most rows one selection holds.
 const MAX_HELD_ROWS: i64 = 10_000;
+/// Most memory their text and styles take.
+const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 /// Rows tried as the landmark when the history moved under a selection.
 const MAX_LANDMARKS: usize = 64;
 
@@ -73,7 +77,7 @@ impl HeldSelection {
     }
 
     /// Moves the ends. Refused, and nothing changes, when a row between them is neither on screen
-    /// nor already held: its text is unknown.
+    /// nor already held, as its text is unknown, or when the selection would be too large.
     pub(crate) fn set(
         &mut self,
         anchor: HistoryPoint,
@@ -81,9 +85,18 @@ impl HeldSelection {
         screen: Screen<'_>,
     ) -> bool {
         let (top, bottom) = (anchor.row.min(head.row), anchor.row.max(head.row));
-        if bottom - top >= MAX_HELD_ROWS
-            || !(top..=bottom).all(|row| screen.get(row).is_some() || self.rows.contains_key(&row))
-        {
+        if bottom - top >= MAX_HELD_ROWS {
+            return false;
+        }
+        let bytes = (top..=bottom).try_fold(0_usize, |sum, row| {
+            let held = screen.get(row).or_else(|| self.rows.get(&row))?;
+            let runs = held.runs.len().saturating_mul(size_of::<CellRun>());
+            Some(
+                sum.saturating_add(held.retained_bytes())
+                    .saturating_add(runs),
+            )
+        });
+        if bytes.is_none_or(|bytes| bytes > MAX_HELD_BYTES) {
             return false;
         }
         self.rows.retain(|row, _| (top..=bottom).contains(row));

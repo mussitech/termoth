@@ -351,7 +351,10 @@ impl DaemonClient {
             DaemonMessage::Pong {
                 proto_major,
                 proto_minor,
-            } => Ok((proto_major, proto_minor)),
+            } => {
+                self.daemon_minor.get_or_init(|| proto_minor);
+                Ok((proto_major, proto_minor))
+            }
             other => Err(unexpected_reply("Pong", &other)),
         }
     }
@@ -488,8 +491,9 @@ impl DaemonClient {
         let proto_minor = match self.daemon_minor.get() {
             Some(minor) => *minor,
             None => {
+                // Known already to a client that asked who the daemon is when it connected.
                 let (_, minor) = self.ping().await?;
-                *self.daemon_minor.get_or_init(|| minor)
+                minor
             }
         };
         if proto_minor < SCROLL_MIN_MINOR {
