@@ -29,6 +29,7 @@ pub mod control_plane_state;
 pub mod exact_view;
 pub mod git_bridge;
 pub mod monitor_bridge;
+pub mod new_terminals;
 pub mod runtime;
 pub mod session_memory;
 pub mod state_persist;

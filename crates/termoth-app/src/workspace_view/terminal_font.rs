@@ -7,10 +7,11 @@ use gpui::{
     App, Context, Entity, Global, Modifiers, ScrollHandle, SharedString, Subscription, Task,
     WeakEntity, point, px,
 };
-use termoth_ui::TerminalCanvas;
+use termoth_ui::{TerminalCanvas, TermothTheme};
 
 use super::WorkspaceView;
-use crate::chrome::terminal_font_rows::{FontCommand, FontControl, TerminalFontModel};
+use crate::chrome::scroll_hint::FADE_DEPTH_PX;
+use crate::chrome::terminal_font_rows::{FontCommand, TerminalControl, TerminalFontModel};
 use crate::control_plane_state::SettingsSection;
 use crate::terminal_font::{
     DEFAULT_TERMINAL_TEXT_SIZE, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE, SavedTerminalFont,
@@ -62,7 +63,7 @@ pub(super) struct TerminalFont {
     highlight: Option<SharedString>,
     _apply: Option<Task<()>>,
     _found: Option<Subscription>,
-    focus: Option<FontControl>,
+    pub(super) focus: Option<TerminalControl>,
     scroll: ScrollHandle,
 }
 
@@ -127,6 +128,7 @@ impl WorkspaceView {
         }
         start_font_search(cx);
         self.terminal_font.reveal_selected(cx);
+        self.open_new_terminal_rows(cx);
     }
 
     fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {
@@ -143,6 +145,22 @@ impl WorkspaceView {
             cx.background_executor().timer(APPLY_AFTER).await;
             let _ = this.update(cx, Self::apply_highlighted_font);
         }));
+    }
+
+    /// Records the font the arrows are on before the keys have rested, for a window about to go:
+    /// nothing is drawn with it.
+    pub(super) fn record_highlighted_font(&mut self) {
+        let Some(family) = self.terminal_font.highlight.take() else {
+            return;
+        };
+        if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
+            return;
+        }
+        let unsaved = self.layout_pending();
+        self.terminal_font
+            .saved
+            .choose(|choice| choice.font_family = Some(family.into()), unsaved);
+        self.schedule_ui_state_save();
     }
 
     /// Resolves the saved choice again and hands it to every terminal. The runtime debounces the
@@ -196,6 +214,34 @@ impl WorkspaceView {
         self.schedule_ui_state_save();
     }
 
+    /// Brings the rows of `control` into view: the font ones are the first of the tab, the
+    /// others end the same section. The `Shell` row may be taller than what is left, so its
+    /// title stays clear of the top fade.
+    fn reveal_terminal_control(&self, control: TerminalControl, cx: &App) {
+        let hidden = match control {
+            TerminalControl::Size | TerminalControl::Family => px(0.0),
+            TerminalControl::Shell | TerminalControl::Folder => {
+                let padding = cx.global::<TermothTheme>().geometry.spacing_md;
+                self.settings_scroll
+                    .bounds_for_item(0)
+                    .map_or(px(0.0), |section| {
+                        let below = section.size.height + padding * 2.0
+                            - self.settings_scroll.bounds().size.height;
+                        let mut hidden = below.max(px(0.0));
+                        let row = self.new_terminals.row.bounds();
+                        if control == TerminalControl::Shell && row.size.height > px(0.0) {
+                            let top = row.top()
+                                - self.settings_scroll.bounds().top()
+                                - self.settings_scroll.offset().y;
+                            hidden = hidden.min((top - px(FADE_DEPTH_PX)).max(px(0.0)));
+                        }
+                        hidden
+                    })
+            }
+        };
+        self.settings_scroll.set_offset(point(px(0.0), -hidden));
+    }
+
     /// `Tab`, arrows, `Home` and `End` on the `TERMINAL` rows of Settings. `false` leaves the key
     /// to the sheet.
     pub(super) fn handle_terminal_font_key(
@@ -212,26 +258,28 @@ impl WorkspaceView {
             return false;
         }
         if key == "tab" {
+            use TerminalControl::{Family, Folder, Shell, Size};
             let next = match (self.terminal_font.focus, mods.shift) {
-                (None, false) | (Some(FontControl::Family), _) => FontControl::Size,
-                (None, true) | (Some(FontControl::Size), _) => FontControl::Family,
+                (None | Some(Folder), false) | (Some(Family), true) => Size,
+                (Some(Size), false) | (Some(Shell), true) => Family,
+                (Some(Family), false) | (Some(Folder), true) => Shell,
+                (Some(Shell), false) | (None | Some(Size), true) => Folder,
             };
             self.terminal_font.focus = Some(next);
-            // The rows are the first of the tab.
-            self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.reveal_terminal_control(next, cx);
             return true;
         }
         match (self.terminal_font.focus, key) {
-            (Some(FontControl::Size), "left" | "down" | "-") => {
+            (Some(TerminalControl::Size), "left" | "down" | "-") => {
                 self.run_font_command(FontCommand::Smaller, cx);
             }
-            (Some(FontControl::Size), "right" | "up" | "+" | "=") => {
+            (Some(TerminalControl::Size), "right" | "up" | "+" | "=") => {
                 self.run_font_command(FontCommand::Bigger, cx);
             }
-            (Some(FontControl::Size), "0") => {
+            (Some(TerminalControl::Size), "0") => {
                 self.run_font_command(FontCommand::DefaultSize, cx);
             }
-            (Some(FontControl::Family), "up" | "down" | "home" | "end") => {
+            (Some(TerminalControl::Family), "up" | "down" | "home" | "end") => {
                 let Some(families) = found_fonts(cx) else {
                     return true;
                 };
@@ -248,7 +296,13 @@ impl WorkspaceView {
                     self.terminal_font.scroll.scroll_to_item(next);
                 }
             }
-            (Some(FontControl::Family), "enter") if self.terminal_font.highlight.is_some() => {
+            (Some(TerminalControl::Shell), "up" | "down" | "home" | "end") => {
+                self.step_shell(key, cx);
+            }
+            (Some(TerminalControl::Folder), "left" | "right" | "up" | "down" | "home" | "end") => {
+                self.step_start_folder(key, cx);
+            }
+            (Some(TerminalControl::Family), "enter") if self.terminal_font.highlight.is_some() => {
                 self.apply_highlighted_font(cx);
             }
             _ => return false,

@@ -14,6 +14,7 @@ pub mod find_bar;
 pub mod footer;
 pub mod hook_inspector;
 pub mod monitor_modal;
+pub mod new_terminal_rows;
 pub mod palette;
 pub mod panel_resize;
 pub mod peer_actions;

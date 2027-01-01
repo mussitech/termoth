@@ -12,10 +12,11 @@ use termoth_ui::{TermothTheme, mono_font, ui_font};
 use crate::chrome::about::render_about_tab;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
+use crate::chrome::new_terminal_rows::{NewTerminalsModel, new_terminal_rows};
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::scroll_hint::scroll_fade;
 use crate::chrome::segmented::{segment, segmented_track};
-use crate::chrome::terminal_font_rows::{FontCommand, TerminalFontModel, terminal_font_section};
+use crate::chrome::terminal_font_rows::{FontCommand, TerminalFontModel, terminal_font_rows};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
@@ -23,6 +24,7 @@ use crate::chrome::{
     overlay_hairline, text_tooltip, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
+use crate::new_terminals::NewTerminalCommand;
 use crate::runtime::DaemonBuild;
 
 /// Canonical OSS command snippet displayed and copied inside `Settings -> Hooks`.
@@ -71,6 +73,7 @@ pub struct SettingsSheetModel {
     pub daemon_build: DaemonBuild,
     pub details_copied: bool,
     pub terminal_font: TerminalFontModel,
+    pub new_terminals: NewTerminalsModel,
     pub reduced_motion: bool,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
@@ -97,6 +100,7 @@ pub struct SettingsSheetActions {
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_toggle_reduced_motion: UiAction,
     pub on_font_command: UiCallback<FontCommand>,
+    pub on_new_terminal_command: UiCallback<NewTerminalCommand>,
     pub on_select_forget_age: UiCallback<ForgetAge>,
     pub on_open_asks_hub: UiAction,
     pub on_toggle_surface_mode: UiAction,
@@ -827,10 +831,17 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(theme.geometry.spacing_md)
-        .child(terminal_font_section(
+        .child(settings_section(
             theme,
-            &model.terminal_font,
-            &actions.on_font_command,
+            "TERMINAL",
+            terminal_font_rows(theme, &model.terminal_font, &actions.on_font_command)
+                .into_iter()
+                .chain(new_terminal_rows(
+                    theme,
+                    &model.new_terminals,
+                    &actions.on_new_terminal_command,
+                ))
+                .collect(),
         ))
         .child(settings)
         .child(status)

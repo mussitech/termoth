@@ -6376,6 +6376,7 @@ dependencies = [
  "termoth-git",
  "termoth-monitor",
  "termoth-protocol",
+ "termoth-pty",
  "termoth-redact",
  "termoth-theme",
  "termoth-ui",

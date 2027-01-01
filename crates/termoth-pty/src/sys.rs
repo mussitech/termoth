@@ -59,6 +59,38 @@ fn started_at_us(info: &libc::proc_bsdinfo) -> u64 {
         .saturating_add(info.pbi_start_tvusec)
 }
 
+/// The folder a process is in now, `None` when the OS will not tell (or on an OS without
+/// support). Never reads arguments or environment. It may stall on a network folder.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: `PROC_PIDVNODEPATHINFO` writes a `proc_vnodepathinfo`.
+    let info: libc::proc_vnodepathinfo = unsafe { pid_info(pid, libc::PROC_PIDVNODEPATHINFO) }?;
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte.to_ne_bytes()[0])
+        .collect();
+    (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
+}
+
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[must_use]
+pub fn process_cwd(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// What a resource monitor reads of one process on macOS: never its arguments or environment.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
