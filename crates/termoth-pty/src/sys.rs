@@ -4,6 +4,55 @@
 //! All `unsafe` interactions in `termoth-pty` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
 
+/// Whether a process with this id exists, without reading anything about it.
+///
+/// A process of another user counts as existing, and so does one the OS refuses to tell about:
+/// only a definite "no such process" (or an exited process on Windows) returns `false`.
+#[cfg(unix)]
+#[must_use]
+pub fn process_exists(pid: u32) -> bool {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // SAFETY: signal 0 delivers nothing and `pid > 0` names a single process, never a group.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Whether a process with this id exists, without reading anything about it.
+///
+/// A process of another user counts as existing, and so does one the OS refuses to tell about:
+/// only a definite "no such process" or an exited process returns `false`.
+#[cfg(windows)]
+#[must_use]
+pub fn process_exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` takes plain values and returns null on failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: `GetLastError` has no preconditions and follows the failed call directly.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    let mut code = 0_u32;
+    // SAFETY: `handle` was just opened with query access and `code` is a valid output pointer.
+    let read = unsafe { GetExitCodeProcess(handle, &mut code) };
+    // SAFETY: `handle` is owned here and closed exactly once.
+    let _ = unsafe { CloseHandle(handle) };
+    // An exited process stays openable while anyone holds a handle to it.
+    read == 0 || i32::try_from(code).is_ok_and(|code| code == STILL_ACTIVE)
+}
+
 #[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: `geteuid(2)` takes no arguments, has no preconditions, and is always safe to call.

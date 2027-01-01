@@ -13,7 +13,9 @@ notify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 termoth-protocol = { path = "../termoth-protocol" }
+termoth-pty = { path = "../termoth-pty" }
 termoth-redact = { path = "../termoth-redact" }
 thiserror.workspace = true
 toml.workspace = true

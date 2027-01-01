@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -560,6 +560,8 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
 
     let live_pid = i64::from(std::process::id());
+    // A row older than the boot reads as a closed session.
+    let used_at = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     {
         let conn = Connection::open(&mthop_db_path)?;
         conn.execute_batch(MTHOP_V5_DDL)?;
@@ -573,7 +575,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
                 live_pid,
                 Some(live_pid),
                 Some("claude"),
-                1_767_158_400_000_i64,
+                used_at,
             ],
         )?;
         conn.execute(
@@ -585,7 +587,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
                 "/workspace/b",
                 live_pid,
                 Some(format!("codex-{csi_split_aws}")),
-                1_767_158_450_000_i64,
+                used_at,
             ],
         )?;
         conn.execute(
