@@ -1,5 +1,6 @@
 use std::error::Error;
 
+use gpui::http_client::Url;
 use termoth_protocol::PaneId;
 use termoth_ui::{
     ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, LinkTarget,
@@ -9,7 +10,7 @@ use termoth_ui::{
     MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
     SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
     TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge,
-    encode_paste_bytes, link_at, link_display_text, sanitize_hyperlink_uri, shape_mono_run,
+    encode_paste_bytes, link_at, link_card, sanitize_hyperlink_uri, shape_mono_run,
     smart_session_title,
 };
 use termoth_vt::{
@@ -620,14 +621,26 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         format!("https://good.com@evil.com:{}443/", "0".repeat(260)),
         format!("https://1.2.3.0x{}4/", "0".repeat(100)),
         format!("https://{long_host}/"),
-        format!("https://{}evil.com/", "\u{ad}\u{34f}".repeat(20)),
+        // Invisible characters the parser drops, in a host short enough for DNS.
+        format!("https://{}evil.com/", "\u{ad}\u{34f}".repeat(2)),
         format!("https://[{}1]/", "0000:".repeat(40)),
         "mailto:a@evil.com,boss%40evil.com".to_owned(),
         "mailto:a,boss%40evil.com,@good.com".to_owned(),
         "mailto:a;b@good.com".to_owned(),
         "mailto:a%2Cb@good.com".to_owned(),
         "mailto:a%3bb@good.com".to_owned(),
-        format!("mailto:{}@good.com", "a".repeat(65)),
+        "mailto:boss%40evil.com@good.com".to_owned(),
+        // More than the card can name whole.
+        format!("mailto:{}@good.com", "a".repeat(500)),
+        // Headers that add recipients, however short, and line breaks that start a header.
+        "mailto:a@good.com?to=c@d.test".to_owned(),
+        "mailto:a@good.com?%20CC%20=c@d.test".to_owned(),
+        "mailto:a@good.com?subject=x%0d%0abcc:c@d.test".to_owned(),
+        "mailto:a%0A@good.com".to_owned(),
+        // Hosts that are read otherwise than written.
+        "https://0x7f000001/".to_owned(),
+        "https://1.2.3.4./".to_owned(),
+        "https://\u{ff47}ood.com/".to_owned(),
         format!("mailto:a@good.com?body={}&%62cc=c@d.test", "x".repeat(300)),
     ];
     for uri in &hidden {
@@ -639,16 +652,86 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
     for (uri, whole) in [
         (
             format!("https://{}@{host}:65535/{label}", "good.com".repeat(40)),
-            format!("@{host}:65535"),
+            format!("Opens {host}:65535"),
         ),
         (
             format!("mailto:{label}@{host}?body={}", "x".repeat(300)),
-            format!("mailto:{label}@{host}?"),
+            format!("Writes to {label}@{host}"),
         ),
     ] {
         assert_eq!(sanitize_hyperlink_uri(&uri).as_ref(), Some(&uri));
-        assert!(link_display_text(&uri).address.contains(&whole));
+        assert_eq!(link_card(&LinkTarget::Open(uri)).opens.concat(), whole);
     }
+
+    // The rule itself: the first line of the card names what the address parser opens.
+    let thai = "\u{e01}".repeat(30);
+    let thai_ascii = Url::parse(&format!("https://{thai}.com/"))?;
+    let thai_ascii = thai_ascii.host_str().ok_or("no host")?;
+    for (uri, opens) in [
+        (
+            "https://good.com@evil.com/".to_owned(),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            format!("https://good.com{}@evil.com/", "\u{1242b}".repeat(165)),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            format!(
+                "https://good.com{}@evil.com/",
+                "\u{2800}\u{ad}\u{34f}".repeat(30)
+            ),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            "https://good.com:000443@evil.com:00443/".to_owned(),
+            "Opens evil.com".to_owned(),
+        ),
+        (
+            "http://good.com@evil.com:08443/x".to_owned(),
+            "Opens evil.com:8443".to_owned(),
+        ),
+        (
+            "https://[2001:DB8::1]:8080/".to_owned(),
+            "Opens [2001:db8::1]:8080".to_owned(),
+        ),
+        (
+            "https://Evil.com./".to_owned(),
+            "Opens evil.com.".to_owned(),
+        ),
+        (
+            "https://xn--e1afmkfd.xn--p1ai/".to_owned(),
+            "Opens xn--e1afmkfd.xn--p1ai".to_owned(),
+        ),
+        (
+            "https://\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.\u{440}\u{444}/".to_owned(),
+            "Opens xn--e1afmkfd.xn--p1ai".to_owned(),
+        ),
+        // DNS counts the ASCII form: this label is 90 bytes as written.
+        (
+            format!("https://{thai}.com/"),
+            format!("Opens {thai_ascii}"),
+        ),
+    ] {
+        assert_eq!(sanitize_hyperlink_uri(&uri).as_ref(), Some(&uri), "{uri:?}");
+        let parsed = Url::parse(&uri)?;
+        let host = parsed.host_str().ok_or("no host")?;
+        let port = parsed
+            .port()
+            .map_or_else(String::new, |port| format!(":{port}"));
+        assert_eq!(format!("Opens {host}{port}"), opens);
+        let card = link_card(&LinkTarget::Open(uri));
+        assert_eq!(card.opens.concat(), opens);
+        assert!(card.address.len() <= 6);
+    }
+    let mail = "mailto:a@example.com?subject=hi&body=1%0A2";
+    assert_eq!(sanitize_hyperlink_uri(mail).as_deref(), Some(mail));
+    let card = link_card(&LinkTarget::Open(mail.to_owned()));
+    assert_eq!(card.opens.concat(), "Writes to a@example.com");
+    assert_eq!(card.sets.as_deref(), Some("Also sets: subject, body"));
+    // A refused address never says that it opens.
+    let refused = link_card(&LinkTarget::Refused("https://good.com\\@evil.com/".into()));
+    assert!(refused.opens.is_empty());
 
     // Enforce URI length cap.
     let oversized = format!(
@@ -751,18 +834,18 @@ fn printed_link_bounds_and_refusal_contract() -> Result<(), Box<dyn Error>> {
         assert!(!link.contains(0, col + 16));
     }
 
-    // The card says what opens: blank look-alikes are written out, and a mail domain is never
-    // in the part cut, whose headers are named.
+    // The address under what opens: blank look-alikes are written out, and a long one is cut.
+    let card = |uri: String| link_card(&LinkTarget::Open(uri));
     assert_eq!(
-        link_display_text("https://good.test\u{2800}@evil.test/").address,
+        card("https://good.test\u{2800}@evil.test/".to_owned())
+            .address
+            .concat(),
         "https://good.test‹U+2800›@evil.test/"
     );
-    let mail = link_display_text(&format!(
-        "mailto:a/b@evil.test?body={}&%62cc=c@d.test",
-        "x".repeat(300)
-    ));
-    assert!(mail.address.starts_with("mailto:a/b@evil.test?"));
-    assert_eq!(mail.headers.as_deref(), Some("Also sets: bcc, body"));
+    let mail = card(format!("mailto:a/b@evil.test?body={}", "x".repeat(300)));
+    assert!(mail.address.concat().starts_with("mailto:a/b@evil.test?"));
+    assert!(mail.address.concat().ends_with('…'));
+    assert_eq!(mail.sets.as_deref(), Some("Also sets: body"));
 
     Ok(())
 }

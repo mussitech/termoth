@@ -12,6 +12,7 @@ publish = false
 gpui.workspace = true
 gpui_platform.workspace = true
 harfrust.workspace = true
+idna.workspace = true
 image.workspace = true
 serde.workspace = true
 smallvec.workspace = true

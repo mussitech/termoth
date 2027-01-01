@@ -6532,6 +6532,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "harfrust 0.16.2",
+ "idna",
  "image",
  "serde",
  "smallvec",

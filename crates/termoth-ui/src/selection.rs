@@ -262,10 +262,9 @@ impl TerminalSelection {
 ///
 /// Enforces a strict scheme allowlist (`http://`, `https://`, `mailto:` only),
 /// rejects C0/C1 control characters, backslashes, Unicode whitespace, zero-width
-/// and Bidi override/isolate characters, validates HTTP(S) authorities (including
-/// bracketed IPv6 hosts) and `mailto:` targets, and enforces [`MAX_HYPERLINK_URI_BYTES`]. Refuses
-/// what the card of a link could not show whole: a host or mail recipient past its limits, or
-/// more than one recipient.
+/// and Bidi override/isolate characters, and enforces [`MAX_HYPERLINK_URI_BYTES`] and the DNS
+/// limits. Refuses a host that reads otherwise than it is written, what the card of a link
+/// could not name whole, and a `mailto:` address with more than one recipient.
 #[must_use]
 pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_HYPERLINK_URI_BYTES {
@@ -286,24 +285,16 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
         ("mailto:", strip_ascii_prefix(raw, "mailto:")?)
     };
 
-    match scheme {
-        "http://" | "https://" => {
-            if !has_valid_http_authority(rest) {
-                return None;
-            }
-        }
-        "mailto:" => {
-            if !has_valid_mailto_target(rest) {
-                return None;
-            }
-        }
-        _ => return None,
+    if scheme == "mailto:" && !has_one_mail_recipient(rest) {
+        return None;
     }
 
     let mut normalized = String::with_capacity(scheme.len().saturating_add(rest.len()));
     normalized.push_str(scheme);
     normalized.push_str(rest);
-    crate::links::shows_whole(&normalized).then_some(normalized)
+    crate::links::destination(&normalized)
+        .is_some_and(|to| fits_dns(&to.host))
+        .then_some(normalized)
 }
 
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
@@ -752,7 +743,7 @@ fn is_forbidden_uri_char(ch: char) -> bool {
         )
 }
 
-/// DNS limits. A longer name reaches no one and only pushes the real one out of sight.
+/// DNS limits, on the ASCII form of a host. A longer name reaches no one.
 const MAX_HOST_BYTES: usize = 253;
 const MAX_HOST_LABEL_BYTES: usize = 63;
 
@@ -763,71 +754,71 @@ fn fits_dns(host: &str) -> bool {
             .all(|label| label.len() <= MAX_HOST_LABEL_BYTES)
 }
 
-fn has_valid_http_authority(rest: &str) -> bool {
-    if rest.is_empty() {
-        return false;
+/// A mail program reads `%62cc` as `bcc`, so the parts of an address are read decoded.
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escaped =
+            after
+                .split_at_checked(2)
+                .filter(|_| byte == b'%')
+                .and_then(|(hex, after)| {
+                    let hex = core::str::from_utf8(hex).ok()?;
+                    Some((u8::from_str_radix(hex, 16).ok()?, after))
+                });
+        let (byte, after) = escaped.unwrap_or((byte, after));
+        bytes.push(byte);
+        rest = after;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return false;
-    }
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if host_port.is_empty() || host_port.contains('%') {
-        return false;
-    }
-
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
-            return false;
-        };
-        if ipv6_host.parse::<core::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        return validate_optional_port(suffix);
-    }
-
-    if host_port.contains('[') || host_port.contains(']') {
-        return false;
-    }
-
-    let (host, port_suffix) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if !fits_dns(host) || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
-        return false;
-    }
-    port_suffix.is_none_or(is_valid_port)
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn validate_optional_port(suffix: &str) -> bool {
-    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(is_valid_port)
+/// The headers after the `?` of a mail address, decoded.
+pub(crate) fn mail_fields(query: &str) -> impl Iterator<Item = (String, String)> {
+    query.split('&').map(|field| {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        (percent_decoded(name), percent_decoded(value))
+    })
 }
 
-fn is_valid_port(port: &str) -> bool {
-    (1..=5).contains(&port.len())
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok()
+/// A header name as a lenient mail program could read it.
+pub(crate) fn mail_name(name: &str) -> String {
+    name.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '+')
+        .to_lowercase()
 }
 
-fn has_valid_mailto_target(rest: &str) -> bool {
-    if rest.contains(['\\', '#']) {
+fn breaks_line(text: &str) -> bool {
+    text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+}
+
+/// One recipient: no list, nothing a mail program would decode into one, no header that adds
+/// one, and no line break outside the body, which could start another header.
+fn has_one_mail_recipient(rest: &str) -> bool {
+    if rest.contains('#') {
         return false;
     }
-    let address = rest.split('?').next().unwrap_or("");
-    // One recipient: no list, and nothing a mail program would decode into one.
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
     let decoded_later = address.to_ascii_lowercase();
     if address.contains([',', ';'])
         || ["%40", "%2c", "%3b"]
             .iter()
             .any(|code| decoded_later.contains(code))
+        || breaks_line(&percent_decoded(address))
     {
         return false;
     }
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
-    !local.is_empty() && !domain.is_empty() && !domain.contains(['@', '%']) && fits_dns(domain)
+    !local.is_empty()
+        && !domain.contains(['@', '%'])
+        && mail_fields(query).all(|(name, value)| {
+            let field = mail_name(&name);
+            !matches!(field.as_str(), "to" | "cc" | "bcc")
+                && !breaks_line(&name)
+                && (field == "body" || !breaks_line(&value))
+        })
 }
 
 fn strip_bracketed_paste_escapes(input: &str) -> String {

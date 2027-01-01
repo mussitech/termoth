@@ -26,7 +26,7 @@ use termoth_vt::{
 };
 
 use crate::fonts::{mono_font, ui_font};
-use crate::links::{LinkTarget, LinkText, ViewportLink, link_at, link_display_text};
+use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
     ViewportSearch, char_cell_width, encode_paste_bytes,
@@ -58,13 +58,10 @@ const RAIL_LEFT_INSET: f32 = 8.0;
 
 /// How long the pointer rests on a link before its tooltip shows.
 const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
-const LINK_TOOLTIP_MAX_WIDTH: f32 = 320.0;
-const LINK_TOOLTIP_REFUSED_WIDTH: f32 = 260.0;
-const LINK_TOOLTIP_MIN_WIDTH: f32 = 160.0;
 /// How long a card brought by new output must be on screen before a press opens its link.
 const LINK_CARD_SETTLE: Duration = Duration::from_millis(300);
 /// Room over a link that fits the tallest tooltip.
-const LINK_TOOLTIP_ROOM: f32 = 200.0;
+const LINK_TOOLTIP_ROOM: f32 = 400.0;
 
 #[cfg(target_os = "macos")]
 const OPEN_LINK_HINT: &str = "⌘ click to open";
@@ -363,15 +360,19 @@ impl TerminalCanvas {
 
     /// Follows the pointer onto or off a link. Returns `true` when what is shown changed.
     fn hover_link(&mut self, at: Option<GridPoint>, cx: &mut Context<Self>) -> bool {
+        let found = at.and_then(|at| Some((at, link_at(&self.viewport, at.row, at.col)?)));
         if let Some(at) = at
             && self.pointer_row != Some(at.row)
         {
+            // Another row of the same wrapped link is still the place output rewrote.
+            self.rewritten_under_pointer &= found.as_ref().is_some_and(|(_, link)| {
+                link.spans
+                    .iter()
+                    .any(|span| Some(span.row) == self.pointer_row)
+            });
             self.pointer_row = Some(at.row);
-            self.rewritten_under_pointer = false;
         }
-        let Some((at, link)) =
-            at.and_then(|at| Some((at, link_at(&self.viewport, at.row, at.col)?)))
-        else {
+        let Some((at, link)) = found else {
             return self.link_hover.take().is_some();
         };
         if self
@@ -421,60 +422,71 @@ impl TerminalCanvas {
             (Anchor::TopLeft, bottom + 4.0)
         };
 
-        let (uri, hint, min_width) = match &hover.link.target {
-            LinkTarget::Open(uri) => (uri, OPEN_LINK_HINT, LINK_TOOLTIP_MIN_WIDTH),
-            LinkTarget::Refused(uri) => (uri, REFUSED_LINK_HINT, LINK_TOOLTIP_REFUSED_WIDTH),
+        let hint = match hover.link.target {
+            LinkTarget::Open(_) => OPEN_LINK_HINT,
+            LinkTarget::Refused(_) => REFUSED_LINK_HINT,
         };
-        let LinkText {
-            address,
-            headers,
-            host,
-        } = link_display_text(uri);
-        let mono = theme.source.typography.mono_metric;
+        let text = link_card(&hover.link.target);
+        let typography = &theme.source.typography;
+        let (mono, body, caption) = (
+            typography.mono_metric,
+            typography.ui_body,
+            typography.caption,
+        );
         let (mono_size, mono_line) = TermothTheme::type_style_metrics(mono);
-        let caption = theme.source.typography.caption;
-        let (size, line_height) = TermothTheme::type_style_metrics(caption);
-        // A set width, so that a narrow pane never squeezes the address into a column.
-        let width = if headers.is_some() || host.is_some() {
-            LINK_TOOLTIP_MAX_WIDTH
-        } else {
-            (address.chars().count() as f32 * mono_size.as_f32() * 0.6 + 20.0)
-                .clamp(min_width, LINK_TOOLTIP_MAX_WIDTH)
-        };
-        let line = |text: SharedString, color: Hsla| {
+        let (open_size, open_line) = TermothTheme::type_style_metrics(body);
+        let (hint_size, hint_line) = TermothTheme::type_style_metrics(caption);
+        // One line of text at a set height: a tall or wide glyph is clipped, never pushes.
+        let line = |text: String, height: Pixels| {
             div()
-                .font(ui_font(
-                    TermothTheme::resolve_font_weight(caption.weight),
-                    caption.tabular_nums,
-                ))
+                .h(height)
+                .line_height(height)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(SharedString::from(text))
+        };
+        let mono_block = |lines: Vec<String>, size: Pixels, height: Pixels, color: Hsla| {
+            div()
+                .font(mono_font(TermothTheme::resolve_font_weight(mono.weight)))
                 .text_size(size)
-                .line_height(line_height)
                 .text_color(color)
-                .child(text)
+                .children(lines.into_iter().map(|text| line(text, height)))
         };
         let card = div()
-            .w(px(width))
+            .w(px(CARD_WIDTH))
             .px(px(8.0))
             .py(px(5.0))
             .rounded(px(6.0))
             .bg(theme.colors.grafite)
             .border_1()
             .border_color(theme.colors.papel.alpha(0.10))
+            .child(mono_block(
+                text.opens,
+                open_size,
+                open_line,
+                theme.colors.papel,
+            ))
+            .child(mono_block(
+                text.written.into_iter().chain(text.sets).collect(),
+                mono_size,
+                mono_line,
+                theme.colors.texto,
+            ))
+            .child(mono_block(
+                text.address,
+                mono_size,
+                mono_line,
+                theme.colors.apagado,
+            ))
             .child(
-                div()
-                    .font(mono_font(TermothTheme::resolve_font_weight(mono.weight)))
-                    .text_size(mono_size)
-                    .line_height(mono_line)
-                    .text_color(theme.colors.texto)
-                    .child(SharedString::from(address)),
-            )
-            .children(
-                [headers, host]
-                    .into_iter()
-                    .flatten()
-                    .map(|note| line(note.into(), theme.colors.texto)),
-            )
-            .child(line(hint.into(), theme.colors.apagado));
+                line(hint.to_owned(), hint_line)
+                    .font(ui_font(
+                        TermothTheme::resolve_font_weight(caption.weight),
+                        caption.tabular_nums,
+                    ))
+                    .text_size(hint_size)
+                    .text_color(theme.colors.apagado),
+            );
         Some(deferred(
             anchored()
                 .position(point(x, px(y)))
