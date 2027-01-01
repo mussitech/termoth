@@ -9,46 +9,36 @@ Thank you for your interest in contributing to Termoth. All contributions are li
   ```sh
   git config core.hooksPath .githooks
   ```
+- **System packages:** See [Build from source](./README.md#build-from-source) for the C toolchain, and for the Linux packages, Zig and `TERMOTH_VT_FROM_SOURCE`.
 
-## Directory Map
+## Repository Layout
 
-```text
-termoth/
-├── crates/
-│   ├── termoth-theme/      # Dark palette, cursor states, geometry, motion, typography
-│   ├── termoth-redact/     # Linear-time secret redactor and destructive command/path classifier
-│   ├── termoth-protocol/   # Binary IPC framing, lanes, envelopes, and message schemas
-│   ├── termoth-vt-sys/     # Raw FFI bindings to libghostty-vt
-│   └── termoth-vt/         # Safe Rust VT wrapper
-├── docs/
-│   └── design-spec.md      # Canonical UI design specification
-├── xtask/                  # Workspace automation tasks
-├── AGENTS.md               # Engineering rules and architectural invariants
-├── SECURITY.md             # Vulnerability reporting and security boundaries
-└── THIRD_PARTY_NOTICES.md  # Upstream attributions
-```
+- `crates/` and `xtask/`: the members are listed in [Cargo.toml](./Cargo.toml). [AGENTS.md](./AGENTS.md#1-crate-boundaries) describes what crates are responsible for and the limits between them.
+- [docs/design-spec.md](./docs/design-spec.md): the UI design specification.
+- [SECURITY.md](./SECURITY.md): vulnerability reporting and security boundaries.
 
 ## Verification Commands
 
-Before opening a pull request, ensure formatting, lints, and tests pass cleanly:
+The pre-commit hook blocks `.env` files, private paths and common secret patterns, and checks the format of staged Rust files. The pre-push hook runs `cargo check --workspace --locked`. Before opening a pull request, make sure these pass too; CI runs them all:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask check-oss-hygiene
+cargo test --workspace --locked
 ```
 
-If `cargo-deny` is installed, license and advisory checks can also be run via:
+If `cargo-deny` is installed, you can also run the dependency policy check (advisories, licenses, bans and sources):
 
 ```sh
-cargo deny check
+cargo deny --locked check
 ```
 
 ## Engineering & Quality Standards
 
 - **No gate weakening:** Do not bypass git hooks (`--no-verify`), add `#[allow(...)]` to silence workspace deny lints in production code, skip tests, or delete essential tests to pass CI.
 - **Zero panics in production code:** `unwrap()`, `expect()`, `dbg!()`, `todo!()`, and `unimplemented!()` are denied workspace-wide via Clippy. Return typed errors instead.
-- **Isolated `unsafe`:** Keep `unsafe` strictly inside `termoth-vt-sys` and the narrow FFI facade of `termoth-vt`, with explicit `// SAFETY:` comments. Pure-Rust crates must keep `#![forbid(unsafe_code)]`.
+- **Isolated `unsafe`:** `unsafe` is allowed only in `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs` and `crates/termoth-daemon/src/sys.rs`, with a `// SAFETY:` comment on every block. All other crates must keep `#![forbid(unsafe_code)]`. See [AGENTS.md](./AGENTS.md#3-rust--safety-standards).
 - **Essential tests only:** Write tests for security boundaries, wire/service contracts, data integrity, core logic, and real bugs. Do not add trivial tests asserting constants or duplicating type-checker guarantees.
 - **Open-source hygiene:** Keep commits, PRs, code, and docs in clear English with zero telemetry, zero credentials, and zero private or personal references.
 
