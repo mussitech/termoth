@@ -43,6 +43,51 @@ impl CodingAgent {
     }
 }
 
+/// Whether what `name` prints may come from another machine, container or session, so that a path
+/// in it may not be one of this machine. `tmux` and its like hide what runs inside them.
+#[must_use]
+pub fn shows_another_place(name: &str) -> bool {
+    matches!(
+        base_name(name).as_str(),
+        "ssh"
+            | "slogin"
+            | "autossh"
+            | "sshpass"
+            | "sftp"
+            | "mosh"
+            | "mosh-client"
+            | "et"
+            | "tsh"
+            | "telnet"
+            | "rlogin"
+            | "rsh"
+            | "plink"
+            | "session-manager-plugin"
+            // As Linux cuts it.
+            | "session-manager"
+            | "docker"
+            | "com.docker.cli"
+            | "podman"
+            | "nerdctl"
+            | "kubectl"
+            | "oc"
+            | "lxc"
+            | "incus"
+            | "limactl"
+            | "multipass"
+            | "vagrant"
+            | "distrobox"
+            | "toolbox"
+            | "wsl"
+            | "wslhost"
+            | "tmux"
+            | "screen"
+            | "zellij"
+            | "dtach"
+            | "abduco"
+    ) || base_name(name).starts_with("tmux:")
+}
+
 /// Returns `true` if `name` identifies a generic shell or terminal wrapper rather than a
 /// user-facing foreground command.
 #[must_use]

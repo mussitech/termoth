@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use termoth_protocol::{CodingAgent, is_shell_or_wrapper};
+use termoth_protocol::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 
 use crate::{PaneResourceUsage, PaneTarget};
 
@@ -206,6 +206,7 @@ pub(crate) fn aggregate_with_current_names(
         let mut process_count = 0usize;
         let mut rss_bytes = 0u64;
         let mut cpu_percent_sum = 0.0f64;
+        let mut elsewhere = false;
         let mut root_name: Option<String> = None;
         let mut best_foreground: Option<(usize, u64, u32, String)> = None;
         // The agent nearest the shell names the pane, whatever it spawns below itself.
@@ -245,6 +246,7 @@ pub(crate) fn aggregate_with_current_names(
                         .and_then(|current| sanitize_process_name(&current))
                         .unwrap_or(name)
                 });
+                elsewhere |= name.as_deref().is_none_or(shows_another_place);
                 if let Some(name) = name {
                     if depth == 0 && root_name.is_none() {
                         root_name = Some(name.clone());
@@ -277,6 +279,8 @@ pub(crate) fn aggregate_with_current_names(
                 {
                     for &child_pid in children {
                         if enqueued_nodes >= MAX_SUBTREE_NODES {
+                            // Those left out are unknown.
+                            elsewhere = true;
                             break;
                         }
                         if child_pid == app_pid || Some(child_pid) == daemon_pid {
@@ -301,6 +305,7 @@ pub(crate) fn aggregate_with_current_names(
             pane_id: target.pane_id,
             shell_pid: target.shell_pid,
             foreground_process,
+            shows_another_place: elsewhere,
             process_count,
             cpu_percent,
             rss_bytes,

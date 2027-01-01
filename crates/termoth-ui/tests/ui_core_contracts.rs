@@ -7,11 +7,11 @@ use termoth_ui::{
     MAX_BADGE_SCAN_BYTES, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH,
     MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
-    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
-    SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
-    TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge,
-    encode_paste_bytes, link_at, link_card, sanitize_hyperlink_uri, shape_mono_run,
-    smart_session_title,
+    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SearchMatch,
+    SelectionMode, SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId,
+    TerminalSelection, TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree,
+    address_to_open, detect_session_badge, encode_paste_bytes, link_at, link_card, path_at,
+    sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -677,6 +677,10 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         // Headers that add recipients, however short, and line breaks that start a header.
         "mailto:a@good.com?to=c@d.test".to_owned(),
         "mailto:a@good.com?%20CC%20=c@d.test".to_owned(),
+        "mailto:a@good.com?attach=/etc/hosts".to_owned(),
+        // Read as `boss@evil.com,a` and as `boss a` by a program that decodes again.
+        "mailto:boss%2540evil.com%252Ca@good.com".to_owned(),
+        "mailto:boss%20a@good.com".to_owned(),
         "mailto:a@good.com?subject=x%0d%0abcc:c@d.test".to_owned(),
         "mailto:a%0A@good.com".to_owned(),
         // Hosts that are read otherwise than written.
@@ -766,6 +770,8 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
             .port()
             .map_or_else(String::new, |port| format!(":{port}"));
         assert_eq!(format!("Opens {host}{port}"), opens);
+        // What is opened is the parser's text, not the one printed.
+        assert_eq!(address_to_open(&uri).as_deref(), Some(parsed.as_str()));
         let card = link_card(&LinkTarget::Open(uri));
         assert_eq!(card.opens.concat(), opens);
         assert!(card.address.len() <= 6);
@@ -776,11 +782,10 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
     assert_eq!(card.opens.concat(), "Writes to a@example.com");
     assert_eq!(card.sets.as_deref(), Some("Also sets: subject, body"));
     // A host as written never stands alone, where it could pass for the destination.
-    let lookalike = "https://\u{435}x\u{430}mple.com/".to_owned();
-    assert_eq!(
-        link_card(&LinkTarget::Open(lookalike)).written.concat(),
-        "Written as \u{435}x\u{430}mple.com"
-    );
+    let lookalike = "\u{435}x\u{430}mple.com";
+    let card = link_card(&LinkTarget::Open(format!("https://{lookalike}/")));
+    let written = card.written.concat();
+    assert!(written.contains(lookalike) && written != lookalike);
     // A refused address never says that it opens.
     let refused = link_card(&LinkTarget::Refused("https://good.com\\@evil.com/".into()));
     assert!(refused.opens.is_empty());
@@ -1377,4 +1382,74 @@ fn session_badge_detection_and_smart_title_contract() {
         smart_session_title(None, None, Some("C:\\work\\my-repo\\"), "shell"),
         "my-repo"
     );
+}
+
+#[test]
+fn printed_path_bounds_contract() -> Result<(), Box<dyn Error>> {
+    for (line, pointed, want) in [
+        (
+            "see src/main.rs:12:5: error",
+            "main",
+            Some(("src/main.rs", "src/main.rs:12:5")),
+        ),
+        ("src/a.rs:7:let x", "a.rs", Some(("src/a.rs", "src/a.rs:7"))),
+        ("Update(~/b/c.md).", "b/", Some(("~/b/c.md", "~/b/c.md"))),
+        (
+            "app/(g)/[id]/p.tsx",
+            "id",
+            Some(("app/(g)/[id]/p.tsx", "app/(g)/[id]/p.tsx")),
+        ),
+        (
+            "--out=/tmp/x.log",
+            "x.log",
+            Some(("/tmp/x.log", "/tmp/x.log")),
+        ),
+        (
+            "file:///tmp/a%20b.txt:3",
+            "tmp",
+            Some(("file:///tmp/a%20b.txt", "file:///tmp/a%20b.txt:3")),
+        ),
+        // An OSC 8 address is read from the link, not from its text.
+        (
+            "\x1b]8;;file:///tmp/a.txt\x1b\\good.txt\x1b]8;;\x1b\\",
+            "good",
+            Some(("file:///tmp/a.txt", "good.txt")),
+        ),
+        ("a plain word", "plain", None),
+        ("src/a.rs:7:let x.y", "let", None),
+        ("src/long\u{2026}", "long", None),
+        ("ssh://host/a.rs", "a.rs", None),
+        ("https://a.test/src/a.rs", "src", None),
+    ] {
+        let mut pane = GhosttyPane::new(GridSizePx::new(60, 2, 10, 20))?;
+        let mut viewport = TerminalViewport::new(60, 2)?;
+        pane.feed(line.as_bytes())?;
+        viewport.apply_delta(&pane.render_delta()?)?;
+        let drawn: String = viewport
+            .row(0)
+            .ok_or("no row")?
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        let col = |text: &str| drawn.find(text).and_then(|at| u16::try_from(at).ok());
+        let found = path_at(&viewport, 0, col(pointed).ok_or("not drawn")?);
+        let Some((text, covered)) = want else {
+            assert_eq!(found, None, "{line:?}");
+            continue;
+        };
+        let found = found.ok_or(line)?;
+        assert_eq!(found.text, text);
+        let start = col(covered).ok_or("not drawn")?;
+        let end = start + u16::try_from(covered.len())?;
+        assert_eq!(
+            found.spans,
+            [SearchMatch {
+                row: 0,
+                col_start: start,
+                col_end: end
+            }]
+        );
+    }
+    Ok(())
 }

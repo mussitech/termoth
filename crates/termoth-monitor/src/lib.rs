@@ -51,6 +51,9 @@ pub struct PaneResourceUsage {
     pub pane_id: PaneId,
     pub shell_pid: Option<u32>,
     pub foreground_process: Option<String>,
+    /// A process of the tree may print what comes from another machine, container or session, or
+    /// is unknown.
+    pub shows_another_place: bool,
     pub process_count: usize,
     pub cpu_percent: f32,
     pub rss_bytes: u64,
@@ -288,6 +291,16 @@ mod tests {
                 .next()
                 .map(|p| (p.foreground_process, p.process_count, p.rss_bytes))
         };
+        let elsewhere = |records: &[ProcessRecord]| {
+            let panes = aggregate_process_tree(records, 10, None, &targets).panes;
+            panes.iter().any(|pane| pane.shows_another_place)
+        };
+
+        // Paths an `ssh` prints anywhere in the tree belong to another machine.
+        assert!(!elsewhere(&records));
+        records.push(record(104, 103, "ssh"));
+        assert!(elsewhere(&records));
+        records.pop();
 
         assert_eq!(pane(&records), Some((Some("agy".to_owned()), 4, 40)));
         records.truncate(1);

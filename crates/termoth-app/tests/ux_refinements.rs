@@ -369,6 +369,7 @@ fn monitor_state_bounds_panes_sorts_deterministically_and_deduplicates_embedded_
             pane_id: PaneId(i + 1),
             shell_pid: Some(1000 + i as u32),
             foreground_process: Some(format!("proc-{i}")),
+            shows_another_place: false,
             process_count: 1,
             cpu_percent: if i == 2 {
                 45.0
