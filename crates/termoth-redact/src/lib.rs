@@ -463,7 +463,10 @@ mod tests {
         distinct_env_argv.push("env");
         distinct_env_argv.extend(distinct_env_flags.iter().map(String::as_str));
         distinct_env_argv.push(medium_padding.as_str());
-        assert!(classifier.classify_argv(&distinct_env_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&distinct_env_argv).level,
+            RiskLevel::Elevated
+        );
 
         // Empty-string trailing token floods stay bounded by per-token structural cost.
         let empty_split_tags: Vec<String> = (0..32).map(|i| format!("{i:02}")).collect();
@@ -474,7 +477,10 @@ mod tests {
             empty_trailing_argv.push(tag.as_str());
         }
         empty_trailing_argv.resize(empty_trailing_argv.len() + 5_000, "");
-        assert!(classifier.classify_argv(&empty_trailing_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&empty_trailing_argv).level,
+            RiskLevel::Elevated
+        );
 
         // Distinct no-op `-S -u Fk` prefixes must not exhaust `seen_splits` before a later payload.
         let mut noop_env_argv: Vec<String> = vec!["env".to_owned()];
@@ -506,18 +512,186 @@ mod tests {
             sudo_pad_argv.push("-s");
         }
         sudo_pad_argv.push(trailing_padding.as_str());
-        assert!(classifier.classify_argv(&sudo_pad_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&sudo_pad_argv).level,
+            RiskLevel::Elevated
+        );
 
         // Nested `env -S` branching amplification is capped by the global expansion budget.
         let nested_env = r#"env -S "env -S 'echo ok' -S 'echo ok' -S 'echo ok'" -S "env -S 'echo ok' -S 'echo ok'""#;
         assert!(classifier.classify_command(nested_env).is_safe());
 
         let oversized_b64 = "A".repeat(260 * 1024);
-        assert!(
+        assert_eq!(
             classifier
                 .classify_argv(&["pwsh", "-EncodedCommand", oversized_b64.as_str()])
-                .is_safe()
+                .level,
+            RiskLevel::Elevated
         );
+
+        // Multi-line requests. What the reading of the whole text finds keeps its level.
+        use RiskLevel::{Critical, Elevated};
+        for command in [
+            "cd app\nrm -rf /",
+            "git status\ngit push --force",
+            "echo ok\npsql -c \"DROP TABLE users\"",
+        ] {
+            let verdict = classifier.classify_command(command);
+            assert_eq!(verdict.level, Critical, "for `{command}`: {verdict:?}");
+            let named = verdict
+                .findings
+                .iter()
+                .any(|f| f.reason.starts_with("Line "));
+            assert!(!named, "for `{command}`: {verdict:?}");
+        }
+        let cut_argv = ["cmd", "/c", "rm", "-rf", "/", trailing_padding.as_str()];
+        assert_eq!(classifier.classify_argv(&cut_argv).level, Critical);
+
+        // What only a line reading finds, or a cut reading, is `Elevated` and says where.
+        let unread = "Command was not fully read";
+        let elevated = [
+            ("# don't\nrm -rf /", "Line 2: "),
+            (
+                "# don't\ngit push origin \"$(git branch --show-current)\" --force",
+                "Line 2: ",
+            ),
+            ("# don't\ncat img >| /dev/sda", "Line 2: "),
+            (
+                "# don't\nbash -c \"cd /tmp && sh -c 'rm -rf /'\"",
+                "Line 2: ",
+            ),
+            ("# don't\necho \"a\nb\"; rm -rf /", "Line 3: "),
+            (
+                "# don't\ngit commit -m \"Fix\n\nBody\" && git push --force origin \"$BRANCH\"",
+                "Line 4: ",
+            ),
+            ("# note \\\nrm \\\n -rf /", "Line 2: "),
+            ("echo a\\\\\nrm \\\n-rf /", "Line 2: "),
+            ("echo safe \\\r\nrm -rf /", "Line 2: "),
+            ("chmod 777 /srv # \\\n--reference=x", "Line 1: "),
+            ("cat <<EOF\ndon't\nEOF\nrm -rf /", "Line 4: "),
+            (r"echo $'it\'s'; rm -rf /", "Line 1: "),
+            (
+                "git log # don't\npsql -c $'-- it\\'s old\\n DROP TABLE users'",
+                "Line 2: ",
+            ),
+            ("# don't\n../Deploy-production.sh", "Line 2: "),
+            ("# don't\n./deploy.sh : production", "Line 2: "),
+            ("# don't\nTerraform destroy -auto-approve", "Line 2: "),
+            ("# don't\n/srv/Deploy-production.txt", "Line 2: "),
+            ("# don't\ncat disk.img ->/dev/sda", "Line 2: "),
+            ("# don't\nLC_ALL=C sort key ->.env", "Line 2: "),
+            ("# don't\nX=>.env", "Line 2: "),
+            (
+                "git log # don't\ndb <<SQL\ndrop table users;\nSQL",
+                "Line 3: ",
+            ),
+            // SQL that ends before the line does: in a word, then in a segment.
+            (
+                "git log # don't\npsql -c \"DELETE FROM users\" mydb",
+                "Line 2: ",
+            ),
+            (
+                "git log # don't\ndb DELETE FROM users && echo ok",
+                "Line 2: ",
+            ),
+            (
+                "git log # don't\nmysql -e\"TRUNCATE users\" mydb",
+                "Line 2: ",
+            ),
+            // Text that looks like a command is rated as one.
+            (
+                "gh workflow run \\\n  .github/workflows/deploy-production.yml",
+                "Line 2: ",
+            ),
+            (
+                "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
+                "Line 1: ",
+            ),
+            (
+                "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
+                "Line 3: ",
+            ),
+            (
+                "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
+                "Line 2: ",
+            ),
+            ("\n\n# don't\rrm -rf /", "Line 2: "),
+            (
+                "git commit -m \"Notes\n\ndeploy to production by hand\"",
+                "Line 3: ",
+            ),
+        ]
+        .map(|(command, reason)| (command.to_owned(), reason));
+        let nested = format!("{}rm -rf /{}", "echo \"$(".repeat(16), ")\"".repeat(16));
+        let cut = [
+            (nested, unread),
+            ("eval eval eval eval ls".to_owned(), unread),
+            (
+                // Too many continued lines to join, and the first join hides `rm`.
+                format!("echo a\\\\\nrm \\\n{}-rf /", "  \\\n".repeat(70)),
+                unread,
+            ),
+            (
+                "git reset --hard\neval eval eval eval ls".to_owned(),
+                unread,
+            ),
+            (
+                format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
+                unread,
+            ),
+            (
+                // The line readings spend their expansions long before the last line.
+                format!(
+                    "# don't\n{}\nrm -rf /",
+                    "env -Sa a= a= a= a= a= \\\n".repeat(1_000)
+                ),
+                "Line 1003: ",
+            ),
+        ];
+        for (command, reason) in elevated.into_iter().chain(cut) {
+            let verdict = classifier.classify_command(&command);
+            assert_eq!(verdict.level, Elevated, "for `{command:.120}`: {verdict:?}");
+            let named = verdict
+                .findings
+                .iter()
+                .any(|f| f.reason.starts_with(reason));
+            assert!(named, "for `{command:.120}`: {verdict:?}");
+        }
+        let nested_argv = classifier.classify_argv(&["sh", "-c", "# don't\nrm -rf /"]);
+        assert_eq!(nested_argv.level, Elevated);
+        assert!(
+            nested_argv
+                .primary_reason()
+                .is_some_and(|reason| reason.starts_with("Inline script line 2: "))
+        );
+
+        let two_lines = classifier.classify_command("# don't\ngit reset --hard\nrm -rf /");
+        assert!(
+            two_lines
+                .primary_reason()
+                .is_some_and(|reason| reason.starts_with("Line 3 (and 1 more): "))
+        );
+
+        // Everyday multi-line requests stay Normal, and many arrows are read in linear time.
+        let arrows = format!("ls\n{}", "->x ".repeat(250_000));
+        let long = format!("echo \\\n{}end", "  a \\\n".repeat(70));
+        let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
+        let after_expansions = format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17));
+        for command in [
+            "# it's the build\ncargo build # don't skip\nls",
+            "git commit -m \"Fix the reader\n\nIt doesn't drop lines; see the notes.\"",
+            "python -c \"\nimport os\nprint('ok')\n\"",
+            continued,
+            after_expansions.as_str(),
+            long.as_str(),
+            "curl -d '{\n  \"deploy\": \"production\"\n}' https://example.com",
+            "git add -A\ngit commit -m \"drop table migration\"",
+            arrows.as_str(),
+        ] {
+            let verdict = classifier.classify_command(command);
+            assert!(verdict.is_safe(), "for `{command:.120}`: {verdict:?}");
+        }
 
         for critical_path in [
             ".env",

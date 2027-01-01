@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt;
 
 use regex_automata::MatchKind as RegexMatchKind;
@@ -20,10 +21,12 @@ const MAX_SUBCOMMAND_DEPTH: u8 = 3;
 /// payloads.
 const MAX_ENCODED_COMMAND_BYTES: usize = 256 * 1024;
 
-/// Maximum total recursive subcommand/wrapper evaluations per top-level classify call.
+/// Maximum recursive subcommand/wrapper evaluations per classify call. The reading of the whole text
+/// has this many, and the line readings share as many again.
 const MAX_TOTAL_EXPANSIONS: usize = 32;
 
-/// Maximum cumulative bytes evaluated across all recursive expansions per classify call.
+/// Maximum cumulative bytes of recursive expansions per classify call, counted like
+/// [`MAX_TOTAL_EXPANSIONS`]. Also bounds the re-reading of the middle of continued commands.
 const MAX_TOTAL_EXPANSION_BYTES: usize = 512 * 1024;
 
 /// Maximum bytes inspected from any single expanded subcommand or token sequence.
@@ -31,6 +34,14 @@ const MAX_SINGLE_EXPANSION_BYTES: usize = 256 * 1024;
 
 /// Per-token structural memory accounting floor for expanded `SegmentToken` sequences.
 const SEGMENT_TOKEN_COST_BYTES: usize = 32;
+
+/// Maximum physical lines read together as one backslash-continued command.
+const MAX_CONTINUED_LINES: usize = 64;
+
+const REASON_NOT_FULLY_READ: &str = "Command was not fully read";
+
+/// Added to every other `Elevated` reason of a cut reading, as only one reason may be shown.
+const NOTE_NOT_FULLY_READ: &str = " (command was not fully read)";
 
 /// Maximum number of tokens retained in a single expanded token sequence.
 const MAX_EXPANDED_TOKENS: usize = 4_096;
@@ -60,6 +71,8 @@ pub enum RiskCategory {
     ProductionDeploy,
     RawDiskWrite,
     ShellPipeExecution,
+    /// A limit stopped the reading before the end.
+    IncompleteReading,
 }
 
 /// A single matched risk rule and human-readable explanation.
@@ -201,15 +214,9 @@ impl RiskClassifier {
             };
         }
 
-        let mut findings = Vec::new();
-        let mut highest = RiskLevel::Normal;
-        let mut budget = ExpansionBudget::new();
-        self.evaluate_command_recursive(command, 0, &mut budget, &mut findings, &mut highest);
-
-        RiskAssessment {
-            level: highest,
-            findings,
-        }
+        self.assess(|budget, findings, highest| {
+            self.evaluate_command_recursive(command, 0, budget, findings, highest);
+        })
     }
 
     /// Evaluates a pre-tokenized command `argv` slice (such as an `execve` array) and returns all
@@ -230,10 +237,39 @@ impl RiskClassifier {
             };
         }
 
+        self.assess(|budget, findings, highest| {
+            self.evaluate_tokens(&tokens, None, 0, budget, findings, highest);
+        })
+    }
+
+    /// Runs `evaluate`. A reading cut short by a limit is at least `Elevated`.
+    fn assess(
+        &self,
+        evaluate: impl FnOnce(&mut ExpansionBudget, &mut Vec<RiskFinding>, &mut RiskLevel),
+    ) -> RiskAssessment {
         let mut findings = Vec::new();
         let mut highest = RiskLevel::Normal;
         let mut budget = ExpansionBudget::new();
-        self.evaluate_tokens(&tokens, None, 0, &mut budget, &mut findings, &mut highest);
+        evaluate(&mut budget, &mut findings, &mut highest);
+        push_line_findings(&mut budget, &mut findings, &mut highest);
+
+        if budget.stopped && highest < RiskLevel::Critical {
+            for finding in &mut findings {
+                if finding.level == RiskLevel::Elevated {
+                    finding.reason.push_str(NOTE_NOT_FULLY_READ);
+                }
+            }
+            // First, so that the reason of a danger is preferred over this one.
+            findings.insert(
+                0,
+                RiskFinding {
+                    level: RiskLevel::Elevated,
+                    category: RiskCategory::IncompleteReading,
+                    reason: REASON_NOT_FULLY_READ.to_owned(),
+                },
+            );
+            highest = RiskLevel::Elevated;
+        }
 
         RiskAssessment {
             level: highest,
@@ -332,9 +368,116 @@ impl RiskClassifier {
             command
         };
 
-        let preprocessed = preprocess_command(command_slice);
-        if preprocessed.trim().is_empty() {
+        self.read_command(command_slice, false, depth, budget, findings, highest);
+        self.evaluate_extra_readings(command_slice, depth, budget, findings, highest);
+    }
+
+    /// Reads again what the reading of the whole text can miss. There, a comment, apostrophe,
+    /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
+    /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
+    ///
+    /// A line reading rates the line as if it were a command, whatever its first word is, and
+    /// matches SQL on its segments and words as the reading of the whole text does. It may as well
+    /// be prose or an argument, so what only these readings find is at most `Elevated` and its
+    /// reason names the line, numbered as shown: leading blank lines dropped and a lone CR ending a
+    /// line. Redaction that folds several lines into one is not known here. Findings only
+    /// accumulate, so the level never drops.
+    ///
+    /// Accepted false alarms: text that looks like a dangerous command on a line of a multi-line
+    /// request, such as the body of a commit message, a description, a YAML entry or a heredoc.
+    /// That includes prose with "truncate" or "drop table", such as "truncate long titles", and a
+    /// `DELETE FROM` whose `WHERE` is on a later line. The exceptions: SQL in the arguments of a git
+    /// metadata command, such as a one-line `git commit -m`, is not matched, and a line that is just
+    /// a quoted JSON key and value is no deploy command. A continued command that cannot be joined
+    /// whole may count as not fully read, see [`continued_lines`].
+    ///
+    /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
+    /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
+    /// three times under each of two quote rules, all in linear time. All line readings share one
+    /// expansion budget; once it is spent they go on without expanding.
+    ///
+    /// Known gaps: text after a closing quote on the same line, SQL split across lines after a git
+    /// line that hides it, heredoc parsing, obfuscation and PowerShell backtick continuation are
+    /// not covered.
+    fn evaluate_extra_readings(
+        &self,
+        text: &str,
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        let text = text.trim_start();
+        let text = if text.contains('\r') {
+            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let multiline = text.contains('\n');
+        if !multiline && !text.contains("$'") {
             return;
+        }
+        let nested = budget.extra;
+        if !nested {
+            budget.switch_readings();
+        }
+        let label = if depth == 0 {
+            "Line"
+        } else {
+            "Inline script line"
+        };
+        for (line, unit) in continued_lines(&text, &mut budget.reread_bytes, &mut budget.stopped) {
+            let mut found = Vec::new();
+            let mut found_highest = RiskLevel::Normal;
+            for ansi in [false, true] {
+                let wanted = if ansi { unit.contains("$'") } else { multiline };
+                if !wanted {
+                    continue;
+                }
+                for rest in
+                    self.read_command(unit, ansi, depth, budget, &mut found, &mut found_highest)
+                {
+                    self.read_command(&rest, ansi, depth, budget, &mut found, &mut found_highest);
+                }
+            }
+            if is_json_entry(unit) {
+                found.retain(|finding| finding.category != RiskCategory::ProductionDeploy);
+            }
+            // A script inside a line reading is named by the line of the outer one.
+            if nested {
+                for finding in found {
+                    push_finding(
+                        findings,
+                        highest,
+                        finding.level,
+                        finding.category,
+                        &finding.reason,
+                    );
+                }
+            } else {
+                budget.keep_line_findings(found, label, line, findings);
+            }
+        }
+        if !nested {
+            budget.switch_readings();
+        }
+    }
+
+    /// Rates `command` as shell text. When it ends inside a quote, returns what follows the first
+    /// command separator after that quote and after the first quote of its kind, which may close a
+    /// string an earlier line opened.
+    fn read_command(
+        &self,
+        command: &str,
+        ansi: bool,
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) -> Vec<String> {
+        let preprocessed = preprocess_command(command);
+        if preprocessed.trim().is_empty() {
+            return Vec::new();
         }
 
         // Cross-segment pipe / process-substitution checks run on the full preprocessed command.
@@ -344,8 +487,34 @@ impl RiskClassifier {
             }
         }
 
-        for segment in split_command_segments(&preprocessed) {
+        let (segments, open_quote) =
+            split_command_segments(&preprocessed, ansi, &mut budget.stopped);
+        for segment in segments {
             self.evaluate_segment(segment, depth, budget, findings, highest);
+        }
+        let Some(open) = open_quote else {
+            return Vec::new();
+        };
+        let first = preprocessed
+            .get(open..)
+            .and_then(|tail| tail.chars().next())
+            .and_then(|quote| preprocessed.find(quote))
+            .filter(|&first| first < open);
+        let mut rests: Vec<String> = [first, Some(open)]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| preprocessed.get(at + 1..)?.split_once([';', '&', '|']))
+            .map(|(_, rest)| rest.to_owned())
+            .collect();
+        rests.dedup();
+        rests
+    }
+
+    fn match_sql(&self, text: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
+        for matched in self.sql_regex.find_iter(text) {
+            if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
+                push_finding(findings, highest, rule.level, rule.category, rule.reason);
+            }
         }
     }
 
@@ -403,6 +572,7 @@ impl RiskClassifier {
             return;
         }
         let capped = tokens.get(..MAX_EXPANDED_TOKENS).unwrap_or(tokens);
+        budget.stopped |= capped.len() < tokens.len();
         let total_bytes = capped
             .iter()
             .fold(0usize, |acc, tok| acc.saturating_add(tok.cost_bytes()));
@@ -440,9 +610,11 @@ impl RiskClassifier {
         let collect_extras = depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand();
         let mut extra_queue = ExtraEvalQueue::new(collect_extras, budget);
         let resolved = resolve_command_verb(cmd_tokens, &mut extra_queue);
+        budget.stopped |= extra_queue.stopped;
         if collect_extras {
             for extra in extra_queue.evals {
                 if !budget.can_expand() {
+                    budget.stopped = true;
                     break;
                 }
                 match extra {
@@ -478,18 +650,10 @@ impl RiskClassifier {
             });
         if !is_git_metadata_cmd {
             if let Some(segment) = raw_segment {
-                for matched in self.sql_regex.find_iter(segment) {
-                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
-                    }
-                }
+                self.match_sql(segment, findings, highest);
             }
             for tok in cmd_tokens {
-                for matched in self.sql_regex.find_iter(tok.text.as_ref()) {
-                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
-                    }
-                }
+                self.match_sql(tok.text.as_ref(), findings, highest);
             }
         }
 
@@ -633,11 +797,24 @@ impl RiskClassifier {
                 }
             }
             "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell"
-            | "cmd"
-                if depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand() =>
-            {
-                for inner in extract_shell_inline_scripts(&verb, args) {
-                    self.evaluate_command_recursive(&inner, depth + 1, budget, findings, highest);
+            | "cmd" => {
+                // An encoded command over the decoding cap is not read at all.
+                budget.stopped |= matches!(verb.as_str(), "pwsh" | "powershell")
+                    && args
+                        .iter()
+                        .any(|arg| arg.text.len() > MAX_ENCODED_COMMAND_BYTES);
+                for inner in extract_shell_inline_scripts(&verb, args, &mut budget.stopped) {
+                    if depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand() {
+                        self.evaluate_command_recursive(
+                            &inner,
+                            depth + 1,
+                            budget,
+                            findings,
+                            highest,
+                        );
+                    } else {
+                        budget.stopped = true;
+                    }
                 }
             }
             _ => {}
@@ -696,9 +873,74 @@ fn push_finding(
     });
 }
 
+/// A danger a line reading found and that was not yet reported then, at its level before the cap
+/// and on its first line. One from an inline script may repeat a danger found later in the text.
+struct LineFinding {
+    finding: RiskFinding,
+    label: &'static str,
+    line: usize,
+}
+
+/// Adds what the line readings found, at most `Elevated` and naming the line. The most serious one,
+/// then the one on the earliest line, goes last, which makes it the primary reason.
+fn push_line_findings(
+    budget: &mut ExpansionBudget,
+    findings: &mut Vec<RiskFinding>,
+    highest: &mut RiskLevel,
+) {
+    let more = match budget.flagged_lines.saturating_sub(1) {
+        0 => String::new(),
+        others => format!(" (and {others} more)"),
+    };
+    let mut kept = std::mem::take(&mut budget.line_findings);
+    kept.sort_by_key(|kept| (kept.finding.level, Reverse(kept.line)));
+    for LineFinding {
+        finding,
+        label,
+        line,
+    } in kept
+    {
+        push_finding(
+            findings,
+            highest,
+            finding.level.min(RiskLevel::Elevated),
+            finding.category,
+            &format!("{label} {line}{more}: {}", finding.reason),
+        );
+    }
+}
+
+/// Whether the whole line is a quoted JSON key and a quoted value, such as
+/// `"deploy": "production",`, with nothing inside them that a shell would run.
+fn is_json_entry(line: &str) -> bool {
+    let line = line.trim();
+    let line = line.strip_suffix(',').unwrap_or(line);
+    let is_plain_string = |text: &str| {
+        text.strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|inner| !inner.contains(['"', '\\', '$', '`']))
+    };
+    line.split_once(':')
+        .is_some_and(|(key, value)| is_plain_string(key) && is_plain_string(value.trim_start()))
+}
+
 struct ExpansionBudget {
     remaining_expansions: usize,
     remaining_bytes: usize,
+    /// A limit cut a reading short.
+    stopped: bool,
+    /// The line readings are running, not the reading of the whole text.
+    extra: bool,
+    /// Expansions and bytes of the readings that are not running.
+    spare_expansions: usize,
+    spare_bytes: usize,
+    /// Bytes left for reading again from the middle of continued commands.
+    reread_bytes: usize,
+    /// One entry per danger that line readings found.
+    line_findings: Vec<LineFinding>,
+    /// How many lines had such a danger, and the last of them.
+    flagged_lines: usize,
+    last_flagged: Option<(&'static str, usize)>,
 }
 
 impl ExpansionBudget {
@@ -706,7 +948,64 @@ impl ExpansionBudget {
         Self {
             remaining_expansions: MAX_TOTAL_EXPANSIONS,
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
+            stopped: false,
+            extra: false,
+            spare_expansions: MAX_TOTAL_EXPANSIONS,
+            spare_bytes: MAX_TOTAL_EXPANSION_BYTES,
+            reread_bytes: MAX_TOTAL_EXPANSION_BYTES,
+            line_findings: Vec::new(),
+            flagged_lines: 0,
+            last_flagged: None,
         }
+    }
+
+    /// Keeps what one line reading found. A danger that `reported` already has is left out; for an
+    /// inline script, `reported` does not yet cover the text after it.
+    fn keep_line_findings(
+        &mut self,
+        found: Vec<RiskFinding>,
+        label: &'static str,
+        line: usize,
+        reported: &[RiskFinding],
+    ) {
+        for finding in found {
+            let same = |known: &RiskFinding| {
+                known.category == finding.category && known.reason == finding.reason
+            };
+            if reported.iter().any(same) {
+                continue;
+            }
+            if self.last_flagged != Some((label, line)) {
+                self.last_flagged = Some((label, line));
+                self.flagged_lines += 1;
+            }
+            match self
+                .line_findings
+                .iter_mut()
+                .find(|kept| same(&kept.finding))
+            {
+                Some(kept) if finding.level > kept.finding.level => {
+                    *kept = LineFinding {
+                        finding,
+                        label,
+                        line,
+                    };
+                }
+                Some(_) => {}
+                None => self.line_findings.push(LineFinding {
+                    finding,
+                    label,
+                    line,
+                }),
+            }
+        }
+    }
+
+    /// Changes between the budget of the whole-text reading and the one of the line readings.
+    const fn switch_readings(&mut self) {
+        std::mem::swap(&mut self.remaining_expansions, &mut self.spare_expansions);
+        std::mem::swap(&mut self.remaining_bytes, &mut self.spare_bytes);
+        self.extra = !self.extra;
     }
 
     const fn can_expand(&self) -> bool {
@@ -723,11 +1022,13 @@ impl ExpansionBudget {
 
     fn reserve(&mut self, requested_bytes: usize) -> Option<usize> {
         if !self.can_expand() {
+            self.stopped = true;
             return None;
         }
         let granted = requested_bytes
             .min(MAX_SINGLE_EXPANSION_BYTES)
             .min(self.remaining_bytes);
+        self.stopped |= granted < requested_bytes;
         self.remaining_expansions -= 1;
         self.remaining_bytes = self.remaining_bytes.saturating_sub(granted.max(1));
         Some(granted)
@@ -740,6 +1041,7 @@ struct ExtraEvalQueue {
     remaining_bytes: usize,
     queued_bytes: usize,
     sudo_shell_queued: bool,
+    stopped: bool,
 }
 
 impl ExtraEvalQueue {
@@ -751,6 +1053,7 @@ impl ExtraEvalQueue {
                 remaining_bytes: budget.remaining_bytes(),
                 queued_bytes: 0,
                 sudo_shell_queued: false,
+                stopped: false,
             }
         } else {
             Self {
@@ -759,12 +1062,17 @@ impl ExtraEvalQueue {
                 remaining_bytes: 0,
                 queued_bytes: 0,
                 sudo_shell_queued: false,
+                stopped: false,
             }
         }
     }
 
-    fn can_queue(&self) -> bool {
-        self.evals.len() < self.remaining_expansions && self.queued_bytes < self.remaining_bytes
+    /// Asked only when there is something to queue, so a refusal means it goes unread.
+    fn can_queue(&mut self) -> bool {
+        let room = self.evals.len() < self.remaining_expansions
+            && self.queued_bytes < self.remaining_bytes;
+        self.stopped |= !room;
+        room
     }
 
     fn max_next_bytes(&self) -> usize {
@@ -828,6 +1136,61 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     input.get(..end).unwrap_or_default()
+}
+
+/// Each physical line of `text` alone and, when a trailing backslash continues it, together with
+/// the lines it continues onto, each with its line number counted from 1. Joins that start in the
+/// middle of a continued command are charged to `reread_bytes`. A join left incomplete sets `cut`,
+/// unless the text has no quote, `#` or doubled backslash at a line end, as then the reading of the
+/// whole text is taken to have read it.
+///
+/// A line that a backslash continues is read joined with the next one, never with the dangling
+/// backslash: `git push origin +\` followed by `  main` is `Normal`, like the joined command,
+/// although `git push origin +\` on its own is `Critical`.
+///
+/// Known limit: the caller turns a lone CR into a line break, so a backslash before it continues the
+/// line here, but not in the reading of the whole text, nor in a shell. A very long run of those
+/// between two parts of a command is not flagged as not fully read.
+fn continued_lines<'a>(
+    text: &'a str,
+    reread_bytes: &mut usize,
+    cut: &mut bool,
+) -> Vec<(usize, &'a str)> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let continues = |line: &str| line.ends_with("\\\n") || line.ends_with("\\\r\n");
+    let mut units = Vec::with_capacity(lines.len());
+    let mut start = 0usize;
+    let mut mid_command = false;
+    let surely_read = !text.contains(['\'', '"', '#']) && !text.contains("\\\\\n");
+    for (first, line) in lines.iter().enumerate() {
+        let mut end = start;
+        for (count, next) in lines.iter().skip(first).enumerate() {
+            if count == MAX_CONTINUED_LINES {
+                *cut |= !surely_read;
+                break;
+            }
+            end += next.len();
+            if !continues(next) {
+                break;
+            }
+        }
+        let numbered = |unit: &'a str| (first + 1, unit);
+        units.extend(text.get(start..start + line.len()).map(numbered));
+        let joined = end - start;
+        if joined > line.len() {
+            if !mid_command {
+                units.extend(text.get(start..end).map(numbered));
+            } else if let Some(left) = reread_bytes.checked_sub(joined) {
+                *reread_bytes = left;
+                units.extend(text.get(start..end).map(numbered));
+            } else {
+                *cut |= !surely_read;
+            }
+        }
+        mid_command = continues(line);
+        start += line.len();
+    }
+    units
 }
 
 /// Joins `\<newline>` shell line continuations and strips simple single/double quote wrappers
@@ -991,8 +1354,14 @@ enum SplitFrame {
         seg_start: usize,
         subst_paren_depth: usize,
     },
-    SingleQuote,
-    DoubleQuote,
+    SingleQuote {
+        at: usize,
+        /// `$'...'`, where a backslash escapes.
+        escapes: bool,
+    },
+    DoubleQuote {
+        at: usize,
+    },
     DoubleBacktick {
         seg_start: usize,
     },
@@ -1001,8 +1370,13 @@ enum SplitFrame {
 /// Splits a preprocessed command into simple command segments on top-level shell separators
 /// (`;`, `\n`, `&&`, `||`, `|`, background `&`, `$(`, `)`, and backticks), respecting quotes and
 /// extracting nested `$(...)` / `` `...` `` command substitutions inside double quotes in a single
-/// linear pass.
-fn split_command_segments(cmd: &str) -> Vec<&str> {
+/// linear pass. Also returns where the outermost quote left open starts, and sets `cut` when
+/// nesting reaches its limit. `ansi` honors the escapes of `$'...'`.
+fn split_command_segments<'a>(
+    cmd: &'a str,
+    ansi: bool,
+    cut: &mut bool,
+) -> (Vec<&'a str>, Option<usize>) {
     let bytes = cmd.as_bytes();
     let mut segments = Vec::new();
     let mut stack = vec![SplitFrame::Command {
@@ -1016,14 +1390,21 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
             break;
         };
 
+        // At the limit, deeper quotes and substitutions are not followed.
+        *cut |= stack.len() >= MAX_LEX_NESTING;
+
         match top {
-            SplitFrame::SingleQuote => {
+            SplitFrame::SingleQuote { escapes, .. } => {
+                if escapes && b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
+                    i += 2;
+                    continue;
+                }
                 if b == b'\'' {
                     stack.pop();
                 }
                 i += 1;
             }
-            SplitFrame::DoubleQuote => {
+            SplitFrame::DoubleQuote { .. } => {
                 if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
                     i += 2;
                     continue;
@@ -1072,11 +1453,12 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
                         i += 1;
                     }
                     b'\'' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::SingleQuote);
+                        let escapes = ansi && cmd.get(..i).is_some_and(|head| head.ends_with('$'));
+                        stack.push(SplitFrame::SingleQuote { at: i, escapes });
                         i += 1;
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::DoubleQuote);
+                        stack.push(SplitFrame::DoubleQuote { at: i });
                         i += 1;
                     }
                     b';' | b'\n' | b'\r' | b')' => {
@@ -1155,11 +1537,12 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
                 }
                 match b {
                     b'\'' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::SingleQuote);
+                        let escapes = ansi && cmd.get(..i).is_some_and(|head| head.ends_with('$'));
+                        stack.push(SplitFrame::SingleQuote { at: i, escapes });
                         i += 1;
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::DoubleQuote);
+                        stack.push(SplitFrame::DoubleQuote { at: i });
                         i += 1;
                     }
                     b'(' if subst_paren_depth > 0 => {
@@ -1253,15 +1636,18 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
         }
     }
 
+    let mut open_quote = None;
     while let Some(frame) = stack.pop() {
         match frame {
             SplitFrame::Command { seg_start, .. } | SplitFrame::DoubleBacktick { seg_start } => {
                 push_segment(&mut segments, cmd, seg_start, cmd.len());
             }
-            SplitFrame::SingleQuote | SplitFrame::DoubleQuote => {}
+            SplitFrame::SingleQuote { at, .. } | SplitFrame::DoubleQuote { at } => {
+                open_quote = Some(at);
+            }
         }
     }
-    segments
+    (segments, open_quote)
 }
 
 fn match_redirect_operator(bytes: &[u8], i: usize) -> Option<usize> {
@@ -1738,7 +2124,7 @@ fn skip_sudo_flags(
         && !rest.is_empty()
     {
         let max_bytes = extra_queue.max_next_bytes();
-        let joined = join_tokens_bounded(rest, max_bytes);
+        let joined = join_tokens_bounded(rest, max_bytes, &mut extra_queue.stopped);
         if extra_queue.push_command(joined) {
             extra_queue.sudo_shell_queued = true;
         }
@@ -1815,9 +2201,11 @@ fn push_env_split_tokens(
     }
     let max_bytes = extra_queue.max_next_bytes();
     if max_bytes <= SEGMENT_TOKEN_COST_BYTES {
+        extra_queue.stopped = true;
         return;
     }
     let bounded = truncate_utf8_prefix(trimmed, max_bytes);
+    extra_queue.stopped |= bounded.len() < trimmed.len();
     if bounded.is_empty() || seen_splits.iter().any(|existing| existing == bounded) {
         return;
     }
@@ -1840,6 +2228,7 @@ fn push_env_split_tokens(
     }
     let env_prefix_cost = 3 + SEGMENT_TOKEN_COST_BYTES;
     if starts_with_flag && max_bytes <= env_prefix_cost.saturating_add(SEGMENT_TOKEN_COST_BYTES) {
+        extra_queue.stopped = true;
         return;
     }
 
@@ -1887,11 +2276,13 @@ fn push_env_split_tokens(
     if !truncated && let Some(rest) = trailing {
         for tok in rest {
             if combined.len() >= MAX_EXPANDED_TOKENS {
+                truncated = true;
                 break;
             }
             let tok_cost = tok.cost_bytes();
             if total_bytes.saturating_add(tok_cost) > max_bytes {
                 // Keep the accumulated command prefix instead of dropping it on trailing padding.
+                truncated = true;
                 break;
             }
             total_bytes = total_bytes.saturating_add(tok_cost);
@@ -1899,6 +2290,7 @@ fn push_env_split_tokens(
         }
     }
 
+    extra_queue.stopped |= truncated;
     let charge_bytes = bounded.len().max(total_bytes);
     if extra_queue.push_tokens(combined, charge_bytes) && seen_splits.len() < MAX_TOTAL_EXPANSIONS {
         seen_splits.push(bounded.to_owned());
@@ -2101,7 +2493,7 @@ fn resolve_command_verb(
                         && !rest.is_empty()
                     {
                         let max_bytes = extra_queue.max_next_bytes();
-                        let joined = join_tokens_bounded(rest, max_bytes);
+                        let joined = join_tokens_bounded(rest, max_bytes, &mut extra_queue.stopped);
                         extra_queue.push_command(joined);
                     }
                 }
@@ -2431,12 +2823,13 @@ fn maybe_unwrap_shell_quotes(value: &str, was_quoted: bool) -> &str {
     value.get(1..bytes.len() - 1).unwrap_or(value)
 }
 
-fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize) -> String {
+fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize, cut: &mut bool) -> String {
     let mut out = String::new();
     for (idx, tok) in tokens.iter().enumerate() {
         let text = tok.text.as_ref();
         let sep = usize::from(idx > 0);
         if out.len().saturating_add(sep) >= max_bytes {
+            *cut = true;
             break;
         }
         if sep > 0 {
@@ -2447,21 +2840,26 @@ fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize) -> String 
             out.push_str(text);
         } else {
             out.push_str(truncate_utf8_prefix(text, avail));
+            *cut = true;
             break;
         }
     }
     out
 }
 
-fn extract_shell_inline_scripts(shell: &str, args: &[SegmentToken<'_>]) -> Vec<String> {
+fn extract_shell_inline_scripts(
+    shell: &str,
+    args: &[SegmentToken<'_>],
+    cut: &mut bool,
+) -> Vec<String> {
     let mut scripts = Vec::new();
     match shell {
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
             extract_posix_shell_inline_scripts(args, &mut scripts);
         }
         "fish" => extract_fish_inline_scripts(args, &mut scripts),
-        "pwsh" | "powershell" => extract_powershell_inline_scripts(args, &mut scripts),
-        "cmd" => extract_cmd_inline_scripts(args, &mut scripts),
+        "pwsh" | "powershell" => extract_powershell_inline_scripts(args, &mut scripts, cut),
+        "cmd" => extract_cmd_inline_scripts(args, &mut scripts, cut),
         _ => {}
     }
     scripts
@@ -2660,7 +3058,11 @@ fn is_powershell_value_flag(lower: &str) -> bool {
         || (lower.len() >= 2 && "settingsfile".starts_with(lower))
 }
 
-fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+fn extract_powershell_inline_scripts(
+    args: &[SegmentToken<'_>],
+    scripts: &mut Vec<String>,
+    cut: &mut bool,
+) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let text = arg.text.as_ref();
@@ -2690,7 +3092,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
                 {
                     scripts.push(format!(
                         "{val} {}",
-                        join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES)
+                        join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut)
                     ));
                 }
             } else if let Some(rest) = args.get(i + 1..) {
@@ -2700,7 +3102,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
                     scripts.push(first.text.as_ref().to_owned());
                 }
                 if rest.len() > 1 {
-                    scripts.push(join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES));
+                    scripts.push(join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut));
                 }
             }
             break;
@@ -2746,7 +3148,11 @@ fn push_cmd_script_candidate(raw: &str, scripts: &mut Vec<String>) {
     }
 }
 
-fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+fn extract_cmd_inline_scripts(
+    args: &[SegmentToken<'_>],
+    scripts: &mut Vec<String>,
+    cut: &mut bool,
+) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let text = arg.text.as_ref();
@@ -2769,7 +3175,7 @@ fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Strin
                         if let Some(rest) = args.get(i + 1..)
                             && !rest.is_empty()
                         {
-                            let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES);
+                            let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut);
                             push_cmd_script_candidate(&format!("{inline_head} {joined}"), scripts);
                         }
                     } else if let Some(rest) = args.get(i + 1..) {
@@ -2778,7 +3184,7 @@ fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Strin
                         }
                         if rest.len() > 1 {
                             push_cmd_script_candidate(
-                                &join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES),
+                                &join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut),
                                 scripts,
                             );
                         }
