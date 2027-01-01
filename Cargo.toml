@@ -86,3 +86,8 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 image = { version = "0.25.1", default-features = false }
 smallvec = "1"
 toml = "1.2.3"
+
+# `cargo xtask bench` decodes daemon replies while it times them; unoptimized decoding inflates
+# the echo latency it reports.
+[profile.dev.package.xtask]
+opt-level = 3

@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use termoth_protocol::PaneId;
+
 use self::client::Client;
 use super::package::source_state;
 use super::{
@@ -39,7 +41,7 @@ const STREAM_LINES: usize = 8 * 1024 * 1024 / STREAM_LINE_BYTES;
 // Cursor columns that tell what the pane has printed. Stream lines are shorter than both.
 const READY_COLUMN: usize = 70;
 const DONE_COLUMN: usize = 75;
-const ECHOES_PER_LINE: u64 = 60;
+const ECHOES_PER_LINE: usize = 60;
 const STREAM_ID: &str = "output_8_mib";
 
 const BUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -174,8 +176,6 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    const SUBDIRS: [&str; 5] = ["home", "run", "state", "tmp", "mthop"];
-
     fn create() -> Result<Self, Box<dyn Error>> {
         // Kept short: a Unix socket path has a small length limit.
         let suffix = unpredictable_suffix();
@@ -187,17 +187,17 @@ impl Sandbox {
             format!("termoth-bench-{token}")
         } else {
             let socket = dir.join("run").join("d.sock");
-            let socket = socket
+            socket
                 .to_str()
                 .filter(|path| path.len() <= MAX_SOCKET_PATH_BYTES)
-                .ok_or("temporary directory path is too long or not UTF-8; shorten TMPDIR")?;
-            socket.to_owned()
+                .ok_or("temporary directory path is too long or not UTF-8; shorten TMPDIR")?
+                .to_owned()
         };
         let failed = |err: io::Error| format!("temporary directory failed ({:?})", err.kind());
         create_private_dir(&dir).map_err(failed)?;
         // Owned from here on, so a failure below still removes it.
         let sandbox = Self { dir, endpoint };
-        for name in Self::SUBDIRS {
+        for name in ["home", "run", "state", "tmp", "mthop"] {
             create_private_dir(&sandbox.dir.join(name)).map_err(failed)?;
         }
         Ok(sandbox)
@@ -329,7 +329,7 @@ impl Daemon {
         };
         let pid = client.daemon_pid()?;
         let elapsed = started.elapsed();
-        if pid != u64::from(daemon.pid()) {
+        if pid != daemon.pid() {
             return Err("connected to a daemon the benchmark did not start".into());
         }
         Ok((daemon, client, elapsed))
@@ -433,14 +433,18 @@ fn millis(duration: Duration) -> f64 {
 }
 
 /// Opens an attached pane running [`pane_child`] and waits until it answers.
-fn open_pane(daemon: &Daemon, client: &mut Client, program: &Path) -> Result<u64, Box<dyn Error>> {
+fn open_pane(
+    daemon: &Daemon,
+    client: &mut Client,
+    program: &Path,
+) -> Result<PaneId, Box<dyn Error>> {
     let program = program.to_str().ok_or("xtask path is not UTF-8")?;
     let cwd = daemon.sandbox.dir.join("home");
     let cwd = cwd.to_str().ok_or("temporary directory is not UTF-8")?;
     let pane = client.spawn_pane(program, &["bench", PANE_CHILD_FLAG], cwd)?;
     client.attach(pane)?;
     client.input(pane, b"ready\r")?;
-    client.wait_for_cursor(READY_COLUMN as u64)?;
+    client.wait_for_cursor(READY_COLUMN)?;
     client.input(pane, b"\r")?;
     client.wait_for_cursor(0)?;
     Ok(pane)
@@ -546,7 +550,7 @@ fn measure(binaries: &Binaries) -> Result<Vec<Metric>, Box<dyn Error>> {
 }
 
 /// Types one character at a time; the terminal line discipline echoes it.
-fn measure_echo(client: &mut Client, pane: u64) -> Result<Vec<f64>, Box<dyn Error>> {
+fn measure_echo(client: &mut Client, pane: PaneId) -> Result<Vec<f64>, Box<dyn Error>> {
     let mut samples = Vec::new();
     let mut column = 0;
     while samples.len() < ECHO_SAMPLES {
@@ -564,12 +568,12 @@ fn measure_echo(client: &mut Client, pane: u64) -> Result<Vec<f64>, Box<dyn Erro
     Ok(samples)
 }
 
-fn measure_stream(client: &mut Client, pane: u64) -> Result<Vec<f64>, Box<dyn Error>> {
+fn measure_stream(client: &mut Client, pane: PaneId) -> Result<Vec<f64>, Box<dyn Error>> {
     let mut samples = Vec::new();
     for _ in 0..STREAM_SAMPLES {
         let started = Instant::now();
         client.input(pane, b"go\r")?;
-        client.wait_for_cursor(DONE_COLUMN as u64)?;
+        client.wait_for_cursor(DONE_COLUMN)?;
         samples.push(millis(started.elapsed()));
         client.input(pane, b"\r")?;
         client.wait_for_cursor(0)?;
@@ -580,13 +584,13 @@ fn measure_stream(client: &mut Client, pane: u64) -> Result<Vec<f64>, Box<dyn Er
 fn measure_hook(
     daemon: &Daemon,
     binaries: &Binaries,
-    pane: u64,
+    pane: PaneId,
 ) -> Result<Vec<f64>, Box<dyn Error>> {
     let run = || -> Result<f64, Box<dyn Error>> {
         let mut hook = daemon.sandbox.command(&binaries.hook);
         hook.args(["--agent", "claude", "--event", "Notification"])
             .arg("--pane-id")
-            .arg(pane.to_string())
+            .arg(pane.0.to_string())
             .arg("--socket")
             .arg(&daemon.sandbox.endpoint);
         let started = Instant::now();
@@ -642,11 +646,6 @@ impl Report {
         Some(mib * 1000.0 / stream.median())
     }
 
-    /// The source state as `(name, value)` pairs, such as `commit` and `tree`.
-    fn source_fields(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.source.lines().filter_map(|line| line.split_once(' '))
-    }
-
     fn to_table(&self) -> String {
         let mut out = format!(
             "\nTermoth bench\nos {}\narch {}\nprofile release\n{}\n",
@@ -680,7 +679,9 @@ impl Report {
     fn to_json(&self) -> String {
         // Every string here is fixed text, a number or `git` output: nothing needs escaping.
         let source: String = self
-            .source_fields()
+            .source
+            .lines()
+            .filter_map(|line| line.split_once(' '))
             .map(|(name, value)| format!("\"{name}\":\"{value}\","))
             .collect();
         let results: Vec<String> = self
