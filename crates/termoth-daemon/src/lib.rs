@@ -32,7 +32,10 @@ mod sys;
 mod transport;
 
 use std::fmt;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -472,6 +475,56 @@ pub fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// Builds the command that starts `termothd` in the background, apart from whatever launched it.
+///
+/// On Unix the daemon leads its own process group, so the launching terminal's `Ctrl+C` and
+/// hang-up do not reach it. Its standard streams are null, so nothing fails once that terminal is
+/// gone. On Windows it gets no console window.
+#[must_use]
+pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Keeps the daemon alive through `SIGHUP` when no standard stream is a terminal.
+///
+/// A terminal closing may signal every process still attached to it, including a background
+/// daemon. A daemon run by hand in a terminal keeps the default and stops. A handler is used
+/// rather than ignoring the signal, so that programs started by the daemon get the default back.
+/// Must be called from within a Tokio runtime. Does nothing outside Unix.
+pub fn survive_hangup_when_detached() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal()
+        {
+            return;
+        }
+        // The handler stays installed for the life of the process after the stream is dropped.
+        if let Err(err) = signal(SignalKind::hangup()) {
+            tracing::warn!(error = %err, "failed to handle SIGHUP");
+        }
+    }
 }
 
 /// Waits for `Ctrl+C` (or `SIGTERM` on Unix) and signals graceful daemon shutdown on `shutdown_tx`.
