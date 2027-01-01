@@ -26,23 +26,24 @@ pub use hooks::{
     HookHistory, HookHistoryEntry, HookHistoryQuery, ToolLabel,
 };
 pub use messages::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage,
-    HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
-    MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS, MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
-    MouseInput, MousePosition, MthopBusState, MthopDismissOutcome, MthopDismissRefusal,
-    MthopDismissReply, MthopDismissRequest, MthopDismissResult, MthopDismissSupport,
-    MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
-    MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, MthopQuota,
-    MthopQuotaEntry, MthopQuotaWindow, MthopResumable, MthopResumeOutcome, MthopResumeRefusal,
-    MthopResumeRequest, PackStatus, PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload,
-    SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
-    encode_sha256_hex,
+    AGENT_REPORTS_MIN_MINOR, AgentActivity, AgentReport, ApprovalDecision, ApprovalId,
+    ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel, ApprovalSource, ClientMessage, CtlRequest,
+    CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage, HookEventNotice, HookEventSummary, KeyEvent,
+    KeyModifiers, LIST_PACKS_MIN_MINOR, MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS,
+    MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
+    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
+    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton, MouseInput, MousePosition,
+    MthopBusState, MthopDismissOutcome, MthopDismissRefusal, MthopDismissReply,
+    MthopDismissRequest, MthopDismissResult, MthopDismissSupport, MthopForgetOutcome,
+    MthopForgetRefusal, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerLocation,
+    MthopPeerStatus, MthopPeerSummary, MthopQuota, MthopQuotaEntry, MthopQuotaWindow,
+    MthopResumable, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    PANE_TAGS_MIN_MINOR, PackStatus, PackSummary, PaneId, PanePidInfo, PaneStatus,
+    PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary,
+    decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 
@@ -849,7 +850,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[36]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[40]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
@@ -979,6 +980,29 @@ mod tests {
             [36, 1, 1, 2, 2, 3, 4, 5, 0, 0, 0, 0]
         );
         assert_eq!(MOUSE_MIN_MINOR, 15);
+        let request = ClientMessage::SpawnPaneTagged {
+            request: SpawnPaneRequest {
+                cwd: None,
+                shell: None,
+                args: Vec::new(),
+                env: Vec::new(),
+                size: TerminalSize {
+                    cols: 80,
+                    rows: 24,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            },
+            tag: 7,
+        };
+        let bytes = postcard::to_allocvec(&request)?;
+        assert_eq!((bytes.first(), bytes.last()), (Some(&37), Some(&7)));
+        assert_eq!(postcard::to_allocvec(&ClientMessage::ListPaneTags)?, [38]);
+        let reply = DaemonMessage::PaneTags {
+            tags: vec![(PaneId(3), 7)],
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?, [33, 1, 3, 7]);
+        assert_eq!(PANE_TAGS_MIN_MINOR, 16);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };

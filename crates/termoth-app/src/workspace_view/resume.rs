@@ -3,7 +3,9 @@
 //! The layout file always holds every tab: the open ones in the tree's order, and in `recall`
 //! each one that waits, is starting or failed, with the terminals already opened for it. A live
 //! terminal belongs to a waiting tab only by that record, or by this window's own request; any
-//! other one gets a tab of its own.
+//! other one gets a tab of its own. Before the first request the record holds a tag for every
+//! terminal to open. The daemon keeps the tag with the terminal, so one whose answer was lost, or
+//! came to an app already killed, is known all the same.
 //!
 //! One window at a time has the turn to open tabs (a lock file). The others, and one that let its
 //! turn go with tabs left, *follow*: they neither open tabs nor write the file before they have
@@ -15,27 +17,32 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui::{App, Context, Subscription, Window, px};
+use gpui::{App, Context, Subscription, Window};
 use termoth_daemon::DEFAULT_MAX_PANES;
 use termoth_protocol::{
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneSummary,
     SpawnPaneRequest, TerminalSize, is_shell_or_wrapper,
 };
+use termoth_ui::SessionBadgeKind;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
-use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use super::{
-    ATTACH_WITHOUT_RESIZE, JumpTrigger, PendingResume, Selection, WorkspaceView,
+    ATTACH_WITHOUT_RESIZE, DaemonNotice, JumpTrigger, PendingResume, Selection, WorkspaceView,
     resume_takes_focus, sanitize_local_cwd,
 };
+use crate::agent_panes::agent_of;
+use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
 use crate::runtime::{ResumedPane, SpawnPurpose, same_daemon};
 use crate::session_memory::{Offer, RememberedSession, SessionMemory, offer};
 use crate::state_persist::{
-    PersistedTab, PersistedUiState, PersistedWorkspace, RecallClaim, UiStateSaver,
+    LayoutWrite, PersistedTab, PersistedUiState, PersistedWorkspace, RecallClaim, UiStateSaver,
+    random_tag,
 };
-use crate::tab_recall::{add_split_tab, folder_of, keep_recorded, split_of, tabs_to_follow};
+use crate::tab_recall::{
+    add_split_tab, folder_of, keep_recorded, match_workspaces, split_of, tabs_to_follow,
+};
 
 /// Pane id polls between two peer lists asked only to remember sessions: `10s`.
 const PEER_POLL_EVERY: u32 = 5;
@@ -63,6 +70,12 @@ impl PendingTab {
             .len()
             .saturating_sub(self.tab.opened.len())
     }
+
+    /// Lets go of its terminals: each gets a tab of its own, and this one starts over.
+    fn release(&mut self) {
+        self.tab.opened.clear();
+        self.tab.asked.clear();
+    }
 }
 
 /// A terminal opened for a tab that has not appeared.
@@ -81,6 +94,10 @@ pub(super) struct ResumeState {
     failed: Vec<PendingTab>,
     next_serial: u64,
     shells: HashMap<PaneId, HiddenShell>,
+    /// Tags of the live terminals that have one, as last listed.
+    tags: Vec<(PaneId, u64)>,
+    /// The write of the newest tags asked for. No shell is asked for before it.
+    tags_written: Option<LayoutWrite>,
     /// The tab and saved terminal a shell was asked for, until it arrives.
     spawning: Option<(u64, u64)>,
     /// Held while this window has tabs to open.
@@ -102,6 +119,14 @@ pub(super) struct ResumeState {
     presses: u64,
     /// Empty shells opened here for a saved terminal, which resuming may replace.
     fresh: HashSet<PaneId>,
+    /// Tags of the saved terminals already in a tab here. A file read again may still say they wait.
+    placed: HashSet<u64>,
+    /// Shells that took the place of one that ended before it could be shown.
+    reopened: HashSet<PaneId>,
+    /// Terminals attached to here at least once. Outlives a lost connection.
+    shown: HashSet<PaneId>,
+    /// Terminals whose tab was closed here, which the file of another window may still have.
+    closed: HashSet<PaneId>,
     /// Terminals "Resume all" has still to go through.
     queue: VecDeque<PaneId>,
     polls: u32,
@@ -144,6 +169,16 @@ impl ResumeState {
         self.queue.clear();
     }
 
+    pub(super) fn pane_shown(&mut self, pane_id: PaneId) {
+        self.shown.insert(pane_id);
+    }
+
+    /// Only a terminal never shown here may get a new shell in its place: the others have a
+    /// last screen to keep.
+    fn may_replace(&self, pane_id: PaneId) -> bool {
+        !self.shown.contains(&pane_id)
+    }
+
     /// Everything here is tied to one daemon's terminal ids. `has_turn` says whether the layout
     /// that follows was read with the claim held.
     pub(super) fn reset(&mut self, has_turn: bool) {
@@ -151,8 +186,13 @@ impl ResumeState {
         self.pending.clear();
         self.failed.clear();
         self.shells.clear();
+        self.tags_written = None;
+        self.reopened.clear();
+        self.shown.clear();
+        self.closed.clear();
         self.spawning = None;
         self.follows = !has_turn;
+        self.placed.clear();
         self.unrecorded.clear();
         self.relist = false;
         self.standing_in.clear();
@@ -168,6 +208,104 @@ impl ResumeState {
                 self.memory.adopt(PaneId(pane), session.clone());
             }
         }
+    }
+
+    pub(super) fn set_tags(&mut self, tags: Vec<(PaneId, u64)>) {
+        self.tags = tags;
+    }
+
+    /// A new connection tries the tabs again that did not start on the last one. Before the
+    /// terminals are looked at, so that theirs are not let go.
+    pub(super) fn retry_failed(&mut self) {
+        self.pending.extend(self.failed.drain(..));
+    }
+
+    /// Gives a tag to every terminal still to be opened. `true` if one had none.
+    fn tag_missing(&mut self) -> bool {
+        let mut added = false;
+        for PendingTab { tab, .. } in &mut self.pending {
+            for &old in &tab.pane_ids {
+                if !tab.opened.contains_key(&old) && !tab.asked.contains_key(&old) {
+                    tab.asked.insert(old, random_tag());
+                    added = true;
+                }
+            }
+        }
+        added
+    }
+
+    /// Settles which of the `free` terminals (live and without a tab) belong to waiting tabs, by
+    /// the record only, and returns them. A tab that lost one gets another; the second time it
+    /// waits for the next connection, and what it still had is let go.
+    fn settle(&mut self, free: impl Fn(PaneId) -> bool) -> BTreeSet<PaneId> {
+        let before: Vec<usize> = self.waiting().map(PendingTab::missing).collect();
+        let waiting = self.pending.iter_mut().chain(&mut self.failed);
+        let waiting = waiting.map(|own| &mut own.tab);
+        let mut recorded = keep_recorded(waiting, &self.tags, free);
+        let pending = std::mem::take(&mut self.pending).into_iter();
+        let failed = std::mem::take(&mut self.failed).into_iter();
+        let all = pending
+            .map(|own| (own, false))
+            .chain(failed.map(|own| (own, true)));
+        for ((mut own, had_failed), before) in all.zip(before) {
+            let missing = own.missing();
+            let waits = if had_failed {
+                // One found by its tag had started after all.
+                missing > 0 && missing >= before
+            } else {
+                missing > before && std::mem::replace(&mut own.lost_one, true)
+            };
+            if !waits {
+                self.pending.push_back(own);
+                continue;
+            }
+            // While following, they may be on their way to the window that has the turn.
+            if !self.follows {
+                for &pane in own.tab.opened.values() {
+                    recorded.remove(&PaneId(pane));
+                }
+                own.release();
+            }
+            self.failed.push(own);
+        }
+        self.shells.retain(|pane, _| recorded.contains(pane));
+        recorded
+    }
+
+    /// The tabs to wait for out of a workspace as another window saved it. A terminal closed here
+    /// is not waited for, even while the file still has its tab, and neither is a tab placed here.
+    fn tabs_from(
+        &self,
+        workspace: PersistedWorkspace,
+        is_live: impl Fn(PaneId) -> bool,
+        in_tree: impl Fn(PaneId) -> bool,
+    ) -> Vec<PersistedTab> {
+        let mut tabs = tabs_to_follow(workspace, is_live, |pane| {
+            in_tree(pane) || self.closed.contains(&pane)
+        });
+        tabs.retain(|tab| !tab.asked.values().any(|tag| self.placed.contains(tag)));
+        tabs
+    }
+
+    /// The daemon answered for the saved terminal `old` with `pane`, which has a tab already: the
+    /// waiting tab no longer asks for it, and what was saved of it goes to that terminal. Returns
+    /// its title.
+    fn already_in_a_tab(&mut self, serial: u64, old: u64, pane: PaneId) -> Option<String> {
+        let index = self.pending.iter().position(|own| own.serial == serial)?;
+        let tab = &mut self.pending.get_mut(index)?.tab;
+        tab.pane_ids.retain(|&saved| saved != old);
+        let session = tab.sessions.remove(&old);
+        let title = tab.pane_titles.remove(&old);
+        if tab.pane_ids.is_empty() {
+            self.placed.extend(tab.asked.values());
+            self.pending.remove(index);
+        }
+        if let Some(session) = session
+            && self.memory.record(pane).is_none()
+        {
+            self.memory.adopt(pane, session);
+        }
+        title
     }
 
     fn waiting(&self) -> impl Iterator<Item = &PendingTab> {
@@ -266,12 +404,25 @@ impl ResumeState {
             for waiting in self.waiting_mut() {
                 waiting.tab.opened.retain(|_, pane| *pane != closed.0);
             }
+        } else {
+            self.closed.insert(closed);
         }
     }
 
     pub(super) fn has_shells(&self, project: ProjectId) -> bool {
         self.waiting()
             .any(|pending| pending.project == project && !pending.tab.opened.is_empty())
+    }
+
+    /// The terminals of a workspace's waiting tabs, each with whether this window opened it, so
+    /// that nothing ran in it.
+    pub(super) fn shells_of(&self, project: ProjectId) -> Vec<(PaneId, bool)> {
+        self.waiting()
+            .filter(|pending| pending.project == project)
+            .flat_map(|pending| pending.tab.opened.values())
+            .map(|&pane| PaneId(pane))
+            .map(|pane| (pane, self.shells.get(&pane).is_some_and(|shell| shell.ours)))
+            .collect()
     }
 
     /// Drops the waiting tabs of a workspace the person closed. Returns their terminals, without
@@ -418,20 +569,19 @@ impl WorkspaceView {
 
     fn take_waiting_from(&mut self, file: PersistedUiState, is_live: impl Fn(PaneId) -> bool) {
         let mut saved = file.workspaces;
+        let projects = self.workspace.projects();
+        let own: Vec<(&str, &Path)> = projects
+            .iter()
+            .map(|project| (project.name.as_str(), project.root_path.as_path()))
+            .collect();
         let mut followed = Vec::new();
-        for project in self.workspace.projects() {
-            let same_root =
-                |ws: &PersistedWorkspace| Path::new(&ws.root_path) == project.root_path.as_path();
+        for (project, at) in projects.iter().zip(match_workspaces(&own, &saved)) {
             // One not in the file keeps the tabs this window has for it.
-            let Some(at) = saved
-                .iter()
-                .position(|ws| same_root(ws) && ws.name == project.name)
-                .or_else(|| saved.iter().position(same_root))
-            else {
+            let Some(workspace) = at.and_then(|at| saved.get_mut(at)).map(std::mem::take) else {
                 continue;
             };
-            let has_tab = |pane| self.workspace.contains_pane(pane);
-            let tabs = tabs_to_follow(saved.remove(at), &is_live, has_tab);
+            let in_tree = |pane| self.workspace.contains_pane(pane);
+            let tabs = self.resume.tabs_from(workspace, &is_live, in_tree);
             followed.push((project.id, tabs));
         }
         for (project, tabs) in followed {
@@ -464,21 +614,25 @@ impl WorkspaceView {
         }
     }
 
-    /// The last chance of a save that waits. Without the turn it is given up: the file then
-    /// belongs to the window opening tabs.
+    /// The last chance of a save that waits, and of the saver's last write. Without the turn the
+    /// first is given up: the file then belongs to the window opening tabs. Runs when the app
+    /// quits and when the window goes, whichever is first; the second time nothing is left.
     pub(super) fn save_before_quit(&mut self) {
         if self.resume.save_due.get() {
             self.resume.take_claim(self.ui_state_saver.as_ref());
-            // No time to ask which are live. The next start drops the others.
+            // No time to ask which are live: only the ones closed here are known to be gone. The
+            // next start drops the others.
             self.follow_file(|_| true);
             self.save_if_due();
         }
+        if let Some(saver) = self.ui_state_saver.as_ref() {
+            saver.finish();
+        }
     }
 
-    /// Goes on opening the saved tabs on a new connection, failed ones included.
+    /// Goes on opening the saved tabs on a new connection.
     pub(super) fn resume_recall(&mut self, cx: &mut Context<Self>) {
         self.resume.spawning = None;
-        self.resume.pending.extend(self.resume.failed.drain(..));
         if !self.resume.pending.is_empty() {
             // Known in time, the offers appear with their tabs.
             self.daemon.list_mthop_peers();
@@ -553,6 +707,11 @@ impl WorkspaceView {
         let Some(index) = self.next_recall() else {
             return;
         };
+        if self.resume.tag_missing() {
+            self.autosave_layout();
+            // One write for all, and the shells wait for it where nothing else does.
+            self.resume.tags_written = self.ui_state_saver.as_ref().map(UiStateSaver::hurry);
+        }
         let Some(pending) = self.resume.pending.get(index) else {
             return;
         };
@@ -562,6 +721,9 @@ impl WorkspaceView {
             .iter()
             .find(|old| !pending.tab.opened.contains_key(old))
         else {
+            return;
+        };
+        let Some(&tag) = pending.tab.asked.get(&old) else {
             return;
         };
         let root = self
@@ -582,9 +744,13 @@ impl WorkspaceView {
             env: Vec::new(),
             size: self.default_terminal_size(cx),
         };
+        let purpose = SpawnPurpose::Recall {
+            fallback: root,
+            tag,
+        };
         self.resume.spawning = Some((pending.serial, old));
         self.daemon
-            .spawn_pane(request, None, SpawnPurpose::Recall { fallback: root });
+            .spawn_pane_after(request, None, purpose, self.resume.tags_written.clone());
     }
 
     /// A shell did not start: its tab waits for the next connection and the others go on.
@@ -619,7 +785,26 @@ impl WorkspaceView {
             let mut pending = self.resume.pending.iter_mut();
             Some((pending.find(|pending| pending.serial == serial)?, old))
         });
-        if let Some((pending, old)) = slot {
+        if self.workspace.contains_pane(pane_id) {
+            // The same tag was asked for before: this terminal got its tab meanwhile.
+            if let Some((serial, old)) = asked {
+                if let Some(title) = self.resume.already_in_a_tab(serial, old, pane_id) {
+                    let _ = self.workspace.rename_pane(pane_id, Some(title));
+                }
+                self.resume.memory.show_offers(
+                    &self.control_plane.mthop_peers,
+                    &self.control_plane.mthop_places,
+                );
+                // A split left with terminals all open is checked against a list first.
+                self.resume.relist |= self
+                    .resume
+                    .pending
+                    .iter()
+                    .any(|own| own.missing() == 0 && own.tab.pane_ids.len() > 1);
+                self.keep_waiting_workspaces();
+                self.autosave_layout();
+            }
+        } else if let Some((pending, old)) = slot {
             pending.tab.opened.insert(old, pane_id.0);
             // One shell of a split may have ended while the others started: nobody was told.
             self.resume.relist |= pending.missing() == 0 && pending.tab.pane_ids.len() > 1;
@@ -628,7 +813,7 @@ impl WorkspaceView {
                 .shells
                 .insert(pane_id, HiddenShell { size, cwd, ours });
             self.autosave_layout();
-            // Until the file says whose it is, a crash would leave it a tab of its own.
+            // A daemon that keeps no tags has only this to tell whose it is after a crash.
             if let Some(saver) = self.ui_state_saver.as_ref() {
                 saver.hurry();
             }
@@ -645,8 +830,7 @@ impl WorkspaceView {
         }
     }
 
-    /// Settles which of the `live` terminals belong to waiting tabs, by the record only. Returns
-    /// them. A tab that lost one gets another; the second time it waits for the next connection.
+    /// Settles which of the `live` terminals belong to waiting tabs, and returns them.
     pub(super) fn adopt_recorded(
         &mut self,
         live: &HashMap<PaneId, PaneSummary>,
@@ -657,23 +841,7 @@ impl WorkspaceView {
                 .is_some_and(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
                 && !tree.contains_pane(pane)
         };
-        let before: Vec<usize> = self.resume.waiting().map(PendingTab::missing).collect();
-        let recorded = keep_recorded(self.resume.waiting_mut().map(|own| &mut own.tab), free);
-        let mut given_up = Vec::new();
-        for (own, before) in self.resume.waiting_mut().zip(before) {
-            if own.missing() > before && std::mem::replace(&mut own.lost_one, true) {
-                given_up.push(own.serial);
-            }
-        }
-        for serial in given_up {
-            let pending = &mut self.resume.pending;
-            if let Some(index) = pending.iter().position(|own| own.serial == serial)
-                && let Some(own) = pending.remove(index)
-            {
-                self.resume.failed.push(own);
-            }
-        }
-        self.resume.shells.retain(|pane, _| recorded.contains(pane));
+        let recorded = self.resume.settle(free);
         for pane in recorded.iter().filter_map(|pane| live.get(pane)) {
             self.resume
                 .shells
@@ -767,12 +935,13 @@ impl WorkspaceView {
                 self.panes.remove(&pane);
                 self.resume.fresh.remove(&pane);
             }
-            pending.tab.opened.clear();
+            pending.release();
             self.resume.relist = true;
             self.resume.failed.push(pending);
             return;
         }
         let tab = pending.tab;
+        self.resume.placed.extend(tab.asked.values());
         if let Some(custom) = tab.custom_title.clone() {
             let _ = self.workspace.rename_tab(tab_id, Some(custom));
         }
@@ -834,6 +1003,127 @@ impl WorkspaceView {
         }
         self.daemon.list_pane_pids();
         self.autosave_layout();
+    }
+
+    /// A terminal to attach to has ended, so nobody told how. One already shown here stays as
+    /// ended. For one never shown a fresh shell takes its place, once: if that one ends the same
+    /// way, the place stays as ended.
+    pub(super) fn replace_gone(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.tabs.iter().any(|tab| tab.root.contains_pane(pane_id)))
+        else {
+            return;
+        };
+        let root = project
+            .root_path
+            .to_str()
+            .and_then(sanitize_local_cwd)
+            .unwrap_or_else(|| self.default_cwd.clone());
+        let ended = PaneStatus::Exited { code: UNKNOWN_EXIT };
+        let mut cwd = None;
+        if let Some(entry) = self.panes.get_mut(&pane_id) {
+            // An exit already heard keeps its code.
+            if !matches!(entry.status, PaneStatus::Exited { .. }) {
+                entry.status = ended;
+            }
+            cwd = entry.cwd.as_deref().and_then(sanitize_local_cwd);
+        }
+        self.sync_pane_attention(pane_id, cx);
+        if !self.resume.may_replace(pane_id) {
+            return;
+        }
+        if self.resume.reopened.contains(&pane_id) {
+            self.notices.daemon_failed(DaemonNotice {
+                text: "A terminal ended right after it was opened".to_owned(),
+                important: false,
+            });
+            return;
+        }
+        let request = SpawnPaneRequest {
+            cwd: Some(
+                cwd.as_deref()
+                    .unwrap_or(&root)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            shell: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            size: self.default_terminal_size(cx),
+        };
+        let purpose = SpawnPurpose::Reopen {
+            dead: pane_id,
+            fallback: root,
+        };
+        self.daemon.spawn_pane(request, None, purpose);
+    }
+
+    /// Puts the shell of [`Self::replace_gone`] where the ended terminal is.
+    pub(super) fn place_reopened(
+        &mut self,
+        dead: PaneId,
+        pane_id: PaneId,
+        size: TerminalSize,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.contains_pane(dead) {
+            // The person closed it meanwhile.
+            self.daemon.close_pane(pane_id, false);
+            return;
+        }
+        // A list of terminals may have been faster and given it a tab.
+        let _ = self.workspace.close_pane(pane_id);
+        let prev_pane = self.workspace.active_pane();
+        if self.workspace.replace_pane(dead, pane_id).is_err() {
+            self.daemon.list_panes();
+            return;
+        }
+        if self.keyless_pane == Some(dead) {
+            // Typing was not meant for the shell that takes its place either.
+            self.keyless_pane = Some(pane_id);
+        }
+        let session = self.resume.memory.record(dead).cloned();
+        self.forget_replaced(dead, window, cx);
+        let (cols, rows) = (size.cols.max(1), size.rows.max(1));
+        if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx)
+            && entry.cwd.is_none()
+        {
+            entry.cwd = cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
+        }
+        if let Some(cwd) = &cwd {
+            self.watch_path(cwd);
+        }
+        self.resume.fresh.insert(pane_id);
+        self.resume.reopened.insert(pane_id);
+        if let Some(session) = session {
+            let offered = true;
+            let session = RememberedSession { offered, ..session };
+            self.resume.memory.adopt(pane_id, session);
+            self.daemon.list_mthop_peers();
+        }
+        self.refresh_tab_metadata_for_pane(pane_id);
+        self.prune_stale_overlays();
+        self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+        self.daemon.list_pane_pids();
+        self.autosave_layout();
+    }
+
+    /// Drops what this window keeps of a terminal whose place another one has taken.
+    fn forget_replaced(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cleanup_closed_pane_control_plane(pane_id);
+        if let Some(removed) = self.panes.remove(&pane_id) {
+            removed
+                .canvas
+                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        }
+        self.last_reported_sizes.remove(&pane_id);
     }
 
     /// Learns from the latest peer list which terminal runs which session.
@@ -1005,23 +1295,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The size a terminal taking this one's place has once the offer, and on a lone terminal the
-    /// header with it, is gone: it starts with it and is not resized again.
+    /// The size a terminal taking this one's place has: it runs an agent, whose bar takes the
+    /// header the offer had, so it is not resized again.
     fn resumed_size(&self, pane_id: PaneId, cx: &App) -> TerminalSize {
-        let lone = self
-            .workspace
-            .projects()
-            .iter()
-            .flat_map(|project| &project.tabs)
-            .any(|tab| tab.pane_count() == 1 && tab.root.contains_pane(pane_id));
-        let header = if lone {
-            cx.global::<TermothTheme>().geometry.pane_header_height
-        } else {
-            px(0.0)
-        };
         self.panes
             .get(&pane_id)
-            .and_then(|entry| entry.canvas.read(cx).size_with_extra_height(header))
+            .and_then(|entry| entry.canvas.read(cx).painted_size())
             .unwrap_or_else(|| self.default_terminal_size(cx))
     }
 
@@ -1130,19 +1409,30 @@ impl WorkspaceView {
         };
         let now = self.person_at();
         let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
-        // A list of terminals may have been faster and given it a tab.
-        if untouched && summary.is_some() && self.workspace.active_pane() != Some(new_pane) {
+        // A list of terminals may have been faster and given it a tab. One the person has named,
+        // pinned or split stays, and is gone to instead.
+        let arranged = self
+            .workspace
+            .projects()
+            .iter()
+            .flat_map(|project| &project.tabs)
+            .find(|tab| tab.root.contains_pane(new_pane))
+            .is_some_and(|tab| {
+                tab.custom_title.is_some()
+                    || tab.pinned
+                    || !tab.pane_titles.is_empty()
+                    || tab.pane_count() > 1
+            });
+        if untouched
+            && !arranged
+            && summary.is_some()
+            && self.workspace.active_pane() != Some(new_pane)
+        {
             let _ = self.workspace.close_pane(new_pane);
         }
         let replaced = match summary {
             Some(summary) if untouched && self.workspace.replace_pane(slot, new_pane).is_ok() => {
-                self.cleanup_closed_pane_control_plane(slot);
-                if let Some(removed) = self.panes.remove(&slot) {
-                    removed
-                        .canvas
-                        .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-                }
-                self.last_reported_sizes.remove(&slot);
+                self.forget_replaced(slot, window, cx);
                 self.daemon.close_pane(slot, false);
                 if !follow && self.workspace.active_pane() == Some(new_pane) {
                     // What the person types next was not meant for the agent.
@@ -1161,6 +1451,9 @@ impl WorkspaceView {
         if self.workspace.contains_pane(new_pane) {
             self.resume.memory.forget(slot);
             if let Some(session) = session {
+                if let Some(kind) = session.tool.as_deref().and_then(agent_of) {
+                    self.agent_bar.panes.expect(new_pane, kind, Instant::now());
+                }
                 self.resume.memory.adopt(new_pane, session);
                 self.refresh_tab_metadata_for_pane(new_pane);
             }
@@ -1173,6 +1466,74 @@ impl WorkspaceView {
 mod tests {
     use super::*;
     use crate::state_persist::{StatePersistError, load_ui_state, save_ui_state};
+
+    fn tab(panes: &[u64]) -> PersistedTab {
+        PersistedTab {
+            pane_ids: panes.to_vec(),
+            ..PersistedTab::default()
+        }
+    }
+
+    #[test]
+    fn only_a_terminal_never_shown_here_may_be_replaced() {
+        let mut state = ResumeState::default();
+        state.pane_shown(PaneId(11));
+        // The connection drops, and comes back to the same daemon.
+        state.connection_lost();
+        assert!(!state.may_replace(PaneId(11)));
+        assert!(state.may_replace(PaneId(12)));
+    }
+
+    /// One shell of a split keeps ending while the other lives.
+    #[test]
+    fn a_split_given_up_lets_its_live_terminals_have_their_own_tabs() {
+        let mut state = ResumeState::default();
+        let mut split = tab(&[1, 2]);
+        split.opened = BTreeMap::from([(1, 11), (2, 12)]);
+        state.queue(ProjectId(1), vec![split]);
+        let only_first = |pane| pane == PaneId(11);
+        let kept = state.settle(only_first);
+        assert_eq!(kept, BTreeSet::from([PaneId(11)]));
+        assert!(state.has_recall(ProjectId(1)));
+
+        for own in &mut state.pending {
+            own.tab.opened.insert(2, 13);
+        }
+        assert!(state.settle(only_first).is_empty());
+        assert!(!state.has_recall(ProjectId(1)));
+        // The tab itself still waits, whole.
+        assert_eq!(state.recall_of(ProjectId(1)), [tab(&[1, 2])]);
+    }
+
+    #[test]
+    fn a_tab_closed_here_does_not_come_back_from_another_windows_file() {
+        let mut state = ResumeState::default();
+        state.pane_closed(PaneId(11));
+        let mut waiting = tab(&[1]);
+        waiting.opened = BTreeMap::from([(1, 11)]);
+        let file = PersistedWorkspace {
+            tabs: vec![tab(&[11]), tab(&[12])],
+            recall: vec![waiting],
+            ..PersistedWorkspace::default()
+        };
+        let tabs = state.tabs_from(file, |_| true, |_| false);
+        let left: Vec<_> = tabs.iter().map(|tab| tab.pane_ids.as_slice()).collect();
+        assert_eq!(left, [[12].as_slice()]);
+    }
+
+    /// The app was killed after a tab's shells were asked for and before the file could say so.
+    #[test]
+    fn a_tab_placed_here_does_not_come_back_from_the_file() {
+        let mut state = ResumeState::default();
+        let mut saved = tab(&[1]);
+        saved.asked = BTreeMap::from([(1, 71)]);
+        state.placed.extend(saved.asked.values());
+        let file = PersistedWorkspace {
+            recall: vec![saved],
+            ..PersistedWorkspace::default()
+        };
+        assert!(state.tabs_from(file, |_| true, |_| false).is_empty());
+    }
 
     /// Two windows start after a restart: the one that may not open the tabs still saves the file.
     #[test]
