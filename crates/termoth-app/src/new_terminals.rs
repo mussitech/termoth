@@ -58,6 +58,8 @@ pub enum NewTerminalCommand {
 pub struct ShellOption {
     pub name: SharedString,
     pub path: String,
+    /// The other paths the same shell goes by.
+    pub also: Vec<String>,
 }
 
 /// The shells on this machine now. Looks at files only.
@@ -69,6 +71,11 @@ pub fn shell_options() -> Vec<ShellOption> {
             Some(ShellOption {
                 name: shell.name.into(),
                 path: shell.path.into_os_string().into_string().ok()?,
+                also: shell
+                    .also
+                    .into_iter()
+                    .filter_map(|path| path.into_os_string().into_string().ok())
+                    .collect(),
             })
         })
         .collect()
@@ -113,10 +120,13 @@ impl NewTerminalChoice {
     pub fn resolve_shell(&self, listed: &[ShellOption]) -> (Option<String>, Option<SharedString>) {
         match &self.terminal_shell {
             None | Some(ShellChoice::System) => (None, None),
-            Some(ShellChoice::Path(path)) if listed.iter().any(|shell| &shell.path == path) => {
-                (Some(path.clone()), None)
-            }
-            Some(ShellChoice::Path(path)) => (None, Some(path.clone().into())),
+            Some(ShellChoice::Path(path)) => listed
+                .iter()
+                .find(|shell| shell.path == *path || shell.also.contains(path))
+                .map_or_else(
+                    || (None, Some(path.clone().into())),
+                    |shell| (Some(shell.path.clone()), None),
+                ),
         }
     }
 }
