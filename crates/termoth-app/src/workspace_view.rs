@@ -37,9 +37,9 @@ use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
     AgentViewModel, ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES,
-    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerLink, append_composer_input,
+    MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerCursorView, PeerLink, append_composer_input,
     append_composer_paste, clickable_peer_keys, effective_peer_filter, filter_inline_approvals,
-    group_peers, render_agent_view, sanitize_composer_input, step_peer_cursor,
+    group_peers, offline_group_shown, render_agent_view, sanitize_composer_input, step_peer_cursor,
     validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
@@ -52,7 +52,8 @@ use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
 use crate::chrome::daemon_restart::{
-    DaemonRestartActions, DaemonRestartDialog, render_confirmation, render_daemon_restart,
+    DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
+    render_daemon_restart,
 };
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
@@ -73,7 +74,9 @@ use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, rende
 use crate::chrome::panel_resize::{
     AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize,
 };
-use crate::chrome::peer_actions::{ForgetDialog, ForgetPlan, ForgetTarget, PeerForget};
+use crate::chrome::peer_actions::{
+    ForgetDialog, ForgetPlan, ForgetReport, ForgetTarget, PeerForget, is_forgettable_name,
+};
 use crate::chrome::settings_sheet::{
     SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
     render_settings_sheet,
@@ -139,7 +142,7 @@ pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
 /// Cooldown after any blocking P0/P1 ask shift (insertion, reorder, or removal) while the
 /// Pending Asks Hub is open, blocking Approve/Deny actions so a race can never hijack a
 /// keystroke or click.
-const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
+pub(crate) const ASKS_HUB_REORDER_ACTION_GUARD: Duration = Duration::from_millis(350);
 /// Longer than the usual delay before a held key repeats (X11 defaults to 660 ms).
 // shortcut: a longer custom delay gets through; read the system's setting if someone has one.
 const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
@@ -443,8 +446,8 @@ pub struct WorkspaceView {
     agent_peer_filter_focused: bool,
     agent_offline_peers_expanded: bool,
     /// The peer the arrow keys are on, by the daemon's key.
-    // shortcut: the roster does not scroll to it; add that when a list outgrows the window.
     agent_peer_cursor: Option<u64>,
+    agent_peer_cursor_view: PeerCursorView,
     peer_forget: PeerForget,
     /// Set while the view says that the pane of the last opened peer had closed.
     peer_closed_notice: Option<PeerClosedNotice>,
@@ -750,6 +753,7 @@ impl WorkspaceView {
             agent_peer_filter_focused: false,
             agent_offline_peers_expanded: false,
             agent_peer_cursor: None,
+            agent_peer_cursor_view: PeerCursorView::default(),
             peer_forget: PeerForget::default(),
             peer_closed_notice: None,
             enter_repeat_guard: EnterRepeatGuard::default(),
@@ -2905,7 +2909,7 @@ impl WorkspaceView {
     ) -> bool {
         let peers = self.agent_peer_items();
         let filter = effective_peer_filter(peers.len(), &self.agent_peer_filter.query);
-        let offline_shown = self.agent_offline_peers_expanded || !filter.trim().is_empty();
+        let offline_shown = offline_group_shown(self.agent_offline_peers_expanded, filter);
         let keys = clickable_peer_keys(&group_peers(&peers, filter), offline_shown);
         match key {
             "escape" => {
@@ -2920,6 +2924,7 @@ impl WorkspaceView {
             "up" | "down" => {
                 self.agent_peer_cursor =
                     step_peer_cursor(&keys, self.agent_peer_cursor, key == "down");
+                self.agent_peer_cursor_view.reveal();
                 self.agent_peer_cursor.is_some()
             }
             "enter" => {
@@ -2929,13 +2934,59 @@ impl WorkspaceView {
                 let Some(PeerLink::InPane { pane_id, .. }) = selected.map(|peer| &peer.link) else {
                     return false;
                 };
-                if !held {
+                // A row scrolled out of view is shown first; the next press goes to it.
+                if !held && self.agent_peer_cursor_view.is_out_of_view() {
+                    self.agent_peer_cursor_view.reveal();
+                } else if !held {
                     self.open_peer_pane(*pane_id, JumpTrigger::Enter, window, cx);
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    /// An open confirmation captures every key; Enter acts on the focused button. `false` with
+    /// none open.
+    fn handle_confirmation_key(
+        &mut self,
+        key: &str,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let restart = self.daemon_restart_dialog.is_some();
+        let focused = match (
+            self.daemon_restart_dialog.as_mut(),
+            self.peer_forget.dialog.as_mut(),
+        ) {
+            (Some(dialog), _) => &mut dialog.restart_focused,
+            (None, Some(dialog)) => &mut dialog.confirm_focused,
+            (None, None) => return false,
+        };
+        let confirm = match key {
+            "escape" => false,
+            "enter" | "space" if !held => {
+                let confirm = *focused;
+                // Its auto-repeat must not reach what is behind the dialog.
+                if key == "enter" {
+                    self.enter_repeat_guard.arm(Instant::now());
+                }
+                confirm
+            }
+            "tab" | "left" | "right" => {
+                *focused = !*focused;
+                return true;
+            }
+            _ => return true,
+        };
+        match (restart, confirm) {
+            (true, true) => self.confirm_daemon_restart(window, cx),
+            (true, false) => self.cancel_daemon_restart(window, cx),
+            (false, true) => self.confirm_forget_peers(window, cx),
+            (false, false) => self.cancel_forget_peers(window, cx),
+        }
+        true
     }
 
     fn ask_forget_peers(&mut self, keys: &[u64], window: &mut Window, cx: &mut Context<Self>) {
@@ -2948,7 +2999,7 @@ impl WorkspaceView {
             .filter_map(|key| {
                 peers
                     .iter()
-                    .find(|peer| peer.key == *key && peer.link == PeerLink::Closed)
+                    .find(|peer| peer.key == *key && peer.forgettable)
             })
             .map(|peer| ForgetTarget {
                 name: peer.name.to_string(),
@@ -2966,6 +3017,7 @@ impl WorkspaceView {
         self.peer_forget.dialog = Some(ForgetDialog {
             plan,
             confirm_focused: false,
+            presses: PressGuard::new(Instant::now()),
         });
         self.sync_focus(window, cx);
     }
@@ -2985,11 +3037,12 @@ impl WorkspaceView {
             return;
         }
         if self.daemon.forget_mthop_sessions(dialog.plan.requests()) {
-            self.peer_forget.report.clear();
+            self.peer_forget.report = None;
             self.peer_forget.running = Some(dialog.plan);
         } else {
-            self.peer_forget.report =
-                vec!["Nothing was forgotten: the daemon is not connected.".to_owned()];
+            self.peer_forget.report = Some(ForgetReport::notice(
+                "Nothing was forgotten: the daemon is not connected.",
+            ));
         }
     }
 
@@ -2998,7 +3051,7 @@ impl WorkspaceView {
             return;
         }
         self.close_transient_overlays(cx);
-        self.daemon_restart_dialog = Some(DaemonRestartDialog::default());
+        self.daemon_restart_dialog = Some(DaemonRestartDialog::open(Instant::now()));
         self.sync_focus(window, cx);
     }
 
@@ -3767,7 +3820,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
                 if let Some(plan) = self.peer_forget.running.take() {
-                    self.peer_forget.report = plan.report(&reply, |raw| self.sanitize(raw));
+                    self.peer_forget.report = Some(plan.report(&reply, |raw| self.sanitize(raw)));
                     // Forgetting also deletes messages, which may have been open questions.
                     self.daemon.list_mthop_peers_and_asks();
                 }
@@ -5241,44 +5294,7 @@ impl WorkspaceView {
             return;
         }
 
-        // The restart confirmation captures every key; Enter acts on the focused button.
-        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
-            match key {
-                "escape" => self.cancel_daemon_restart(window, cx),
-                "tab" | "left" | "right" => dialog.restart_focused = !dialog.restart_focused,
-                "enter" | "space" if !event.is_held => {
-                    if dialog.restart_focused {
-                        self.confirm_daemon_restart(window, cx);
-                    } else {
-                        self.cancel_daemon_restart(window, cx);
-                    }
-                }
-                _ => {}
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        // The forget confirmation captures every key in the same way.
-        if let Some(dialog) = self.peer_forget.dialog.as_mut() {
-            match key {
-                "escape" => self.cancel_forget_peers(window, cx),
-                "tab" | "left" | "right" => dialog.confirm_focused = !dialog.confirm_focused,
-                "enter" | "space" if !event.is_held => {
-                    let confirm = dialog.confirm_focused;
-                    // Its auto-repeat must not reach the list behind the dialog.
-                    if key == "enter" {
-                        self.enter_repeat_guard.arm(Instant::now());
-                    }
-                    if confirm {
-                        self.confirm_forget_peers(window, cx);
-                    } else {
-                        self.cancel_forget_peers(window, cx);
-                    }
-                }
-                _ => {}
-            }
+        if self.handle_confirmation_key(key, event.is_held, window, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -6142,7 +6158,11 @@ impl WorkspaceView {
                     Some(MthopPeerLocation::Outside) => PeerLink::Outside,
                     Some(MthopPeerLocation::Closed) => PeerLink::Closed,
                 };
+                let forgettable = link == PeerLink::Closed
+                    && name.as_ref() == peer.name
+                    && is_forgettable_name(&peer.name);
                 AgentPeerItem {
+                    forgettable,
                     key: place.map_or(0, |place| place.key),
                     link,
                     name,
@@ -6508,12 +6528,8 @@ impl WorkspaceView {
             peer_pane_closed: self.peer_closed_notice.is_some(),
             can_forget: self.control_plane.mthop_can_forget,
             forgetting: self.peer_forget.running.clone(),
-            peer_report: self
-                .peer_forget
-                .report
-                .iter()
-                .map(|line| SharedString::from(line.clone()))
-                .collect(),
+            peer_report: self.peer_forget.report.clone(),
+            cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
             timeline_filter_label,
@@ -7299,7 +7315,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.peer_forget.report.clear();
+                        this.peer_forget.report = None;
                         cx.notify();
                     });
                 })
@@ -8710,7 +8726,7 @@ impl Render for WorkspaceView {
             ));
         }
 
-        if let Some(dialog) = self.daemon_restart_dialog {
+        if let Some(dialog) = &self.daemon_restart_dialog {
             let restart_actions = DaemonRestartActions {
                 on_confirm: {
                     let view = view.clone();
@@ -8759,6 +8775,7 @@ impl Render for WorkspaceView {
                 &theme,
                 dialog.plan.confirmation(),
                 dialog.confirm_focused,
+                &dialog.presses,
                 &forget_actions,
             ));
         }

@@ -4,11 +4,28 @@ use std::fmt;
 
 use termoth_protocol::{MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest};
 
-use crate::chrome::daemon_restart::ConfirmationText;
+use crate::chrome::daemon_restart::{ConfirmationText, ListedName, PressGuard};
 use crate::runtime::MthopForgetReply;
 
-/// The longest name `mthop` takes; a longer one is cut in what the person reads.
-const MAX_NAME_CHARS: usize = 64;
+/// The longest name the daemon forgets.
+const MAX_NAME_LEN: usize = 64;
+
+/// Names `mthop` keeps for itself.
+const RESERVED_NAMES: [&str; 5] = ["cli", "mthop", "all", "user", "@user"];
+
+/// Whether the daemon forgets a session of this name. A copy of the daemon's rule, which it does
+/// not export (`mthop_forget::is_forgettable_name`); the daemon has the last word.
+#[must_use]
+pub fn is_forgettable_name(name: &str) -> bool {
+    name.len() <= MAX_NAME_LEN
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !RESERVED_NAMES
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
 
 /// Names listed in a confirmation before the rest are only counted.
 const MAX_NAMES_SHOWN: usize = 8;
@@ -46,13 +63,7 @@ impl fmt::Debug for ForgetPlan {
 impl ForgetPlan {
     /// `None` when there is nothing to forget.
     #[must_use]
-    pub fn new(mut targets: Vec<ForgetTarget>) -> Option<Self> {
-        for target in &mut targets {
-            if target.name.chars().count() > MAX_NAME_CHARS {
-                target.name = target.name.chars().take(MAX_NAME_CHARS - 1).collect();
-                target.name.push('…');
-            }
-        }
+    pub fn new(targets: Vec<ForgetTarget>) -> Option<Self> {
         (!targets.is_empty()).then_some(Self { targets })
     }
 
@@ -66,48 +77,44 @@ impl ForgetPlan {
         self.targets.iter().any(|target| target.request.key == key)
     }
 
+    /// Lists the sessions that lose messages first.
     #[must_use]
     pub fn confirmation(&self) -> ConfirmationText {
+        let total = self.targets.len();
         let pending: u64 = self
             .targets
             .iter()
             .map(|target| u64::from(target.request.pending_messages))
             .sum();
-        let (title, removed, history, confirm) = match self.targets.as_slice() {
-            [one] => (
-                format!("Forget \"{}\"?", one.name),
-                "This removes the session from the list.".to_owned(),
-                format!(
-                    "The rest of its history is kept as \"{} (forgotten)\".",
-                    one.name
-                ),
+        let mut listed: Vec<&ForgetTarget> = self.targets.iter().collect();
+        listed.sort_by_key(|target| target.request.pending_messages == 0);
+        let names: Vec<ListedName> = listed
+            .into_iter()
+            .take(MAX_NAMES_SHOWN)
+            .map(|target| ListedName {
+                name: target.name.clone().into(),
+                note: (target.request.pending_messages > 0)
+                    .then(|| format!("{} undelivered", target.request.pending_messages).into()),
+            })
+            .collect();
+        let more =
+            (total > names.len()).then(|| format!("and {} more", total - names.len()).into());
+        let (title, body, to, history, confirm) = if total == 1 {
+            (
+                "Forget this session?".to_owned(),
+                "This removes it from the list:",
+                "it",
+                "The rest of its history is kept under its name followed by \"(forgotten)\".",
                 "Forget".to_owned(),
-            ),
-            many => {
-                let mut names: Vec<&str> = many
-                    .iter()
-                    .take(MAX_NAMES_SHOWN)
-                    .map(|target| target.name.as_str())
-                    .collect();
-                let more = format!("and {} more", many.len() - names.len());
-                if many.len() > names.len() {
-                    names.push(&more);
-                }
-                (
-                    format!("Forget {} closed sessions?", many.len()),
-                    format!(
-                        "This removes these sessions from the list: {}.",
-                        names.join(", ")
-                    ),
-                    "The rest of their history is kept as \"<name> (forgotten)\".".to_owned(),
-                    format!("Forget {}", many.len()),
-                )
-            }
-        };
-        let to = if self.targets.len() == 1 {
-            "it"
+            )
         } else {
-            "them"
+            (
+                format!("Forget {total} closed sessions?"),
+                "This removes these sessions from the list:",
+                "them",
+                "The rest of their history is kept under each name followed by \"(forgotten)\".",
+                format!("Forget {total}"),
+            )
         };
         let deleted = match pending {
             0 => format!("No undelivered message sent to {to} will be deleted."),
@@ -117,107 +124,146 @@ impl ForgetPlan {
         ConfirmationText {
             id: "forget-sessions",
             title: title.into(),
-            body: format!("{removed} {deleted} {history} The conversation files are not touched.")
+            body: body.into(),
+            names,
+            more,
+            after: Some(
+                format!(
+                    "{deleted} An agent waiting for an answer from {to} is told that none will \
+                     come. {history} The conversation files are not touched."
+                )
                 .into(),
+            ),
             confirm: confirm.into(),
         }
     }
 
+    /// What to show while the request runs: a sentence, and the name when there is only one.
     #[must_use]
-    pub fn progress(&self) -> String {
-        let what = match self.targets.as_slice() {
-            [one] => one.name.clone(),
-            many => format!("{} sessions", many.len()),
-        };
-        format!("Forgetting {what}… this can take up to a minute.")
+    pub fn progress(&self) -> (String, Option<&str>) {
+        match self.targets.as_slice() {
+            [one] => (
+                "Forgetting, this can take up to a minute:".to_owned(),
+                Some(one.name.as_str()),
+            ),
+            many => (
+                format!(
+                    "Forgetting {} sessions, this can take up to a minute.",
+                    many.len()
+                ),
+                None,
+            ),
+        }
     }
 
-    /// What to tell the person, one line each. `clean` sanitises the daemon's own text.
+    /// What to tell the person. `clean` sanitises the daemon's own text.
     #[must_use]
-    pub fn report(&self, reply: &MthopForgetReply, clean: impl Fn(&str) -> String) -> Vec<String> {
+    pub fn report(&self, reply: &MthopForgetReply, clean: impl Fn(&str) -> String) -> ForgetReport {
+        // A reason is put inside a sentence of the app's, which has its own punctuation.
+        let reason = |raw: &str| clean(raw).trim_end_matches('.').to_owned();
         let results = match reply {
             MthopForgetReply::Answered(results) => results,
             MthopForgetReply::Unsupported => {
-                return vec![
-                    "Nothing was forgotten: this daemon is too old to forget sessions.".to_owned(),
-                ];
+                return ForgetReport::notice(
+                    "Nothing was forgotten: this daemon is too old to forget sessions.",
+                );
             }
             MthopForgetReply::TooManySessions => {
-                return vec!["Nothing was forgotten: too many sessions in one request.".to_owned()];
+                return ForgetReport::notice(
+                    "Nothing was forgotten: too many sessions in one request.",
+                );
             }
             MthopForgetReply::TooManyPending => {
-                return vec![
-                    "Nothing was forgotten: earlier forget requests are still running.".to_owned(),
-                ];
+                return ForgetReport::notice(
+                    "Nothing was forgotten: earlier forget requests are still running.",
+                );
             }
             MthopForgetReply::NoAnswer => {
-                return vec![
+                return ForgetReport::notice(
                     "Forget sessions: the daemon did not answer in time, so the result is \
-                     unknown. Check the list."
-                        .to_owned(),
-                ];
+                     unknown. Check the list.",
+                );
             }
-            MthopForgetReply::Failed(reason) => {
-                return vec![format!(
+            MthopForgetReply::Failed(raw) => {
+                return ForgetReport::notice(format!(
                     "Forget sessions: the result is unknown ({}). Check the list.",
-                    clean(reason)
-                )];
+                    reason(raw)
+                ));
             }
         };
-        self.targets
-            .iter()
-            .map(|target| {
-                let outcome = results
-                    .iter()
-                    .find(|result| result.key == target.request.key)
-                    .map(|result| &result.outcome);
-                let line = match outcome {
-                    Some(MthopForgetOutcome::Forgotten) => "forgotten.".to_owned(),
-                    Some(MthopForgetOutcome::Refused(why)) => match why {
-                        MthopForgetRefusal::StillOpen => {
-                            "not forgotten, it is still open.".to_owned()
-                        }
-                        MthopForgetRefusal::InvalidName => {
-                            "not forgotten, its name cannot be given to mthop.".to_owned()
-                        }
-                        MthopForgetRefusal::Gone => "not confirmed, it is no longer listed under \
-                                                     this name (renamed, removed, or the daemon \
-                                                     restarted)."
-                            .to_owned(),
-                        MthopForgetRefusal::Changed => {
-                            "not forgotten, it was used or got more messages since you saw it."
-                                .to_owned()
-                        }
-                    },
-                    // The daemon also fails one it ran `mthop` for and could not read back.
-                    Some(MthopForgetOutcome::Failed(reason)) => {
-                        format!("not confirmed as forgotten: {}.", clean(reason))
+        let mut report = ForgetReport::default();
+        for target in &self.targets {
+            let outcome = results
+                .iter()
+                .find(|result| result.key == target.request.key)
+                .map(|result| &result.outcome);
+            let sentence = match outcome {
+                Some(MthopForgetOutcome::Forgotten) => {
+                    report.forgotten.push(target.name.clone());
+                    continue;
+                }
+                Some(MthopForgetOutcome::Refused(why)) => match why {
+                    MthopForgetRefusal::StillOpen => "Not forgotten, still open:".to_owned(),
+                    MthopForgetRefusal::InvalidName => {
+                        "Not forgotten, mthop cannot be given this name:".to_owned()
                     }
-                    None => "the daemon gave no answer for it.".to_owned(),
-                };
-                format!("{}: {line}", target.name)
-            })
-            .collect()
+                    MthopForgetRefusal::Gone => "Not confirmed, no longer listed under this name \
+                                                 (renamed, removed, or the daemon restarted):"
+                        .to_owned(),
+                    MthopForgetRefusal::Changed => {
+                        "Not forgotten, used or got more messages since you saw it:".to_owned()
+                    }
+                },
+                // The daemon also fails one it ran `mthop` for and could not read back.
+                Some(MthopForgetOutcome::Failed(raw)) => {
+                    format!("Not confirmed as forgotten ({}):", reason(raw))
+                }
+                None => "The daemon gave no answer for:".to_owned(),
+            };
+            report.kept.push((sentence, target.name.clone()));
+        }
+        report
+    }
+}
+
+/// How a request ended. Names are kept apart from the app's sentences.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ForgetReport {
+    /// The names the daemon reports as forgotten, and no others.
+    pub forgotten: Vec<String>,
+    /// A sentence and the name it is about, for every other session of an answer.
+    pub kept: Vec<(String, String)>,
+    /// Set, with no names, when there was no answer per session.
+    pub notice: Option<String>,
+}
+
+impl ForgetReport {
+    #[must_use]
+    pub fn notice(text: impl Into<String>) -> Self {
+        Self {
+            notice: Some(text.into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl fmt::Debug for ForgetReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForgetReport")
+            .field("forgotten_len", &self.forgotten.len())
+            .field("kept_len", &self.kept.len())
+            .field("notice_len", &self.notice.as_deref().map(str::len))
+            .finish()
     }
 }
 
 /// The forget flow of one window: the open confirmation, the request running and what it said.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PeerForget {
     pub dialog: Option<ForgetDialog>,
     pub running: Option<ForgetPlan>,
-    /// How the last request ended, one line each.
-    pub report: Vec<String>,
-}
-
-impl fmt::Debug for PeerForget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PeerForget")
-            .field("dialog", &self.dialog)
-            .field("running", &self.running)
-            .field("report_len", &self.report.len())
-            .finish()
-    }
+    /// How the last request ended.
+    pub report: Option<ForgetReport>,
 }
 
 /// Keyboard focus starts on Cancel.
@@ -225,6 +271,7 @@ impl fmt::Debug for PeerForget {
 pub struct ForgetDialog {
     pub plan: ForgetPlan,
     pub confirm_focused: bool,
+    pub presses: PressGuard,
 }
 
 #[cfg(test)]
@@ -247,15 +294,39 @@ mod tests {
     #[test]
     fn confirmation_counts_what_is_deleted_and_sends_what_was_seen() {
         assert!(ForgetPlan::new(Vec::new()).is_none());
-        let targets = vec![target(1, 2), target(2, 3)];
+        // Ten sessions, of which only the last two have messages.
+        let targets: Vec<_> = (1..=10)
+            .map(|key| target(key, if key > 8 { 20 } else { 0 }))
+            .collect();
         let sent: Vec<_> = targets.iter().map(|target| target.request).collect();
         let Some(plan) = ForgetPlan::new(targets) else {
-            panic!("two targets make a plan");
+            panic!("ten targets make a plan");
         };
         assert_eq!(plan.requests(), sent);
-        let body = plan.confirmation().body;
-        assert!(body.contains("peer-1, peer-2") && body.contains("5 messages"));
-        assert!(body.contains("conversation files are not touched"));
+        let text = plan.confirmation();
+        let listed: Vec<_> = text.names.iter().map(|listed| &*listed.name).collect();
+        assert_eq!(listed.len(), MAX_NAMES_SHOWN);
+        assert_eq!(listed[..2], ["peer-9", "peer-10"]);
+        assert!(text.names[..2].iter().all(|listed| listed.note.is_some()));
+        assert!(text.names[2..].iter().all(|listed| listed.note.is_none()));
+        assert!(text.more.is_some_and(|more| more.contains('2')));
+        assert!(text.after.is_some_and(|after| after.contains("40")));
+    }
+
+    #[test]
+    fn only_names_the_daemon_takes_are_offered() {
+        assert!(is_forgettable_name("build-agent_2.x"));
+        assert!(is_forgettable_name(&"a".repeat(MAX_NAME_LEN)));
+        for name in [
+            "",
+            "-rf",
+            "x. No undelivered message will be deleted",
+            "All",
+            "caf\u{e9}",
+            &"a".repeat(MAX_NAME_LEN + 1),
+        ] {
+            assert!(!is_forgettable_name(name), "{}", name.len());
+        }
     }
 
     #[test]
@@ -279,15 +350,11 @@ mod tests {
             .zip(outcomes)
             .map(|(key, outcome)| MthopForgetResult { key, outcome })
             .collect();
-        let lines = plan.report(&MthopForgetReply::Answered(results), str::to_owned);
-        assert_eq!(lines.len(), 7);
-        assert_eq!(lines[0], "peer-1: forgotten.");
-        assert!(
-            lines[1..]
-                .iter()
-                .all(|line| !line.ends_with(": forgotten."))
-        );
-        assert!(lines[5].contains("no mthop") && lines[6].starts_with("peer-7:"));
+        let report = plan.report(&MthopForgetReply::Answered(results), str::to_owned);
+        assert_eq!(report.forgotten, ["peer-1"]);
+        let kept: Vec<_> = report.kept.iter().map(|(_, name)| name.clone()).collect();
+        let others: Vec<_> = (2..=7).map(|key| format!("peer-{key}")).collect();
+        assert_eq!(kept, others);
         for reply in [
             MthopForgetReply::Unsupported,
             MthopForgetReply::TooManySessions,
@@ -295,13 +362,9 @@ mod tests {
             MthopForgetReply::NoAnswer,
             MthopForgetReply::Failed("lost".to_owned()),
         ] {
-            let lines = plan.report(&reply, str::to_owned);
-            assert!(lines.len() == 1 && !lines[0].contains(": forgotten"));
-            let unknown = matches!(
-                reply,
-                MthopForgetReply::NoAnswer | MthopForgetReply::Failed(_)
-            );
-            assert_eq!(lines[0].contains("unknown"), unknown);
+            let report = plan.report(&reply, str::to_owned);
+            assert!(report.forgotten.is_empty() && report.kept.is_empty());
+            assert!(report.notice.is_some());
         }
     }
 }

@@ -70,7 +70,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGET_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How a request to forget sessions ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MthopForgetReply {
     /// One result per session.
     Answered(Vec<MthopForgetResult>),
@@ -82,6 +82,23 @@ pub enum MthopForgetReply {
     /// A sanitised reason.
     Failed(String),
 }
+
+impl fmt::Debug for MthopForgetReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answered(results) => f.debug_tuple("Answered").field(results).finish(),
+            Self::Unsupported => f.write_str("Unsupported"),
+            Self::TooManySessions => f.write_str("TooManySessions"),
+            Self::TooManyPending => f.write_str("TooManyPending"),
+            Self::NoAnswer => f.write_str("NoAnswer"),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for a daemon that acknowledged `Shutdown` to stop listening.
 /// Above the daemon's own shutdown limits: connection drain, pane close and store close.
@@ -2517,14 +2534,21 @@ async fn fetch_and_emit_asks(
 }
 
 /// The peers with their places, or the peers alone from a daemon too old to place them.
+/// `can_forget` keeps the answer for the connection, so the version is asked for only once.
 async fn read_peers(
     client: &DaemonClient,
+    can_forget: &mut Option<bool>,
 ) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>, bool), DaemonError> {
     let Some(located) = client.list_mthop_peer_locations().await? else {
         return Ok((client.list_mthop_peers().await?, Vec::new(), false));
     };
-    // The daemon runs on this machine, and it cannot run `mthop` on Windows.
-    let can_forget = !cfg!(windows) && client.ping().await?.1 >= MTHOP_FORGET_MIN_MINOR;
+    let can_forget = match *can_forget {
+        Some(known) => known,
+        // The daemon runs on this machine, and it cannot run `mthop` on Windows.
+        None => {
+            *can_forget.insert(!cfg!(windows) && client.ping().await?.1 >= MTHOP_FORGET_MIN_MINOR)
+        }
+    };
     let (peers, places) = located
         .into_iter()
         .map(|located| {
@@ -2543,11 +2567,12 @@ async fn fetch_and_emit_peers(
     event_tx: &async_channel::Sender<DaemonUiEvent>,
     connection_generation: u64,
     enabled: bool,
+    can_forget: &mut Option<bool>,
 ) -> bool {
     if !enabled {
         return true;
     }
-    match run_rpc(read_peers(client)).await {
+    match run_rpc(read_peers(client, can_forget)).await {
         Ok((peers, places, can_forget)) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
@@ -2815,6 +2840,7 @@ async fn execute_control_plane_refresh(
     connection_generation: u64,
     req: ControlPlaneRefreshRequest,
     hooks: &mut HookFeed,
+    can_forget: &mut Option<bool>,
 ) -> bool {
     if req.mask.hooks_reload {
         hooks.cursor = None;
@@ -2827,7 +2853,13 @@ async fn execute_control_plane_refresh(
             connection_generation,
             req.mask.asks,
         ),
-        fetch_and_emit_peers(client, event_tx, connection_generation, req.mask.peers),
+        fetch_and_emit_peers(
+            client,
+            event_tx,
+            connection_generation,
+            req.mask.peers,
+            can_forget,
+        ),
         fetch_and_emit_timeline(
             client,
             event_tx,
@@ -2860,6 +2892,8 @@ async fn run_control_plane_worker(
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
+    // This worker serves one connection.
+    let mut can_forget = None;
 
     loop {
         let mut req = refresh_state.take_pending();
@@ -2889,6 +2923,7 @@ async fn run_control_plane_worker(
                 connection_generation,
                 req,
                 &mut hooks,
+                &mut can_forget,
             )
             .await
             {

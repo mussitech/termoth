@@ -1,5 +1,7 @@
+use std::cell::Cell;
+use std::fmt;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
@@ -7,12 +9,57 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::{UiAction, overlay_hairline, ui_body_font, ui_label_font};
+use crate::chrome::asks_hub::badge_chip;
+use crate::chrome::{UiAction, chrome_hairline, overlay_hairline, ui_body_font, ui_label_font};
+use crate::workspace_view::ASKS_HUB_REORDER_ACTION_GUARD;
+
+/// Which pointer presses a confirmation acts on, so that the click that opened it cannot also
+/// answer it. Judged by the press, see [`crate::chrome::click_sequence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressGuard {
+    opened_at: Instant,
+    accepted: Rc<Cell<bool>>,
+}
+
+impl PressGuard {
+    #[must_use]
+    pub fn new(opened_at: Instant) -> Self {
+        Self {
+            opened_at,
+            accepted: Rc::default(),
+        }
+    }
+
+    /// Records a press. A second or later click of a sequence, or a press just after the dialog
+    /// opened, is not accepted.
+    pub fn press(&self, click_count: usize, now: Instant) -> bool {
+        let accepted = click_count <= 1
+            && now.saturating_duration_since(self.opened_at) >= ASKS_HUB_REORDER_ACTION_GUARD;
+        self.accepted.set(accepted);
+        accepted
+    }
+
+    /// Whether the press of this release was accepted; each press answers once.
+    fn take(&self) -> bool {
+        self.accepted.replace(false)
+    }
+}
 
 /// Confirmation state. Keyboard focus starts on Cancel.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonRestartDialog {
     pub restart_focused: bool,
+    pub presses: PressGuard,
+}
+
+impl DaemonRestartDialog {
+    #[must_use]
+    pub fn open(now: Instant) -> Self {
+        Self {
+            restart_focused: false,
+            presses: PressGuard::new(now),
+        }
+    }
 }
 
 /// Callbacks of the daemon restart confirmation.
@@ -32,7 +79,7 @@ impl std::fmt::Debug for DaemonRestartActions {
 #[must_use]
 pub fn render_daemon_restart(
     theme: &TermothTheme,
-    dialog: DaemonRestartDialog,
+    dialog: &DaemonRestartDialog,
     actions: &DaemonRestartActions,
 ) -> AnyElement {
     let text = ConfirmationText {
@@ -41,18 +88,73 @@ pub fn render_daemon_restart(
         body: "Every open terminal and tab closes, in all windows, and whatever runs in them \
                ends. Pending approvals are cancelled. Workspaces are kept."
             .into(),
+        names: Vec::new(),
+        more: None,
+        after: None,
         confirm: "Restart daemon".into(),
     };
-    render_confirmation(theme, text, dialog.restart_focused, actions)
+    render_confirmation(
+        theme,
+        text,
+        dialog.restart_focused,
+        &dialog.presses,
+        actions,
+    )
 }
 
 /// What a destructive confirmation says. `id` keeps its elements apart from other dialogs.
-#[derive(Debug)]
 pub struct ConfirmationText {
     pub id: &'static str,
     pub title: SharedString,
     pub body: SharedString,
+    /// What the action is about, one line each, apart from the app's own sentences.
+    pub names: Vec<ListedName>,
+    /// Says how many names are not listed.
+    pub more: Option<SharedString>,
+    pub after: Option<SharedString>,
     pub confirm: SharedString,
+}
+
+impl fmt::Debug for ConfirmationText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmationText")
+            .field("id", &self.id)
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("names_len", &self.names.len())
+            .field("more_len", &self.more.as_deref().map(str::len))
+            .field("after_len", &self.after.as_deref().map(str::len))
+            .field("confirm_len", &self.confirm.len())
+            .finish()
+    }
+}
+
+/// A name and what is said about it.
+pub struct ListedName {
+    pub name: SharedString,
+    pub note: Option<SharedString>,
+}
+
+impl fmt::Debug for ListedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedName")
+            .field("name_len", &self.name.len())
+            .field("note_len", &self.note.as_deref().map(str::len))
+            .finish()
+    }
+}
+
+/// A name from outside the app, in its own box so that it cannot read as the app's text.
+pub(crate) fn name_chip(theme: &TermothTheme, name: SharedString) -> gpui::Div {
+    badge_chip(
+        theme,
+        name,
+        theme.colors.noite,
+        chrome_hairline(theme),
+        theme.colors.papel,
+    )
+    .flex_shrink(1.0)
+    .min_w(px(0.0))
 }
 
 /// The app's confirmation of a destructive action: a scrim, Cancel and the action in red.
@@ -61,6 +163,7 @@ pub fn render_confirmation(
     theme: &TermothTheme,
     text: ConfirmationText,
     confirm_focused: bool,
+    presses: &PressGuard,
     actions: &DaemonRestartActions,
 ) -> AnyElement {
     let id = text.id;
@@ -69,6 +172,7 @@ pub fn render_confirmation(
 
     let button = |id: SharedString, label: SharedString, focused: bool, action: &UiAction| {
         let action = Rc::clone(action);
+        let (down, up) = (presses.clone(), presses.clone());
         let hover_bg = theme.colors.linha.alpha(0.45);
         div()
             .id(id)
@@ -87,9 +191,14 @@ pub fn render_confirmation(
             .line_height(label_lh)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                down.press(event.click_count, Instant::now());
+            })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                action(window, cx);
+                if up.take() {
+                    action(window, cx);
+                }
             })
             .child(label)
     };
@@ -119,11 +228,31 @@ pub fn render_confirmation(
         )
         .child(
             div()
+                .flex()
+                .flex_col()
+                .gap(theme.geometry.spacing_xs)
                 .font(body_font)
                 .text_size(body_size)
                 .line_height(body_lh)
                 .text_color(theme.colors.texto)
-                .child(text.body),
+                .child(text.body)
+                .children(text.names.into_iter().map(|listed| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.geometry.spacing_sm)
+                        .child(name_chip(theme, listed.name))
+                        .children(listed.note.map(|note| {
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.colors.apagado)
+                                .child(note)
+                        }))
+                }))
+                .children(text.more)
+                .children(text.after),
         )
         .child(
             div()
@@ -171,6 +300,7 @@ pub fn render_confirmation(
     };
 
     let on_cancel = Rc::clone(&actions.on_cancel);
+    let presses = presses.clone();
     div()
         .id(SharedString::from(format!("{id}-scrim")))
         .absolute()
@@ -184,10 +314,28 @@ pub fn render_confirmation(
         .items_center()
         .justify_center()
         .bg(theme.colors.noite.alpha(0.55))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
-            on_cancel(window, cx);
+            if presses.press(event.click_count, Instant::now()) {
+                on_cancel(window, cx);
+            }
         })
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_click_that_opened_a_confirmation_cannot_answer_it() {
+        let opened = Instant::now();
+        let later = opened + ASKS_HUB_REORDER_ACTION_GUARD;
+        let presses = PressGuard::new(opened);
+        assert!(!presses.press(1, opened) && !presses.take());
+        assert!(!presses.press(2, later) && !presses.take());
+        assert!(presses.press(1, later) && presses.take());
+        assert!(!presses.take());
+    }
 }

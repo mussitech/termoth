@@ -1,14 +1,15 @@
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, TextRun, WindowTextSystem, div, px,
+    Styled, TextRun, WindowTextSystem, canvas, div, point, px,
 };
 use termoth_protocol::{
-    MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
-    TimelineDiffOrigin,
+    MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary,
+    TimelineActor, TimelineDiffOrigin,
 };
 use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_invisibles};
 use termoth_theme::CursorState;
@@ -19,9 +20,10 @@ use crate::chrome::asks_hub::{
     is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
     render_cas_action_buttons, render_feedback_banner,
 };
+use crate::chrome::daemon_restart::name_chip;
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
-use crate::chrome::peer_actions::ForgetPlan;
+use crate::chrome::peer_actions::{ForgetPlan, ForgetReport};
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
     UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
@@ -40,6 +42,7 @@ pub const MAX_COMPOSER_DRAFT_BYTES: usize = 4096;
 /// vertical scroll container so narrow `640×420` windows never clip or stack competing scroll boxes.
 pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 
+const PEER_REPORT_MAX_HEIGHT_PX: f32 = 160.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
 const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
@@ -266,6 +269,8 @@ pub struct AgentPeerItem {
     /// The daemon's key; zero from a daemon too old to give one.
     pub key: u64,
     pub link: PeerLink,
+    /// Closed, and shown under the very name the daemon takes.
+    pub forgettable: bool,
 }
 
 /// Where a click on a peer goes.
@@ -353,6 +358,7 @@ impl fmt::Debug for AgentPeerItem {
             .field("awaiting_reply_count", &self.awaiting_reply_count)
             .field("last_used_at_ms", &self.last_used_at_ms)
             .field("link", &self.link)
+            .field("forgettable", &self.forgettable)
             .finish()
     }
 }
@@ -364,6 +370,87 @@ pub fn effective_peer_filter(total_peers: usize, query: &str) -> &str {
         query
     } else {
         ""
+    }
+}
+
+/// Whether the closed sessions are on screen. A filter searches them, so it opens the group.
+#[must_use]
+pub fn offline_group_shown(expanded: bool, filter: &str) -> bool {
+    expanded || !filter.trim().is_empty()
+}
+
+/// Keys of the closed sessions that "Forget N closed" is about: only those on screen.
+#[must_use]
+pub fn forgettable_shown_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> Vec<u64> {
+    let offline: &[&AgentPeerItem] = if offline_shown { &groups.offline } else { &[] };
+    offline
+        .iter()
+        .filter(|peer| peer.forgettable)
+        .map(|peer| peer.key)
+        .take(MAX_MTHOP_PEERS)
+        .collect()
+}
+
+/// Where the arrow-key selection is on screen, as last drawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerCursorView {
+    reveal: Rc<Cell<bool>>,
+    out_of_view: Rc<Cell<bool>>,
+}
+
+impl PeerCursorView {
+    /// Scrolls the selected row into view the next time it is drawn.
+    pub fn reveal(&self) {
+        self.reveal.set(true);
+        self.out_of_view.set(false);
+    }
+
+    #[must_use]
+    pub fn is_out_of_view(&self) -> bool {
+        self.out_of_view.get()
+    }
+
+    /// Fills the selected row and notes where it lands in `scroll`.
+    fn probe(&self, scroll: &ScrollHandle) -> AnyElement {
+        let (view, scroll) = (self.clone(), scroll.clone());
+        canvas(
+            move |row, window, _| {
+                let list = scroll.bounds();
+                let delta = reveal_delta(
+                    (f32::from(row.top()), f32::from(row.bottom())),
+                    (f32::from(list.top()), f32::from(list.bottom())),
+                );
+                if view.reveal.replace(false) && delta != 0.0 {
+                    let offset = scroll.offset();
+                    scroll.set_offset(point(offset.x, offset.y + px(delta)));
+                    view.out_of_view.set(false);
+                    window.request_animation_frame();
+                } else {
+                    view.out_of_view.set(delta != 0.0);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .into_any_element()
+    }
+}
+
+/// How far the content must move for a row to show whole in the list: zero when it does. A row
+/// taller than the list shows its top.
+fn reveal_delta((top, bottom): (f32, f32), (list_top, list_bottom): (f32, f32)) -> f32 {
+    // Layout rounding leaves fractions of a pixel.
+    let slack = 0.5;
+    if top < list_top - slack || bottom - top > list_bottom - list_top {
+        let delta = list_top - top;
+        if delta.abs() > slack { delta } else { 0.0 }
+    } else if bottom > list_bottom + slack {
+        list_bottom - bottom
+    } else {
+        0.0
     }
 }
 
@@ -457,8 +544,9 @@ pub struct AgentViewModel {
     pub can_forget: bool,
     /// The request to forget that is running.
     pub forgetting: Option<ForgetPlan>,
-    /// How the last action on a peer ended, one line each.
-    pub peer_report: Vec<SharedString>,
+    /// How the last request to forget ended.
+    pub peer_report: Option<ForgetReport>,
+    pub cursor_view: PeerCursorView,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub timeline_filter_pane: Option<PaneId>,
     pub timeline_filter_label: Option<SharedString>,
@@ -966,6 +1054,7 @@ fn render_roster_sections(
     model: &AgentViewModel,
     roster_width: f32,
     text_system: &WindowTextSystem,
+    scroll: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> (Div, Div) {
     let (label_font, _, _) = ui_label_font(theme);
@@ -1279,18 +1368,8 @@ fn render_roster_sections(
                 ),
         );
 
-    let mut report: Vec<SharedString> = model
-        .forgetting
-        .iter()
-        .map(|plan| SharedString::from(plan.progress()))
-        .collect();
-    report.extend(model.peer_report.iter().cloned());
-    if !report.is_empty() {
-        let dismiss = model
-            .forgetting
-            .is_none()
-            .then(|| Rc::clone(&actions.on_dismiss_peer_report));
-        peers_section = peers_section.child(render_peer_report(theme, report, dismiss));
+    if model.forgetting.is_some() || model.peer_report.is_some() {
+        peers_section = peers_section.child(render_peer_report(theme, model, actions));
     }
 
     if model.peers.is_empty() {
@@ -1323,6 +1402,7 @@ fn render_roster_sections(
             model,
             roster_width,
             text_system,
+            scroll,
             peers_section,
             actions,
         );
@@ -1336,6 +1416,7 @@ fn render_peer_groups(
     model: &AgentViewModel,
     roster_width: f32,
     text_system: &WindowTextSystem,
+    scroll: &ScrollHandle,
     mut section: Div,
     actions: &AgentViewActions,
 ) -> Div {
@@ -1378,7 +1459,7 @@ fn render_peer_groups(
         }
         section = section.child(heading(format!("{label} · {}", peers.len())));
         for (index, peer) in peers.iter().enumerate() {
-            section = section.child(render_peer_row(
+            let row = render_peer_row(
                 theme,
                 (label, index),
                 peer,
@@ -1386,14 +1467,14 @@ fn render_peer_groups(
                 roster_width,
                 text_system,
                 actions,
-            ));
+            );
+            section = section.child(probed(row, peer, model, scroll));
         }
     }
 
     if !groups.offline.is_empty() {
-        // A filter searches the closed sessions too, so it opens the group.
         let searching = !filter.trim().is_empty();
-        let expanded = model.offline_expanded || searching;
+        let expanded = offline_group_shown(model.offline_expanded, filter);
         let chevron = if expanded { "▾" } else { "▸" };
         let mut label = format!("{chevron} OFFLINE · {}", groups.offline.len());
         let pending = groups
@@ -1423,12 +1504,7 @@ fn render_peer_groups(
         }
         section = section.child(header);
         if expanded {
-            let closed: Vec<u64> = groups
-                .offline
-                .iter()
-                .filter(|peer| peer.link == PeerLink::Closed)
-                .map(|peer| peer.key)
-                .collect();
+            let closed = forgettable_shown_keys(&groups, expanded);
             if model.can_forget && !closed.is_empty() {
                 let label = format!("Forget {} closed…", closed.len());
                 let enabled = model.forgetting.is_none();
@@ -1442,7 +1518,7 @@ fn render_peer_groups(
                     )));
             }
             for (index, peer) in groups.offline.iter().enumerate() {
-                section = section.child(render_peer_row(
+                let row = render_peer_row(
                     theme,
                     ("OFFLINE", index),
                     peer,
@@ -1450,7 +1526,8 @@ fn render_peer_groups(
                     roster_width,
                     text_system,
                     actions,
-                ));
+                );
+                section = section.child(probed(row, peer, model, scroll));
             }
         }
     }
@@ -1466,6 +1543,17 @@ fn render_peer_groups(
         );
     }
     section
+}
+
+/// The selected row also notes where it is, so that the arrow keys can keep it in view.
+fn probed(
+    row: Stateful<Div>,
+    peer: &AgentPeerItem,
+    model: &AgentViewModel,
+    scroll: &ScrollHandle,
+) -> Stateful<Div> {
+    let selected = model.peer_cursor == Some(peer.key) && peer.link != PeerLink::Unknown;
+    row.children(selected.then(|| model.cursor_view.probe(scroll)))
 }
 
 /// What a peer row drops, in this order, so the name keeps its minimum width.
@@ -1706,6 +1794,7 @@ fn render_peer_row(
             SharedString::from(format!("agent-view-peer-{}", peer.key))
         })
         .tooltip(text_tooltip(theme, details))
+        .relative()
         .w_full()
         .flex_shrink_0()
         .px(px(8.0))
@@ -1759,17 +1848,19 @@ fn render_peer_place(
     actions: &AgentViewActions,
 ) -> Option<Div> {
     let (cap_font, _, _) = caption_font(theme);
-    let (text, color) = match &peer.link {
+    // The arrow stays when the title is cut.
+    let (text, mark, color): (SharedString, Option<&str>, Hsla) = match &peer.link {
         PeerLink::Unknown => return None,
         PeerLink::InPane { title, .. } => (
-            SharedString::from(format!("Go to {title} ↵")),
+            format!("Go to {title}").into(),
+            Some("↵"),
             theme.colors.texto,
         ),
-        PeerLink::NotHere => ("In a pane not open here".into(), theme.colors.apagado),
-        PeerLink::Outside => ("Outside Termoth".into(), theme.colors.apagado),
-        PeerLink::Closed => ("Closed".into(), theme.colors.apagado),
+        PeerLink::NotHere => ("In a pane not open here".into(), None, theme.colors.apagado),
+        PeerLink::Outside => ("Outside Termoth".into(), None, theme.colors.apagado),
+        PeerLink::Closed => ("Closed".into(), None, theme.colors.apagado),
     };
-    let forget = (model.can_forget && peer.link == PeerLink::Closed).then(|| {
+    let forget = (model.can_forget && peer.forgettable).then(|| {
         let in_flight = model
             .forgetting
             .as_ref()
@@ -1801,12 +1892,15 @@ fn render_peer_place(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
                     .font(cap_font)
                     .text_size(px(10.5))
                     .line_height(px(14.0))
                     .text_color(color)
-                    .child(text),
+                    .child(div().min_w(px(0.0)).truncate().child(text))
+                    .children(mark.map(|mark| div().flex_shrink_0().child(mark))),
             )
             .children(forget),
     )
@@ -1857,14 +1951,73 @@ fn forget_button(
         })
 }
 
-/// Lines that wrap, so no answer is cut. Without `dismiss` the request is still running.
+/// Answers wrap and scroll, so none is cut; names sit in their own boxes. Dismiss leads, and is
+/// missing while the request runs.
 fn render_peer_report(
     theme: &TermothTheme,
-    lines: Vec<SharedString>,
-    dismiss: Option<UiAction>,
+    model: &AgentViewModel,
+    actions: &AgentViewActions,
 ) -> Div {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let hover_fg = theme.colors.papel;
+    let line = |sentence: SharedString, names: &[&str]| {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(2.0))
+            .child(div().w_full().child(sentence))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(
+                        names
+                            .iter()
+                            .map(|name| name_chip(theme, SharedString::from((*name).to_owned()))),
+                    ),
+            )
+    };
+    let mut lines = Vec::new();
+    if let Some(plan) = &model.forgetting {
+        let (sentence, name) = plan.progress();
+        lines.push(line(sentence.into(), name.as_slice()));
+    }
+    if let Some(report) = &model.peer_report {
+        if let Some(notice) = &report.notice {
+            lines.push(line(SharedString::from(notice.clone()), &[]));
+        }
+        if !report.forgotten.is_empty() {
+            let names: Vec<&str> = report.forgotten.iter().map(String::as_str).collect();
+            lines.push(line("Forgotten:".into(), &names));
+        }
+        for (sentence, name) in &report.kept {
+            lines.push(line(SharedString::from(sentence.clone()), &[name.as_str()]));
+        }
+    }
+    let dismiss = model.forgetting.is_none().then(|| {
+        let dismiss = Rc::clone(&actions.on_dismiss_peer_report);
+        div()
+            .id("agent-view-peer-report-dismiss")
+            .flex()
+            .justify_end()
+            .text_color(theme.colors.apagado)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(hover_fg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                dismiss(window, cx);
+            })
+            .child("Dismiss")
+    });
     div()
         .w_full()
         .flex_shrink_0()
@@ -1881,24 +2034,17 @@ fn render_peer_report(
         .text_size(cap_size)
         .line_height(cap_lh)
         .text_color(theme.colors.texto)
-        .children(lines.into_iter().map(|line| div().w_full().child(line)))
-        .children(dismiss.map(|dismiss| {
+        .children(dismiss)
+        .child(
             div()
-                .id("agent-view-peer-report-dismiss")
+                .id("agent-view-peer-report-lines")
+                .max_h(px(PEER_REPORT_MAX_HEIGHT_PX))
+                .overflow_y_scroll()
                 .flex()
-                .justify_end()
-                .text_color(theme.colors.apagado)
-                .cursor_pointer()
-                .hover(move |s| s.text_color(hover_fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    dismiss(window, cx);
-                })
-                .child("Dismiss")
-        }))
+                .flex_col()
+                .gap(px(5.0))
+                .children(lines),
+        )
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {
@@ -1949,8 +2095,14 @@ fn render_wide_roster_column(
     scroll_handle: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> Div {
-    let (sessions_section, peers_section) =
-        render_roster_sections(theme, model, border.width, text_system, actions);
+    let (sessions_section, peers_section) = render_roster_sections(
+        theme,
+        model,
+        border.width,
+        text_system,
+        scroll_handle,
+        actions,
+    );
     let scroll_list = div()
         .id("agent-view-roster-scroll")
         .size_full()
@@ -3065,8 +3217,14 @@ pub fn render_agent_view(
             .child(roster_border.handle(theme));
         roster_border.track(columns)
     } else {
-        let (sessions_section, peers_section) =
-            render_roster_sections(theme, model, content_w, frame.text_system, actions);
+        let (sessions_section, peers_section) = render_roster_sections(
+            theme,
+            model,
+            content_w,
+            frame.text_system,
+            stream_scroll_handle,
+            actions,
+        );
 
         let mut stacked_scroll = div()
             .id("agent-view-stream-scroll")
@@ -3311,6 +3469,7 @@ mod tests {
                 pane_id: PaneId(7),
                 title: SharedString::from(format!("goes-to-{canary}")),
             },
+            forgettable: false,
         };
         let timeline_item = AgentTimelineItem {
             event_id: format!("ev-{canary}"),
@@ -3340,7 +3499,8 @@ mod tests {
             peer_pane_closed: false,
             can_forget: true,
             forgetting: None,
-            peer_report: vec![SharedString::from(format!("report-{canary}"))],
+            peer_report: Some(ForgetReport::notice(format!("report-{canary}"))),
+            cursor_view: PeerCursorView::default(),
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
             timeline_filter_label: Some(SharedString::from(format!("filter-{canary}"))),
@@ -3406,6 +3566,7 @@ mod tests {
             last_used_at_ms: used,
             key: used,
             link: PeerLink::Unknown,
+            forgettable: false,
         };
         let peers = [
             peer("idle-old", MthopPeerStatus::Online, 0, 0, 1),
@@ -3430,6 +3591,36 @@ mod tests {
     }
 
     #[test]
+    fn forget_all_is_only_about_the_closed_sessions_on_screen() {
+        let peer = |key: u64, forgettable| AgentPeerItem {
+            name: SharedString::from(format!("peer-{key}")),
+            agent: None,
+            status: MthopPeerStatus::Offline,
+            pending_messages: 0,
+            needs_reply_count: 0,
+            awaiting_reply_count: 0,
+            last_used_at_ms: 10_000 - key,
+            key,
+            link: PeerLink::Closed,
+            forgettable,
+        };
+        let peers = [peer(1, true), peer(2, false), peer(3, true)];
+        let keys = |filter: &str, expanded| {
+            let shown = offline_group_shown(expanded, filter);
+            forgettable_shown_keys(&group_peers(&peers, filter), shown)
+        };
+        assert!(keys("", false).is_empty());
+        assert_eq!(keys("", true), [1, 3]);
+        assert_eq!(keys("peer-3", false), [3]);
+
+        let many: Vec<_> = (1..=MAX_MTHOP_PEERS as u64 + 1)
+            .map(|key| peer(key, true))
+            .collect();
+        let keys = forgettable_shown_keys(&group_peers(&many, ""), true);
+        assert_eq!(keys.len(), MAX_MTHOP_PEERS);
+    }
+
+    #[test]
     fn only_peers_in_a_pane_of_this_window_can_be_opened() {
         let peer = |key, status, link| AgentPeerItem {
             name: SharedString::from("peer"),
@@ -3441,6 +3632,7 @@ mod tests {
             last_used_at_ms: 100 - key,
             key,
             link,
+            forgettable: false,
         };
         let in_pane = |pane| PeerLink::InPane {
             pane_id: PaneId(pane),
