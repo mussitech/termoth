@@ -2,6 +2,7 @@ use core::fmt;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -238,12 +239,37 @@ pub fn load_workflow_pack_file(path: &Path) -> Result<WorkflowPack, AdapterError
     parse_workflow_pack(&raw)
 }
 
+/// A workflow pack file that failed to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFileError {
+    /// File name inside the packs directory. Untrusted: sanitize before display.
+    pub file_name: String,
+    /// Why the file was rejected. Never quotes the pack content.
+    pub reason: String,
+}
+
+/// Outcome of loading a packs directory, each list in filename order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackDirectory {
+    pub packs: Vec<WorkflowPack>,
+    pub errors: Vec<PackFileError>,
+}
+
 /// Loads all `.toml` workflow packs from `dir` in deterministic filename order.
 ///
-/// Rejects a symlinked directory, skips non-`.toml` entries, and validates every
-/// pack file as a regular non-symlink file bounded by [`MAX_PACK_BYTES`].
-pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError> {
-    let _meta = validate_real_dir_not_symlink(dir)?;
+/// A missing directory holds no packs. Each file is validated on its own as a
+/// regular non-symlink file bounded by [`MAX_PACK_BYTES`], so one bad file is
+/// reported in [`PackDirectory::errors`] without hiding the others. Non-`.toml`
+/// entries are skipped. A symlinked directory, or one holding more than
+/// [`MAX_PACKS_PER_DIR`] packs, fails the whole load.
+pub fn load_packs_from_dir(dir: &Path) -> Result<PackDirectory, AdapterError> {
+    match validate_real_dir_not_symlink(dir) {
+        Ok(_) => {}
+        Err(AdapterError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return Ok(PackDirectory::default());
+        }
+        Err(err) => return Err(err),
+    }
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -265,11 +291,21 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError
     }
     paths.sort();
 
-    let mut packs = Vec::with_capacity(paths.len());
+    let mut loaded = PackDirectory::default();
     for path in paths {
-        packs.push(load_workflow_pack_file(&path)?);
+        match load_workflow_pack_file(&path) {
+            Ok(pack) => loaded.packs.push(pack),
+            Err(err) => loaded.errors.push(PackFileError {
+                file_name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                reason: err.to_string(),
+            }),
+        }
     }
-    Ok(packs)
+    Ok(loaded)
 }
 
 fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {

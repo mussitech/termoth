@@ -6388,6 +6388,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "termoth-adapters",
  "termoth-daemon",
  "termoth-protocol",
  "termoth-redact",

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod pack;
+
+use std::error::Error;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,6 +49,8 @@ enum TopCommand {
     Mthop(MthopArgs),
     /// List recent redacted activity timeline events.
     Timeline(TimelineArgs),
+    /// Inspect TOML workflow packs (read-only, no daemon needed).
+    Pack(pack::PackArgs),
 }
 
 #[derive(Debug, Args)]
@@ -282,15 +287,17 @@ fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), DaemonError> {
+async fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
+        TopCommand::Pack(args) => return pack::run(args),
         TopCommand::Daemon(args) => run_daemon(args).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
         TopCommand::Asks(args) => run_asks(args).await,
         TopCommand::Hooks(args) => run_hooks(args).await,
         TopCommand::Mthop(args) => run_mthop(args).await,
         TopCommand::Timeline(args) => run_timeline(args).await,
-    }
+    }?;
+    Ok(())
 }
 
 async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {

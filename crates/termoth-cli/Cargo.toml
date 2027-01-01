@@ -13,6 +13,7 @@ name = "termoth"
 path = "src/main.rs"
 
 [dependencies]
+termoth-adapters = { path = "../termoth-adapters" }
 termoth-daemon = { path = "../termoth-daemon" }
 termoth-protocol = { path = "../termoth-protocol" }
 termoth-redact = { path = "../termoth-redact" }

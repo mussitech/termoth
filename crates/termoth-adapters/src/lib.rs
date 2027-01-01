@@ -31,9 +31,9 @@ pub use mthop::{
 };
 pub use packs::{
     AgentCaps, DEFAULT_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS, MAX_PACK_BYTES, MAX_PACK_HOOKS,
-    MAX_PACK_WATCH_FILES, MAX_PACKS_PER_DIR, PackHook, PackMetadata, PackWatchFile, WatchFileKind,
-    WorkflowPack, default_packs_dir, load_packs_from_dir, load_workflow_pack_file,
-    parse_workflow_pack,
+    MAX_PACK_WATCH_FILES, MAX_PACKS_PER_DIR, PackDirectory, PackFileError, PackHook, PackMetadata,
+    PackWatchFile, WatchFileKind, WorkflowPack, default_packs_dir, load_packs_from_dir,
+    load_workflow_pack_file, parse_workflow_pack,
 };
 pub use traits::{
     AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, NormalizedHookPayload,

@@ -1549,8 +1549,17 @@ night_limit = 6
     assert!(!hook_dbg.contains("termoth-hook"));
     assert!(!watch_dbg.contains("docs/work-state.md"));
 
-    let dir_packs = load_packs_from_dir(&packs_dir)?;
-    assert_eq!(dir_packs, vec![pack]);
+    // One bad file (or symlink) is reported alone and never hides the good packs.
+    fs::write(packs_dir.join("broken.toml"), "[pack")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&pack_path, packs_dir.join("linked.toml"))?;
+    let loaded = load_packs_from_dir(&packs_dir)?;
+    assert_eq!(loaded.packs, vec![pack.clone()]);
+    let rejected: Vec<&str> = loaded.errors.iter().map(|e| e.file_name.as_str()).collect();
+    #[cfg(unix)]
+    assert_eq!(rejected, ["broken.toml", "linked.toml"]);
+    #[cfg(not(unix))]
+    assert_eq!(rejected, ["broken.toml"]);
 
     // 4. Reject oversized, malformed, unknown-field, path-traversal, empty-command, and control-byte packs.
     let oversized_pack_path = tmp.path().join("oversized.toml");
