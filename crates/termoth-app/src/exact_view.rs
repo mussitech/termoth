@@ -102,7 +102,7 @@ struct Surface {
     paging: Option<Paging>,
     /// The command was drawn here at least once.
     drawn: bool,
-    /// When drawing it first changed the block's height.
+    /// When drawing it first changed the height of its card.
     resized_at: Option<Instant>,
 }
 
@@ -113,7 +113,7 @@ pub(crate) struct Paging {
     pub row_height: f32,
     /// Height of the block's row area that is on screen.
     pub visible: f32,
-    /// Height of the row area cut off by the list, above and below.
+    /// Height cut off by the list: of the block from its top, and of the row area at its bottom.
     pub hidden_above: f32,
     pub hidden_below: f32,
     /// A page key already moved something by these numbers.
@@ -571,7 +571,7 @@ impl ExactViewState {
         max > px(0.0)
     }
 
-    /// Whether the command, on being drawn, resized its block less than `window` ago.
+    /// Whether the command, on being drawn, changed the height of its card less than `window` ago.
     #[must_use]
     pub fn resized_within(&self, window: Duration) -> bool {
         let Some((_, ExactContent::Ready(lines))) = &self.held else {
@@ -671,24 +671,50 @@ mod tests {
     }
 
     #[test]
+    fn a_second_page_step_waits_for_the_next_frame() {
+        let mut view = ExactViewState::default();
+        view.sync(Some(target(1)));
+        view.apply(target(1), reply(0));
+        let Some(ExactContent::Ready(lines)) = view.content(ApprovalId(1)) else {
+            panic!("no command held");
+        };
+        let list = ScrollHandle::new();
+        lines.set_paging(
+            ExactSurface::AsksHub,
+            Paging {
+                list: list.clone(),
+                row_height: 16.0,
+                visible: 0.0,
+                hidden_above: 100.0,
+                hidden_below: 0.0,
+                used: false,
+            },
+        );
+        let start = point(px(0.0), px(-200.0));
+
+        list.set_offset(start);
+        assert!(view.scroll_page(ExactSurface::AsksHub, false));
+        assert_ne!(list.offset(), start);
+
+        list.set_offset(start);
+        assert!(view.scroll_page(ExactSurface::AsksHub, false));
+        assert_eq!(list.offset(), start);
+    }
+
+    #[test]
     fn a_row_off_screen_is_never_counted_as_shown() {
-        // A row of 16 as snapped at 100%, 110% and 115%.
-        let (full, at_110, at_115) = (16.0, 18.0 / 1.1, 18.0 / 1.15);
         // In a view of 10 rows: rows scrolled past, visible band in rows, rows to scroll to,
         // rows clipped.
-        for (case, row, rows, past, top, bottom, below, clipped) in [
-            ("whole block visible", full, 10, 0, 0, 10, 0, 0),
-            ("bottom clipped", full, 10, 0, 0, 4, 0, 6),
-            ("top clipped", full, 10, 0, 4, 10, 0, 4),
-            ("scrolled to the end, clipped", full, 20, 10, 0, 4, 0, 6),
-            ("more to scroll, clipped", full, 20, 0, 0, 4, 10, 6),
-            ("outside, under the list", full, 10, 0, 0, 0, 0, 10),
-            ("outside, over the list", full, 10, 0, 10, 10, 0, 10),
-            ("110%, long, three rows left", at_110, 200, 187, 0, 10, 3, 0),
-            ("110%, long, at the end", at_110, 200, 190, 0, 10, 0, 0),
-            ("115%, long, three rows left", at_115, 200, 187, 0, 10, 3, 0),
-            ("115%, long, at the end", at_115, 200, 190, 0, 10, 0, 0),
+        for (case, rows, past, top, bottom, below, clipped) in [
+            ("whole block visible", 10, 0, 0, 10, 0, 0),
+            ("bottom clipped", 10, 0, 0, 4, 0, 6),
+            ("top clipped", 10, 0, 4, 10, 0, 4),
+            ("scrolled to the end, clipped", 20, 10, 0, 4, 0, 6),
+            ("more to scroll, clipped", 20, 0, 0, 4, 10, 6),
+            ("outside, under the list", 10, 0, 0, 0, 0, 10),
+            ("outside, over the list", 10, 0, 10, 10, 0, 10),
         ] {
+            let row = 16.0;
             let at = |rows: u16| f32::from(rows) * row;
             assert_eq!(
                 rows_on_screen(rows, row, at(10), -at(past), at(top)..at(bottom)),

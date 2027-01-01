@@ -1,7 +1,8 @@
 //! The exact-command block of an expanded approval card, shared by Pending Asks and Agent View.
 //!
 //! It grows with the command up to a limit, then scrolls. The lines above the command stay in place
-//! and say how much of it is out of view. No tooltip, menu or copy reaches the text.
+//! and say how much of it is out of view; a command longer than the block repeats that status under
+//! its rows. No tooltip, menu or copy reaches the text.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -242,7 +243,12 @@ fn frame_height(window: &Window) -> f32 {
     2.0 * frame_bottom(window) + snapped(window, GAP_PX)
 }
 
-/// Everything above the command: the frame and the status lines.
+/// The status repeated under the rows of a command longer than its block, with the gap over it.
+fn footer_height(window: &Window) -> f32 {
+    snapped(window, GAP_PX) + snapped(window, STATUS_LINE_PX)
+}
+
+/// The frame and the lines above the command.
 fn chrome_height(lines: &ExactLines, window: &Window) -> f32 {
     let notice = if lines.missing_notice().is_some() {
         snapped(window, 2.0 * STATUS_LINE_PX)
@@ -282,7 +288,15 @@ fn block_height(
         ExactContent::Ready(lines) => {
             let rows = wrapped_rows(lines, surface, style, width, window);
             let chrome = chrome_height(lines, window);
-            (chrome + rows.len() as f32 * row_height, chrome + row_height)
+            let footer = if rows.len() > 1 {
+                footer_height(window)
+            } else {
+                0.0
+            };
+            (
+                chrome + rows.len() as f32 * row_height,
+                chrome + row_height + footer,
+            )
         }
         ExactContent::Loading | ExactContent::Unavailable | ExactContent::Failed => {
             let status = snapped(window, STATUS_LINE_PX);
@@ -376,9 +390,15 @@ impl Element for ExactBlock {
         let rows = wrapped_rows(lines, self.surface, &style, bounds.size.width, window);
         let row_height = f32::from(style.row_height);
         let chrome = chrome_height(lines, window);
-        let room = f32::from(bounds.size.height) - chrome;
-        // `room` is whole device pixels but for float error, which half of one absorbs.
+        let body = f32::from(bounds.size.height) - chrome;
+        // `body` is whole device pixels but for float error, which half of one absorbs.
         let slack = 0.5 / window.scale_factor();
+        let longer = rows.len() as f32 * row_height > body + slack;
+        let room = if longer {
+            body - footer_height(window)
+        } else {
+            body
+        };
         let fits = ((room + slack) / row_height).floor().max(1.0);
         let shown = (fits as usize).min(rows.len());
         let viewport = shown as f32 * row_height;
@@ -390,7 +410,8 @@ impl Element for ExactBlock {
             .max(viewport - rows.len() as f32 * row_height)
             .min(0.0);
         let rows_top = f32::from(bounds.origin.y) + chrome - frame_bottom(window);
-        let mask = window.content_mask().bounds.intersect(&bounds);
+        let clip = window.content_mask().bounds;
+        let mask = clip.intersect(&bounds);
         let band_top = (f32::from(mask.top()) - rows_top).clamp(0.0, viewport);
         let band_bottom = (f32::from(mask.bottom()) - rows_top).clamp(band_top, viewport);
         let on_screen = rows_on_screen(
@@ -400,8 +421,8 @@ impl Element for ExactBlock {
             offset,
             band_top..band_bottom,
         );
-        // The first frame of the command may be taller or shorter than the loading block was,
-        // which moves what is under it.
+        // The first frame of the command moves what is under it: a complete one folds the payload
+        // preview, and any one may be taller or shorter than the loading block was.
         let loading = block_height(
             &ExactContent::Loading,
             self.surface,
@@ -410,7 +431,8 @@ impl Element for ExactBlock {
             bounds.size.width,
             window,
         );
-        let resized = (f32::from(bounds.size.height) - loading).abs() > 1.0;
+        let resized = lines.missing_notice().is_none()
+            || (f32::from(bounds.size.height) - loading).abs() > 1.0;
         lines.note_drawn(self.surface, resized.then(Instant::now));
         lines.set_paging(
             self.surface,
@@ -418,7 +440,8 @@ impl Element for ExactBlock {
                 list: self.list.clone(),
                 row_height,
                 visible: band_bottom - band_top,
-                hidden_above: band_top,
+                // From the top of the block, so that paging up also brings back its first lines.
+                hidden_above: f32::from(clip.top() - bounds.top()).max(0.0),
                 hidden_below: viewport - band_bottom,
                 used: false,
             },
@@ -462,13 +485,19 @@ impl Element for ExactBlock {
         let total = if count == 1 { "line" } else { "lines" };
         // Set, not measured: text measured by layout is rounded up.
         let status_height = px(snapped(window, STATUS_LINE_PX));
-        let mut scroll_status = style
-            .status(scroll_line.into(), scroll_color)
-            .h(status_height)
-            .truncate();
-        if hidden > 0 {
-            scroll_status = scroll_status.bg(style.warning.alpha(0.16));
-        }
+        let scroll_line = SharedString::from(scroll_line);
+        // One value for the top and the bottom edge, so that they never disagree.
+        let scroll_status = || {
+            let status = style
+                .status(scroll_line.clone(), scroll_color)
+                .h(status_height)
+                .truncate();
+            if hidden > 0 {
+                status.bg(style.warning.alpha(0.16))
+            } else {
+                status
+            }
+        };
 
         let lines = Rc::clone(lines);
         let row_style = style.clone();
@@ -489,17 +518,24 @@ impl Element for ExactBlock {
             .child(
                 style
                     .status(
-                        format!("EXACT COMMAND · {count} {total} · NOT REDACTED, MAY SHOW SECRETS")
+                        format!("NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {count} {total}")
                             .into(),
                         style.dim,
                     )
                     .h(status_height)
                     .truncate(),
             )
-            .child(scroll_status)
+            .child(scroll_status())
             .child(div().h(px(GAP_PX)).flex_shrink_0())
-            .child(list)
-            .into_any_element();
+            .child(list);
+        if longer {
+            // What is left over from whole rows goes above, so the status sits on the bottom edge.
+            block = block
+                .child(div().flex_1())
+                .child(div().h(px(GAP_PX)).flex_shrink_0())
+                .child(scroll_status());
+        }
+        let mut block = block.into_any_element();
         block.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
         block.prepaint_at(bounds.origin, window, cx);
         block
