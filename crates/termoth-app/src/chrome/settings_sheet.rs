@@ -83,6 +83,8 @@ pub struct SettingsSheetModel {
     /// A newer version is known.
     pub update_found: bool,
     pub update_checking: bool,
+    /// Why the switch is not what is saved.
+    pub update_problem: Option<&'static str>,
     pub hook_events: Vec<SettingsHookEventItem>,
     /// Scroll position of the open tab.
     pub scroll: ScrollHandle,
@@ -671,11 +673,16 @@ fn render_general_tab(
             settings_row(
                 theme,
                 "Check for updates",
-                Some((
-                    "Asks GitHub for the latest release after launch and every 6 hours. \
-                     Nothing is downloaded."
-                        .into(),
-                    theme.colors.apagado,
+                Some(model.update_problem.map_or_else(
+                    || {
+                        (
+                            "Asks GitHub for the latest release after launch and every 6 \
+                             hours. Nothing is downloaded."
+                                .into(),
+                            theme.colors.apagado,
+                        )
+                    },
+                    |problem| (problem.into(), theme.colors.erro),
                 )),
             )
             .child(updates_toggle),

@@ -9,24 +9,31 @@ use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
 use crate::chrome::daemon_restart::{DaemonRestartActions, PressGuard, render_confirmation};
+use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::chrome::update_pill::restart_confirmation;
+use crate::state_persist::{default_ui_state_path, update_choice_path};
 use crate::updates::{
-    BUNDLE_EVERY, BundleBuild, CHECK_EVERY, FIRST_CHECK, Notice, Updates, fetch_latest,
-    installed_build, running_bundle,
+    BUNDLE_EVERY, BUNDLE_SETTLE, BundleBuild, BundleLook, CHECK_EVERY, CheckSwitch, FIRST_CHECK,
+    Notice, Updates, fetch_latest, look_at_bundle, running_bundle, settled, start_relauncher,
 };
 
 /// Keyboard focus starts on Cancel.
-struct RestartDialog {
+pub(super) struct RestartDialog {
     restart_focused: bool,
     presses: PressGuard,
 }
 
 pub(super) struct UpdateFlow {
     pub(super) updates: Updates,
-    dialog: Option<RestartDialog>,
+    pub(super) switch: CheckSwitch,
+    pub(super) dialog: Option<RestartDialog>,
     /// The bundle the app was started from, and the build that was in it then.
     installed: Option<(PathBuf, BundleBuild)>,
+    /// The newer build the notice is about.
+    ready: Option<BundleLook>,
+    /// Two reads of the bundle are under way.
+    looking: bool,
     _schedule: Task<()>,
     _bundle_watch: Task<()>,
 }
@@ -51,7 +58,7 @@ impl UpdateFlow {
                 .background_executor()
                 .spawn(async {
                     let bundle = running_bundle()?;
-                    let build = installed_build(&bundle)?;
+                    let build = look_at_bundle(&bundle)?.build;
                     Some((bundle, build))
                 })
                 .await;
@@ -74,8 +81,15 @@ impl UpdateFlow {
         });
         Self {
             updates: Updates::default(),
+            switch: CheckSwitch::new(
+                default_ui_state_path()
+                    .ok()
+                    .map(|path| update_choice_path(&path)),
+            ),
             dialog: None,
             installed: None,
+            ready: None,
+            looking: false,
             _schedule: schedule,
             _bundle_watch: bundle_watch,
         }
@@ -91,27 +105,43 @@ impl UpdateFlow {
 }
 
 impl WorkspaceView {
-    /// On by default; the person's choice is saved with the layout.
     pub(super) fn update_checks_enabled(&self) -> bool {
-        self.check_updates.choice.unwrap_or(true)
+        self.update.switch.enabled()
+    }
+
+    /// Takes the saved choice, which another window or process may have changed.
+    fn refresh_update_choice(&mut self, cx: &mut Context<Self>) {
+        let was = self.update_checks_enabled();
+        self.update.switch.refresh();
+        if was != self.update_checks_enabled() {
+            if was {
+                self.update.updates.switched_off();
+            }
+            cx.notify();
+        }
     }
 
     /// `asked` is the person pressing `Check now`, which works with the switch off too.
     pub(super) fn check_for_updates(&mut self, asked: bool, cx: &mut Context<Self>) {
+        self.refresh_update_choice(cx);
         let enabled = self.update_checks_enabled();
-        if !self.update.updates.begin(enabled, asked) {
+        let Some(request) = self.update.updates.begin(enabled, asked) else {
             return;
-        }
+        };
         cx.notify();
-        let request = cx.background_executor().spawn(async { fetch_latest() });
+        let (ticket, cancel) = (request.ticket, request.cancel);
+        let answer = cx
+            .background_executor()
+            .spawn(async move { fetch_latest(&cancel) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = request.await;
+            let result = answer.await;
             // A closed window has nothing to tell.
             let _ = this.update(cx, |view, cx| {
+                view.refresh_update_choice(cx);
                 let enabled = view.update_checks_enabled();
                 view.update
                     .updates
-                    .finish(result, env!("CARGO_PKG_VERSION"), enabled);
+                    .finish(ticket, result, env!("CARGO_PKG_VERSION"), enabled);
                 cx.notify();
             });
         })
@@ -120,29 +150,43 @@ impl WorkspaceView {
 
     pub(super) fn toggle_update_checks(&mut self, cx: &mut Context<Self>) {
         let on = !self.update_checks_enabled();
-        self.check_updates.choose(on, self.layout_pending());
-        if on {
+        self.update.switch.set(on);
+        if self.update_checks_enabled() {
             self.check_for_updates(false, cx);
         } else {
             self.update.updates.switched_off();
         }
-        self.schedule_ui_state_save();
     }
 
-    /// Looks at the bundle the app was started from, off the UI thread.
-    pub(super) fn check_installed_build(&mut self, cx: &mut Context<Self>) {
+    /// The window got focus.
+    pub(super) fn look_for_update_changes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_update_choice(cx);
+        self.check_installed_build(cx);
+    }
+
+    /// Looks twice at the bundle the app was started from, off the UI thread.
+    fn check_installed_build(&mut self, cx: &mut Context<Self>) {
         let Some((bundle, started_as)) = self.update.installed.clone() else {
             return;
         };
-        let look = cx
-            .background_executor()
-            .spawn(async move { installed_build(&bundle) });
+        if std::mem::replace(&mut self.update.looking, true) {
+            return;
+        }
+        let timer = cx.background_executor().clone();
+        let look = cx.background_executor().spawn(async move {
+            let first = look_at_bundle(&bundle);
+            timer.timer(BUNDLE_SETTLE).await;
+            settled(first, look_at_bundle(&bundle))
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Some(now_there) = look.await else {
-                return;
-            };
+            let now_there = look.await;
             let _ = this.update(cx, |view, cx| {
-                let newer = now_there > started_as;
+                view.update.looking = false;
+                let Some(now_there) = now_there else {
+                    return;
+                };
+                let newer = now_there.build > started_as;
+                view.update.ready = newer.then_some(now_there);
                 if view.update.updates.installed_newer != newer {
                     view.update.updates.installed_newer = newer;
                     cx.notify();
@@ -174,25 +218,42 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
-    /// Runs only from the confirmation. Quits the usual way, which writes the layout, then opens
-    /// the same bundle again.
+    /// Runs only from the confirmation. Quits the usual way, which writes the layout, and a
+    /// helper opens the same bundle again.
     fn confirm_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update.dialog.take().is_none() {
             return;
         }
         self.sync_focus(window, cx);
-        let Some((bundle, _)) = self.update.installed.as_ref() else {
+        let Some((bundle, started_as)) = self.update.installed.clone() else {
             return;
         };
-        // Gone or half copied since the last look: quitting would leave nothing to open.
-        if installed_build(bundle).is_none() {
-            self.update.updates.installed_newer = false;
+        // It may have changed since the notice: quitting could leave nothing newer to open.
+        let refusal = match look_at_bundle(&bundle) {
+            None if !bundle.exists() => {
+                Some("Could not restart to update: Termoth is no longer where it was started from")
+            }
+            None => Some(
+                "Could not restart to update: the installed Termoth is incomplete or not yours",
+            ),
+            Some(now) if now.build <= started_as => {
+                Some("Not restarted: the installed Termoth is not newer than this one")
+            }
+            Some(now) if self.update.ready != Some(now) => {
+                Some("Not restarted: the installed Termoth changed since it was checked")
+            }
+            Some(_) => start_relauncher(&bundle)
+                .err()
+                .map(|_| "Could not restart to update: the restart helper did not start"),
+        };
+        let Some(refusal) = refusal else {
+            cx.quit();
             return;
-        }
-        let bundle = bundle.clone();
-        self.schedule_ui_state_save();
-        cx.set_restart_path(bundle);
-        cx.restart();
+        };
+        self.update.updates.installed_newer = false;
+        self.update.ready = None;
+        self.say_in_footer(refusal);
+        self.check_installed_build(cx);
     }
 
     /// The open confirmation captures every key. `false` with none open.
@@ -235,6 +296,10 @@ impl WorkspaceView {
         view: WeakEntity<Self>,
     ) -> Option<AnyElement> {
         let dialog = self.update.dialog.as_ref()?;
+        let text = restart_confirmation(
+            self.daemon.hosts_daemon(),
+            matches!(self.daemon_state, DaemonConnectionState::Connected),
+        );
         let actions = DaemonRestartActions {
             on_confirm: {
                 let view = view.clone();
@@ -254,7 +319,7 @@ impl WorkspaceView {
         };
         Some(render_confirmation(
             theme,
-            restart_confirmation(self.daemon_embedded),
+            text,
             dialog.restart_focused,
             &dialog.presses,
             &self.confirmation_scroll,

@@ -35,7 +35,8 @@ fn labelled_width_px(notice: Notice) -> f32 {
     }
 }
 
-/// Draws the pill, as a label when `room` holds it and as the arrow alone otherwise.
+/// Draws the pill, as a label when `room` holds it and as the arrow alone otherwise. `None` when
+/// `room` does not hold the arrow.
 ///
 /// It grows from nothing, so that what has to give way slides instead of jumping.
 #[must_use]
@@ -45,7 +46,10 @@ pub fn render_update_pill(
     room: f32,
     on_dismiss: &UiAction,
     on_click: &UiAction,
-) -> AnyElement {
+) -> Option<AnyElement> {
+    if room.is_nan() || room < ICON_ONLY_WIDTH_PX {
+        return None;
+    }
     let labelled = room >= labelled_width_px(notice);
     let width = if labelled {
         labelled_width_px(notice)
@@ -119,13 +123,13 @@ pub fn render_update_pill(
     }
 
     if theme.source.reduced_motion {
-        return pill.into_any_element();
+        return Some(pill.into_any_element());
     }
     let id = match notice {
         Notice::Restart => "titlebar-update-restart",
         Notice::Update(_) => "titlebar-update-release",
     };
-    pill.with_animation(
+    let animated = pill.with_animation(
         id,
         Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
         move |el, raw_t| {
@@ -136,22 +140,27 @@ pub fn render_update_pill(
             };
             el.w(px(width * t)).opacity(t)
         },
-    )
-    .into_any_element()
+    );
+    Some(animated.into_any_element())
 }
 
 /// What restarting into the installed build does, which depends on who holds the terminals.
+///
+/// `hosts_daemon` is whether this process runs a daemon now, connected to it or not.
 #[must_use]
-pub fn restart_confirmation(daemon_embedded: bool) -> ConfirmationText {
-    let body = if daemon_embedded {
+pub fn restart_confirmation(hosts_daemon: bool, connected: bool) -> ConfirmationText {
+    let body = if hosts_daemon {
         "Termoth closes and opens again as the installed version. This Termoth runs the daemon \
          itself, so every open terminal closes, whatever runs in them ends and pending approvals \
          are cancelled. Workspaces are kept."
-    } else {
+    } else if connected {
         "Termoth closes and opens again as the installed version. Your open terminals stay: they \
          run in the Termoth daemon, which keeps running. The daemon stays on its current version \
          until it is restarted; Termoth offers that when its version number is older than the \
          app's."
+    } else {
+        "Termoth closes and opens again as the installed version. It is not connected to the \
+         daemon, so it cannot tell whether your open terminals will stay."
     };
     ConfirmationText {
         id: "app-restart",
@@ -161,6 +170,6 @@ pub fn restart_confirmation(daemon_embedded: bool) -> ConfirmationText {
         after: None,
         confirm: "Restart Termoth".into(),
         confirm_enabled: true,
-        destructive: daemon_embedded,
+        destructive: hosts_daemon,
     }
 }

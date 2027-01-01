@@ -1280,6 +1280,18 @@ impl DaemonBridge {
         (bridge, event_rx)
     }
 
+    /// Whether this process runs a daemon right now, connected to it or not: a reconnect joins
+    /// it like any other daemon, and it ends with this process.
+    #[must_use]
+    pub fn hosts_daemon(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .embedded_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
     pub fn reconnect(&self) {
         self.connect(ConnectMode::Start);

@@ -757,12 +757,12 @@ pub fn render_titlebar(
             )
     };
 
-    let update_pill = state.update.map(|notice| {
-        // What is free between the centred search pill and the dock; a compact header takes the
-        // arrow alone.
+    let update_pill = state.update.and_then(|notice| {
+        // What is free between the centred search pill and the dock; a compact header has its
+        // slot, which holds the arrow alone.
         let room = layout
             .centered_pill_available_right
-            .map_or(0.0, |available| {
+            .map_or(UPDATE_SLOT_PX, |available| {
                 available - layout.right_controls_max_w - 4.0
             });
         render_update_pill(

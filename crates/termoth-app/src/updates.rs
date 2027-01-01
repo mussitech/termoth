@@ -7,10 +7,13 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
+
+use crate::state_persist::{UpdateChoice, read_update_choice, write_update_choice};
 
 /// Wait after launch before the first scheduled check.
 pub const FIRST_CHECK: Duration = Duration::from_secs(15);
@@ -18,6 +21,8 @@ pub const FIRST_CHECK: Duration = Duration::from_secs(15);
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Time between looks at the installed bundle; the window getting focus looks too.
 pub const BUNDLE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Time between the two reads that must agree before a bundle counts: one being copied changes.
+pub const BUNDLE_SETTLE: Duration = Duration::from_secs(3);
 
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/mussitech/termoth/releases/latest";
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -153,21 +158,79 @@ pub fn read_latest(status: u16, body: &[u8]) -> Result<Option<Release>, CheckFai
     }
 }
 
+/// The variables `curl` gets back; nothing else of the app's environment reaches it.
+const CURL_ENV: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    #[cfg(windows)]
+    "SystemRoot",
+];
+
 /// `shortcut: the curl the system ships at its usual place, a setting when a system without it
 /// asks for the check.`
 fn curl_command() -> Command {
     #[cfg(windows)]
-    {
+    let mut command = {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let mut command = Command::new(Path::new(&root).join("System32").join("curl.exe"));
         command.creation_flags(CREATE_NO_WINDOW);
         command
-    }
+    };
     #[cfg(not(windows))]
-    {
-        Command::new("/usr/bin/curl")
+    let mut command = Command::new("/usr/bin/curl");
+    command.env_clear();
+    for name in CURL_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
+#[derive(Debug, Default)]
+struct InFlight {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+/// Stops one request from another thread.
+#[derive(Debug, Clone, Default)]
+pub struct CancelHandle(Arc<Mutex<InFlight>>);
+
+impl CancelHandle {
+    fn lock(&self) -> MutexGuard<'_, InFlight> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Kills the process, which ends the read of its answer.
+    pub fn cancel(&self) {
+        let mut flight = self.lock();
+        flight.cancelled = true;
+        if let Some(child) = flight.child.as_mut() {
+            // It may have ended on its own.
+            let _ = child.kill();
+        }
+    }
+
+    fn hold(&self, mut child: Child) {
+        let mut flight = self.lock();
+        if flight.cancelled {
+            let _ = child.kill();
+        }
+        flight.child = Some(child);
+    }
+
+    fn wait(&self) -> Result<ExitStatus, CheckFailed> {
+        let child = self.lock().child.take();
+        child.ok_or(CheckFailed)?.wait().map_err(|_| CheckFailed)
     }
 }
 
@@ -177,8 +240,8 @@ fn curl_command() -> Command {
 ///
 /// # Errors
 ///
-/// [`CheckFailed`] when there is no usable answer.
-pub fn fetch_latest() -> Result<Option<Release>, CheckFailed> {
+/// [`CheckFailed`] when there is no usable answer, or `cancel` stopped it.
+pub fn fetch_latest(cancel: &CancelHandle) -> Result<Option<Release>, CheckFailed> {
     let mut child = curl_command()
         // First, so that no configuration file of the person adds to the request.
         .arg("-q")
@@ -194,10 +257,12 @@ pub fn fetch_latest() -> Result<Option<Release>, CheckFailed> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| CheckFailed)?;
+    let stdout = child.stdout.take();
+    cancel.hold(child);
     // The status line follows the body.
     let limit = MAX_RESPONSE_BYTES + 8;
     let mut answer = Vec::new();
-    let read = child.stdout.take().ok_or(CheckFailed).and_then(|stdout| {
+    let read = stdout.ok_or(CheckFailed).and_then(|stdout| {
         stdout
             .take(limit + 1)
             .read_to_end(&mut answer)
@@ -205,12 +270,12 @@ pub fn fetch_latest() -> Result<Option<Release>, CheckFailed> {
     });
     let too_long = u64::try_from(answer.len()).map_or(true, |len| len > limit);
     if read.is_err() || too_long {
-        // Best effort: it ends by its own timeout anyway.
-        let _ = child.kill();
-        let _ = child.wait();
+        cancel.cancel();
+        // Reaps it; the answer is refused whatever it says.
+        let _ = cancel.wait();
         return Err(CheckFailed);
     }
-    if !child.wait().map_err(|_| CheckFailed)?.success() {
+    if !cancel.wait()?.success() {
         return Err(CheckFailed);
     }
     let split = answer
@@ -223,6 +288,81 @@ pub fn fetch_latest() -> Result<Option<Release>, CheckFailed> {
         .and_then(|status| status.trim().parse().ok())
         .ok_or(CheckFailed)?;
     read_latest(status, body)
+}
+
+/// The "Check for updates" switch of one window. The file is the choice; `refresh` reads it.
+#[derive(Debug)]
+pub struct CheckSwitch {
+    path: Option<PathBuf>,
+    choice: UpdateChoice,
+    /// Turning off could not be saved: it holds while this window lives.
+    held_off: bool,
+    save_failed: bool,
+}
+
+impl CheckSwitch {
+    /// `None` is a system with no place to save the choice.
+    #[must_use]
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let mut switch = Self {
+            path,
+            choice: UpdateChoice::On,
+            held_off: false,
+            save_failed: false,
+        };
+        switch.refresh();
+        switch
+    }
+
+    /// Takes what another window or process saved.
+    pub fn refresh(&mut self) {
+        self.choice = self
+            .path
+            .as_deref()
+            .map_or(UpdateChoice::On, read_update_choice);
+    }
+
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.held_off && self.choice == UpdateChoice::On
+    }
+
+    /// Saves at once.
+    pub fn set(&mut self, on: bool) {
+        let saved = self
+            .path
+            .as_deref()
+            .is_some_and(|path| match write_update_choice(path, on) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(kind = err.kind(), "could not save the update check choice");
+                    false
+                }
+            });
+        self.save_failed = !saved;
+        if saved {
+            self.held_off = false;
+        } else if !on {
+            self.held_off = true;
+        }
+        self.refresh();
+    }
+
+    /// What to say beside the switch when it is not the saved choice.
+    #[must_use]
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.held_off {
+            Some("Could not save. Off until you quit; the next launch may check again.")
+        } else if self.enabled() {
+            None
+        } else if self.save_failed {
+            Some("Could not save the choice. Checks stay off.")
+        } else if self.choice == UpdateChoice::Unreadable {
+            Some("The saved choice cannot be read, so nothing is sent on its own.")
+        } else {
+            None
+        }
+    }
 }
 
 /// What the top bar says.
@@ -246,6 +386,13 @@ enum Phase {
     Failed,
 }
 
+/// A check to send, and the number its answer comes back with.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub ticket: u64,
+    pub cancel: CancelHandle,
+}
+
 /// What one window knows about newer versions.
 #[derive(Debug, Default)]
 pub struct Updates {
@@ -254,22 +401,32 @@ pub struct Updates {
     found: Option<Release>,
     /// A newer build is installed over the running one.
     pub installed_newer: bool,
+    /// The number of the latest request.
+    ticket: u64,
+    in_flight: Option<CancelHandle>,
 }
 
 impl Updates {
     /// Whether to send a request now. With the switch off only the person can start one, and one
     /// runs at a time.
-    pub fn begin(&mut self, enabled: bool, asked: bool) -> bool {
+    pub fn begin(&mut self, enabled: bool, asked: bool) -> Option<Request> {
         if matches!(self.phase, Phase::Checking { .. }) || !(enabled || asked) {
-            return false;
+            return None;
         }
         self.phase = Phase::Checking { asked };
-        true
+        self.ticket = self.ticket.wrapping_add(1);
+        let cancel = CancelHandle::default();
+        self.in_flight = Some(cancel.clone());
+        Some(Request {
+            ticket: self.ticket,
+            cancel,
+        })
     }
 
-    /// A failure keeps what an earlier check found.
+    /// A failure keeps what an earlier check found. The answer to a stopped request is dropped.
     pub fn finish(
         &mut self,
+        ticket: u64,
         result: Result<Option<Release>, CheckFailed>,
         running: &str,
         enabled: bool,
@@ -277,6 +434,10 @@ impl Updates {
         let Phase::Checking { asked } = self.phase else {
             return;
         };
+        if ticket != self.ticket {
+            return;
+        }
+        self.in_flight = None;
         if !(enabled || asked) {
             self.phase = Phase::NotChecked;
             return;
@@ -290,7 +451,11 @@ impl Updates {
         }
     }
 
+    /// Stops the request in flight and forgets what checks found.
     pub fn switched_off(&mut self) {
+        if let Some(request) = self.in_flight.take() {
+            request.cancel();
+        }
         self.phase = Phase::NotChecked;
         self.found = None;
     }
@@ -313,6 +478,9 @@ impl Updates {
     /// The line About shows beside the version.
     #[must_use]
     pub fn status_line(&self, enabled: bool) -> String {
+        if self.installed_newer {
+            return "Restart to update".to_owned();
+        }
         match (self.phase, self.found) {
             (Phase::Checking { .. }, _) => "Checking".to_owned(),
             (Phase::Failed, _) => "Could not check".to_owned(),
@@ -364,17 +532,52 @@ pub fn running_bundle() -> Option<PathBuf> {
     (bundle.extension()? == "app").then(|| bundle.to_path_buf())
 }
 
-/// Reads what is installed at `bundle` without running any of it. `None` while it is missing,
-/// half copied or unreadable.
+/// One read of an installed bundle. Two that are equal, some seconds apart, are a bundle at
+/// rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleLook {
+    pub build: BundleBuild,
+    executable_len: u64,
+    executable_modified: SystemTime,
+}
+
+/// What both reads saw, if they saw the same.
 #[must_use]
-pub fn installed_build(bundle: &Path) -> Option<BundleBuild> {
+pub fn settled(first: Option<BundleLook>, second: Option<BundleLook>) -> Option<BundleLook> {
+    first.filter(|look| second == Some(*look))
+}
+
+/// Another user's files are not something to start.
+fn trusted_owner(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.uid() == 0 || meta.uid() == termoth_daemon::current_effective_uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// Reads what is installed at `bundle` without running any of it. `None` while it is missing,
+/// incomplete, unreadable or owned by another user.
+#[must_use]
+pub fn look_at_bundle(bundle: &Path) -> Option<BundleLook> {
     let contents = bundle.join("Contents");
-    if !contents.join("MacOS").join("Termoth").is_file() {
+    let executable = fs::metadata(contents.join("MacOS").join("Termoth")).ok()?;
+    let plist = contents.join("Info.plist");
+    let plist_meta = fs::metadata(&plist).ok()?;
+    // A pipe or device in its place would block the read.
+    if !executable.is_file() || !plist_meta.is_file() {
         return None;
     }
-    let plist = contents.join("Info.plist");
-    // A pipe or device in its place would block the read.
-    if !fs::metadata(&plist).ok()?.is_file() {
+    let directory = fs::metadata(bundle).ok()?;
+    if ![&directory, &executable, &plist_meta]
+        .into_iter()
+        .all(trusted_owner)
+    {
         return None;
     }
     let mut text = String::new();
@@ -383,5 +586,47 @@ pub fn installed_build(bundle: &Path) -> Option<BundleBuild> {
         .take(MAX_PLIST_BYTES)
         .read_to_string(&mut text)
         .ok()?;
-    parse_bundle_build(&text)
+    Some(BundleLook {
+        build: parse_bundle_build(&text)?,
+        executable_len: executable.len(),
+        executable_modified: executable.modified().ok()?,
+    })
+}
+
+/// Opens `bundle` again once this process has ended. The paths are arguments, never part of the
+/// script, and nothing of the app's environment reaches it.
+///
+/// # Errors
+///
+/// The helper could not be started.
+pub fn start_relauncher(bundle: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        const SCRIPT: &str = "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done\n\
+                              exec /usr/bin/open -n \"$2\"";
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", SCRIPT, "termoth-relaunch"])
+            .arg(std::process::id().to_string())
+            .arg(bundle)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Signals to the app's group must not end it.
+            .process_group(0);
+        if let Some(home) = std::env::var_os("HOME") {
+            command.env("HOME", home);
+        }
+        // It outlives the app, so nothing waits for it.
+        command.spawn().map(drop)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bundle;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }

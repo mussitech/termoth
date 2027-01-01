@@ -141,7 +141,6 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         panels: Default::default(),
         forget_age: Default::default(),
         reduced_motion: None,
-        check_updates: None,
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,
@@ -785,9 +784,9 @@ fn update_notice_reads_releases_strictly_and_stays_quiet_when_off() {
 
     // Switched off, only the person's own check sends a request.
     let mut updates = Updates::default();
-    assert!(!updates.begin(false, false));
-    assert!(updates.begin(false, true));
-    updates.finish(Ok(latest), "0.1.0", false);
+    assert!(updates.begin(false, false).is_none());
+    let sent = updates.begin(false, true).map(|request| request.ticket);
+    updates.finish(sent.unwrap_or_default(), Ok(latest), "0.1.0", false);
     assert_eq!(updates.notice(), latest.map(Notice::Update));
 
     // A newer build installed over the app wins over a release.
@@ -800,4 +799,74 @@ fn update_notice_reads_releases_strictly_and_stays_quiet_when_off() {
         ))
     };
     assert!(plist(2) > plist(1));
+}
+
+#[test]
+fn turning_update_checks_off_is_never_lost() -> Result<(), Box<dyn std::error::Error>> {
+    use termoth_app::state_persist::update_choice_path;
+    use termoth_app::updates::CheckSwitch;
+
+    let temp = TempTestDir::new("update-choice")?;
+    let layout = temp.path().join("state").join("workspace-ui.json");
+    let choice = update_choice_path(&layout);
+    let open = || CheckSwitch::new(Some(choice.clone()));
+
+    let mut first = open();
+    assert!(first.enabled(), "no file means on");
+    first.set(false);
+    // Another window writes its whole layout, and the layout file is then rejected.
+    save_ui_state(&layout, &PersistedUiState::default())?;
+    write_owner_only(&layout, b"{")?;
+    assert!(!open().enabled());
+
+    write_owner_only(&choice, b"maybe")?;
+    assert!(
+        !open().enabled(),
+        "a choice that cannot be read sends nothing"
+    );
+
+    let mut nowhere = CheckSwitch::new(None);
+    nowhere.set(false);
+    nowhere.refresh();
+    assert!(!nowhere.enabled() && nowhere.problem().is_some());
+    Ok(())
+}
+
+#[test]
+fn restart_confirmation_promises_terminals_only_when_a_separate_daemon_holds_them() {
+    use termoth_app::chrome::update_pill::restart_confirmation;
+
+    // Hosted here, whether connected or not: everything closes.
+    for connected in [true, false] {
+        let hosted = restart_confirmation(true, connected);
+        assert!(hosted.destructive && hosted.body.contains("every open terminal closes"));
+    }
+    let separate = restart_confirmation(false, true);
+    assert!(!separate.destructive && separate.body.contains("terminals stay"));
+    let unknown = restart_confirmation(false, false);
+    assert!(unknown.body.contains("cannot tell") && !unknown.body.contains("terminals stay"));
+}
+
+#[test]
+fn a_half_copied_bundle_does_not_count() -> Result<(), Box<dyn std::error::Error>> {
+    use termoth_app::updates::{look_at_bundle, settled};
+
+    let temp = TempTestDir::new("bundle")?;
+    let bundle = temp.path().join("Termoth.app");
+    let contents = bundle.join("Contents");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    fs::write(
+        contents.join("Info.plist"),
+        "<key>CFBundleShortVersionString</key><string>0.1.0</string>",
+    )?;
+    assert_eq!(look_at_bundle(&bundle), None, "no executable yet");
+    let executable = contents.join("MacOS").join("Termoth");
+    fs::write(&executable, b"half")?;
+    let first = look_at_bundle(&bundle);
+    assert!(first.is_some());
+    fs::write(&executable, b"half and the rest")?;
+    assert_eq!(settled(first, look_at_bundle(&bundle)), None);
+    let whole = look_at_bundle(&bundle);
+    assert_eq!(settled(whole, look_at_bundle(&bundle)), whole);
+    Ok(())
 }

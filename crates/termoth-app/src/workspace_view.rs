@@ -539,7 +539,6 @@ pub struct WorkspaceView {
     panels: PanelResize,
     forget_age: SavedForgetAge,
     reduced_motion: SavedSwitch,
-    check_updates: SavedSwitch,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
     /// Deny reason set aside by About, as `(ask id, draft)`, for the next time the hub opens.
@@ -647,7 +646,7 @@ impl WorkspaceView {
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_focus(window, cx);
-                this.check_installed_build(cx);
+                this.look_for_update_changes(cx);
             } else {
                 this.end_panel_drag(window, cx);
             }
@@ -861,7 +860,6 @@ impl WorkspaceView {
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
-            check_updates: SavedSwitch::new(persisted_ui.check_updates),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             parked_deny_reason: None,
@@ -918,7 +916,6 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
-        snapshot.check_updates = self.check_updates.choice;
         Some(snapshot)
     }
 
@@ -2998,7 +2995,9 @@ impl WorkspaceView {
         self.palette.offer_daemon_restart = self.daemon_build.offers_restart();
         // A confirmation never carries over to another connection.
         let forget = self.peer_forget.dialog.take();
-        if self.daemon_restart_dialog.take().is_some() || forget.is_some() {
+        let app_restart = self.update.dialog.take();
+        if self.daemon_restart_dialog.take().is_some() || forget.is_some() || app_restart.is_some()
+        {
             self.sync_focus(window, cx);
         }
     }
@@ -3072,6 +3071,16 @@ impl WorkspaceView {
         }
     }
 
+    /// A notice in the footer, which stays until dismissed and never replaces an important one.
+    fn say_in_footer(&mut self, text: impl Into<String>) {
+        if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
+            self.daemon_notice = Some(DaemonNotice {
+                text: text.into(),
+                important: false,
+            });
+        }
+    }
+
     /// Says something about a resume where the person can see it: over the peer list, or in the
     /// footer, which stays until dismissed.
     fn say_about_resume(&mut self, text: impl Into<SharedString>) {
@@ -3080,11 +3089,8 @@ impl WorkspaceView {
             self.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.daemon.list_mthop_peers();
-        } else if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
-            self.daemon_notice = Some(DaemonNotice {
-                text: text.into(),
-                important: false,
-            });
+        } else {
+            self.say_in_footer(text.to_string());
         }
     }
 
@@ -3469,7 +3475,6 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
-        mine.check_updates = self.check_updates.choice;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3484,7 +3489,6 @@ impl WorkspaceView {
         self.persisted_ui.reduced_motion =
             self.reduced_motion.load(self.persisted_ui.reduced_motion);
         apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
-        self.persisted_ui.check_updates = self.check_updates.load(self.persisted_ui.check_updates);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -7085,6 +7089,7 @@ impl WorkspaceView {
                 .into(),
             update_found: self.update.updates.notice().is_some(),
             update_checking: self.update.updates.is_checking(),
+            update_problem: self.update.switch.problem(),
             scroll: self.settings_scroll.clone(),
             hook_events,
         }

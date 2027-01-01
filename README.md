@@ -1,6 +1,6 @@
 # Termoth
 
-Termoth is a terminal app written in Rust, with a GPUI desktop window and `libghostty-vt` for terminal emulation. A background daemon (`termothd`) owns the shells, so they can outlive the window. It is pre-1.0, Apache-2.0 and has no telemetry. The app asks GitHub for the latest release, without any identifier, shortly after launch and every 6 hours; `Check for updates` in Settings turns that off.
+Termoth is a terminal app written in Rust, with a GPUI desktop window and `libghostty-vt` for terminal emulation. A background daemon (`termothd`) owns the shells, so they can outlive the window. It is pre-1.0, Apache-2.0 and has no telemetry. The app asks GitHub for the latest release, without any identifier, shortly after launch and every 6 hours; GitHub sees your IP address, as with any request; `Check for updates` in Settings turns that off.
 
 There are **no published downloads yet**: you build it from source.
 
