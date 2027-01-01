@@ -93,6 +93,10 @@ pub const PANE_TAGS_MIN_MINOR: u16 = 16;
 /// [`ClientMessage::ReadAgentReports`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const AGENT_REPORTS_MIN_MINOR: u16 = 17;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ListMthopSessionAccounts`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_SESSION_ACCOUNTS_MIN_MINOR: u16 = 18;
+
 /// What the program in a terminal last said about its own turn, over OSC 7501. The moments are
 /// the daemon's wall clock in Unix milliseconds, which counts the time the machine sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +382,24 @@ pub struct MthopResumable {
     pub key: u64,
     /// `None` when it can, as far as the bus tells.
     pub blocked: Option<MthopResumeRefusal>,
+}
+
+/// The account `mthop` last started or resumed one closed session on.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopSessionAccount {
+    /// [`MthopPeerLocated::key`].
+    pub key: u64,
+    /// As `mthop` names it, and only one that can be given back to it.
+    pub account: String,
+}
+
+/// Not the account's name, which stays out of logs.
+impl fmt::Debug for MthopSessionAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopSessionAccount")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What happened to [`ClientMessage::ResumeMthopSession`].
@@ -1222,6 +1244,10 @@ pub enum ClientMessage {
     /// What each pane's program says it is doing, answered with [`DaemonMessage::AgentReports`].
     /// Send only when the daemon's `Pong` reports at least [`AGENT_REPORTS_MIN_MINOR`].
     ReadAgentReports,
+    /// Which account each closed session is on, answered with
+    /// [`DaemonMessage::MthopSessionAccounts`]. Send only when the daemon's `Pong` reports at
+    /// least [`MTHOP_SESSION_ACCOUNTS_MIN_MINOR`].
+    ListMthopSessionAccounts,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1307,6 +1333,7 @@ impl fmt::Debug for ClientMessage {
                 .finish_non_exhaustive(),
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
+            Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1417,6 +1444,7 @@ impl ClientMessage {
             | Self::ReadMthopDismissSupport
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
+            | Self::ListMthopSessionAccounts
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1562,6 +1590,11 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::ReadAgentReports`]: only the panes whose program has said.
     AgentReports {
         reports: Vec<AgentReport>,
+    },
+    /// Reply to [`ClientMessage::ListMthopSessionAccounts`]: only the closed listed sessions
+    /// whose account can be named.
+    MthopSessionAccounts {
+        sessions: Vec<MthopSessionAccount>,
     },
 }
 
@@ -1727,6 +1760,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::MthopSessionAccounts { sessions } => f
+                .debug_struct("MthopSessionAccounts")
+                .field("sessions_len", &sessions.len())
+                .finish(),
             Self::AgentReports { reports } => f
                 .debug_struct("AgentReports")
                 .field("reports_len", &reports.len())
@@ -1776,6 +1813,7 @@ impl DaemonMessage {
             | Self::MthopQuestionsDismissed { .. }
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
+            | Self::MthopSessionAccounts { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }
