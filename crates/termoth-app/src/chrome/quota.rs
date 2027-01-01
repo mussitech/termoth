@@ -150,6 +150,18 @@ pub fn accounts_to_resume_on(answer: &QuotaAnswer, tool: CodingAgent) -> Vec<&Qu
     usable
 }
 
+/// How many accounts of `tool` are left out of that choice: their names cannot be given back
+/// to the daemon.
+fn accounts_left_out(answer: &QuotaAnswer, tool: CodingAgent) -> usize {
+    answer
+        .accounts()
+        .iter()
+        .filter(|account| {
+            !account.selectable && CodingAgent::from_process_name(&account.tool) == Some(tool)
+        })
+        .count()
+}
+
 /// The latest answer about the quota.
 #[derive(Debug, Default)]
 pub enum QuotaAnswer {
@@ -406,6 +418,9 @@ fn limit_line(theme: &TermothTheme, id: SharedString, limit: &QuotaLimit, now_ms
     let percent = limit.percent_left_at(now_ms);
     let low = percent.is_some_and(is_low);
     let fill = f32::from(percent.unwrap_or_default().min(100)) / 100.0;
+    let reset = reset_words(limit, now_ms);
+    let reset =
+        (!reset.is_empty()).then(|| cut_name(theme, format!("{id}-reset").into(), reset.into()));
     div()
         .w_full()
         .flex()
@@ -450,16 +465,10 @@ fn limit_line(theme: &TermothTheme, id: SharedString, limit: &QuotaLimit, now_ms
                 .flex_shrink_0()
                 .children(low.then(|| low_label(theme))),
         )
-        .child(
-            div()
-                .w(px(148.0))
-                .flex_shrink_0()
-                .truncate()
-                .child(SharedString::from(reset_words(limit, now_ms))),
-        )
+        .child(div().w(px(148.0)).flex_shrink_0().children(reset))
 }
 
-/// A name on one line, cut when it is long, with all of it in its tooltip.
+/// One line of text, cut when it is long, with all of it in its tooltip.
 fn cut_name(theme: &TermothTheme, id: SharedString, name: SharedString) -> Stateful<Div> {
     div()
         .id(id)
@@ -642,7 +651,8 @@ pub fn render_quota_sheet(
         if pickable {
             let on_pick = Rc::clone(&actions.on_pick);
             let name = account.name.clone();
-            let hover_bg = theme.colors.linha.alpha(0.45);
+            // No lighter: the muted and error labels stay at 4.5:1 or more on it.
+            let hover_bg = theme.colors.grafite;
             row = row
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -729,7 +739,11 @@ pub fn render_quota_sheet(
                 ("Another session is opening".into(), theme.colors.apagado)
             }
             None => (
-                format!("{} accounts, most left first", agent_label(choice.tool)).into(),
+                format!(
+                    "{} accounts, most left at the last reading first",
+                    agent_label(choice.tool)
+                )
+                .into(),
                 theme.colors.apagado,
             ),
         };
@@ -746,6 +760,26 @@ pub fn render_quota_sheet(
                     .text_color(theme.colors.texto),
             )
             .child(div().w_full().line_clamp(2).text_color(color).child(said))
+    });
+
+    // Under the list and outside its scroll, so that it is seen and no row moves.
+    let left_out = view.choice.and_then(|choice| {
+        let tool = agent_label(choice.tool);
+        let said = match accounts_left_out(view.answer, choice.tool) {
+            0 => return None,
+            1 => format!("1 {tool} account cannot be used from here, because of its name"),
+            n => format!("{n} {tool} accounts cannot be used from here, because of their names"),
+        };
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .font(cap_font.clone())
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.apagado)
+                .child(SharedString::from(said)),
+        )
     });
 
     let width = (f32::from(viewport.width) - 2.0 * SHEET_MARGIN_PX).min(SHEET_WIDTH_PX);
@@ -765,7 +799,8 @@ pub fn render_quota_sheet(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(header)
         .children(session)
-        .child(list);
+        .child(list)
+        .children(left_out);
     let card = if theme.source.reduced_motion {
         card.into_any_element()
     } else {

@@ -117,6 +117,23 @@ impl KeyFocus {
     }
 }
 
+/// Where `Up` or `Down` leads: from account to account, staying at the ends. From a button only
+/// `Down` leads to one, the first.
+fn account_step(targets: &[QuotaFocus], from: &QuotaFocus, down: bool) -> Option<QuotaFocus> {
+    let accounts: Vec<&QuotaFocus> = targets
+        .iter()
+        .filter(|target| matches!(target, QuotaFocus::Account(_)))
+        .collect();
+    let last = accounts.len().checked_sub(1)?;
+    let next = match accounts.iter().position(|account| *account == from) {
+        Some(at) if down => (at + 1).min(last),
+        Some(at) => at.saturating_sub(1),
+        None if down => 0,
+        None => return None,
+    };
+    accounts.get(next).map(|&account| account.clone())
+}
+
 /// What is known of the quota on this connection, and the sheet that shows it.
 #[derive(Debug, Default)]
 pub(super) struct QuotaState {
@@ -211,10 +228,23 @@ impl QuotaState {
         let Some(target) = targets.into_iter().nth(next) else {
             return;
         };
+        self.move_keys(&focused, target);
+    }
+
+    fn step_account(&mut self, down: bool) {
+        self.hold_for_scroll();
+        let targets = self.targets();
+        let focused = self.keys.shown(&targets);
+        if let Some(target) = account_step(&targets, &focused, down) {
+            self.move_keys(&focused, target);
+        }
+    }
+
+    fn move_keys(&mut self, from: &QuotaFocus, target: QuotaFocus) {
         if matches!(target, QuotaFocus::Account(_)) {
             self.row.reveal();
         }
-        self.keys.step(&focused, target, Instant::now());
+        self.keys.step(from, target, Instant::now());
     }
 }
 
@@ -409,7 +439,7 @@ impl WorkspaceView {
             "escape" => self.dismiss_quota(window, cx),
             "tab" => self.quota.step_focus(!shift),
             "left" | "right" => self.quota.step_focus(key == "right"),
-            "up" | "down" if choosing => self.quota.step_focus(key == "down"),
+            "up" | "down" if choosing => self.quota.step_account(key == "down"),
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
                 scroll_by_key(&self.quota.scroll, key);
             }
