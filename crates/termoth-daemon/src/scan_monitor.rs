@@ -90,7 +90,16 @@ pub(crate) struct ScanMonitor<T> {
     state: Arc<Mutex<State<T>>>,
 }
 
-// Written out: deriving it would ask for `T: Default`.
+// Written out: deriving them would ask the same of `T`.
+impl<T> Clone for ScanMonitor<T> {
+    /// Another handle to the same monitor.
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
 impl<T> Default for ScanMonitor<T> {
     fn default() -> Self {
         Self {
@@ -130,6 +139,19 @@ impl<T: Send + Sync + 'static> ScanMonitor<T> {
     /// Whether a scan was started and has not returned.
     pub(crate) fn is_running(&self) -> bool {
         lock(&self.state).running.is_some()
+    }
+
+    /// Whether a scan missed a wait, or has run for `after`, and has still not returned.
+    pub(crate) fn is_overdue(&self, after: Duration) -> bool {
+        lock(&self.state)
+            .running
+            .as_ref()
+            .is_some_and(|run| run.missed || run.since.elapsed() >= after)
+    }
+
+    /// Whether another handle, a scan thread or a waiter still holds this monitor.
+    pub(crate) fn is_in_use(&self) -> bool {
+        Arc::strong_count(&self.state) > 1
     }
 
     /// Returns the last finished scan without waiting, starting `scan` in the background when

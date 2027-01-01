@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
@@ -55,9 +55,15 @@ pub const MAX_BROKER_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 pub(crate) const MAX_CONTROL_PLANE_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_DECISION_ROOTS: usize = 64;
-/// Directories with a decision-file scan at once: the current ones, and the ones left behind
-/// whose scan has not returned.
+/// Last resort: no directory is newly scanned while this many scans have not returned.
 const MAX_DECISION_SCANS: usize = 2 * MAX_DECISION_ROOTS;
+/// With this many overdue scans under one path prefix, new directories under their deepest
+/// common directory wait.
+const MAX_STUCK_NEARBY: usize = 4;
+/// With this many, every new directory under the prefix waits.
+const MAX_STUCK_PER_PREFIX: usize = 2 * MAX_STUCK_NEARBY;
+/// Path components that make up that prefix: the drive or share on Windows.
+const PREFIX_PARTS: usize = if cfg!(windows) { 1 } else { 2 };
 /// The longest one asks request waits, in total, for directories that have no result to show.
 const FIRST_SCAN_WAIT: Duration = Duration::from_millis(100);
 const MAX_BLOCKING_IO_CONCURRENCY: usize = 2;
@@ -89,11 +95,65 @@ type DecisionReader = dyn Fn(&Path, &Redactor) -> Vec<PendingAskSummary> + Send 
 type DecisionResult = Option<Arc<Vec<PendingAskSummary>>>;
 /// A directory worth waiting for, by its position in the roots.
 type DecisionWait = (usize, Waiting<Vec<PendingAskSummary>>);
+type DecisionMonitor = ScanMonitor<Vec<PendingAskSummary>>;
+
+/// What one request found when it started the scans.
+struct Started {
+    results: Vec<DecisionResult>,
+    waits: Vec<DecisionWait>,
+    /// Directories that are skipped, stuck or failed.
+    unread: usize,
+}
+
+/// The components of a directory, without case and with `.` and `..` applied to the text alone:
+/// looking at the disk could block.
+fn place_of(directory: &Path) -> Vec<String> {
+    let mut place = Vec::new();
+    for part in directory.components() {
+        match part {
+            Component::Prefix(_) | Component::Normal(_) => {
+                place.push(part.as_os_str().to_string_lossy().to_lowercase());
+            }
+            Component::ParentDir => {
+                place.pop();
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    place
+}
+
+/// Whether a new directory at `place` must wait, given the directories with overdue scans. A
+/// stalled mount then holds a few threads, and only directories near it wait for them.
+fn has_to_wait(place: &[String], stuck: &[Vec<String>]) -> bool {
+    let len = PREFIX_PARTS.min(place.len());
+    let near: Vec<&Vec<String>> = stuck
+        .iter()
+        .filter(|other| other.get(..len) == place.get(..len))
+        .collect();
+    if near.len() < MAX_STUCK_NEARBY {
+        return false;
+    }
+    if near.len() >= MAX_STUCK_PER_PREFIX {
+        return true;
+    }
+    let Some((first, rest)) = near.split_first() else {
+        return false;
+    };
+    let shared = rest.iter().fold(first.len(), |shared, other| {
+        let same = first.iter().zip(other.iter()).take_while(|(a, b)| a == b);
+        shared.min(same.count())
+    });
+    first
+        .get(..shared)
+        .is_some_and(|common| place.starts_with(common))
+}
 
 /// The built-in decision files, scanned in the background one directory at a time each, so a
-/// directory that never answers hides only its own asks and costs only one thread.
+/// directory that never answers hides only its own asks and costs only one thread. How many
+/// such threads can gather in one place is bounded by [`has_to_wait`].
 struct DecisionScans {
-    monitors: StdMutex<HashMap<PathBuf, ScanMonitor<Vec<PendingAskSummary>>>>,
+    monitors: StdMutex<HashMap<PathBuf, DecisionMonitor>>,
     read: Arc<DecisionReader>,
 }
 
@@ -115,7 +175,11 @@ impl DecisionScans {
         now_ms: u64,
     ) -> Vec<PendingAskSummary> {
         let deadline = tokio::time::Instant::now() + FIRST_SCAN_WAIT;
-        let (mut results, mut waits) = self.start(roots, redactor);
+        let Started {
+            mut results,
+            mut waits,
+            unread,
+        } = self.start(roots, redactor);
         // Running out of time is expected: what is not there yet shows in a later reply.
         let _ = tokio::time::timeout_at(deadline, async {
             for (_, waiting) in &mut waits {
@@ -130,6 +194,15 @@ impl DecisionScans {
         }
 
         let mut asks = Vec::new();
+        if unread > 0 {
+            // First, so that a full list cuts other decisions before it.
+            asks.push(notice_ask(
+                "decisions",
+                format!("Pending decisions: {} not read", counted(unread, "folder")),
+                "Their decisions show once the folders answer again.",
+                now_ms,
+            ));
+        }
         let mut seen_ids = HashSet::new();
         for (root_idx, found) in results.iter().enumerate() {
             let Some(found) = found else {
@@ -150,28 +223,23 @@ impl DecisionScans {
         asks
     }
 
-    /// Starts the due scans. Returns what each root has to show and which ones to wait for.
-    fn start(
-        &self,
-        roots: &[PathBuf],
-        redactor: &Arc<Redactor>,
-    ) -> (Vec<DecisionResult>, Vec<DecisionWait>) {
-        let mut monitors = self
-            .monitors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        monitors.retain(|root, monitor| roots.contains(root) || monitor.is_running());
-
-        let mut results = vec![None; roots.len()];
-        let mut waits = Vec::new();
-        for (root_idx, (root, result)) in roots.iter().zip(&mut results).enumerate() {
-            if monitors.len() >= MAX_DECISION_SCANS && !monitors.contains_key(root) {
-                tracing::debug!("too many unfinished decision scans; skipped a directory");
+    /// Starts the due scans. The map is not locked while threads are created.
+    fn start(&self, roots: &[PathBuf], redactor: &Arc<Redactor>) -> Started {
+        let mut started = Started {
+            results: vec![None; roots.len()],
+            waits: Vec::new(),
+            unread: 0,
+        };
+        let monitors = self.admit(roots);
+        let turns = roots.iter().zip(monitors).zip(&mut started.results);
+        for (root_idx, ((root, monitor), result)) in turns.enumerate() {
+            let Some(monitor) = monitor else {
+                started.unread += 1;
                 continue;
-            }
+            };
             let read = Arc::clone(&self.read);
             let redactor = Arc::clone(redactor);
-            let view = monitors.entry(root.clone()).or_default().view(
+            let view = monitor.view(
                 "termoth-decision-scan",
                 vec![root.clone()],
                 Duration::ZERO,
@@ -186,14 +254,46 @@ impl DecisionScans {
             match view {
                 ScanView::Ready(found) => *result = Some(found),
                 ScanView::Pending(waiting) => {
-                    waits.extend(waiting.map(|waiting| (root_idx, waiting)));
+                    started
+                        .waits
+                        .extend(waiting.map(|waiting| (root_idx, waiting)));
                 }
-                ScanView::Stuck | ScanView::Failed => {
-                    tracing::debug!("pending decisions of a directory are not available");
-                }
+                ScanView::Stuck | ScanView::Failed => started.unread += 1,
             }
         }
-        (results, waits)
+        started
+    }
+
+    /// The monitor of each root, or `None` for a new directory that has to wait its turn.
+    fn admit(&self, roots: &[PathBuf]) -> Vec<Option<DecisionMonitor>> {
+        let mut monitors = self
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        monitors.retain(|root, monitor| roots.contains(root) || monitor.is_in_use());
+        let stuck: Vec<Vec<String>> = monitors
+            .iter()
+            .filter(|(_, monitor)| monitor.is_overdue(FIRST_SCAN_WAIT))
+            .map(|(root, _)| place_of(root))
+            .collect();
+        let mut unfinished = monitors
+            .values()
+            .filter(|monitor| monitor.is_running())
+            .count();
+
+        roots
+            .iter()
+            .map(|root| {
+                if let Some(monitor) = monitors.get(root) {
+                    return Some(monitor.clone());
+                }
+                if unfinished >= MAX_DECISION_SCANS || has_to_wait(&place_of(root), &stuck) {
+                    return None;
+                }
+                unfinished += 1;
+                Some(monitors.entry(root.clone()).or_default().clone())
+            })
+            .collect()
     }
 }
 
@@ -2503,12 +2603,8 @@ mod tests {
         let redactor = Arc::new(Redactor::new()?);
         let stalled = std::env::temp_dir().join("termoth-stalled");
         let healthy = std::env::temp_dir().join("termoth-healthy");
-        let mut control_plane = ControlPlane::new(
-            store,
-            redactor,
-            None,
-            vec![stalled.clone(), healthy.clone()],
-        )?;
+        let mut control_plane =
+            ControlPlane::new(store, redactor, None, vec![stalled.clone(), healthy])?;
 
         let (release, blocked) = mpsc::channel::<()>();
         let blocked = StdMutex::new(blocked);
@@ -2563,12 +2659,79 @@ mod tests {
             }
             tokio::task::yield_now().await;
         };
-        control_plane
+        let resolved = control_plane
             .resolve_approval(approval_id, digest, ApprovalDecision::Approve, None)
             .await
             .map_err(|err| format!("{err:?}"))?;
-        submit.await?;
+        assert!(resolved.applied);
+        let reply = submit.await?;
+        assert!(
+            matches!(
+                reply,
+                DaemonMessage::ApprovalSubmissionOutcome {
+                    outcome: ApprovalOutcome::Approved,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
         assert_eq!(stalled_reads.load(Ordering::SeqCst), 1);
+
+        drop(release);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abandoned_stuck_directories_never_lock_out_the_others() -> Result<(), Box<dyn Error>> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let redactor = Arc::new(Redactor::new()?);
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = StdMutex::new(blocked);
+        let mut scans = DecisionScans::new();
+        scans.read = Arc::new(move |root, _| {
+            if !root.starts_with("/data/u/mount") {
+                return vec![notice_ask("ok", "ok".to_owned(), "", 1)];
+            }
+            if let Ok(blocked) = blocked.lock() {
+                let _ = blocked.recv_timeout(LIMIT);
+            }
+            Vec::new()
+        });
+
+        // One pane walks through directories of a stalled mount, leaving each one behind.
+        for index in 0..3 * MAX_STUCK_NEARBY {
+            let root = PathBuf::from(format!("/data/u/mount/{index}"));
+            scans.collect(&[root], &redactor, 1).await;
+        }
+        let unfinished = scans
+            .monitors
+            .lock()
+            .map_err(|_| "poisoned")?
+            .values()
+            .filter(|monitor| monitor.is_running())
+            .count();
+        assert_eq!(unfinished, MAX_STUCK_NEARBY);
+
+        // Directories elsewhere, also beside the mount, are read; the next one on it is said.
+        let roots = [
+            PathBuf::from("/data/u/mount/next"),
+            PathBuf::from("/data/u/project"),
+            PathBuf::from("/srv/project"),
+        ];
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let asks = scans.collect(&roots, &redactor, 1).await;
+            let read = asks.iter().filter(|ask| ask.title == "ok").count();
+            if read == 2 {
+                assert!(
+                    asks.iter()
+                        .any(|ask| ask.title.contains("1 folder not read"))
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "never read: {asks:?}");
+            tokio::task::yield_now().await;
+        }
 
         drop(release);
         Ok(())
