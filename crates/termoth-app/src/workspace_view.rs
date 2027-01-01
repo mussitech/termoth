@@ -4551,6 +4551,7 @@ impl WorkspaceView {
                 let canvas = cx.new(|cx| {
                     let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
                     canvas.set_font_size(initial_font_size, cx);
+                    canvas.set_visible_text(crate::chrome::hook_inspector::visible_controls);
                     canvas
                 });
                 let canvas_sub =
@@ -8909,6 +8910,12 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .capture_key_down(cx.listener(Self::handle_key_down))
+            // The hand over a link follows the modifier, also over a pane without focus.
+            .on_modifiers_changed(cx.listener(|this, _, window, cx| {
+                if this.panes.values().any(|p| p.canvas.read(cx).hovers_link()) {
+                    window.refresh();
+                }
+            }))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.enter_repeat_guard.disarm();
             }))

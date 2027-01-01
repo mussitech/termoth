@@ -304,36 +304,6 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
-/// Returns `true` when `raw` normalizes to an already-sanitized URI `sanitized`,
-/// avoiding per-frame allocations during hover highlighting.
-pub(crate) fn hyperlink_matches_sanitized(raw: &str, sanitized: &str) -> bool {
-    if raw.len() != sanitized.len() {
-        return false;
-    }
-    if raw == sanitized {
-        return true;
-    }
-    for scheme in ["https://", "http://", "mailto:"] {
-        if let Some(sanitized_rest) = sanitized.strip_prefix(scheme) {
-            return strip_ascii_prefix(raw, scheme) == Some(sanitized_rest);
-        }
-    }
-    false
-}
-
-/// Looks up and sanitizes any OSC 8 hyperlink covering `(row, col)` in `viewport`.
-#[must_use]
-pub fn hyperlink_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<String> {
-    let vp_row = viewport.row(row)?;
-    for run in &vp_row.runs {
-        let end_col = run.start_col.saturating_add(run.cell_span);
-        if col >= run.start_col && col < end_col {
-            return run.hyperlink.as_deref().and_then(sanitize_hyperlink_uri);
-        }
-    }
-    None
-}
-
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
 /// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled and stripping ESC
 /// (`\x1b`), C1 CSI (`\u{009b}`), and NUL (`\0`) in a single linear pass so pasted
@@ -601,10 +571,10 @@ impl ViewportSearch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PositionedCell {
-    col_start: u16,
-    col_end: u16,
-    ch: char,
+pub(crate) struct PositionedCell {
+    pub(crate) col_start: u16,
+    pub(crate) col_end: u16,
+    pub(crate) ch: char,
     is_combining: bool,
 }
 
@@ -686,7 +656,7 @@ pub(crate) fn char_cell_width(ch: char) -> u16 {
     1
 }
 
-fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
+pub(crate) fn row_cells(row: &ViewportRow, cols: u16) -> Vec<PositionedCell> {
     let mut cells = Vec::new();
     for run in &row.runs {
         let mut col = run.start_col;
@@ -751,7 +721,7 @@ fn row_column_chars(row: &ViewportRow, cols: u16) -> Vec<char> {
     line
 }
 
-fn strip_ascii_prefix<'a>(input: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_ascii_prefix<'a>(input: &'a str, ascii_lower_prefix: &str) -> Option<&'a str> {
     let prefix_len = ascii_lower_prefix.len();
     let head = input.get(..prefix_len)?;
     if head.eq_ignore_ascii_case(ascii_lower_prefix) {

@@ -2,14 +2,14 @@ use std::error::Error;
 
 use termoth_protocol::PaneId;
 use termoth_ui::{
-    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, MAX_BADGE_SCAN_BYTES,
-    MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_SEARCH_MATCHES,
-    MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO,
-    MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, MAX_VIEWPORT_TEXT_BYTES,
-    MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode, SessionBadgeKind,
-    SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection, TerminalViewport,
-    ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge, encode_paste_bytes,
-    hyperlink_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
+    ClosePaneOutcome, FontLoadError, GridPoint, LayoutError, LayoutRect, LinkTarget,
+    MAX_BADGE_SCAN_BYTES, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES,
+    MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SHAPED_RUN_BYTES, MAX_SPLIT_DEPTH,
+    MAX_SPLIT_RATIO, MAX_UI_KITTY_DIM, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS,
+    MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
+    SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
+    TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, detect_session_badge,
+    encode_paste_bytes, link_at, sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -639,11 +639,49 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         kitty: KittyDelta::default(),
     })?;
     assert_eq!(
-        hyperlink_at(&viewport, 0, 2),
-        Some("https://example.com/docs".to_owned())
+        link_at(&viewport, 0, 2).map(|link| link.target),
+        Some(LinkTarget::Open("https://example.com/docs".to_owned()))
     );
-    assert_eq!(hyperlink_at(&viewport, 0, 4), None);
-    assert_eq!(hyperlink_at(&viewport, 1, 1), None);
+    assert_eq!(link_at(&viewport, 0, 4), None);
+    assert!(matches!(
+        link_at(&viewport, 1, 1).map(|link| link.target),
+        Some(LinkTarget::Refused(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn printed_link_bounds_and_refusal_contract() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(GridSizePx::new(20, 8, 10, 20))?;
+    let mut viewport = TerminalViewport::new(20, 8)?;
+    // A wide character before a bracketed address that wraps, then addresses never to open.
+    pane.feed(
+        concat!(
+            "\u{6f22}(https://example.com/a_(b)/long).\r\n",
+            "https://a.test/\\x\r\n",
+            "\x1b]8;;file:///etc/hosts\x1b\\https://ok.test\x1b]8;;\x1b\\",
+        )
+        .as_bytes(),
+    )?;
+    viewport.apply_delta(&pane.render_delta()?)?;
+
+    let link = link_at(&viewport, 1, 0).ok_or("wrapped address not found")?;
+    assert_eq!(
+        link.target,
+        LinkTarget::Open("https://example.com/a_(b)/long".to_owned())
+    );
+    // Columns 3 of the first row (after the wide character and bracket) to the end of the path.
+    assert!(!link.contains(0, 2) && link.contains(0, 3));
+    assert!(link.contains(1, 12) && !link.contains(1, 13));
+    assert_eq!(link_at(&viewport, 0, 2), None);
+    assert_eq!(link_at(&viewport, 1, 13), None);
+
+    // A backslash refuses the whole address, never a shorter one.
+    assert_eq!(link_at(&viewport, 2, 0), None);
+    // The declared link wins over the printed text and is only shown.
+    let declared = link_at(&viewport, 3, 0).ok_or("declared link not found")?;
+    assert!(matches!(declared.target, LinkTarget::Refused(_)));
 
     Ok(())
 }

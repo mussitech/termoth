@@ -111,6 +111,16 @@ An expanded approval card (Pending Asks and Agent View) shows, above the redacte
 - A real line break ends in a dim `↵`. An empty argument reads `(empty)` in dim text. Control, invisible, bidirectional and right-to-left characters read `‹U+XXXX›` on an `erro` tint, as do combining marks beyond two on one character or with none to sit on. Long stretches are counted: `‹space ×400›` (8 or more), `‹blank line ×N›` (3 or more), `‹U+0009 ×N›` (4 or more).
 - No tooltip, menu or copy reaches the text. The app holds it only while the card is open.
 
+### Terminal links
+
+An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as text are links, the latter also across soft-wrapped rows. An OSC 8 link on the cell wins over its text. A printed address ends before closing punctuation, an unopened bracket or a quote. One that goes on past the rows on screen is not a link, so a cut address is never opened. Rows that a program breaks itself are not joined.
+
+- **Hover:** the whole link is underlined (`1px`, `asa`; `apagado` for one Termoth does not open). The cursor is a hand only while `⌘` or `Ctrl` is held. Only the pointed link is looked for: when the pointer moves, and again on output while a link is hovered.
+- **Tooltip:** after `350ms`, above the link, or below it when there is more room there. It is an opaque `grafite` card like the other tooltips, with no animation. It shows the address that would open, in monospace with control and direction characters spelled out, over `⌘ click to open` on macOS or `Ctrl click to open` elsewhere. A long address keeps its host whole and cuts the user part and the path with `…`.
+- **Refused:** an OSC 8 address other than `http`, `https` or `mailto` (`file:`, for one), or a malformed one, reads `Termoth does not open this kind of link`.
+- **Leaving:** it goes when the pointer leaves the link, on scroll, on output that moves the link, on typing or a shortcut, and when something covers it.
+- **Opening:** `⌘`/`Ctrl` click opens once, on release, and only if press and release are on the same link. A plain click, drag, double click and triple click select as before.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

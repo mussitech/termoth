@@ -28,6 +28,7 @@ pub mod badges;
 pub mod canvas;
 pub mod fonts;
 pub mod layout;
+pub mod links;
 pub mod selection;
 pub mod theme;
 pub mod viewport;
@@ -51,11 +52,11 @@ pub use layout::{
     MAX_SPLIT_RATIO, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState,
     SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TabState, WorkspaceTree,
 };
+pub use links::{LinkTarget, ViewportLink, link_at, link_display_text};
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SELECTION_EXTRACT_BYTES, SearchMatch,
-    SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, hyperlink_at,
-    sanitize_hyperlink_uri,
+    SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, sanitize_hyperlink_uri,
 };
 pub use termoth_theme::WorkspaceColor;
 pub use theme::{
