@@ -39,7 +39,7 @@ enum Sheet {
 struct KeyFocus {
     /// `None` for the first target.
     at: Option<QuotaFocus>,
-    /// When the list last moved the keys or a row under them.
+    /// When what is under the keys last changed.
     moved_at: Option<Instant>,
 }
 
@@ -53,33 +53,37 @@ impl KeyFocus {
             .unwrap_or(QuotaFocus::Close)
     }
 
-    /// The list moved at `at`.
+    /// What is under the keys changed at `at`.
     fn hold(&mut self, at: Instant) {
         self.moved_at = self.moved_at.max(Some(at));
     }
 
-    /// Whether the list moved too short ago to act on an account.
+    /// Whether it changed too short ago to act on an account.
     fn is_held(&self, now: Instant) -> bool {
         self.moved_at
             .is_some_and(|at| now.saturating_duration_since(at) < ASKS_HUB_REORDER_ACTION_GUARD)
     }
 
-    /// The person moved the keys. That does not end the hold: the step may have been aimed at
-    /// the list as it was, so it starts the time again.
-    fn step(&mut self, target: QuotaFocus, now: Instant) {
-        if self.is_held(now) {
+    /// The person moved the keys from `from`. That does not end the hold: the step may have
+    /// been aimed at the list as it was, so it starts the time again. A step from a button onto
+    /// an account starts it too: the account has to be read first.
+    fn step(&mut self, from: &QuotaFocus, target: QuotaFocus, now: Instant) {
+        let onto_accounts =
+            matches!(target, QuotaFocus::Account(_)) && !matches!(from, QuotaFocus::Account(_));
+        if onto_accounts || self.is_held(now) {
             self.hold(now);
         }
         self.at = Some(target);
     }
 
-    /// The list under the sheet went from `before` to `after`. `true` when that moved the keys
-    /// to another target.
+    /// The list under the sheet went from `before` to `after`. Any change starts the hold, even
+    /// one that leaves the keys where they are: what a step lands on changed. `true` when it
+    /// moved the keys to another target.
     fn follow(&mut self, before: &[QuotaFocus], after: &[QuotaFocus], at: Instant) -> bool {
         let was = self.shown(before);
         let now = self.shown(after);
         let moved = was != now;
-        if moved {
+        if before != after {
             self.hold(at);
         }
         if matches!(now, QuotaFocus::Account(_)) {
@@ -91,7 +95,7 @@ impl KeyFocus {
     }
 
     /// What `Enter` or `Space` acts on. An account is not acted on while its row is
-    /// `out_of_view`, nor just after the list moved.
+    /// `out_of_view`, nor while it is held.
     fn enter(
         &mut self,
         targets: &[QuotaFocus],
@@ -212,7 +216,7 @@ impl QuotaState {
         if matches!(target, QuotaFocus::Account(_)) {
             self.row.reveal();
         }
-        self.keys.step(target, Instant::now());
+        self.keys.step(&focused, target, Instant::now());
     }
 }
 
@@ -321,8 +325,11 @@ impl WorkspaceView {
         self.quota.keys = KeyFocus::default();
         // Holds the account that is shown focused from the start.
         self.quota.keys.follow(&targets, &targets, Instant::now());
+        // A list already there is as new to the person as one that arrives.
+        self.quota.keys.hold(Instant::now());
         self.quota.scroll = ScrollHandle::new();
         self.quota.row = PeerCursorView::default();
+        self.quota.row.reveal();
         self.read_quota(false);
         self.sync_focus(window, cx);
     }
@@ -411,12 +418,6 @@ impl WorkspaceView {
             }
             "r" if !held => self.read_quota(true),
             "enter" | "space" if !held => {
-                // Its auto-repeat must not reach the terminal of a new tab.
-                if key == "enter" {
-                    self.enter_repeat_guard.arm(Instant::now());
-                } else {
-                    self.enter_repeat_guard.arm_space(Instant::now());
-                }
                 let targets = self.quota.targets(unix_now_ms());
                 self.quota.hold_for_scroll();
                 // An account not known to be in view is shown first.
@@ -426,7 +427,18 @@ impl WorkspaceView {
                 if out_of_view {
                     row.reveal();
                 }
-                match self.quota.keys.enter(&targets, out_of_view, Instant::now()) {
+                let acted = self.quota.keys.enter(&targets, out_of_view, Instant::now());
+                // The auto-repeat of a press that acted must not reach the terminal of a new
+                // tab. X11 does not say that a key is held, so there a refused press is
+                // guarded too, or its repeat would act once the hold ends.
+                if acted.is_some() || cx.compositor_name() == "X11" {
+                    if key == "enter" {
+                        self.enter_repeat_guard.arm(Instant::now());
+                    } else {
+                        self.enter_repeat_guard.arm_space(Instant::now());
+                    }
+                }
+                match acted {
                     Some(QuotaFocus::Account(account)) => self.resume_on_account(account, cx),
                     Some(QuotaFocus::Refresh) => self.read_quota(true),
                     Some(QuotaFocus::Close) => self.dismiss_quota(window, cx),
@@ -519,15 +531,21 @@ mod tests {
         let seen = start + guard;
         assert_eq!(keys.enter(&first, false, seen), Some(account("a")));
 
-        // Another order: the keys stay on the account.
+        // Another order: the keys stay on the account, which is held again.
         let reordered = list(&["b", "a"]);
         keys.follow(&first, &reordered, seen);
+        assert_eq!(keys.enter(&reordered, false, seen), None);
+        let seen = seen + guard;
         assert_eq!(keys.enter(&reordered, false, seen), Some(account("a")));
 
+        // A step from one account to the next, in a list that stays, is at once.
+        keys.step(&account("a"), account("b"), seen);
+        assert_eq!(keys.enter(&reordered, false, seen), Some(account("b")));
+
         // The account goes, and a step already on its way does not end the hold.
-        let without = list(&["b", "c"]);
+        let without = list(&["a", "c"]);
         keys.follow(&reordered, &without, seen);
-        keys.step(account("c"), seen + guard - short);
+        keys.step(&account("a"), account("c"), seen + guard - short);
         assert_eq!(keys.enter(&without, false, seen + guard), None);
         let seen = seen + guard + guard;
         assert_eq!(keys.enter(&without, false, seen), Some(account("c")));
@@ -535,9 +553,26 @@ mod tests {
         // A row scrolled away is shown, and `Space` right after does not act on it.
         assert_eq!(keys.enter(&without, true, seen), None);
         assert_eq!(keys.enter(&without, false, seen + short), None);
+        let seen = seen + guard;
+        assert_eq!(keys.enter(&without, false, seen), Some(account("c")));
+
+        // On `Close` the list arrives: the `Tab` and `Enter` meant for `Refresh` land on an
+        // account and do nothing.
+        let mut keys = KeyFocus::default();
+        keys.step(&QuotaFocus::Refresh, QuotaFocus::Close, seen);
+        keys.follow(&buttons, &first, seen);
         assert_eq!(
-            keys.enter(&without, false, seen + guard),
-            Some(account("c"))
+            keys.enter(&first, false, seen),
+            Some(QuotaFocus::Close),
+            "a button acts at once"
         );
+        keys.step(&QuotaFocus::Close, account("a"), seen + short);
+        assert_eq!(keys.enter(&first, false, seen + short), None);
+
+        // A step from a button onto an account, long after, is still read first.
+        let seen = seen + guard + guard;
+        keys.step(&QuotaFocus::Close, account("a"), seen);
+        assert_eq!(keys.enter(&first, false, seen + short), None);
+        assert_eq!(keys.enter(&first, false, seen + guard), Some(account("a")));
     }
 }
