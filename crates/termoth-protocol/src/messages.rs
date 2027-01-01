@@ -77,8 +77,8 @@ pub enum MthopResumeRefusal {
     NoConversation,
     /// `mthop` opens a conversation only in its own folder.
     FolderMissing,
-    /// A pane is being opened for it, or one was and is still there.
-    AlreadyResuming,
+    /// A pane is being opened for it (`None`), or one was and is still there.
+    AlreadyResuming(Option<PaneId>),
 }
 
 /// Whether one closed session can be resumed.

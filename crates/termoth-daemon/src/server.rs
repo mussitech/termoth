@@ -733,7 +733,7 @@ async fn handle_connection(
                                     size,
                                     &state.cwd_probes,
                                     |pane_id| state.get_pane(pane_id).is_some(),
-                                    async |request| state.spawn_pane(request, None).await.ok(),
+                                    async |request| state.spawn_pane(request, None).await,
                                 )
                                 .await;
                             let reply = DaemonMessage::MthopSessionResumed { outcome };

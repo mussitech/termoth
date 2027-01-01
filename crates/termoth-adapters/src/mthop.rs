@@ -89,6 +89,9 @@ pub struct MthopSessionRow {
     pub open: bool,
 }
 
+/// The longest session folder that is read.
+const MAX_FOLDER_BYTES: i64 = 8 * 1024;
+
 /// What resuming a listed session needs to know, with its real name and folder. Never shown or
 /// logged.
 #[derive(Clone, PartialEq, Eq)]
@@ -304,26 +307,33 @@ impl MthopBridge {
 
     /// The listed sessions with what resuming them needs.
     pub fn resume_rows(&self) -> Result<Vec<MthopResumeRow>, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
+        // One transaction, so every session is read as listed.
+        let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
+        verify_schema_version(&self.conn)?;
         let sessions = self.listed_sessions()?;
+        // A folder that is no text, or too long to be a path, is left unread.
         let mut stmt = self.conn.prepare(
-            "SELECT cwd, conversation IS NOT NULL AND conversation <> '' \
+            "SELECT CASE WHEN typeof(cwd) = 'text' AND length(CAST(cwd AS BLOB)) <= ?2 \
+             THEN cwd END, conversation IS NOT NULL AND conversation <> '' \
              FROM sessions WHERE name = ?1",
         )?;
         let mut rows = Vec::with_capacity(sessions.len());
         for session in sessions {
-            let found = stmt.query_map([&session.name], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
-            })?;
-            // A name that left the bus between the two reads is not listed.
-            for found in found {
-                let (folder, has_conversation) = found?;
-                rows.push(MthopResumeRow {
-                    session: session.clone(),
-                    folder: folder.unwrap_or_default(),
-                    has_conversation,
-                });
-            }
+            let (folder, has_conversation) =
+                stmt.query_row((&session.name, MAX_FOLDER_BYTES), |row| {
+                    let folder = row.get_ref(0)?.as_str().unwrap_or_default().to_owned();
+                    Ok((folder, row.get::<_, bool>(1)?))
+                })?;
+            rows.push(MthopResumeRow {
+                session,
+                folder,
+                has_conversation,
+            });
         }
+        drop(stmt);
+        tx.finish()?;
         Ok(rows)
     }
 

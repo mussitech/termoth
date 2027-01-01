@@ -1,5 +1,7 @@
-//! Runs `mthop`'s own commands, the only way Termoth changes what is on the bus. The commands are a
-//! fixed list, and the program gets its arguments directly, never through a shell string.
+//! Runs `mthop forget` and finds `mthop`. `mthop`'s own commands are the only way Termoth changes
+//! what is on the bus. The commands run here are a fixed list, and the program gets its arguments
+//! directly, never through a shell string. `mthop resume` is not run here: it needs a terminal, so
+//! `mthop_resume` starts it in a new pane.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// For each step that only reads the disk, which a stalled mount can hang.
 // shortcut: a hung step keeps its blocking thread; search in a child process if stalled mounts
 // turn out to happen.
-const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// For output still in the pipes after the program ended; something it left behind may hold them.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Kept of each output stream; the rest is read and dropped.
@@ -77,10 +79,10 @@ impl std::fmt::Debug for Output {
 }
 
 #[derive(Debug, Clone)]
-struct Program {
-    path: PathBuf,
+pub(crate) struct Program {
+    pub(crate) path: PathBuf,
     /// The absolute entries of the login shell's `PATH`: `mthop` needs `node` from it.
-    search_path: OsString,
+    pub(crate) search_path: OsString,
     /// The folder it runs in.
     work_dir: PathBuf,
 }
@@ -177,7 +179,7 @@ impl MthopRunner {
 
     /// Looks `mthop` up in the `PATH` of the user's login shell: a program started from the
     /// desktop does not have it.
-    async fn find(&self) -> Result<Program, RunError> {
+    pub(crate) async fn find(&self) -> Result<Program, RunError> {
         // shortcut: on Windows `mthop` is a `.cmd` shim, which only `cmd.exe` runs; start `node`
         // with its script once Windows needs this.
         if cfg!(windows) {
