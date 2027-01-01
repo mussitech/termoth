@@ -11,7 +11,7 @@ use termoth_protocol::{
 };
 
 use crate::chrome::asks_hub::format_age;
-use crate::chrome::daemon_restart::{ConfirmationText, ListedName, PressGuard};
+use crate::chrome::daemon_restart::{ConfirmationText, ListedName, ListedQuote, PressGuard};
 use crate::chrome::peer_actions::{DialogFocus, ForgetAge};
 use crate::control_plane_state::ResolutionFeedbackKind;
 use crate::runtime::{DismissRun, DismissStop};
@@ -24,6 +24,18 @@ const AGES: [ForgetAge; 3] = [ForgetAge::Day, ForgetAge::Week, ForgetAge::Month]
 /// How much of a question tells it from another of the same two.
 const EXCERPT_CHARS: usize = 90;
 
+/// How much of a question its tooltip holds: what fits the smallest window.
+const TOOLTIP_CHARS: usize = 1_000;
+
+/// The first `max` characters of `line`, marked when that is not all of it.
+fn cut(line: &str, max: usize) -> String {
+    let mut start: String = line.chars().take(max).collect();
+    if start.len() < line.len() {
+        start.push('…');
+    }
+    start
+}
+
 /// A question as the person saw it. Every text is already sanitised.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DismissTarget {
@@ -32,6 +44,8 @@ pub struct DismissTarget {
     pub asked: Option<String>,
     /// The start of the question, on one line.
     pub excerpt: String,
+    /// The question for the excerpt's tooltip, on one line.
+    pub whole: String,
     pub request: MthopDismissRequest,
 }
 
@@ -44,14 +58,11 @@ impl DismissTarget {
         question: &str,
     ) -> Self {
         let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut excerpt: String = line.chars().take(EXCERPT_CHARS).collect();
-        if excerpt.len() < line.len() {
-            excerpt.push('…');
-        }
         Self {
             name,
             asked,
-            excerpt,
+            excerpt: cut(&line, EXCERPT_CHARS),
+            whole: cut(&line, TOOLTIP_CHARS),
             request: MthopDismissRequest {
                 ask_id: ask.ask_id.clone(),
                 title: ask.title.clone(),
@@ -193,7 +204,17 @@ impl DismissDialog {
 
     #[must_use]
     pub fn confirmation(&self) -> ConfirmationText {
-        let picked = self.picked();
+        self.confirmation_of(self.picked())
+    }
+
+    /// What the age that takes the most questions says, whichever is selected.
+    #[must_use]
+    pub fn longest_confirmation(&self) -> Option<ConfirmationText> {
+        let (age, _) = self.choices().into_iter().max_by_key(|(_, count)| *count)?;
+        Some(self.confirmation_of(self.taken(Some(age)).cloned().collect()))
+    }
+
+    fn confirmation_of(&self, picked: Vec<DismissTarget>) -> ConfirmationText {
         let total = picked.len();
         let (title, body, confirm) = if total == 1 {
             (
@@ -213,7 +234,6 @@ impl DismissDialog {
             )
         };
         // One question is told from another of the same two by what it says.
-        let one = self.age.is_none();
         let names = picked
             .into_iter()
             .map(|target| ListedName {
@@ -226,7 +246,11 @@ impl DismissDialog {
                 }),
                 name: target.name.into(),
                 asked: target.asked.map(|asked| ("asks".into(), asked.into())),
-                quote: (one && !target.excerpt.is_empty()).then(|| target.excerpt.into()),
+                quote: (!target.excerpt.is_empty()).then(|| ListedQuote {
+                    key: target.request.ask_id.into(),
+                    text: format!("“{}”", target.excerpt).into(),
+                    whole: target.whole.into(),
+                }),
             })
             .collect();
         ConfirmationText {
@@ -238,6 +262,7 @@ impl DismissDialog {
             confirm: confirm.into(),
             confirm_enabled: total > 0,
             destructive: true,
+            roomy: true,
         }
     }
 }
