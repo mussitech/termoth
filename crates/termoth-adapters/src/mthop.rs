@@ -33,6 +33,8 @@ pub const MTHOP_SCHEMA_VERSION: i32 = 5;
 
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const MAX_AGGREGATE_RECIPIENT_ROWS: i64 = 1024;
+/// Same slack as `mthop` gives the clock before a row counts as older than the boot.
+const REBOOT_TOLERANCE_MS: u64 = 60_000;
 const FORGOTTEN_SUFFIX: &str = " (forgotten)";
 const RESERVED_NAMES: [&str; 3] = ["cli", "mthop", "all"];
 
@@ -193,21 +195,25 @@ impl MthopBridge {
     }
 
     /// Captures a redacted read-only snapshot of active `mthop` peers and open unanswered
-    /// `needs_reply = 1` asks, treating any positive PID (`pid > 0`) as live.
+    /// `needs_reply = 1` asks. A session runs when its process exists and the machine has not
+    /// restarted since the row was used, as `mthop` itself decides.
     pub fn snapshot(
         &self,
         now_ms: u64,
         redactor: &Redactor,
     ) -> Result<MthopSnapshot, AdapterError> {
-        self.snapshot_with_liveness(now_ms, redactor, |pid| pid > 0)
+        // 0 when the OS cannot tell, which leaves every row newer than the boot.
+        let booted_at_ms = sysinfo::System::boot_time().saturating_mul(1_000);
+        self.snapshot_with_liveness(now_ms, redactor, booted_at_ms, termoth_pty::process_exists)
     }
 
-    /// Captures a redacted read-only snapshot using a caller-provided OS process liveness
-    /// predicate for `sessions.pid` and `sessions.listener_pid`.
+    /// Captures a redacted read-only snapshot using a caller-provided boot time and OS process
+    /// liveness predicate for `sessions.pid` and `sessions.listener_pid`.
     pub fn snapshot_with_liveness<F>(
         &self,
         now_ms: u64,
         redactor: &Redactor,
+        booted_at_ms: u64,
         is_pid_alive: F,
     ) -> Result<MthopSnapshot, AdapterError>
     where
@@ -226,6 +232,7 @@ impl MthopBridge {
             redactor,
             &pending_counts,
             &needs_reply_counts,
+            booted_at_ms,
             &is_pid_alive,
         )?;
         let pending_asks = query_open_reply_asks(&self.conn, now_ms, redactor)?;
@@ -329,6 +336,7 @@ fn derive_peer_status<F>(
     listener_pid: Option<i64>,
     used_at: i64,
     limit_text: Option<&str>,
+    booted_at_ms: u64,
     is_pid_alive: &F,
 ) -> MthopPeerStatus
 where
@@ -337,7 +345,10 @@ where
     let alive = u32::try_from(pid)
         .ok()
         .is_some_and(|p| p > 0 && is_pid_alive(p));
-    if !alive || used_at <= 0 {
+    // A pid noted before a restart may belong to anything by now.
+    let since_boot = u64::try_from(used_at)
+        .is_ok_and(|used| used > 0 && used >= booted_at_ms.saturating_sub(REBOOT_TOLERANCE_MS));
+    if !alive || !since_boot {
         return MthopPeerStatus::Offline;
     }
     if limit_text.is_some_and(|text| !text.trim().is_empty()) {
@@ -415,6 +426,7 @@ fn query_peers<F>(
     redactor: &Redactor,
     pending_counts: &HashMap<String, u32>,
     needs_reply_counts: &HashMap<String, u32>,
+    booted_at_ms: u64,
     is_pid_alive: &F,
 ) -> Result<Vec<MthopPeerSummary>, AdapterError>
 where
@@ -455,6 +467,7 @@ where
             listener_pid,
             used_at,
             limit_text.as_deref(),
+            booted_at_ms,
             is_pid_alive,
         );
         let pending_messages = pending_counts.get(&raw_name).copied().unwrap_or(0);

@@ -6,6 +6,7 @@
 //! - A single-close Drain-on-Close lifecycle state machine ([`PtyState`]) preventing double-close
 //!   corruption and ConPTY `ClosePseudoConsole` deadlocks across macOS, Linux, and Windows.
 //! - Non-blocking cross-platform shell discovery ([`discover_shells`], [`default_shell`]).
+//! - A [`process_exists`] check by id that reads nothing else about the process.
 //! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
 
 #![deny(unsafe_code)]
@@ -28,6 +29,7 @@ pub use shell_integration::{
     SHELL_INTEGRATION_ENV_KEY, StagedShellIntegration, is_shell_integration_disabled_value,
     stage_shell_integration_in,
 };
+pub use sys::process_exists;
 pub use types::{
     BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
     ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PtyConfig, PtySize, PtyState,

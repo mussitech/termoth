@@ -91,6 +91,43 @@ PRAGMA user_version = 5;
 "#;
 
 #[test]
+fn mthop_session_runs_only_with_a_live_process_used_since_boot() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("mthop-alive")?;
+    let db_path = tmp.path().join("bus.db");
+    let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let live = i64::from(std::process::id());
+    // No OS hands out this id.
+    let dead = i64::from(i32::MAX);
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(MTHOP_V5_DDL)?;
+        for (name, pid, used_at) in [
+            ("dead", dead, now_ms),
+            ("live", live, now_ms),
+            ("rebooted", live, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (name, account, cwd, pid, used_at) \
+                 VALUES (?1, 'acct', '/workspace', ?2, ?3)",
+                rusqlite::params![name, pid, used_at],
+            )?;
+        }
+    }
+
+    let snapshot = MthopBridge::open(&db_path)?.snapshot(0, &Redactor::new()?)?;
+    let statuses: Vec<MthopPeerStatus> = snapshot.peers.iter().map(|peer| peer.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            MthopPeerStatus::Offline,
+            MthopPeerStatus::Online,
+            MthopPeerStatus::Offline,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("mthop")?;
     let db_path = tmp.path().join("bus.db");
@@ -268,7 +305,7 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
     let bridge_dbg = format!("{bridge:?}");
     assert!(!bridge_dbg.contains("bus.db"));
 
-    let snapshot = bridge.snapshot(1_767_158_600_000, &redactor)?;
+    let snapshot = bridge.snapshot_with_liveness(1_767_158_600_000, &redactor, 0, |_| true)?;
     assert_eq!(snapshot.peers.len(), 5);
 
     let find_peer = |name: &str| {
@@ -302,7 +339,7 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
 
     // Caller-supplied liveness predicate marks dead PIDs offline.
     let liveness_snap =
-        bridge.snapshot_with_liveness(1_767_158_600_000, &redactor, |pid| pid != 1003)?;
+        bridge.snapshot_with_liveness(1_767_158_600_000, &redactor, 0, |pid| pid != 1003)?;
     let beta_dead = liveness_snap
         .peers
         .iter()
