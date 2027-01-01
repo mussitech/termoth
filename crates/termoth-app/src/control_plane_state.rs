@@ -368,6 +368,24 @@ impl fmt::Debug for ControlPlaneState {
     }
 }
 
+/// `(asker, asked)` of a question between agents, read from the daemon's `asker -> asked` title.
+/// A name may hold the arrow itself: the split whose `asked` is one of `peers` wins.
+#[must_use]
+pub fn agent_question_parties<'a>(
+    ask: &'a PendingAskSummary,
+    peers: &[MthopPeerSummary],
+) -> Option<(&'a str, &'a str)> {
+    const ARROW: &str = " -> ";
+    if ask.source != PendingAskSource::MthopMessage {
+        return None;
+    }
+    ask.title
+        .match_indices(ARROW)
+        .filter_map(|(at, _)| Some((ask.title.get(..at)?, ask.title.get(at + ARROW.len()..)?)))
+        .find(|(_, asked)| peers.iter().any(|peer| peer.name == *asked))
+        .or_else(|| ask.title.split_once(ARROW))
+}
+
 /// Returns `true` when `ask` is an interactive CAS-resolvable approval with both an
 /// [`ApprovalId`] and a non-zero 32-byte SHA-256 payload digest.
 #[must_use]
@@ -1134,10 +1152,22 @@ impl ControlPlaneState {
             .count()
     }
 
-    /// Returns the highest-urgency priority tier currently present in [`Self::pending_asks`].
+    /// Asks the person can act on: everything but the questions between agents.
+    fn actionable_asks(&self) -> impl Iterator<Item = &PendingAskSummary> {
+        self.pending_asks
+            .iter()
+            .filter(|ask| ask.source != PendingAskSource::MthopMessage)
+    }
+
+    #[must_use]
+    pub fn actionable_ask_count(&self) -> usize {
+        self.actionable_asks().count()
+    }
+
+    /// Returns the highest-urgency priority tier among the asks the person can act on.
     #[must_use]
     pub fn highest_priority(&self) -> Option<PendingAskPriority> {
-        self.pending_asks.iter().map(|ask| ask.priority).min()
+        self.actionable_asks().map(|ask| ask.priority).min()
     }
 
     /// Computes the control-plane attention override for `pane_id`:
@@ -1245,10 +1275,10 @@ impl ControlPlaneState {
 }
 
 fn sort_pending_asks(asks: &mut [PendingAskSummary]) {
-    // Stable sort mirrors `termoth-daemon`: strictly orders P0 -> P1 -> P2 -> P3 while
-    // preserving daemon-computed intra-tier ordering (P0/P1 oldest-first, P2 overdue/deadline-first,
-    // P3 deterministic file/line order).
-    asks.sort_by_key(|ask| ask.priority);
+    // Asks for the person come first, ordered P0 -> P3; questions between agents come last,
+    // since there is nothing there to approve. The sort is stable, keeping the daemon's order
+    // within a tier (P0/P1 oldest first, P2 overdue/deadline first, P3 file/line order).
+    asks.sort_by_key(|ask| (ask.source == PendingAskSource::MthopMessage, ask.priority));
 }
 
 fn oversized_draft_redactor() -> Option<&'static Redactor> {
@@ -1399,10 +1429,10 @@ mod tests {
             vec![
                 "approval-99",
                 "approval-10",
-                "mthop-overdue",
-                "mthop-normal",
                 "decision-z-line10",
                 "decision-a-line20",
+                "mthop-overdue",
+                "mthop-normal",
             ]
         );
         assert_eq!(
@@ -1420,7 +1450,7 @@ mod tests {
         state.apply_pending_asks(vec![p3_line_10, p2_normal_older], 3);
         assert_eq!(
             state.asks_hub.selected_ask_id.as_deref(),
-            Some("mthop-normal")
+            Some("decision-z-line10")
         );
         state.apply_pending_asks(Vec::new(), 4);
         assert_eq!(state.asks_hub.selected_ask_id, None);
