@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Div, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, deferred, div,
-    ease_out_quint, px,
+    ease_out_quint, point, px, size,
 };
 use termoth_ui::{MAX_PASTE_BYTES, TermothTheme};
 
@@ -89,6 +89,7 @@ pub struct FindState {
 pub struct FindPosition {
     spot: Cell<Spot>,
     drawn: Cell<Option<FindPlace>>,
+    area: Cell<Option<Bounds<Pixels>>>,
     pointer_over: Rc<Cell<bool>>,
 }
 
@@ -98,7 +99,14 @@ impl FindPosition {
     pub fn reset(&self) {
         self.spot.set(Spot::Top);
         self.drawn.set(None);
+        self.area.set(None);
         self.pointer_over.set(false);
+    }
+
+    /// The rectangle the bar was last drawn in, from its pane's corner.
+    #[must_use]
+    pub fn drawn_area(&self) -> Option<Bounds<Pixels>> {
+        self.area.get()
     }
 
     /// Whether a selected match now at `chosen`, in a pane `height` high, moves the bar from
@@ -143,6 +151,10 @@ impl FindPosition {
         self.drawn.set(Some(*place));
         let mut at = Fit::new(place);
         at.y = spot.top(place.height, at.height);
+        self.area.set(Some(Bounds::new(
+            point(px(at.x), px(at.y)),
+            size(px(at.width), px(at.height)),
+        )));
         at
     }
 }

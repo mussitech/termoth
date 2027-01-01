@@ -1078,6 +1078,12 @@ impl TerminalCanvas {
         }
     }
 
+    /// Where the canvas was last painted, in window coordinates; `None` before the first paint.
+    #[must_use]
+    pub fn painted_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds
+    }
+
     /// The row the cursor is on, across the canvas, in window coordinates; `None` before the
     /// first paint.
     #[must_use]
