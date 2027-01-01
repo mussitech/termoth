@@ -721,8 +721,8 @@ impl WorkspaceView {
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.enter_repeat_guard.release_may_be_lost(Instant::now());
-            this.notifications.set_front(window.is_window_active());
             this.refresh_notification_choice(cx);
+            this.notifications.set_front(window.is_window_active());
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -887,8 +887,8 @@ impl WorkspaceView {
             loop {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
                 let keep_alive = this.update(cx, |view, cx| {
-                    view.notifications.hold_front();
                     view.refresh_notification_choice(cx);
+                    view.notifications.hold_front();
                     view.sync_notifications(cx);
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();

@@ -26,6 +26,8 @@ const CLICK_KEPT: Duration = Duration::from_secs(5);
 pub(super) struct Notifications {
     /// The setting as this window last read it. Off until the person turns it on.
     on: bool,
+    /// The choice made here is not saved yet.
+    unsaved: bool,
     /// The saved setting could not be read.
     unreadable: bool,
     windows: SharedWindows,
@@ -53,6 +55,7 @@ impl Notifications {
         let mut windows = SharedWindows::new(dir);
         Self {
             on: windows.on(),
+            unsaved: windows.unsaved(),
             unreadable: windows.unreadable(),
             windows,
             notifier: Notifier::default(),
@@ -77,7 +80,7 @@ impl Notifications {
     pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
         AttentionModel {
             notify: self.on,
-            unsaved: self.windows.unsaved(),
+            unsaved: self.unsaved,
             unreadable: self.unreadable,
             permission: self.permission,
             focus: self.focus,
@@ -255,8 +258,12 @@ impl WorkspaceView {
     /// Takes up a change of the setting made in another window.
     pub(super) fn refresh_notification_choice(&mut self, cx: &mut Context<Self>) {
         let on = self.notifications.windows.on();
-        let unreadable = self.notifications.windows.unreadable();
-        if std::mem::replace(&mut self.notifications.unreadable, unreadable) != unreadable {
+        let problem = (
+            self.notifications.windows.unsaved(),
+            self.notifications.windows.unreadable(),
+        );
+        if problem != (self.notifications.unsaved, self.notifications.unreadable) {
+            (self.notifications.unsaved, self.notifications.unreadable) = problem;
             cx.notify();
         }
         if on == self.notifications.on {
@@ -275,6 +282,7 @@ impl WorkspaceView {
 
     /// Takes back what this window shows, as it goes away.
     pub(super) fn take_back_notifications(&mut self, cx: &mut App) -> Vec<Task<()>> {
+        self.notifications.set_front(false);
         self.notifications.on = false;
         self.notifications
             .withdraw_all()
@@ -288,8 +296,11 @@ impl WorkspaceView {
 
     fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
-        // Choosing again what could not be saved tries again.
-        if on == self.notifications.on && !self.notifications.windows.unsaved() {
+        // Choosing again what could not be saved or read writes it.
+        if on == self.notifications.on
+            && !self.notifications.unsaved
+            && !self.notifications.unreadable
+        {
             return;
         }
         self.notifications.windows.choose(on);
