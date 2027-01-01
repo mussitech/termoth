@@ -20,8 +20,8 @@ use termoth_protocol::{
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
     MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
-    PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
-    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -482,6 +482,7 @@ pub enum DaemonUiEvent {
         peers: Vec<MthopPeerSummary>,
         /// By index of `peers`; empty from a daemon too old to place them.
         places: Vec<PeerPlace>,
+        accounts: Vec<MthopSessionAccount>,
         can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
@@ -2965,9 +2966,14 @@ async fn fetch_and_emit_asks(
 async fn read_peers(
     client: &DaemonClient,
     proto_minor: &mut Option<u16>,
-) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>, bool), DaemonError> {
+) -> Result<PeersRead, DaemonError> {
     let Some(located) = client.list_mthop_peer_locations().await? else {
-        return Ok((client.list_mthop_peers().await?, Vec::new(), false));
+        return Ok(PeersRead {
+            peers: client.list_mthop_peers().await?,
+            places: Vec::new(),
+            accounts: Vec::new(),
+            can_forget: false,
+        });
     };
     let minor = match *proto_minor {
         Some(known) => known,
@@ -2978,18 +2984,17 @@ async fn read_peers(
     let any_closed = located
         .iter()
         .any(|located| located.location == MthopPeerLocation::Closed);
-    let resumable = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
-        // Failing or hanging, it costs the resume rows only, never the list.
-        match tokio::time::timeout(RPC_TIMEOUT / 2, client.list_mthop_resumable()).await {
-            Ok(answer) => answer
-                .inspect_err(|err| log_control_plane_rpc_error("list_mthop_resumable", err))
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+    let (resumable, accounts) = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
+        // At once, so that both together take no longer than one may.
+        tokio::join!(
+            read_extra("list_mthop_resumable", client.list_mthop_resumable()),
+            read_extra(
+                "list_mthop_session_accounts",
+                client.list_mthop_session_accounts()
+            ),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let (peers, places) = located
         .into_iter()
@@ -3005,7 +3010,35 @@ async fn read_peers(
             (located.peer, place)
         })
         .unzip();
-    Ok((peers, places, can_forget))
+    Ok(PeersRead {
+        peers,
+        places,
+        accounts,
+        can_forget,
+    })
+}
+
+/// What one read of the peers gave.
+struct PeersRead {
+    peers: Vec<MthopPeerSummary>,
+    places: Vec<PeerPlace>,
+    accounts: Vec<MthopSessionAccount>,
+    can_forget: bool,
+}
+
+/// Something shown beside the list: failing or hanging, it costs only itself, never the list.
+async fn read_extra<T>(
+    what: &'static str,
+    read: impl Future<Output = Result<Option<Vec<T>>, DaemonError>>,
+) -> Vec<T> {
+    match tokio::time::timeout(RPC_TIMEOUT / 2, read).await {
+        Ok(answer) => answer
+            .inspect_err(|err| log_control_plane_rpc_error(what, err))
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn fetch_and_emit_peers(
@@ -3019,7 +3052,12 @@ async fn fetch_and_emit_peers(
         return true;
     }
     match run_rpc(read_peers(client, proto_minor)).await {
-        Ok((peers, places, can_forget)) => {
+        Ok(PeersRead {
+            peers,
+            places,
+            accounts,
+            can_forget,
+        }) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
                     .await
@@ -3032,6 +3070,7 @@ async fn fetch_and_emit_peers(
                 .send(DaemonUiEvent::MthopPeersSnapshot {
                     peers,
                     places,
+                    accounts,
                     can_forget,
                     bus,
                     connection_generation,

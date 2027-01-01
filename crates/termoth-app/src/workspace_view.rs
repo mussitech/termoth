@@ -4556,6 +4556,7 @@ impl WorkspaceView {
             DaemonUiEvent::MthopPeersSnapshot {
                 mut peers,
                 places,
+                accounts,
                 can_forget,
                 bus,
                 connection_generation,
@@ -4576,6 +4577,7 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
+                self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
                 self.expire_peer_notice(cx);
                 self.observe_sessions();

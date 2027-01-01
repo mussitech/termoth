@@ -6,8 +6,8 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
     HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState,
-    MthopPeerLocation, MthopPeerSummary, MthopResumable, PaneId, PaneStatus, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    MthopPeerLocation, MthopPeerSummary, MthopResumable, MthopSessionAccount, PaneId, PaneStatus,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -322,6 +322,8 @@ pub struct ControlPlaneState {
     pub mthop_peers: Vec<MthopPeerSummary>,
     /// Key and location of each of [`Self::mthop_peers`], by index; empty from an older daemon.
     pub mthop_places: Vec<PeerPlace>,
+    /// Of the closed peers, from a daemon that can say.
+    pub mthop_accounts: Vec<MthopSessionAccount>,
     /// Whether the daemon of the last snapshot can forget closed sessions.
     pub mthop_can_forget: bool,
     /// Why [`Self::mthop_peers`] is empty, when the daemon says.
@@ -959,6 +961,7 @@ impl ControlPlaneState {
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
         self.mthop_places.clear();
+        self.mthop_accounts.clear();
         self.mthop_can_forget = false;
         self.mthop_bus = None;
         self.timeline.clear();

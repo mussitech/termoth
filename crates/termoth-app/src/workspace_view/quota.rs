@@ -335,10 +335,17 @@ impl WorkspaceView {
         else {
             return;
         };
+        let current = self
+            .control_plane
+            .mthop_accounts
+            .iter()
+            .find(|on| on.key == session.key)
+            .map(|on| self.sanitize(&on.account));
         let choice = ResumeChoice {
             session,
             name,
             tool,
+            current,
             sent: false,
             notice: None,
         };
