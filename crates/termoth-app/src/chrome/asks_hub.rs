@@ -19,7 +19,7 @@ use crate::chrome::{
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{ResolutionFeedbackKind, is_ask_resolvable};
-use crate::exact_view::ExactContent;
+use crate::exact_view::{ExactContent, ExactSurface};
 
 /// Short lowercase hex prefix length displayed for CAS SHA-256 payload digests (`sha256: abcd1234…`).
 const SHA256_SHORT_PREFIX_HEX_CHARS: usize = 8;
@@ -644,6 +644,11 @@ pub(crate) fn render_ask_expanded(
         body = body.child(render_exact_command_block(
             theme,
             item.exact.as_ref().unwrap_or(&ExactContent::Loading),
+            if id_prefix == "asks-hub" {
+                ExactSurface::AsksHub
+            } else {
+                ExactSurface::AgentView
+            },
             id.into(),
         ));
     }

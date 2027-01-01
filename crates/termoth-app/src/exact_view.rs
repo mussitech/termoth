@@ -2,12 +2,15 @@
 //!
 //! This state is the only place the app keeps that unredacted text. It is dropped as soon as
 //! [`ExactViewState::sync`] sees that the card is no longer the one on screen. `Debug` prints sizes
-//! only, and nothing here has `Display`.
+//! only, and nothing here has `Display`. The copies are freed, not overwritten: the repo has no
+//! zeroizing helper.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
 
+use gpui::{UniformListScrollHandle, point, px};
 use termoth_protocol::{ApprovalId, ExactCommand};
 use termoth_redact::{TextPiece, display_pieces};
 
@@ -39,102 +42,367 @@ pub enum SpanKind {
     Sign,
 }
 
-/// One row of the block.
-#[derive(Clone, PartialEq, Eq)]
-pub enum ExactRow {
-    /// The payload field the next rows come from.
-    Field(String),
-    /// One string of the command. `number` is its place in an argument list.
-    Word {
-        number: Option<usize>,
-        text: String,
-        spans: Vec<(Range<usize>, SpanKind)>,
-    },
+/// A run of this many spaces is drawn as a mark with its length.
+const SPACE_RUN_MARK: usize = 8;
+/// A run of this many blank lines is drawn as one mark.
+const BLANK_RUN_MARK: usize = 3;
+/// A run of this many of the same hidden character is drawn as one mark.
+const CHAR_RUN_MARK: usize = 4;
+/// Combining marks drawn on one base before the next one is written out.
+const MARKS_PER_BASE: usize = 2;
+
+/// What one segment of the command is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentKind {
+    /// The payload field the next segments come from.
+    Field,
+    /// One string of the command, with its place when the field is an argument list.
+    Word(Option<usize>),
 }
 
-impl fmt::Debug for ExactRow {
+/// One string as it is drawn, before it is wrapped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub kind: SegmentKind,
+    pub text: String,
+    /// In order, covering all of `text`.
+    pub spans: Vec<(Range<usize>, SpanKind)>,
+}
+
+impl fmt::Debug for Segment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Field(name) => write!(f, "Field({} bytes)", name.len()),
-            Self::Word { text, .. } => write!(f, "Word({} bytes)", text.len()),
-        }
+        write!(f, "Segment({} bytes)", self.text.len())
     }
 }
 
+/// One line on screen: a stretch of one segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayRow {
+    pub segment: usize,
+    pub range: Range<usize>,
+}
+
+/// The two places a card can be open. Each scrolls and wraps on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactSurface {
+    AsksHub,
+    AgentView,
+}
+
+#[derive(Default)]
+struct Surface {
+    scroll: UniformListScrollHandle,
+    /// The rows at the last width drawn.
+    wrapped: Option<(f32, Rc<Vec<DisplayRow>>)>,
+}
+
 /// A command prepared for drawing.
-#[derive(Debug, PartialEq, Eq)]
 pub struct ExactLines {
-    pub rows: Vec<ExactRow>,
-    missing_bytes: u64,
-    missing_words: u64,
+    pub segments: Vec<Segment>,
+    missing_notice: Option<String>,
+    surfaces: [RefCell<Surface>; 2],
+}
+
+impl PartialEq for ExactLines {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments == other.segments && self.missing_notice == other.missing_notice
+    }
+}
+
+impl Eq for ExactLines {}
+
+impl fmt::Debug for ExactLines {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ExactLines({} segments)", self.segments.len())
+    }
 }
 
 impl ExactLines {
     fn new(command: &ExactCommand) -> Self {
-        let mut rows = Vec::new();
+        let mut segments = Vec::new();
         for part in &command.parts {
-            let (name, _) = drawn(&part.field);
-            rows.push(ExactRow::Field(name));
+            segments.push(drawn(SegmentKind::Field, &part.field));
             for (index, word) in part.words.iter().enumerate() {
-                let (text, spans) = drawn(word.expose());
-                rows.push(ExactRow::Word {
-                    number: part.argv.then_some(index + 1),
-                    text,
-                    spans,
-                });
+                let number = part.argv.then_some(index + 1);
+                segments.push(drawn(SegmentKind::Word(number), word.expose()));
             }
         }
         Self {
-            rows,
-            missing_bytes: command.missing_bytes,
-            missing_words: command.missing_words,
+            segments,
+            missing_notice: (!command.is_complete()).then(|| {
+                format!(
+                    "INCOMPLETE, NOT THE WHOLE COMMAND: {} bytes not shown, {} arguments left out entirely",
+                    command.missing_bytes, command.missing_words
+                )
+            }),
+            surfaces: Default::default(),
         }
     }
 
     /// The warning for a command that was cut, `None` only when all of it is here.
     #[must_use]
-    pub fn missing_notice(&self) -> Option<String> {
-        (self.missing_bytes > 0 || self.missing_words > 0).then(|| {
-            format!(
-                "INCOMPLETE, NOT THE WHOLE COMMAND: {} bytes not shown, {} arguments left out entirely",
-                self.missing_bytes, self.missing_words
-            )
-        })
+    pub fn missing_notice(&self) -> Option<&str> {
+        self.missing_notice.as_deref()
+    }
+
+    fn surface(&self, surface: ExactSurface) -> &RefCell<Surface> {
+        let [hub, agent_view] = &self.surfaces;
+        match surface {
+            ExactSurface::AsksHub => hub,
+            ExactSurface::AgentView => agent_view,
+        }
+    }
+
+    #[must_use]
+    pub fn scroll_handle(&self, surface: ExactSurface) -> UniformListScrollHandle {
+        self.surface(surface).borrow().scroll.clone()
+    }
+
+    /// The rows for `width`, wrapped again only when the width changed.
+    pub fn rows(
+        &self,
+        surface: ExactSurface,
+        width: f32,
+        gutter: f32,
+        char_width: impl FnMut(char) -> f32,
+    ) -> Rc<Vec<DisplayRow>> {
+        let mut state = self.surface(surface).borrow_mut();
+        if let Some((held, rows)) = &state.wrapped
+            && (held - width).abs() < 0.5
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(wrap(&self.segments, width, gutter, char_width));
+        state.wrapped = Some((width, Rc::clone(&rows)));
+        rows
     }
 }
 
-/// `text` with every character that could hide or reorder something written out.
-fn drawn(text: &str) -> (String, Vec<(Range<usize>, SpanKind)>) {
-    let mut out = String::new();
-    let mut spans = Vec::new();
-    let mut push = |kind: SpanKind, piece: &str| {
-        let start = out.len();
-        out.push_str(piece);
-        spans.push((start..out.len(), kind));
-    };
-    for piece in display_pieces(text) {
-        match piece {
-            TextPiece::Text(plain) => push(SpanKind::Text, plain),
-            TextPiece::LineBreak => {
-                push(SpanKind::Sign, "↵");
-                push(SpanKind::Text, "\n");
+/// Splits the segments into lines no wider than `width`, words also giving up `gutter`. Every byte
+/// of every segment is in exactly one row, in order.
+fn wrap(
+    segments: &[Segment],
+    width: f32,
+    gutter: f32,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<DisplayRow> {
+    let mut rows = Vec::new();
+    for (segment, Segment { kind, text, .. }) in segments.iter().enumerate() {
+        let limit = match kind {
+            SegmentKind::Field => width,
+            SegmentKind::Word(_) => width - gutter,
+        };
+        let (mut start, mut used) = (0, 0.0);
+        for (index, ch) in text.char_indices() {
+            if ch == '\n' {
+                let end = index + 1;
+                rows.push(DisplayRow {
+                    segment,
+                    range: start..end,
+                });
+                (start, used) = (end, 0.0);
+                continue;
             }
-            TextPiece::Marked { ch, .. } => {
-                push(SpanKind::Mark, &format!("‹U+{:04X}›", u32::from(ch)));
+            let advance = char_width(ch);
+            // A combining mark stays with its base.
+            if used + advance > limit && index > start && !is_combining(ch) {
+                rows.push(DisplayRow {
+                    segment,
+                    range: start..index,
+                });
+                (start, used) = (index, 0.0);
+            }
+            used += advance;
+        }
+        if start < text.len() {
+            rows.push(DisplayRow {
+                segment,
+                range: start..text.len(),
+            });
+        }
+    }
+    rows
+}
+
+/// How many rows start or end below the visible area. `offset_y` is zero or negative.
+#[must_use]
+pub fn rows_below(rows: usize, row_height: f32, viewport_height: f32, offset_y: f32) -> usize {
+    if row_height <= 0.0 {
+        return rows;
+    }
+    let seen = ((viewport_height - offset_y + 0.5) / row_height).floor();
+    // `as` saturates, and `seen` is a whole number of rows.
+    rows.saturating_sub(seen.max(0.0) as usize)
+}
+
+fn is_combining(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{302A}'..='\u{302F}'
+            | '\u{3099}'..='\u{309A}'
+            | '\u{A66F}'..='\u{A672}'
+            | '\u{A674}'..='\u{A67D}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+impl Segment {
+    fn push(&mut self, kind: SpanKind, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(piece);
+        match self.spans.last_mut() {
+            Some((range, last)) if *last == kind => range.end = self.text.len(),
+            _ => self.spans.push((start..self.text.len(), kind)),
+        }
+    }
+
+    fn push_code_points(&mut self, ch: char, count: usize) {
+        let code = u32::from(ch);
+        if count >= CHAR_RUN_MARK {
+            self.push(SpanKind::Mark, &format!("‹U+{code:04X} ×{count}›"));
+        } else {
+            for _ in 0..count {
+                self.push(SpanKind::Mark, &format!("‹U+{code:04X}›"));
             }
         }
     }
-    if text.is_empty() {
-        push(SpanKind::Sign, "(empty)");
+
+    /// One real line: hidden characters written out, long space runs and piled marks counted.
+    fn push_line(&mut self, line: &str) {
+        let mut hidden: Option<(char, usize)> = None;
+        for piece in display_pieces(line) {
+            if let TextPiece::Marked { ch, .. } = piece {
+                match &mut hidden {
+                    Some((held, count)) if *held == ch => *count += 1,
+                    _ => {
+                        if let Some((held, count)) = hidden.replace((ch, 1)) {
+                            self.push_code_points(held, count);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((held, count)) = hidden.take() {
+                self.push_code_points(held, count);
+            }
+            if let TextPiece::Text(plain) = piece {
+                self.push_plain(plain);
+            }
+        }
+        if let Some((held, count)) = hidden {
+            self.push_code_points(held, count);
+        }
     }
-    (out, spans)
+
+    fn push_plain(&mut self, plain: &str) {
+        let (mut copied, mut spaces, mut marks) = (0, 0, None::<usize>);
+        // The closing `None` ends a run of spaces at the end of the piece.
+        let chars = plain.char_indices().map(|(at, ch)| (at, Some(ch)));
+        for (at, ch) in chars.chain([(plain.len(), None)]) {
+            if ch == Some(' ') {
+                spaces += 1;
+            } else {
+                if spaces >= SPACE_RUN_MARK {
+                    self.push(SpanKind::Text, plain.get(copied..at - spaces).unwrap_or(""));
+                    self.push(SpanKind::Mark, &format!("‹space ×{spaces}›"));
+                    copied = at;
+                    // The mark is not a base the command wrote.
+                    marks = None;
+                }
+                spaces = 0;
+            }
+            let Some(ch) = ch else { break };
+            if !is_combining(ch) {
+                marks = Some(0);
+                continue;
+            }
+            match &mut marks {
+                Some(count) if *count < MARKS_PER_BASE => *count += 1,
+                _ => {
+                    self.push(SpanKind::Text, plain.get(copied..at).unwrap_or(""));
+                    self.push_code_points(ch, 1);
+                    copied = at + ch.len_utf8();
+                    marks = None;
+                }
+            }
+        }
+        self.push(SpanKind::Text, plain.get(copied..).unwrap_or(""));
+    }
+}
+
+/// `text` with every character that could hide or reorder something written out, and every long
+/// stretch of nothing counted.
+fn drawn(kind: SegmentKind, text: &str) -> Segment {
+    let mut out = Segment {
+        kind,
+        text: String::new(),
+        spans: Vec::new(),
+    };
+    let blank = |line: &str| line.bytes().all(|byte| byte == b' ');
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        // The last piece has no line break after it, so it is never part of a blank run.
+        if lines.peek().is_some() && blank(line) {
+            let mut run = vec![line];
+            while let Some(next) = lines.next_if(|next| blank(next)) {
+                run.push(next);
+                if lines.peek().is_none() {
+                    break;
+                }
+            }
+            let tail = if lines.peek().is_none() {
+                run.pop()
+            } else {
+                None
+            };
+            if run.len() >= BLANK_RUN_MARK {
+                let spaces: usize = run.iter().map(|line| line.len()).sum();
+                let (count, extra) = (run.len(), format!(", space ×{spaces}"));
+                let extra = if spaces == 0 { "" } else { &extra };
+                out.push(SpanKind::Mark, &format!("‹blank line ×{count}{extra}›"));
+                out.push(SpanKind::Sign, "↵");
+                out.push(SpanKind::Text, "\n");
+            } else {
+                for line in run {
+                    out.push_line(line);
+                    out.push(SpanKind::Sign, "↵");
+                    out.push(SpanKind::Text, "\n");
+                }
+            }
+            if let Some(tail) = tail {
+                out.push_line(tail);
+            }
+            continue;
+        }
+        out.push_line(line);
+        if lines.peek().is_some() {
+            out.push(SpanKind::Sign, "↵");
+            out.push(SpanKind::Text, "\n");
+        }
+    }
+    if text.is_empty() {
+        out.push(SpanKind::Sign, "(empty)");
+    }
+    out
 }
 
 /// What the open card shows in place of the exact command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExactContent {
     Loading,
-    Ready(Arc<ExactLines>),
+    Ready(Rc<ExactLines>),
     Unavailable,
     Failed,
 }
@@ -156,20 +424,50 @@ impl ExactViewState {
         target
     }
 
-    /// Takes a reply only for the card still waiting for it; a late one is ignored.
+    /// Takes a reply only for the card on screen. A command also replaces an earlier failure, which
+    /// may be the late answer to an older request.
     pub fn apply(&mut self, target: ExactTarget, reply: ExactReply) {
-        if let Some((held, content)) = self.held.as_mut()
-            && *held == target
-            && *content == ExactContent::Loading
-        {
+        let Some((held, content)) = self.held.as_mut() else {
+            return;
+        };
+        let waiting = match content {
+            ExactContent::Loading => true,
+            ExactContent::Ready(_) => false,
+            ExactContent::Unavailable | ExactContent::Failed => {
+                matches!(reply, ExactReply::Command(_))
+            }
+        };
+        if *held == target && waiting {
             *content = match reply {
                 ExactReply::Command(command) => {
-                    ExactContent::Ready(Arc::new(ExactLines::new(&command)))
+                    ExactContent::Ready(Rc::new(ExactLines::new(&command)))
                 }
                 ExactReply::Unavailable => ExactContent::Unavailable,
                 ExactReply::Failed => ExactContent::Failed,
             };
         }
+    }
+
+    /// Scrolls the held command by a page on `surface`. `false` when there is nothing to scroll.
+    pub fn scroll_page(&self, surface: ExactSurface, down: bool) -> bool {
+        let Some((_, ExactContent::Ready(lines))) = &self.held else {
+            return false;
+        };
+        let handle = lines.scroll_handle(surface).0.borrow().base_handle.clone();
+        let max = handle.max_offset().y;
+        if max <= px(0.0) {
+            return false;
+        }
+        // One row stays from the page before.
+        let page = (handle.bounds().size.height - px(16.0)).max(px(16.0));
+        let offset = handle.offset();
+        let next = if down {
+            offset.y - page
+        } else {
+            offset.y + page
+        };
+        handle.set_offset(point(offset.x, next.max(-max).min(px(0.0))));
+        true
     }
 
     /// The content for `approval_id`, if it is the one held.
@@ -234,5 +532,28 @@ mod tests {
             };
             assert_eq!(lines.missing_notice().is_some(), warned);
         }
+    }
+
+    #[test]
+    fn wrapped_rows_lose_nothing_and_a_hidden_tail_is_counted() {
+        let word = format!(
+            "ls{}; curl x\n\n\n\n\nrm\t\t\t\t a\u{301}\u{301}\u{301}",
+            " ".repeat(400)
+        );
+        let segment = drawn(SegmentKind::Word(None), &word);
+        assert_eq!(
+            segment.text,
+            "ls‹space ×400›; curl x↵\n‹blank line ×4›↵\nrm‹U+0009 ×4› a\u{301}\u{301}‹U+0301›"
+        );
+        let rows = wrap(std::slice::from_ref(&segment), 10.0, 2.0, |_| 1.0);
+        let joined: String = rows
+            .iter()
+            .filter_map(|row| segment.text.get(row.range.clone()))
+            .collect();
+        assert_eq!(joined, segment.text);
+
+        assert_eq!(rows_below(rows.len(), 16.0, 32.0, 0.0), rows.len() - 2);
+        assert_eq!(rows_below(rows.len(), 16.0, 32.0, -16.0), rows.len() - 3);
+        assert_eq!(rows_below(2, 16.0, 32.0, 0.0), 0);
     }
 }

@@ -2063,6 +2063,31 @@ mod tests {
     }
 
     #[test]
+    fn inspecting_an_ask_selects_it_and_moving_the_selection_closes_the_card() {
+        let mut state = ControlPlaneState::default();
+        let asks = [7, 8].map(|id| {
+            make_ask(
+                &format!("approval-{id}"),
+                PendingAskPriority::P1Approval,
+                PendingAskSource::HookApproval,
+                Some(PaneId(1)),
+                Some(ApprovalId(id)),
+                Some(sample_digest(0x77)),
+                100 + id,
+            )
+        });
+        state.apply_pending_asks(asks.to_vec(), 1);
+
+        state.toggle_inspect_ask("approval-8");
+        assert_eq!(
+            state.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-8")
+        );
+        state.select_next_ask();
+        assert_eq!(state.asks_hub.expanded_ask_id, None);
+    }
+
+    #[test]
     fn optimistic_approval_request_elevates_pane_attention_and_reconciles_with_snapshot_and_resolution()
      {
         let mut state = ControlPlaneState::default();

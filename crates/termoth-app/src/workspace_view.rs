@@ -97,7 +97,7 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     agent_question_parties, is_ask_resolvable,
 };
-use crate::exact_view::ExactViewState;
+use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
 };
@@ -5161,6 +5161,18 @@ impl WorkspaceView {
             return;
         }
 
+        // Paging the exact command never moves the selection or types into the deny reason.
+        if self.control_plane.asks_hub.open
+            && matches!(key, "pageup" | "pagedown")
+            && self
+                .exact_view
+                .scroll_page(ExactSurface::AsksHub, key == "pagedown")
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.control_plane.asks_hub.open {
             if self.asks_hub_deny_reason_editing.is_some() {
@@ -5370,6 +5382,17 @@ impl WorkspaceView {
         // When `AgentView` is active, terminal-pane shortcuts are strictly blocked so keystrokes
         // never mutate or paste into a hidden PTY behind the control-plane surface.
         let in_agent_view = matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
+
+        if in_agent_view
+            && matches!(key, "pageup" | "pagedown")
+            && self
+                .exact_view
+                .scroll_page(ExactSurface::AgentView, key == "pagedown")
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
@@ -8153,6 +8176,11 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
+                                != Some(ask_id.as_str())
+                            {
+                                this.cancel_asks_hub_deny_reason_editing();
+                            }
                             this.control_plane.toggle_inspect_ask(&ask_id);
                             cx.notify();
                         });
