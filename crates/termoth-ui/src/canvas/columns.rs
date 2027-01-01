@@ -52,6 +52,11 @@ fn is_stacked_accent(ch: char) -> bool {
             | '\u{1DC0}'..='\u{1DFF}'
             | '\u{20D0}'..='\u{20FF}'
             | '\u{FE20}'..='\u{FE2F}'
+            // Cyrillic and Thai.
+            | '\u{0483}'..='\u{0487}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
     )
 }
 
@@ -59,20 +64,60 @@ fn is_stacked_accent(ch: char) -> bool {
 /// at, and how far its glyphs go.
 type Shift = (usize, f32);
 
-/// The shifts a shaped line needs, one for each cell at which it leaves the grid. `xs` holds, by
-/// byte of the text, where the leftmost glyph starting there landed. A cell starts at the
-/// leftmost of all its glyphs: a vowel sign may be drawn before the letter it is typed after.
-fn shifts(cells: &[Cell], xs: &[Option<f32>], cell_w: f32) -> Vec<Shift> {
-    let first_col = cells.first().map_or(0, |&(_, col)| col);
-    let mut shifts = Vec::new();
-    let mut anchor: Option<(f32, u16)> = None;
+/// Where the leftmost and the rightmost of some glyphs landed.
+type Span = (f32, f32);
+
+fn joined((left, right): Span, (other_left, other_right): Span) -> Span {
+    (left.min(other_left), right.max(other_right))
+}
+
+/// Cells that can only move together: where their text starts, the column of the first, and
+/// where their glyphs landed.
+struct Group {
+    at: usize,
+    col: u16,
+    span: Span,
+}
+
+/// The cells of a line, those drawn out of the order of their text held together: in some
+/// scripts the vowel sign of one cell is drawn before the letter of the cell ahead of it. A cell
+/// with no glyph of its own, as in a ligature, stays with the one before it.
+fn groups(cells: &[Cell], xs: &[Option<Span>]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
     for (i, &(at, col)) in cells.iter().enumerate() {
         let end = cells.get(i + 1).map_or(xs.len(), |&(next, _)| next);
         let glyphs = xs.get(at..end).into_iter().flatten().flatten();
-        // A ligature has one glyph for several cells.
-        let Some(x) = glyphs.copied().reduce(f32::min) else {
+        let Some(span) = glyphs.copied().reduce(joined) else {
             continue;
         };
+        let mut group = Group { at, col, span };
+        // Each group is joined at most once, so a line costs no more than its length.
+        while let Some(before) = groups.pop_if(|before| group.span.0 < before.span.1 - DRIFT) {
+            group = Group {
+                span: joined(before.span, group.span),
+                ..before
+            };
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// The shifts a shaped line needs, one for each group at which it leaves the grid. `xs` holds,
+/// by byte of the text, where the glyphs starting there landed. A group starts at the leftmost
+/// of all its glyphs: a vowel sign may be drawn before the letter it is typed after.
+fn shifts(cells: &[Cell], xs: &[Option<Span>], cell_w: f32) -> Vec<Shift> {
+    let Some(&(first_at, first_col)) = cells.first() else {
+        return Vec::new();
+    };
+    let mut shifts = Vec::new();
+    let mut anchor: Option<(f32, u16)> = None;
+    for Group { at, col, span } in groups(cells, xs) {
+        let x = span.0;
+        // A first cell with no glyph to go by leaves the line's own start as the anchor.
+        if anchor.is_none() && at != first_at {
+            anchor = Some((0.0, first_col));
+        }
         if let Some((from_x, from_col)) = anchor {
             let expected = f32::from(col.saturating_sub(from_col)) * cell_w;
             if (x - from_x - expected).abs() <= DRIFT {
@@ -138,7 +183,7 @@ pub(super) fn shape_on_grid(
             && let Some(x) = xs.get_mut(glyph.index)
         {
             let at = glyph.position.x.as_f32();
-            *x = Some(x.map_or(at, |other: f32| other.min(at)));
+            *x = Some(x.map_or((at, at), |span| joined(span, (at, at))));
         }
     }
     let shifts = shifts(cells, &xs, cell_w.as_f32());
