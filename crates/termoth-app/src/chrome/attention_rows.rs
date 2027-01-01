@@ -32,6 +32,8 @@ pub struct AttentionModel {
     pub notify: bool,
     /// The choice holds in this window but could not be saved.
     pub unsaved: bool,
+    /// The saved choice is there and could not be read.
+    pub unreadable: bool,
     /// `None` until the system was asked.
     pub permission: Option<Permission>,
     pub focus: Option<AttentionControl>,
@@ -77,6 +79,8 @@ pub(crate) fn notify_row(
     };
     let problem = if model.unsaved {
         Some("Could not save the choice. It holds in this window only.")
+    } else if model.unreadable {
+        Some("Could not read the saved choice. Termoth keeps trying.")
     } else {
         refused
     };

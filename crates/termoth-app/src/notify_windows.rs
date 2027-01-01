@@ -28,13 +28,13 @@ use crate::state_persist::{
     write_private_cache_file, write_private_file,
 };
 
-/// Longest the screen waits for a lock, which a window holds for an instant.
+/// Longest a decision waits for `turn`, and then for all its other locks together. A window holds
+/// one for an instant.
 const LOCK_LIMIT: Duration = Duration::from_millis(50);
 
-/// Locks `file`, trying a busy one again for `patience`. `Some(false)` while someone holds it, and
+/// Locks `file`, trying a busy one again until `deadline`. `Some(false)` while someone holds it, and
 /// `None` when the lock cannot work here, so that this window decides alone.
-fn take(file: &File, patience: Duration) -> Option<bool> {
-    let deadline = Instant::now() + patience;
+fn take(file: &File, deadline: Instant) -> Option<bool> {
     loop {
         match file.try_lock() {
             Ok(()) => return Some(true),
@@ -67,7 +67,9 @@ pub struct SharedWindows {
     /// `sent` could not be replaced, so the ledger here is newer than the file.
     unwritten: bool,
     /// The setting as this window last knew it, for when the file cannot say.
-    on: bool,
+    on: Option<bool>,
+    /// The file is there and could not say, when last read.
+    unreadable: bool,
     /// What the file said when a change could not be saved: the change holds here until the file
     /// says something else.
     unsaved: Option<Option<bool>>,
@@ -112,21 +114,42 @@ impl SharedWindows {
             .ok()
     }
 
-    /// `None` when the file cannot say.
+    /// Off with no file, as nothing was chosen. `None` when the file is there and cannot say.
     fn saved(&self) -> Option<bool> {
-        let path = self.dir.as_ref()?.join("choice");
-        let read = read_state_file_if_present(&path).ok()?;
-        Some(read.is_some_and(|choice| choice.trim_ascii() == b"on"))
+        static SAID: Once = Once::new();
+        let Some(dir) = &self.dir else {
+            return Some(false);
+        };
+        let kind = match read_state_file_if_present(&dir.join("choice")) {
+            Ok(None) => return Some(false),
+            Ok(Some(choice)) => match choice.trim_ascii() {
+                b"on" => return Some(true),
+                b"off" => return Some(false),
+                _ => "unknown value",
+            },
+            Err(err) => err.kind(),
+        };
+        SAID.call_once(|| tracing::warn!(kind, "could not read the notification setting"));
+        None
     }
 
-    /// The setting, as the latest window to change it left it. Off until then.
+    /// The setting, as the latest window to change it left it. Off until then. While the file
+    /// cannot say, the last one known here, and On with none: the file is there only once the
+    /// person chose.
     pub fn on(&mut self) -> bool {
         let saved = self.saved();
+        self.unreadable = saved.is_none();
         if self.unsaved != Some(saved) {
             self.unsaved = None;
-            self.on = saved.unwrap_or(self.on);
+            self.on = saved.or(self.on);
         }
-        self.on
+        self.on.unwrap_or(true)
+    }
+
+    /// Whether the saved setting could not be read.
+    #[must_use]
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
     }
 
     /// Whether the setting of this window is one that could not be saved.
@@ -136,11 +159,11 @@ impl SharedWindows {
     }
 
     pub fn choose(&mut self, on: bool) {
-        self.on = on;
+        self.on = Some(on);
         // Not while another window decides what to send.
         let turn = self
             .open("turn")
-            .filter(|file| take(file, LOCK_LIMIT) == Some(true));
+            .filter(|file| take(file, Instant::now() + LOCK_LIMIT) == Some(true));
         let value: &[u8] = if on { b"on\n" } else { b"off\n" };
         let saved = self
             .dir
@@ -160,26 +183,30 @@ impl SharedWindows {
     /// Says whether this window is in front, for the others to see.
     pub fn set_front(&mut self, active: bool) {
         self.active = active;
-        self.hold_front();
+        self.take_front(Instant::now() + LOCK_LIMIT);
     }
 
     /// Holds `front` while this window is in front. When the last one has not let go yet, a later
-    /// call takes it.
+    /// call takes it, so this one does not wait.
     pub fn hold_front(&mut self) {
+        self.take_front(Instant::now());
+    }
+
+    fn take_front(&mut self, deadline: Instant) {
         if !self.active {
             self.front = None;
         } else if self.front.is_none() {
             self.front = self
                 .open("front")
-                .filter(|file| take(file, LOCK_LIMIT) == Some(true));
+                .filter(|file| take(file, deadline) == Some(true));
         }
     }
 
-    fn any_in_front(&self, patience: Duration) -> bool {
+    fn any_in_front(&self, deadline: Instant) -> bool {
         self.active
             || self
                 .open("front")
-                .is_some_and(|file| take(&file, patience) == Some(false))
+                .is_some_and(|file| take(&file, deadline) == Some(false))
     }
 
     /// One decision, alone among the windows from its first question until it is dropped.
@@ -188,6 +215,8 @@ impl SharedWindows {
             windows: self,
             read: None,
             lock: None,
+            deadline: Instant::now(),
+            front: None,
         }
     }
 }
@@ -198,6 +227,10 @@ pub struct Turn<'a> {
     /// The ledger as this turn found it, once it has entered.
     read: Option<Ledger>,
     lock: Option<File>,
+    /// Until when the locks other than `turn` are tried again.
+    deadline: Instant,
+    /// Whether a window is in front, looked at once.
+    front: Option<bool>,
 }
 
 impl Turn<'_> {
@@ -210,7 +243,9 @@ impl Turn<'_> {
         self.lock = self
             .windows
             .open("turn")
-            .filter(|file| take(file, LOCK_LIMIT) == Some(true));
+            .filter(|file| take(file, Instant::now() + LOCK_LIMIT) == Some(true));
+        // Set after `turn`, so that one that could not be had does not use up the time.
+        self.deadline = Instant::now() + LOCK_LIMIT;
         if !self.windows.unwritten
             && let Some(dir) = &self.windows.dir
             && let Ok(Some(text)) = read_state_file_if_present(&dir.join("sent"))
@@ -220,33 +255,32 @@ impl Turn<'_> {
         self.read = Some(self.windows.ledger.clone());
     }
 
-    /// How long a busy lock is tried again. Without `turn`, it may be busy only for the instant
-    /// another window takes to look.
-    fn patience(&self) -> Duration {
-        if self.lock.is_some() {
-            Duration::ZERO
-        } else {
-            LOCK_LIMIT
-        }
+    /// A busy lock is tried again even with `turn`, as a window that could not have it may be
+    /// looking.
+    fn someone_in_front(&mut self) -> bool {
+        *self
+            .front
+            .get_or_insert_with(|| self.windows.any_in_front(self.deadline))
     }
 }
 
 impl Judge for Turn<'_> {
     fn may_send(&mut self) -> bool {
         self.enter();
-        let patience = self.patience();
-        self.windows.on() && !self.windows.any_in_front(patience)
+        self.windows.on() && !self.someone_in_front()
     }
 
     fn claim(&mut self, tag: &str) -> bool {
         self.enter();
+        // Looked at first, so that a claim another window holds does not use up the time for it.
+        self.someone_in_front();
         if self.windows.claims.contains_key(tag) {
             return true;
         }
         let Some(file) = self.windows.open(tag) else {
             return true;
         };
-        let taken = take(&file, self.patience());
+        let taken = take(&file, self.deadline);
         if taken == Some(true) {
             self.windows.claims.insert(tag.to_owned(), file);
         }
@@ -316,6 +350,12 @@ mod tests {
         assert!(turn.may_send());
         assert!(turn.claim("termoth.wait.1.1"));
         drop(turn);
+
+        // A value that is not understood: the last one known, and On with none.
+        first.choose(false);
+        write_private_file(&dir.join("choice"), b"?\n")?;
+        assert!(!first.on());
+        assert!(SharedWindows::new(Some(dir.clone())).on());
 
         // Who may only read cannot open them. Seen in the mode, as root opens anything.
         #[cfg(unix)]

@@ -26,6 +26,8 @@ const CLICK_KEPT: Duration = Duration::from_secs(5);
 pub(super) struct Notifications {
     /// The setting as this window last read it. Off until the person turns it on.
     on: bool,
+    /// The saved setting could not be read.
+    unreadable: bool,
     windows: SharedWindows,
     notifier: Notifier,
     /// The window a click comes to, once it is drawn.
@@ -51,6 +53,7 @@ impl Notifications {
         let mut windows = SharedWindows::new(dir);
         Self {
             on: windows.on(),
+            unreadable: windows.unreadable(),
             windows,
             notifier: Notifier::default(),
             window: None,
@@ -75,6 +78,7 @@ impl Notifications {
         AttentionModel {
             notify: self.on,
             unsaved: self.windows.unsaved(),
+            unreadable: self.unreadable,
             permission: self.permission,
             focus: self.focus,
             notify_row: self.row.clone(),
@@ -251,6 +255,10 @@ impl WorkspaceView {
     /// Takes up a change of the setting made in another window.
     pub(super) fn refresh_notification_choice(&mut self, cx: &mut Context<Self>) {
         let on = self.notifications.windows.on();
+        let unreadable = self.notifications.windows.unreadable();
+        if std::mem::replace(&mut self.notifications.unreadable, unreadable) != unreadable {
+            cx.notify();
+        }
         if on == self.notifications.on {
             return;
         }
@@ -321,7 +329,10 @@ impl WorkspaceView {
         self.notifications.focus = None;
         self.refresh_system_motion(cx);
         self.refresh_notification_choice(cx);
-        if self.notifications.on && self.control_plane.settings_section == SettingsSection::General
+        // Not for a setting that only could not be read, as asking may show the system's dialog.
+        if self.notifications.on
+            && !self.notifications.unreadable
+            && self.control_plane.settings_section == SettingsSection::General
         {
             self.ask_to_notify(cx);
         }
