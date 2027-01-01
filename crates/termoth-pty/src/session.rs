@@ -196,9 +196,10 @@ impl SessionShared {
 
         #[cfg(unix)]
         {
-            // `portable_pty`'s Unix writer drop writes `\n` + VEOF to the master PTY fd. With the
-            // input buffer full, that blocks on macOS and is refused on Linux, where the thread
-            // first waits for room so the child can still get it during the grace period.
+            // Dropping the Unix writer (`portable_pty`'s, or `LinuxPtyWriter`) writes `\n` + VEOF
+            // to the master PTY fd (`LinuxPtyWriter` only when no write was cut). With the input
+            // buffer full, that blocks on macOS and is refused on Linux, where the thread first
+            // waits for room so the child can still get it during the grace period.
             // Off-thread so teardown never stalls before `SIGKILL`.
             #[cfg(target_os = "linux")]
             let gate = self.writer_gate.upgrade();
@@ -219,13 +220,17 @@ impl SessionShared {
         }
     }
 
-    /// Before dropping the writer on this thread, gives its closing `\n` + VEOF the chance to be
+    /// Drops a writer on this thread, first giving its closing `\n` + VEOF the chance to be
     /// delivered that a blocking drop has. Only Linux needs the wait to be explicit.
-    fn wait_for_writer_room(&self) {
+    fn drop_writer_when_room(&self, writer: Option<Box<dyn Write + Send>>) {
+        let Some(writer) = writer else {
+            return;
+        };
         #[cfg(target_os = "linux")]
         if let Some(gate) = self.writer_gate.upgrade() {
             let _ = gate.wait_for_room();
         }
+        drop(writer);
     }
 
     #[cfg(windows)]
@@ -669,8 +674,7 @@ impl PtyWriter {
         if self.shared.is_closing_or_writer_closed() {
             let stale = writer_guard.take();
             drop(writer_guard);
-            self.shared.wait_for_writer_room();
-            drop(stale);
+            self.shared.drop_writer_when_room(stale);
             return Err(PtyError::Closed);
         }
         let Some(writer) = writer_guard.as_mut() else {
@@ -680,8 +684,7 @@ impl PtyWriter {
         if self.shared.is_closing_or_writer_closed() {
             let stale = writer_guard.take();
             drop(writer_guard);
-            self.shared.wait_for_writer_room();
-            drop(stale);
+            self.shared.drop_writer_when_room(stale);
         }
         res?;
         Ok(())
@@ -773,6 +776,7 @@ impl PtySession {
                 .map_err(|err| PtyError::OpenFailed(err.to_string()))?,
         );
 
+        #[cfg(not(target_os = "linux"))]
         let writer = pair
             .master
             .take_writer()
@@ -783,7 +787,7 @@ impl PtySession {
                 .master
                 .as_raw_fd()
                 .ok_or_else(|| PtyError::OpenFailed("PTY master has no descriptor".to_owned()))?;
-            let (writer, gate) = LinuxPtyWriter::new(master_fd, writer)
+            let (writer, gate) = LinuxPtyWriter::new(master_fd)
                 .map_err(|err| PtyError::OpenFailed(err.to_string()))?;
             let writer: Box<dyn Write + Send> = Box::new(writer);
             (writer, Arc::downgrade(&gate))

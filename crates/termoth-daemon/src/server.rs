@@ -455,7 +455,12 @@ impl DaemonServer {
 
         // Commits queued writes and releases the database. On timeout the worker keeps the
         // database lock until it really stops.
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.store.close()).await;
+        if tokio::time::timeout(Duration::from_secs(5), self.state.store.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("store close timed out; queued writes may be lost");
+        }
         self.listener.cleanup_socket();
         drop(self.listener);
         // Last: a caller that gives up on this wait has lost nothing else of the shutdown.
