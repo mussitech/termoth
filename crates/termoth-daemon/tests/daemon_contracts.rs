@@ -909,3 +909,59 @@ async fn detached_daemon_outlives_launcher_signals_and_panes_keep_defaults()
     daemon.0 = None;
     Ok(())
 }
+
+/// A test that fails, or a daemon that panics, drops its runtime with panes still open. The drop
+/// waits for the blocking threads, so a pane left running would hold it forever.
+#[test]
+fn a_runtime_dropped_with_an_open_pane_ends() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("drop")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    // The sender is kept: dropping it would shut the server down and close the pane properly.
+    let _shutdown_tx = runtime.block_on(async {
+        let config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+        let server = DaemonServer::bind(config).await?;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(server.serve_until(shutdown_rx));
+        let mut client = DaemonClient::connect(&endpoint).await?;
+        let size = TerminalSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 800,
+            pixel_height: 480,
+        };
+        // A pane that has gone quiet: later output would end its reader and hide the defect.
+        let mut request = interactive_shell_request(size);
+        #[cfg(unix)]
+        let args = ["-c", "printf QUIET; exec cat"];
+        #[cfg(not(unix))]
+        let args = ["/Q", "/C", "echo QUIET& pause >nul"];
+        request.args = args.map(str::to_owned).to_vec();
+        let pane_id = client.spawn_pane(request, None).await?;
+        let mut screen = BTreeMap::new();
+        apply_delta_to_screen(&mut screen, &client.attach_pane(pane_id, size).await?.frame);
+        wait_for_screen_marker(
+            &mut client,
+            pane_id,
+            &mut screen,
+            "QUIET",
+            Duration::from_secs(10),
+        )
+        .await?;
+        Ok::<_, Box<dyn Error>>(shutdown_tx)
+    })?;
+
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|_| "dropping the runtime did not end with a pane open")?;
+    Ok(())
+}
