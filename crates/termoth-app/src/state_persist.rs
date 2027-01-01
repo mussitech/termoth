@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::reduced_motion::{MotionChoice, saved_motion};
 use serde::{Deserialize, Deserializer, Serialize};
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -262,10 +263,10 @@ pub struct PersistedUiState {
     /// Reduced Motion as the person chose it; absent until they do.
     #[serde(
         default,
-        deserialize_with = "bool_or_none",
+        deserialize_with = "saved_motion",
         skip_serializing_if = "Option::is_none"
     )]
-    pub reduced_motion: Option<bool>,
+    pub reduced_motion: Option<MotionChoice>,
     /// Whether to notify when an agent waits, as the person chose; absent until they do.
     #[serde(
         default,
@@ -286,16 +287,16 @@ fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<boo
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
-/// A saved on/off choice of one window. While `None` the default stands.
+/// A saved choice of one window, on or off unless said otherwise. While `None` the default stands.
 #[derive(Debug, Default)]
-pub struct SavedSwitch {
-    pub choice: Option<bool>,
+pub struct SavedSwitch<T = bool> {
+    pub choice: Option<T>,
     keep_over_load: bool,
 }
 
-impl SavedSwitch {
+impl<T: Copy> SavedSwitch<T> {
     #[must_use]
-    pub fn new(choice: Option<bool>) -> Self {
+    pub fn new(choice: Option<T>) -> Self {
         Self {
             choice,
             keep_over_load: false,
@@ -303,13 +304,13 @@ impl SavedSwitch {
     }
 
     /// `unsaved` makes the next [`Self::load`] keep this choice.
-    pub fn choose(&mut self, on: bool, unsaved: bool) {
-        self.choice = Some(on);
+    pub fn choose(&mut self, value: T, unsaved: bool) {
+        self.choice = Some(value);
         self.keep_over_load |= unsaved;
     }
 
     /// Takes the choice of a loaded layout. A layout without one never clears a choice.
-    pub fn load(&mut self, stored: Option<bool>) -> Option<bool> {
+    pub fn load(&mut self, stored: Option<T>) -> Option<T> {
         if !std::mem::take(&mut self.keep_over_load) {
             self.choice = stored.or(self.choice);
         }

@@ -10,18 +10,21 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::UiCallback;
 use crate::chrome::segmented::{segment, segmented_track};
-use crate::chrome::settings_sheet::settings_row_with_problem;
+use crate::chrome::settings_sheet::{settings_row, settings_row_with_problem};
+use crate::reduced_motion::MotionChoice;
 use crate::system::Permission;
 
 /// The control of these rows that the keyboard is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionControl {
     Notify,
+    Motion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionCommand {
     Notify(bool),
+    Motion(MotionChoice),
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +35,10 @@ pub struct AttentionModel {
     pub focus: Option<AttentionControl>,
     /// Measures where the row is, to bring it into view.
     pub notify_row: ScrollHandle,
+    pub motion: Option<MotionChoice>,
+    /// The system's Reduced Motion, where it is read.
+    pub system_motion: Option<bool>,
+    pub motion_row: ScrollHandle,
 }
 
 fn choice(
@@ -97,6 +104,51 @@ pub(crate) fn notify_row(
         div()
             .id("settings-notify-row")
             .track_scroll(&model.notify_row)
+            .w_full()
+            .child(row),
+    )
+}
+
+pub(crate) fn motion_row(
+    theme: &TermothTheme,
+    model: &AttentionModel,
+    on_command: &UiCallback<AttentionCommand>,
+) -> Div {
+    let shown = MotionChoice::shown(model.motion, model.system_motion);
+    let note = match (shown, model.system_motion) {
+        (MotionChoice::System, Some(true)) => "Follows the system, where it is on.",
+        (MotionChoice::System, _) => "Follows the system, where it is off.",
+        (_, Some(_)) => "Chosen here, whatever the system says.",
+        (_, None) => "Disables smooth transitions and spring drawer motion.",
+    };
+    let track = MotionChoice::options(model.system_motion).iter().fold(
+        segmented_track(theme, model.focus == Some(AttentionControl::Motion)),
+        |track, &option| {
+            let (id, label) = match option {
+                MotionChoice::System => ("settings-motion-system", "System"),
+                MotionChoice::On => ("settings-motion-on", "On"),
+                MotionChoice::Off => ("settings-motion-off", "Off"),
+            };
+            track.child(choice(
+                theme,
+                id,
+                label,
+                option == shown,
+                AttentionCommand::Motion(option),
+                on_command,
+            ))
+        },
+    );
+    let row = settings_row(
+        theme,
+        "Reduced Motion",
+        Some((note.into(), theme.colors.apagado)),
+    )
+    .child(track);
+    div().w_full().child(
+        div()
+            .id("settings-motion-row")
+            .track_scroll(&model.motion_row)
             .w_full()
             .child(row),
     )

@@ -1,10 +1,12 @@
-//! The view's side of [`crate::notify`], and the keyboard on its Settings row.
+//! The view's side of [`crate::notify`], and the keyboard on the rows of
+//! [`crate::chrome::attention_rows`].
 
 use std::time::Instant;
 
 use gpui::{App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
 use termoth_protocol::PaneId;
 
+use super::reduced_motion::Motion;
 use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
 use crate::agent_panes::{AgentState, agent_state};
 use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, AttentionModel};
@@ -12,6 +14,7 @@ use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::control_plane_state::SettingsSection;
 use crate::notify::{Notice, Notifier, pane_of_tag, waits};
+use crate::reduced_motion::MotionChoice;
 use crate::state_persist::SavedSwitch;
 use crate::system::{Permission, ask_notification_permission};
 
@@ -42,12 +45,15 @@ impl Notifications {
         self.saved.choice == Some(true)
     }
 
-    pub(super) fn model(&self) -> AttentionModel {
+    pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
         AttentionModel {
             notify: self.on(),
             permission: self.permission,
             focus: self.focus,
             notify_row: self.row.clone(),
+            motion: motion.saved.choice,
+            system_motion: motion.system,
+            motion_row: motion.row.clone(),
         }
     }
 }
@@ -175,6 +181,7 @@ impl WorkspaceView {
     /// Settings was opened or changed tab.
     pub(super) fn open_attention_rows(&mut self, cx: &mut Context<Self>) {
         self.notifications.focus = None;
+        self.refresh_system_motion(cx);
         if self.notifications.on()
             && self.control_plane.settings_section == SettingsSection::General
         {
@@ -190,11 +197,12 @@ impl WorkspaceView {
     ) {
         match command {
             AttentionCommand::Notify(on) => self.set_notifications(on, window, cx),
+            AttentionCommand::Motion(choice) => self.choose_motion(choice, cx),
         }
     }
 
-    /// `Tab` from the `TERMINAL` rows to these and back, and arrows on the one focused. `false`
-    /// leaves the key to those rows.
+    /// `Tab` from the `TERMINAL` rows through these and back, and arrows on the one focused.
+    /// `false` leaves the key to those rows.
     pub(super) fn handle_attention_key(
         &mut self,
         key: &str,
@@ -210,19 +218,23 @@ impl WorkspaceView {
             return false;
         }
         let Some(focus) = self.notifications.focus else {
-            let enters = key == "tab"
-                && matches!(
-                    (self.terminal_font.focus, mods.shift),
-                    (Some(TerminalControl::Folder), false)
-                        | (Some(TerminalControl::Size) | None, true)
-                );
-            if enters {
-                self.terminal_font.focus = None;
-                self.focus_attention_row(AttentionControl::Notify);
-            }
-            return enters;
+            let enters = match (self.terminal_font.focus, mods.shift) {
+                _ if key != "tab" => return false,
+                (Some(TerminalControl::Folder), false) => AttentionControl::Notify,
+                (Some(TerminalControl::Size) | None, true) => AttentionControl::Motion,
+                _ => return false,
+            };
+            self.terminal_font.focus = None;
+            self.focus_attention_row(enters);
+            return true;
         };
         match (focus, key) {
+            (AttentionControl::Notify, "tab") if !mods.shift => {
+                self.focus_attention_row(AttentionControl::Motion);
+            }
+            (AttentionControl::Motion, "tab") if mods.shift => {
+                self.focus_attention_row(AttentionControl::Notify);
+            }
             // Their own cycle starts at one end with `Tab` and at the other with `Shift-Tab`.
             (_, "tab") => {
                 self.notifications.focus = None;
@@ -235,9 +247,29 @@ impl WorkspaceView {
             (AttentionControl::Notify, "right" | "down" | "end") => {
                 self.set_notifications(true, window, cx);
             }
+            (AttentionControl::Motion, "left" | "up" | "right" | "down" | "home" | "end") => {
+                self.step_motion(key, cx);
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Chooses the option next to the shown one, stopping at the ends.
+    fn step_motion(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (choice, system) = (self.reduced_motion.saved.choice, self.reduced_motion.system);
+        let options = MotionChoice::options(system);
+        let shown = MotionChoice::shown(choice, system);
+        let at = options.iter().position(|&o| o == shown).unwrap_or(0);
+        let next = match key {
+            "left" | "up" => at.saturating_sub(1),
+            "right" | "down" => at + 1,
+            "home" => 0,
+            _ => options.len() - 1,
+        };
+        if let Some(&next) = options.get(next).filter(|&&next| next != shown) {
+            self.choose_motion(next, cx);
+        }
     }
 
     /// Focuses a row and scrolls until it is clear of the top and bottom fades.
@@ -245,6 +277,7 @@ impl WorkspaceView {
         self.notifications.focus = Some(control);
         let row = match control {
             AttentionControl::Notify => self.notifications.row.bounds(),
+            AttentionControl::Motion => self.reduced_motion.row.bounds(),
         };
         let view = self.settings_scroll.bounds();
         let fade = px(FADE_DEPTH_PX);

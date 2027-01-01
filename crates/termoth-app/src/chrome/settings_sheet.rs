@@ -10,7 +10,7 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::about::render_about_tab;
-use crate::chrome::attention_rows::{AttentionCommand, AttentionModel, notify_row};
+use crate::chrome::attention_rows::{AttentionCommand, AttentionModel, motion_row, notify_row};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::new_terminal_rows::{NewTerminalsModel, new_terminal_rows};
@@ -75,7 +75,6 @@ pub struct SettingsSheetModel {
     pub details_copied: bool,
     pub terminal_font: TerminalFontModel,
     pub new_terminals: NewTerminalsModel,
-    pub reduced_motion: bool,
     pub attention: AttentionModel,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
@@ -100,7 +99,6 @@ pub struct SettingsSheetModel {
 pub struct SettingsSheetActions {
     pub on_dismiss: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
-    pub on_toggle_reduced_motion: UiAction,
     pub on_attention: UiCallback<AttentionCommand>,
     pub on_font_command: UiCallback<FontCommand>,
     pub on_new_terminal_command: UiCallback<NewTerminalCommand>,
@@ -642,21 +640,6 @@ fn render_general_tab(
         ],
     );
 
-    let on_toggle_motion = Rc::clone(&actions.on_toggle_reduced_motion);
-    let motion_toggle = row_button(
-        theme,
-        "settings-toggle-reduced-motion",
-        if model.reduced_motion { "On" } else { "Off" },
-        model.reduced_motion,
-    )
-    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-        cx.stop_propagation();
-    })
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        on_toggle_motion(window, cx);
-    });
-
     let on_toggle_updates = Rc::clone(&actions.on_toggle_update_checks);
     let updates_toggle = row_button(
         theme,
@@ -694,15 +677,7 @@ fn render_general_tab(
         "SETTINGS",
         vec![
             notify_row(theme, &model.attention, &actions.on_attention),
-            settings_row(
-                theme,
-                "Reduced Motion",
-                Some((
-                    "Disables smooth transitions and spring drawer motion".into(),
-                    theme.colors.apagado,
-                )),
-            )
-            .child(motion_toggle),
+            motion_row(theme, &model.attention, &actions.on_attention),
             settings_row_with_problem(
                 theme,
                 "Check for updates",

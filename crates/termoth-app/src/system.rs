@@ -40,3 +40,20 @@ pub fn ask_notification_permission(answer: async_channel::Sender<Permission>) {
 pub fn ask_notification_permission(answer: async_channel::Sender<Permission>) {
     let _ = answer.try_send(Permission::Allowed);
 }
+
+/// The system's Reduced Motion, where Termoth reads it.
+// shortcut: read again on window activation, so a change made while Termoth stays in front waits
+// for the next one. Observing the system's event needs unsafe, which this crate forbids.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn reduced_motion() -> Option<bool> {
+    use objc2_app_kit::NSWorkspace;
+
+    Some(NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub const fn reduced_motion() -> Option<bool> {
+    None
+}

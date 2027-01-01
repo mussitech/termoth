@@ -31,6 +31,7 @@ pub mod git_bridge;
 pub mod monitor_bridge;
 pub mod new_terminals;
 pub mod notify;
+pub mod reduced_motion;
 pub mod runtime;
 pub mod session_memory;
 pub mod state_persist;

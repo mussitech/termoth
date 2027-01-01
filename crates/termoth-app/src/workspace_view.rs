@@ -52,6 +52,7 @@ use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
 use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
+use self::reduced_motion::Motion;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
@@ -144,8 +145,8 @@ use crate::runtime::{
     TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
+    LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
+    layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use held_keys::{ArrowDown, EnterRepeatGuard};
@@ -487,14 +488,6 @@ impl FooterNotices {
     }
 }
 
-/// Puts the person's Reduced Motion choice on the theme; without one the theme stays as it is.
-fn apply_reduced_motion(choice: Option<bool>, cx: &mut App) {
-    if let Some(on) = choice {
-        let theme = cx.global::<TermothTheme>().clone();
-        cx.set_global(theme.with_reduced_motion(on));
-    }
-}
-
 /// Wall clock in milliseconds, comparable with the daemon's event times.
 pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
@@ -505,6 +498,7 @@ pub(crate) fn unix_now_ms() -> u64 {
 }
 
 mod notifications;
+mod reduced_motion;
 mod waiting;
 
 /// The confirmation on screen.
@@ -619,7 +613,7 @@ pub struct WorkspaceView {
     persisted_hydrated: bool,
     panels: PanelResize,
     forget_age: SavedForgetAge,
-    reduced_motion: SavedSwitch,
+    reduced_motion: Motion,
     notifications: Notifications,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
@@ -731,6 +725,7 @@ impl WorkspaceView {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
                 this.recheck_notification_refusal(cx);
+                this.refresh_system_motion(cx);
             } else {
                 this.end_panel_drag(window, cx);
             }
@@ -786,7 +781,7 @@ impl WorkspaceView {
             }
         };
 
-        apply_reduced_motion(persisted_ui.reduced_motion, cx);
+        let reduced_motion = Motion::new(persisted_ui.reduced_motion, cx);
 
         let (git, git_pump) = match GitBridge::start() {
             Ok((git, git_rx)) => {
@@ -974,7 +969,7 @@ impl WorkspaceView {
             ui_state_saver,
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
-            reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
+            reduced_motion,
             notifications: Notifications::new(persisted_ui.notify_when_waiting),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
@@ -1032,7 +1027,7 @@ impl WorkspaceView {
         snapshot.set_daemon_stamp(self.layout_daemon);
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
-        snapshot.reduced_motion = self.reduced_motion.choice;
+        snapshot.reduced_motion = self.reduced_motion.saved.choice;
         snapshot.notify_when_waiting = self.notifications.saved.choice;
         snapshot.terminal_font = self.terminal_font.saved.choice.clone();
         snapshot.new_terminals = self.new_terminals.saved.choice.clone();
@@ -3184,14 +3179,6 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
-        let next = !cx.global::<TermothTheme>().source.reduced_motion;
-        self.settings_animate_enter = false;
-        self.reduced_motion.choose(next, self.layout_pending());
-        apply_reduced_motion(Some(next), cx);
-        self.schedule_ui_state_save();
-    }
-
     fn copy_command(&mut self, command: &'static str, cx: &mut Context<Self>) {
         self.copy_text(command.to_owned(), command, cx);
     }
@@ -3806,7 +3793,7 @@ impl WorkspaceView {
         };
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
-        mine.reduced_motion = self.reduced_motion.choice;
+        mine.reduced_motion = self.reduced_motion.saved.choice;
         mine.notify_when_waiting = self.notifications.saved.choice;
         mine.terminal_font = self.terminal_font.saved.choice.clone();
         mine.new_terminals = self.new_terminals.saved.choice.clone();
@@ -3823,9 +3810,9 @@ impl WorkspaceView {
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
         self.persisted_ui.forget_age = self.forget_age.load(self.persisted_ui.forget_age);
-        self.persisted_ui.reduced_motion =
-            self.reduced_motion.load(self.persisted_ui.reduced_motion);
-        apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
+        self.persisted_ui.reduced_motion = self
+            .reduced_motion
+            .load(self.persisted_ui.reduced_motion, cx);
         self.persisted_ui.notify_when_waiting = self
             .notifications
             .saved
@@ -7673,7 +7660,7 @@ impl WorkspaceView {
         }
     }
 
-    fn build_settings_sheet_model(&self, theme: &TermothTheme, cx: &App) -> SettingsSheetModel {
+    fn build_settings_sheet_model(&self, cx: &App) -> SettingsSheetModel {
         let hook_events = self
             .control_plane
             .hook_events
@@ -7728,8 +7715,7 @@ impl WorkspaceView {
             details_copied: self.copied_command == Some(about::DETAILS_COPIED),
             terminal_font: self.terminal_font.model(cx),
             new_terminals: self.new_terminals.model(self.terminal_font.focus),
-            reduced_motion: theme.source.reduced_motion,
-            attention: self.notifications.model(),
+            attention: self.notifications.model(&self.reduced_motion),
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
@@ -9991,7 +9977,7 @@ impl Render for WorkspaceView {
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {
-            let settings_model = self.build_settings_sheet_model(&theme, cx);
+            let settings_model = self.build_settings_sheet_model(cx);
             let settings_actions = SettingsSheetActions {
                 on_dismiss: {
                     let view = view.clone();
@@ -10016,15 +10002,6 @@ impl Render for WorkspaceView {
                     Rc::new(move |command, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.run_attention_command(command, window, cx);
-                        });
-                    })
-                },
-                on_toggle_reduced_motion: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.toggle_reduced_motion(cx);
-                            cx.notify();
                         });
                     })
                 },
