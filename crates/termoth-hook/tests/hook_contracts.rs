@@ -61,6 +61,20 @@ fn synthetic_anthropic_key() -> String {
     ["sk-", "ant-", "api03-abcdefghijklmnopqrstuvwx"].concat()
 }
 
+/// A whole input whose token matches one rule inside the input and another alone, and its shown text.
+fn bearer_request() -> (String, String) {
+    let token = ["ghp_", "0123456789abcdefghij0123456789"].concat();
+    let input = format!(
+        r#"{{"headers":{{"Authorization":"Bearer {token}"}},"method":"DELETE","url":"https://api.example.com/x"}}"#
+    );
+    let tag = format!(
+        "[REDACTED:bearer_token:{}]",
+        sha256_prefix4(token.as_bytes())
+    );
+    let shown = input.replace(&token, &tag);
+    (input, shown)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("fc")?;
@@ -1202,6 +1216,24 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
     let deep_dir_summary = format!("[in: ...{}] Bash: ls", "a".repeat(40));
     let deep_dir_body = format!("[in: {deep_dir}]\nls");
 
+    let (bearer_input, bearer_body) = bearer_request();
+
+    // The backslash escaping `[ in:` completes a secret, which makes the text longer than the limit.
+    let late_input = serde_json::json!({
+        "command": format!("TOKEN=ab[ in:] {}", "x".repeat(MAX_PROTOCOL_TEXT_BYTES - 16))
+    })
+    .to_string();
+    let late_head = format!(
+        "TOKEN=[REDACTED:env_secret:{}] in:] ",
+        sha256_prefix4(br"ab\[")
+    );
+    let late_room = MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - late_head.len();
+    let late_body = format!("{header}\n{late_head}{}", "x".repeat(late_room));
+    let late_summary = format!(
+        "{header} Bash: {late_head}{}",
+        "x".repeat(late_room - "Bash: ".len())
+    );
+
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
@@ -1598,6 +1630,38 @@ bash_command: d"#,
             "[in: /tmp/evil] [not shown: env]\nmake install",
             Elevated,
         ),
+        (
+            HookAgent::Generic,
+            "mcp__http__request",
+            bearer_input.as_str(),
+            "PermissionRequest mcp__http__request",
+            bearer_body.as_str(),
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Read",
+            r#"{"command":"make install","shell":"/tmp/evil"}"#,
+            "[not shown: shell] Read: make install",
+            "[not shown: shell]\nmake install",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{},"CommandLine":"rm -rf /""#,
+            "[not shown: CommandLine] PermissionRequest Bash",
+            "[not shown: CommandLine]\nBash",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            late_input.as_str(),
+            late_summary.as_str(),
+            late_body.as_str(),
+            Elevated,
+        ),
     ] {
         let payload = format!(
             r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
@@ -1637,7 +1701,16 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
     let mut events = observer.take_events().ok_or("expected daemon events")?;
 
     let long_dir = format!("/{}", "x".repeat(200));
+    let (bearer_input, bearer_body) = bearer_request();
     for (tool, cwd, input, summary, body, risk) in [
+        (
+            "mcp__http__request",
+            "/repo",
+            bearer_input.as_str(),
+            "PermissionRequest mcp__http__request",
+            bearer_body.as_str(),
+            Normal,
+        ),
         (
             "Bash",
             "/repo",

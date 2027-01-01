@@ -714,6 +714,23 @@ fn redact_json_parts(redactor: &Redactor, value: &Value) -> String {
     }
 }
 
+/// Drops the rule name of each redaction marker, keeping what was hidden: its place and hash. One
+/// token can match one rule inside the whole input and another alone.
+fn without_marker_kinds(text: &str) -> String {
+    let mut pieces = text.split("[REDACTED:");
+    let mut out = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        out.push_str("[REDACTED:");
+        out.push_str(match piece.split_once(':') {
+            Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                rest
+            }
+            _ => piece,
+        });
+    }
+    out
+}
+
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
 /// command and target write path, redacts all strings, and enforces all protocol byte/timeout
 /// bounds.
@@ -757,7 +774,8 @@ pub fn prepare_hook_action(
         && let Some(input) = &extracted.fallback_input
     {
         let text = input.to_string();
-        let joins = redact_text(redactor, &text) == redact_json_parts(redactor, input);
+        let joins = without_marker_kinds(&redact_text(redactor, &text))
+            == without_marker_kinds(&redact_json_parts(redactor, input));
         extracted
             .omissions
             .rated
@@ -850,8 +868,8 @@ pub fn prepare_hook_action(
     });
     let texts = compose_texts(
         &mut omissions,
-        escape_notice_openers(&redacted_command),
-        &escape_notice_openers(&summary),
+        escape_untrusted(&redacted_command, redactor),
+        &escape_untrusted(&summary, redactor),
         redactor,
     );
     if highest_level < RiskLevel::Elevated
@@ -1060,16 +1078,25 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     if key == "prefix_rule" && call.tool.is_some() {
         return FieldEffect::Announce;
     }
-    let option = call.tool.is_some_and(|tool| {
-        tool.options.contains(&key) && !value.is_object()
-            || tool.switches.contains(&key) && number_or_flag
-    });
+    // Nothing of a read-only tool is quiet or harmless as such once the call carries a command.
+    let option = call
+        .tool
+        .filter(|tool| !(tool.read_only && has_command))
+        .is_some_and(|tool| {
+            tool.options.contains(&key) && !value.is_object()
+                || tool.switches.contains(&key) && number_or_flag
+        });
     if default_value || bound || text || option {
         return FieldEffect::Quiet;
     }
     let harmless = match call.tool {
-        Some(tool) if tool.read_only => {
-            let runs = COMMAND_KEYS.contains(&key) || ARG_KEYS.contains(&key);
+        Some(tool) if tool.read_only && !has_command => {
+            let folded = key.to_ascii_lowercase();
+            let runs = COMMAND_KEYS.contains(&key)
+                || ARG_KEYS.contains(&key)
+                || folded.contains("command")
+                || folded.contains("cmd")
+                || key == "shell";
             let escalates = matches!(
                 key,
                 "dangerouslyDisableSandbox" | "with_escalated_permissions" | "sandbox_permissions"
@@ -1163,7 +1190,10 @@ fn note_omissions(
 
     let mut folders: Vec<(&str, &Value)> = Vec::new();
     // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
-    let flat_fields = (command_from_root && has_command)
+    let no_input = INPUT_KEYS
+        .iter()
+        .all(|key| root.get(*key).is_none_or(is_blank));
+    let flat_fields = (no_input || command_from_root && has_command)
         .then_some(root)
         .into_iter()
         .flatten()
@@ -1276,6 +1306,17 @@ fn escape_notice_openers(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Escapes notice openers. The backslash can complete a secret the daemon would redact, so a
+/// changed text is redacted again here, before the cut.
+fn escape_untrusted(text: &str, redactor: &Redactor) -> String {
+    let escaped = escape_notice_openers(text);
+    if escaped == text {
+        escaped
+    } else {
+        redact_text(redactor, &escaped)
+    }
 }
 
 /// Whether any object of the payload repeats a key, of which parsing keeps only the last value.
@@ -1996,7 +2037,7 @@ fn compose_texts(
     let mut shown = 0usize;
     for (key, cmd) in &omissions.conflicting {
         let display = cmd.format_redacted_display(redactor);
-        let line = format!("{key}: {}", escape_notice_openers(display.trim()));
+        let line = format!("{key}: {}", escape_untrusted(display.trim(), redactor));
         // The second separator stops a match left open by the text above from taking the label.
         let separator = ["\n", "\n| "]
             .into_iter()
