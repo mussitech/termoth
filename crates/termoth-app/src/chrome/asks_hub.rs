@@ -13,11 +13,13 @@ use termoth_protocol::{
 };
 use termoth_ui::{TermothTheme, mono_font};
 
+use crate::chrome::exact_command::render_exact_command_block;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{ResolutionFeedbackKind, is_ask_resolvable};
+use crate::exact_view::{ExactContent, ExactSurface};
 
 /// Short lowercase hex prefix length displayed for CAS SHA-256 payload digests (`sha256: abcd1234…`).
 const SHA256_SHORT_PREFIX_HEX_CHARS: usize = 8;
@@ -134,6 +136,8 @@ pub struct AsksHubAskItem {
     pub in_flight: bool,
     pub selected: bool,
     pub expanded: bool,
+    /// The exact command of the expanded card; `None` until it is the one requested.
+    pub exact: Option<ExactContent>,
     /// Set for a question between agents.
     pub question: Option<AgentQuestion>,
 }
@@ -239,6 +243,7 @@ impl fmt::Debug for AsksHubAskItem {
             .field("in_flight", &self.in_flight)
             .field("selected", &self.selected)
             .field("expanded", &self.expanded)
+            .field("exact", &self.exact)
             .finish()
     }
 }
@@ -619,6 +624,37 @@ pub(crate) fn render_ask_summary_preview(
         } else {
             div().w_full().truncate().child(summary_detail.clone())
         })
+}
+
+/// The expanded body of a card: the exact command of an approval above the redacted payload.
+pub(crate) fn render_ask_expanded(
+    theme: &TermothTheme,
+    item: &AsksHubAskItem,
+    id_prefix: &str,
+    max_h_px: f32,
+    list: &ScrollHandle,
+) -> Div {
+    let mut body = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+    if item.resolvable {
+        let id = format!("{id_prefix}-exact-{}", ask_item_key(item));
+        body = body.child(render_exact_command_block(
+            theme,
+            item.exact.as_ref().unwrap_or(&ExactContent::Loading),
+            if id_prefix == "asks-hub" {
+                ExactSurface::AsksHub
+            } else {
+                ExactSurface::AgentView
+            },
+            id.into(),
+            list,
+        ));
+    }
+    body.child(render_cas_inspect_box(theme, item, id_prefix, max_h_px))
 }
 
 /// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
@@ -1284,8 +1320,13 @@ pub fn render_asks_hub(
             }
 
             if item.expanded {
-                card_content =
-                    card_content.child(render_cas_inspect_box(theme, item, "asks-hub", 164.0));
+                card_content = card_content.child(render_ask_expanded(
+                    theme,
+                    item,
+                    "asks-hub",
+                    164.0,
+                    scroll_handle,
+                ));
             } else if !item.summary_detail.is_empty() {
                 let lines = if item.question.is_some() { 3 } else { 1 };
                 card_content = card_content.child(render_ask_summary_preview(
@@ -1812,6 +1853,7 @@ mod tests {
                 in_flight: false,
                 selected: true,
                 expanded: false,
+                exact: None,
                 question: None,
             }],
             feedback: Some(AsksHubFeedback {
