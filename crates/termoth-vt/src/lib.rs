@@ -22,6 +22,7 @@ mod types;
 pub use capabilities::query_capabilities;
 pub use effects::callback_panic_count;
 pub use error::VtError;
+pub use find::{FindLine, find_fold};
 pub use key_encoder::{
     KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, OptionAsAlt, kitty_key_flags,
 };

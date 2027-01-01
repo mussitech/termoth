@@ -95,11 +95,74 @@ fn lower(ch: char) -> impl Iterator<Item = char> {
         .map(|ch| if ch == '\u{3c2}' { '\u{3c3}' } else { ch })
 }
 
-fn fold(text: &str, case_sensitive: bool) -> String {
+/// `text` as the search compares it.
+#[must_use]
+pub fn find_fold(text: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         text.to_owned()
     } else {
         text.chars().flat_map(lower).collect()
+    }
+}
+
+/// A line of the terminal as the search compares it, with the cell of each of its characters.
+/// Holds terminal text: `Debug` does not show it.
+pub struct FindLine<C> {
+    case_sensitive: bool,
+    text: String,
+    /// Where each character of `text` starts, and its cell.
+    cells: Vec<(usize, C)>,
+}
+
+impl<C> std::fmt::Debug for FindLine<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FindLine")
+            .field("len", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Copy> FindLine<C> {
+    #[must_use]
+    pub const fn new(case_sensitive: bool) -> Self {
+        Self {
+            case_sensitive,
+            text: String::new(),
+            cells: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, ch: char, cell: C) {
+        let mut push = |ch: char| {
+            self.cells.push((self.text.len(), cell));
+            self.text.push(ch);
+        };
+        if self.case_sensitive {
+            push(ch);
+        } else {
+            lower(ch).for_each(push);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cells.clear();
+    }
+
+    /// The first and last cell of each match of `needle`, which [`find_fold`] made.
+    pub fn matches<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = (C, C)> + 'a {
+        let cell_at = |byte: usize| {
+            let after = self.cells.partition_point(|cell| cell.0 <= byte);
+            after
+                .checked_sub(1)
+                .and_then(|index| self.cells.get(index))
+                .map(|cell| cell.1)
+        };
+        self.text
+            .match_indices(needle)
+            .filter_map(move |(start, found)| {
+                Some((cell_at(start)?, cell_at(start + found.len() - 1)?))
+            })
     }
 }
 
@@ -111,7 +174,7 @@ impl GhosttyPane {
             self.search = None;
             return false;
         }
-        let needle = fold(query, case_sensitive);
+        let needle = find_fold(query, case_sensitive);
         match &mut self.search {
             Some(search) if search.needle == needle && search.case_sensitive == case_sensitive => {
                 search.extra_slices = 0;
@@ -378,44 +441,23 @@ impl Search {
     /// The matches in `rows`, which start and end where a line does.
     fn scan(&self, pane: &GhosttyPane, view: &View, rows: Range<u32>) -> Result<Vec<Hit>, VtError> {
         let mut hits = Vec::new();
-        let mut line = String::new();
-        // Where each character of `line` starts, and its cell.
-        let mut cells: Vec<(usize, u64, u16, u16)> = Vec::new();
+        let mut line = FindLine::new(self.case_sensitive);
         let mut codepoints = Vec::new();
         for row in rows.clone() {
             let number = self.base + u64::from(row);
             pane.read_row(row, view.cols, &mut codepoints, |col, span, ch| {
-                let mut push = |ch: char| {
-                    cells.push((line.len(), number, col, col + span));
-                    line.push(ch);
-                };
-                if self.case_sensitive {
-                    push(ch);
-                } else {
-                    lower(ch).for_each(push);
-                }
+                line.push(ch, (number, col, col + span));
             })?;
             if row + 1 < rows.end && pane.row_wraps(row)? {
                 continue;
             }
-            let cell_at = |byte: usize| {
-                let after = cells.partition_point(|cell| cell.0 <= byte);
-                after.checked_sub(1).and_then(|index| cells.get(index))
-            };
-            for (start, found) in line.match_indices(&self.needle) {
-                if let (Some(first), Some(last)) =
-                    (cell_at(start), cell_at(start + found.len() - 1))
-                {
-                    hits.push(Hit {
-                        row: first.1,
-                        col: first.2,
-                        end_row: last.1,
-                        end_col: last.3,
-                    });
-                }
-            }
+            hits.extend(line.matches(&self.needle).map(|(first, last)| Hit {
+                row: first.0,
+                col: first.1,
+                end_row: last.0,
+                end_col: last.2,
+            }));
             line.clear();
-            cells.clear();
         }
         Ok(hits)
     }
@@ -435,7 +477,7 @@ impl Search {
                 }
             })?;
         }
-        Ok(fold(&text, self.case_sensitive).contains(&self.needle))
+        Ok(find_fold(&text, self.case_sensitive).contains(&self.needle))
     }
 
     fn select(&mut self, pane: &mut GhosttyPane, step: FindStep) -> Result<FindOutcome, VtError> {

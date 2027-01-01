@@ -1,4 +1,5 @@
 use termoth_protocol::FindMatch;
+use termoth_vt::{FindLine, find_fold};
 
 use crate::cells::walk_cells;
 use crate::scroll::first_row;
@@ -414,14 +415,6 @@ impl std::fmt::Debug for ViewportSearch {
     }
 }
 
-fn fold(text: &str, case_sensitive: bool) -> String {
-    if case_sensitive {
-        text.to_owned()
-    } else {
-        text.chars().flat_map(char::to_lowercase).collect()
-    }
-}
-
 /// The characters of a row as the daemon's search reads them: every column up to `cols`, without
 /// the blank left at the end of a row by a wide character that wrapped to `next`.
 fn search_cells(row: &ViewportRow, next: Option<&ViewportRow>, cols: u16) -> Vec<(u16, u16, char)> {
@@ -569,8 +562,8 @@ impl ViewportSearch {
                 col_end,
             });
         }
-        let text = fold(&text, self.case_sensitive);
-        let needle = fold(&self.query, self.case_sensitive);
+        let text = find_fold(&text, self.case_sensitive);
+        let needle = find_fold(&self.query, self.case_sensitive);
         let whole = hit.row >= top && hit.end_row < top.saturating_add(u32::from(viewport.rows()));
         let same = if whole {
             text.contains(&needle)
@@ -653,7 +646,7 @@ impl ViewportSearch {
     pub fn recompute(&mut self, viewport: &TerminalViewport) {
         self.matches.clear();
         self.starts.clear();
-        let needle = fold(&self.query, self.case_sensitive);
+        let needle = find_fold(&self.query, self.case_sensitive);
         if needle.is_empty() {
             self.active_index = None;
             return;
@@ -661,9 +654,7 @@ impl ViewportSearch {
 
         let cols = viewport.cols();
         let rows = viewport.grid_rows();
-        let mut line = String::new();
-        // Where each character of `line` starts, and its cell.
-        let mut cells: Vec<(usize, u16, u16, u16)> = Vec::new();
+        let mut line = FindLine::new(self.case_sensitive);
         for (row_idx, row) in rows.iter().enumerate() {
             if self.starts.len() >= MAX_SEARCH_MATCHES {
                 break;
@@ -673,22 +664,13 @@ impl ViewportSearch {
             };
             let next = rows.get(row_idx + 1);
             for (col_start, col_end, ch) in search_cells(row, next, cols) {
-                let mut push = |ch: char| {
-                    cells.push((line.len(), row_u16, col_start, col_end));
-                    line.push(ch);
-                };
-                if self.case_sensitive {
-                    push(ch);
-                } else {
-                    ch.to_lowercase().for_each(push);
-                }
+                line.push(ch, (row_u16, col_start, col_end));
             }
             if row.soft_wrapped && next.is_some() {
                 continue;
             }
-            self.collect_line_matches(&line, &cells, cols, &needle);
+            self.collect_line_matches(&line, cols, &needle);
             line.clear();
-            cells.clear();
         }
 
         if self.starts.is_empty() {
@@ -701,26 +683,11 @@ impl ViewportSearch {
         }
     }
 
-    fn collect_line_matches(
-        &mut self,
-        line: &str,
-        cells: &[(usize, u16, u16, u16)],
-        cols: u16,
-        needle: &str,
-    ) {
-        let cell_at = |byte: usize| {
-            let after = cells.partition_point(|cell| cell.0 <= byte);
-            after.checked_sub(1).and_then(|index| cells.get(index))
-        };
-        for (start, found) in line.match_indices(needle) {
+    fn collect_line_matches(&mut self, line: &FindLine<(u16, u16, u16)>, cols: u16, needle: &str) {
+        for ((row, col, _), (end_row, _, end_col)) in line.matches(needle) {
             if self.starts.len() >= MAX_SEARCH_MATCHES {
                 break;
             }
-            let (Some(&(_, row, col, _)), Some(&(_, end_row, _, end_col))) =
-                (cell_at(start), cell_at(start + found.len() - 1))
-            else {
-                continue;
-            };
             self.starts.push(self.matches.len());
             self.matches.extend((row..=end_row).map(|at| SearchMatch {
                 row: at,
