@@ -18,8 +18,9 @@ use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, HookDetailKind, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopForgetRequest, MthopPeerLocation,
-    MthopPeerStatus, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    MthopPeerStatus, MthopResumeOutcome, MthopResumeRequest, PaneId, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -40,7 +41,7 @@ use crate::chrome::agent_view::{
     MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerCursorView, PeerLink, ReportScroll,
     append_composer_input, append_composer_paste, clickable_peer_keys, effective_peer_filter,
     filter_inline_approvals, group_peers, offline_group_shown, render_agent_view,
-    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    resume_refusal_text, sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
     AgentQuestion, AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
@@ -186,9 +187,10 @@ impl EnterRepeatGuard {
     }
 }
 
-/// The "That pane has closed" notice.
-#[derive(Debug, Default)]
-struct PeerClosedNotice {
+/// A notice in the peer list header: why a click on a peer did not go through.
+#[derive(Debug)]
+struct PeerNotice {
+    text: SharedString,
     /// Takes the notice down; set once the new list is in. Dropping it cancels.
     expiry: Option<Task<()>>,
 }
@@ -454,7 +456,9 @@ pub struct WorkspaceView {
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
     /// Set while the view says that the pane of the last opened peer had closed.
-    peer_closed_notice: Option<PeerClosedNotice>,
+    peer_notice: Option<PeerNotice>,
+    /// The session a pane is being opened for; no other is asked for meanwhile.
+    peer_resume: Option<u64>,
     enter_repeat_guard: EnterRepeatGuard,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
@@ -761,7 +765,8 @@ impl WorkspaceView {
             peer_report_scroll: ReportScroll::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
-            peer_closed_notice: None,
+            peer_notice: None,
+            peer_resume: None,
             enter_repeat_guard: EnterRepeatGuard::default(),
             agent_composer_draft: String::new(),
             agent_composer_target: None,
@@ -941,7 +946,7 @@ impl WorkspaceView {
     fn reset_peer_list_state(&mut self) {
         self.agent_peer_filter_focused = false;
         self.agent_peer_cursor = None;
-        self.peer_closed_notice = None;
+        self.peer_notice = None;
     }
 
     fn leave_agent_view_surface(&mut self) {
@@ -2882,13 +2887,65 @@ impl WorkspaceView {
             if trigger == JumpTrigger::Enter {
                 self.enter_repeat_guard.arm(Instant::now());
             }
-            self.peer_closed_notice = Some(PeerClosedNotice::default());
+            self.peer_notice = Some(PeerNotice {
+                text: "That pane has closed".into(),
+                expiry: None,
+            });
             self.daemon.list_mthop_peers();
         }
     }
 
-    fn expire_peer_closed_notice(&mut self, cx: &mut Context<Self>) {
-        let Some(notice) = self.peer_closed_notice.as_mut() else {
+    /// Asks for a new tab that resumes a closed session, as the row showed it.
+    fn resume_peer(
+        &mut self,
+        session: MthopResumeRequest,
+        trigger: JumpTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        if trigger == JumpTrigger::Enter {
+            // The new tab takes the focus: a held `Enter` must not reach its terminal.
+            self.enter_repeat_guard.arm(Instant::now());
+        }
+        if self.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
+            return;
+        }
+        self.peer_notice = None;
+        let size = self.default_terminal_size(cx);
+        if self.daemon.resume_mthop_session(session, size) {
+            self.peer_resume = Some(session.key);
+        }
+    }
+
+    fn finish_peer_resume(
+        &mut self,
+        outcome: Result<MthopResumeOutcome, String>,
+        initial_size: TerminalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let why: SharedString = match outcome {
+            Ok(MthopResumeOutcome::Started(pane_id)) => {
+                let purpose = match self.workspace.active_project_id() {
+                    Some(project_id) => SpawnPurpose::NewTab { project_id },
+                    None => SpawnPurpose::Initial,
+                };
+                self.on_pane_spawned(pane_id, purpose, initial_size, None, window, cx);
+                self.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
+                return;
+            }
+            Ok(MthopResumeOutcome::Refused(why)) => resume_refusal_text(why).into(),
+            Ok(MthopResumeOutcome::Failed(reason)) | Err(reason) => self.sanitize(&reason).into(),
+        };
+        self.peer_notice = Some(PeerNotice {
+            text: why,
+            expiry: None,
+        });
+        // The notice stays until a few seconds after the new list is in.
+        self.daemon.list_mthop_peers();
+    }
+
+    fn expire_peer_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = self.peer_notice.as_mut() else {
             return;
         };
         if notice.expiry.is_some() {
@@ -2899,7 +2956,7 @@ impl WorkspaceView {
                 .timer(PEER_CLOSED_NOTICE_LINGER)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.peer_closed_notice = None;
+                view.peer_notice = None;
                 cx.notify();
             });
         }));
@@ -2937,14 +2994,26 @@ impl WorkspaceView {
                 let selected = peers.iter().find(|peer| {
                     Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
                 });
-                let Some(PeerLink::InPane { pane_id, .. }) = selected.map(|peer| &peer.link) else {
+                let Some(selected) = selected else {
                     return false;
                 };
                 // A row scrolled out of view is shown first; the next press goes to it.
                 if !held && self.agent_peer_cursor_view.is_out_of_view() {
                     self.agent_peer_cursor_view.reveal();
                 } else if !held {
-                    self.open_peer_pane(*pane_id, JumpTrigger::Enter, window, cx);
+                    match selected.link {
+                        PeerLink::InPane { pane_id, .. } => {
+                            self.open_peer_pane(pane_id, JumpTrigger::Enter, window, cx);
+                        }
+                        PeerLink::Resumable => {
+                            let session = MthopResumeRequest {
+                                key: selected.key,
+                                last_used_at_ms: selected.last_used_at_ms,
+                            };
+                            self.resume_peer(session, JumpTrigger::Enter, cx);
+                        }
+                        _ => {}
+                    }
                 }
                 true
             }
@@ -3829,7 +3898,17 @@ impl WorkspaceView {
                 self.control_plane.apply_mthop_peers(peers);
                 self.control_plane.mthop_places = places;
                 self.control_plane.mthop_can_forget = can_forget;
-                self.expire_peer_closed_notice(cx);
+                self.expire_peer_notice(cx);
+            }
+            DaemonUiEvent::MthopResumeFinished {
+                outcome,
+                initial_size,
+                connection_generation,
+            } => {
+                self.peer_resume = None;
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.finish_peer_resume(outcome, initial_size, window, cx);
+                }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
                 if let Some(plan) = self.peer_forget.running.take() {
@@ -6169,10 +6248,17 @@ impl WorkspaceView {
                     }
                     Some(MthopPeerLocation::InPane(_)) => PeerLink::NotHere,
                     Some(MthopPeerLocation::Outside) => PeerLink::Outside,
-                    Some(MthopPeerLocation::Closed) => PeerLink::Closed,
+                    Some(MthopPeerLocation::Closed) => match place.and_then(|place| place.resume) {
+                        None => PeerLink::Closed,
+                        Some(session) => session
+                            .blocked
+                            .map_or(PeerLink::Resumable, PeerLink::Unresumable),
+                    },
                 };
-                let forgettable = link == PeerLink::Closed
-                    && name.as_ref() == peer.name
+                let forgettable = matches!(
+                    link,
+                    PeerLink::Closed | PeerLink::Resumable | PeerLink::Unresumable(_)
+                ) && name.as_ref() == peer.name
                     && is_forgettable_name(&peer.name);
                 AgentPeerItem {
                     forgettable,
@@ -6538,7 +6624,8 @@ impl WorkspaceView {
             peer_filter_focused: self.agent_peer_filter_focused,
             offline_expanded: self.agent_offline_peers_expanded,
             peer_cursor: self.agent_peer_cursor,
-            peer_pane_closed: self.peer_closed_notice.is_some(),
+            peer_notice: self.peer_notice.as_ref().map(|notice| notice.text.clone()),
+            resuming: self.peer_resume,
             can_forget: self.control_plane.mthop_can_forget,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
@@ -7313,6 +7400,15 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.open_peer_pane(pane_id, JumpTrigger::Pointer, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_resume_peer: {
+                let view = view.clone();
+                Rc::new(move |session, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.resume_peer(session, JumpTrigger::Pointer, cx);
                         cx.notify();
                     });
                 })
