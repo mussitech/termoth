@@ -1,6 +1,7 @@
 mod local_files;
 mod resume;
 mod update_flow;
+mod workspace_close;
 
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -24,8 +25,9 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, HookDetailKind, KeyModifiers, MAX_HOOK_EVENTS,
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput,
     MousePosition, MthopForgetRequest, MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -523,6 +525,15 @@ fn unix_now_ms() -> u64 {
 
 mod waiting;
 
+/// The confirmation on screen.
+#[derive(Debug, Clone, Copy)]
+enum Confirmation {
+    AppRestart,
+    CloseWorkspace,
+    DaemonRestart,
+    ForgetPeers,
+}
+
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
 /// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
 /// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
@@ -573,6 +584,10 @@ pub struct WorkspaceView {
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
+    workspace_close: Option<workspace_close::CloseDialog>,
+    workspace_close_check: Option<workspace_close::CloseCheck>,
+    /// The daemon's process id and each terminal's shell, as last listed.
+    pane_pids: (Option<u32>, Vec<PanePidInfo>),
     /// Set while the peer list header says why a click did not go through.
     peer_notice: Option<PeerNotice>,
     /// No other resume is asked for while one is pending.
@@ -923,6 +938,9 @@ impl WorkspaceView {
             peer_list_area: PeerListArea::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
+            workspace_close: None,
+            workspace_close_check: None,
+            pane_pids: (None, Vec::new()),
             peer_notice: None,
             peer_resume: None,
             resumed_behind: None,
@@ -1252,6 +1270,7 @@ impl WorkspaceView {
             || self.daemon_restart_dialog.is_some()
             || self.peer_forget.dialog.is_some()
             || self.update.dialog_open()
+            || self.workspace_close.is_some()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1281,6 +1300,8 @@ impl WorkspaceView {
         self.palette.close();
         self.daemon_restart_dialog = None;
         self.peer_forget.dialog = None;
+        self.workspace_close = None;
+        self.workspace_close_check = None;
         self.update.close_dialog();
         self.monitor_modal_open = false;
         self.inline_rename = None;
@@ -1606,6 +1627,7 @@ impl WorkspaceView {
     }
 
     fn prune_stale_overlays(&mut self) {
+        self.prune_workspace_close();
         if let Some(rename) = self.inline_rename.as_ref() {
             let valid = match (rename.target, rename.surface) {
                 (RenameTarget::Workspace(pid), RenameSurface::Sidebar) => {
@@ -3126,7 +3148,12 @@ impl WorkspaceView {
         // A confirmation never carries over to another connection.
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
-        if self.daemon_restart_dialog.take().is_some() || forget.is_some() || app_restart.is_some()
+        let close = self.workspace_close.take();
+        self.workspace_close_check = None;
+        if self.daemon_restart_dialog.take().is_some()
+            || forget.is_some()
+            || app_restart.is_some()
+            || close.is_some()
         {
             self.sync_focus(window, cx);
         }
@@ -3425,15 +3452,28 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let restart = self.daemon_restart_dialog.is_some();
-        let forget = self.peer_forget.dialog.as_ref().filter(|_| !restart);
-        let age = forget.and_then(|dialog| dialog.age);
-        let can_confirm = forget.is_none_or(|dialog| dialog.plan().is_some());
-        let focus = match (&self.daemon_restart_dialog, forget) {
-            (Some(dialog), _) if dialog.restart_focused => DialogFocus::Confirm,
-            (Some(_), _) => DialogFocus::Cancel,
-            (None, Some(dialog)) => dialog.focus,
-            (None, None) => return false,
+        let button = |confirm| {
+            if confirm {
+                DialogFocus::Confirm
+            } else {
+                DialogFocus::Cancel
+            }
+        };
+        let mut age = None;
+        let mut can_confirm = true;
+        let (open, focus) = if let Some(dialog) = self.update.dialog.as_ref() {
+            (Confirmation::AppRestart, button(dialog.restart_focused))
+        } else if let Some(dialog) = self.workspace_close.as_ref() {
+            let focus = button(dialog.confirm_focused);
+            (Confirmation::CloseWorkspace, focus)
+        } else if let Some(dialog) = self.daemon_restart_dialog.as_ref() {
+            (Confirmation::DaemonRestart, button(dialog.restart_focused))
+        } else if let Some(dialog) = self.peer_forget.dialog.as_ref() {
+            age = dialog.age;
+            can_confirm = dialog.plan().is_some();
+            (Confirmation::ForgetPeers, dialog.focus)
+        } else {
+            return false;
         };
         let confirm = match key {
             "escape" => false,
@@ -3476,18 +3516,28 @@ impl WorkspaceView {
             }
             _ => return true,
         };
-        match (restart, confirm) {
-            (true, true) => self.confirm_daemon_restart(window, cx),
-            (true, false) => self.cancel_daemon_restart(window, cx),
-            (false, true) => self.confirm_forget_peers(window, cx),
-            (false, false) => self.cancel_forget_peers(window, cx),
+        match (open, confirm) {
+            (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
+            (Confirmation::AppRestart, false) => self.cancel_app_restart(window, cx),
+            (Confirmation::CloseWorkspace, true) => self.confirm_workspace_close(window, cx),
+            (Confirmation::CloseWorkspace, false) => self.cancel_workspace_close(window, cx),
+            (Confirmation::DaemonRestart, true) => self.confirm_daemon_restart(window, cx),
+            (Confirmation::DaemonRestart, false) => self.cancel_daemon_restart(window, cx),
+            (Confirmation::ForgetPeers, true) => self.confirm_forget_peers(window, cx),
+            (Confirmation::ForgetPeers, false) => self.cancel_forget_peers(window, cx),
         }
         true
     }
 
+    /// Only one confirmation is open at a time.
     fn focus_confirmation(&mut self, focus: DialogFocus) {
-        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
-            dialog.restart_focused = focus == DialogFocus::Confirm;
+        let confirm = focus == DialogFocus::Confirm;
+        if let Some(dialog) = self.update.dialog.as_mut() {
+            dialog.restart_focused = confirm;
+        } else if let Some(dialog) = self.workspace_close.as_mut() {
+            dialog.confirm_focused = confirm;
+        } else if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
+            dialog.restart_focused = confirm;
         } else if let Some(dialog) = self.peer_forget.dialog.as_mut() {
             dialog.focus = focus;
         }
@@ -3718,6 +3768,7 @@ impl WorkspaceView {
         if let Some(monitor) = self.monitor.as_ref() {
             monitor.clear_targets();
         }
+        self.pane_pids = (None, Vec::new());
     }
 
     fn handle_canvas_event(
@@ -3791,6 +3842,7 @@ impl WorkspaceView {
                     || self.daemon_restart_dialog.is_some()
                     || self.peer_forget.dialog.is_some()
                     || self.update.dialog_open()
+                    || self.workspace_close.is_some()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -4095,6 +4147,7 @@ impl WorkspaceView {
                 if let Some(monitor) = self.monitor.as_ref() {
                     monitor.update_pane_pids(daemon_pid, &panes);
                 }
+                self.pane_pids = (Some(daemon_pid), panes);
             }
             DaemonUiEvent::PaneSpawned {
                 pane_id,
@@ -5426,9 +5479,21 @@ impl WorkspaceView {
             .iter()
             .any(|p| p.id == project_id && !p.tabs.is_empty())
             || self.resume.has_shells(project_id);
-        if has_panes && self.refuse_while_disconnected(cx) {
-            return;
+        if !has_panes {
+            self.close_workspace(project_id, window, cx);
+        } else if !self.refuse_while_disconnected(cx) {
+            self.workspace_close = None;
+            self.check_workspace_close(project_id, window, cx);
         }
+    }
+
+    /// Ends everything in the workspace; whoever calls has asked where asking was due.
+    fn close_workspace(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_or_commit_rename_before_close(Some(project_id), None, None, window, cx);
         if self.hovered_sidebar_project == Some(project_id) {
             self.hovered_sidebar_project = None;
@@ -6077,9 +6142,7 @@ impl WorkspaceView {
             return;
         }
 
-        if self.handle_app_restart_key(key, event.is_held, window, cx)
-            || self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx)
-        {
+        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7390,7 +7453,8 @@ impl WorkspaceView {
             peer_list_area: self.peer_list_area.clone(),
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
-                || self.update.dialog_open(),
+                || self.update.dialog_open()
+                || self.workspace_close.is_some(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
@@ -7558,6 +7622,7 @@ impl WorkspaceView {
                     hovered: self.hovered_sidebar_project == Some(project.id),
                     git,
                     tabs,
+                    closing: self.is_checking_workspace(project.id),
                 }
             })
             .collect()
@@ -7621,7 +7686,8 @@ impl WorkspaceView {
             resumed_behind: self.resumed_behind.is_some(),
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
-                || self.update.dialog_open(),
+                || self.update.dialog_open()
+                || self.workspace_close.is_some(),
             error_notice: self.notices.text().map(SharedString::from),
         }
     }
@@ -9908,6 +9974,7 @@ impl Render for WorkspaceView {
         }
 
         root = root.children(self.render_app_restart(&theme, view.clone()));
+        root = root.children(self.render_workspace_close(&theme, view.clone()));
 
         // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
