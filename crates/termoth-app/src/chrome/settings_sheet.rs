@@ -320,7 +320,12 @@ pub fn render_settings_sheet(
         .flex()
         .flex_col()
         .child(body)
-        .child(scroll_fade(&model.scroll, theme.colors.grafite));
+        .child(scroll_fade(
+            &model.scroll,
+            theme.colors.grafite,
+            // Inside the card's border.
+            theme.geometry.radius_overlay - px(1.0),
+        ));
 
     let modal_card = div()
         .id("termoth-settings-sheet-card")
@@ -439,6 +444,16 @@ pub(crate) fn settings_row(
     title: impl Into<SharedString>,
     note: Option<(SharedString, Hsla)>,
 ) -> Div {
+    settings_row_with_problem(theme, title, note, None)
+}
+
+/// A `problem` is drawn over the note, which keeps its room so that nothing below moves.
+fn settings_row_with_problem(
+    theme: &TermothTheme,
+    title: impl Into<SharedString>,
+    note: Option<(SharedString, Hsla)>,
+    problem: Option<SharedString>,
+) -> Div {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, _, _) = ui_body_font(theme);
     let mut text = div()
@@ -456,14 +471,24 @@ pub(crate) fn settings_row(
                 .child(title.into()),
         );
     if let Some((note, color)) = note {
-        text = text.child(
-            div()
-                .font(body_font)
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(color)
-                .child(note),
-        );
+        let line = div()
+            .font(body_font)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(color)
+            .child(note);
+        text = text.child(match problem {
+            None => line,
+            Some(problem) => line.relative().text_color(color.alpha(0.0)).child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .text_color(theme.colors.erro)
+                    .child(problem),
+            ),
+        });
     }
     div()
         .w_full()
@@ -670,20 +695,16 @@ fn render_general_tab(
                 )),
             )
             .child(motion_toggle),
-            settings_row(
+            settings_row_with_problem(
                 theme,
                 "Check for updates",
-                Some(model.update_problem.map_or_else(
-                    || {
-                        (
-                            "Asks GitHub for the latest release after launch and every 6 \
-                             hours. Nothing is downloaded."
-                                .into(),
-                            theme.colors.apagado,
-                        )
-                    },
-                    |problem| (problem.into(), theme.colors.erro),
+                Some((
+                    "Asks GitHub for the latest release after launch and every 6 hours. \
+                     Nothing is downloaded."
+                        .into(),
+                    theme.colors.apagado,
                 )),
+                model.update_problem.map(SharedString::from),
             )
             .child(updates_toggle),
             settings_row(

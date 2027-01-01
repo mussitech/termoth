@@ -11,7 +11,8 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font};
 
 use crate::chrome::daemon_restart::ConfirmationText;
-use crate::chrome::{UiAction, text_tooltip, ui_label_font};
+use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
+use crate::chrome::{UiAction, text_tooltip_below, ui_label_font};
 use crate::updates::Notice;
 
 const ICON_ONLY_WIDTH_PX: f32 = 26.0;
@@ -92,7 +93,11 @@ pub fn render_update_pill(
         .cursor_pointer()
         .occlude()
         .hover(move |s| s.bg(hover_bg))
-        .tooltip(text_tooltip(theme, vec![hint]))
+        .tooltip(text_tooltip_below(
+            theme,
+            vec![hint],
+            px(COMMAND_HEADER_HEIGHT_PX),
+        ))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss(window, cx);

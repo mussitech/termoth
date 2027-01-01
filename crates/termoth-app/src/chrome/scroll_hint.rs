@@ -1,7 +1,7 @@
 //! Says that a scrolling area has more to read than it shows.
 
 use gpui::{
-    AnyElement, Bounds, Hsla, IntoElement, Pixels, ScrollHandle, Styled, canvas, fill,
+    AnyElement, Bounds, Corners, Hsla, IntoElement, Pixels, ScrollHandle, Styled, canvas, fill,
     linear_color_stop, linear_gradient, point, px, size,
 };
 
@@ -50,8 +50,9 @@ pub fn watch_scroll_hint(scroll: &ScrollHandle, shown: Option<ScrollHint>) -> An
 /// Fades the cut edges of the scrolling area it covers into `surface`, taking no room of its own.
 ///
 /// Put it after the area, in a `relative` parent of the same size: it reads the scroll position
-/// while painting, so it is right from the first frame.
-pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla) -> AnyElement {
+/// while painting, so it is right from the first frame. `bottom_radius` is that of the corners the
+/// area ends in.
+pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla, bottom_radius: Pixels) -> AnyElement {
     const DEPTH_PX: f32 = 28.0;
     let scroll = scroll.clone();
     canvas(
@@ -64,20 +65,30 @@ pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla) -> AnyElement {
             let strip = size(bounds.size.width, depth);
             let clear = surface.alpha(0.0);
             // 180 degrees runs from the top down.
-            let mut paint = |top: Pixels, from: Hsla, to: Hsla| {
+            let mut paint = |top: Pixels, from: Hsla, to: Hsla, radii: Corners<Pixels>| {
                 let area = Bounds::new(point(bounds.origin.x, top), strip);
                 let shade = linear_gradient(
                     180.0,
                     linear_color_stop(from, 0.0),
                     linear_color_stop(to, 1.0),
                 );
-                window.paint_quad(fill(area, shade));
+                window.paint_quad(fill(area, shade).corner_radii(radii));
             };
             if scrolled > slack {
-                paint(bounds.origin.y, surface, clear);
+                paint(bounds.origin.y, surface, clear, Corners::default());
             }
             if max - scrolled > slack {
-                paint(bounds.origin.y + bounds.size.height - depth, clear, surface);
+                let radii = Corners {
+                    bottom_left: bottom_radius,
+                    bottom_right: bottom_radius,
+                    ..Corners::default()
+                };
+                paint(
+                    bounds.origin.y + bounds.size.height - depth,
+                    clear,
+                    surface,
+                    radii,
+                );
             }
         },
     )

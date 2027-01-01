@@ -593,8 +593,9 @@ pub fn look_at_bundle(bundle: &Path) -> Option<BundleLook> {
     })
 }
 
-/// Opens `bundle` again once this process has ended. The paths are arguments, never part of the
-/// script, and nothing of the app's environment reaches it.
+/// Opens `bundle` again once this process has ended, giving up if it has not after about 30 s. The
+/// paths are arguments, never part of the script, and of the app's environment only where the home,
+/// state and runtime folders are reaches it.
 ///
 /// # Errors
 ///
@@ -603,7 +604,12 @@ pub fn start_relauncher(bundle: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        const SCRIPT: &str = "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done\n\
+        const SCRIPT: &str = "n=0\n\
+                              while /bin/kill -0 \"$1\" 2>/dev/null; do\n\
+                              [ \"$n\" -lt 300 ] || exit 1\n\
+                              n=$((n + 1))\n\
+                              /bin/sleep 0.1\n\
+                              done\n\
                               exec /usr/bin/open -n \"$2\"";
         let mut command = Command::new("/bin/sh");
         command
@@ -618,8 +624,10 @@ pub fn start_relauncher(bundle: &Path) -> std::io::Result<()> {
             .stderr(Stdio::null())
             // Signals to the app's group must not end it.
             .process_group(0);
-        if let Some(home) = std::env::var_os("HOME") {
-            command.env("HOME", home);
+        for name in ["HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
         }
         // It outlives the app, so nothing waits for it.
         command.spawn().map(drop)
