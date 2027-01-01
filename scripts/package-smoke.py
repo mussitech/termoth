@@ -79,10 +79,21 @@ def without_paths(text: str, work: Path) -> str:
     return text
 
 
+def workspace_version() -> str:
+    """Return the version from the workspace manifest."""
+    manifest = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
+    try:
+        version = manifest["workspace"]["package"]["version"]
+    except (KeyError, TypeError):
+        version = None
+    if not isinstance(version, str) or not version:
+        raise SmokeError("Cargo.toml has no version text in [workspace.package]")
+    return version
+
+
 def verified_archive() -> Path:
     """Return the one built archive, after matching it against SHA256SUMS."""
-    manifest = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
-    version = manifest["workspace"]["package"]["version"]
+    version = workspace_version()
     # The folder is termoth-<version>-<os>-<arch>; older versions may sit next to it.
     folder = re.compile(rf"termoth-{re.escape(version)}-[^-]+-[^-]+")
     found = (target_dir() / "package").glob("termoth-*/SHA256SUMS")
