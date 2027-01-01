@@ -6,14 +6,14 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Empty, InteractiveElement, IntoElement, MouseButton,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, px,
+    AnyElement, AppContext as _, InteractiveElement, IntoElement, MouseButton, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, px,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::SplitAxis;
 
-use crate::chrome::split_view::divider_handle;
+use crate::chrome::split_view::{EmptyDragGhost, divider_handle};
 use crate::chrome::{UiCallback, UiCallback2};
 
 /// Width of the Agent View roster column until it is resized.
@@ -89,13 +89,16 @@ impl PanelWidths {
     /// what is shown and leaves the chosen width as it is.
     #[must_use]
     pub fn shown(self, panel: Panel, default: f32, container: f32) -> f32 {
-        let chosen = match panel {
-            Panel::Sidebar => self.sidebar_width,
-            Panel::AgentRoster => self.agent_roster_width,
-        };
-        chosen
+        self.get(panel)
             .map_or(default, f32::from)
             .min(panel.widest(container))
+    }
+
+    fn get(self, panel: Panel) -> Option<u16> {
+        match panel {
+            Panel::Sidebar => self.sidebar_width,
+            Panel::AgentRoster => self.agent_roster_width,
+        }
     }
 
     fn set(&mut self, panel: Panel, width: Option<u16>) {
@@ -132,6 +135,12 @@ pub struct PanelResize {
     pub widths: PanelWidths,
     dragged: Option<Panel>,
     widths_before_drag: PanelWidths,
+    /// Whether the drag has changed a width, even if it has since come back.
+    moved: bool,
+    keep_over_load: bool,
+    /// Window position of the dragged panel's left edge, shifted by where the border was
+    /// pressed. It outlives the frame of the press.
+    pub grab: Rc<Cell<Pixels>>,
 }
 
 impl PanelResize {
@@ -157,17 +166,23 @@ impl PanelResize {
         if started {
             self.dragged = Some(panel);
             self.widths_before_drag = self.widths;
+            self.moved = false;
         }
         let width = pointer
             .clamp(f32::from(panel.min_width()), panel.widest(container))
             .round();
-        // A grab that does not move the border keeps a width the window is limiting.
-        if (width - self.widths.shown(panel, default, container)).abs() < 0.5 {
-            return started;
-        }
-        // Within `min_width..=max_width`, so the conversion is exact.
-        self.widths.set(panel, Some(width as u16));
-        true
+        // Where the drag began keeps a width the window is limiting.
+        let before = self.widths_before_drag;
+        let chosen = if (width - before.shown(panel, default, container)).abs() < 0.5 {
+            before.get(panel)
+        } else {
+            // Within `min_width..=max_width`, so the conversion is exact.
+            Some(width as u16)
+        };
+        let changed = chosen != self.widths.get(panel);
+        self.widths.set(panel, chosen);
+        self.moved |= changed;
+        started || changed
     }
 
     /// Back to the default width. Returns whether a chosen width was dropped.
@@ -177,9 +192,23 @@ impl PanelResize {
         before != self.widths
     }
 
-    /// Ends a drag. Returns whether it changed a width that now needs saving.
+    /// Ends a drag. Returns whether it changed a width, which then needs saving: a save made
+    /// during the drag may have written another one.
     pub fn finish(&mut self) -> bool {
-        self.dragged.take().is_some() && self.widths != self.widths_before_drag
+        self.dragged.take().is_some() && self.moved
+    }
+
+    /// Makes the next [`Self::load`] keep the widths, for a choice that could not be saved yet.
+    pub fn keep_over_load(&mut self) {
+        self.keep_over_load = true;
+    }
+
+    /// Takes the widths of a loaded layout, unless a newer choice is waiting or being made.
+    pub fn load(&mut self, stored: PanelWidths) -> PanelWidths {
+        if !std::mem::take(&mut self.keep_over_load) && self.dragged.is_none() {
+            self.widths = stored;
+        }
+        self.widths
     }
 }
 
@@ -189,6 +218,8 @@ pub struct PanelActions {
     /// Receives the width the pointer asks for, before any limit.
     pub on_drag: UiCallback2<Panel, f32>,
     pub on_reset: UiCallback<Panel>,
+    /// [`PanelResize::grab`].
+    pub grab: Rc<Cell<Pixels>>,
 }
 
 impl fmt::Debug for PanelActions {
@@ -197,18 +228,9 @@ impl fmt::Debug for PanelActions {
     }
 }
 
-/// Drag payload of a border. `grab` is where inside the hit area the pointer took it.
+/// Drag payload of a border.
 struct PanelDrag {
     panel: Panel,
-    grab: Cell<Pixels>,
-}
-
-struct EmptyDragGhost;
-
-impl Render for EmptyDragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
 }
 
 /// The draggable right border of one panel, as laid out in this frame.
@@ -230,10 +252,8 @@ impl PanelBorder {
             Panel::AgentRoster => "panel-border-agent-roster",
         });
         let on_reset = Rc::clone(&self.actions.on_reset);
-        let drag = PanelDrag {
-            panel,
-            grab: Cell::new(px(0.0)),
-        };
+        let width = px(self.width);
+        let grab = Rc::clone(&self.actions.grab);
 
         divider_handle(theme, id, SplitAxis::Horizontal, self.dragged)
             .top(px(0.0))
@@ -241,7 +261,8 @@ impl PanelBorder {
             .left(px(self.width - BORDER_WIDTH * 0.5))
             // Nothing behind the border may select text, start a drag or take focus.
             .block_mouse_except_scroll()
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                grab.set(event.position.x - width);
                 window.prevent_default();
                 cx.stop_propagation();
             })
@@ -251,27 +272,27 @@ impl PanelBorder {
                     on_reset(panel, window, cx);
                 }
             })
-            .on_drag(drag, |drag, grab, _, cx| {
-                drag.grab.set(grab.x);
+            .on_drag(PanelDrag { panel }, |_, _, _, cx| {
                 cx.new(|_| EmptyDragGhost)
             })
             .into_any_element()
     }
 
-    /// Follows the drag from the element whose left edge is the panel's left edge.
+    /// Follows the drag from an element that is rendered for as long as the panel is.
     #[must_use]
-    pub fn track<E: InteractiveElement>(&self, element: E, theme: &TermothTheme) -> E {
+    pub fn track<E: InteractiveElement>(&self, element: E) -> E {
         let panel = self.panel;
         let on_drag = Rc::clone(&self.actions.on_drag);
-        // Puts the border line back under the point of the hit area that was grabbed.
-        let line_offset = f32::from(theme.geometry.split_divider_hitbox) * 0.5 + BORDER_WIDTH * 0.5;
+        let grab = Rc::clone(&self.actions.grab);
         element.on_drag_move::<PanelDrag>(move |event, window, cx| {
-            let drag = event.drag(cx);
-            if drag.panel != panel {
-                return;
+            let dragged = event.drag(cx).panel;
+            // The button-up can be lost, for one by switching windows mid-drag.
+            if event.event.pressed_button != Some(MouseButton::Left) {
+                cx.stop_active_drag(window);
+            } else if dragged == panel {
+                let width = event.event.position.x - grab.get();
+                on_drag(panel, f32::from(width), window, cx);
             }
-            let pointer = event.event.position.x - event.bounds.origin.x - drag.grab.get();
-            on_drag(panel, f32::from(pointer) + line_offset, window, cx);
         })
     }
 }
@@ -279,6 +300,7 @@ impl PanelBorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_persist::PersistedUiState;
 
     #[test]
     fn narrow_window_limits_the_shown_width_and_keeps_the_chosen_one() {
@@ -297,14 +319,29 @@ mod tests {
     }
 
     #[test]
+    fn a_width_chosen_before_the_layout_loads_survives_it_once() {
+        let mut resize = PanelResize::default();
+        resize.drag_to(Panel::Sidebar, 320.0, 244.0, 1600.0);
+        assert!(resize.finish());
+        resize.keep_over_load();
+        let stored = PanelWidths::default();
+        assert_eq!(resize.load(stored).sidebar_width, Some(320));
+        assert_eq!(resize.load(stored), stored);
+    }
+
+    #[test]
     fn missing_or_bad_saved_widths_fall_back_to_the_default() -> Result<(), serde_json::Error> {
-        let old: PanelWidths = serde_json::from_str("{}")?;
-        assert_eq!(old, PanelWidths::default());
+        let old: PersistedUiState = serde_json::from_str("{}")?;
+        assert_eq!(old.panels, PanelWidths::default());
 
         for bad in ["-300", "70000", "1e30", "300.5", "\"NaN\"", "null", "[]"] {
-            let raw = format!("{{\"sidebar_width\":{bad},\"agent_roster_width\":{bad}}}");
-            let widths: PanelWidths = serde_json::from_str(&raw)?;
-            assert_eq!(widths, PanelWidths::default(), "{bad}");
+            let raw = format!(
+                "{{\"sidebar_width\":{bad},\"agent_roster_width\":{bad},\
+                 \"workspaces\":[{{\"name\":\"kept\",\"root_path\":\"/kept\"}}]}}"
+            );
+            let state: PersistedUiState = serde_json::from_str(&raw)?;
+            assert_eq!(state.panels, PanelWidths::default(), "{bad}");
+            assert_eq!(state.workspaces.len(), 1, "{bad}");
         }
         Ok(())
     }

@@ -64,7 +64,7 @@ struct SplitDragPayload {
 
 /// Invisible drag ghost view so divider resizing updates the live split layout directly without
 /// floating a visual copy under the pointer.
-struct EmptyDragGhost;
+pub(crate) struct EmptyDragGhost;
 
 impl Render for EmptyDragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {

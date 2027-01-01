@@ -2343,7 +2343,7 @@ pub fn render_agent_view(
             .child(roster_col)
             .child(stream_col)
             .child(roster_border.handle(theme));
-        roster_border.track(columns, theme)
+        roster_border.track(columns)
     } else {
         let (sessions_section, peers_section) =
             render_roster_sections(theme, model, content_w, actions);

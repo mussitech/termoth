@@ -485,6 +485,8 @@ impl WorkspaceView {
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_focus(window, cx);
+            } else {
+                this.end_panel_drag(window, cx);
             }
             cx.notify();
         });
@@ -722,12 +724,16 @@ impl WorkspaceView {
         Some(snapshot)
     }
 
+    /// An empty layout still waiting for its panes must not replace the saved one.
+    fn layout_pending(&self) -> bool {
+        !self.persisted_hydrated && self.workspace.projects().is_empty()
+    }
+
     fn schedule_ui_state_save(&self) {
         let Some(saver) = self.ui_state_saver.as_ref() else {
             return;
         };
-        // An empty layout still waiting for its panes must not replace the saved one.
-        if !self.persisted_hydrated && self.workspace.projects().is_empty() {
+        if self.layout_pending() {
             return;
         }
         if let Some(snapshot) = self.layout_snapshot() {
@@ -1685,6 +1691,23 @@ impl WorkspaceView {
         }
     }
 
+    fn save_panel_widths(&mut self) {
+        if self.layout_pending() {
+            self.panels.keep_over_load();
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Ends a border drag that no button-up is going to end.
+    fn end_panel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panels.dragged().is_some() {
+            cx.stop_active_drag(window);
+            if self.panels.finish() {
+                self.save_panel_widths();
+            }
+        }
+    }
+
     /// Logical pixels a panel shares with what is on its right, and its default width.
     fn panel_room(&self, panel: Panel, window: &Window, cx: &App) -> (f32, f32) {
         let sidebar_default = f32::from(cx.global::<TermothTheme>().geometry.sidebar_width);
@@ -1756,6 +1779,8 @@ impl WorkspaceView {
         if self.inline_rename.is_some() {
             self.commit_inline_rename(window, cx);
         }
+        // The panels move under the pointer.
+        self.end_panel_drag(window, cx);
         self.set_sidebar_open(!self.sidebar_open);
         self.sync_focus(window, cx);
     }
@@ -2485,7 +2510,7 @@ impl WorkspaceView {
         );
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
-        self.panels.widths = self.persisted_ui.panels;
+        self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -6458,7 +6483,7 @@ impl Render for WorkspaceView {
         }
 
         if !cx.has_active_drag() && self.panels.finish() {
-            self.schedule_ui_state_save();
+            self.save_panel_widths();
         }
 
         let mut theme = cx.global::<TermothTheme>().clone();
@@ -6485,12 +6510,13 @@ impl Render for WorkspaceView {
                 Rc::new(move |panel, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.panels.reset(panel) {
-                            this.schedule_ui_state_save();
+                            this.save_panel_widths();
                             cx.notify();
                         }
                     });
                 })
             },
+            grab: Rc::clone(&self.panels.grab),
         };
 
         let dragging_workspace = match self.live_drag.as_ref().map(|d| d.kind) {
@@ -7436,7 +7462,7 @@ impl Render for WorkspaceView {
         if self.sidebar_open {
             middle_row = middle_row.child(sidebar_border.handle(&theme));
         }
-        let middle_row = sidebar_border.track(middle_row, &theme);
+        let middle_row = sidebar_border.track(middle_row);
 
         let mut root = div()
             .id("termoth-workspace-root")
