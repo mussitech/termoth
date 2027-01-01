@@ -129,11 +129,16 @@ impl WorkspaceView {
         if !self.can_dismiss() || !self.control_plane.asks_hub.open {
             return;
         }
+        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
         let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
-            self.question_target(ask, ask_id.is_none_or(|id| id == ask.ask_id))
+            let quoted = match ask_id {
+                Some(id) => id == ask.ask_id,
+                // No offered age takes a younger one, so its text is never shown.
+                None => ForgetAge::Day.takes(ask.created_at_ms, now),
+            };
+            self.question_target(ask, quoted)
         });
         let presses = PressGuard::new(Instant::now());
-        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
         let dialog = match ask_id {
             Some(ask_id) => DismissDialog::one(targets, ask_id, now, opened_in, presses),
             None => DismissDialog::old(targets, now, opened_in, presses),

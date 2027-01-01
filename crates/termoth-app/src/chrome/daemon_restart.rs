@@ -165,13 +165,27 @@ pub struct ListedName {
     pub name: SharedString,
     /// The app's word and a second name, each apart so that neither name can pass for it.
     pub asked: Option<(SharedString, SharedString)>,
-    /// Text from outside the app, on its own line.
-    pub quote: Option<SharedString>,
-    /// Text from outside the app, cut to the room its row has free.
-    pub start: Option<SharedString>,
-    /// All of `quote` or `start`, for its tooltip.
-    pub whole: Option<SharedString>,
+    /// Text from outside the app, on its own line under the names.
+    pub quote: Option<ListedQuote>,
     pub note: Option<SharedString>,
+}
+
+/// Text from outside the app that a listed name is told apart by.
+pub struct ListedQuote {
+    /// Of what is quoted, so that a tooltip never stays over other text.
+    pub key: SharedString,
+    /// What is shown, already marked as a quotation.
+    pub text: SharedString,
+    /// All of it, for its tooltip.
+    pub whole: SharedString,
+}
+
+impl fmt::Debug for ListedQuote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedQuote")
+            .field("whole_len", &self.whole.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ListedName {
@@ -345,17 +359,7 @@ pub fn render_confirmation(
                         .line_height(body_lh)
                         .text_color(theme.colors.texto)
                         .child(text.body)
-                        .children(text.names.into_iter().enumerate().map(|(index, listed)| {
-                            let with_whole = |element: gpui::Div, part: &str| {
-                                let element =
-                                    element.id(SharedString::from(format!("{id}-{part}-{index}")));
-                                match listed.whole.clone() {
-                                    Some(whole) => {
-                                        element.tooltip(text_tooltip(theme, vec![whole]))
-                                    }
-                                    None => element,
-                                }
-                            };
+                        .children(text.names.into_iter().map(|listed| {
                             let mut names = div()
                                 .min_w(px(0.0))
                                 .flex()
@@ -375,14 +379,6 @@ pub fn render_confirmation(
                                 .justify_between()
                                 .gap(theme.geometry.spacing_sm)
                                 .child(names)
-                                .children(listed.start.map(|start| {
-                                    with_whole(div(), "start")
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_color(theme.colors.apagado)
-                                        .child(start)
-                                }))
                                 .children(listed.note.map(|note| {
                                     div()
                                         .flex_shrink_0()
@@ -395,10 +391,12 @@ pub fn render_confirmation(
                                 .gap(theme.geometry.spacing_xs)
                                 .child(row)
                                 .children(listed.quote.map(|quote| {
-                                    with_whole(div(), "quote")
+                                    div()
+                                        .id(SharedString::from(format!("{id}-quote-{}", quote.key)))
                                         .w_full()
                                         .text_color(theme.colors.apagado)
-                                        .child(div().w_full().line_clamp(2).child(quote))
+                                        .tooltip(text_tooltip(theme, vec![quote.whole]))
+                                        .child(div().w_full().line_clamp(2).child(quote.text))
                                 }))
                         }))
                         .children(text.after),

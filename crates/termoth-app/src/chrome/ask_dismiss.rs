@@ -11,7 +11,7 @@ use termoth_protocol::{
 };
 
 use crate::chrome::asks_hub::format_age;
-use crate::chrome::daemon_restart::{ConfirmationText, ListedName, PressGuard};
+use crate::chrome::daemon_restart::{ConfirmationText, ListedName, ListedQuote, PressGuard};
 use crate::chrome::peer_actions::{DialogFocus, ForgetAge};
 use crate::control_plane_state::ResolutionFeedbackKind;
 use crate::runtime::{DismissRun, DismissStop};
@@ -223,9 +223,7 @@ impl DismissDialog {
                 format!("Dismiss {total}"),
             )
         };
-        // One question is told from another of the same two by what it says: on its own line
-        // when it is the only one, else in what its row has free.
-        let one = self.age.is_none();
+        // One question is told from another of the same two by what it says.
         let names = picked
             .into_iter()
             .map(|target| ListedName {
@@ -238,9 +236,11 @@ impl DismissDialog {
                 }),
                 name: target.name.into(),
                 asked: target.asked.map(|asked| ("asks".into(), asked.into())),
-                quote: (one && !target.excerpt.is_empty()).then(|| target.excerpt.clone().into()),
-                start: (!one && !target.excerpt.is_empty()).then(|| target.excerpt.into()),
-                whole: (!target.whole.is_empty()).then(|| target.whole.into()),
+                quote: (!target.excerpt.is_empty()).then(|| ListedQuote {
+                    key: target.request.ask_id.into(),
+                    text: format!("“{}”", target.excerpt).into(),
+                    whole: target.whole.into(),
+                }),
             })
             .collect();
         ConfirmationText {

@@ -227,8 +227,6 @@ impl ForgetPlan {
             .map(|target| ListedName {
                 asked: None,
                 quote: None,
-                start: None,
-                whole: None,
                 name: target.name.clone().into(),
                 note: (target.request.pending_messages > 0)
                     .then(|| format!("{} undelivered", target.request.pending_messages).into()),
