@@ -94,7 +94,8 @@ impl KittyGraphicsBridge {
         }
     }
 
-    /// Looks up and decodes a single stored image by ID as RGBA8 pixels.
+    /// Looks up and decodes a single stored image by ID as RGBA8 pixels. `None` where there is no
+    /// such image or it is one no frame can carry.
     pub(crate) unsafe fn fetch_image(
         &self,
         terminal: GhosttyTerminal,
@@ -236,6 +237,12 @@ impl KittyGraphicsBridge {
                     self.known_image_generations
                         .insert(image_id, img.generation);
                     images.push(img);
+                } else {
+                    // Left out, and so not known as sent: its placements go with it.
+                    // shortcut: one left out by the delta budget comes back with the next change
+                    // of the images, not before.
+                    placements.retain(|p: &KittyPlacement| p.image_id != image_id);
+                    self.known_image_generations.remove(&image_id);
                 }
             }
         }
@@ -248,11 +255,11 @@ impl KittyGraphicsBridge {
         self.last_placements_generation = placements_gen;
         self.dirty_from_animation = false;
 
-        let changed = !force_full || !placements.is_empty() || !images.is_empty();
+        // A forced render says what is placed now, also when that is nothing.
         Ok(KittyDelta {
             storage_generation: storage_gen,
             placements_generation: placements_gen,
-            changed,
+            changed: true,
             images,
             placements,
         })
@@ -355,15 +362,10 @@ unsafe fn read_image_data_bounded(
         check_result(px_res, "kitty_image_get(PIXELS)")?;
     }
 
-    if width == 0 || height == 0 {
-        return Err(VtError::InvalidValue {
-            context: "kitty_image_zero_dim",
-        });
-    }
-    if width > MAX_KITTY_IMAGE_DIM || height > MAX_KITTY_IMAGE_DIM {
-        return Err(VtError::LimitExceeded {
-            context: "kitty_image_dim",
-        });
+    // What one image from the program can be wrong about leaves it out: an error here would hold
+    // back the whole frame for as long as the image is in view.
+    if width == 0 || height == 0 || width > MAX_KITTY_IMAGE_DIM || height > MAX_KITTY_IMAGE_DIM {
+        return Ok(None);
     }
 
     let source_format = match format_raw {
@@ -371,36 +373,21 @@ unsafe fn read_image_data_bounded(
         GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => KittyImageFormat::Rgba,
         GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => KittyImageFormat::GrayAlpha,
         GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => KittyImageFormat::Gray,
-        _ => {
-            return Err(VtError::InvalidValue {
-                context: "kitty_image_get(FORMAT)",
-            });
-        }
+        _ => return Ok(None),
     };
 
-    let width_usize = usize::try_from(width).map_err(|_| VtError::LimitExceeded {
-        context: "kitty_image_width",
-    })?;
-    let height_usize = usize::try_from(height).map_err(|_| VtError::LimitExceeded {
-        context: "kitty_image_height",
-    })?;
-    let pixel_count = width_usize
+    let (Ok(width_usize), Ok(height_usize)) = (usize::try_from(width), usize::try_from(height))
+    else {
+        return Ok(None);
+    };
+    let Some((pixel_count, expected_rgba_len)) = width_usize
         .checked_mul(height_usize)
-        .ok_or(VtError::LimitExceeded {
-            context: "kitty_image_pixel_count",
-        })?;
-    let expected_rgba_len = pixel_count.checked_mul(4).ok_or(VtError::LimitExceeded {
-        context: "kitty_image_rgba_len",
-    })?;
-    if expected_rgba_len > MAX_KITTY_IMAGE_BYTES {
-        return Err(VtError::LimitExceeded {
-            context: "kitty_image_max_bytes",
-        });
-    }
-    if expected_rgba_len > max_rgba_bytes {
-        return Err(VtError::LimitExceeded {
-            context: "kitty_delta_max_bytes",
-        });
+        .and_then(|count| Some((count, count.checked_mul(4)?)))
+    else {
+        return Ok(None);
+    };
+    if expected_rgba_len > MAX_KITTY_IMAGE_BYTES.min(max_rgba_bytes) {
+        return Ok(None);
     }
 
     let src_bpp: usize = match source_format {
@@ -409,15 +396,10 @@ unsafe fn read_image_data_bounded(
         KittyImageFormat::GrayAlpha => 2,
         KittyImageFormat::Gray => 1,
     };
-    let expected_src_len = pixel_count
-        .checked_mul(src_bpp)
-        .ok_or(VtError::LimitExceeded {
-            context: "kitty_image_src_len",
-        })?;
+    // No larger than `expected_rgba_len`, which was checked.
+    let expected_src_len = pixel_count.saturating_mul(src_bpp);
     if pixels.ptr.is_null() || pixels.len != expected_src_len {
-        return Err(VtError::InvalidValue {
-            context: "kitty_image_pixels_len",
-        });
+        return Ok(None);
     }
 
     // SAFETY: `pixels.ptr` is non-null and borrows `expected_src_len` decoded bytes
