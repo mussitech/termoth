@@ -130,6 +130,7 @@ use crate::state_persist::{
     LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
     default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
+use crate::tab_recall::{add_split_tab, split_of};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -856,7 +857,11 @@ impl WorkspaceView {
                 let keep_alive = this.update(cx, |view, _| {
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
-                        if view.resume.poll_is_due() {
+                        let unsaved = view
+                            .ui_state_saver
+                            .as_ref()
+                            .is_some_and(UiStateSaver::has_unsaved);
+                        if view.resume.poll_is_due(unsaved) {
                             view.daemon.list_mthop_peers();
                         }
                     }
@@ -3848,8 +3853,8 @@ impl WorkspaceView {
                 }
                 // No workspace at all: `sync_existing_panes` asked for the first terminal.
                 let mut auto_spawn = none_live && self.workspace.projects().is_empty();
-                // Tabs that held a session come back, and then no other terminal is needed.
-                self.spawn_next_recall(cx);
+                // Saved tabs come back, and then no other terminal is needed.
+                self.resume_recall(cx);
                 auto_spawn |= self.resume.is_spawning();
                 if (changed || none_live)
                     && let Some(project) = self.workspace.active_project()
@@ -3974,6 +3979,13 @@ impl WorkspaceView {
                     return;
                 }
                 self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
+            }
+            DaemonUiEvent::RecallFailed {
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.recall_failed(cx);
+                }
             }
             DaemonUiEvent::PaneAttached {
                 attached,
@@ -4572,7 +4584,7 @@ impl WorkspaceView {
                 }
 
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
-                self.resume.queue_recall(project_id, ws.recall);
+                self.queue_recall(project_id, ws.recall);
                 for (persisted_tab, live_panes) in matched_tabs {
                     self.resume.adopt_tab(&persisted_tab, &live_panes);
                     let Some(&first_pane) = live_panes.first() else {
@@ -4581,16 +4593,15 @@ impl WorkspaceView {
                     let tab_id = self.alloc_tab_id();
                     let initial_title =
                         self.initial_title_for_summary(summary_by_id.get(&first_pane), &root_path);
-                    let _ = self
-                        .workspace
-                        .add_tab(project_id, tab_id, initial_title, first_pane);
-
-                    let mut prev_pane = first_pane;
-                    for &extra_pane in live_panes.iter().skip(1) {
-                        let _ =
-                            self.workspace
-                                .split_pane(prev_pane, SplitAxis::Horizontal, extra_pane);
-                        prev_pane = extra_pane;
+                    let live = live_panes.iter().map(|&pane| (pane.0, pane)).collect();
+                    if let Some(root) = split_of(&persisted_tab, &live) {
+                        let _ = add_split_tab(
+                            &mut self.workspace,
+                            project_id,
+                            tab_id,
+                            initial_title,
+                            &root,
+                        );
                     }
 
                     if let Some(custom) = persisted_tab.custom_title {
@@ -4769,6 +4780,10 @@ impl WorkspaceView {
         if self.inline_rename.is_some() {
             self.commit_inline_rename(window, cx);
         }
+        if matches!(purpose, SpawnPurpose::Recall { .. }) {
+            self.place_recalled(pane_id, initial_size, initial_cwd, window, cx);
+            return;
+        }
         let prev_pane = self.workspace.active_pane();
         let cols = initial_size.cols.max(1);
         let rows = initial_size.rows.max(1);
@@ -4883,7 +4898,7 @@ impl WorkspaceView {
                     .workspace
                     .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
             }
-            SpawnPurpose::Recall => self.place_recalled(pane_id, cx),
+            SpawnPurpose::Recall { .. } => {}
             SpawnPurpose::Restart { replacing_pane } => {
                 self.cleanup_closed_pane_control_plane(replacing_pane);
                 if self

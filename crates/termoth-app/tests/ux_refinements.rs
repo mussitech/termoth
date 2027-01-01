@@ -157,7 +157,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
                 pinned: false,
                 pane_ids: vec![7],
                 pane_titles: direct_pane_titles,
-                sessions: Default::default(),
+                ..Default::default()
             }],
         }],
     };

@@ -22,6 +22,7 @@ use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
 use crate::session_memory::{RememberedSession, lenient_sessions};
+use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -138,7 +139,42 @@ pub struct PersistedTab {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub sessions: BTreeMap<u64, RememberedSession>,
+    /// The tab its workspace was showing.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub selected: bool,
+    /// Place among its workspace's tabs, while it waits in `recall`.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub position: Option<usize>,
+    /// Split tree; empty for a single terminal.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub layout: Vec<SplitStep>,
+    /// Local folder each terminal was in.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pane_dirs: BTreeMap<u64, String>,
 }
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// Most nodes a tab's split tree can have.
+const MAX_SPLIT_STEPS: usize = MAX_PERSISTED_PANES_PER_TAB * 2;
 
 /// Persisted customization for a single sidebar workspace section.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,8 +189,8 @@ pub struct PersistedWorkspace {
     pub active: bool,
     #[serde(default)]
     pub tabs: Vec<PersistedTab>,
-    /// Tabs of a daemon that is gone which hold sessions, until their terminals are opened
-    /// again. Their pane ids only tie a terminal to its record.
+    /// Tabs of a daemon that is gone, until their terminals are opened again. Their pane ids
+    /// only tie a terminal to what was saved about it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recall: Vec<PersistedTab>,
 }
@@ -306,6 +342,10 @@ impl PersistedUiState {
                             pane_ids,
                             pane_titles,
                             sessions: BTreeMap::new(),
+                            selected: project.active_tab == tab.id,
+                            position: None,
+                            layout: encode_split(&tab.root),
+                            pane_dirs: BTreeMap::new(),
                         }
                     })
                     .collect();
@@ -353,21 +393,14 @@ impl PersistedUiState {
         self.daemon_stamped = true;
     }
 
-    /// Drops every saved tab, and with it every pane id. Workspaces stay. A tab holding agent
-    /// sessions is set aside in `recall`, with each of them offered.
+    /// Drops every saved tab, and with it every pane id. Workspaces stay, and their tabs are
+    /// set aside in `recall` to be opened again.
     pub fn forget_tabs(&mut self) {
         for workspace in &mut self.workspaces {
-            let closed = std::mem::take(&mut workspace.tabs);
-            for mut tab in closed {
-                if tab.sessions.is_empty() {
-                    continue;
-                }
-                for session in tab.sessions.values_mut() {
-                    session.offered = true;
-                }
-                workspace.recall.push(tab);
-            }
-            workspace.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            workspace.recall = tabs_to_recall(
+                std::mem::take(&mut workspace.tabs),
+                std::mem::take(&mut workspace.recall),
+            );
         }
     }
 
@@ -402,6 +435,14 @@ impl PersistedUiState {
                     redact_and_cap(redactor, &session.name, MAX_WORKSPACE_NAME_CHARS)
                         == session.name
                 });
+                tab.layout.truncate(MAX_SPLIT_STEPS);
+                // A folder the redactor would change no longer names anything: it is left out.
+                tab.pane_dirs.retain(|_, dir| {
+                    redact_and_cap(redactor, dir, MAX_PERSISTED_PATH_CHARS) == *dir
+                });
+                while tab.pane_dirs.len() > MAX_PERSISTED_PANES_PER_TAB {
+                    tab.pane_dirs.pop_last();
+                }
             }
         }
         self
@@ -437,6 +478,8 @@ impl PersistedUiState {
                     }
                 }
                 tab.pane_titles = clean_titles;
+                tab.pane_dirs.clear();
+                tab.layout.truncate(MAX_SPLIT_STEPS);
             }
         }
         self
@@ -872,6 +915,13 @@ pub struct LatestLayout {
     pub superseded: bool,
 }
 
+/// Held by the one window opening the recalled tabs.
+#[derive(Debug)]
+pub struct RecallClaim {
+    /// Never read: dropping it releases the lock.
+    _lock: Option<fs::File>,
+}
+
 /// Non-blocking, debounced background writer for `workspace-ui.json`.
 ///
 /// UI callbacks call [`Self::schedule`] in O(1) without touching the filesystem; a dedicated
@@ -948,6 +998,24 @@ impl UiStateSaver {
         let state = current.as_deref().map(parse_ui_state).transpose()?;
         *file = current;
         Ok(LatestLayout { state, superseded })
+    }
+
+    /// Takes the right to open the recalled tabs of this layout file, held until the returned
+    /// value is dropped, so two windows never open them twice. `None` while another holds it.
+    #[must_use]
+    pub fn claim_recall(&self) -> Option<RecallClaim> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // A lock that cannot be taken at all must not cost the tabs.
+        let Ok(file) = options.open(self.path.with_file_name("recall.lock")) else {
+            return Some(RecallClaim { _lock: None });
+        };
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => None,
+            Ok(()) | Err(fs::TryLockError::Error(_)) => Some(RecallClaim { _lock: Some(file) }),
+        }
     }
 
     /// Whether a scheduled layout is not on disk yet.

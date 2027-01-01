@@ -260,12 +260,19 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 
 ## 17. Resume after a restart
 
-A terminal that was running an mthop session offers to bring it back once its daemon is gone. It is a state of the pane header of §2, with the same height, padding, glyph size and type, never a floating layer. A lone pane shows the header only while it has something to offer, without the split controls.
+When the daemon is gone (Termoth opened again, the daemon crashed or was restarted), the tabs come back by themselves: same workspaces, order, titles, pins, folders, split directions and ratios, the selected tab and workspace, each terminal with a fresh shell. No dialog.
+
+- The selected tab opens first, then the other selected ones, then the rest, one shell at a time. A tab appears once all its terminals have started. A tab whose shell does not start stays saved and is tried again on the next connection; the others go on.
+- A folder that is gone or not on this machine is replaced by the workspace's folder. An ssh terminal comes back as a local shell and never reconnects.
+- One window opens the saved tabs, never two.
+- Disk: titles, pins, order, selection, the split tree and each terminal's local folder (left out when redaction would change it), and per terminal with a session its name, tool and whether it waits to be offered. No commands, environment or screen text.
+
+A terminal that was running an mthop session also offers to bring it back. It is a state of the pane header of §2, with the same height, padding, glyph size and type, never a floating layer. A lone pane shows the header only while it has something to offer, without the split controls.
 
 - Content: tool glyph, "`name` was running here", `Resume`, and `×` to stop offering. With two or more to bring back, the first also has `Resume all`, which starts them one after another.
-- Nothing starts without a click. The same actions are in the command palette.
+- No session starts without a click. The same actions are in the command palette.
 - `Resume` puts the session in the place of the empty shell. A shell that was used stays, and the session opens in a new tab.
 - While resuming the button reads `Resuming…` and does nothing. A refusal is written after the name and the button stays. A session that cannot be resumed, or that mthop no longer knows, is said in one line with no `Resume`.
-- The offer leaves once the session is open anywhere or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
-- Disk: per terminal, the session name, its tool and whether it waits to be offered. Nothing else.
+- The offer leaves once the session is open somewhere else or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
+- Which session a terminal runs is read from the daemon every `10s`. The daemon reads the bus file and process ancestry; no program is started.
 - Closing a session on purpose is told from a shutdown by time: it is forgotten only after a connected daemon has shown the terminal alive without it for 15 seconds.

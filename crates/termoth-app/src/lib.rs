@@ -30,5 +30,6 @@ pub mod monitor_bridge;
 pub mod runtime;
 pub mod session_memory;
 pub mod state_persist;
+pub mod tab_recall;
 pub mod updates;
 pub mod workspace_view;
