@@ -3,7 +3,7 @@
 mod pack;
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -24,8 +24,8 @@ use termoth_protocol::{
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
-/// How long `ctl spawn` waits on the filesystem to compare two directories.
-const CWD_COMPARE_WAIT: Duration = Duration::from_secs(2);
+/// How long `ctl spawn` waits on the filesystem to check `--cwd`.
+const CWD_CHECK_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -267,7 +267,7 @@ enum CliError {
     Daemon(#[from] DaemonError),
     #[error(transparent)]
     Pack(#[from] pack::PackError),
-    #[error("cannot resolve --cwd against the current directory: {0}")]
+    #[error("cannot use --cwd: {0}")]
     Cwd(io::Error),
 }
 
@@ -619,10 +619,10 @@ async fn run_ctl(args: CtlArgs) -> Result<(), CliError> {
             rows,
             title,
         } => {
-            let asked = cwd.map(|p| p.to_string_lossy().into_owned());
-            let sent = asked.as_deref().map(absolute_dir).transpose()?;
+            let cwd = cwd.map(cwd_to_send).transpose()?;
+            let warning = cwd.as_deref().and_then(cwd_warning);
             let request = SpawnPaneRequest {
-                cwd: sent.clone(),
+                cwd,
                 shell,
                 args: Vec::new(),
                 env: Vec::new(),
@@ -647,8 +647,9 @@ async fn run_ctl(args: CtlArgs) -> Result<(), CliError> {
             } else {
                 println!("{pane_id}");
             }
-            if let (Some(asked), Some(sent)) = (asked, sent) {
-                warn_on_other_cwd(&client, pane_id, &asked, &sent).await;
+            if let Some(warning) = warning {
+                // A closed stderr must not change the exit code.
+                let _ = writeln!(io::stderr(), "termoth: warning: {warning}");
             }
         }
         CtlAction::Send {
@@ -762,74 +763,61 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
     Ok(buf)
 }
 
+/// `--cwd` as the daemon is to receive it. A `file://` URI goes as it is; a path is made
+/// absolute against this process's current directory, which the daemon does not share.
+fn cwd_to_send(dir: PathBuf) -> Result<String, CliError> {
+    let is_uri = dir.to_str().is_some_and(|dir| {
+        let head = dir.trim_start().get(..7);
+        head.is_some_and(|head| head.eq_ignore_ascii_case("file://"))
+    });
+    let dir = if is_uri {
+        dir
+    } else {
+        std::path::absolute(dir).map_err(CliError::Cwd)?
+    };
+    let refuse = |why: &str| CliError::Cwd(io::Error::other(why.to_owned()));
+    let sent = dir
+        .into_os_string()
+        .into_string()
+        .map_err(|_| refuse("the path is not valid UTF-8"))?;
+    // The daemon trims the path, which can name another directory.
+    if !is_uri && normalize_local_cwd(&sent).is_some_and(|used| used != sent) {
+        return Err(refuse(
+            "the daemon drops the whitespace at the end of this path",
+        ));
+    }
+    Ok(sent)
+}
+
+/// What to tell the caller when the pane is not going to open in `sent`, judged as the
+/// daemon judges it: by [`normalize_local_cwd`] and then by whether it is a directory.
+fn cwd_warning(sent: &str) -> Option<String> {
+    let is_dir = match normalize_local_cwd(sent) {
+        None => Some(false),
+        Some(dir) => {
+            // On its own thread, so that a stalled mount does not hold the command.
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()));
+            });
+            rx.recv_timeout(CWD_CHECK_WAIT).ok()
+        }
+    };
+    let outcome = match is_dir {
+        Some(true) => return None,
+        Some(false) => "is not a usable directory; the pane opens in the default directory",
+        None => "could not be checked; the pane may open in the default directory",
+    };
+    let shown = Redactor::new().map_or_else(
+        |_| "(not shown)".to_owned(),
+        |redactor| redactor.redact_and_sanitize(sent, true, usize::MAX),
+    );
+    Some(format!("--cwd {shown} {outcome}"))
+}
+
 /// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
 /// default-ignorable invisibles and collapses line breaks/tabs to spaces so untrusted text
 /// cannot inject escape sequences or forge columns in human CLI output or stderr.
-/// A directory as the daemon takes it: a relative one is made absolute against this
-/// process's current directory, which the daemon does not share.
-fn absolute_dir(dir: &str) -> Result<String, CliError> {
-    // The daemon also takes `file://` URIs, which are not relative paths.
-    if Path::new(dir).is_absolute() || normalize_local_cwd(dir).is_some() {
-        return Ok(dir.to_owned());
-    }
-    std::path::absolute(dir)
-        .map_err(CliError::Cwd)?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| CliError::Cwd(io::Error::other("the result is not valid UTF-8")))
-}
-
-/// Warns on stderr when the new pane is not in the directory asked for. The pane
-/// exists by now, so nothing here fails the command.
-async fn warn_on_other_cwd(client: &DaemonClient, pane_id: PaneId, asked: &str, sent: &str) {
-    let reported = client
-        .list_panes()
-        .await
-        .ok()
-        .and_then(|panes| panes.into_iter().find(|pane| pane.pane_id == pane_id))
-        .and_then(|pane| pane.cwd);
-    let warning = match Redactor::new() {
-        Ok(redactor) => {
-            let shown = |path: &str| redactor.redact_and_sanitize(path, true, usize::MAX);
-            match reported {
-                Some(actual) if is_same_dir(&redactor, sent, &actual) => return,
-                Some(actual) => format!(
-                    "{pane_id} is in {}, not in the requested {}",
-                    shown(&actual),
-                    shown(asked)
-                ),
-                None => format!(
-                    "cannot tell which directory {pane_id} is in; requested {}",
-                    shown(asked)
-                ),
-            }
-        }
-        Err(_) => format!("cannot check which directory {pane_id} is in"),
-    };
-    // A closed stderr must not change the exit code.
-    let _ = writeln!(io::stderr(), "termoth: warning: {warning}");
-}
-
-/// Whether the directory the daemon reports is the requested one, however each is spelled.
-fn is_same_dir(redactor: &Redactor, requested: &str, reported: &str) -> bool {
-    let wanted = normalize_local_cwd(requested).unwrap_or_else(|| requested.to_owned());
-    // The daemon reports its directory redacted.
-    if redactor.redact(&wanted) == reported {
-        return true;
-    }
-    // A stalled mount must not keep the command from ending.
-    let (tx, rx) = mpsc::channel();
-    let reported = reported.to_owned();
-    let _ = std::thread::Builder::new().spawn(move || {
-        let same = matches!(
-            (std::fs::canonicalize(wanted), std::fs::canonicalize(reported)),
-            (Ok(wanted), Ok(reported)) if wanted == reported
-        );
-        let _ = tx.send(same);
-    });
-    rx.recv_timeout(CWD_COMPARE_WAIT).unwrap_or(false)
-}
-
 fn sanitize_terminal_text(input: &str) -> String {
     strip_terminal_escapes_and_invisibles(input, true)
 }
@@ -1065,6 +1053,18 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), DaemonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A script acts in the directory it named, so no other one may be opened in silence.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_cwd_is_never_swapped_for_another_directory() -> Result<(), CliError> {
+        assert!(cwd_to_send("/work/project ".into()).is_err());
+        let uri = "file://localhost/work/a%20";
+        assert_eq!(cwd_to_send(uri.into())?, uri);
+        let relative = PathBuf::from(cwd_to_send("project".into())?);
+        assert!(relative.is_absolute() && relative.ends_with("project"));
+        Ok(())
+    }
 
     #[test]
     fn sha256_hex_parser_accepts_valid_64_hex_and_rejects_malformed_inputs()
