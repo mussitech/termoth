@@ -7,6 +7,8 @@ use gpui::{
 
 /// One step of the arrows.
 const LINE_PX: f32 = 24.0;
+/// How far [`scroll_fade`] reaches into the area from a cut edge.
+pub const FADE_DEPTH_PX: f32 = 28.0;
 
 /// Which part of a scrolling area is off screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +55,6 @@ pub fn watch_scroll_hint(scroll: &ScrollHandle, shown: Option<ScrollHint>) -> An
 /// while painting, so it is right from the first frame. `bottom_radius` is that of the corners the
 /// area ends in.
 pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla, bottom_radius: Pixels) -> AnyElement {
-    const DEPTH_PX: f32 = 28.0;
     let scroll = scroll.clone();
     canvas(
         |_, _, _| {},
@@ -61,7 +62,7 @@ pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla, bottom_radius: Pixels) 
             let slack = px(0.5);
             let max = scroll.max_offset().y;
             let scrolled = -scroll.offset().y;
-            let depth = px(DEPTH_PX);
+            let depth = px(FADE_DEPTH_PX);
             let strip = size(bounds.size.width, depth);
             let clear = surface.alpha(0.0);
             // 180 degrees runs from the top down.

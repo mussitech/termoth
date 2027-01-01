@@ -4,6 +4,7 @@ mod dismiss;
 mod find;
 mod held_keys;
 mod local_files;
+mod new_terminals;
 mod quota;
 mod resume;
 mod terminal_font;
@@ -50,6 +51,7 @@ use termoth_ui::{
 
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
+use self::new_terminals::NewTerminals;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
@@ -245,6 +247,8 @@ struct PaneEntry {
     cwd: Option<String>,
     last_exit_code: Option<i32>,
     last_applied_seq: Option<u64>,
+    /// Whether a live update ever moved `cwd`.
+    told_cwd: bool,
 }
 
 impl fmt::Debug for PaneEntry {
@@ -636,6 +640,7 @@ pub struct WorkspaceView {
     pressed_while_moving: bool,
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
+    new_terminals: NewTerminals,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -740,6 +745,8 @@ impl WorkspaceView {
         });
         // With its window closed the view is gone before the app quits.
         cx.on_release(|this, _| this.save_before_quit()).detach();
+        // Looked for at once, so that Settings rarely opens without the shells.
+        cx.defer_in(window, |this, _, cx| this.find_shells(cx));
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -966,6 +973,7 @@ impl WorkspaceView {
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
+            new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
@@ -1023,6 +1031,7 @@ impl WorkspaceView {
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
         snapshot.terminal_font = self.terminal_font.saved.choice.clone();
+        snapshot.new_terminals = self.new_terminals.saved.choice.clone();
         self.write_sessions(&mut snapshot);
         Some(snapshot)
     }
@@ -3793,6 +3802,7 @@ impl WorkspaceView {
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
         mine.terminal_font = self.terminal_font.saved.choice.clone();
+        mine.new_terminals = self.new_terminals.saved.choice.clone();
         // Before reading, so that no other window goes on from what is read here.
         let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
         let saved = self.ui_state_saver.as_ref().map_or(
@@ -3814,6 +3824,10 @@ impl WorkspaceView {
             .saved
             .load(&self.persisted_ui.terminal_font);
         self.apply_terminal_font(cx);
+        self.persisted_ui.new_terminals = self
+            .new_terminals
+            .saved
+            .load(&self.persisted_ui.new_terminals);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -4978,7 +4992,8 @@ impl WorkspaceView {
 
         if summary_by_id.is_empty() {
             if self.workspace.projects().is_empty() {
-                self.spawn_pane_request(self.default_cwd.clone(), None, SpawnPurpose::Initial, cx);
+                let cwd = self.new_terminal_cwd(self.default_cwd.clone(), None, None);
+                self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
             }
             return;
         }
@@ -5105,6 +5120,7 @@ impl WorkspaceView {
                     });
                 Some(slot.insert(PaneEntry {
                     canvas,
+                    told_cwd: false,
                     _canvas_sub: canvas_sub,
                     status: PaneStatus::Idle,
                     title: None,
@@ -5322,6 +5338,7 @@ impl WorkspaceView {
                 entry.title = update.title;
             }
             if update.cwd.is_some() {
+                entry.told_cwd |= entry.cwd.is_some() && entry.cwd != update.cwd;
                 entry.cwd = update.cwd;
             }
             if last_exit_code.is_some() {
@@ -5480,7 +5497,7 @@ impl WorkspaceView {
             .or_else(|| self.default_cwd.to_str().and_then(sanitize_local_cwd));
         let request = SpawnPaneRequest {
             cwd: validated_cwd.map(|p| p.to_string_lossy().into_owned()),
-            shell: None,
+            shell: self.shell_for_new_terminal(),
             args: Vec::new(),
             env: Vec::new(),
             size,
@@ -5491,8 +5508,10 @@ impl WorkspaceView {
     fn action_quick_terminal(&mut self, cx: &App) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
-        let cwd = self.active_cwd();
-        if let Some(project_id) = self.workspace.active_project_id() {
+        let project = self.workspace.active_project_id();
+        let from = self.workspace.active_pane();
+        let cwd = self.new_terminal_cwd(self.active_cwd(), from, project);
+        if let Some(project_id) = project {
             self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
         } else {
             self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
@@ -5507,7 +5526,9 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let _ = self.workspace.set_project_collapsed(project_id, false);
-        let cwd = if self.workspace.active_project_id() == Some(project_id) {
+        let active = self.workspace.active_project_id() == Some(project_id);
+        let from = self.workspace.active_pane().filter(|_| active);
+        let cwd = if active {
             self.active_cwd()
         } else {
             let project_root = self
@@ -5523,6 +5544,7 @@ impl WorkspaceView {
                 &self.default_cwd,
             )
         };
+        let cwd = self.new_terminal_cwd(cwd, from, Some(project_id));
         self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
@@ -5748,7 +5770,9 @@ impl WorkspaceView {
     fn action_new_workspace(&mut self, cx: &App) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
-        let cwd = self.active_cwd();
+        // A new workspace has no folder of its own yet.
+        let from = self.workspace.active_pane();
+        let cwd = self.new_terminal_cwd(self.active_cwd(), from, None);
         let base_name = default_workspace_name(&cwd, self.home_dir.as_deref());
         let name = if self
             .workspace
@@ -7579,6 +7603,7 @@ impl WorkspaceView {
             daemon_build: self.daemon_build.clone(),
             details_copied: self.copied_command == Some(about::DETAILS_COPIED),
             terminal_font: self.terminal_font.model(cx),
+            new_terminals: self.new_terminals.model(self.terminal_font.focus),
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
@@ -9848,6 +9873,14 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.toggle_reduced_motion(cx);
                             cx.notify();
+                        });
+                    })
+                },
+                on_new_terminal_command: {
+                    let view = view.clone();
+                    Rc::new(move |command, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_new_terminal_command(command, cx);
                         });
                     })
                 },
