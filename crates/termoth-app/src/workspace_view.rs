@@ -186,17 +186,26 @@ enum JumpTrigger {
     Direct,
 }
 
-/// Keeps the `Enter` that made a jump from reaching the terminal while it auto-repeats. It
-/// cannot trust `is_held`: gpui on X11 never sets it, and may send a key-up between repeats.
+/// Keeps the `Enter` that made a jump, or the key that acted in a sheet, from reaching what
+/// comes next while it auto-repeats. It cannot trust `is_held`: gpui on X11 never sets it, and
+/// may send a key-up between repeats.
 #[derive(Debug, Default)]
 struct EnterRepeatGuard {
-    /// The last `Enter` press it counts from; `None` when it is off.
+    /// The last press it counts from; `None` when it is off.
     last_press: Option<Instant>,
+    /// It counts `Space`, not `Enter`.
+    space: bool,
 }
 
 impl EnterRepeatGuard {
     fn arm(&mut self, now: Instant) {
         self.last_press = Some(now);
+        self.space = false;
+    }
+
+    fn arm_space(&mut self, now: Instant) {
+        self.last_press = Some(now);
+        self.space = true;
     }
 
     fn disarm(&mut self) {
@@ -204,12 +213,13 @@ impl EnterRepeatGuard {
     }
 
     /// Whether to drop this key press. A dropped one extends the guard; any other ends it.
-    fn drops(&mut self, is_enter: bool, is_held: bool, now: Instant) -> bool {
+    fn drops(&mut self, key: &str, is_held: bool, now: Instant) -> bool {
         let Some(last) = self.last_press else {
             return false;
         };
-        let repeat =
-            is_enter && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
+        let armed = if self.space { "space" } else { "enter" };
+        let repeat = key == armed
+            && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
         self.last_press = repeat.then_some(now);
         repeat
     }
@@ -6078,7 +6088,7 @@ impl WorkspaceView {
 
         if self
             .enter_repeat_guard
-            .drops(key == "enter", event.is_held, Instant::now())
+            .drops(key, event.is_held, Instant::now())
         {
             cx.stop_propagation();
             return;
@@ -10345,19 +10355,19 @@ mod tests {
         // X11 repeats arrive as not held: the first after 660 ms, then every 40 ms.
         guard.arm(at(0));
         for ms in [660, 700, 740, 1500] {
-            assert!(guard.drops(true, false, at(ms)), "repeat at {ms} ms");
+            assert!(guard.drops("enter", false, at(ms)), "repeat at {ms} ms");
         }
         // A press after a quiet gap is a new one, and ends the guard.
-        assert!(!guard.drops(true, false, at(2400)));
-        assert!(!guard.drops(true, false, at(2401)));
+        assert!(!guard.drops("enter", false, at(2400)));
+        assert!(!guard.drops("enter", false, at(2401)));
 
         // A repeat marked as held is dropped however late it comes.
         guard.arm(at(3000));
-        assert!(guard.drops(true, true, at(5000)));
+        assert!(guard.drops("enter", true, at(5000)));
 
         // Another key ends it.
-        assert!(!guard.drops(false, false, at(5010)));
-        assert!(!guard.drops(true, false, at(5020)));
+        assert!(!guard.drops("a", false, at(5010)));
+        assert!(!guard.drops("enter", false, at(5020)));
     }
 
     #[test]

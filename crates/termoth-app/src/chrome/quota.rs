@@ -12,6 +12,7 @@ use gpui::{
 use termoth_protocol::{CodingAgent, MthopQuotaEntry, MthopQuotaWindow, MthopResumeRequest};
 use termoth_ui::TermothTheme;
 
+use crate::chrome::agent_view::PeerCursorView;
 use crate::chrome::asks_hub::format_age;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
@@ -237,6 +238,8 @@ pub struct QuotaSheetView<'a> {
     pub focus: QuotaFocus,
     /// `None` for the overview of all accounts.
     pub choice: Option<&'a ResumeChoice>,
+    /// Notes where the focused account's row lands, and scrolls to it when asked.
+    pub row: &'a PeerCursorView,
     pub other_resume_pending: bool,
 }
 
@@ -451,6 +454,16 @@ fn limit_line(theme: &TermothTheme, id: SharedString, limit: &QuotaLimit, now_ms
         )
 }
 
+/// A name on one line, cut when it is long, with all of it in its tooltip.
+fn cut_name(theme: &TermothTheme, id: SharedString, name: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .truncate()
+        .child(name.clone())
+        .tooltip(text_tooltip(theme, vec![name]))
+}
+
 /// An account's name and its windows.
 fn account_block(theme: &TermothTheme, account: &QuotaAccount, now_ms: u64) -> Div {
     let (label_font, _, _) = ui_label_font(theme);
@@ -464,16 +477,13 @@ fn account_block(theme: &TermothTheme, account: &QuotaAccount, now_ms: u64) -> D
             .text_color(color)
             .child(SharedString::from(text))
     };
-    let mut block = div().w_full().flex().flex_col().gap(px(3.0)).child(
-        div()
-            .w_full()
-            .truncate()
-            .font(label_font)
-            .text_size(px(12.5))
-            .line_height(px(16.0))
-            .text_color(theme.colors.papel)
-            .child(SharedString::from(account.name.clone())),
-    );
+    let id = format!("quota-account-{}\u{1f}{}", account.tool, account.name);
+    let name = cut_name(theme, id.into(), account.name.clone().into())
+        .font(label_font)
+        .text_size(px(12.5))
+        .line_height(px(16.0))
+        .text_color(theme.colors.papel);
+    let mut block = div().w_full().flex().flex_col().gap(px(3.0)).child(name);
     for (index, limit) in account.limits.iter().enumerate() {
         let id = format!(
             "quota-limit-{}\u{1f}{}\u{1f}{index}",
@@ -622,7 +632,8 @@ pub fn render_quota_sheet(
             } else {
                 theme.colors.linha
             })
-            .child(block);
+            .child(block)
+            .children(focused.then(|| view.row.probe(scroll)));
         if pickable {
             let on_pick = Rc::clone(&actions.on_pick);
             let name = account.name.clone();
@@ -726,11 +737,8 @@ pub fn render_quota_sheet(
             .text_size(cap_size)
             .line_height(cap_lh)
             .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(theme.colors.texto)
-                    .child(choice.name.clone()),
+                cut_name(theme, "quota-sheet-session".into(), choice.name.clone())
+                    .text_color(theme.colors.texto),
             )
             .child(div().w_full().line_clamp(2).text_color(color).child(said))
     });

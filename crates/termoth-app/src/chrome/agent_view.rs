@@ -543,7 +543,7 @@ impl PeerCursorView {
     }
 
     /// Fills the selected row and notes where it lands in `scroll`.
-    fn probe(&self, scroll: &ScrollHandle) -> AnyElement {
+    pub(crate) fn probe(&self, scroll: &ScrollHandle) -> AnyElement {
         let (view, scroll) = (self.clone(), scroll.clone());
         canvas(
             move |row, window, _| {

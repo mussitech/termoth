@@ -13,7 +13,7 @@ use super::{
     DaemonConnectionState, NOT_CONNECTED_NOTICE, PendingResume, WorkspaceView, scroll_by_key,
     unix_now_ms,
 };
-use crate::chrome::agent_view::{PeerLink, offers_account_resume};
+use crate::chrome::agent_view::{PeerCursorView, PeerLink, offers_account_resume};
 use crate::chrome::quota::{
     QuotaAnswer, QuotaFocus, QuotaSheetActions, QuotaSheetView, ResumeChoice,
     accounts_to_resume_on, group_accounts, render_quota_sheet,
@@ -59,25 +59,29 @@ impl KeyFocus {
         self.moved = false;
     }
 
-    /// The list under the sheet went from `before` to `after`.
-    fn follow(&mut self, before: &[QuotaFocus], after: &[QuotaFocus]) {
+    /// The list under the sheet went from `before` to `after`. `true` when that moved the keys
+    /// to another target.
+    fn follow(&mut self, before: &[QuotaFocus], after: &[QuotaFocus]) -> bool {
         let was = self.shown(before);
         let now = self.shown(after);
-        self.moved |= was != now;
+        let moved = was != now;
+        self.moved |= moved;
         if matches!(now, QuotaFocus::Account(_)) {
             self.at = Some(now);
         } else if self.at.as_ref().is_some_and(|at| !after.contains(at)) {
             self.at = None;
         }
+        moved
     }
 
-    /// What `Enter` acts on. The first one after the list moved the keys does nothing, so that
-    /// one already on its way cannot resume on an account never seen.
-    fn enter(&mut self, targets: &[QuotaFocus]) -> Option<QuotaFocus> {
+    /// What `Enter` or `Space` acts on. The first one after the list moved the keys does
+    /// nothing, so that one already on its way cannot resume on an account never seen; nor does
+    /// one while the account's row is `out_of_view`.
+    fn enter(&mut self, targets: &[QuotaFocus], out_of_view: bool) -> Option<QuotaFocus> {
         let shown = self.shown(targets);
-        let moved = self.moved;
+        let unseen = self.moved || (out_of_view && matches!(shown, QuotaFocus::Account(_)));
         self.put(shown.clone());
-        (!moved).then_some(shown)
+        (!unseen).then_some(shown)
     }
 }
 
@@ -90,6 +94,8 @@ pub(super) struct QuotaState {
     sheet: Sheet,
     keys: KeyFocus,
     scroll: ScrollHandle,
+    /// Where the focused account's row is in the list, as last drawn.
+    row: PeerCursorView,
 }
 
 impl QuotaState {
@@ -167,10 +173,8 @@ impl QuotaState {
         let Some(target) = targets.into_iter().nth(next) else {
             return;
         };
-        // The account rows come first and are the list's own children; the header's buttons
-        // are not in it.
         if matches!(target, QuotaFocus::Account(_)) {
-            self.scroll.scroll_to_item(next);
+            self.row.reveal();
         }
         self.keys.put(target);
     }
@@ -234,7 +238,11 @@ impl WorkspaceView {
         let before = self.quota.targets(now_ms);
         self.quota.answer = std::mem::take(&mut self.quota.answer).followed_by(answer);
         let after = self.quota.targets(now_ms);
-        self.quota.keys.follow(&before, &after);
+        let moved = self.quota.keys.follow(&before, &after);
+        // A reading moves the focused row into view, unless the person had scrolled off it.
+        if moved || !self.quota.row.is_out_of_view() {
+            self.quota.row.reveal();
+        }
     }
 
     pub(super) fn open_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -278,6 +286,7 @@ impl WorkspaceView {
         // Holds the account that is shown focused from the start.
         self.quota.keys.follow(&targets, &targets);
         self.quota.scroll = ScrollHandle::new();
+        self.quota.row = PeerCursorView::default();
         self.read_quota(false);
         self.sync_focus(window, cx);
     }
@@ -369,9 +378,17 @@ impl WorkspaceView {
                 // Its auto-repeat must not reach the terminal of a new tab.
                 if key == "enter" {
                     self.enter_repeat_guard.arm(Instant::now());
+                } else {
+                    self.enter_repeat_guard.arm_space(Instant::now());
                 }
                 let targets = self.quota.targets(unix_now_ms());
-                match self.quota.keys.enter(&targets) {
+                // An account scrolled out of view is shown first; the next press acts on it.
+                let out_of_view = matches!(self.quota.keys.shown(&targets), QuotaFocus::Account(_))
+                    && self.quota.row.is_out_of_view();
+                if out_of_view {
+                    self.quota.row.reveal();
+                }
+                match self.quota.keys.enter(&targets, out_of_view) {
                     Some(QuotaFocus::Account(account)) => self.resume_on_account(account, cx),
                     Some(QuotaFocus::Refresh) => self.read_quota(true),
                     Some(QuotaFocus::Close) => self.dismiss_quota(window, cx),
@@ -401,6 +418,7 @@ impl WorkspaceView {
             now_ms,
             focus: self.quota.keys.shown(&self.quota.targets(now_ms)),
             choice,
+            row: &self.quota.row,
             other_resume_pending: self.peer_resume.is_some(),
         };
         let actions = QuotaSheetActions {
@@ -456,18 +474,21 @@ mod tests {
         // The list arrives under an `Enter` already on its way.
         let first = list(&["a", "b"]);
         keys.follow(&buttons, &first);
-        assert_eq!(keys.enter(&first), None);
-        assert_eq!(keys.enter(&first), Some(account("a")));
+        assert_eq!(keys.enter(&first, false), None);
+        assert_eq!(keys.enter(&first, false), Some(account("a")));
 
         // Another order: the keys stay on the account.
         let reordered = list(&["b", "a"]);
         keys.follow(&first, &reordered);
-        assert_eq!(keys.enter(&reordered), Some(account("a")));
+        assert_eq!(keys.enter(&reordered, false), Some(account("a")));
 
         // The account goes: the next one is shown before it can be acted on.
         let without = list(&["b"]);
         keys.follow(&reordered, &without);
-        assert_eq!(keys.enter(&without), None);
-        assert_eq!(keys.enter(&without), Some(account("b")));
+        assert_eq!(keys.enter(&without, false), None);
+        assert_eq!(keys.enter(&without, false), Some(account("b")));
+
+        // Its row is scrolled away: nothing is done on it.
+        assert_eq!(keys.enter(&without, true), None);
     }
 }
