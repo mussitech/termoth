@@ -19,7 +19,7 @@ Thank you for your interest in contributing to Termoth. All contributions are li
 
 ## Verification Commands
 
-The pre-commit hook blocks `.env` files, private paths and secrets, and checks the format of staged Rust files. The pre-push hook runs `cargo check --workspace --locked`. Before opening a pull request, make sure these pass too; CI runs them all:
+The pre-commit hook blocks `.env` files, private paths and common secret patterns, and checks the format of staged Rust files. The pre-push hook runs `cargo check --workspace --locked`. Before opening a pull request, make sure these pass too; CI runs them all:
 
 ```sh
 cargo fmt --all -- --check
