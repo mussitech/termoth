@@ -278,6 +278,10 @@ mod tests {
             // Backslash + CR is a literal CR in a POSIX shell: the LF ends the command.
             "echo safe \\\r\nrm -rf /",
             "sh -c 'echo safe \\\r\nrm -rf /'",
+            // An escaped backslash does not continue a line, and neither does a comment.
+            "echo a \\\\\nrm -rf /",
+            "# note \\\nrm -rf /",
+            "echo \"$(true # note \\\nrm -rf /\n)\"",
             r"Remove-Item -Force -Recurse C:\tmp",
             r"Remove-Item -Recurse -Force C:\tmp",
             "git push --force origin main",
@@ -374,6 +378,9 @@ mod tests {
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
             "echo safe \\\nrm -rf /",
+            "echo \"safe \\\nrm -rf /\"",
+            "echo 'safe \\\nrm -rf /'",
+            "echo a#b \\\nrm -rf /",
             "git status\r\nls -la src/\r\ncargo check --workspace\r\n",
         ] {
             let verdict = classifier.classify_command(safe_cmd);

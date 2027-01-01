@@ -201,7 +201,7 @@ impl RiskClassifier {
             };
         }
 
-        assess_crlf_readings(|budget, findings, highest| {
+        assess_line_readings(|budget, findings, highest| {
             self.evaluate_command_recursive(command, 0, budget, findings, highest);
         })
     }
@@ -224,7 +224,7 @@ impl RiskClassifier {
             };
         }
 
-        assess_crlf_readings(|budget, findings, highest| {
+        assess_line_readings(|budget, findings, highest| {
             self.evaluate_tokens(&tokens, None, 0, budget, findings, highest);
         })
     }
@@ -320,8 +320,9 @@ impl RiskClassifier {
             command
         };
 
-        budget.saw_backslash_crlf |= command_slice.contains("\\\r\n");
-        let preprocessed = preprocess_command(command_slice, budget.crlf_reading);
+        budget.saw_backslash_newline |=
+            command_slice.contains("\\\n") || command_slice.contains("\\\r\n");
+        let preprocessed = preprocess_command(command_slice, budget.reading);
         if preprocessed.trim().is_empty() {
             return;
         }
@@ -662,28 +663,28 @@ impl RiskClassifier {
     }
 }
 
-/// How a backslash followed by CR LF is read.
+/// How a backslash before a line break is read.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CrlfReading {
-    /// The two lines are one command.
-    Continuation,
-    /// As in a POSIX shell: the CR is literal and the LF ends the command.
-    CommandEnd,
+enum LineReading {
+    /// Every backslash before LF or CR LF joins the two lines.
+    Joined,
+    /// Only where a POSIX shell continues the line; anywhere else the line break stands.
+    Shell,
 }
 
-/// Runs `evaluate` with backslash + CR LF read as a continuation and, when any evaluated text
-/// holds that sequence, again with it ending the command. Findings from both are kept, so the
-/// more dangerous reading decides the level. Each reading has its own expansion budget, so one
-/// cannot starve the other.
-fn assess_crlf_readings(
+/// Runs `evaluate` with the joined reading and, when any evaluated text holds a backslash before a
+/// line break, again with the shell reading. Findings from both are kept, so the more dangerous
+/// reading decides the level. Each reading has its own expansion budget, so one cannot starve the
+/// other.
+fn assess_line_readings(
     mut evaluate: impl FnMut(&mut ExpansionBudget, &mut Vec<RiskFinding>, &mut RiskLevel),
 ) -> RiskAssessment {
     let mut findings = Vec::new();
     let mut highest = RiskLevel::Normal;
-    let mut budget = ExpansionBudget::new(CrlfReading::Continuation);
+    let mut budget = ExpansionBudget::new(LineReading::Joined);
     evaluate(&mut budget, &mut findings, &mut highest);
-    if budget.saw_backslash_crlf {
-        let mut budget = ExpansionBudget::new(CrlfReading::CommandEnd);
+    if budget.saw_backslash_newline {
+        let mut budget = ExpansionBudget::new(LineReading::Shell);
         evaluate(&mut budget, &mut findings, &mut highest);
     }
 
@@ -719,17 +720,17 @@ fn push_finding(
 struct ExpansionBudget {
     remaining_expansions: usize,
     remaining_bytes: usize,
-    crlf_reading: CrlfReading,
-    saw_backslash_crlf: bool,
+    reading: LineReading,
+    saw_backslash_newline: bool,
 }
 
 impl ExpansionBudget {
-    const fn new(crlf_reading: CrlfReading) -> Self {
+    const fn new(reading: LineReading) -> Self {
         Self {
             remaining_expansions: MAX_TOTAL_EXPANSIONS,
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
-            crlf_reading,
-            saw_backslash_crlf: false,
+            reading,
+            saw_backslash_newline: false,
         }
     }
 
@@ -856,12 +857,15 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
 
 /// Joins `\<newline>` shell line continuations and strips simple single/double quote wrappers
 /// around whitespace-free command/argument tokens (such as `'rm'`, `"git"`, `"/dev/sda"`).
-fn preprocess_command(command: &str, crlf_reading: CrlfReading) -> String {
-    let joined = join_line_continuations(command, crlf_reading);
+fn preprocess_command(command: &str, reading: LineReading) -> String {
+    let joined = match reading {
+        LineReading::Joined => join_line_continuations(command),
+        LineReading::Shell => join_shell_continuations(command),
+    };
     strip_simple_token_quotes(&joined)
 }
 
-fn join_line_continuations(input: &str, crlf_reading: CrlfReading) -> String {
+fn join_line_continuations(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -872,10 +876,7 @@ fn join_line_continuations(input: &str, crlf_reading: CrlfReading) -> String {
                 i += 2;
                 continue;
             }
-            if crlf_reading == CrlfReading::Continuation
-                && bytes.get(i + 1) == Some(&b'\r')
-                && bytes.get(i + 2) == Some(&b'\n')
-            {
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
                 i += 3;
                 continue;
             }
@@ -886,6 +887,105 @@ fn join_line_continuations(input: &str, crlf_reading: CrlfReading) -> String {
         } else {
             break;
         }
+    }
+    out
+}
+
+/// Lexical context tracked by [`join_shell_continuations`].
+#[derive(Clone, Copy)]
+enum ShellContext {
+    /// Outside quotes; `closer` ends a `(`, `$(` or backtick span.
+    Unquoted {
+        closer: Option<char>,
+    },
+    SingleQuote,
+    DoubleQuote,
+}
+
+/// Joins lines only where a POSIX shell does: on an unescaped backslash directly before LF, outside
+/// single quotes and comments. Comments are dropped, so a quote inside one cannot hide the lines
+/// that follow. A single linear pass with bounded nesting.
+fn join_shell_continuations(input: &str) -> String {
+    const BASE: ShellContext = ShellContext::Unquoted { closer: None };
+    let mut out = String::with_capacity(input.len());
+    let mut stack = vec![BASE];
+    let mut word_start = true;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        let context = stack.last().copied().unwrap_or(BASE);
+        if matches!(context, ShellContext::SingleQuote) {
+            if ch == '\'' {
+                stack.pop();
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('\n') => {}
+                Some(next) => {
+                    out.push(ch);
+                    out.push(next);
+                    word_start = false;
+                }
+                None => out.push(ch),
+            }
+            continue;
+        }
+
+        let opened = match context {
+            ShellContext::Unquoted { closer } => {
+                if ch == '#' && word_start {
+                    while chars.next_if(|&c| !matches!(c, '\r' | '\n')).is_some() {}
+                    continue;
+                }
+                word_start = matches!(
+                    ch,
+                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>'
+                );
+                if closer == Some(ch) {
+                    stack.pop();
+                    None
+                } else {
+                    match ch {
+                        '\'' => Some(ShellContext::SingleQuote),
+                        '"' => Some(ShellContext::DoubleQuote),
+                        '(' => Some(ShellContext::Unquoted { closer: Some(')') }),
+                        '`' => {
+                            word_start = true;
+                            Some(ShellContext::Unquoted { closer: Some('`') })
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            ShellContext::DoubleQuote if ch == '"' => {
+                stack.pop();
+                word_start = false;
+                None
+            }
+            ShellContext::DoubleQuote if ch == '`' => {
+                word_start = true;
+                Some(ShellContext::Unquoted { closer: Some('`') })
+            }
+            ShellContext::DoubleQuote if ch == '$' && chars.next_if_eq(&'(').is_some() => {
+                out.push(ch);
+                out.push('(');
+                word_start = true;
+                if stack.len() < MAX_LEX_NESTING {
+                    stack.push(ShellContext::Unquoted { closer: Some(')') });
+                }
+                continue;
+            }
+            ShellContext::DoubleQuote | ShellContext::SingleQuote => None,
+        };
+        if let Some(next_context) = opened
+            && stack.len() < MAX_LEX_NESTING
+        {
+            stack.push(next_context);
+        }
+        out.push(ch);
     }
     out
 }
