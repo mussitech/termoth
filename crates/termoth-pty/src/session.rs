@@ -950,11 +950,15 @@ pub fn default_working_dir(env: &[(String, String)]) -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        match cmd.get_env("HOME") {
-            Some(home) => home.to_str().map(PathBuf::from),
+        let home = match cmd.get_env("HOME") {
+            // For one that is not UTF-8, `portable-pty` takes the password database's directory,
+            // which cannot be read from here.
+            Some(home) => PathBuf::from(home.to_str()?),
             // Without `HOME` both go to the password database.
-            None => std::env::home_dir(),
-        }
+            None => std::env::home_dir()?,
+        };
+        // A relative one is taken from this process's directory.
+        std::path::absolute(home).ok()
     }
     #[cfg(windows)]
     {
@@ -962,6 +966,7 @@ pub fn default_working_dir(env: &[(String, String)]) -> Option<PathBuf> {
         cmd.get_env("USERPROFILE")
             .map(PathBuf::from)
             .filter(|dir| dir.is_dir())
+            .and_then(|dir| std::path::absolute(dir).ok())
             .or_else(|| std::env::current_dir().ok())
     }
 }
