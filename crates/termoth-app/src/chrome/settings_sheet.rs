@@ -15,11 +15,12 @@ use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::scroll_hint::scroll_fade;
 use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::terminal_font_rows::{FontCommand, TerminalFontModel, terminal_font_section};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, text_tooltip,
-    ui_body_font, ui_label_font,
+    format_split_down_shortcut, format_text_size_shortcut, keycap_badge, mono_metric_font,
+    overlay_hairline, text_tooltip, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
 use crate::runtime::DaemonBuild;
@@ -69,7 +70,7 @@ pub struct SettingsSheetModel {
     pub daemon_embedded: bool,
     pub daemon_build: DaemonBuild,
     pub details_copied: bool,
-    pub font_size: f32,
+    pub terminal_font: TerminalFontModel,
     pub reduced_motion: bool,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
@@ -95,6 +96,7 @@ pub struct SettingsSheetActions {
     pub on_dismiss: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_toggle_reduced_motion: UiAction,
+    pub on_font_command: UiCallback<FontCommand>,
     pub on_select_forget_age: UiCallback<ForgetAge>,
     pub on_open_asks_hub: UiAction,
     pub on_toggle_surface_mode: UiAction,
@@ -590,12 +592,6 @@ fn render_general_tab(
         daemon_status_display(theme, &model.daemon_state, model.daemon_embedded);
     let daemon_ready = matches!(model.daemon_state, DaemonConnectionState::Connected);
 
-    let font_size_display = if model.font_size.is_finite() {
-        format!("{:.0}px", model.font_size)
-    } else {
-        "14px".to_owned()
-    };
-
     let (env_dot, env_label) = if daemon_ready {
         (theme.colors.luz, SharedString::from("Active"))
     } else {
@@ -630,7 +626,11 @@ fn render_general_tab(
             settings_row(theme, "Typography", None).child(settings_value(
                 theme,
                 None,
-                format!("Figtree · JetBrains Mono {font_size_display}").into(),
+                format!(
+                    "Figtree · {} {}px",
+                    model.terminal_font.family, model.terminal_font.size
+                )
+                .into(),
             )),
         ],
     );
@@ -827,6 +827,11 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(theme.geometry.spacing_md)
+        .child(terminal_font_section(
+            theme,
+            &model.terminal_font,
+            &actions.on_font_command,
+        ))
         .child(settings)
         .child(status)
         .child(quick_actions)
@@ -1185,7 +1190,7 @@ fn render_hooks_tab(
 }
 
 fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyElement {
-    let entries: [(&'static str, SharedString); 18] = [
+    let entries: [(&'static str, SharedString); 21] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
         ("New Workspace", format_secondary_shift_shortcut("N")),
@@ -1213,6 +1218,9 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         ("Find in Terminal", format_primary_shortcut("F")),
         ("Restart Shell", format_secondary_shift_shortcut("R")),
         ("Switch Tab 1..9", format_primary_shortcut("1..9")),
+        ("Bigger Terminal Text", format_text_size_shortcut("+")),
+        ("Smaller Terminal Text", format_text_size_shortcut("-")),
+        ("Default Terminal Text Size", format_text_size_shortcut("0")),
     ];
 
     let nav_entries: [(&'static str, SharedString); 4] = [

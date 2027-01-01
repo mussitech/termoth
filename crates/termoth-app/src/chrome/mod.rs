@@ -25,6 +25,7 @@ pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;
+pub mod terminal_font_rows;
 pub mod titlebar;
 pub mod update_pill;
 
@@ -566,6 +567,17 @@ pub fn format_primary_alt_shortcut(key: &str) -> SharedString {
         SharedString::from(format!("⌘⌥{key}"))
     } else {
         SharedString::from(format!("Ctrl+Alt+{key}"))
+    }
+}
+
+/// Badge text for the terminal text size keys (`⌘<key>` on macOS, `Ctrl+<key>` on
+/// Linux/Windows).
+#[must_use]
+pub fn format_text_size_shortcut(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        SharedString::from(format!("⌘{key}"))
+    } else {
+        SharedString::from(format!("Ctrl+{key}"))
     }
 }
 

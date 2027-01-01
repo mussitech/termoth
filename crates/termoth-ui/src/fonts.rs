@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use gpui::{App, Font, FontFallbacks, FontFeatures, FontWeight, font};
+use gpui::{App, Font, FontFallbacks, FontFeatures, FontWeight, SharedString, font};
 use harfrust::{Buffer, Direction, Font as HarfFont, ShapeOptions, ShapePlan, ShaperFont};
 use thiserror::Error;
 
@@ -191,6 +191,15 @@ pub fn mono_font(weight: FontWeight) -> Font {
     resolved.weight = weight;
     resolved.features = tabular_nums_features();
     resolved.fallbacks = Some(mono_font_fallbacks());
+    resolved
+}
+
+/// The font of the terminal grid: [`mono_font`] in the family the person picked, with the same
+/// features and fallbacks.
+#[must_use]
+pub fn terminal_font(family: SharedString, weight: FontWeight) -> Font {
+    let mut resolved = mono_font(weight);
+    resolved.family = family;
     resolved
 }
 

@@ -142,6 +142,24 @@ pub struct CellRun {
     pub hyperlink: Option<String>,
     pub semantic: SemanticKind,
     pub selected: bool,
+    /// Not part of the run's own encoding, which older peers read: the daemon sends it after the
+    /// frame.
+    #[serde(skip)]
+    pub cells: RunCells,
+}
+
+/// How the text of a [`CellRun`] divides into the cells of the grid.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RunCells {
+    /// Not told: an older daemon sends only the columns of the whole run.
+    #[default]
+    Unmarked,
+    /// A cell of one column for each code point.
+    Narrow,
+    /// A cell of two columns for each code point.
+    Wide,
+    /// The whole text is one cell.
+    Cluster,
 }
 
 /// One dirty row captured from the render state during [`crate::VtEngine::render_delta`].
