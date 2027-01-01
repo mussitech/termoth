@@ -286,6 +286,24 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     client.send_input(pane_id, b"\n".to_vec()).await?;
     let _superseded = tokio::time::timeout(WAIT, submission).await??;
 
+    // The exact command goes when its pane closes.
+    let stdin = serde_json::to_vec(&json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("echo {MARKER}") },
+    }))?;
+    let digest = compute_payload_sha256(&stdin);
+    let mut options = HookRunOptions::new(HookAgent::Claude);
+    options.endpoint = Some(endpoint.clone());
+    options.pane_id = Some(pane_id);
+    options.timeout_ms = 30_000;
+    let hook = tokio::spawn(async move { execute_hook_bytes(&stdin, &options).await });
+    let id = next_approval(&mut events).await?.approval_id;
+    assert!(client.exact_command(id, digest).await?.is_some());
+    client.close_pane(pane_id, true).await?;
+    assert!(client.exact_command(id, digest).await.is_err());
+    tokio::time::timeout(WAIT, hook).await??;
+
     for hook_name in [
         format!("{MARKER}:{MARKER}"),
         MARKER.to_owned(),

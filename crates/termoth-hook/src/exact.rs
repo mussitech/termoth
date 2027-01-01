@@ -6,12 +6,13 @@ use termoth_protocol::{ExactCommand, ExactPart, ExactText};
 
 use crate::payload::{
     ARG_KEYS, COMMAND_KEYS, INPUT_KEYS, RepeatedKeys, first_non_empty_str, is_blank,
-    is_command_line_key, is_shell_tool,
+    is_command_line_key, is_shell_tool, names_command,
 };
 
 /// `None` when the command is not available as a whole: none is recognised, a command or argument
-/// field has a shape that is not text or a list of text, or a key is repeated, so that the tool
-/// may read another value than the one read here.
+/// field has a shape that is not text or a list of text, a key is repeated, so that the tool may
+/// read another value than the one read here, or the payload holds a command, an argument or a text
+/// or list input that is not among the parts returned.
 pub(crate) fn exact_command(raw_stdin: &[u8]) -> Option<ExactCommand> {
     if serde_json::from_slice::<RepeatedKeys>(raw_stdin).map_or(true, |found| found.0) {
         return None;
@@ -27,14 +28,15 @@ pub(crate) fn exact_command(raw_stdin: &[u8]) -> Option<ExactCommand> {
     for key in INPUT_KEYS {
         match root.get(key) {
             Some(Value::Object(input)) => found.map(input, Holder::Input)?,
-            // A text or list input of a shell or patch tool is itself the command.
-            Some(value @ (Value::String(_) | Value::Array(_)))
-                if patches_or_runs && !is_blank(value) =>
-            {
+            // A text or list input of a shell or patch tool is itself the command. Of any
+            // other tool it may be one, and is not collected.
+            Some(value @ (Value::String(_) | Value::Array(_))) if !is_blank(value) => {
+                if !patches_or_runs {
+                    return None;
+                }
                 found.commands.push(part(key, value)?);
             }
-            Some(value) => found.value(value)?,
-            None => {}
+            _ => {}
         }
     }
     if found.commands.is_empty() {
@@ -80,10 +82,26 @@ impl Found {
                 }
             } else if holder != Holder::Root || !INPUT_KEYS.contains(&key.as_str()) {
                 // The inputs of the root are read by the caller.
-                self.value(value)?;
+                self.uncollected(key, value)?;
             }
         }
         Some(())
+    }
+
+    /// A field that is not collected. `None` when it holds something that may run.
+    fn uncollected(&mut self, key: &str, value: &Value) -> Option<()> {
+        let args = ARG_KEYS.iter().any(|arg| arg.eq_ignore_ascii_case(key));
+        let input = INPUT_KEYS.contains(&key) || matches!(key, "toolCall" | "tool_call");
+        let dropped = match value {
+            // An object under these is a container: its own fields decide.
+            Value::Object(_) if args || input => false,
+            Value::String(_) | Value::Array(_) if input => true,
+            _ => args || names_command(key),
+        };
+        if dropped && !is_blank(value) {
+            return None;
+        }
+        self.value(value)
     }
 
     fn value(&mut self, value: &Value) -> Option<()> {
@@ -106,4 +124,68 @@ fn part(field: &str, value: &Value) -> Option<ExactPart> {
         argv,
         words,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_is_given_only_when_nothing_that_may_run_is_left_out() {
+        let cases: [(&str, Option<&[&str]>); 12] = [
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls","timeout":5}}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"tool_name":"shell","tool_input":["rm","x"]}"#,
+                Some(&["rm", "x"]),
+            ),
+            (
+                r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"tool_name":"Bash","command":"rm","command":"ls"}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"toolCall":{"command":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"command":"rm"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":{"args":["rm"]}}}"#,
+                None,
+            ),
+            (r#"{"tool_name":"mcp","input":"rm","command":"ls"}"#, None),
+            (r#"{"tool_name":"mcp","input":["rm"],"command":"ls"}"#, None),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"sh","input":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls","Command":"rm"}}"#,
+                None,
+            ),
+            (
+                r#"{"tool_name":"Bash","command":"ls","toolCall":"rm"}"#,
+                None,
+            ),
+        ];
+        for (payload, expected) in cases {
+            let found = exact_command(payload.as_bytes());
+            let words = found.as_ref().map(|command| {
+                command
+                    .parts
+                    .iter()
+                    .flat_map(|part| part.words.iter().map(ExactText::expose))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(words.as_deref(), expected, "{payload}");
+        }
+    }
 }

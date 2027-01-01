@@ -1,4 +1,5 @@
-//! Splits unredacted text into pieces to draw, so that no character vanishes on screen.
+//! Splits unredacted text into pieces to draw, so that no character vanishes from the screen or is
+//! drawn out of the order it runs in.
 
 use crate::is_unsafe_invisible_or_control;
 
@@ -7,16 +8,19 @@ use crate::is_unsafe_invisible_or_control;
 pub enum MarkedKind {
     /// C0 or C1 control, tab and carriage return included.
     Control,
-    /// Changes the direction text is drawn in.
+    /// Changes the direction text is drawn in: a control, or a right-to-left letter or digit.
     Bidi,
-    /// Draws nothing, or looks like a plain space without being one.
+    /// Draws nothing, looks like a plain space without being one, or is drawn across the character
+    /// before it.
     Invisible,
 }
 
 /// One piece of text to draw, in order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TextPiece<'a> {
-    /// Holds no control, bidirectional or invisible character.
+    /// Holds no control, bidirectional, right-to-left or invisible character, and no overlaying
+    /// mark, so it is drawn left to right in the order given. Other combining marks are kept: they
+    /// are drawn on the character before them and many of them can crowd it.
     Text(&'a str),
     /// A `\n`. A `\r` before it is a [`Self::Marked`] of its own.
     LineBreak,
@@ -49,6 +53,23 @@ fn marked_kind(ch: char) -> Option<MarkedKind> {
         {
             Some(MarkedKind::Invisible)
         }
+        // The right-to-left blocks, whole: Hebrew, Arabic and the other scripts of their kind.
+        '\u{0590}'..='\u{08FF}'
+        | '\u{FB1D}'..='\u{FDFF}'
+        | '\u{FE70}'..='\u{FEFF}'
+        | '\u{10800}'..='\u{10FFF}'
+        | '\u{1E800}'..='\u{1EFFF}' => Some(MarkedKind::Bidi),
+        // Combining class 1, the overlays: they can turn `=` into a sign that reads otherwise.
+        '\u{0334}'..='\u{0338}'
+        | '\u{1CD4}'
+        | '\u{1CE2}'..='\u{1CE8}'
+        | '\u{20D2}'..='\u{20D3}'
+        | '\u{20D8}'..='\u{20DA}'
+        | '\u{20E5}'..='\u{20E6}'
+        | '\u{20EA}'..='\u{20EB}'
+        | '\u{16AF0}'..='\u{16AF4}'
+        | '\u{1BC9E}'
+        | '\u{1D167}'..='\u{1D169}' => Some(MarkedKind::Invisible),
         _ => None,
     }
 }
@@ -90,13 +111,20 @@ mod tests {
         for text in [
             every_char.as_str(),
             "a\r\nb\t\u{202e}c\u{200b}\u{1b}[2J\u{a0}",
+            "a \u{5d0} \u{627}\u{660} \u{10800} =\u{338}",
             "",
         ] {
             let mut rebuilt = String::new();
             for piece in display_pieces(text) {
                 match piece {
                     TextPiece::Text(plain) => {
-                        assert!(!plain.chars().any(is_unsafe_invisible_or_control));
+                        assert!(!plain.chars().any(|ch| {
+                            is_unsafe_invisible_or_control(ch)
+                                || matches!(
+                                    ch,
+                                    '\u{338}' | '\u{5d0}' | '\u{627}' | '\u{660}' | '\u{10800}'
+                                )
+                        }));
                         rebuilt.push_str(plain);
                     }
                     TextPiece::LineBreak => rebuilt.push('\n'),

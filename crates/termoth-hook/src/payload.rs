@@ -1620,7 +1620,7 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     }
 }
 
-fn names_command(key: &str) -> bool {
+pub(crate) fn names_command(key: &str) -> bool {
     let folded = key.to_ascii_lowercase();
     folded.contains("command") || folded.contains("cmd")
 }

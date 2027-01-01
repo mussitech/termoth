@@ -86,8 +86,9 @@ struct BrokerInner {
     resolving: HashSet<ApprovalId>,
     expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
-    /// Unredacted commands of open approvals: memory only, dropped with their submission.
-    exact: HashMap<ApprovalId, ExactCommand>,
+    /// Unredacted commands of open approvals: memory only, dropped with their submission. No entry
+    /// means the command may no longer be asked for; `None` means the hook sent none.
+    exact: HashMap<ApprovalId, Option<ExactCommand>>,
     waiters: HashMap<ApprovalId, oneshot::Sender<ApprovalResolution>>,
     shutting_down: bool,
 }
@@ -1174,9 +1175,7 @@ impl ControlPlane {
             };
 
             inner.persisting.insert(approval_id);
-            if let Some(exact) = exact {
-                inner.exact.insert(approval_id, exact);
-            }
+            inner.exact.insert(approval_id, exact);
 
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
@@ -1583,14 +1582,14 @@ impl ControlPlane {
     }
 
     /// The exact command of the approval that is still open under this id and digest. `None`
-    /// when the hook sent none.
+    /// when the hook sent none. Not found once a resolution has started or the text was dropped.
     pub(crate) fn exact_command(
         &self,
         approval_id: ApprovalId,
         expected_payload_sha256: [u8; 32],
     ) -> Result<Option<ExactCommand>, ResolveFailure> {
         let inner = self.lock_broker();
-        if inner.persisting.contains(&approval_id) {
+        if inner.persisting.contains(&approval_id) || inner.resolving.contains(&approval_id) {
             return Err(ResolveFailure::Cas(CasRejectReason::NotFound));
         }
         inner
@@ -1604,7 +1603,11 @@ impl ControlPlane {
         {
             return Err(ResolveFailure::Cas(CasRejectReason::NotFound));
         }
-        Ok(inner.exact.get(&approval_id).cloned())
+        inner
+            .exact
+            .get(&approval_id)
+            .cloned()
+            .ok_or(ResolveFailure::Cas(CasRejectReason::NotFound))
     }
 
     /// Resolves a pending approval with atomic compare-and-swap SHA-256 verification across
