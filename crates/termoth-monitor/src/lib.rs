@@ -305,6 +305,10 @@ mod tests {
         records.push(record(104, 103, "ssh"));
         assert!(elsewhere(&records));
         records.pop();
+        // Read through a link, GNU screen carries its version.
+        records.push(record(104, 103, "screen-5.0.0"));
+        assert!(elsewhere(&records));
+        records.pop();
         // `mosh` starts as `perl`, and the name first seen stays.
         let renamed = aggregate::aggregate_with_current_names(
             &records,
@@ -315,6 +319,21 @@ mod tests {
             |_| None,
         );
         assert!(renamed.panes.iter().any(|pane| pane.shows_another_place));
+        // A version manager's shim is seen before it execs the agent.
+        let shimmed = aggregate::aggregate_with_current_names(
+            &records,
+            10,
+            None,
+            &targets,
+            |pid| (pid == 101).then(|| "claude".to_owned()),
+            |_| None,
+        );
+        assert!(
+            shimmed
+                .panes
+                .iter()
+                .any(|pane| pane.foreground_process.as_deref() == Some("claude"))
+        );
         // What lies below the deepest process looked at is unknown.
         let last = 100 + MAX_TREE_DEPTH as u32;
         let mut deep = vec![record(100, 1, "zsh")];

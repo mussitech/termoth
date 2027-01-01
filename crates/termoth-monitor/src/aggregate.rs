@@ -152,7 +152,8 @@ pub fn aggregate_process_tree(
 
 /// [`aggregate_process_tree`] for records whose names may be stale: a process keeps the name it was
 /// first seen with, even after `exec`. `current_name` is asked only inside pane trees. It names the
-/// pane in place of a shell or a wrapper; for `shows_another_place` either name counts.
+/// pane in place of a shell or a wrapper, and when only it is a coding agent's (a version manager's
+/// shim that ran `exec`); for `shows_another_place` either name counts.
 /// `started_at_ms` is asked only about the process of each pane's agent: the `start_time` of a
 /// record is in whole seconds, too coarse to tell what was said before it from what it said.
 pub(crate) fn aggregate_with_current_names(
@@ -246,7 +247,13 @@ pub(crate) fn aggregate_with_current_names(
                 elsewhere |= first_name.as_deref().is_none_or(shows_another_place)
                     || current.as_deref().is_some_and(shows_another_place);
                 let name = first_name.map(|name| match current {
-                    Some(current) if is_shell_or_wrapper(&name) => current,
+                    Some(current)
+                        if is_shell_or_wrapper(&name)
+                            || (CodingAgent::from_process_name(&name).is_none()
+                                && CodingAgent::from_process_name(&current).is_some()) =>
+                    {
+                        current
+                    }
                     _ => name,
                 });
                 if let Some(name) = name {

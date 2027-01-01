@@ -25,7 +25,8 @@ mod macos {
         started_at_us: u64,
         /// Kept through `exec`, as on the other systems.
         first_name: String,
-        cpu_time_ns: u64,
+        /// `None` when it could not be read.
+        cpu_time_ns: Option<u64>,
         read_at: Instant,
     }
 
@@ -47,22 +48,27 @@ mod macos {
             for pid in pids {
                 let usage = process_usage(pid);
                 let read_at = Instant::now();
-                let started_at_us = usage.map_or(0, |usage| usage.started_at_us);
-                let cpu_time_ns = usage.map_or(0, |usage| usage.cpu_time_ns);
-                // Another start time means the id now names another process.
-                let last = self
-                    .seen
-                    .remove(&pid)
-                    .filter(|last| last.started_at_us == started_at_us);
-                let cpu_percent = last.as_ref().map_or(0.0, |last| {
-                    let elapsed = read_at.duration_since(last.read_at).as_nanos();
-                    let used = cpu_time_ns.saturating_sub(last.cpu_time_ns);
-                    if elapsed == 0 {
-                        0.0
-                    } else {
-                        (used as f64 / elapsed as f64 * 100.0) as f32
-                    }
+                // A refused CPU time reads as `0`.
+                let cpu_time_ns = usage
+                    .map(|usage| usage.cpu_time_ns)
+                    .filter(|time| *time > 0);
+                // Another start time means the id now names another process. A failed reading
+                // does not: what is known of it stays.
+                let last = self.seen.remove(&pid).filter(|last| {
+                    usage.is_none_or(|usage| usage.started_at_us == last.started_at_us)
                 });
+                let started_at_us = usage
+                    .map(|usage| usage.started_at_us)
+                    .or_else(|| last.as_ref().map(|last| last.started_at_us))
+                    .unwrap_or(0);
+                let cpu_percent = last
+                    .as_ref()
+                    .and_then(|last| {
+                        let used = cpu_time_ns?.saturating_sub(last.cpu_time_ns?);
+                        let elapsed = read_at.duration_since(last.read_at).as_nanos();
+                        (elapsed > 0).then_some((used as f64 / elapsed as f64 * 100.0) as f32)
+                    })
+                    .unwrap_or(0.0);
                 let first_name = match last {
                     Some(last) => last.first_name,
                     None => {
@@ -105,8 +111,8 @@ mod macos {
 
     /// The executable's file name. The path has symlinks followed, and the name a process was
     /// started by is only found among its arguments, so a link reads as its target.
-    // shortcut: only `claude` is known to install as a link to a file with another name that the
-    // agent list does not match; add a rule here when another does.
+    // shortcut: a link to a file with another name is known only for `claude` (here) and for GNU
+    // screen, socat and netcat (`shows_another_place`); add a rule when another turns up.
     pub(crate) fn name_of_path(path: &Path) -> Option<String> {
         let mut parts = path.iter().rev();
         let file = parts.next()?;
