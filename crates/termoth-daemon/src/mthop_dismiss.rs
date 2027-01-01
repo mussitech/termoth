@@ -23,6 +23,9 @@ use crate::mthop_command::{
 };
 use crate::mthop_forget::read_bus;
 
+/// The one failure after which nobody knows whether the question was closed.
+pub const MTHOP_DISMISS_UNCONFIRMED: &str = "could not read the mthop bus to confirm";
+
 /// The first `mthop` with `close`.
 const CLOSE_SINCE: Version = (0, 2, 1, true);
 const NO_BUS: &str = "no mthop bus is configured";
@@ -243,9 +246,7 @@ fn done(
             let outcome = match before {
                 Err(why) => MthopDismissOutcome::Refused(why),
                 Ok(_) => match after.as_ref().and_then(|after| after.get(index)) {
-                    None => MthopDismissOutcome::Failed(
-                        "could not read the mthop bus to confirm".to_owned(),
-                    ),
+                    None => MthopDismissOutcome::Failed(MTHOP_DISMISS_UNCONFIRMED.to_owned()),
                     Some(Err(MthopDismissRefusal::AlreadyClosed)) => MthopDismissOutcome::Closed,
                     Some(&Err(why)) => MthopDismissOutcome::Refused(why),
                     Some(Ok(_)) => MthopDismissOutcome::Failed(reason.to_owned()),

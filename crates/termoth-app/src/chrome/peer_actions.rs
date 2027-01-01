@@ -225,6 +225,8 @@ impl ForgetPlan {
         let names: Vec<ListedName> = listed
             .into_iter()
             .map(|target| ListedName {
+                asked: None,
+                quote: None,
                 name: target.name.clone().into(),
                 note: (target.request.pending_messages > 0)
                     .then(|| format!("{} undelivered", target.request.pending_messages).into()),

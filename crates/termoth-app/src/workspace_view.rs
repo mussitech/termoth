@@ -1,4 +1,6 @@
 mod agent_bar;
+mod deny_field;
+mod dismiss;
 mod local_files;
 mod quota;
 mod resume;
@@ -17,10 +19,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div,
     Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
-    KeyDownEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Size, SpringAnimation,
-    SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
-    canvas, div, px,
+    KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Size,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task,
+    WeakEntity, Window, canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -44,6 +46,7 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
+use self::deny_field::{DenyField, HubShortcut};
 use self::resume::ResumeState;
 use self::update_flow::UpdateFlow;
 use crate::agent_panes::{PaneBar, pane_bar};
@@ -194,40 +197,96 @@ enum JumpTrigger {
 
 /// Keeps the `Enter` that made a jump, or the key that acted in a sheet, from reaching what
 /// comes next while it auto-repeats. It cannot trust `is_held`: gpui on X11 never sets it, and
-/// may send a key-up between repeats.
+/// on macOS it is `false` on the repeats of keys that go through the input context, as `Escape`.
 #[derive(Debug, Default)]
 struct EnterRepeatGuard {
     /// The last press it counts from; `None` when it is off.
     last_press: Option<Instant>,
-    /// It counts `Space`, not `Enter`.
-    space: bool,
+    /// The key it counts.
+    key: &'static str,
+    /// Whether only the release of the key ends the guard.
+    until_release: bool,
 }
 
 impl EnterRepeatGuard {
+    /// `Enter` and `Space` can be armed after their release, as when a jump ends later, so a
+    /// quiet gap ends their guard.
     fn arm(&mut self, now: Instant) {
-        self.last_press = Some(now);
-        self.space = false;
+        self.arm_key(now, "enter", false);
     }
 
     fn arm_space(&mut self, now: Instant) {
+        self.arm_key(now, "space", false);
+    }
+
+    /// So that a held `Escape` closes only what it closed first. It is armed by the press, so
+    /// its release is still to come. On X11 gpui may send one between two repeats, so there
+    /// the quiet gap ends the guard.
+    fn arm_escape(&mut self, now: Instant, compositor: &str) {
+        self.arm_key(now, "escape", compositor != "X11");
+    }
+
+    fn arm_key(&mut self, now: Instant, key: &'static str, until_release: bool) {
         self.last_press = Some(now);
-        self.space = true;
+        self.key = key;
+        self.until_release = until_release;
     }
 
-    fn disarm(&mut self) {
-        self.last_press = None;
+    fn released(&mut self, key: &str) {
+        if self.until_release && key == self.key {
+            self.last_press = None;
+        }
     }
 
-    /// Whether to drop this key press. A dropped one extends the guard; any other ends it.
+    /// A release may never reach a window that lost the focus, so from here the quiet gap ends
+    /// the guard of `Escape`. The gap starts again, for a key still held when the focus returns.
+    fn focus_changed(&mut self, now: Instant) {
+        if self.key == "escape" && self.last_press.is_some() {
+            self.last_press = Some(now);
+            self.until_release = false;
+        }
+    }
+
+    /// A mouse press does not stop a held `Escape` from repeating.
+    fn clicked(&mut self) {
+        if self.key != "escape" {
+            self.last_press = None;
+        }
+    }
+
+    /// Whether to drop this key press. A dropped one extends the guard; another key ends it.
     fn drops(&mut self, key: &str, is_held: bool, now: Instant) -> bool {
         let Some(last) = self.last_press else {
             return false;
         };
-        let armed = if self.space { "space" } else { "enter" };
-        let repeat = key == armed
-            && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
+        let soon = now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP;
+        // shortcut: on X11 a key whose first repeat comes after the gap gets through; ask the
+        // X server for its repeat state if someone meets that.
+        let repeat = key == self.key && (is_held || self.until_release || soon);
         self.last_press = repeat.then_some(now);
         repeat
+    }
+}
+
+/// The arrow that is down, to tell a repeat of one where `is_held` does not: on macOS.
+#[derive(Debug, Default)]
+struct ArrowDown(Option<&'static str>);
+
+impl ArrowDown {
+    /// Whether this press of `key` is a repeat of an arrow.
+    fn repeats(&mut self, key: &str, is_held: bool) -> bool {
+        let arrow = match key {
+            "up" => "up",
+            "down" => "down",
+            _ => return false,
+        };
+        self.0.replace(arrow) == Some(arrow) || is_held
+    }
+
+    fn released(&mut self, key: &str) {
+        if self.0 == Some(key) {
+            self.0 = None;
+        }
     }
 }
 
@@ -574,7 +633,7 @@ pub struct WorkspaceView {
     /// Hash of the raw pane titles behind the inspector's pane labels.
     hook_labels_key: u64,
     asks_hub_generation: u64,
-    asks_hub_deny_reason_editing: Option<String>,
+    asks_hub_deny: DenyField,
     asks_hub_scroll_handle: ScrollHandle,
     asks_hub_action_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
@@ -598,6 +657,7 @@ pub struct WorkspaceView {
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
+    question_dismiss: dismiss::QuestionDismiss,
     workspace_close: Option<workspace_close::CloseDialog>,
     workspace_close_check: Option<workspace_close::CloseCheck>,
     /// The daemon's process id and each terminal's shell, as last listed.
@@ -623,6 +683,7 @@ pub struct WorkspaceView {
     /// A press went to a pane: the rest of its click sequence must not reach that terminal.
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
+    arrow_down: ArrowDown,
     /// When each waiting pane was seen to start waiting.
     waiting_seen_ms: HashMap<PaneId, u64>,
     agent_bar: AgentBar,
@@ -650,8 +711,6 @@ pub struct WorkspaceView {
     reduced_motion: SavedSwitch,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
-    /// Deny reason set aside by About, as `(ask id, draft)`, for the next time the hub opens.
-    parked_deny_reason: Option<(String, String)>,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -754,6 +813,7 @@ impl WorkspaceView {
             }
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.enter_repeat_guard.focus_changed(Instant::now());
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -939,7 +999,7 @@ impl WorkspaceView {
             hook_inspector: HookInspectorState::default(),
             hook_labels_key: 0,
             asks_hub_generation: 0,
-            asks_hub_deny_reason_editing: None,
+            asks_hub_deny: DenyField::default(),
             asks_hub_scroll_handle: ScrollHandle::default(),
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
@@ -958,6 +1018,7 @@ impl WorkspaceView {
             peer_list_area: PeerListArea::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
+            question_dismiss: dismiss::QuestionDismiss::default(),
             workspace_close: None,
             workspace_close_check: None,
             pane_pids: (None, Vec::new()),
@@ -972,6 +1033,7 @@ impl WorkspaceView {
             keyless_pane: None,
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
+            arrow_down: ArrowDown::default(),
             waiting_seen_ms: HashMap::new(),
             agent_bar: AgentBar::default(),
             sidebar_scroll: ScrollHandle::new(),
@@ -995,7 +1057,6 @@ impl WorkspaceView {
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
-            parked_deny_reason: None,
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -1336,9 +1397,10 @@ impl WorkspaceView {
             self.clear_all_canvas_searches(cx);
             self.find_bar.close();
         }
+        self.question_dismiss.close_dialog();
         if self.control_plane.asks_hub.open {
-            self.control_plane.close_asks_hub();
             self.cancel_asks_hub_deny_reason_editing();
+            self.control_plane.close_asks_hub();
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
             }
@@ -2617,38 +2679,86 @@ impl WorkspaceView {
             })
     }
 
+    /// Closes the deny field for anything but the person ending it.
     fn cancel_asks_hub_deny_reason_editing(&mut self) {
-        self.asks_hub_deny_reason_editing = None;
+        self.asks_hub_deny
+            .close(&self.control_plane.asks_hub.deny_reason_draft);
         self.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
-    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
-        let editing_id = self.asks_hub_deny_reason_editing.as_deref()?;
-        let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
-            == Some(editing_id)
-            && self.ask_is_actionable(editing_id);
-        if still_valid {
-            Some(editing_id.to_owned())
-        } else {
-            self.cancel_asks_hub_deny_reason_editing();
-            None
+    fn end_asks_hub_deny_reason_editing(&mut self) {
+        self.asks_hub_deny.end();
+        self.control_plane.asks_hub.clear_deny_reason_draft();
+    }
+
+    fn payload_of(&self, ask_id: &str) -> Option<[u8; 32]> {
+        self.control_plane
+            .pending_asks
+            .iter()
+            .find(|ask| ask.ask_id == ask_id)
+            .and_then(|ask| ask.payload_sha256)
+    }
+
+    /// A click on an ask. On another one it closes the field, and the shortcuts then wait for
+    /// one more act.
+    fn act_on_ask(&mut self, ask_id: &str) {
+        match self.asks_hub_deny.editing() {
+            Some(editing) if editing != ask_id => self.cancel_asks_hub_deny_reason_editing(),
+            _ => self.asks_hub_deny.act(),
         }
+    }
+
+    /// Only the person asks for the field: "Deny with reason…".
+    fn begin_deny_reason(&mut self, ask_id: String) {
+        self.act_on_ask(&ask_id);
+        if !self.control_plane.select_ask(&ask_id)
+            || !self.ask_is_actionable(&ask_id)
+            || self.asks_hub_deny.editing() == Some(ask_id.as_str())
+        {
+            return;
+        }
+        self.control_plane.asks_hub.clear_deny_reason_draft();
+        let payload = self.payload_of(&ask_id);
+        if let Some(kept) = self.asks_hub_deny.open(ask_id, payload) {
+            self.control_plane.asks_hub.set_deny_reason_draft(&kept);
+        }
+    }
+
+    /// Run after every change to the pending asks: a field and a kept text go with their
+    /// approval and its command.
+    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
+        let editing = self.asks_hub_deny.editing().map(str::to_owned);
+        let editing = editing.filter(|id| {
+            let still_valid = self.control_plane.asks_hub.selected_ask_id.as_deref()
+                == Some(id.as_str())
+                && self.ask_is_actionable(id)
+                && self.payload_of(id) == self.asks_hub_deny.payload_sha256();
+            if !still_valid {
+                self.cancel_asks_hub_deny_reason_editing();
+            }
+            still_valid
+        });
+        // Until the first snapshot of a connection an approval not listed may still be open.
+        if self.control_plane.has_snapshot() {
+            let asks = &self.control_plane.pending_asks;
+            self.asks_hub_deny.forget_unless(|ask_id, payload| {
+                asks.iter()
+                    .any(|ask| ask.ask_id == ask_id && ask.payload_sha256 == payload)
+            });
+        }
+        editing
     }
 
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.control_plane.open_asks_hub();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
-        self.cancel_asks_hub_deny_reason_editing();
-        if let Some((ask_id, draft)) = self.parked_deny_reason.take()
-            && self.ask_is_actionable(&ask_id)
-            && self.control_plane.select_ask(&ask_id)
-        {
-            self.control_plane.asks_hub.set_deny_reason_draft(&draft);
-            self.asks_hub_deny_reason_editing = Some(ask_id);
-        }
+        self.asks_hub_deny
+            .list_opened(&self.control_plane.asks_hub.deny_reason_draft);
+        self.control_plane.asks_hub.clear_deny_reason_draft();
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
+        self.dismiss_on_hub_opened(cx);
         self.sync_control_plane_active();
         self.daemon
             .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -2656,8 +2766,8 @@ impl WorkspaceView {
     }
 
     fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
+        self.control_plane.close_asks_hub();
         if !self.is_approval_surface_visible() {
             self.asks_hub_action_guard_until = None;
         }
@@ -2695,12 +2805,8 @@ impl WorkspaceView {
 
     /// Opens Settings on About, for the application menu.
     pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings closes what is open: a rename is committed, a deny reason is set aside.
+        // Settings closes what is open: a rename is committed, the asks list closes.
         self.dismiss_inline_rename_if_active(window, cx);
-        if let Some(ask_id) = self.sync_asks_hub_deny_reason_editing() {
-            let draft = self.control_plane.asks_hub.deny_reason_draft.clone();
-            self.parked_deny_reason = Some((ask_id, draft));
-        }
         self.open_settings(SettingsSection::About, window, cx);
         cx.notify();
     }
@@ -2786,14 +2892,17 @@ impl WorkspaceView {
             return;
         }
         // Only preserve the deny-reason draft when actively editing the exact target ask.
-        if self.asks_hub_deny_reason_editing.as_deref() != Some(ask_id) {
+        if self.asks_hub_deny.editing() != Some(ask_id) {
             self.cancel_asks_hub_deny_reason_editing();
         }
         let _ = self.control_plane.select_ask(ask_id);
         let Some(req) = self.control_plane.begin_resolution(ask_id, decision) else {
             return;
         };
-        self.asks_hub_deny_reason_editing = None;
+        // Sent from its own field.
+        if self.asks_hub_deny.editing().is_some() {
+            self.asks_hub_deny.end();
+        }
         let reason = match req.decision {
             ApprovalDecision::Approve => None,
             ApprovalDecision::Deny => req.reason.and_then(|raw| {
@@ -2831,8 +2940,8 @@ impl WorkspaceView {
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
-        self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
+        self.control_plane.close_asks_hub();
         self.clear_agent_composer();
         self.reset_peer_list_state();
         self.quota.close_sheet();
@@ -3177,6 +3286,7 @@ impl WorkspaceView {
         self.daemon_build = build;
         self.palette.offer_daemon_restart = self.daemon_build.offers_restart();
         // A confirmation never carries over to another connection.
+        self.dismiss_on_connection_change(cx);
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
         let close = self.workspace_close.take();
@@ -3570,6 +3680,10 @@ impl WorkspaceView {
             }
             _ => return true,
         };
+        if key == "escape" && matches!(open, Confirmation::ForgetPeers) {
+            self.enter_repeat_guard
+                .arm_escape(Instant::now(), cx.compositor_name());
+        }
         match (open, confirm) {
             (Confirmation::AppRestart, true) => self.confirm_app_restart(window, cx),
             (Confirmation::AppRestart, false) => self.cancel_app_restart(window, cx),
@@ -6189,6 +6303,7 @@ impl WorkspaceView {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
+        let arrow_repeats = self.arrow_down.repeats(key, event.is_held);
 
         // 0. Escape cancels an active live-reordering drag and restores pre-drag order cleanly.
         if key == "escape" && self.live_drag.is_some() {
@@ -6218,6 +6333,12 @@ impl WorkspaceView {
         // Holding the inspector shortcut must not open and close it over and over.
         if event.is_held && is_hook_inspector_shortcut(mods, key) {
             cx.stop_propagation();
+            return;
+        }
+
+        if self.handle_dismiss_key(key, mods.shift, event.is_held, cx) {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
 
@@ -6406,7 +6527,7 @@ impl WorkspaceView {
 
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.control_plane.asks_hub.open {
-            if self.asks_hub_deny_reason_editing.is_some() {
+            if self.asks_hub_deny.editing().is_some() {
                 let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing() else {
                     // Target ask disappeared, changed, or became non-actionable while editing:
                     // cancel editing + clear draft and swallow this keystroke so text input never
@@ -6419,7 +6540,7 @@ impl WorkspaceView {
                 };
                 match key {
                     "escape" => {
-                        self.cancel_asks_hub_deny_reason_editing();
+                        self.end_asks_hub_deny_reason_editing();
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -6492,26 +6613,27 @@ impl WorkspaceView {
                 return;
             }
             match key {
-                "up" => {
-                    self.control_plane.select_prev_ask();
-                    self.scroll_asks_hub_to_selected();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    self.control_plane.select_next_ask();
+                "up" | "down" => {
+                    if !arrow_repeats {
+                        self.asks_hub_deny.act();
+                    }
+                    if key == "up" {
+                        self.control_plane.select_prev_ask();
+                    } else {
+                        self.control_plane.select_next_ask();
+                    }
                     self.scroll_asks_hub_to_selected();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "enter" => {
-                    if let Some(pane_id) = self
-                        .control_plane
-                        .selected_ask()
-                        .and_then(|ask| ask.pane_id)
-                        .filter(|pid| self.workspace.contains_pane(*pid))
+                    if self.asks_hub_deny.shortcut(key) == Some(HubShortcut::Jump)
+                        && let Some(pane_id) = self
+                            .control_plane
+                            .selected_ask()
+                            .and_then(|ask| ask.pane_id)
+                            .filter(|pid| self.workspace.contains_pane(*pid))
                     {
                         self.jump_to_pane(pane_id, JumpTrigger::Enter, window, cx);
                         cx.notify();
@@ -6526,40 +6648,27 @@ impl WorkspaceView {
                         && !mods.platform
                         && !mods.alt
                         && !mods.shift
+                        && let Some(shortcut) =
+                            self.asks_hub_deny.shortcut(&key.to_ascii_lowercase())
                     {
-                        match key.to_ascii_lowercase().as_str() {
-                            "s" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                        let selected = self.control_plane.selected_ask().map(|a| a.ask_id.clone());
+                        match (shortcut, selected) {
+                            (HubShortcut::Approve, Some(ask_id)) => {
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
                             }
-                            "v" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.control_plane.toggle_inspect_ask(&ask_id);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                            (HubShortcut::Deny, Some(ask_id)) => {
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                             }
-                            "n" => {
-                                if let Some(ask_id) =
-                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
-                                {
-                                    self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                                return;
+                            (HubShortcut::Inspect, Some(ask_id)) => {
+                                self.control_plane.toggle_inspect_ask(&ask_id);
                             }
+                            (HubShortcut::Dismiss, Some(ask_id)) => {
+                                self.ask_dismiss_questions(Some(&ask_id));
+                            }
+                            (HubShortcut::DismissOld, _) => self.ask_dismiss_questions(None),
                             _ => {}
                         }
+                        cx.notify();
                     }
                     if !ks.is_modifier_key() {
                         cx.stop_propagation();
@@ -7349,12 +7458,9 @@ impl WorkspaceView {
 
         let feedback = self.build_asks_hub_feedback();
 
-        let deny_reason_editing =
-            self.asks_hub_deny_reason_editing
-                .as_deref()
-                .is_some_and(|editing_id| {
-                    selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
-                });
+        let deny_reason_editing = self.asks_hub_deny.editing().is_some_and(|editing_id| {
+            selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
+        });
         let deny_reason_draft = if deny_reason_editing {
             SharedString::from(self.sanitize_control_plane_text(
                 &self.control_plane.asks_hub.deny_reason_draft,
@@ -7372,6 +7478,8 @@ impl WorkspaceView {
             feedback,
             deny_reason_editing,
             deny_reason_draft,
+            keys_held: self.asks_hub_deny.keys_held(),
+            dismiss: self.dismiss_view(),
         }
     }
 
@@ -9659,6 +9767,11 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .capture_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                let key = event.keystroke.key.as_str();
+                this.enter_repeat_guard.released(key);
+                this.arrow_down.released(key);
+            }))
             // The card and hand of a link follow the modifier, also over a pane without focus.
             .on_modifiers_changed(
                 cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
@@ -9670,7 +9783,7 @@ impl Render for WorkspaceView {
                 }),
             )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-                this.enter_repeat_guard.disarm();
+                this.enter_repeat_guard.clicked();
             }))
             .child(count_presses())
             .child(pointer_tracker())
@@ -9752,6 +9865,7 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.daemon
                                 .refresh_control_plane(this.control_plane.timeline_filter_pane);
+                            this.check_dismiss_support(cx);
                             cx.notify();
                         });
                     })
@@ -9769,11 +9883,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
-                                != Some(ask_id.as_str())
-                            {
-                                this.cancel_asks_hub_deny_reason_editing();
-                            }
+                            this.act_on_ask(&ask_id);
                             if this.control_plane.select_ask(&ask_id) {
                                 cx.notify();
                             }
@@ -9802,11 +9912,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.asks_hub.selected_ask_id.as_deref()
-                                != Some(ask_id.as_str())
-                            {
-                                this.cancel_asks_hub_deny_reason_editing();
-                            }
+                            this.act_on_ask(&ask_id);
                             this.control_plane.toggle_inspect_ask(&ask_id);
                             cx.notify();
                         });
@@ -9825,17 +9931,8 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.control_plane.select_ask(&ask_id)
-                                && this.ask_is_actionable(&ask_id)
-                            {
-                                if this.asks_hub_deny_reason_editing.as_deref()
-                                    != Some(ask_id.as_str())
-                                {
-                                    this.control_plane.asks_hub.clear_deny_reason_draft();
-                                }
-                                this.asks_hub_deny_reason_editing = Some(ask_id);
-                                cx.notify();
-                            }
+                            this.begin_deny_reason(ask_id);
+                            cx.notify();
                         });
                     })
                 },
@@ -9843,7 +9940,34 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.cancel_asks_hub_deny_reason_editing();
+                            this.end_asks_hub_deny_reason_editing();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_question: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.ask_dismiss_questions(Some(&ask_id));
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_old_questions: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.ask_dismiss_questions(None);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_dismiss_report: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.clear_dismiss_report();
                             cx.notify();
                         });
                     })
@@ -10106,6 +10230,7 @@ impl Render for WorkspaceView {
             ));
         }
 
+        root = root.children(self.render_dismiss_confirmation(&theme, view.clone()));
         root = root.children(self.render_app_restart(&theme, view.clone()));
         root = root.children(self.render_workspace_close(&theme, view.clone()));
 
@@ -10505,6 +10630,21 @@ mod tests {
         // Another key ends it.
         assert!(!guard.drops("a", false, at(5010)));
         assert!(!guard.drops("enter", false, at(5020)));
+
+        // A held Escape arrives on macOS as not held: only its release ends the guard.
+        guard.arm_escape(at(6000), "");
+        guard.clicked();
+        for ms in [6500, 8000, 12000] {
+            assert!(guard.drops("escape", false, at(ms)), "repeat at {ms} ms");
+        }
+        guard.released("escape");
+        assert!(!guard.drops("escape", false, at(12001)));
+
+        // On X11 a release may be false, so the quiet gap ends it.
+        guard.arm_escape(at(13000), "X11");
+        guard.released("escape");
+        assert!(guard.drops("escape", false, at(13660)));
+        assert!(!guard.drops("escape", false, at(15000)));
     }
 
     #[test]
