@@ -43,7 +43,7 @@ The risk level is only a hint. If anything is unclear, deny the request.
 
 ## Platforms
 
-CI runs `cargo test --workspace` on macOS, Windows and Linux, and runs Clippy on Linux. For Linux, CI builds `libghostty-vt` from the pinned sources in its own step and links that copy; it does not go through `TERMOTH_VT_FROM_SOURCE`. A separate workflow, started by hand, runs `cargo xtask package` on all three systems (on Linux with `TERMOTH_VT_FROM_SOURCE=1`) and starts the packaged daemon and command line. It publishes nothing. There is **no automated check of the window itself** on any platform.
+CI runs `cargo test --workspace` and Clippy on macOS, Windows and Linux. For Linux, CI builds `libghostty-vt` from the pinned sources in its own step and links that copy; it does not go through `TERMOTH_VT_FROM_SOURCE`. A separate workflow, started by hand, runs `cargo xtask package` on all three systems (on Linux with `TERMOTH_VT_FROM_SOURCE=1`) and starts the packaged daemon and command line. It publishes nothing. There is **no automated check of the window itself** on any platform.
 
 | Platform | State |
 | --- | --- |
