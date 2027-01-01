@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, div, px,
+    Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, div,
+    px,
 };
 use termoth_protocol::{
     MthopBusState, MthopPeerStatus, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
@@ -14,9 +15,9 @@ use termoth_theme::CursorState;
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::asks_hub::{
-    AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, format_age, is_ask_escalated,
-    render_ask_meta_badges, render_ask_summary_preview, render_cas_action_buttons,
-    render_cas_inspect_box, render_feedback_banner,
+    AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
+    is_ask_escalated, render_ask_meta_badges, render_ask_summary_preview,
+    render_cas_action_buttons, render_cas_inspect_box, render_feedback_banner,
 };
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
@@ -24,8 +25,8 @@ use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
     UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline, copy_command_button,
     footer_font, format_primary_shortcut, format_secondary_shift_shortcut, is_disallowed_ui_char,
-    mono_metric_font, overlay_hairline, session_badge_with_status, srgb, ui_body_font,
-    ui_label_font, ui_semibold_font,
+    mono_metric_font, overlay_hairline, session_badge_with_status, srgb, text_tooltip,
+    ui_body_font, ui_label_font, ui_semibold_font,
 };
 use crate::control_plane_state::is_ask_resolvable;
 
@@ -43,6 +44,8 @@ const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
 /// The peer filter appears once the list is longer than this.
 pub const PEER_FILTER_MIN_PEERS: usize = 10;
+/// Width a peer name keeps (about 12 characters) before the items beside it give way.
+const PEER_NAME_MIN_WIDTH_PX: f32 = 80.0;
 /// Shown for the person to run: Termoth installs and runs nothing.
 pub const MTHOP_INSTALL_COMMAND: &str = "npm install -g mthop";
 
@@ -1256,8 +1259,14 @@ fn render_peer_groups(
             continue;
         }
         section = section.child(heading(format!("{label} · {}", peers.len())));
-        for peer in peers {
-            section = section.child(render_peer_row(theme, peer, model.now_ms, roster_width));
+        for (index, peer) in peers.iter().enumerate() {
+            section = section.child(render_peer_row(
+                theme,
+                (label, index),
+                peer,
+                model.now_ms,
+                roster_width,
+            ));
         }
     }
 
@@ -1294,8 +1303,14 @@ fn render_peer_groups(
         }
         section = section.child(header);
         if expanded {
-            for peer in &groups.offline {
-                section = section.child(render_peer_row(theme, peer, model.now_ms, roster_width));
+            for (index, peer) in groups.offline.iter().enumerate() {
+                section = section.child(render_peer_row(
+                    theme,
+                    ("OFFLINE", index),
+                    peer,
+                    model.now_ms,
+                    roster_width,
+                ));
             }
         }
     }
@@ -1313,14 +1328,51 @@ fn render_peer_groups(
     section
 }
 
+/// What a peer row drops, in this order, so the name keeps its minimum width.
+#[derive(Clone, Copy)]
+struct PeerRowFit {
+    age: bool,
+    compact_badge: bool,
+    status_word: bool,
+}
+
+fn fit_peer_row(
+    roster_width: f32,
+    name_chars: usize,
+    word_chars: usize,
+    badge_chars: Option<usize>,
+) -> PeerRowFit {
+    // Column and row padding, borders, the dot and its gap.
+    let room = roster_width - 51.0;
+    let name = (name_chars as f32 * 6.3).min(PEER_NAME_MIN_WIDTH_PX);
+    // Each item with the gap before it.
+    let word = word_chars as f32 * 6.0 + 6.0;
+    let chip = |chars: usize| chars as f32 * 5.7 + 16.0;
+    let badge = badge_chars.map_or(0.0, chip);
+    let age = name + badge + word + 30.0 <= room;
+    let compact_badge = !age && name + badge + word > room;
+    let badge = if compact_badge {
+        badge_chars.map_or(0.0, |_| chip(2))
+    } else {
+        badge
+    };
+    PeerRowFit {
+        age,
+        compact_badge,
+        status_word: age || name + badge + word <= room,
+    }
+}
+
 /// One line: status dot, name, optional role tag and badge, status word and last use. The name
-/// has priority for the width: the tag and the unread count only show when they fit.
+/// has priority for the width: the tag and the unread count only show when they fit, and in a
+/// narrow roster the age, the badge text and the status word give way. The tooltip has them all.
 fn render_peer_row(
     theme: &TermothTheme,
+    id: (&'static str, usize),
     peer: &AgentPeerItem,
     now_ms: u64,
     roster_width: f32,
-) -> Div {
+) -> Stateful<Div> {
     let (label_font, _, _) = ui_label_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
     let word = peer_status_label(peer.status);
@@ -1329,13 +1381,44 @@ fn render_peer_row(
     let text_width = |text: &str, glyph: f32| text.chars().count() as f32 * glyph;
     let chip_width = |text: &str| text_width(text, 6.0) + 16.0;
 
-    let badge = if peer.needs_reply_count > 0 {
-        Some((format!("{} reply", peer.needs_reply_count), true))
+    // `(full, compact)` text of the pending badge.
+    let pending_badge = if peer.needs_reply_count > 0 {
+        let count = peer.needs_reply_count;
+        Some((format!("{count} reply"), format!("↩{count}")))
     } else if peer.awaiting_reply_count > 0 {
-        Some((format!("{} asked", peer.awaiting_reply_count), true))
+        let count = peer.awaiting_reply_count;
+        Some((format!("{count} asked"), format!("?{count}")))
     } else {
         None
     };
+    let fit = fit_peer_row(
+        roster_width,
+        peer.name.chars().count(),
+        word.len(),
+        pending_badge.as_ref().map(|(full, _)| full.len()),
+    );
+
+    let mut details = vec![peer.name.clone()];
+    details.extend(peer.agent.clone());
+    for (count, what) in [
+        (peer.needs_reply_count, "to reply"),
+        (peer.awaiting_reply_count, "asked, waiting"),
+        (peer.pending_messages, "unread"),
+    ] {
+        if count > 0 {
+            details.push(SharedString::from(format!("{count} {what}")));
+        }
+    }
+    details.push(SharedString::from(match age.as_deref() {
+        Some("now") => format!("{word} · used just now"),
+        Some(age) => format!("{word} · used {age} ago"),
+        None => word.to_owned(),
+    }));
+
+    let badge = pending_badge.map(|(full, compact)| {
+        let text = if fit.compact_badge { compact } else { full };
+        (text, true)
+    });
     // Column padding, row padding, dot, status word, age and the gaps between them.
     let mut room = roster_width
         - 75.0
@@ -1361,19 +1444,11 @@ fn render_peer_row(
     });
 
     let chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
-        div()
-            .flex_shrink_0()
+        badge_chip(theme, text, bg, border, fg)
             .px(px(4.0))
             .py(px(0.5))
-            .rounded(theme.geometry.radius_compact)
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .font(metric_font.clone())
             .text_size(px(9.5))
             .line_height(px(12.0))
-            .text_color(fg)
-            .child(text)
     };
     let meta = |text: SharedString| {
         div()
@@ -1386,6 +1461,11 @@ fn render_peer_row(
     };
 
     div()
+        .id(SharedString::from(format!(
+            "agent-view-peer-{}-{}",
+            id.0, id.1
+        )))
+        .tooltip(text_tooltip(theme, details))
         .w_full()
         .flex_shrink_0()
         .px(px(8.0))
@@ -1410,7 +1490,9 @@ fn render_peer_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(
+                    (peer.name.chars().count() as f32 * 6.3).min(PEER_NAME_MIN_WIDTH_PX)
+                ))
                 .truncate()
                 .font(label_font)
                 .text_size(px(12.0))
@@ -1446,13 +1528,13 @@ fn render_peer_row(
             };
             chip(SharedString::from(text), bg, border, fg)
         }))
-        .child(meta(SharedString::from(word)))
-        .child(
+        .children(fit.status_word.then(|| meta(SharedString::from(word))))
+        .children(fit.age.then(|| {
             meta(SharedString::from(age.unwrap_or_default()))
                 .w(px(24.0))
                 .flex()
-                .justify_end(),
-        )
+                .justify_end()
+        }))
 }
 
 fn mthop_empty_text(bus: Option<MthopBusState>) -> SharedString {

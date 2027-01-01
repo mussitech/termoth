@@ -2204,8 +2204,13 @@ impl WorkspaceView {
                 .iter()
                 .position(|ask| ask.ask_id == selected_id)
         {
-            self.asks_hub_scroll_handle
-                .scroll_to_item(ask_list_child_index(&self.control_plane.pending_asks, idx));
+            // The first ask sits under its group heading: scroll to the top so both show.
+            let child = if idx == 0 {
+                0
+            } else {
+                ask_list_child_index(&self.control_plane.pending_asks, idx)
+            };
+            self.asks_hub_scroll_handle.scroll_to_item(child);
         }
     }
 
@@ -5815,7 +5820,8 @@ impl WorkspaceView {
             .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
         let live_pane_id = ask.pane_id.filter(|pid| self.workspace.contains_pane(*pid));
         let pane_label = live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
-        let question = agent_question_parties(ask).map(|(asker, asked)| AgentQuestion {
+        let parties = agent_question_parties(ask, &self.control_plane.mthop_peers);
+        let question = parties.map(|(asker, asked)| AgentQuestion {
             asker: SharedString::from(self.sanitize(asker)),
             asked: SharedString::from(self.sanitize(asked)),
             asked_open: self
@@ -5826,14 +5832,24 @@ impl WorkspaceView {
                 .map(|peer| peer.status != MthopPeerStatus::Offline),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
-        let title_sanitized = self.sanitize(&ask.title);
-        let title = if title_sanitized.trim().is_empty() {
-            SharedString::from("Pending ask")
+        // A question between agents is titled from its parties.
+        let title = if question.is_some() {
+            SharedString::default()
         } else {
-            SharedString::from(title_sanitized)
+            let title_sanitized = self.sanitize(&ask.title);
+            if title_sanitized.trim().is_empty() {
+                SharedString::from("Pending ask")
+            } else {
+                SharedString::from(title_sanitized)
+            }
         };
-        let summary_detail = SharedString::from(self.sanitize(&ask.detail));
         let expanded = expanded_id == Some(ask.ask_id.as_str());
+        // The expanded payload replaces the summary.
+        let summary_detail = if expanded {
+            SharedString::default()
+        } else {
+            SharedString::from(self.sanitize(&ask.detail))
+        };
         let expanded_detail = if expanded {
             SharedString::from(self.sanitize_control_plane_multiline(&ask.detail))
         } else {
@@ -5985,6 +6001,13 @@ impl WorkspaceView {
             }
         }
 
+        let mut awaiting_replies: HashMap<&str, u32> = HashMap::new();
+        for ask in &self.control_plane.pending_asks {
+            if let Some((asker, _)) = agent_question_parties(ask, &self.control_plane.mthop_peers) {
+                *awaiting_replies.entry(asker).or_default() += 1;
+            }
+        }
+
         let peers: Vec<AgentPeerItem> = self
             .control_plane
             .mthop_peers
@@ -6008,12 +6031,10 @@ impl WorkspaceView {
                     status: peer.status,
                     pending_messages: peer.pending_messages,
                     needs_reply_count: peer.needs_reply_count,
-                    awaiting_reply_count: self
-                        .control_plane
-                        .pending_asks
-                        .iter()
-                        .filter_map(agent_question_parties)
-                        .fold(0, |count, (asker, _)| count + u32::from(asker == peer.name)),
+                    awaiting_reply_count: awaiting_replies
+                        .get(peer.name.as_str())
+                        .copied()
+                        .unwrap_or(0),
                     last_used_at_ms: peer.last_used_at_ms,
                 }
             })

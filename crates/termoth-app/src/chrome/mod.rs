@@ -21,8 +21,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    App, BoxShadow, Div, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, Rgba,
-    SharedString, Stateful, Styled, Window, div, px,
+    AnyView, App, AppContext as _, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString, Stateful, Styled, Window,
+    div, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
@@ -31,6 +32,46 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
+
+/// Hover text for what a narrow row has no room for, one line per entry.
+#[derive(Debug)]
+struct TextTooltip {
+    theme: TermothTheme,
+    lines: Vec<SharedString>,
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (cap_font, cap_size, cap_lh) = caption_font(&self.theme);
+        div()
+            .max_w(px(320.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .flex()
+            .flex_col()
+            .rounded(px(6.0))
+            .bg(self.theme.colors.grafite)
+            .border_1()
+            .border_color(overlay_hairline(&self.theme))
+            .font(cap_font)
+            .text_size(cap_size)
+            .line_height(cap_lh)
+            .text_color(self.theme.colors.texto)
+            .children(self.lines.iter().cloned())
+    }
+}
+
+/// Builder for `.tooltip(..)` showing `lines`.
+pub fn text_tooltip(
+    theme: &TermothTheme,
+    lines: Vec<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let theme = theme.clone();
+    move |_, cx| {
+        let (theme, lines) = (theme.clone(), lines.clone());
+        cx.new(|_| TextTooltip { theme, lines }).into()
+    }
+}
 
 /// The button beside a command the person runs by hand; the caller adds the click handler.
 pub fn copy_command_button(theme: &TermothTheme, id: &'static str, copied: bool) -> Stateful<Div> {

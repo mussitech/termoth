@@ -369,12 +369,21 @@ impl fmt::Debug for ControlPlaneState {
 }
 
 /// `(asker, asked)` of a question between agents, read from the daemon's `asker -> asked` title.
+/// A name may hold the arrow itself: the split whose `asked` is one of `peers` wins.
 #[must_use]
-pub fn agent_question_parties(ask: &PendingAskSummary) -> Option<(&str, &str)> {
-    match ask.source {
-        PendingAskSource::MthopMessage => ask.title.split_once(" -> "),
-        _ => None,
+pub fn agent_question_parties<'a>(
+    ask: &'a PendingAskSummary,
+    peers: &[MthopPeerSummary],
+) -> Option<(&'a str, &'a str)> {
+    const ARROW: &str = " -> ";
+    if ask.source != PendingAskSource::MthopMessage {
+        return None;
     }
+    ask.title
+        .match_indices(ARROW)
+        .filter_map(|(at, _)| Some((ask.title.get(..at)?, ask.title.get(at + ARROW.len()..)?)))
+        .find(|(_, asked)| peers.iter().any(|peer| peer.name == *asked))
+        .or_else(|| ask.title.split_once(ARROW))
 }
 
 /// Returns `true` when `ask` is an interactive CAS-resolvable approval with both an
@@ -1266,10 +1275,9 @@ impl ControlPlaneState {
 }
 
 fn sort_pending_asks(asks: &mut [PendingAskSummary]) {
-    // Stable sort mirrors `termoth-daemon`: strictly orders P0 -> P1 -> P2 -> P3 while
-    // preserving daemon-computed intra-tier ordering (P0/P1 oldest-first, P2 overdue/deadline-first,
-    // P3 deterministic file/line order).
-    // Questions between agents come last: nothing there is for the person to approve.
+    // Asks for the person come first, ordered P0 -> P3; questions between agents come last,
+    // since there is nothing there to approve. The sort is stable, keeping the daemon's order
+    // within a tier (P0/P1 oldest first, P2 overdue/deadline first, P3 file/line order).
     asks.sort_by_key(|ask| (ask.source == PendingAskSource::MthopMessage, ask.priority));
 }
 
@@ -1442,7 +1450,7 @@ mod tests {
         state.apply_pending_asks(vec![p3_line_10, p2_normal_older], 3);
         assert_eq!(
             state.asks_hub.selected_ask_id.as_deref(),
-            Some("mthop-normal")
+            Some("decision-z-line10")
         );
         state.apply_pending_asks(Vec::new(), 4);
         assert_eq!(state.asks_hub.selected_ask_id, None);

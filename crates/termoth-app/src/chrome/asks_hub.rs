@@ -473,29 +473,45 @@ pub(crate) fn render_feedback_banner(
         )
 }
 
+/// Secondary text of an ask card. `apagado` is below 4.5:1 on the selected card's fill.
+fn meta_ink(theme: &TermothTheme, selected: bool) -> Hsla {
+    if selected {
+        theme.colors.texto
+    } else {
+        theme.colors.apagado
+    }
+}
+
+/// Small bordered label; callers may override its padding and text size.
+pub(crate) fn badge_chip(
+    theme: &TermothTheme,
+    text: SharedString,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> Div {
+    let (metric_font, _, _) = mono_metric_font(theme);
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(theme.geometry.radius_compact)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font(metric_font)
+        .text_size(px(10.5))
+        .line_height(px(14.0))
+        .text_color(fg)
+        .child(text)
+}
+
 /// Shared ask metadata badge row (priority, source, risk, optional truncation indicator, and pane
 /// label) reused by both Pending Asks Hub and Page 2 Agent View.
 pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem) -> Div {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
-    let (metric_font, _, _) = mono_metric_font(theme);
     let (prio_label, prio_bg, prio_border, prio_fg) = priority_badge_spec(theme, item.priority);
     let (risk_label, risk_bg, risk_border, risk_fg) = risk_badge_spec(theme, item.risk_level);
-
-    let badge_chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
-        div()
-            .flex_shrink_0()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(theme.geometry.radius_compact)
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .font(metric_font.clone())
-            .text_size(px(10.5))
-            .line_height(px(14.0))
-            .text_color(fg)
-            .child(text)
-    };
 
     let mut meta_row = div()
         .w_full()
@@ -505,18 +521,21 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
         .gap(px(6.0))
         .overflow_hidden()
         .child(badge_chip(
+            theme,
             SharedString::from(prio_label),
             prio_bg,
             prio_border,
             prio_fg,
         ))
         .child(badge_chip(
+            theme,
             SharedString::from(source_label(item.source)),
             theme.colors.noite,
             chrome_hairline(theme),
             theme.colors.texto,
         ))
         .child(badge_chip(
+            theme,
             SharedString::from(risk_label),
             risk_bg,
             risk_border,
@@ -531,6 +550,7 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
             theme.colors.cursor
         };
         meta_row = meta_row.child(badge_chip(
+            theme,
             SharedString::from("truncated"),
             warn_accent.alpha(0.14),
             warn_accent.alpha(0.38),
@@ -547,7 +567,7 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
                 .font(cap_font)
                 .text_size(cap_size)
                 .line_height(cap_lh)
-                .text_color(theme.colors.apagado)
+                .text_color(meta_ink(theme, item.selected))
                 .child(SharedString::from(format!("· {pane_label}"))),
         );
     }
@@ -941,7 +961,7 @@ pub(crate) fn render_cas_action_buttons(
                     .font(cap_font.clone())
                     .text_size(cap_size)
                     .line_height(cap_lh)
-                    .text_color(theme.colors.apagado)
+                    .text_color(meta_ink(theme, item.selected))
                     .child(hint)
             }))
             .child(
@@ -1258,7 +1278,7 @@ pub fn render_asks_hub(
                         .font(cap_font.clone())
                         .text_size(cap_size)
                         .line_height(cap_lh)
-                        .text_color(theme.colors.apagado)
+                        .text_color(meta_ink(theme, item.selected))
                         .child(SharedString::from(question_status_line(question))),
                 );
             }
@@ -1313,7 +1333,7 @@ pub fn render_asks_hub(
                         .font(cap_font.clone())
                         .text_size(cap_size)
                         .line_height(cap_lh)
-                        .text_color(theme.colors.apagado)
+                        .text_color(meta_ink(theme, item.selected))
                         .cursor_pointer()
                         .hover(move |s| s.bg(subtle_btn_hover_bg).text_color(subtle_btn_hover_fg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {

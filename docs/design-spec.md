@@ -77,7 +77,7 @@ Three groups in this order, each headed with its count; an empty group is not sh
 2. **Running:** the other open sessions.
 3. **Offline:** closed sessions, those with something pending first. Starts collapsed, opens with one click and stays as left while the app runs; collapsed, the header also counts the pending ones.
 
-A row is one line: status dot, name, role tag, badge, status word and short age (`5m`, `2d`). The name has priority for the width: the tag is hidden when the name starts with it or when it does not fit, and so is the unread count. Above `10` sessions a filter field appears; it also searches the offline group.
+A row is one line: status dot, name, role tag, badge, status word and short age (`5m`, `2d`). The name has priority for the width: the tag is hidden when the name starts with it or when it does not fit, and so is the unread count. The name keeps about `12` characters: in a narrow roster the age gives way first, then the badge text turns compact (`↩1` to reply, `?1` asked), then the status word. The row tooltip holds all of it. Above `10` sessions a filter field appears; it also searches the offline group.
 
 ### Pending Asks
 
