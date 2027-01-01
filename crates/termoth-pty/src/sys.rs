@@ -354,8 +354,10 @@ pub(crate) mod unix_reader {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_writer {
     use super::unix_reader::{dup_cloexec, set_cloexec_and_nonblock};
+    use std::fs::File;
     use std::io::{self, Write};
-    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
@@ -367,7 +369,7 @@ pub(crate) mod linux_writer {
     /// Waits for room in the PTY input buffer until told to stop.
     pub(crate) struct WriterGate {
         /// Owned, so that `poll` can never watch a closed and reused descriptor number.
-        fd: OwnedFd,
+        master: File,
         stopped: AtomicBool,
     }
 
@@ -380,7 +382,7 @@ pub(crate) mod linux_writer {
         pub(crate) fn wait_for_room(&self) -> io::Result<bool> {
             while !self.stopped.load(Ordering::Acquire) {
                 let mut fds = libc::pollfd {
-                    fd: self.fd.as_raw_fd(),
+                    fd: self.master.as_raw_fd(),
                     events: libc::POLLOUT,
                     revents: 0,
                 };
@@ -400,39 +402,49 @@ pub(crate) mod linux_writer {
             }
             Ok(false)
         }
-    }
 
-    pub(crate) struct LinuxPtyWriter {
-        inner: Box<dyn Write + Send>,
-        gate: Arc<WriterGate>,
-    }
-
-    impl LinuxPtyWriter {
-        /// Wraps the writer of the master `master_fd`, making that master non-blocking. The
-        /// slave is a separate open file description, so the child's side stays blocking.
-        pub(crate) fn new(
-            master_fd: RawFd,
-            inner: Box<dyn Write + Send>,
-        ) -> io::Result<(Self, Arc<WriterGate>)> {
-            let fd = dup_cloexec(master_fd)?;
-            set_cloexec_and_nonblock(&fd)?;
-            let gate = Arc::new(WriterGate {
-                fd,
-                stopped: AtomicBool::new(false),
-            });
-            let writer = Self {
-                inner,
-                gate: Arc::clone(&gate),
-            };
-            Ok((writer, gate))
+        /// The terminal's end-of-file character, unless it is disabled or cannot be read.
+        fn eof_char(&self) -> Option<u8> {
+            let mut termios = MaybeUninit::<libc::termios>::zeroed();
+            // SAFETY: the descriptor is owned by `self` and `termios` is a valid writable pointer.
+            if unsafe { libc::tcgetattr(self.master.as_raw_fd(), termios.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `termios` is plain integers, zeroed above and filled by `tcgetattr(3)`.
+            let eof = unsafe { termios.assume_init() }.c_cc[libc::VEOF];
+            (eof != 0).then_some(eof)
         }
     }
 
-    impl Write for LinuxPtyWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    /// Used instead of `portable_pty`'s writer, whose drop always sends a newline and EOF: after
+    /// a cut write, those would make a surviving shell run the part of the line it got.
+    pub(crate) struct LinuxPtyWriter {
+        gate: Arc<WriterGate>,
+        /// A write failed, so the input may end in the middle of a line.
+        cut: bool,
+    }
+
+    impl LinuxPtyWriter {
+        /// Writes to the master `master_fd`, making it non-blocking. The slave is a separate
+        /// open file description, so the child's side stays blocking.
+        pub(crate) fn new(master_fd: RawFd) -> io::Result<(Self, Arc<WriterGate>)> {
+            let fd = dup_cloexec(master_fd)?;
+            set_cloexec_and_nonblock(&fd)?;
+            let gate = Arc::new(WriterGate {
+                master: File::from(fd),
+                stopped: AtomicBool::new(false),
+            });
+            let writer = Self {
+                gate: Arc::clone(&gate),
+                cut: false,
+            };
+            Ok((writer, gate))
+        }
+
+        fn write_when_room(&self, buf: &[u8]) -> io::Result<usize> {
             let mut refused_after_room = false;
             loop {
-                match self.inner.write(buf) {
+                match (&self.gate.master).write(buf) {
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     result => return result,
                 }
@@ -449,9 +461,34 @@ pub(crate) mod linux_writer {
                 refused_after_room = true;
             }
         }
+    }
+
+    impl Write for LinuxPtyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let result = self.write_when_room(buf);
+            // `write_all` retries an interrupted write, so that one cuts nothing.
+            if let Err(err) = &result
+                && err.kind() != io::ErrorKind::Interrupted
+            {
+                self.cut = true;
+            }
+            result
+        }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush()
+            Ok(())
+        }
+    }
+
+    impl Drop for LinuxPtyWriter {
+        /// Ends the input as `portable_pty`'s writer does, unless a write was cut.
+        fn drop(&mut self) {
+            if !self.cut
+                && let Some(eof) = self.gate.eof_char()
+            {
+                // Refused when the input buffer is full; there is nothing to do about it here.
+                let _ = (&self.gate.master).write_all(&[b'\n', eof]);
+            }
         }
     }
 }

@@ -459,38 +459,67 @@ fn pty_unix_grandchild_holding_slave_does_not_hang_close() -> Result<(), Box<dyn
 #[cfg(target_os = "linux")]
 #[test]
 fn pty_linux_close_ends_a_write_blocked_on_a_full_input_buffer() -> Result<(), Box<dyn Error>> {
-    /// Kills the process that keeps the terminal open, also when an assertion fails.
-    struct Survivor(String);
-    impl Drop for Survivor {
+    /// Kills every process with the marker in its command line, also when the test fails.
+    struct Leftovers(String);
+    impl Drop for Leftovers {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("kill").arg(&self.0).status();
+            let Ok(processes) = fs::read_dir("/proc") else {
+                return;
+            };
+            for process in processes.flatten() {
+                let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+                if String::from_utf8_lossy(&command).contains(&self.0) {
+                    let _ = std::process::Command::new("kill")
+                        .arg("-KILL")
+                        .arg(process.file_name())
+                        .status();
+                }
+            }
         }
     }
 
-    // The child never reads. `setsid` puts the survivor out of reach of the close's signals.
-    let script = "stty raw -echo; setsid sleep 30 & printf 'survivor=%s;' \"$!\"; exec sleep 30";
+    // A sleep of about 30 s that no other process asks for. Declared before the session, so
+    // that the session is closed first and can start nothing after the sweep.
+    let leftovers = Leftovers(format!("30.{:010}", std::process::id()));
+    // `setsid` puts the survivor, which keeps the terminal open, out of reach of the close's
+    // signals. The child reads one byte and no more.
+    let script = format!(
+        "stty raw -echo; setsid sh -c 'printf \"ready;\"; exec sleep {marker}' & \
+         head -c 1 >/dev/null; printf 'got;'; exec sleep {marker}",
+        marker = leftovers.0
+    );
     let cfg = PtyConfig {
         program: Some("/bin/sh".to_owned()),
-        args: vec!["-c".to_owned(), script.to_owned()],
+        args: vec!["-c".to_owned(), script],
         grace_period_ms: 200,
         ..PtyConfig::default()
     };
     let session = PtySession::spawn(cfg)?;
-    let output = read_until_contains(&session, &mut Vec::new(), ";", Duration::from_secs(5))?;
-    let pid = output
-        .split_once("survivor=")
-        .and_then(|(_, rest)| rest.split_once(';'))
-        .map(|(pid, _)| pid.parse::<u32>())
-        .ok_or("no survivor pid in PTY output")??;
-    let _survivor = Survivor(pid.to_string());
+    let mut output = Vec::new();
+    read_until_contains(&session, &mut output, "ready;", Duration::from_secs(5))?;
 
     let writer = session.writer();
+    let (thread_tx, thread_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    thread::spawn(move || done_tx.send(writer.write_all(&vec![b'x'; 1 << 20])));
-    assert!(
-        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-        "a megabyte fit in the input buffer of a child that does not read"
-    );
+    thread::spawn(move || {
+        let _ = thread_tx.send(fs::read_link("/proc/thread-self"));
+        done_tx.send(writer.write_all(&vec![b'x'; 1 << 20]))
+    });
+    let stat = Path::new("/proc")
+        .join(thread_rx.recv_timeout(Duration::from_secs(5))??)
+        .join("stat");
+
+    // The child got a byte, so the write has started, and a megabyte cannot fit: once its
+    // thread sleeps, it is waiting for room.
+    read_until_contains(&session, &mut output, "got;", Duration::from_secs(5))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&stat)?.contains(") S ") {
+        if Instant::now() >= deadline {
+            return Err("the writing thread never waited for room".into());
+        }
+        thread::yield_now();
+    }
+    assert!(done_rx.try_recv().is_err(), "the write did not block");
 
     session.close()?;
     let written = done_rx
