@@ -129,6 +129,19 @@ fn interactive_shell_request() -> SpawnPaneRequest {
     }
 }
 
+/// Connects a client that is sure to receive every later broadcast.
+///
+/// `connect` returns once the socket is queued, before the daemon registers the client, and a
+/// broadcast is not replayed. The ping reply proves the registration.
+async fn connect_observer(
+    endpoint: &IpcEndpoint,
+) -> Result<(DaemonClient, DaemonEventStream), Box<dyn Error>> {
+    let mut client = DaemonClient::connect(endpoint).await?;
+    let events = client.take_events().ok_or("expected events stream")?;
+    client.ping().await?;
+    Ok((client, events))
+}
+
 async fn wait_for_approval_request(
     events: &mut DaemonEventStream,
     timeout: Duration,
@@ -224,10 +237,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut observer = DaemonClient::connect(&endpoint).await?;
-    let mut events = observer
-        .take_events()
-        .ok_or("expected DaemonEventStream from observer")?;
+    let (observer, mut events) = connect_observer(&endpoint).await?;
 
     // Assemble synthetic secret dynamically so OSS hygiene scanners never mistake it for live creds.
     let fake_aws = ["AKIA", "0123456789ABCDEF"].concat();
@@ -619,10 +629,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut client = DaemonClient::connect(&endpoint).await?;
-    let mut events = client
-        .take_events()
-        .ok_or("expected DaemonEventStream from client")?;
+    let (client, mut events) = connect_observer(&endpoint).await?;
 
     // Submit P1 (Normal) FIRST and P0 (Critical) SECOND so priority sorting must reorder them.
     let p1_digest = compute_payload_sha256(b"p1-safe-command");
@@ -790,8 +797,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         let (_tx, rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move { server.serve_until(rx).await });
 
-        let mut client = DaemonClient::connect(&endpoint).await?;
-        let mut events = client.take_events().ok_or("expected events stream")?;
+        let (client, mut events) = connect_observer(&endpoint).await?;
         let digest1 = compute_payload_sha256(b"first-lifetime-approval");
 
         let submitter = DaemonClient::connect(&endpoint).await?;
@@ -848,8 +854,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         let (_tx, rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move { server.serve_until(rx).await });
 
-        let mut client = DaemonClient::connect(&endpoint).await?;
-        let mut events = client.take_events().ok_or("expected events stream")?;
+        let (client, mut events) = connect_observer(&endpoint).await?;
         let digest2 = compute_payload_sha256(b"second-lifetime-approval");
 
         let submitter = DaemonClient::connect(&endpoint).await?;
@@ -1707,10 +1712,7 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    let mut client = DaemonClient::connect(&endpoint).await?;
-    let mut events = client.take_events().ok_or("expected events stream")?;
-    // A reply proves the daemon registered this client, so it receives the approval broadcast.
-    client.ping().await?;
+    let (client, mut events) = connect_observer(&endpoint).await?;
     let digest = compute_payload_sha256(b"pending-across-duplicate-start");
     let submitter = DaemonClient::connect(&endpoint).await?;
     let submit_task = tokio::spawn(async move {
