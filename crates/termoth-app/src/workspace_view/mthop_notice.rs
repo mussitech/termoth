@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, SharedString, Task, WeakEntity, Window};
+use gpui::{AnyElement, Context, Task, WeakEntity, Window};
 use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
@@ -11,7 +11,7 @@ use super::{JumpTrigger, WorkspaceView, unix_now_ms};
 use crate::chrome::UiAction;
 use crate::chrome::mthop_notice::{
     MTHOP_NOTICE_GAP_PX, MTHOP_NOTICE_HEIGHT_PX, MTHOP_NOTICE_WIDTH_PX, MthopNoticeModel,
-    render_mthop_notice,
+    MthopNoticeWords, render_mthop_notice,
 };
 use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
@@ -26,52 +26,137 @@ const AGENT_VIEW_HEADER_PX: f32 = 48.0;
 pub(super) struct MthopNotice {
     pub(super) questions: QuestionNotices,
     serial: u64,
+    /// `None` until the card is first drawn.
+    corner: Option<Corner>,
     /// Takes the card down; dropping it cancels.
     expiry: Option<Task<()>>,
 }
 
+/// Which corner the card is in. It moves at most once, whatever the program does with the
+/// cursor.
+#[derive(Debug, Clone, Copy)]
+struct Corner {
+    bottom: bool,
+    moved: bool,
+}
+
 impl WorkspaceView {
-    /// Takes in the pending list just applied.
+    /// Takes in the latest pending and peer lists.
     pub(super) fn observe_mthop_questions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Before the first pending list, an empty one would make all that it holds look new.
+        if !self.control_plane.has_snapshot() {
+            return;
+        }
         let appears = self.mthop_notice.questions.is_empty();
+        let in_list = self.control_plane.asks_hub.open && window.is_window_active();
         let mut questions = std::mem::take(&mut self.mthop_notice.questions);
-        let joined = questions.observe(&self.control_plane.pending_asks, unix_now_ms(), |ask| {
-            self.asked_state(ask)
-        });
+        let joined = questions.observe(
+            &self.control_plane.pending_asks,
+            unix_now_ms(),
+            in_list,
+            |ask| self.asked_state(ask),
+        );
         self.mthop_notice.questions = questions;
-        if self.control_plane.asks_hub.open {
-            // The list shows it.
-            self.mthop_notice.questions.dismiss();
-        } else if joined {
+        if joined {
             // Says where the asked session runs, for the card's action.
             self.daemon.list_mthop_peers();
             if appears {
                 self.mthop_notice.serial = self.mthop_notice.serial.wrapping_add(1);
+                self.mthop_notice.corner = None;
             }
-            // A question that joins starts the card's time over.
-            self.mthop_notice.expiry = None;
-            self.time_mthop_notice(window, cx);
         }
+        self.time_mthop_notice(window, cx);
         cx.notify();
     }
 
     /// Runs the card's time only while it can be seen, from the start each time: not while the
-    /// window is behind, nor while an overlay covers the card.
+    /// window is behind, nor while an overlay covers the card. A question that joins does not
+    /// start it over.
     pub(super) fn time_mthop_notice(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let seen = window.is_window_active()
-            && !self.has_overlay()
-            && !self.mthop_notice.questions.is_empty();
-        if !seen {
+        let active = window.is_window_active();
+        if active && self.control_plane.asks_hub.open {
+            // The list shows what the card held.
+            self.mthop_notice.questions.dismiss();
+        }
+        let drawn = self
+            .mthop_notice
+            .questions
+            .shown(&self.control_plane.pending_asks)
+            .first()
+            .is_some_and(|(ask, _)| self.question_texts.contains_key(&ask.ask_id));
+        if !(active && drawn && !self.has_overlay()) {
             self.mthop_notice.expiry = None;
         } else if self.mthop_notice.expiry.is_none() {
             self.mthop_notice.expiry = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 cx.background_executor().timer(LINGER).await;
                 let _ = this.update(cx, |view, cx| {
-                    view.mthop_notice.questions.dismiss();
+                    view.mthop_notice.questions.put_away(unix_now_ms());
                     cx.notify();
                 });
             }));
         }
+    }
+
+    /// For each frame: notes that the card is in view, and keeps its corner off the line the
+    /// cursor is on and off the find bar.
+    pub(super) fn place_mthop_notice(
+        &mut self,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.time_mthop_notice(window, cx);
+        if self.mthop_notice.expiry.is_some() {
+            self.mthop_notice.questions.saw();
+        }
+        if self.mthop_notice.questions.is_empty() {
+            self.mthop_notice.corner = None;
+            return;
+        }
+        let corner = self.mthop_notice.corner;
+        let bottom = corner.is_some_and(|corner| corner.bottom);
+        if corner.is_some_and(|corner| corner.moved)
+            || !self.mthop_notice_covers(bottom, theme, window, cx)
+        {
+            self.mthop_notice.corner.get_or_insert(Corner {
+                bottom,
+                moved: false,
+            });
+            return;
+        }
+        self.mthop_notice.corner = Some(Corner {
+            bottom: !bottom,
+            moved: corner.is_some(),
+        });
+    }
+
+    /// Whether the card in that corner would cover what is being typed or searched. Only the
+    /// terminal has either.
+    fn mthop_notice_covers(
+        &self,
+        bottom: bool,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        if !matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
+            return false;
+        }
+        if !bottom && self.find_bar.open {
+            return true;
+        }
+        let (left, width) = mthop_notice_span(window);
+        let top = mthop_notice_top(bottom, true, theme, window);
+        self.workspace
+            .active_pane()
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|pane| pane.canvas.read(cx).cursor_line())
+            .is_some_and(|line| {
+                f32::from(line.top()) < top + MTHOP_NOTICE_HEIGHT_PX
+                    && f32::from(line.bottom()) > top
+                    && f32::from(line.left()) < left + width
+                    && f32::from(line.right()) > left
+            })
     }
 
     /// Where the session asked is in the peer list.
@@ -138,6 +223,8 @@ impl WorkspaceView {
         let ask_id = first.ask_id.clone();
         let pane = (shown.len() == 1).then(|| self.asked_pane(first)).flatten();
         self.mthop_notice.questions.dismiss();
+        // The second click of a double click is not for what comes next.
+        self.swallow_repeat_clicks = true;
         self.dismiss_inline_rename_if_active(window, cx);
         self.blur_agent_composer();
         if let Some(pane_id) = pane {
@@ -150,63 +237,28 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The card, at the top right, or at the bottom right when the top would cover the line the
-    /// cursor is on or the find bar.
+    /// The card, in the corner chosen by [`Self::place_mthop_notice`].
     pub(super) fn render_mthop_notice(
         &self,
         theme: &TermothTheme,
         window: &Window,
         view: WeakEntity<Self>,
-        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let shown = self
             .mthop_notice
             .questions
             .shown(&self.control_plane.pending_asks);
         let &(first, why) = shown.first()?;
-        let (asker, _) = agent_question_parties(first, &self.control_plane.mthop_peers)?;
         let text = self.question_texts.get(&first.ask_id)?;
-        let who = format!("{} asks {}", self.sanitize(asker), text.asked);
-        let (heading, words) = if shown.len() == 1 {
-            (who, text.first_line.clone())
-        } else {
-            (
-                format!("{} questions between agents", shown.len()),
-                SharedString::from(format!("{who}, and {} more", shown.len() - 1)),
-            )
-        };
+        let more = shown.len() - 1;
 
-        let viewport = window.viewport_size();
-        let width = MTHOP_NOTICE_WIDTH_PX
-            .min(f32::from(viewport.width) - 2.0 * MTHOP_NOTICE_GAP_PX)
-            .max(0.0);
         let terminal = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal);
-        let under_header = COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX;
-        let top = if terminal {
-            under_header
-        } else {
-            under_header + AGENT_VIEW_HEADER_PX
-        };
-        let left = f32::from(viewport.width) - MTHOP_NOTICE_GAP_PX - width;
-        let covers_typing = terminal
-            && self
-                .workspace
-                .active_pane()
-                .and_then(|pane_id| self.panes.get(&pane_id))
-                .and_then(|pane| pane.canvas.read(cx).cursor_line())
-                .is_some_and(|line| {
-                    f32::from(line.top()) < top + MTHOP_NOTICE_HEIGHT_PX
-                        && f32::from(line.bottom()) > top
-                        && f32::from(line.right()) > left
-                });
-        let top = if covers_typing || (terminal && self.find_bar.open) {
-            f32::from(viewport.height)
-                - f32::from(theme.geometry.footer_height)
-                - MTHOP_NOTICE_GAP_PX
-                - MTHOP_NOTICE_HEIGHT_PX
-        } else {
-            top
-        };
+        let bottom = self.mthop_notice.corner.is_some_and(|corner| corner.bottom);
+        let (_, width) = mthop_notice_span(window);
+        // What "Go and see" does now: a button that comes to do something else starts over.
+        let pane = (more == 0).then(|| self.asked_pane(first)).flatten();
+        let card = format!("{}-{}", self.mthop_notice.serial, first.ask_id);
+        let target = format!("{card}-{}-{pane:?}", more > 0);
 
         let open: UiAction = {
             let view = view.clone();
@@ -216,22 +268,54 @@ impl WorkspaceView {
         };
         let close: UiAction = Rc::new(move |_, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.mthop_notice.questions.dismiss();
+                this.mthop_notice.questions.put_away(unix_now_ms());
+                this.swallow_repeat_clicks = true;
                 cx.notify();
             });
         });
         Some(render_mthop_notice(
             theme,
             MthopNoticeModel {
-                heading: heading.into(),
-                words,
+                count: (more > 0).then(|| format!("{} questions", shown.len()).into()),
+                asker: text.asker.clone(),
+                asked: text.asked.clone(),
+                words: if more > 0 {
+                    MthopNoticeWords::More(format!("and {more} more").into())
+                } else {
+                    MthopNoticeWords::Quoted(text.first_line.clone())
+                },
                 why: why.words(unix_now_ms(), first.created_at_ms).into(),
-                top,
+                top: mthop_notice_top(bottom && terminal, terminal, theme, window),
                 width,
+                open_id: format!("mthop-notice-open-{target}").into(),
+                close_id: format!("mthop-notice-close-{card}").into(),
                 serial: self.mthop_notice.serial,
             },
             &open,
             &close,
         ))
+    }
+}
+
+/// The card's left edge and width.
+fn mthop_notice_span(window: &Window) -> (f32, f32) {
+    let viewport = f32::from(window.viewport_size().width);
+    let width = MTHOP_NOTICE_WIDTH_PX
+        .min(viewport - 2.0 * MTHOP_NOTICE_GAP_PX)
+        .max(0.0);
+    (viewport - MTHOP_NOTICE_GAP_PX - width, width)
+}
+
+/// The card's top edge: under the header, or above the footer.
+fn mthop_notice_top(bottom: bool, terminal: bool, theme: &TermothTheme, window: &Window) -> f32 {
+    if bottom {
+        f32::from(window.viewport_size().height)
+            - f32::from(theme.geometry.footer_height)
+            - MTHOP_NOTICE_GAP_PX
+            - MTHOP_NOTICE_HEIGHT_PX
+    } else if terminal {
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX
+    } else {
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX + AGENT_VIEW_HEADER_PX
     }
 }

@@ -4,6 +4,11 @@ use std::collections::HashMap;
 
 use termoth_protocol::{ApprovalRiskLevel, PendingAskSource, PendingAskSummary};
 
+/// How long no new card is raised after one left by its close button or by time.
+const QUIET_MS: u64 = 5 * 60_000;
+/// How long a question stays remembered after the last list that had it.
+const REMEMBER_MS: u64 = 60 * 60_000;
+
 /// A question by ask id and send time.
 type Key = (String, u64);
 
@@ -63,16 +68,28 @@ enum Watch {
     Armed,
 }
 
-/// The notices of one window, fed by each pending list.
+/// What is kept of a question listed before.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    watch: Watch,
+    /// When the latest list that had it was taken in.
+    listed_ms: u64,
+}
+
+/// The notices of one window, fed by each pending list and each peer list.
 #[derive(Debug, Default)]
 pub struct QuestionNotices {
-    /// Every question listed while the window runs.
-    // shortcut: never pruned, prune when one window sees many thousands of questions.
-    seen: HashMap<Key, Watch>,
-    /// When the first list of this connection arrived; `None` before it.
+    /// The questions listed in the last hour.
+    seen: HashMap<Key, Seen>,
+    /// When the first list of this connection arrived; `None` before it. Taken back with the
+    /// clock, so that a question sent after it was set back does not look older.
     since_ms: Option<u64>,
     /// When the latest peer list of this connection arrived.
     peers_read_ms: Option<u64>,
+    /// When a card last left by its close button or by time.
+    left_ms: Option<u64>,
+    /// The card. Its questions are spent only by [`Self::saw`], so one that is taken off it
+    /// unseen can raise it again.
     shown: Vec<(Key, Why)>,
 }
 
@@ -89,16 +106,26 @@ impl QuestionNotices {
         self.peers_read_ms = Some(now_ms);
     }
 
-    /// Takes in a pending list, with `asked` reading the latest peer list. `true` when a
-    /// question joined the notice.
+    /// Takes in the latest pending list, with `asked` reading the latest peer list; `in_list`
+    /// while the person has the list of pending asks in front of them. `true` when a question
+    /// joined the card.
     pub fn observe(
         &mut self,
         asks: &[PendingAskSummary],
         now_ms: u64,
+        in_list: bool,
         asked: impl Fn(&PendingAskSummary) -> Asked,
     ) -> bool {
-        let since = self.since_ms;
-        self.since_ms.get_or_insert(now_ms);
+        if in_list {
+            self.dismiss();
+        }
+        let first = self.since_ms.is_none();
+        let since = self.since_ms.map_or(now_ms, |since| since.min(now_ms));
+        self.since_ms = Some(since);
+        let quiet = self
+            .left_ms
+            .and_then(|left| now_ms.checked_sub(left))
+            .is_some_and(|ago| ago < QUIET_MS);
         self.shown
             .retain(|(shown, _)| asks.iter().any(|ask| key(ask) == *shown));
         let mut joined = false;
@@ -116,14 +143,16 @@ impl QuestionNotices {
                 Asked::Cannot(why) => Some(why),
                 Asked::Unknown | Asked::CanAnswer => overdue.then_some(Why::NoAnswer),
             };
-            let was = self.seen.get(&key).copied();
-            // Sent before the first list and not in it: old, only now within the list.
-            let old = since.is_none_or(|since| was.is_none() && ask.created_at_ms < since);
-            let mut watch = match was {
-                Some(Watch::Done) => Watch::Done,
-                _ if old && overdue => Watch::Done,
-                _ if old => Watch::Unchecked,
-                Some(watch) => watch,
+            let mut watch = match self.seen.get(&key) {
+                Some(seen) => seen.watch,
+                // In the first list, or sent before it and only now within a list: old.
+                None if first || ask.created_at_ms < since => {
+                    if overdue {
+                        Watch::Done
+                    } else {
+                        Watch::Unchecked
+                    }
+                }
                 None => Watch::Armed,
             };
             if watch == Watch::Unchecked {
@@ -146,18 +175,41 @@ impl QuestionNotices {
             } else if watch != Watch::Done
                 && let Some(why) = why
             {
-                self.shown.push((key.clone(), why));
-                watch = Watch::Done;
-                joined = true;
+                if in_list {
+                    watch = Watch::Done;
+                } else if !quiet {
+                    self.shown.push((key.clone(), why));
+                    joined = true;
+                }
             }
-            self.seen.insert(key, watch);
+            let listed_ms = now_ms;
+            self.seen.insert(key, Seen { watch, listed_ms });
         }
+        self.seen
+            .retain(|_, seen| now_ms.saturating_sub(seen.listed_ms) < REMEMBER_MS);
         joined
     }
 
-    /// Takes the notice down; its questions raise nothing again.
+    /// The card is in view: its questions raise nothing again.
+    pub fn saw(&mut self) {
+        for (shown, _) in &self.shown {
+            if let Some(seen) = self.seen.get_mut(shown) {
+                seen.watch = Watch::Done;
+            }
+        }
+    }
+
+    /// Takes the card down, for a person who has its questions in front of them.
     pub fn dismiss(&mut self) {
+        self.saw();
         self.shown.clear();
+    }
+
+    /// Takes the card down by its close button or by time. Until a while has passed, what
+    /// needs the person is gathered for the next card.
+    pub fn put_away(&mut self, now_ms: u64) {
+        self.dismiss();
+        self.left_ms = Some(now_ms);
     }
 
     #[must_use]
@@ -216,32 +268,52 @@ mod tests {
             question("late", 11, true),
             question("old", 12, false),
         ];
-        assert!(!notices.observe(&asks, 100, closed));
+        assert!(!notices.observe(&asks, 100, false, closed));
         // What was closed or overdue at connect stays quiet.
         notices.peers_read(110);
-        assert!(!notices.observe(&asks, 120, closed));
+        assert!(!notices.observe(&asks, 120, false, closed));
 
         // A peer list older than the question says nothing about who it was put to.
         asks.push(question("new", 200, false));
-        assert!(!notices.observe(&asks, 210, closed));
+        assert!(!notices.observe(&asks, 210, false, closed));
         notices.peers_read(220);
-        assert!(!notices.observe(&asks, 230, working));
-        assert!(notices.observe(&asks, 240, closed));
+        assert!(!notices.observe(&asks, 230, false, working));
+        assert!(notices.observe(&asks, 240, false, closed));
         assert_eq!(notices.shown(&asks).len(), 1);
-        notices.dismiss();
-        assert!(!notices.observe(&asks, 250, closed));
+
+        // Taken off before it was in view, by the receiver being back, by a list without it
+        // or by a reconnect: it is not spent.
+        assert!(!notices.observe(&asks, 241, false, working));
+        assert!(notices.is_empty());
+        assert!(notices.observe(&asks, 242, false, closed));
+        assert!(!notices.observe(&[], 243, false, closed));
+        assert!(notices.observe(&asks, 244, false, closed));
+        notices.reconnected();
+        assert!(!notices.observe(&asks, 245, false, closed));
+        notices.peers_read(246);
+        assert!(notices.observe(&asks, 247, false, closed));
+        // Once in view it is.
+        notices.saw();
+        assert!(!notices.observe(&asks, 248, false, working));
+        assert!(!notices.observe(&asks, 249, false, closed));
 
         // The deadline needs no peer list, and a question from before raises on it too.
         asks = vec![question("new", 200, true), question("old", 12, true)];
-        assert!(notices.observe(&asks, 300, working));
+        assert!(notices.observe(&asks, 300, false, working));
         let shown: Vec<_> = notices
             .shown(&asks)
             .iter()
             .map(|(ask, why)| (ask.ask_id.clone(), *why))
             .collect();
         assert_eq!(shown, [("old".to_owned(), Why::NoAnswer)]);
-        notices.reconnected();
-        assert!(!notices.observe(&asks, 400, working));
-        assert!(!notices.observe(&asks, 410, working));
+
+        // After a card is put away, what comes waits and then shares one card.
+        notices.put_away(1_000);
+        asks.push(question("first", 1_100, true));
+        assert!(!notices.observe(&asks, 1_200, false, working));
+        asks.push(question("second", 1_300, true));
+        assert!(!notices.observe(&asks, 1_000 + QUIET_MS - 1, false, working));
+        assert!(notices.observe(&asks, 1_000 + QUIET_MS, false, working));
+        assert_eq!(notices.shown(&asks).len(), 2);
     }
 }

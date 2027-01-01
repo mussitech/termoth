@@ -184,6 +184,7 @@ const PEER_FORGOTTEN_HELD_RECHECK: Duration = Duration::from_millis(500);
 
 /// What a tooltip says about one question between agents, redacted.
 struct QuestionText {
+    asker: SharedString,
     asked: SharedString,
     first_line: SharedString,
 }
@@ -4702,6 +4703,8 @@ impl WorkspaceView {
                 self.mthop_notice.questions.peers_read(unix_now_ms());
                 self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
+                // The card follows the sessions as soon as they are known.
+                self.observe_mthop_questions(window, cx);
                 self.expire_peer_notice(cx);
                 self.observe_sessions();
                 cx.notify();
@@ -7201,7 +7204,7 @@ impl WorkspaceView {
             .pending_asks
             .iter()
             .filter_map(|ask| {
-                let (_, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
+                let (asker, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
                 let line = ask.detail.lines().find(|line| !line.trim().is_empty());
                 // Redacted whole, then cut: a cut could split a secret past recognising.
                 let line = self.sanitize(line.unwrap_or_default().trim());
@@ -7212,6 +7215,7 @@ impl WorkspaceView {
                     line
                 };
                 let text = QuestionText {
+                    asker: SharedString::from(self.sanitize(asker)),
                     asked: SharedString::from(self.sanitize(asked)),
                     first_line: SharedString::from(first_line),
                 };
@@ -9802,9 +9806,9 @@ impl Render for WorkspaceView {
             .child(footer);
 
         // An overlay opening or closing draws again, which stops or starts the card's time.
-        self.time_mthop_notice(window, cx);
+        self.place_mthop_notice(&theme, window, cx);
         // Before the overlays, so that each of them covers it.
-        root = root.children(self.render_mthop_notice(&theme, window, view.clone(), cx));
+        root = root.children(self.render_mthop_notice(&theme, window, view.clone()));
 
         // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
         if self.monitor_modal_open {
