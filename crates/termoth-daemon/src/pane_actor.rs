@@ -720,6 +720,18 @@ struct PaneActor {
     compressed_since_activity: bool,
 }
 
+/// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
+/// output bridge shares the PTY and blocks on it, and dropping a runtime waits for that thread, so
+/// the PTY is closed here. After a normal close this does nothing.
+impl Drop for PaneActor {
+    fn drop(&mut self) {
+        let grace = Duration::from_millis(FORCE_CLOSE_GRACE_MS);
+        if let Err(err) = self.pty.close_with_grace(grace) {
+            tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to close a dropped pane");
+        }
+    }
+}
+
 impl PaneActor {
     async fn run(mut self) {
         let mut pending_cmd: Option<PaneCmd> = None;
