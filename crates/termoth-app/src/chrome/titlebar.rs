@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, WindowControlArea, div, px,
+    SharedString, StatefulInteractiveElement, Styled, WindowControlArea, div,
+    prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::PendingAskPriority;
 use termoth_ui::{TermothTheme, mono_font, ui_font};
@@ -203,6 +204,8 @@ pub fn compute_titlebar_layout(
 #[derive(Clone, PartialEq)]
 pub struct TitlebarState {
     pub sidebar_open: bool,
+    /// Some pane waits for the person; marked on the toggle while the sidebar is hidden.
+    pub waiting: bool,
     pub is_fullscreen: bool,
     pub window_width: f32,
     pub active_workspace: Option<SharedString>,
@@ -218,6 +221,7 @@ impl std::fmt::Debug for TitlebarState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TitlebarState")
             .field("sidebar_open", &self.sidebar_open)
+            .field("waiting", &self.waiting)
             .field("is_fullscreen", &self.is_fullscreen)
             .field("window_width", &self.window_width)
             .field("has_active_workspace", &self.active_workspace.is_some())
@@ -332,7 +336,19 @@ pub fn render_titlebar(
             cx.stop_propagation();
             on_toggle_sidebar(window, cx);
         })
-        .child(render_sidebar_icon(sidebar_stroke, sidebar_fill));
+        .relative()
+        .child(render_sidebar_icon(sidebar_stroke, sidebar_fill))
+        .when(state.waiting && !state.sidebar_open, |btn| {
+            btn.child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .right(px(3.0))
+                    .size(px(6.0))
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(theme.colors.cursor),
+            )
+        });
 
     // Recessed Surface Mode Switcher (`Terminal` | `Agents`).
     let well_bg = srgb(0x14, 0x15, 0x17);
@@ -896,6 +912,7 @@ mod tests {
         let tab_canary = "canary-tab-title-9b3e";
         let state = TitlebarState {
             sidebar_open: false,
+            waiting: false,
             is_fullscreen: false,
             window_width: 1280.0,
             active_workspace: Some(SharedString::from(ws_canary)),

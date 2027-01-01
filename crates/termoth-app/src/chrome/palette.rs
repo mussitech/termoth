@@ -40,6 +40,7 @@ pub enum PaletteCommand {
     FocusDown,
     ToggleSidebar,
     ToggleSystemMonitor,
+    NextWaitingTab,
     PendingAsksHub,
     HookInspector,
     ToggleAgentView,
@@ -52,7 +53,7 @@ pub enum PaletteCommand {
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 27] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 28] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -71,6 +72,7 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 27] = [
     PaletteCommand::FocusDown,
     PaletteCommand::ToggleSidebar,
     PaletteCommand::ToggleSystemMonitor,
+    PaletteCommand::NextWaitingTab,
     PaletteCommand::PendingAsksHub,
     PaletteCommand::HookInspector,
     PaletteCommand::ToggleAgentView,
@@ -105,6 +107,7 @@ impl PaletteCommand {
             Self::FocusDown => "Focus Down",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleSystemMonitor => "Toggle System Monitor",
+            Self::NextWaitingTab => "Go to Next Waiting Tab",
             Self::PendingAsksHub => "Pending Asks Hub",
             Self::HookInspector => "Hook Inspector",
             Self::ToggleAgentView => "Toggle Agent View",
@@ -141,7 +144,8 @@ impl PaletteCommand {
             | Self::ToggleSystemMonitor
             | Self::SettingsAndTools
             | Self::About => "View",
-            Self::PendingAsksHub
+            Self::NextWaitingTab
+            | Self::PendingAsksHub
             | Self::HookInspector
             | Self::ToggleAgentView
             | Self::RefreshControlPlane
@@ -167,6 +171,7 @@ impl PaletteCommand {
             Self::FocusDown => Some(format_primary_alt_shortcut("↓")),
             Self::ToggleSidebar => Some(format_primary_shortcut("B")),
             Self::ToggleSystemMonitor => Some(format_secondary_shift_shortcut("M")),
+            Self::NextWaitingTab => Some(format_secondary_shift_shortcut("U")),
             Self::PendingAsksHub => Some(format_primary_shortcut("J")),
             Self::HookInspector => Some(format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY)),
             Self::ToggleAgentView => Some(format_secondary_shift_shortcut("V")),

@@ -19,6 +19,8 @@ pub enum ClickTarget {
     CloseWorkspace(ProjectId),
     WorkspaceMenu(ProjectId),
     AddTab(ProjectId),
+    /// The count of waiting tabs on a workspace header.
+    NextWaiting(ProjectId),
     EmptyRowAdd(ProjectId),
     Tab(TabId),
     CloseTab(TabId),

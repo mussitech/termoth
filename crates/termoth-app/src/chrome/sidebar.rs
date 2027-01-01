@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent, DispatchPhase, Div,
-    FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent,
-    MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString, Stateful,
-    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, fill, point, px, size,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent,
+    DispatchPhase, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
+    Point, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window,
+    canvas, div, ease_out_quint, fill, point, prelude::FluentBuilder as _, px, size,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -20,12 +22,13 @@ use crate::chrome::drag_preview::{
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
-    UiCallback2, UiCallback3, aggregate_cursor_state, caption_font, chrome_hairline, idle_mark,
-    mono_metric_font, overlay_hairline, quiet_session_badge_with_status,
-    render_inline_rename_input, session_glyph_with_status, ui_body_font, ui_label_font,
-    ui_semibold_font, workspace_accent, workspace_active_muted, workspace_active_surface,
-    workspace_branch_ink, workspace_error_ink, workspace_glyph_ink, workspace_hover_surface,
-    workspace_muted, workspace_rail, workspace_section_surface,
+    UiCallback2, UiCallback3, aggregate_cursor_state, blend_hsla, caption_font, chrome_hairline,
+    format_secondary_shift_shortcut, idle_mark, mono_metric_font, overlay_hairline,
+    quiet_session_badge_with_status, render_inline_rename_input, session_glyph_with_status,
+    text_tooltip, ui_body_font, ui_label_font, ui_semibold_font, workspace_accent,
+    workspace_active_muted, workspace_active_surface, workspace_branch_ink, workspace_error_ink,
+    workspace_glyph_ink, workspace_hover_surface, workspace_muted, workspace_rail,
+    workspace_section_surface,
 };
 
 /// Live vertical drag-move geometry when a dragged workspace hovers over another section.
@@ -59,6 +62,13 @@ pub struct SidebarPaneItem {
     pub cursor_state: CursorState,
 }
 
+/// What a tab row says while a pane of it waits for the person.
+#[derive(Debug, Clone)]
+pub struct SidebarWaiting {
+    pub label: &'static str,
+    pub age: Option<SharedString>,
+}
+
 /// Tab entry displayed beneath a workspace section in the sidebar.
 #[derive(Debug, Clone)]
 pub struct SidebarTabItem {
@@ -72,6 +82,7 @@ pub struct SidebarTabItem {
     pub active: bool,
     pub hovered: bool,
     pub cursor_state: CursorState,
+    pub waiting: Option<SidebarWaiting>,
     pub panes: Vec<SidebarPaneItem>,
 }
 
@@ -119,6 +130,7 @@ pub struct SidebarActions {
     pub on_start_rename_pane: UiCallback<PaneId>,
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_new_tab_in_project: UiCallback<ProjectId>,
+    pub on_next_waiting: UiCallback<ProjectId>,
     pub on_new_workspace: UiAction,
     pub on_quick_terminal: UiAction,
     pub on_dismiss_rename: UiAction,
@@ -348,6 +360,79 @@ fn section_attention(project: &SidebarProjectItem) -> Option<CursorState> {
     });
     Some(aggregate_cursor_state(states))
         .filter(|state| matches!(state, CursorState::Stuck | CursorState::NeedsYou))
+}
+
+/// Share of amber mixed into a waiting row that is not the visible one.
+const WAITING_TINT: f32 = 0.09;
+
+/// Amber outline around a waiting tab row, tinted unless the tab is the visible one. A full box,
+/// so it never reads as a workspace rail, even an ochre one. Fades in once.
+fn waiting_mark(theme: &TermothTheme, tab_id: TabId, calm: bool) -> AnyElement {
+    let amber = theme.colors.cursor;
+    let mark = div()
+        .absolute()
+        .top(px(-1.0))
+        .left(px(-1.0))
+        .right(px(-1.0))
+        .bottom(px(-1.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(amber.alpha(if calm { 0.45 } else { 0.9 }))
+        .when(!calm, |mark| mark.bg(amber.alpha(WAITING_TINT)));
+    if theme.source.reduced_motion {
+        return mark.into_any_element();
+    }
+    mark.with_animation(
+        SharedString::from(format!("sidebar-tab-waiting-{}", tab_id.0)),
+        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+        |mark, delta| mark.opacity(delta),
+    )
+    .into_any_element()
+}
+
+/// `! 2` on a workspace header: how many of its tabs wait. A click goes to the next one.
+fn waiting_count(
+    theme: &TermothTheme,
+    project_id: ProjectId,
+    count: usize,
+    actions: &SidebarActions,
+) -> Stateful<Div> {
+    let amber = theme.colors.cursor;
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let on_next_waiting = Rc::clone(&actions.on_next_waiting);
+    let chip = div()
+        .id(SharedString::from(format!(
+            "sidebar-ws-waiting-{}",
+            project_id.0
+        )))
+        .flex_shrink_0()
+        .h(px(16.0))
+        .px(px(5.0))
+        .flex()
+        .items_center()
+        .rounded(theme.geometry.radius_pill)
+        .border_1()
+        .border_color(amber.alpha(0.7))
+        .font(metric_font)
+        .text_size(px(10.5))
+        .line_height(px(13.0))
+        .text_color(amber)
+        .cursor_pointer()
+        .hover(move |s| s.bg(amber.alpha(0.16)))
+        .tooltip(text_tooltip(
+            theme,
+            vec![SharedString::from(format!(
+                "Waiting for you: {count}. Click to go to the next ({} for any workspace)",
+                format_secondary_shift_shortcut("U")
+            ))],
+        ))
+        .child(SharedString::from(format!("! {count}")));
+    sequenced_click(
+        chip,
+        actions,
+        ClickTarget::NextWaiting(project_id),
+        move |_, _, window, cx| on_next_waiting(project_id, window, cx),
+    )
 }
 
 /// Renders the collapsible resizable Workspaces sidebar with borderless accordion sections, color
@@ -673,9 +758,16 @@ pub fn render_sidebar(
                     .child(SharedString::from(tab_count.to_string())),
             );
         }
-        // Stays up during an inline rename, where the input gives up the width.
+        let waiting_tabs = project.tabs.iter().filter(|t| t.waiting.is_some()).count();
+        // Stays up during an inline rename, where the input gives up the width. The waiting count
+        // already says `NeedsYou`.
+        if waiting_tabs > 0 {
+            title_block =
+                title_block.child(waiting_count(theme, project_id, waiting_tabs, actions));
+        }
         if project.collapsed
             && let Some(state) = section_attention(project)
+            && (state == CursorState::Stuck || waiting_tabs == 0)
         {
             // A ring, so it never reads as a second workspace color dot.
             title_block = title_block.child(
@@ -1080,6 +1172,13 @@ pub fn render_sidebar(
             } else {
                 section_surface
             };
+            // The row's own surface takes the amber tint, and so does the badge's cutout ring.
+            let waiting = tab.waiting.as_ref().filter(|_| !is_dragged_ghost);
+            let badge_ring_bg = if waiting.is_some() && !is_tab_active {
+                blend_hsla(badge_ring_bg, theme.colors.cursor, WAITING_TINT)
+            } else {
+                badge_ring_bg
+            };
             let row_muted = if is_tab_active {
                 workspace_active_muted(theme)
             } else {
@@ -1205,7 +1304,34 @@ pub fn render_sidebar(
                     .into_any_element()
             };
 
-            let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
+            let subline_el = if let Some(waiting) = tab.waiting.as_ref() {
+                div()
+                    .w_full()
+                    .h(px(14.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(10.5))
+                    .line_height(px(13.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font(label_font.clone())
+                            .text_color(theme.colors.cursor)
+                            .child(waiting.label),
+                    )
+                    .children(waiting.age.as_ref().map(|age| {
+                        div()
+                            .flex_shrink_0()
+                            .font(metric_font.clone())
+                            .text_color(row_muted)
+                            .child(age.clone())
+                    }))
+            } else if let Some(branch) = tab.subline_branch.as_ref() {
                 div()
                     .w_full()
                     .h(px(14.0))
@@ -1431,6 +1557,11 @@ pub fn render_sidebar(
                 row_inner = row_inner.opacity(0.25);
             }
 
+            if waiting.is_some() {
+                tab_row = tab_row
+                    .relative()
+                    .child(waiting_mark(theme, tab_id, is_tab_active));
+            }
             tab_row = tab_row.child(row_inner);
 
             // Unified tab slot wrapping the tab row and any indented split sub-pane rows so
