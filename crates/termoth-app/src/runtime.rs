@@ -38,6 +38,7 @@ use crate::control_plane_state::{
     ResolutionFeedbackKind,
 };
 use crate::exact_view::{ExactReply, ExactTarget};
+use crate::state_persist::LayoutWrite;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -195,8 +196,19 @@ pub enum SpawnPurpose {
     /// Fresh replacement shell for an existing pane.
     Restart { replacing_pane: PaneId },
     /// Empty shell reopening one terminal of a saved tab, in `fallback` when its own folder is
-    /// gone.
-    Recall { fallback: PathBuf },
+    /// gone. The layout file knows it by `tag`.
+    Recall { fallback: PathBuf, tag: u64 },
+    /// Fresh shell in the place of a terminal that ended before it could be attached to.
+    Reopen { dead: PaneId, fallback: PathBuf },
+}
+
+impl SpawnPurpose {
+    fn fallback(&self) -> Option<&Path> {
+        match self {
+            Self::Recall { fallback, .. } | Self::Reopen { fallback, .. } => Some(fallback),
+            _ => None,
+        }
+    }
 }
 
 /// A folder on a dead mount counts as gone rather than holding the terminals behind it.
@@ -357,6 +369,8 @@ pub enum DaemonUiEvent {
     /// Connected to `termothd` (external or in-process) with the current live pane list.
     Connected {
         existing_panes: Vec<PaneSummary>,
+        /// Which of them were opened with a tag.
+        pane_tags: Vec<(PaneId, u64)>,
         embedded: bool,
         daemon_build: DaemonBuild,
         daemon: DaemonStamp,
@@ -381,6 +395,8 @@ pub enum DaemonUiEvent {
     /// Response to an explicit `list_panes` refresh.
     PaneList {
         panes: Vec<PaneSummary>,
+        /// Which of them were opened with a tag.
+        pane_tags: Vec<(PaneId, u64)>,
         /// When the list was asked for: a terminal opened later may be missing.
         asked_at: Instant,
         connection_generation: u64,
@@ -393,6 +409,11 @@ pub enum DaemonUiEvent {
     },
     /// A [`SpawnPurpose::Recall`] shell did not start.
     RecallFailed { connection_generation: u64 },
+    /// A terminal to attach to has ended meanwhile.
+    PaneGone {
+        pane_id: PaneId,
+        connection_generation: u64,
+    },
     /// A newly spawned pane is ready to be placed in the workspace and attached.
     PaneSpawned {
         pane_id: PaneId,
@@ -571,6 +592,10 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("purpose", purpose)
                 .field("initial_size", initial_size)
+                .finish(),
+            Self::PaneGone { pane_id, .. } => f
+                .debug_struct("PaneGone")
+                .field("pane_id", pane_id)
                 .finish(),
             Self::PaneAttached { attached, .. } => f
                 .debug_struct("PaneAttached")
@@ -1428,6 +1453,7 @@ impl DaemonBridge {
                 identity,
                 daemon,
                 existing_panes,
+                pane_tags,
             } = match opened {
                 Ok(session) => session,
                 Err(failure) => {
@@ -1634,6 +1660,7 @@ impl DaemonBridge {
             if event_tx
                 .send(DaemonUiEvent::Connected {
                     existing_panes,
+                    pane_tags,
                     embedded: is_embedded,
                     daemon_build,
                     daemon,
@@ -1815,11 +1842,12 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         let asked_at = Instant::now();
         self.rt.spawn(async move {
-            match run_rpc(client.list_panes()).await {
-                Ok(panes) => {
+            match list_tagged_panes(&client).await {
+                Ok((panes, pane_tags)) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneList {
                             panes,
+                            pane_tags,
                             asked_at,
                             connection_generation,
                         })
@@ -1898,6 +1926,17 @@ impl DaemonBridge {
         title: Option<String>,
         purpose: SpawnPurpose,
     ) {
+        self.spawn_pane_after(request, title, purpose, None);
+    }
+
+    /// [`Self::spawn_pane`] once the layout that says what the pane is for was `written`.
+    pub fn spawn_pane_after(
+        &self,
+        request: SpawnPaneRequest,
+        title: Option<String>,
+        purpose: SpawnPurpose,
+        written: Option<LayoutWrite>,
+    ) {
         // Refused until accepted: the new pane belongs in the tree of that daemon only.
         let Some((client, connection_generation)) = self
             .pane_connection()
@@ -1909,14 +1948,22 @@ impl DaemonBridge {
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             let mut request = request;
-            if let SpawnPurpose::Recall { fallback } = &purpose
+            if let Some(fallback) = purpose.fallback()
                 && let Some(cwd) = request.cwd.clone()
                 && !folder_exists(cwd).await
             {
                 request.cwd = fallback.to_str().map(str::to_owned);
             }
             let initial_cwd = request.cwd.as_deref().map(PathBuf::from);
-            match run_rpc(client.spawn_pane(request, title)).await {
+            if let Some(written) = written {
+                let _ = tokio::task::spawn_blocking(move || written.wait()).await;
+            }
+            let spawned = if let SpawnPurpose::Recall { tag, .. } = &purpose {
+                run_rpc(client.spawn_pane_tagged(request, *tag)).await
+            } else {
+                run_rpc(client.spawn_pane(request, title)).await
+            };
+            match spawned {
                 Ok(pane_id) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneSpawned {
@@ -1965,6 +2012,14 @@ impl DaemonBridge {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneAttached {
                             attached: Box::new(attached),
+                            connection_generation,
+                        })
+                        .await;
+                }
+                Err(err) if is_pane_gone(&err) => {
+                    let _ = event_tx
+                        .send(DaemonUiEvent::PaneGone {
+                            pane_id,
                             connection_generation,
                         })
                         .await;
@@ -2591,13 +2646,31 @@ async fn identify(client: &DaemonClient) -> Result<(DaemonIdentity, DaemonStamp)
     Ok((identity, stamp))
 }
 
-/// Identity and live panes of a freshly connected daemon. A failure is never an empty list.
+/// The live panes and the tags of those that have one. A failure is never an empty list.
+type TaggedPanes = (Vec<PaneSummary>, Vec<(PaneId, u64)>);
+
+async fn list_tagged_panes(client: &DaemonClient) -> Result<TaggedPanes, DaemonError> {
+    let panes = run_rpc(client.list_panes()).await?;
+    // Asked second, so that no listed pane lacks its tag.
+    let tags = run_rpc(client.list_pane_tags()).await?;
+    Ok((panes, tags))
+}
+
+/// Identity and live panes of a freshly connected daemon.
 async fn read_daemon_state(
     client: &DaemonClient,
-) -> Result<(DaemonIdentity, DaemonStamp, Vec<PaneSummary>), DaemonError> {
+) -> Result<(DaemonIdentity, DaemonStamp, TaggedPanes), DaemonError> {
     let (identity, stamp) = identify(client).await?;
-    let panes = run_rpc(client.list_panes()).await?;
+    let panes = list_tagged_panes(client).await?;
     Ok((identity, stamp, panes))
+}
+
+fn is_pane_gone(err: &DaemonError) -> bool {
+    match err {
+        DaemonError::PaneNotFound(_) => true,
+        DaemonError::Remote { code, .. } => code == "pane_not_found",
+        _ => false,
+    }
 }
 
 async fn report_connection_failure(
@@ -3642,6 +3715,7 @@ struct Session {
     identity: DaemonIdentity,
     daemon: DaemonStamp,
     existing_panes: Vec<PaneSummary>,
+    pane_tags: Vec<(PaneId, u64)>,
 }
 
 struct ConnectFailure {
@@ -3730,13 +3804,14 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
     let event_stream = client.take_events();
     let client = Arc::new(client);
     match read_daemon_state(&client).await {
-        Ok((identity, daemon, existing_panes)) => Ok(Session {
+        Ok((identity, daemon, (existing_panes, pane_tags))) => Ok(Session {
             client,
             event_stream,
             embedded,
             identity,
             daemon,
             existing_panes,
+            pane_tags,
         }),
         Err(err) => {
             tracing::warn!(
