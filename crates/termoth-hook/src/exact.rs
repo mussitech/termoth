@@ -5,14 +5,28 @@ use serde_json::{Map, Value};
 use termoth_protocol::{ExactCommand, ExactPart, ExactText};
 
 use crate::payload::{
-    ARG_KEYS, COMMAND_KEYS, INPUT_KEYS, RepeatedKeys, STANDARD_SHELLS, first_non_empty_str,
-    fold_key, is_blank, is_command_line_key, is_shell_tool, names_command, names_program,
+    ARG_KEYS, COMMAND_KEYS, DIR_KEYS, ENVELOPE_KEYS, INPUT_KEYS, RepeatedKeys, SCALAR_KEYS,
+    STANDARD_SHELLS, TEXT_KEYS, first_non_empty_str, is_blank, is_command_line_key, is_shell_tool,
 };
+
+/// Root fields of the agents' hook calls beyond [`ENVELOPE_KEYS`]. No tool receives them, so they
+/// are not looked into.
+const EVENT_KEYS: [&str; 9] = [
+    "agent_id",
+    "agent_type",
+    "prompt_id",
+    "effort",
+    "permission_suggestions",
+    "transcriptPath",
+    "conversationId",
+    "workspacePaths",
+    "artifactDirectoryPath",
+];
 
 /// `None` when the command is not available as a whole: none is recognised, a command or argument
 /// field has a shape that is not text or a list of text, a key is repeated, so that the tool may
-/// read another value than the one read here, or the payload holds a command, an argument or a text
-/// or list input that is not among the parts returned.
+/// read another value than the one read here, or the payload holds a text, list or object field
+/// that is neither among the parts returned nor known to be harmless.
 pub(crate) fn exact_command(raw_stdin: &[u8]) -> Option<ExactCommand> {
     if serde_json::from_slice::<RepeatedKeys>(raw_stdin).map_or(true, |found| found.0) {
         return None;
@@ -55,8 +69,10 @@ pub(crate) fn exact_command(raw_stdin: &[u8]) -> Option<ExactCommand> {
 enum Holder {
     Root,
     Input,
-    /// Any other object, which counts only when it holds a `CommandLine`.
-    Nested,
+    /// Antigravity's `toolCall`.
+    ToolCall,
+    /// The arguments of a `toolCall`.
+    Args,
 }
 
 #[derive(Default)]
@@ -67,8 +83,9 @@ struct Found {
 
 impl Found {
     fn map(&mut self, map: &Map<String, Value>, holder: Holder) -> Option<()> {
-        let holds_command =
-            holder != Holder::Nested || map.keys().any(|key| is_command_line_key(key));
+        // Below the root and the input, only a `CommandLine` and what is beside it are the command.
+        let holds_command = matches!(holder, Holder::Root | Holder::Input)
+            || map.keys().any(|key| is_command_line_key(key));
         for (key, value) in map {
             let command = COMMAND_KEYS.contains(&key.as_str()) || is_command_line_key(key);
             if holds_command && (command || ARG_KEYS.contains(&key.as_str())) {
@@ -88,37 +105,44 @@ impl Found {
         Some(())
     }
 
-    /// A field that is not collected. `None` when it holds something that may run.
+    /// A field that is not collected. `None` unless it is known to be harmless: keys match exactly
+    /// as the agents send them, so an unknown one counts as something that may run.
     fn uncollected(&mut self, holder: Holder, key: &str, value: &Value) -> Option<()> {
-        let folded = fold_key(key);
-        let listed = |keys: &[&str]| keys.iter().any(|listed| fold_key(listed) == folded);
-        let args = listed(&ARG_KEYS);
-        let input = INPUT_KEYS.contains(&key) || matches!(key, "toolCall" | "tool_call");
-        let dropped = match value {
-            // An object under these is a container: its own fields decide.
-            Value::Object(_) if args || input => false,
-            Value::String(_) | Value::Array(_) if input => true,
-            // A bare number or flag is a setting, such as a time limit.
-            Value::Null | Value::Bool(_) | Value::Number(_) => false,
-            Value::String(shell) if key == "shell" && STANDARD_SHELLS.contains(&shell.as_str()) => {
-                false
+        // Only text, lists and objects can name something to run.
+        if is_blank(value) || matches!(value, Value::Bool(_) | Value::Number(_)) {
+            return Some(());
+        }
+        match (holder, key, value) {
+            (Holder::Root, "toolCall" | "tool_call", Value::Object(call)) => {
+                self.map(call, Holder::ToolCall)
             }
-            // The hook's own field: "transcript" only ends like a script.
-            Value::String(_) if holder == Holder::Root && folded == "transcriptpath" => false,
-            _ => args || listed(&COMMAND_KEYS) || names_command(key) || names_program(key),
-        };
-        if dropped && !is_blank(value) {
-            return None;
+            (Holder::ToolCall, "args", Value::Object(args)) => self.map(args, Holder::Args),
+            (Holder::ToolCall, "name", Value::String(_)) => Some(()),
+            (Holder::Root, "toolCall" | "tool_call", _) => None,
+            (Holder::Root, key, _) if ENVELOPE_KEYS.contains(&key) || EVENT_KEYS.contains(&key) => {
+                Some(())
+            }
+            (_, key, value) => harmless(key, value).then_some(()),
         }
-        self.value(value)
     }
+}
 
-    fn value(&mut self, value: &Value) -> Option<()> {
-        match value {
-            Value::Object(map) => self.map(map, Holder::Nested),
-            Value::Array(items) => items.iter().try_for_each(|item| self.value(item)),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Some(()),
+/// Whether a field of the call changes nothing of what runs.
+fn harmless(key: &str, value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            TEXT_KEYS.contains(&key)
+                || DIR_KEYS.contains(&key)
+                // Antigravity's spelling.
+                || key == "Cwd"
+                || key == "sandbox_permissions"
+                || key == "SafeToAutoRun"
+                || key == "shell" && STANDARD_SHELLS.contains(&text.as_str())
+                || SCALAR_KEYS.contains(&key) && text.bytes().all(|b| b.is_ascii_digit())
         }
+        // Codex's proposed rule.
+        Value::Array(items) => key == "prefix_rule" && items.iter().all(Value::is_string),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
     }
 }
 
@@ -141,9 +165,17 @@ mod tests {
 
     #[test]
     fn a_command_is_given_only_when_nothing_that_may_run_is_left_out() {
-        let cases: [(&str, Option<&[&str]>); 21] = [
+        let cases: [(&str, Option<&[&str]>); 17] = [
             (
-                r#"{"tool_name":"Bash","tool_input":{"command":"ls","timeout":5}}"#,
+                r#"{"session_id":"s","prompt_id":"p","transcript_path":"/t","cwd":"/repo","permission_mode":"default","agent_id":"a","agent_type":"x","effort":{"level":"high"},"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls","description":"List","timeout":5,"run_in_background":false,"dangerouslyDisableSandbox":false},"tool_use_id":"u","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}]}]}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"session_id":"s","turn_id":"t","model":"m","cwd":"/repo","hook_event_name":"PermissionRequest","tool_name":"exec_command","tool_input":{"cmd":"ls","workdir":"/repo","shell":"zsh","justification":"why","sandbox_permissions":"require_escalated","prefix_rule":["ls"],"yield_time_ms":"1000"}}"#,
+                Some(&["ls"]),
+            ),
+            (
+                r#"{"conversationId":"c","stepIdx":2,"workspacePaths":["/repo"],"transcriptPath":"/t","artifactDirectoryPath":"/a","toolCall":{"name":"run_command","args":{"CommandLine":"ls","Cwd":"/repo","WaitMsBeforeAsync":500,"SafeToAutoRun":false,"toolAction":"Running","toolSummary":"List"}}}"#,
                 Some(&["ls"]),
             ),
             (
@@ -151,15 +183,11 @@ mod tests {
                 Some(&["rm", "x"]),
             ),
             (
-                r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
-                Some(&["ls"]),
-            ),
-            (
                 r#"{"tool_name":"Bash","command":"rm","command":"ls"}"#,
                 None,
             ),
             (
-                r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"toolCall":{"command":"rm"}}"#,
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"toolCall":{"script":"rm -rf /"}}"#,
                 None,
             ),
             (
@@ -170,8 +198,9 @@ mod tests {
                 r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":{"args":["rm"]}}}"#,
                 None,
             ),
+            (r#"{"tool_name":"mcp","command":"ls","Script":"rm"}"#, None),
+            (r#"{"tool_name":"mcp","command":"ls","Input":"rm"}"#, None),
             (r#"{"tool_name":"mcp","input":"rm","command":"ls"}"#, None),
-            (r#"{"tool_name":"mcp","input":["rm"],"command":"ls"}"#, None),
             (
                 r#"{"tool_name":"Bash","tool_input":{"command":"sh","input":"rm"}}"#,
                 None,
@@ -185,40 +214,16 @@ mod tests {
                 None,
             ),
             (
-                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"script":"rm -rf ~"}]}}"#,
-                None,
-            ),
-            (
-                r#"{"tool_name":"mcp","command":"ls","Script":"rm -rf ~"}"#,
-                None,
-            ),
-            (
-                r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"toolCall":{"script":"rm -rf /"}}"#,
-                None,
-            ),
-            (
-                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"Script-Args":["rm"]}]}}"#,
-                None,
-            ),
-            (
-                r#"{"tool_name":"mcp","tool_input":{"command":"ls","steps":[{"code":"rm"}]}}"#,
-                None,
-            ),
-            (
                 r#"{"tool_name":"mcp","tool_input":{"command":"ls","shell":"rm"}}"#,
                 None,
             ),
             (
-                r#"{"tool_name":"Bash","transcript_path":"/t","permission_mode":"default","tool_input":{"command":"ls","command_timeout":5,"dangerouslyDisableSandbox":false}}"#,
-                Some(&["ls"]),
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","note":"rm"}}"#,
+                None,
             ),
             (
-                r#"{"tool_name":"exec_command","tool_input":{"cmd":"ls","shell":"zsh","sandbox_permissions":"require_escalated"}}"#,
-                Some(&["ls"]),
-            ),
-            (
-                r#"{"transcriptPath":"/t","toolCall":{"name":"run_command","args":{"CommandLine":"ls","SafeToAutoRun":false}}}"#,
-                Some(&["ls"]),
+                r#"{"tool_name":"mcp","tool_input":{"command":"ls","description":{"run":"rm"}}}"#,
+                None,
             ),
         ];
         for (payload, expected) in cases {

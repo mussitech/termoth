@@ -186,7 +186,7 @@ const PROSE_WORDS: [&str; 10] = [
     "summary",
 ];
 /// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
-const TEXT_KEYS: [&str; 7] = [
+pub(crate) const TEXT_KEYS: [&str; 7] = [
     "description",
     "summary",
     "title",
@@ -196,7 +196,7 @@ const TEXT_KEYS: [&str; 7] = [
     "toolSummary",
 ];
 /// Bounds on waiting and output, quiet for any tool while the value is a number or a boolean.
-const SCALAR_KEYS: [&str; 8] = [
+pub(crate) const SCALAR_KEYS: [&str; 8] = [
     "timeout",
     "timeout_ms",
     "run_in_background",
@@ -254,7 +254,7 @@ pub(crate) const STANDARD_SHELLS: [&str; 21] = [
 /// Root keys that describe the hook call itself. In the flat shape, where the command sits at the
 /// root, every other root key is a field of the call.
 /// Accepted limit: a rare shape, such as root fields beside an empty input, may hide one unannounced.
-const ENVELOPE_KEYS: [&str; 18] = [
+pub(crate) const ENVELOPE_KEYS: [&str; 18] = [
     "hook_event_name",
     "hookEventName",
     "event",
@@ -275,7 +275,7 @@ const ENVELOPE_KEYS: [&str; 18] = [
     "stop_reason",
 ];
 /// Working folder keys, compared without case, `_` or `-`.
-const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
+pub(crate) const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
 const MAX_SHOWN_DIRS: usize = 2;
 const MAX_SHOWN_DIR_BYTES: usize = 200;
 /// Folder bytes kept in the one-line summary, from the end, so the command stays in view.
@@ -1630,15 +1630,9 @@ fn names_runner(key: &str) -> bool {
     let folded = key.to_ascii_lowercase();
     ARG_KEYS.contains(&key)
         || names_command(key)
-        || ["sandbox", "permission"]
+        || ["shell", "sandbox", "permission"]
             .iter()
             .any(|part| folded.contains(part))
-        || names_program(key)
-}
-
-/// Whether a key names a shell, a program or code.
-pub(crate) fn names_program(key: &str) -> bool {
-    key.to_ascii_lowercase().contains("shell")
         || fold_key(key) == "entrypoint"
         || key_words(key).iter().any(|word| {
             matches!(
@@ -1926,7 +1920,7 @@ fn note_omissions(
 }
 
 /// A key without case, `_` or `-`.
-pub(crate) fn fold_key(key: &str) -> String {
+fn fold_key(key: &str) -> String {
     key.chars()
         .filter(|c| !matches!(c, '_' | '-'))
         .map(|c| c.to_ascii_lowercase())
