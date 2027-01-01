@@ -958,6 +958,10 @@ async fn dispatch_client_message(
             let packs = state.control_plane.list_packs(panes);
             DispatchOutcome::Reply(DaemonMessage::PacksList { packs })
         }
+        ClientMessage::MthopBusState => {
+            let bus = state.control_plane.mthop_bus_state().await;
+            DispatchOutcome::Reply(DaemonMessage::MthopBusState { state: bus })
+        }
         ClientMessage::ListMthopPeers => {
             let peers = state.control_plane.list_mthop_peers().await;
             DispatchOutcome::Reply(DaemonMessage::MthopPeersList { peers })

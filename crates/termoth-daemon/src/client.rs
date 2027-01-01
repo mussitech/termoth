@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
-    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MthopPeerSummary,
-    PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
+    MTHOP_BUS_STATE_MIN_MINOR, MthopBusState, MthopPeerSummary, PackSummary, PaneId, PanePidInfo,
+    PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -623,6 +624,18 @@ impl DaemonClient {
         }
     }
 
+    /// Queries why the peer list may be empty. `None` from a daemon too old to answer.
+    pub async fn mthop_bus_state(&self) -> Result<Option<MthopBusState>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_BUS_STATE_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::MthopBusState).await? {
+            DaemonMessage::MthopBusState { state } => Ok(Some(state)),
+            other => Err(unexpected_reply("MthopBusState", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -741,6 +754,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::HookHistoryList(_)
         | DaemonMessage::DaemonInfo { .. }
         | DaemonMessage::PacksList { .. }
+        | DaemonMessage::MthopBusState { .. }
         | DaemonMessage::ExactCommand { .. } => None,
     }
 }
@@ -771,6 +785,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::HookHistoryList(_) => "HookHistoryList",
         DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
         DaemonMessage::PacksList { .. } => "PacksList",
+        DaemonMessage::MthopBusState { .. } => "MthopBusState",
         DaemonMessage::ExactCommand { .. } => "ExactCommand",
     };
     DaemonError::UnexpectedReply { expected, actual }

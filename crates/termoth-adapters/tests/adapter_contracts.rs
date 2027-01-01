@@ -12,12 +12,12 @@ use termoth_adapters::{
     AdapterError, AdapterSignalCapability, AgentKind, AgentTranscriptAdapter, AgyAdapter,
     ClaudeAdapter, CodexAdapter, MAX_HOOK_TIMEOUT_MS, MAX_JSONL_LINE_BYTES, MAX_MARKDOWN_BYTES,
     MAX_PACK_ASKS, MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher,
-    WatchFileKind, load_packs_from_dir, load_workflow_pack_file, parse_decision_entries,
-    parse_decisions_markdown, parse_work_state_markdown, parse_workflow_pack, read_decisions_file,
-    read_work_state_file, scan_packs,
+    WatchFileKind, load_packs_from_dir, load_workflow_pack_file, mthop_bus_state,
+    parse_decision_entries, parse_decisions_markdown, parse_work_state_markdown,
+    parse_workflow_pack, read_decisions_file, read_work_state_file, scan_packs,
 };
 use termoth_protocol::{
-    ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
+    ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopBusState, MthopPeerStatus, PendingAskPriority,
     PendingAskSource, TimelineActor, TimelineDiffOrigin,
 };
 use termoth_redact::{CustomRule, Redactor};
@@ -407,6 +407,13 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
             err,
             Err(AdapterError::UnsupportedSchemaVersion { found, expected: 5 }) if found == version
         ));
+        assert_eq!(
+            err.as_ref().map_err(mthop_bus_state).err(),
+            Some(MthopBusState::UnsupportedVersion {
+                found: version,
+                expected: 5
+            })
+        );
         assert_eq!(fs::read(&other_path)?, other_bytes_before);
         assert_eq!(fs::metadata(&other_path)?.modified()?, other_mtime_before);
     }
@@ -419,6 +426,20 @@ fn mthop_v5_read_only_zero_breakage_and_schema_guard_contract() -> Result<(), Bo
             MthopBridge::open(&link_path),
             Err(AdapterError::UnsafePath { .. })
         ));
+        assert_eq!(
+            MthopBridge::open(&link_path)
+                .map_err(|err| mthop_bus_state(&err))
+                .err(),
+            Some(MthopBusState::Unreadable)
+        );
+    }
+    for missing in ["absent.db", "absent/bus.db"] {
+        assert_eq!(
+            MthopBridge::open(tmp.path().join(missing))
+                .map_err(|err| mthop_bus_state(&err))
+                .err(),
+            Some(MthopBusState::NotFound)
+        );
     }
 
     Ok(())

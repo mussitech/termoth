@@ -7,16 +7,16 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use termoth_adapters::{
-    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, PackScan, counted, notice_ask,
-    read_decisions_file, scan_packs, validate_real_directory,
+    AdapterError, MthopBridge, MthopSnapshot, MthopWalWatcher, PackScan, counted, mthop_bus_state,
+    notice_ask, read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, ExactCommand,
     HookDetail, HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
     MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PackStatus, PackSummary,
-    PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary, ToolLabel,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus,
+    PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
+    TimelineDiffOrigin, TimelineEventSummary, ToolLabel,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
@@ -339,6 +339,7 @@ struct MthopReader {
     redactor: Arc<Redactor>,
     bridge: StdMutex<Option<MthopBridge>>,
     cached_snapshot: StdMutex<Option<MthopSnapshot>>,
+    bus_state: StdMutex<MthopBusState>,
     refresh_slots: Arc<Semaphore>,
 }
 
@@ -357,6 +358,7 @@ impl MthopReader {
             redactor,
             bridge: StdMutex::new(None),
             cached_snapshot: StdMutex::new(None),
+            bus_state: StdMutex::new(MthopBusState::Unreadable),
             refresh_slots: Arc::new(Semaphore::new(MAX_BLOCKING_IO_CONCURRENCY)),
         }
     }
@@ -374,34 +376,15 @@ impl MthopReader {
 
         if let Some(bridge) = bridge_guard.as_ref() {
             match bridge.snapshot(now_ms, &self.redactor) {
-                Ok(snapshot) => {
-                    self.store_cached(&snapshot);
-                    return snapshot;
-                }
-                Err(AdapterError::UnsupportedSchemaVersion { found, expected }) => {
-                    tracing::warn!(
-                        found,
-                        expected,
-                        "mthop bus.db schema version mismatch; returning empty read-only snapshot"
-                    );
-                    *bridge_guard = None;
-                    let empty = empty_mthop_snapshot(now_ms);
-                    self.store_cached(&empty);
-                    return empty;
-                }
-                Err(AdapterError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {
-                    *bridge_guard = None;
-                    let empty = empty_mthop_snapshot(now_ms);
-                    self.store_cached(&empty);
-                    return empty;
-                }
-                Err(AdapterError::UnsafePath { .. } | AdapterError::Io(_)) => {
-                    // File rotated or replaced: drop stale handle and attempt clean re-open.
-                    *bridge_guard = None;
-                }
+                Ok(snapshot) => return self.ready(snapshot),
                 Err(err) => {
-                    tracing::debug!(error = %err, "mthop snapshot failed; re-opening read-only bridge");
                     *bridge_guard = None;
+                    if matches!(mthop_bus_state(&err), MthopBusState::Unreadable) {
+                        // Rotated or replaced file, or a transient error: re-open below.
+                        tracing::debug!(error = %err, "mthop snapshot failed; re-opening read-only bridge");
+                    } else {
+                        return self.failed(now_ms, &err);
+                    }
                 }
             }
         }
@@ -410,38 +393,50 @@ impl MthopReader {
             Ok(bridge) => match bridge.snapshot(now_ms, &self.redactor) {
                 Ok(snapshot) => {
                     *bridge_guard = Some(bridge);
-                    self.store_cached(&snapshot);
-                    snapshot
+                    self.ready(snapshot)
                 }
-                Err(err) => {
-                    tracing::debug!(error = %err, "mthop initial snapshot failed");
-                    let empty = empty_mthop_snapshot(now_ms);
-                    self.store_cached(&empty);
-                    empty
-                }
+                Err(err) => self.failed(now_ms, &err),
             },
-            Err(AdapterError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {
-                let empty = empty_mthop_snapshot(now_ms);
-                self.store_cached(&empty);
-                empty
-            }
-            Err(AdapterError::UnsupportedSchemaVersion { found, expected }) => {
-                tracing::warn!(
-                    found,
-                    expected,
-                    "mthop bus.db schema version mismatch; returning empty read-only snapshot"
-                );
-                let empty = empty_mthop_snapshot(now_ms);
-                self.store_cached(&empty);
-                empty
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "mthop read-only open skipped");
-                let empty = empty_mthop_snapshot(now_ms);
-                self.store_cached(&empty);
-                empty
-            }
+            Err(err) => self.failed(now_ms, &err),
         }
+    }
+
+    fn ready(&self, snapshot: MthopSnapshot) -> MthopSnapshot {
+        self.set_bus_state(MthopBusState::Ready);
+        self.store_cached(&snapshot);
+        snapshot
+    }
+
+    fn failed(&self, now_ms: u64, err: &AdapterError) -> MthopSnapshot {
+        let state = mthop_bus_state(err);
+        if let MthopBusState::UnsupportedVersion { found, expected } = state {
+            tracing::warn!(
+                found,
+                expected,
+                "mthop bus.db schema version mismatch; returning empty read-only snapshot"
+            );
+        } else {
+            tracing::debug!(error = %err, "mthop read-only snapshot skipped");
+        }
+        self.set_bus_state(state);
+        let empty = empty_mthop_snapshot(now_ms);
+        self.store_cached(&empty);
+        empty
+    }
+
+    fn set_bus_state(&self, state: MthopBusState) {
+        *self
+            .bus_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    async fn refresh_state(self: &Arc<Self>) -> MthopBusState {
+        self.refresh_snapshot().await;
+        *self
+            .bus_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn refresh_snapshot(self: &Arc<Self>) -> MthopSnapshot {
@@ -2353,6 +2348,11 @@ impl ControlPlane {
         let mut peers = self.mthop.refresh_snapshot().await.peers;
         peers.truncate(MAX_MTHOP_PEERS);
         peers
+    }
+
+    /// Why the peer list may be empty, from a fresh read-only attempt on the bus.
+    pub(crate) async fn mthop_bus_state(&self) -> MthopBusState {
+        self.mthop.refresh_state().await
     }
 
     /// Merges bounded redacted timeline events from the in-memory [`TimelineRing`] and

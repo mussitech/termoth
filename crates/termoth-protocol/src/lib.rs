@@ -29,11 +29,12 @@ pub use messages::{
     ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
     MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerStatus,
-    MthopPeerSummary, PackStatus, PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload,
-    SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS,
+    MTHOP_BUS_STATE_MIN_MINOR, MthopBusState, MthopPeerStatus, MthopPeerSummary, PackStatus,
+    PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 
 /// Errors returned while encoding, framing, or validating IPC messages.
@@ -839,9 +840,25 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[24]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[27]).is_err());
+        assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
+        let state = MthopBusState::NotFound;
+        let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
+        assert_eq!(reply.first(), Some(&24));
+        let ask = ClientMessage::GetExactCommand {
+            approval_id: ApprovalId(1),
+            expected_payload_sha256: [0; 32],
+        };
+        assert_eq!(postcard::to_allocvec(&ask)?.first(), Some(&26));
+        let reply = postcard::to_allocvec(&DaemonMessage::ExactCommand {
+            approval_id: ApprovalId(1),
+            payload_sha256: [0; 32],
+            command: None,
+        })?;
+        assert_eq!(reply.first(), Some(&25));
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
+        const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };
         Ok(())
     }
 }

@@ -36,9 +36,9 @@ use termoth_ui::{
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel,
-    ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES, append_composer_input,
-    append_composer_paste, filter_inline_approvals, render_agent_view, sanitize_composer_input,
-    validate_composer_send_target,
+    ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND,
+    append_composer_input, append_composer_paste, filter_inline_approvals, render_agent_view,
+    sanitize_composer_input, validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
     AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
@@ -380,8 +380,8 @@ pub struct WorkspaceView {
     agent_composer_notice: Option<SharedString>,
     settings_generation: u64,
     settings_animate_enter: bool,
-    hook_cmd_copied: bool,
-    _hook_copy_reset_task: Option<Task<()>>,
+    copied_command: Option<&'static str>,
+    _copy_reset_task: Option<Task<()>>,
     git: Option<GitBridge>,
     git_snapshots: GitSnapshotCache,
     monitor: Option<MonitorBridge>,
@@ -672,8 +672,8 @@ impl WorkspaceView {
             agent_composer_notice: None,
             settings_generation: 0,
             settings_animate_enter: false,
-            hook_cmd_copied: false,
-            _hook_copy_reset_task: None,
+            copied_command: None,
+            _copy_reset_task: None,
             git,
             git_snapshots: GitSnapshotCache::default(),
             monitor,
@@ -988,8 +988,8 @@ impl WorkspaceView {
         if self.control_plane.settings_open {
             self.control_plane.close_settings();
             self.settings_animate_enter = false;
-            self.hook_cmd_copied = false;
-            self._hook_copy_reset_task = None;
+            self.copied_command = None;
+            self._copy_reset_task = None;
         }
         self.release_hook_inspector();
         self.sync_control_plane_active();
@@ -2257,8 +2257,8 @@ impl WorkspaceView {
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.control_plane.close_settings();
         self.settings_animate_enter = false;
-        self.hook_cmd_copied = false;
-        self._hook_copy_reset_task = None;
+        self.copied_command = None;
+        self._copy_reset_task = None;
         self.sync_control_plane_active();
         self.sync_focus(window, cx);
     }
@@ -2638,17 +2638,15 @@ impl WorkspaceView {
         cx.set_global(current.with_reduced_motion(next));
     }
 
-    fn copy_hook_setup_command(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            TERMOTH_HOOK_SETUP_COMMAND.to_owned(),
-        ));
-        self.hook_cmd_copied = true;
-        self._hook_copy_reset_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+    fn copy_command(&mut self, command: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+        self.copied_command = Some(command);
+        self._copy_reset_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1800))
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.hook_cmd_copied = false;
+                view.copied_command = None;
                 cx.notify();
             });
         }));
@@ -3444,6 +3442,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::MthopPeersSnapshot {
                 mut peers,
+                bus,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -3457,6 +3456,7 @@ impl WorkspaceView {
                         .as_deref()
                         .map(|a| self.sanitize_control_plane_text(a, MAX_PROTOCOL_TAG_BYTES));
                 }
+                self.control_plane.mthop_bus = bus;
                 self.control_plane.apply_mthop_peers(peers);
             }
             DaemonUiEvent::TimelineSnapshot {
@@ -5997,6 +5997,8 @@ impl WorkspaceView {
         AgentViewModel {
             total_panes: sessions.len(),
             total_peers: peers.len(),
+            mthop_bus: self.control_plane.mthop_bus,
+            mthop_cmd_copied: self.copied_command == Some(MTHOP_INSTALL_COMMAND),
             total_pending_asks: self.control_plane.total_pending_asks(),
             blocking_asks_count: self.control_plane.blocking_ask_count(),
             highest_ask_priority: self.control_plane.highest_priority(),
@@ -6074,7 +6076,7 @@ impl WorkspaceView {
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.total_pending_asks(),
-            hook_cmd_copied: self.hook_cmd_copied,
+            hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             hook_events,
         }
     }
@@ -6642,6 +6644,16 @@ impl WorkspaceView {
                 Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.open_asks_hub(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_copy_mthop_command: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.blur_agent_composer();
+                        this.copy_command(MTHOP_INSTALL_COMMAND, cx);
                         cx.notify();
                     });
                 })
@@ -8073,7 +8085,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.copy_hook_setup_command(cx);
+                            this.copy_command(TERMOTH_HOOK_SETUP_COMMAND, cx);
                             cx.notify();
                         });
                     })

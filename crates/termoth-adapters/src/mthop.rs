@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, MthopPeerSummary, PendingAskPriority,
+    MAX_PROTOCOL_TEXT_BYTES, MthopBusState, MthopPeerStatus, MthopPeerSummary, PendingAskPriority,
     PendingAskSource, PendingAskSummary,
 };
 use termoth_redact::Redactor;
@@ -288,6 +288,17 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
+}
+
+/// The bus state a failed open or snapshot stands for; carries no path or error text.
+pub fn mthop_bus_state(err: &AdapterError) -> MthopBusState {
+    match err {
+        AdapterError::Io(err) if err.kind() == ErrorKind::NotFound => MthopBusState::NotFound,
+        &AdapterError::UnsupportedSchemaVersion { found, expected } => {
+            MthopBusState::UnsupportedVersion { found, expected }
+        }
+        _ => MthopBusState::Unreadable,
+    }
 }
 
 fn verify_schema_version(conn: &Connection) -> Result<(), AdapterError> {
