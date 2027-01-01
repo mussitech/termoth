@@ -6,18 +6,20 @@ There are **no published downloads yet**: you build it from source.
 
 ## What works today
 
+No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README names them, run them by their full path, such as `target/release/termoth` (`target\release\termoth.exe` on Windows).
+
 - **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down.
 - **Persistent terminals.** Quitting the window leaves `termothd` and its shells running, and the app reconnects to it on the next start. This needs `termothd` next to the app binary (or already running). If the app cannot start it, it runs a daemon inside its own process and the terminals end with the app. `termoth ctl shutdown` stops the daemon and closes every terminal.
-- **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`. If the hook gets no decision (error or timeout), it prints `{}`. You add the hook to your agent's settings yourself, for example:
+- **Agent approvals and hooks.** `termoth-hook` reads a hook payload as JSON on stdin and sends it to the daemon. `PermissionRequest` and `PreToolUse` events wait for you to approve or deny, in the app or with `termoth asks`. If the hook gets no decision (an error, or the timeout, 2 minutes by default), it prints `{}`. That is not a denial: the agent falls back to its own permission rules, which may allow the action. You add the hook to your agent's settings yourself, for example:
 
   ```sh
-  termoth-hook --agent claude --event PermissionRequest
+  /path/to/termoth/target/release/termoth-hook --agent claude --event PermissionRequest
   ```
 
-  `--agent` accepts `claude`, `codex`, `agy` and `generic`.
+  Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
 - **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run.
 
-**Read every command before you approve it.** The risk level shown next to it is only a hint.
+**Read every command before you approve it.** The risk level shown next to it is only a hint. The approval screen can hide part of a request: secrets are redacted, some characters are removed, long text is cut and some fields are not shown. If anything is unclear, deny it and check in the agent's own terminal.
 
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
@@ -55,12 +57,11 @@ You need:
 
   Running the window also needs a Vulkan driver.
 
-Clone, then build the four binaries:
+Clone, then build the four binaries. Linux only: first run `export TERMOTH_VT_FROM_SOURCE=1`, in the same shell as the build.
 
 ```sh
 git clone https://github.com/mussitech/termoth.git
 cd termoth
-export TERMOTH_VT_FROM_SOURCE=1   # Linux only
 cargo build --release -p termoth-app -p termoth-daemon -p termoth-cli -p termoth-hook
 ```
 
@@ -71,6 +72,8 @@ Run the app:
 ```
 
 On Windows, run `target\release\termoth-app.exe`. To use the same ConPTY files that `package` ships, also run `cargo xtask stage-conpty --profile release`.
+
+On macOS and Linux, the app will not start a `termothd` that is group- or world-writable, or that sits in such a folder (a umask of `002` causes this); the daemon then runs inside the app. To fix it, run `chmod go-w target/release target/release/termothd`.
 
 **Do not share binaries built this way.** They contain local paths from your machine.
 
@@ -86,21 +89,38 @@ This writes `target/release/Termoth.app` and installs a copy in `~/Applications`
 
 ### Package
 
-`cargo xtask package` makes a clean release build for the host and archives it. It builds offline, so fetch the inputs first:
+`cargo xtask package` makes a clean release build for the host and archives it. So far it has only been run on Apple silicon macOS. Cargo runs offline in it, so fetch the inputs first.
+
+macOS:
 
 ```sh
 cargo fetch --locked
-cargo xtask fetch-vt        # macOS and Windows
-cargo xtask stage-conpty    # Windows only
+cargo xtask fetch-vt
 cargo xtask package
 ```
 
-On Linux, skip the two middle commands, keep `TERMOTH_VT_FROM_SOURCE=1` set and have `readelf` (binutils) installed.
+Windows:
+
+```sh
+cargo fetch --locked
+cargo xtask fetch-vt
+cargo xtask stage-conpty
+cargo xtask package
+```
+
+Linux:
+
+```sh
+cargo fetch --locked
+cargo xtask package
+```
+
+On Linux, keep `TERMOTH_VT_FROM_SOURCE=1` exported in that shell and have `readelf` (binutils) installed. The build there downloads the `libghostty-vt` sources on every run, so it still needs network access, `curl` and Zig.
 
 The result is a folder, `target/package/termoth-<version>-<os>-<arch>/` (change the parent with `--out <dir>`), holding a `.tar.gz` (`.zip` on Windows) and `SHA256SUMS`. The archive contains:
 
 - macOS: `Termoth.app`
-- Windows: the four executables, the terminal libraries and the icon
+- Windows: the four executables, the terminal libraries, Microsoft's `OpenConsole.exe` and the icon
 - Linux: `bin/`, a desktop entry and icons under `share/`, and `RUNTIME_LIBRARIES.txt`
 - all platforms: license files and `SOURCE.txt` (commit and whether the tree was clean)
 
