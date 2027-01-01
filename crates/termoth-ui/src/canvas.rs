@@ -2,16 +2,18 @@ use core::fmt;
 use core::ops::Range;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
+    Anchor, App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle as GpuiCursorStyle, Edges, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Global,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, Size, StrikethroughStyle, Style, Styled, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle as GpuiUnderlineStyle, Window, div, fill, point, px, quad, relative, size,
+    IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Subscription,
+    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle, Window,
+    anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative, size,
     transparent_black,
 };
 use smallvec::smallvec;
@@ -23,15 +25,16 @@ use termoth_vt::{
     UnderlineStyle as VtUnderlineStyle,
 };
 
-use crate::fonts::mono_font;
+use crate::fonts::{mono_font, ui_font};
+use crate::links::{CARD_WIDTH, LinkTarget, ViewportLink, link_at, link_card};
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
-    ViewportSearch, char_cell_width, encode_paste_bytes, hyperlink_at, hyperlink_matches_sanitized,
+    ViewportSearch, char_cell_width, encode_paste_bytes,
 };
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
     CachedKittyImage, CommandBlockMarker, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, TerminalViewport,
-    ViewportError,
+    ViewportError, ViewportRow,
 };
 
 /// Default monospace terminal font size in logical pixels (`14.0px` per design spec).
@@ -52,6 +55,82 @@ pub const CANVAS_PADDING_X: f32 = 18.0;
 pub const CANVAS_PADDING_Y: f32 = 12.0;
 
 const RAIL_LEFT_INSET: f32 = 8.0;
+
+/// How long the pointer rests on a link before its tooltip shows.
+const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+/// How long a card brought by new output must be on screen before a press opens its link.
+const LINK_CARD_SETTLE: Duration = Duration::from_millis(300);
+/// Room over a link that fits the tallest tooltip.
+const LINK_TOOLTIP_ROOM: f32 = 400.0;
+
+#[cfg(target_os = "macos")]
+const OPEN_LINK_HINT: &str = "⌘ click to open";
+#[cfg(not(target_os = "macos"))]
+const OPEN_LINK_HINT: &str = "Ctrl click to open";
+const REFUSED_LINK_HINT: &str = "Termoth does not open this kind of link";
+
+/// Whether the modifier that opens links is held. On macOS Ctrl+click is a right click.
+const fn opens_links(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+/// Whether the pointer left the window. macOS says so once and keeps the last position.
+struct PointerOutside(bool);
+
+impl Global for PointerOutside {}
+
+fn set_pointer_outside(outside: bool, cx: &mut App) {
+    if cx
+        .try_global::<PointerOutside>()
+        .is_none_or(|p| p.0 != outside)
+    {
+        cx.set_global(PointerOutside(outside));
+    }
+}
+
+/// Windows sends no exit event when the pointer leaves the window. On macOS "window hovered" only
+/// means the window is active.
+fn pointer_in_window(window: &Window, cx: &App) -> bool {
+    !cx.try_global::<PointerOutside>().is_some_and(|p| p.0)
+        && (cfg!(target_os = "macos") || window.is_window_hovered())
+}
+
+/// Follows the pointer out of and into the window, also while no terminal is drawn. The root view
+/// holds one.
+pub fn pointer_tracker() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |_, (), window, _| {
+            window.on_mouse_event(|_: &MouseExitEvent, phase, _, cx| {
+                if phase.capture() {
+                    set_pointer_outside(true, cx);
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() {
+                    let inside = Bounds::new(Point::default(), window.viewport_size())
+                        .contains(&event.position);
+                    set_pointer_outside(!inside, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// The link under a resting or moving pointer.
+struct LinkHover {
+    /// The cell where the pointer entered the link.
+    at: GridPoint,
+    link: ViewportLink,
+    tooltip: bool,
+    _delay: Task<()>,
+}
 
 fn grid_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
     point(
@@ -86,7 +165,7 @@ pub enum TerminalCanvasEvent {
     Input(Vec<u8>),
     /// Measured terminal grid and pixel dimensions changed after layout.
     Resize(TerminalSize),
-    /// User activated a sanitized OSC 8 hyperlink via `Cmd/Ctrl+Click`.
+    /// User activated a sanitized link (OSC 8 or printed address) with the link modifier held.
     OpenHyperlink(String),
     /// Terminal canvas gained keyboard focus.
     Focused(PaneId),
@@ -129,7 +208,21 @@ pub struct TerminalCanvas {
     drag_anchor: Option<GridPoint>,
     drag_anchor_word_span: Option<(GridPoint, GridPoint)>,
     search: ViewportSearch,
-    hovered_hyperlink: Option<String>,
+    link_hover: Option<LinkHover>,
+    /// The link a modified press landed on; it opens if the release lands on it too.
+    link_press: Option<ViewportLink>,
+    /// The link of the card last drawn, and since when; only it can be pressed open.
+    link_card: Option<(ViewportLink, Instant)>,
+    /// The row a link was last looked for on.
+    pointer_row: Option<u16>,
+    /// Output rewrote that row, or moved the hovered link, since the pointer came to it.
+    rewritten_under_pointer: bool,
+    /// The area of the terminal as last drawn. One no longer on screen is never hovered.
+    hitbox: Option<Hitbox>,
+    /// Any key takes the card away, also one that never reaches this terminal.
+    _keystrokes: Subscription,
+    /// The link the last press opened, so that a double click does not open it twice.
+    link_opened: Option<ViewportLink>,
     ime_marked_text: Option<String>,
     ime_selected_utf16: Option<Range<usize>>,
     font_size: f32,
@@ -151,7 +244,7 @@ impl fmt::Debug for TerminalCanvas {
             .field("pane_status", &self.pane_status)
             .field("selection", &self.selection)
             .field("search_matches", &self.search.matches().len())
-            .field("has_hovered_hyperlink", &self.hovered_hyperlink.is_some())
+            .field("has_hovered_link", &self.link_hover.is_some())
             .field(
                 "ime_marked_len",
                 &self.ime_marked_text.as_ref().map(String::len),
@@ -195,6 +288,13 @@ impl TerminalCanvas {
     ) -> Self {
         let default_line_h = terminal_line_height(DEFAULT_TERMINAL_FONT_SIZE);
         let default_cell_w = (DEFAULT_TERMINAL_FONT_SIZE * 0.6).max(1.0);
+        let this = cx.weak_entity();
+        let keystrokes = cx.intercept_keystrokes(move |event, _, cx| {
+            if !is_bare_modifier_key(&event.keystroke.key.to_ascii_lowercase()) {
+                // A dropped canvas has no card left to take away.
+                let _ = this.update(cx, Self::dismiss_link_hover);
+            }
+        });
         Self {
             pane_id,
             viewport,
@@ -205,7 +305,14 @@ impl TerminalCanvas {
             drag_anchor: None,
             drag_anchor_word_span: None,
             search: ViewportSearch::new(),
-            hovered_hyperlink: None,
+            link_hover: None,
+            link_press: None,
+            link_card: None,
+            pointer_row: None,
+            rewritten_under_pointer: false,
+            hitbox: None,
+            _keystrokes: keystrokes,
+            link_opened: None,
             ime_marked_text: None,
             ime_selected_utf16: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
@@ -217,6 +324,182 @@ impl TerminalCanvas {
             scroll_pixel_remainder: 0.0,
             was_focused: false,
         }
+    }
+
+    /// The modifier went down or up: the card and the hand follow without the pointer moving.
+    pub fn modifiers_changed(
+        &mut self,
+        modifiers: Modifiers,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Every pane hears this: only the one on screen with the pointer on it may react.
+        let pointer = window.mouse_position();
+        let under_pointer = pointer_in_window(window, cx)
+            && self
+                .hitbox
+                .as_ref()
+                .is_some_and(|hitbox| hitbox.is_hovered_at(pointer, window));
+        if !under_pointer {
+            return;
+        }
+        if opens_links(modifiers) && self.link_hover.is_none() {
+            let pointed = self.point_in_grid(pointer);
+            self.hover_link(pointed, cx);
+        }
+        if self.link_hover.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn dismiss_link_hover(&mut self, cx: &mut Context<Self>) {
+        if self.link_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Follows the pointer onto or off a link. Returns `true` when what is shown changed.
+    fn hover_link(&mut self, at: Option<GridPoint>, cx: &mut Context<Self>) -> bool {
+        let found = at.and_then(|at| Some((at, link_at(&self.viewport, at.row, at.col)?)));
+        if let Some(at) = at
+            && self.pointer_row != Some(at.row)
+        {
+            // Another row of the same wrapped link is still the place output rewrote.
+            self.rewritten_under_pointer &= found.as_ref().is_some_and(|(_, link)| {
+                link.spans
+                    .iter()
+                    .any(|span| Some(span.row) == self.pointer_row)
+            });
+            self.pointer_row = Some(at.row);
+        }
+        let Some((at, link)) = found else {
+            return self.link_hover.take().is_some();
+        };
+        if self
+            .link_hover
+            .as_ref()
+            .is_some_and(|hover| hover.link == link)
+        {
+            return false;
+        }
+        let delay = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LINK_TOOLTIP_DELAY).await;
+            // A dropped canvas has no tooltip left to show.
+            let _ = this.update(cx, |canvas, cx| {
+                if let Some(hover) = canvas.link_hover.as_mut() {
+                    hover.tooltip = true;
+                    cx.notify();
+                }
+            });
+        });
+        self.link_hover = Some(LinkHover {
+            at,
+            link,
+            tooltip: false,
+            _delay: delay,
+        });
+        true
+    }
+
+    fn link_tooltip(&self, window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+        let hover = self.link_hover.as_ref().filter(|hover| hover.tooltip)?;
+        let bounds = self.last_bounds?;
+        let theme = cx
+            .try_global::<TermothTheme>()
+            .cloned()
+            .unwrap_or_else(TermothTheme::dark);
+        let first_row = hover.link.spans.iter().map(|span| span.row).min()?;
+        let last_row = hover.link.spans.iter().map(|span| span.row).max()?;
+        let origin = grid_origin(bounds);
+        let line_h = self.last_cell_size.height.as_f32();
+        let x = origin.x + px(f32::from(hover.at.col) * self.last_cell_size.width.as_f32());
+        let top = origin.y.as_f32() + f32::from(first_row) * line_h;
+        let bottom = origin.y.as_f32() + (f32::from(last_row) + 1.0) * line_h;
+        let below = window.viewport_size().height.as_f32() - bottom;
+        let (anchor, y) = if top >= LINK_TOOLTIP_ROOM || top >= below {
+            (Anchor::BottomLeft, top - 4.0)
+        } else {
+            (Anchor::TopLeft, bottom + 4.0)
+        };
+
+        let hint = match hover.link.target {
+            LinkTarget::Open(_) => OPEN_LINK_HINT,
+            LinkTarget::Refused(_) => REFUSED_LINK_HINT,
+        };
+        let text = link_card(&hover.link.target);
+        let typography = &theme.source.typography;
+        let (mono, body, caption) = (
+            typography.mono_metric,
+            typography.ui_body,
+            typography.caption,
+        );
+        let (mono_size, mono_line) = TermothTheme::type_style_metrics(mono);
+        let (open_size, open_line) = TermothTheme::type_style_metrics(body);
+        let (hint_size, hint_line) = TermothTheme::type_style_metrics(caption);
+        // One line of text at a set height: a tall or wide glyph is clipped, never pushes.
+        let line = |text: String, height: Pixels| {
+            div()
+                .h(height)
+                .line_height(height)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(SharedString::from(text))
+        };
+        let mono_block = |lines: Vec<String>, size: Pixels, height: Pixels, color: Hsla| {
+            div()
+                .font(mono_font(TermothTheme::resolve_font_weight(mono.weight)))
+                .text_size(size)
+                .text_color(color)
+                .children(lines.into_iter().map(|text| line(text, height)))
+        };
+        let card = div()
+            .w(px(CARD_WIDTH))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(theme.colors.grafite)
+            .border_1()
+            .border_color(theme.colors.papel.alpha(0.10))
+            .child(mono_block(
+                text.opens,
+                open_size,
+                open_line,
+                theme.colors.papel,
+            ))
+            .child(mono_block(
+                text.written,
+                mono_size,
+                mono_line,
+                theme.colors.apagado,
+            ))
+            .child(mono_block(
+                text.sets.into_iter().collect(),
+                mono_size,
+                mono_line,
+                theme.colors.texto,
+            ))
+            .child(mono_block(
+                text.address,
+                mono_size,
+                mono_line,
+                theme.colors.apagado,
+            ))
+            .child(
+                line(hint.to_owned(), hint_line)
+                    .font(ui_font(
+                        TermothTheme::resolve_font_weight(caption.weight),
+                        caption.tabular_nums,
+                    ))
+                    .text_size(hint_size)
+                    .text_color(theme.colors.apagado),
+            );
+        Some(deferred(
+            anchored()
+                .position(point(x, px(y)))
+                .anchor(anchor)
+                .snap_to_window_with_margin(px(4.0))
+                .child(card),
+        ))
     }
 
     /// Daemon pane identifier bound to this canvas.
@@ -258,7 +541,9 @@ impl TerminalCanvas {
         let prev_cols = self.viewport.cols();
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
+        let prev_row = self.pointed_row().cloned();
         self.viewport.apply_delta(delta)?;
+        self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         cx.notify();
         Ok(())
@@ -274,7 +559,9 @@ impl TerminalCanvas {
         let prev_cols = self.viewport.cols();
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
+        let prev_row = self.pointed_row().cloned();
         self.viewport.apply_delta_with_modes(delta, modes)?;
+        self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         cx.notify();
         Ok(())
@@ -379,6 +666,7 @@ impl TerminalCanvas {
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
+            self.link_hover = None;
             self.clear_selection_state();
             cx.emit(TerminalCanvasEvent::Input(bytes));
             cx.notify();
@@ -412,6 +700,9 @@ impl TerminalCanvas {
     /// [`Self::evict_images_with_window`] when a [`Window`] handle is available so GPU textures
     /// are released immediately without waiting for another paint pass.
     pub fn evict_images(&mut self, cx: &mut Context<Self>) {
+        self.link_hover = None;
+        self.link_press = None;
+        self.link_card = None;
         self.viewport.evict_all_images();
         for entry in core::mem::take(&mut self.kitty_gpu_cache).into_values() {
             if entry.uploaded {
@@ -424,6 +715,9 @@ impl TerminalCanvas {
     /// Evicts all cached Kitty RGBA and GPU [`RenderImage`] textures and immediately drops
     /// uploaded GPU textures from `window` so hidden panes retain zero VRAM.
     pub fn evict_images_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_hover = None;
+        self.link_press = None;
+        self.link_card = None;
         self.viewport.evict_all_images();
         for pending in core::mem::take(&mut self.pending_drop_images) {
             let _ = window.drop_image(pending);
@@ -458,13 +752,23 @@ impl TerminalCanvas {
         self.last_reported_size = None;
     }
 
+    fn pointed_row(&self) -> Option<&ViewportRow> {
+        self.viewport.row(self.pointer_row?)
+    }
+
     fn after_viewport_update(&mut self, prev_cols: u16, prev_rows: u16, prev_alt: bool) {
         if self.viewport.cols() != prev_cols
             || self.viewport.rows() != prev_rows
             || self.viewport.alt_screen() != prev_alt
         {
             self.clear_selection_state();
-            self.hovered_hyperlink = None;
+        }
+        // Output that moves or rewrites the hovered link takes its tooltip away.
+        if self.link_hover.as_ref().is_some_and(|hover| {
+            link_at(&self.viewport, hover.at.row, hover.at.col).as_ref() != Some(&hover.link)
+        }) {
+            self.link_hover = None;
+            self.rewritten_under_pointer = true;
         }
         if !self.search.query().is_empty() {
             self.search.recompute(&self.viewport);
@@ -554,7 +858,6 @@ impl TerminalCanvas {
 
         PaintPreparation {
             focus_handle: self.focus_handle.clone(),
-            hovered_hyperlink: self.hovered_hyperlink.is_some(),
             images_to_drop,
         }
     }
@@ -640,13 +943,13 @@ impl TerminalCanvas {
             return;
         }
 
-        // Never swallow app-level Cmd/Super shortcuts (e.g. Cmd+T/W/D/K/F/B/C/V on macOS).
-        if event.keystroke.modifiers.platform {
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        if is_bare_modifier_key(&key_lower) {
             return;
         }
 
-        let key_lower = event.keystroke.key.to_ascii_lowercase();
-        if is_bare_modifier_key(&key_lower) {
+        // Never swallow app-level Cmd/Super shortcuts (e.g. Cmd+T/W/D/K/F/B/C/V on macOS).
+        if event.keystroke.modifiers.platform {
             return;
         }
 
@@ -691,14 +994,30 @@ impl TerminalCanvas {
             cx.emit(TerminalCanvasEvent::Focused(self.pane_id));
         }
 
-        // Cmd/Ctrl+Click opens a validated OSC 8 hyperlink only when clicking directly on the cell
-        // (never from the empty canvas padding gutter), without starting text selection.
-        if (event.modifiers.platform || event.modifiers.control)
+        self.dismiss_link_hover(cx);
+        self.link_press = None;
+        let opened = self.link_opened.take();
+
+        // A modified click on a link that may be opened (never from the padding gutter) does not
+        // start a selection. It opens on release, and only the link whose card is on screen, so
+        // output that swaps the text just before the click opens nothing.
+        if opens_links(event.modifiers)
             && let Some(link_pt) = self.point_in_grid(event.position)
-            && let Some(uri) = hyperlink_at(&self.viewport, link_pt.row, link_pt.col)
+            && let Some(link) = link_at(&self.viewport, link_pt.row, link_pt.col)
+            && matches!(link.target, LinkTarget::Open(_))
         {
             self.selection_dragging = false;
-            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri));
+            if event.click_count > 1 && opened.as_ref() == Some(&link) {
+                self.link_opened = opened;
+            } else if self.link_card.as_ref().is_some_and(|(card, since)| {
+                *card == link
+                    && (!self.rewritten_under_pointer || since.elapsed() >= LINK_CARD_SETTLE)
+            }) {
+                self.link_press = Some(link);
+            } else if self.hover_link(Some(link_pt), cx) {
+                // Not opened: the card shows, or stays, for the next press.
+                cx.notify();
+            }
             cx.stop_propagation();
             return;
         }
@@ -749,11 +1068,10 @@ impl TerminalCanvas {
     ) {
         let mut dirty = false;
 
-        let next_link = self
+        let pointed = self
             .point_in_grid(event.position)
-            .and_then(|pt| hyperlink_at(&self.viewport, pt.row, pt.col));
-        if self.hovered_hyperlink != next_link {
-            self.hovered_hyperlink = next_link;
+            .filter(|_| event.pressed_button.is_none());
+        if self.hover_link(pointed, cx) {
             dirty = true;
         }
 
@@ -816,11 +1134,23 @@ impl TerminalCanvas {
 
     fn handle_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.selection_dragging = false;
+        if let Some(pressed) = self.link_press.take()
+            && let Some(pt) = self.point_in_grid(event.position)
+            && link_at(&self.viewport, pt.row, pt.col).as_ref() == Some(&pressed)
+            && let LinkTarget::Open(uri) = &pressed.target
+        {
+            cx.emit(TerminalCanvasEvent::OpenHyperlink(uri.clone()));
+            self.link_opened = Some(pressed);
+            // The card comes back, so the next press needs no pointer move.
+            if self.hover_link(Some(pt), cx) {
+                cx.notify();
+            }
+        }
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -855,6 +1185,7 @@ impl TerminalCanvas {
 
         let clamped = lines.clamp(-MAX_SCROLL_LINES_PER_EVENT, MAX_SCROLL_LINES_PER_EVENT);
         if clamped != 0 {
+            self.dismiss_link_hover(cx);
             cx.emit(TerminalCanvasEvent::ScrollLines(clamped));
             cx.stop_propagation();
         }
@@ -947,6 +1278,7 @@ impl EntityInputHandler for TerminalCanvas {
         self.ime_marked_text = None;
         self.ime_selected_utf16 = None;
         if !text.is_empty() {
+            self.link_hover = None;
             self.clear_selection_state();
             cx.emit(TerminalCanvasEvent::Input(text.as_bytes().to_vec()));
         }
@@ -1027,8 +1359,22 @@ impl EntityInputHandler for TerminalCanvas {
 }
 
 impl Render for TerminalCanvas {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        if opens_links(window.modifiers())
+            && let Some(hover) = self.link_hover.as_mut()
+        {
+            // With the modifier held the card does not wait: a press needs it on screen.
+            hover.tooltip = true;
+        }
+        let tooltip = self.link_tooltip(window, cx);
+        let previous = self.link_card.take();
+        self.link_card = tooltip.as_ref().and(self.link_hover.as_ref()).map(|hover| {
+            let since = previous
+                .filter(|(link, _)| *link == hover.link)
+                .map_or_else(Instant::now, |(_, since)| since);
+            (hover.link.clone(), since)
+        });
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1036,8 +1382,13 @@ impl Render for TerminalCanvas {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|canvas, _, _, _| canvas.link_press = None),
+            )
             .on_scroll(cx.listener(Self::handle_scroll))
             .child(TerminalGridElement::new(entity))
+            .when_some(tooltip, |root, tooltip| root.child(tooltip))
     }
 }
 
@@ -1082,7 +1433,6 @@ struct GridPaintMetrics {
 
 struct PaintPreparation {
     focus_handle: FocusHandle,
-    hovered_hyperlink: bool,
     images_to_drop: Vec<Arc<RenderImage>>,
 }
 
@@ -1193,12 +1543,52 @@ impl Element for TerminalGridElement {
             cx,
         );
 
-        let pointer_style = if prep.hovered_hyperlink {
+        // A link stays hovered only while the pointer is on it with nothing in front. Unlike
+        // `is_hovered`, this holds after typing, so that the modifier brings the card then too.
+        let pointer = window.mouse_position();
+        let over_canvas =
+            prepaint.hitbox.should_handle_scroll(window) && pointer_in_window(window, cx);
+        let hitbox = prepaint.hitbox.clone();
+        let modifiers = window.modifiers();
+        let (hovering, openable) = self.canvas.update(cx, |canvas, cx| {
+            canvas.hitbox = Some(hitbox);
+            let stays = over_canvas
+                && canvas.link_hover.as_ref().is_some_and(|hover| {
+                    canvas
+                        .point_in_grid(pointer)
+                        .is_some_and(|pt| hover.link.contains(pt.row, pt.col))
+                });
+            if !stays && canvas.link_hover.take().is_some() {
+                // A notify during paint is dropped; the tooltip leaves on the next frame.
+                let id = cx.entity_id();
+                window.defer(cx, move |_, cx| cx.notify(id));
+            }
+            let openable = canvas
+                .link_hover
+                .as_ref()
+                .is_some_and(|hover| matches!(hover.link.target, LinkTarget::Open(_)));
+            (canvas.link_hover.is_some(), openable)
+        });
+        let pointer_style = if openable && opens_links(modifiers) {
             GpuiCursorStyle::PointingHand
         } else {
             GpuiCursorStyle::IBeam
         };
         window.set_cursor_style(pointer_style, &prepaint.hitbox);
+        if hovering {
+            // The canvas hears no move once the pointer is elsewhere.
+            let canvas = self.canvas.clone();
+            let hitbox = prepaint.hitbox.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase.bubble() && !hitbox.is_hovered(window) {
+                    canvas.update(cx, TerminalCanvas::dismiss_link_hover);
+                }
+            });
+            let canvas = self.canvas.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
+                canvas.update(cx, TerminalCanvas::dismiss_link_hover);
+            });
+        }
 
         let metrics = GridPaintMetrics {
             canvas_bounds: bounds,
@@ -1261,6 +1651,11 @@ impl Element for TerminalGridElement {
                     );
                 }
 
+                // Underline of the hovered link, on every row it covers.
+                if let Some(hover) = &canvas.link_hover {
+                    paint_link_underline(&hover.link, metrics, theme, window);
+                }
+
                 // 7. Kitty images below text.
                 paint_kitty_layer(
                     viewport.kitty_placements(),
@@ -1272,14 +1667,7 @@ impl Element for TerminalGridElement {
                 );
 
                 // 8. Shape visible monospace text runs (stripping any `\n` before GPUI shape_line).
-                shape_visible_rows(
-                    viewport,
-                    canvas.hovered_hyperlink.as_deref(),
-                    metrics,
-                    theme,
-                    window,
-                    &mut shaped_lines,
-                );
+                shape_visible_rows(viewport, metrics, theme, window, &mut shaped_lines);
 
                 // Collect AboveText Kitty images to paint right after shaped text lines.
                 collect_kitty_layer(
@@ -1766,9 +2154,35 @@ fn paint_selection_highlight(
     }
 }
 
+fn paint_link_underline(
+    link: &ViewportLink,
+    metrics: GridPaintMetrics,
+    theme: &TermothTheme,
+    window: &mut Window,
+) {
+    let color = match link.target {
+        LinkTarget::Open(_) => theme.colors.asa,
+        LinkTarget::Refused(_) => theme.colors.apagado,
+    };
+    let cell_w = metrics.cell_w.as_f32();
+    let line_h = metrics.line_h.as_f32();
+    for span in &link.spans {
+        let rect = Bounds::new(
+            point(
+                metrics.grid_origin.x + px(f32::from(span.col_start) * cell_w),
+                metrics.grid_origin.y + px((f32::from(span.row) + 1.0) * line_h - 2.0),
+            ),
+            size(
+                px(f32::from(span.col_end.saturating_sub(span.col_start)) * cell_w),
+                px(1.0),
+            ),
+        );
+        window.paint_quad(fill(rect, color));
+    }
+}
+
 fn shape_visible_rows(
     viewport: &TerminalViewport,
-    hovered_hyperlink: Option<&str>,
     metrics: GridPaintMetrics,
     theme: &TermothTheme,
     window: &mut Window,
@@ -1789,7 +2203,6 @@ fn shape_visible_rows(
                 || run.style.underline != VtUnderlineStyle::None
                 || run.style.strikethrough
                 || run.style.overline
-                || hovered_hyperlink.is_some() && run.hyperlink.is_some()
         });
         if !has_drawable {
             continue;
@@ -1850,27 +2263,12 @@ fn shape_visible_rows(
                 font.style = FontStyle::Italic;
             }
 
-            let is_hovered_link = hovered_hyperlink.is_some_and(|hovered| {
-                run.hyperlink
-                    .as_deref()
-                    .is_some_and(|raw| hyperlink_matches_sanitized(raw, hovered))
-            });
-
-            let underline = if run.style.underline != VtUnderlineStyle::None {
-                Some(GpuiUnderlineStyle {
+            let underline =
+                (run.style.underline != VtUnderlineStyle::None).then(|| GpuiUnderlineStyle {
                     thickness: px(1.0),
                     color: Some(run.style.underline_color.map(rgb_to_hsla).unwrap_or(fg)),
                     wavy: matches!(run.style.underline, VtUnderlineStyle::Curly),
-                })
-            } else if is_hovered_link {
-                Some(GpuiUnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(theme.colors.asa),
-                    wavy: false,
-                })
-            } else {
-                None
-            };
+                });
 
             let strikethrough = run.style.strikethrough.then(|| StrikethroughStyle {
                 thickness: px(1.0),

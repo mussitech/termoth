@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div,
     Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, ScrollHandle, SharedString, Size, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, px,
+    KeyDownEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Size, SpringAnimation,
+    SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -30,8 +31,8 @@ use termoth_ui::layout::{
 };
 use termoth_ui::{
     DEFAULT_TERMINAL_FONT_SIZE, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent,
-    TerminalViewport, TermothTheme, detect_session_badge, mono_font, sanitize_hyperlink_uri,
-    smart_session_title,
+    TerminalViewport, TermothTheme, detect_session_badge, mono_font, pointer_tracker,
+    sanitize_hyperlink_uri, smart_session_title,
 };
 
 use crate::chrome::about;
@@ -9090,10 +9091,21 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .capture_key_down(cx.listener(Self::handle_key_down))
+            // The card and hand of a link follow the modifier, also over a pane without focus.
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    for pane in this.panes.values() {
+                        pane.canvas.update(cx, |canvas, cx| {
+                            canvas.modifiers_changed(event.modifiers, window, cx);
+                        });
+                    }
+                }),
+            )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.enter_repeat_guard.disarm();
             }))
             .child(count_presses())
+            .child(pointer_tracker())
             .child(count_person_presses)
             .child(titlebar)
             .child(middle_row)

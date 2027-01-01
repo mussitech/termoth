@@ -111,6 +111,21 @@ An expanded approval card (Pending Asks and Agent View) shows, above the redacte
 - A real line break ends in a dim `↵`. An empty argument reads `(empty)` in dim text. Control, invisible, bidirectional and right-to-left characters read `‹U+XXXX›` on an `erro` tint, as do combining marks beyond two on one character or with none to sit on. Long stretches are counted: `‹space ×400›` (8 or more), `‹blank line ×N›` (3 or more), `‹U+0009 ×N›` (4 or more).
 - No tooltip, menu or copy reaches the text. The app holds it only while the card is open.
 
+### Terminal links
+
+An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as text are links, the latter also across soft-wrapped rows. An OSC 8 link on the cell wins over its text. A printed address ends before closing punctuation, an unopened bracket or a quote, and a comma before another scheme parts two of them. It may follow a letter of any script but an ASCII letter or digit. Rows that a program breaks itself are not joined. What opens is what the card shows, so a printed address is not a link when it goes on past the rows on screen, ends in `…`, or holds or touches a character whose columns are not certain (emoji, combining marks, joiners). Emoji that are each two columns wide leave no doubt.
+
+- **Hover:** the whole link is underlined (`1px`, `asa`; `apagado` for one Termoth does not open). The cursor is a hand only while the modifier is held: `⌘` on macOS, `Ctrl` elsewhere. Only the pointed link is looked for: when the pointer moves, when the modifier goes down, and again on output while a link is hovered.
+- **Tooltip:** after `350ms`, or at once while the modifier is held, above the link, or below it when there is more room there. It is an opaque `grafite` card like the other tooltips, `320px` wide, with no animation. Terminal output is not trusted, so the card reads in this order:
+  1. What opening does, in mono at body size: `Opens host` (with the port when it is not the default) or `Writes to user@domain`. It is the host the address parser reads, in ASCII (punycode for other scripts; an IPv6 address in its short form, however it is written), always whole.
+  2. For a host outside ASCII, `Written as host` with the host as written, quiet like the address, at most 2 lines. For mail, the other headers on one line (`Also sets: subject, body`).
+  3. The full address, quiet, at most 6 lines, cut with `…`. Outside ASCII only letters and numbers of the host, or of a certain width, are drawn; the rest reads `‹U+XXXX›`, as do control, invisible and right-to-left characters.
+  4. `⌘ click to open` on macOS, `Ctrl click to open` elsewhere.
+  Every line is broken by Termoth and drawn at a set height, so no character can make the card taller: it stays under `400px` and fits a `640x420` window.
+- **Refused:** an OSC 8 address other than `http`, `https` or `mailto` (`file:`, for one), or a malformed one, shows only the address and `Termoth does not open this kind of link`. So does one whose written host is not the host the parser reads (`0x7f000001`, fullwidth letters; a longer spelling of the same IPv6 address is the same host) or has no letter or digit (`...`, `***`; IPv6 aside), a host or mail domain over 253 bytes or a label over 63 (in ASCII form), a port over 5 digits, what opening does over 12 lines, more than one mail recipient (`,`, `;`, `%40`, `%2C`, `%3B`), a `to`, `cc` or `bcc` header, or an encoded line break outside the body. Printed, such an address is not a link.
+- **Leaving:** it goes when the pointer leaves the link or the window, on scroll, on output that moves the link, on typing or a shortcut, and when something covers it. Nothing shows while the pointer is outside the window. After typing, the modifier brings the card back under a resting pointer.
+- **Opening:** modifier click opens once, on release, only if the card of that link is on screen at the press and the release is on the same link. When output rewrote what is under the pointer, the card must have been on screen for `300ms`. A double click never opens it twice. A plain click, drag, double click and triple click select as before.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).
