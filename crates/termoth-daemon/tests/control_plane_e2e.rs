@@ -20,9 +20,8 @@ use termoth_hook::{
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
     ClientMessage, DaemonMessage, Envelope, HookEventCursor, HookEventNotice, HookHistoryQuery,
-    MthopPeerLocation, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
-    encode_frame,
+    MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -1868,6 +1867,8 @@ async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
 #[cfg(unix)]
 #[tokio::test]
 async fn mthop_sessions_are_placed_in_their_pane() -> Result<(), Box<dyn Error>> {
+    use termoth_protocol::MthopPeerLocation;
+
     let tmp = TempDirGuard::new("peer-pane")?;
     let mthop_db_path = tmp.path().join("bus.db");
     let pid_file = tmp.path().join("nested.pid");
