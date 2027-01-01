@@ -1163,7 +1163,9 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
     }
     let mut kept = div().flex().flex_col().gap(px(2.0)).child(heading);
     // The hook sends a description or a path as one line; say so, or it reads as what was run.
-    if !row.detail.contains('\n') {
+    // Not of a command: its line breaks are kept, though an older hook, which the event does not
+    // tell apart, sent it as one line too.
+    if row.detail_kind != HookDetailKind::Command && !row.detail.contains('\n') {
         kept = kept.child(LINE_BREAKS_NOT_KEPT);
     }
     kept.child(text)

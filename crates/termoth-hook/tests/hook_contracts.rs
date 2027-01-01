@@ -1552,16 +1552,16 @@ cargo build"#,
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"echo foo \\\r\n./evil.sh"}"#,
-            "[not shown: CommandLine] run_command: echo foo \\\n./evil.sh",
-            "[not shown: CommandLine]\necho foo \\\n./evil.sh",
+            "[not shown: CommandLine, hidden characters] run_command: echo foo \\\n./evil.sh",
+            "[not shown: CommandLine, hidden characters]\necho foo \\\n./evil.sh",
             Elevated,
         ),
         (
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"\u00a0# x; ./evil.sh"}"#,
-            "[not shown: CommandLine] run_command: # x; ./evil.sh",
-            "[not shown: CommandLine]\n# x; ./evil.sh",
+            "[not shown: CommandLine, hidden characters] run_command: # x; ./evil.sh",
+            "[not shown: CommandLine, hidden characters]\n# x; ./evil.sh",
             Elevated,
         ),
         (
@@ -1998,6 +1998,42 @@ bash_command: d"#,
             "[not shown: hidden characters]\necho ab",
             Elevated,
         ),
+        // A space that trimming drops is part of what the shell runs.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"\u00a0# x; ./evil.sh"}"#,
+            "[not shown: hidden characters] Bash: # x; ./evil.sh",
+            "[not shown: hidden characters]\n# x; ./evil.sh",
+            Elevated,
+        ),
+        // An emoji takes one variation selector.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo \u2764\ufe0f\ufe0f"}"#,
+            "[not shown: hidden characters] Bash: echo \u{2764}",
+            "[not shown: hidden characters]\necho \u{2764}",
+            Elevated,
+        ),
+        // The name of a field that is not shown is read for hidden characters too.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","no\u200bte":"x"}"#,
+            "[not shown: hidden characters, note] Bash: ls",
+            "[not shown: hidden characters, note]\nls",
+            Elevated,
+        ),
+        // A field with the name of that notice does not read as it.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","hidden characters":"x"}"#,
+            "[not shown: hidden characters (field)] Bash: ls",
+            "[not shown: hidden characters (field)]\nls",
+            Elevated,
+        ),
         // Termoth's target prefix is not imitated on a later line.
         (
             HookAgent::Claude,
@@ -2188,17 +2224,9 @@ async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Bo
                 break request;
             }
         };
-        if (
-            request.summary.as_str(),
-            request.redacted_command.as_str(),
-            request.risk_level,
-        ) != (summary, body, risk)
-        {
-            eprintln!(
-                "DIFF {input}\n  s={:?}\n  b={:?}\n  r={:?}",
-                request.summary, request.redacted_command, request.risk_level
-            );
-        }
+        assert_eq!(request.summary, summary, "summary for {input}");
+        assert_eq!(request.redacted_command, body, "command for {input}");
+        assert_eq!(request.risk_level, risk, "risk for {input}");
         observer
             .resolve_approval(request.approval_id, digest, ApprovalDecision::Deny, None)
             .await?;

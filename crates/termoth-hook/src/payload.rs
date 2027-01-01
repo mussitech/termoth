@@ -586,6 +586,9 @@ struct Omissions {
     hidden: Vec<String>,
     /// Names of `hidden` fields with a blank value, which the notice lists last.
     blank: Vec<String>,
+    /// Set when the shown text loses a hidden character. Not a name in `hidden`, where a field of
+    /// the same name would read as it.
+    hidden_characters: bool,
     /// Set when a hidden field could change what runs.
     risky: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
@@ -763,10 +766,11 @@ fn has_hidden_characters(text: &str) -> bool {
     while let Some(ch) = chars.next() {
         let hidden = match ch {
             '\t' | '\n' => false,
-            '\r' => chars.peek() != Some(&'\n'),
+            // After a backslash the line reads as continued, but the next one runs on its own.
+            '\r' => chars.peek() != Some(&'\n') || previous == Some('\\'),
             '\u{fe0e}' | '\u{fe0f}' => {
-                // A digit, `#` or `*` takes one only in a keycap.
-                !(after_emoji
+                // One per emoji. A digit, `#` or `*` takes one only in a keycap.
+                !(previous.is_some_and(is_emoji)
                     || matches!(previous, Some('0'..='9' | '#' | '*'))
                         && chars.peek() == Some(&'\u{20e3}'))
             }
@@ -1155,6 +1159,7 @@ fn prepare_reading(
         .flat_map(ExtractedCommand::words)
         .chain(&whole_input)
         .chain(&omissions.shown)
+        .chain(&omissions.hidden)
         .map(String::as_str)
         .chain(untrimmed(
             root,
@@ -1165,8 +1170,15 @@ fn prepare_reading(
             ],
         ))
         .any(has_hidden_characters);
-    if shown_text {
-        omissions.hide(HIDDEN_CHARACTERS);
+    // The shown command is trimmed, which drops spaces that a shell reads as part of it.
+    let trimmed_away = extracted
+        .command
+        .iter()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+        .any(|cmd| trim_drops_more_than_blanks(&cmd.unchanged_display().replace("\r\n", "\n")));
+    if shown_text || trimmed_away {
+        omissions.hidden_characters = true;
+        omissions.risky = true;
     }
     let texts = compose_texts(
         &mut omissions,
@@ -2658,7 +2670,8 @@ fn strips_printable_text(text: &str) -> bool {
     !printable(&stripped).eq(printable(&uncoloured))
 }
 
-/// The summary, one line except for the line breaks of a command, what its text is and, when it had to be dropped, the part left out of it.
+/// The summary, one line except for the line breaks of a command, what its text is and, when it had
+/// to be dropped, the part left out of it.
 fn build_summary(
     agent: HookAgent,
     event: &HookEventKind,
@@ -2858,22 +2871,27 @@ fn announcement(
             format!("[in: {dir}]")
         }
     }));
-    // A `CommandLine` goes first, then hidden characters, and blank fields last, so that a cut list keeps the names that
-    // matter most.
+    // A `CommandLine` goes first, then hidden characters, and blank fields last, so that a cut list
+    // keeps the names that matter most.
     let mut ordered: Vec<&String> = omissions.hidden.iter().collect();
-    ordered.sort_by_key(|&name| {
-        (
-            !is_command_line_key(name),
-            name != HIDDEN_CHARACTERS,
-            omissions.blank.contains(name),
-        )
-    });
+    ordered.sort_by_key(|&name| (!is_command_line_key(name), omissions.blank.contains(name)));
     let mut names: Vec<String> = ordered
-        .into_iter()
-        .take(MAX_ANNOUNCED_NAMES)
-        .map(|name| label(name))
+        .iter()
+        .map(|name| {
+            let name = label(name);
+            if name.eq_ignore_ascii_case(HIDDEN_CHARACTERS) {
+                format!("{name} (field)")
+            } else {
+                name
+            }
+        })
         .collect();
-    let more = omissions.hidden.len().saturating_sub(MAX_ANNOUNCED_NAMES);
+    if omissions.hidden_characters {
+        let after = ordered.partition_point(|name| is_command_line_key(name));
+        names.insert(after, HIDDEN_CHARACTERS.to_owned());
+    }
+    let more = names.len().saturating_sub(MAX_ANNOUNCED_NAMES);
+    names.truncate(MAX_ANNOUNCED_NAMES);
     if more > 0 {
         names.push(format!("+{more} more"));
     }
@@ -2981,9 +2999,8 @@ fn compose_texts(
     };
     if !clean(&body, "\n") || !clean(&line, " ") {
         // Name nothing taken from the request.
-        let fields = omissions.hidden.len();
-        omissions.hidden.retain(|name| name == HIDDEN_CHARACTERS);
-        let had_fields = omissions.hidden.len() < fields;
+        let had_fields = !omissions.hidden.is_empty();
+        omissions.hidden.clear();
         if !omissions.dirs.is_empty() {
             omissions.dirs.clear();
             omissions.hide("folder");
