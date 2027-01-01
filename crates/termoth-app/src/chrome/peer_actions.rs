@@ -30,9 +30,6 @@ pub fn is_forgettable_name(name: &str) -> bool {
 
 const FORGET_DIALOG_ID: &str = "forget-sessions";
 
-/// Names listed in a confirmation before the rest are only counted.
-const MAX_NAMES_SHOWN: usize = 8;
-
 /// A closed session as the person saw it. `name` is already sanitised.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForgetTarget {
@@ -210,7 +207,7 @@ impl ForgetPlan {
         self.targets.iter().any(|target| target.request.key == key)
     }
 
-    /// Lists the sessions that lose messages first.
+    /// Lists every session it sends, those that lose messages first.
     #[must_use]
     pub fn confirmation(&self) -> ConfirmationText {
         let total = self.targets.len();
@@ -223,15 +220,12 @@ impl ForgetPlan {
         listed.sort_by_key(|target| target.request.pending_messages == 0);
         let names: Vec<ListedName> = listed
             .into_iter()
-            .take(MAX_NAMES_SHOWN)
             .map(|target| ListedName {
                 name: target.name.clone().into(),
                 note: (target.request.pending_messages > 0)
                     .then(|| format!("{} undelivered", target.request.pending_messages).into()),
             })
             .collect();
-        let more =
-            (total > names.len()).then(|| format!("and {} more", total - names.len()).into());
         let (title, body, to, history, confirm) = if total == 1 {
             (
                 "Forget this session?".to_owned(),
@@ -259,7 +253,6 @@ impl ForgetPlan {
             title: title.into(),
             body: body.into(),
             names,
-            more,
             after: Some(
                 format!(
                     "{deleted} An agent waiting for an answer from {to} is told that none will \
@@ -465,6 +458,16 @@ impl DialogFocus {
             _ => Self::Cancel,
         }
     }
+
+    /// Where Shift+Tab goes: [`Self::next`] in reverse.
+    #[must_use]
+    pub const fn previous(self, can_confirm: bool, has_age: bool) -> Self {
+        match self {
+            Self::Cancel if has_age => Self::Age,
+            Self::Cancel | Self::Age if can_confirm => Self::Confirm,
+            _ => Self::Cancel,
+        }
+    }
 }
 
 /// Keyboard focus starts on Cancel. The sessions and the time their age is judged at are fixed
@@ -525,7 +528,6 @@ impl ForgetDialog {
             title: "Forget closed sessions?".into(),
             body: "No closed session has gone unused for that long. Choose another age.".into(),
             names: Vec::new(),
-            more: None,
             after: None,
             confirm: "Forget".into(),
             confirm_enabled: false,
@@ -563,12 +565,17 @@ mod tests {
                 session
             })
             .collect();
-        let keys = |age: ForgetAge| -> Vec<u64> {
-            let picked = age.pick(&sessions, now);
-            picked.iter().map(|session| session.request.key).collect()
+        let keys = |age: Option<ForgetAge>| -> Vec<u64> {
+            let presses = PressGuard::new(std::time::Instant::now());
+            let dialog = ForgetDialog::new(sessions.clone(), age, now, presses);
+            let plan = dialog.and_then(|dialog| dialog.plan());
+            let sent = plan.map(|plan| plan.requests()).unwrap_or_default();
+            sent.iter().map(|request| request.key).collect()
         };
-        assert_eq!(keys(ForgetAge::Week), [2]);
-        assert_eq!(keys(ForgetAge::Any), [1, 2, 3, 4]);
+        assert_eq!(keys(Some(ForgetAge::Week)), [2]);
+        assert_eq!(keys(Some(ForgetAge::Any)), [1, 2, 3, 4]);
+        // One row's own action takes it whatever its age.
+        assert_eq!(keys(None), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -585,11 +592,10 @@ mod tests {
         assert_eq!(plan.requests(), sent);
         let text = plan.confirmation();
         let listed: Vec<_> = text.names.iter().map(|listed| &*listed.name).collect();
-        assert_eq!(listed.len(), MAX_NAMES_SHOWN);
+        assert_eq!(listed.len(), sent.len());
         assert_eq!(listed[..2], ["peer-9", "peer-10"]);
         assert!(text.names[..2].iter().all(|listed| listed.note.is_some()));
         assert!(text.names[2..].iter().all(|listed| listed.note.is_none()));
-        assert!(text.more.is_some_and(|more| more.contains('2')));
         assert!(text.after.is_some_and(|after| after.contains("40")));
     }
 

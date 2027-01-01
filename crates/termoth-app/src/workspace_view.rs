@@ -3018,6 +3018,7 @@ impl WorkspaceView {
     fn handle_confirmation_key(
         &mut self,
         key: &str,
+        shift: bool,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3052,7 +3053,12 @@ impl WorkspaceView {
                 return true;
             }
             "tab" => {
-                self.focus_confirmation(focus.next(can_confirm, age.is_some()));
+                let step = if shift {
+                    DialogFocus::previous
+                } else {
+                    DialogFocus::next
+                };
+                self.focus_confirmation(step(focus, can_confirm, age.is_some()));
                 return true;
             }
             "left" | "right" => {
@@ -3189,6 +3195,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.expanded_timeline_events.clear();
         self.control_plane.on_disconnected();
+        self.question_texts.clear();
         self.refresh_hook_inspector_rows();
         self.sync_all_pane_attention(cx);
         self.reset_connection_tracking(cx);
@@ -3523,6 +3530,7 @@ impl WorkspaceView {
                 self.daemon_error = Some(self.sanitize(&message));
                 if self.control_plane.accepts_generation(connection_generation) {
                     self.control_plane.on_disconnected();
+                    self.question_texts.clear();
                     self.refresh_hook_inspector_rows();
                 }
                 self.sync_all_pane_attention(cx);
@@ -3548,6 +3556,7 @@ impl WorkspaceView {
                 self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
+                self.question_texts.clear();
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -5406,7 +5415,7 @@ impl WorkspaceView {
             return;
         }
 
-        if self.handle_confirmation_key(key, event.is_held, window, cx) {
+        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
             cx.stop_propagation();
             cx.notify();
             return;

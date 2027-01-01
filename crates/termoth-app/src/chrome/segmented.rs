@@ -38,7 +38,7 @@ pub(crate) fn segment(
     let hover_fg = theme.colors.texto;
     let el = div()
         .id(id)
-        .h(px(20.0))
+        .h(px(22.0))
         .px(px(10.0))
         .flex_shrink_0()
         .flex()

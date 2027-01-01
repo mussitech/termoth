@@ -96,7 +96,6 @@ pub fn render_daemon_restart(
                ends. Pending approvals are cancelled. Workspaces are kept."
             .into(),
         names: Vec::new(),
-        more: None,
         after: None,
         confirm: "Restart daemon".into(),
         confirm_enabled: true,
@@ -119,8 +118,6 @@ pub struct ConfirmationText {
     pub body: SharedString,
     /// What the action is about, one line each, apart from the app's own sentences.
     pub names: Vec<ListedName>,
-    /// Says how many names are not listed.
-    pub more: Option<SharedString>,
     pub after: Option<SharedString>,
     pub confirm: SharedString,
     /// `false` when there is nothing to act on.
@@ -152,7 +149,6 @@ impl fmt::Debug for ConfirmationText {
             .field("title_len", &self.title.len())
             .field("body_len", &self.body.len())
             .field("names_len", &self.names.len())
-            .field("more_len", &self.more.as_deref().map(str::len))
             .field("after_len", &self.after.as_deref().map(str::len))
             .field("confirm_len", &self.confirm.len())
             .field("confirm_enabled", &self.confirm_enabled)
@@ -352,7 +348,6 @@ pub fn render_confirmation(
                                         .child(note)
                                 }))
                         }))
-                        .children(text.more)
                         .children(text.after),
                 ),
         )
