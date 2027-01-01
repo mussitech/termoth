@@ -33,7 +33,9 @@ use tokio::task::JoinHandle;
 
 use crate::DaemonError;
 use crate::pane_actor::ClientId;
-use crate::scan_monitor::{FIRST_SCAN_WAIT, SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting};
+use crate::scan_monitor::{
+    Claim, FIRST_SCAN_WAIT, SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting,
+};
 use crate::store_worker::{StoreHandle, now_unix_u64};
 use crate::transport::{ClientOutbound, OutboundStatus};
 
@@ -55,7 +57,7 @@ pub const MAX_BROKER_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 pub(crate) const MAX_CONTROL_PLANE_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_DECISION_ROOTS: usize = 64;
-/// With this many scans still running on directories it has left, a pane's new directories wait.
+/// A pane with this many scans still running starts no more.
 const MAX_LEFT_SCANS: usize = 4;
 /// Idle monitors kept for directories that were left, the most recently used first.
 const MAX_LEFT_MONITORS: usize = MAX_DECISION_ROOTS;
@@ -92,6 +94,14 @@ type DecisionResult = Option<Arc<Vec<PendingAskSummary>>>;
 /// A directory worth waiting for, by its position in the roots.
 type DecisionWait = (usize, Waiting<Vec<PendingAskSummary>>);
 type DecisionMonitor = ScanMonitor<Vec<PendingAskSummary>>;
+/// One directory's turn in a request, with the scan to start if one is due.
+type DecisionTurn = (
+    DecisionMonitor,
+    ScanView<Vec<PendingAskSummary>>,
+    Option<Claim<Vec<PendingAskSummary>>>,
+);
+/// `Err` for a directory where no scan may start and none is running, with what it has to show.
+type Admitted = Result<DecisionTurn, DecisionResult>;
 
 /// What one request found when it started the scans.
 struct Started {
@@ -104,9 +114,10 @@ struct Started {
 /// A live pane and its directory.
 type PaneCwd = (PaneId, PathBuf);
 
+#[derive(Default)]
 struct Scanned {
     monitor: DecisionMonitor,
-    /// The panes that were in the directory when its latest scan could start.
+    /// The panes charged with the latest scan.
     owners: Vec<PaneId>,
     /// The last request that had the directory among its roots.
     seen: u64,
@@ -120,18 +131,23 @@ struct Book {
 
 /// The built-in decision files, scanned in the background one directory at a time each, so a
 /// directory that never answers hides only its own asks and costs only one thread. Pane output
-/// can name any directory, so how many such threads one pane can leave behind is bounded: see
+/// can name any directory, so the threads are bounded: a pane is charged with at most
+/// [`MAX_LEFT_SCANS`] running scans, its current directory's included, and each workspace root
+/// adds at most one. Panes that have closed keep theirs until the read returns. See
 /// [`DecisionScans::admit`].
 struct DecisionScans {
     book: StdMutex<Book>,
     read: Arc<DecisionReader>,
+    /// Configured roots, scanned whatever panes are in them.
+    workspace_roots: Vec<PathBuf>,
 }
 
 impl DecisionScans {
-    fn new() -> Self {
+    fn new(workspace_roots: Vec<PathBuf>) -> Self {
         Self {
             book: StdMutex::default(),
             read: Arc::new(read_decision_files),
+            workspace_roots,
         }
     }
 
@@ -201,27 +217,28 @@ impl DecisionScans {
             waits: Vec::new(),
             unread: 0,
         };
-        let monitors = self.admit(roots, panes);
-        let turns = roots.iter().zip(monitors).zip(&mut started.results);
-        for (root_idx, ((root, monitor), result)) in turns.enumerate() {
-            let Some(monitor) = monitor else {
-                started.unread += 1;
-                continue;
+        let turns = self.admit(roots, panes);
+        for (root_idx, (turn, result)) in turns.into_iter().zip(&mut started.results).enumerate() {
+            let (monitor, mut view, claim) = match turn {
+                Ok(turn) => turn,
+                Err(old) => {
+                    *result = old;
+                    started.unread += 1;
+                    continue;
+                }
             };
-            let read = Arc::clone(&self.read);
-            let redactor = Arc::clone(redactor);
-            let view = monitor.view(
-                "termoth-decision-scan",
-                vec![root.clone()],
-                Duration::ZERO,
-                SCAN_STALE_AFTER,
-                move |roots, _| {
+            if let Some(claim) = claim {
+                let read = Arc::clone(&self.read);
+                let redactor = Arc::clone(redactor);
+                view = claim.start("termoth-decision-scan", view, move |roots, before| {
+                    // Not kept for as long as a read that never returns.
+                    drop(before);
                     roots
                         .iter()
                         .flat_map(|root| read(root, &redactor))
                         .collect()
-                },
-            );
+                });
+            }
             match view {
                 ScanView::Ready(found) => *result = Some(found),
                 ScanView::Pending(Some(waiting)) => started.waits.push((root_idx, waiting)),
@@ -235,11 +252,14 @@ impl DecisionScans {
         started
     }
 
-    /// The monitor of each root, or `None` for a new directory that has to wait.
+    /// The turn of each root.
     ///
-    /// A new directory waits while every pane in it still has [`MAX_LEFT_SCANS`] scans running
-    /// on directories that no root names any more. A directory with a monitor never waits.
-    fn admit(&self, roots: &[PathBuf], panes: &[PaneCwd]) -> Vec<Option<DecisionMonitor>> {
+    /// A scan starts in a workspace root, or where there is a pane with fewer than
+    /// [`MAX_LEFT_SCANS`] running scans charged to it, and is charged to those panes. While
+    /// a pane stays where it is, only a request that saw it elsewhere can add to its count, so
+    /// a directory it was let into normally goes on being scanned. Each scan is marked as running and charged under the one lock, so
+    /// concurrent requests cannot pass the limit together.
+    fn admit(&self, roots: &[PathBuf], panes: &[PaneCwd]) -> Vec<Admitted> {
         let mut book = self
             .book
             .lock()
@@ -247,6 +267,9 @@ impl DecisionScans {
         let Book { monitors, request } = &mut *book;
         *request += 1;
         let request = *request;
+        for scanned in monitors.values() {
+            scanned.monitor.drop_stale(SCAN_STALE_AFTER);
+        }
         for root in roots {
             if let Some(scanned) = monitors.get_mut(root) {
                 scanned.seen = request;
@@ -265,43 +288,41 @@ impl DecisionScans {
         roots
             .iter()
             .map(|root| {
-                let here = panes.iter().filter(|(_, cwd)| cwd == root);
-                let here: Vec<PaneId> = here.map(|(pane, _)| *pane).collect();
-                if let Some(scanned) = monitors.get_mut(root) {
-                    // A running scan stays with the panes that caused it.
-                    if !scanned.monitor.is_in_use() {
-                        scanned.owners = here;
-                    }
-                    return Some(scanned.monitor.clone());
-                }
-                let may: Vec<PaneId> = here
+                let under_limit: Vec<PaneId> = panes
                     .iter()
-                    .copied()
+                    .filter(|(_, cwd)| cwd == root)
+                    .map(|(pane, _)| *pane)
                     .filter(|pane| {
-                        let left = monitors.values().filter(|scanned| {
-                            scanned.seen != request
-                                && scanned.monitor.is_in_use()
-                                && scanned.owners.contains(pane)
+                        let running = monitors.values().filter(|scanned| {
+                            scanned.owners.contains(pane)
+                                && scanned.monitor.is_overdue(Duration::ZERO)
                         });
-                        left.count() < MAX_LEFT_SCANS
+                        running.count() < MAX_LEFT_SCANS
                     })
                     .collect();
-                // A configured workspace root has no pane and never waits.
-                if may.is_empty() && !here.is_empty() {
-                    return None;
+                let may_start = !under_limit.is_empty() || self.workspace_roots.contains(root);
+                if !may_start && !monitors.contains_key(root) {
+                    return Err(None);
                 }
-                let scanned = Scanned {
-                    monitor: DecisionMonitor::default(),
-                    owners: may,
-                    seen: request,
-                };
-                Some(
-                    monitors
-                        .entry(root.clone())
-                        .or_insert(scanned)
-                        .monitor
-                        .clone(),
-                )
+                let scanned = monitors.entry(root.clone()).or_default();
+                scanned.seen = request;
+                let monitor = scanned.monitor.clone();
+                let (view, claim, running) = monitor.claim(
+                    vec![root.clone()],
+                    may_start,
+                    Duration::ZERO,
+                    SCAN_STALE_AFTER,
+                );
+                if claim.is_some() {
+                    scanned.owners = under_limit;
+                }
+                if !may_start && !running {
+                    return Err(match view {
+                        ScanView::Ready(old) => Some(old),
+                        _ => None,
+                    });
+                }
+                Ok((monitor, view, claim))
             })
             .collect()
     }
@@ -834,7 +855,7 @@ impl ControlPlane {
             submit_lock: Arc::new(AsyncMutex::new(())),
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             cleanup_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
-            decision_scans: DecisionScans::new(),
+            decision_scans: DecisionScans::new(workspace_roots.clone()),
             broker: Arc::new(StdMutex::new(BrokerInner {
                 state: broker_state,
                 persisting: HashSet::new(),
@@ -2294,7 +2315,7 @@ impl ControlPlane {
                 );
                 // Warned when the count changes, not on every scan.
                 let invalid = invalid_pack_count(&scan);
-                if invalid > 0 && before.map(invalid_pack_count) != Some(invalid) {
+                if invalid > 0 && before.as_deref().map(invalid_pack_count) != Some(invalid) {
                     tracing::warn!(invalid, "some workflow pack files are invalid");
                 }
                 scan
@@ -2601,7 +2622,6 @@ mod tests {
     use std::time::Instant;
 
     use termoth_adapters::PackAsk;
-    use termoth_protocol::PendingAskSource;
 
     use super::*;
     use crate::StoreConfig;
@@ -2660,9 +2680,7 @@ mod tests {
             // Also fails when the call itself sat on the blocked read.
             assert!(Instant::now() < deadline, "asks never settled: {asks:?}");
             let approval = asks.iter().find_map(|ask| ask.approval_id);
-            let other = asks
-                .iter()
-                .any(|ask| ask.source == PendingAskSource::DecisionFile);
+            let other = asks.iter().any(|ask| ask.title == "healthy");
             let started = stalled_reads.load(Ordering::SeqCst) > 0;
             if let (Some(id), true, true) = (approval, other, started) {
                 break id;
@@ -2691,13 +2709,15 @@ mod tests {
         Ok(())
     }
 
-    /// Reads nothing below `/data/me/nas` until the returned sender is dropped.
-    fn scans_with_a_stalled_mount() -> (DecisionScans, mpsc::Sender<()>) {
+    /// Reads nothing below `/data/me/nas` once the flag is set, until the sender is dropped.
+    fn scans_with_a_mount() -> (DecisionScans, Arc<AtomicBool>, mpsc::Sender<()>) {
         let (release, blocked) = mpsc::channel::<()>();
         let blocked = StdMutex::new(blocked);
-        let mut scans = DecisionScans::new();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stall = Arc::clone(&stalled);
+        let mut scans = DecisionScans::new(Vec::new());
         scans.read = Arc::new(move |root, _| {
-            if !root.starts_with("/data/me/nas") {
+            if !root.starts_with("/data/me/nas") || !stall.load(Ordering::SeqCst) {
                 return vec![notice_ask("ok", root.display().to_string(), "", 1)];
             }
             if let Ok(blocked) = blocked.lock() {
@@ -2705,7 +2725,7 @@ mod tests {
             }
             Vec::new()
         });
-        (scans, release)
+        (scans, stalled, release)
     }
 
     /// One asks request with pane `n` in the `n`th directory.
@@ -2758,53 +2778,48 @@ mod tests {
     #[tokio::test]
     async fn a_pane_walking_a_stalled_mount_holds_back_only_itself() -> Result<(), Box<dyn Error>> {
         let redactor = Arc::new(Redactor::new()?);
-        let (scans, release) = scans_with_a_stalled_mount();
-        wait_until_read(&scans, &redactor, &["/data/me"], &["/data/me"]).await;
-        for cwd in [
-            "/data/me/nas/a/b/c/d/1",
-            "/data/me/nas/a/b/c/d/2",
-            "/data/me/nas/a/b/c/d/3",
-            "/data/me/nas/a/b/c/d/4",
-            "/data/me/nas/a/b/c/x",
-            "/data/me/nas/a/b/x",
-            "/data/me/nas/a/x",
-            "/data/me/nas/x",
-        ] {
-            asks_from(&scans, &redactor, &[cwd]).await;
+        let (mut scans, stalled, release) = scans_with_a_mount();
+        scans.workspace_roots.push(PathBuf::from("/data/me/ws"));
+        // Read while the mount answers, so their monitors are kept.
+        let visited: Vec<String> = (0..8).map(|dir| format!("/data/me/nas/{dir}")).collect();
+        for cwd in &visited {
+            wait_until_read(&scans, &redactor, &[cwd], &[cwd]).await;
         }
-        // The four it left and no more.
-        assert_eq!(stuck_scans(&scans), MAX_LEFT_SCANS);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while stuck_scans(&scans) > 0 {
+            assert!(Instant::now() < deadline, "healthy scans never ended");
+            tokio::task::yield_now().await;
+        }
 
-        // Another pane reads a new directory in the same home; the first one's next one waits.
-        let both = ["/data/me/new", "/data/me/project"];
-        let asks = wait_until_read(&scans, &redactor, &both, &["/data/me/project"]).await;
+        stalled.store(true, Ordering::SeqCst);
+        let mut last = Vec::new();
+        for cwd in &visited {
+            asks_from(&scans, &redactor, &[cwd]).await;
+            last = asks_from(&scans, &redactor, &[cwd]).await;
+        }
+        assert_eq!(stuck_scans(&scans), MAX_LEFT_SCANS);
+        // Over the limit, what was read before still shows.
+        assert!(last.iter().any(|ask| ask.title == "/data/me/nas/7"));
+
+        // Another pane in a stuck directory takes nothing off the first one's count.
+        let both = ["/data/me/nas/new", "/data/me/nas/0"];
+        let asks = asks_from(&scans, &redactor, &both).await;
+        assert_eq!(stuck_scans(&scans), MAX_LEFT_SCANS);
         assert!(
             asks.iter()
                 .any(|ask| ask.title.contains("1 folder not read"))
         );
-        // Back in a directory it had read before: still read.
-        wait_until_read(&scans, &redactor, &["/data/me"], &["/data/me"]).await;
-
-        drop(release);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn panes_on_a_dropped_mount_hold_back_only_themselves() -> Result<(), Box<dyn Error>> {
-        let redactor = Arc::new(Redactor::new()?);
-        let (scans, release) = scans_with_a_stalled_mount();
-        for step in 0..=MAX_LEFT_SCANS + 1 {
-            let cwds: Vec<String> = (0..8)
-                .map(|pane| format!("/data/me/nas/{pane}/{step}"))
-                .collect();
-            let cwds: Vec<&str> = cwds.iter().map(String::as_str).collect();
-            asks_from(&scans, &redactor, &cwds).await;
+        // That pane has its own limit, and a healthy directory is still read.
+        for dir in 0..=MAX_LEFT_SCANS {
+            let cwd = format!("/data/me/nas/other/{dir}");
+            asks_from(&scans, &redactor, &["/data/me/nas/new", &cwd]).await;
         }
-        assert_eq!(stuck_scans(&scans), 8 * MAX_LEFT_SCANS);
-
-        let mut cwds = vec!["/data/me/nas/next"; 8];
-        cwds.push("/data/me/project");
-        wait_until_read(&scans, &redactor, &cwds, &["/data/me/project"]).await;
+        assert_eq!(stuck_scans(&scans), 2 * MAX_LEFT_SCANS);
+        // A third pane: the first two are at their limits.
+        let both = ["/data/me/nas/new", "/data/me/nas/new", "/data/me/project"];
+        wait_until_read(&scans, &redactor, &both, &["/data/me/project"]).await;
+        // A workspace root is read even when the only pane in it is at its limit.
+        wait_until_read(&scans, &redactor, &["/data/me/ws"], &["/data/me/ws"]).await;
 
         drop(release);
         Ok(())
