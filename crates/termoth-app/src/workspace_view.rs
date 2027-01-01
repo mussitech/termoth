@@ -435,10 +435,6 @@ pub struct WorkspaceView {
     asks_hub_deny_reason_editing: Option<String>,
     asks_hub_scroll_handle: ScrollHandle,
     asks_hub_action_guard_until: Option<Instant>,
-    /// The open cards and the deny reason field as last drawn: the ask of each.
-    drawn_cards: [Option<String>; 3],
-    /// Clicks on Approve and Deny are ignored until then; keys act on the selection and are not.
-    card_click_guard_until: Option<Instant>,
     truncated_ask_ids: HashSet<String>,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
@@ -751,8 +747,6 @@ impl WorkspaceView {
             asks_hub_deny_reason_editing: None,
             asks_hub_scroll_handle: ScrollHandle::default(),
             asks_hub_action_guard_until: None,
-            drawn_cards: Default::default(),
-            card_click_guard_until: None,
             truncated_ask_ids: HashSet::new(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
@@ -2071,29 +2065,6 @@ impl WorkspaceView {
                 .asks_hub_action_guard_until
                 .map_or(target, |existing| existing.max(target));
             self.asks_hub_action_guard_until = Some(next);
-        }
-    }
-
-    /// A card that opened or closed, or the deny reason field, moved what is under the pointer.
-    /// Called as the frame is built, so that no path that changes them is missed.
-    fn guard_clicks_if_cards_changed(&mut self) {
-        let cards = [
-            &self.control_plane.asks_hub.expanded_ask_id,
-            &self.agent_view_expanded_ask_id,
-            &self.asks_hub_deny_reason_editing,
-        ];
-        if self.drawn_cards.iter().ne(cards) {
-            self.drawn_cards = cards.map(Clone::clone);
-            self.card_click_guard_until = Some(Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD);
-        }
-    }
-
-    fn resolve_ask_by_click(&mut self, ask_id: &str, decision: ApprovalDecision) {
-        if self
-            .card_click_guard_until
-            .is_none_or(|until| Instant::now() >= until)
-        {
-            self.resolve_ask_decision(ask_id, decision);
         }
     }
 
@@ -7280,7 +7251,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_by_click(&ask_id, ApprovalDecision::Approve);
+                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
                         cx.notify();
                     });
                 })
@@ -7290,7 +7261,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_by_click(&ask_id, ApprovalDecision::Deny);
+                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                         cx.notify();
                     });
                 })
@@ -7407,7 +7378,6 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_hook_pane_labels();
         self.sync_exact_command();
-        self.guard_clicks_if_cards_changed();
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.live_drag.is_some() && !cx.has_active_drag() {
@@ -8585,7 +8555,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_by_click(&ask_id, ApprovalDecision::Approve);
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
                             cx.notify();
                         });
                     })
@@ -8594,7 +8564,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_by_click(&ask_id, ApprovalDecision::Deny);
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                             cx.notify();
                         });
                     })
