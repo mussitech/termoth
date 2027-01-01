@@ -36,6 +36,11 @@ const MAX_KEY_EVENT_LEN: usize = 64;
 const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about
+/// 400 descriptors, and macOS may start a process with 256. Programs in panes inherit the value,
+/// so it is no higher than what `select()` can take.
+#[cfg(unix)]
+const OPEN_FILE_LIMIT: u64 = 1024;
 
 #[derive(Default)]
 struct PaneRegistry {
@@ -238,6 +243,8 @@ impl DaemonServer {
         // Claimed first, so a duplicate daemon learns it should connect instead.
         let claim = EndpointClaim::acquire(config.endpoint.clone()).await?;
         let store = StoreHandle::open(&config.store)?;
+        #[cfg(unix)]
+        raise_open_file_limit();
         let started = ControlPlane::new(
             store.clone(),
             Arc::clone(&redactor),
@@ -455,6 +462,28 @@ impl DaemonServer {
         let _ = starts_settled.await;
         tracing::info!("termothd shutdown complete");
         Ok(())
+    }
+}
+
+/// Raises the soft limit on open files to [`OPEN_FILE_LIMIT`], or to the hard limit if that is
+/// lower. Never lowers it.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit
+        .maximum
+        .map_or(OPEN_FILE_LIMIT, |hard| hard.min(OPEN_FILE_LIMIT));
+    // `None` is no limit at all.
+    if limit.current.is_some_and(|soft| soft < wanted) {
+        let raised = Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if let Err(err) = setrlimit(Resource::Nofile, raised) {
+            tracing::warn!(error = %err, "failed to raise the open file limit");
+        }
     }
 }
 
