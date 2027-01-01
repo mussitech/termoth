@@ -11,11 +11,13 @@ use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
+use crate::chrome::peer_actions::ForgetAge;
+use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
     format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, srgb,
-    ui_body_font, ui_label_font,
+    format_split_down_shortcut, keycap_badge, mono_metric_font, overlay_hairline, ui_body_font,
+    ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
 
@@ -67,6 +69,8 @@ pub struct SettingsSheetModel {
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
     pub hook_cmd_copied: bool,
+    /// The saved age the list starts forgetting closed sessions at.
+    pub forget_age: ForgetAge,
     pub hook_events: Vec<SettingsHookEventItem>,
 }
 
@@ -75,6 +79,7 @@ pub struct SettingsSheetActions {
     pub on_dismiss: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_toggle_reduced_motion: UiAction,
+    pub on_select_forget_age: UiCallback<ForgetAge>,
     pub on_open_asks_hub: UiAction,
     pub on_toggle_surface_mode: UiAction,
     pub on_open_monitor: UiAction,
@@ -168,30 +173,14 @@ pub fn render_settings_sheet(
     actions: &SettingsSheetActions,
 ) -> AnyElement {
     let (label_font, _, _) = ui_label_font(theme);
-    let (cap_font, _, _) = caption_font(theme);
 
     let on_dismiss_btn = Rc::clone(&actions.on_dismiss);
     let ghost_hover_bg = theme.colors.papel.alpha(0.10);
     let ghost_hover_fg = theme.colors.papel;
-    let tab_hover_bg = theme.colors.papel.alpha(0.06);
-    let tab_hover_fg = theme.colors.texto;
 
     let tab_btn = |section: SettingsSection, id: &'static str, title: &'static str| {
-        let active = model.active_section == section;
         let on_select = Rc::clone(&actions.on_select_section);
-        let mut el = div()
-            .id(id)
-            .h(px(22.0))
-            .px(px(10.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .font(cap_font.clone())
-            .text_size(px(11.5))
-            .line_height(px(14.0))
-            .cursor_pointer()
+        segment(theme, id, title, model.active_section == section)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -199,30 +188,9 @@ pub fn render_settings_sheet(
                 cx.stop_propagation();
                 on_select(section, window, cx);
             })
-            .child(title);
-
-        if active {
-            el = el.bg(theme.colors.grafite).text_color(theme.colors.papel);
-        } else {
-            el = el
-                .text_color(theme.colors.apagado)
-                .hover(move |s| s.bg(tab_hover_bg).text_color(tab_hover_fg));
-        }
-        el
     };
 
-    let tabs = div()
-        .h(px(26.0))
-        .p(px(2.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .rounded(px(6.0))
-        .bg(srgb(0x14, 0x15, 0x17))
-        .border_1()
-        .border_color(chrome_hairline(theme))
+    let tabs = segmented_track(theme, false)
         .child(tab_btn(
             SettingsSection::General,
             "settings-tab-general",
@@ -553,7 +521,7 @@ fn render_general_tab(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .font(label_font)
+                        .font(label_font.clone())
                         .text_size(label_size)
                         .line_height(label_lh)
                         .text_color(theme.colors.papel)
@@ -561,7 +529,7 @@ fn render_general_tab(
                 )
                 .child(
                     div()
-                        .font(body_font)
+                        .font(body_font.clone())
                         .text_size(px(12.0))
                         .line_height(px(16.0))
                         .text_color(theme.colors.apagado)
@@ -607,6 +575,60 @@ fn render_general_tab(
                 })
                 .child(if model.reduced_motion { "On" } else { "Off" }),
         );
+
+    let age_track = ForgetAge::ALL.into_iter().enumerate().fold(
+        segmented_track(theme, false),
+        |track, (index, age)| {
+            let on_select = Rc::clone(&actions.on_select_forget_age);
+            let id = SharedString::from(format!("settings-forget-age-{index}"));
+            track.child(
+                segment(theme, id, age.label(), age == model.forget_age)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_select(age, window, cx);
+                    }),
+            )
+        },
+    );
+    let forget_card = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(theme.colors.carvao)
+        .border_1()
+        .border_color(chrome_hairline(theme))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .font(label_font.clone())
+                        .text_size(label_size)
+                        .line_height(label_lh)
+                        .text_color(theme.colors.papel)
+                        .child("Forget Closed Sessions"),
+                )
+                .child(
+                    div()
+                        .font(body_font.clone())
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(theme.colors.apagado)
+                        .child("Default age in the Forget confirmation. Nothing is forgotten by itself."),
+                ),
+        )
+        .child(age_track);
 
     let quick_hover_bg = theme.colors.papel.alpha(0.08);
     let quick_hover_fg = theme.colors.papel;
@@ -714,6 +736,7 @@ fn render_general_tab(
         .gap(theme.geometry.spacing_md)
         .child(env_card)
         .child(motion_card)
+        .child(forget_card)
         .child(quick_actions)
         .into_any_element()
 }

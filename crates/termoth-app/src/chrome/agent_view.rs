@@ -24,7 +24,7 @@ use crate::chrome::asks_hub::{
 use crate::chrome::daemon_restart::name_chip;
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
-use crate::chrome::peer_actions::{ForgetPlan, ForgetReport};
+use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport};
 use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::settings_sheet::format_hook_timing;
 use crate::chrome::{
@@ -631,6 +631,8 @@ pub struct AgentViewModel {
     pub peer_pane_closed: bool,
     /// Whether closed sessions can be forgotten.
     pub can_forget: bool,
+    /// The saved age "Forget N closed" starts at.
+    pub forget_age: ForgetAge,
     /// The request to forget that is running.
     pub forgetting: Option<ForgetPlan>,
     /// How the last request to forget ended.
@@ -718,6 +720,8 @@ pub struct AgentViewActions {
     pub on_open_peer: UiCallback<PaneId>,
     /// Opens the confirmation for the closed sessions with these keys.
     pub on_ask_forget: UiCallback<Vec<u64>>,
+    /// The same for the closed group, where an age picks among them.
+    pub on_ask_forget_closed: UiCallback<Vec<u64>>,
     pub on_dismiss_peer_report: UiAction,
 }
 
@@ -1599,7 +1603,15 @@ fn render_peer_groups(
         if expanded {
             let closed = forgettable_shown_keys(&groups, expanded);
             if model.can_forget && !closed.is_empty() {
-                let label = format!("Forget {} closed…", closed.len());
+                let matching = groups
+                    .offline
+                    .iter()
+                    .filter(|peer| {
+                        peer.forgettable
+                            && model.forget_age.takes(peer.last_used_at_ms, model.now_ms)
+                    })
+                    .count();
+                let label = model.forget_age.button_label(matching);
                 let enabled = model.forgetting.is_none();
                 section =
                     section.child(div().flex().flex_row().justify_end().child(forget_button(
@@ -1607,6 +1619,7 @@ fn render_peer_groups(
                         "agent-view-forget-all".into(),
                         label.into(),
                         enabled.then_some(closed),
+                        &actions.on_ask_forget_closed,
                         actions,
                     )));
             }
@@ -1991,6 +2004,7 @@ fn render_peer_place(
             SharedString::from(format!("agent-view-forget-{}", peer.key)),
             label.into(),
             model.forgetting.is_none().then(|| vec![peer.key]),
+            &actions.on_ask_forget,
             actions,
         )
     });
@@ -2028,6 +2042,7 @@ fn forget_button(
     id: SharedString,
     label: SharedString,
     keys: Option<Vec<u64>>,
+    on_ask: &UiCallback<Vec<u64>>,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
     let (cap_font, _, _) = caption_font(theme);
@@ -2049,7 +2064,7 @@ fn forget_button(
     let Some(keys) = keys else {
         return button.text_color(theme.colors.apagado);
     };
-    let on_ask = Rc::clone(&actions.on_ask_forget);
+    let on_ask = Rc::clone(on_ask);
     let on_blur = Rc::clone(&actions.on_blur_composer);
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
@@ -3661,6 +3676,7 @@ mod tests {
             peer_cursor: None,
             peer_pane_closed: false,
             can_forget: true,
+            forget_age: ForgetAge::default(),
             forgetting: None,
             peer_report: Some(ForgetReport::unknown(format!("report-{canary}"))),
             cursor_view: PeerCursorView::default(),

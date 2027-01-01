@@ -53,7 +53,7 @@ use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
 use crate::chrome::daemon_restart::{
-    DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
+    ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
 use crate::chrome::drag_preview::{
@@ -76,7 +76,8 @@ use crate::chrome::panel_resize::{
     AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize,
 };
 use crate::chrome::peer_actions::{
-    ForgetDialog, ForgetPlan, ForgetReport, ForgetTarget, PeerForget, is_forgettable_name,
+    DialogFocus, ForgetAge, ForgetDialog, ForgetReport, ForgetTarget, PeerForget, SavedForgetAge,
+    is_forgettable_name,
 };
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::chrome::settings_sheet::{
@@ -480,6 +481,7 @@ pub struct WorkspaceView {
     persisted_ui: PersistedUiState,
     persisted_hydrated: bool,
     panels: PanelResize,
+    forget_age: SavedForgetAge,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -787,6 +789,7 @@ impl WorkspaceView {
             monitor_modal_generation: 0,
             ui_state_saver,
             panels: PanelResize::new(persisted_ui.panels),
+            forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -838,6 +841,7 @@ impl WorkspaceView {
         let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         snapshot.set_daemon_stamp(self.layout_daemon);
         snapshot.panels = self.panels.widths;
+        snapshot.forget_age = self.forget_age.age;
         Some(snapshot)
     }
 
@@ -1831,6 +1835,22 @@ impl WorkspaceView {
     fn save_panel_widths(&mut self) {
         if self.layout_pending() {
             self.panels.keep_over_load();
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Saves the age chosen in Settings or in the open confirmation, which follows it.
+    fn choose_forget_age(&mut self, age: ForgetAge) {
+        if let Some(dialog) = self.peer_forget.dialog.as_mut()
+            && dialog.age.is_some()
+        {
+            dialog.set_age(age);
+            self.confirmation_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.forget_age.age = age;
+        if self.layout_pending() {
+            self.forget_age.keep_over_load();
         }
         self.schedule_ui_state_save();
     }
@@ -2994,26 +3014,43 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         let restart = self.daemon_restart_dialog.is_some();
-        let focused = match (
-            self.daemon_restart_dialog.as_mut(),
-            self.peer_forget.dialog.as_mut(),
-        ) {
-            (Some(dialog), _) => &mut dialog.restart_focused,
-            (None, Some(dialog)) => &mut dialog.confirm_focused,
+        let forget = self.peer_forget.dialog.as_ref().filter(|_| !restart);
+        let age = forget.and_then(|dialog| dialog.age);
+        let can_confirm = forget.is_none_or(|dialog| dialog.plan().is_some());
+        let focus = match (&self.daemon_restart_dialog, forget) {
+            (Some(dialog), _) if dialog.restart_focused => DialogFocus::Confirm,
+            (Some(_), _) => DialogFocus::Cancel,
+            (None, Some(dialog)) => dialog.focus,
             (None, None) => return false,
         };
         let confirm = match key {
             "escape" => false,
             "enter" | "space" if !held => {
-                let confirm = *focused;
+                // On the age they answer nothing.
+                if focus == DialogFocus::Age {
+                    return true;
+                }
                 // Its auto-repeat must not reach what is behind the dialog.
                 if key == "enter" {
                     self.enter_repeat_guard.arm(Instant::now());
                 }
-                confirm
+                focus == DialogFocus::Confirm
             }
-            "tab" | "left" | "right" => {
-                *focused = !*focused;
+            "left" | "right" if focus == DialogFocus::Age => {
+                if let Some(age) = age {
+                    self.choose_forget_age(age.step(key == "right"));
+                }
+                return true;
+            }
+            "tab" => {
+                self.focus_confirmation(focus.next(can_confirm, age.is_some()));
+                return true;
+            }
+            "left" | "right" => {
+                self.focus_confirmation(match focus {
+                    DialogFocus::Cancel if can_confirm => DialogFocus::Confirm,
+                    _ => DialogFocus::Cancel,
+                });
                 return true;
             }
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
@@ -3031,7 +3068,22 @@ impl WorkspaceView {
         true
     }
 
-    fn ask_forget_peers(&mut self, keys: &[u64], window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_confirmation(&mut self, focus: DialogFocus) {
+        if let Some(dialog) = self.daemon_restart_dialog.as_mut() {
+            dialog.restart_focused = focus == DialogFocus::Confirm;
+        } else if let Some(dialog) = self.peer_forget.dialog.as_mut() {
+            dialog.focus = focus;
+        }
+    }
+
+    /// `age` is `None` for one row, which is asked about whatever its age.
+    fn ask_forget_peers(
+        &mut self,
+        keys: &[u64],
+        age: Option<ForgetAge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.peer_forget.running.is_some() || !self.control_plane.mthop_can_forget {
             return;
         }
@@ -3052,16 +3104,13 @@ impl WorkspaceView {
                 },
             })
             .collect();
-        let Some(plan) = ForgetPlan::new(targets) else {
+        let presses = PressGuard::new(Instant::now());
+        let Some(dialog) = ForgetDialog::new(targets, age, unix_now_ms(), presses) else {
             return;
         };
         self.close_transient_overlays(cx);
         self.confirmation_scroll = ScrollHandle::new();
-        self.peer_forget.dialog = Some(ForgetDialog {
-            plan,
-            confirm_focused: false,
-            presses: PressGuard::new(Instant::now()),
-        });
+        self.peer_forget.dialog = Some(dialog);
         self.sync_focus(window, cx);
     }
 
@@ -3072,17 +3121,23 @@ impl WorkspaceView {
 
     /// Runs only from the confirmation dialog.
     fn confirm_forget_peers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.peer_forget.dialog.take() else {
+        let Some(plan) = self
+            .peer_forget
+            .dialog
+            .as_ref()
+            .and_then(ForgetDialog::plan)
+        else {
             return;
         };
+        self.peer_forget.dialog = None;
         self.sync_focus(window, cx);
         if self.peer_forget.running.is_some() {
             return;
         }
         self.peer_report_scroll = ReportScroll::default();
-        if self.daemon.forget_mthop_sessions(dialog.plan.requests()) {
+        if self.daemon.forget_mthop_sessions(plan.requests()) {
             self.peer_forget.report = None;
-            self.peer_forget.running = Some(dialog.plan);
+            self.peer_forget.running = Some(plan);
         } else {
             self.peer_forget.report = Some(ForgetReport::nothing_forgotten(
                 "Nothing was forgotten: the daemon is not connected.",
@@ -3152,6 +3207,7 @@ impl WorkspaceView {
             mine
         };
         mine.panels = self.panels.widths;
+        mine.forget_age = self.forget_age.age;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3162,6 +3218,7 @@ impl WorkspaceView {
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
+        self.persisted_ui.forget_age = self.forget_age.load(self.persisted_ui.forget_age);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -6596,6 +6653,7 @@ impl WorkspaceView {
             peer_cursor: self.agent_peer_cursor,
             peer_pane_closed: self.peer_closed_notice.is_some(),
             can_forget: self.control_plane.mthop_can_forget,
+            forget_age: self.forget_age.age,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
             report_scroll: self.peer_report_scroll.clone(),
@@ -6677,6 +6735,7 @@ impl WorkspaceView {
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
+            forget_age: self.forget_age.age,
             hook_events,
         }
     }
@@ -7377,7 +7436,17 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |keys, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.ask_forget_peers(&keys, window, cx);
+                        this.ask_forget_peers(&keys, None, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_ask_forget_closed: {
+                let view = view.clone();
+                Rc::new(move |keys, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let age = Some(this.forget_age.age);
+                        this.ask_forget_peers(&keys, age, window, cx);
                         cx.notify();
                     });
                 })
@@ -8711,6 +8780,15 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_select_forget_age: {
+                    let view = view.clone();
+                    Rc::new(move |age, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.choose_forget_age(age);
+                            cx.notify();
+                        });
+                    })
+                },
                 on_open_asks_hub: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {
@@ -8848,13 +8926,38 @@ impl Render for WorkspaceView {
                     })
                 },
             };
+            let choice = dialog.age.map(|age| ConfirmationChoice {
+                label: "Not used for more than:".into(),
+                options: ForgetAge::ALL
+                    .iter()
+                    .map(|age| age.label().into())
+                    .collect(),
+                selected: ForgetAge::ALL
+                    .iter()
+                    .position(|option| *option == age)
+                    .unwrap_or_default(),
+                focused: dialog.focus == DialogFocus::Age,
+                on_select: {
+                    let view = view.clone();
+                    Rc::new(move |index, _, cx| {
+                        let Some(age) = ForgetAge::ALL.get(index).copied() else {
+                            return;
+                        };
+                        let _ = view.update(cx, |this, cx| {
+                            this.choose_forget_age(age);
+                            cx.notify();
+                        });
+                    })
+                },
+            });
             root = root.child(render_confirmation(
                 &theme,
-                dialog.plan.confirmation(),
-                dialog.confirm_focused,
+                dialog.confirmation(),
+                dialog.focus == DialogFocus::Confirm,
                 &dialog.presses,
                 &self.confirmation_scroll,
                 &forget_actions,
+                choice,
             ));
         }
 

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use termoth_protocol::{MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest};
 
 use crate::chrome::daemon_restart::{ConfirmationText, ListedName, PressGuard};
@@ -27,6 +28,8 @@ pub fn is_forgettable_name(name: &str) -> bool {
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+const FORGET_DIALOG_ID: &str = "forget-sessions";
+
 /// Names listed in a confirmation before the rest are only counted.
 const MAX_NAMES_SHOWN: usize = 8;
 
@@ -43,6 +46,136 @@ impl fmt::Debug for ForgetTarget {
             .field("name_len", &self.name.len())
             .field("request", &self.request)
             .finish()
+    }
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// How long a closed session must have gone unused for the group action to take it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForgetAge {
+    Day,
+    #[default]
+    Week,
+    Month,
+    Any,
+}
+
+impl ForgetAge {
+    /// In the order shown.
+    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Any];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Day => "1 day",
+            Self::Week => "7 days",
+            Self::Month => "30 days",
+            Self::Any => "Any time",
+        }
+    }
+
+    /// As saved in `workspace-ui.json`.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Day => "1d",
+            Self::Week => "7d",
+            Self::Month => "30d",
+            Self::Any => "any",
+        }
+    }
+
+    const fn limit_ms(self) -> Option<u64> {
+        match self {
+            Self::Day => Some(DAY_MS),
+            Self::Week => Some(7 * DAY_MS),
+            Self::Month => Some(30 * DAY_MS),
+            Self::Any => None,
+        }
+    }
+
+    /// Whether a session was last used more than this long before `now_ms`. An unknown last use
+    /// (zero), or one after `now_ms`, is only taken by [`Self::Any`].
+    #[must_use]
+    pub fn takes(self, last_used_at_ms: u64, now_ms: u64) -> bool {
+        self.limit_ms().is_none_or(|limit| {
+            last_used_at_ms > 0 && now_ms.saturating_sub(last_used_at_ms) > limit
+        })
+    }
+
+    /// The sessions of `sessions` this age takes, in the same order.
+    #[must_use]
+    pub fn pick(self, sessions: &[ForgetTarget], now_ms: u64) -> Vec<ForgetTarget> {
+        sessions
+            .iter()
+            .filter(|session| self.takes(session.request.last_used_at_ms, now_ms))
+            .cloned()
+            .collect()
+    }
+
+    /// The choice one step to the right or left; the ends stay.
+    #[must_use]
+    pub fn step(self, right: bool) -> Self {
+        let at = Self::ALL.iter().position(|age| *age == self).unwrap_or(0);
+        let next = if right { at + 1 } else { at.saturating_sub(1) };
+        Self::ALL.get(next).copied().unwrap_or(self)
+    }
+
+    /// The list's button, over the `matching` sessions.
+    #[must_use]
+    pub fn button_label(self, matching: usize) -> String {
+        match (matching, self) {
+            (0, _) => "Forget closed…".to_owned(),
+            (n, Self::Any) => format!("Forget {n} closed…"),
+            (n, age) => format!("Forget {n} closed over {}…", age.key()),
+        }
+    }
+}
+
+impl Serialize for ForgetAge {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// A value that is not a known choice falls back to the default instead of failing the file.
+impl<'de> Deserialize<'de> for ForgetAge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::ALL
+            .into_iter()
+            .find(|age| value.as_str() == Some(age.key()))
+            .unwrap_or_default())
+    }
+}
+
+/// The chosen age of one window, as saved in `workspace-ui.json`.
+#[derive(Debug, Default)]
+pub struct SavedForgetAge {
+    pub age: ForgetAge,
+    keep_over_load: bool,
+}
+
+impl SavedForgetAge {
+    #[must_use]
+    pub fn new(age: ForgetAge) -> Self {
+        Self {
+            age,
+            keep_over_load: false,
+        }
+    }
+
+    /// Makes the next [`Self::load`] keep the choice, which could not be saved yet.
+    pub fn keep_over_load(&mut self) {
+        self.keep_over_load = true;
+    }
+
+    /// Takes the choice of a loaded layout, unless a newer one is waiting to be saved.
+    pub fn load(&mut self, stored: ForgetAge) -> ForgetAge {
+        if !std::mem::take(&mut self.keep_over_load) {
+            self.age = stored;
+        }
+        self.age
     }
 }
 
@@ -122,7 +255,7 @@ impl ForgetPlan {
             n => format!("{n} messages sent to {to} were never delivered and will be deleted."),
         };
         ConfirmationText {
-            id: "forget-sessions",
+            id: FORGET_DIALOG_ID,
             title: title.into(),
             body: body.into(),
             names,
@@ -135,6 +268,7 @@ impl ForgetPlan {
                 .into(),
             ),
             confirm: confirm.into(),
+            confirm_enabled: true,
         }
     }
 
@@ -312,12 +446,91 @@ pub struct PeerForget {
     pub report: Option<ForgetReport>,
 }
 
-/// Keyboard focus starts on Cancel.
+/// What the keyboard is on in a confirmation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DialogFocus {
+    #[default]
+    Cancel,
+    Confirm,
+    Age,
+}
+
+impl DialogFocus {
+    /// Where Tab goes: a disabled button and an absent choice are skipped.
+    #[must_use]
+    pub const fn next(self, can_confirm: bool, has_age: bool) -> Self {
+        match self {
+            Self::Cancel if can_confirm => Self::Confirm,
+            Self::Cancel | Self::Confirm if has_age => Self::Age,
+            _ => Self::Cancel,
+        }
+    }
+}
+
+/// Keyboard focus starts on Cancel. The sessions and the time their age is judged at are fixed
+/// when it opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgetDialog {
-    pub plan: ForgetPlan,
-    pub confirm_focused: bool,
+    sessions: Vec<ForgetTarget>,
+    /// `None` for one row's own action, which takes it whatever its age.
+    pub age: Option<ForgetAge>,
+    opened_at_ms: u64,
+    pub focus: DialogFocus,
     pub presses: PressGuard,
+}
+
+impl ForgetDialog {
+    /// `None` when there is no session to ask about.
+    #[must_use]
+    pub fn new(
+        sessions: Vec<ForgetTarget>,
+        age: Option<ForgetAge>,
+        opened_at_ms: u64,
+        presses: PressGuard,
+    ) -> Option<Self> {
+        (!sessions.is_empty()).then_some(Self {
+            sessions,
+            age,
+            opened_at_ms,
+            focus: DialogFocus::Cancel,
+            presses,
+        })
+    }
+
+    /// What the dialog counts, shows and sends. `None` when the age takes no session.
+    #[must_use]
+    pub fn plan(&self) -> Option<ForgetPlan> {
+        ForgetPlan::new(match self.age {
+            Some(age) => age.pick(&self.sessions, self.opened_at_ms),
+            None => self.sessions.clone(),
+        })
+    }
+
+    /// Changes the age. The action is never left focused over a different set of sessions.
+    pub fn set_age(&mut self, age: ForgetAge) {
+        self.age = Some(age);
+        if self.focus == DialogFocus::Confirm {
+            self.focus = DialogFocus::Cancel;
+        }
+    }
+
+    /// What it says, and whether the action can be taken.
+    #[must_use]
+    pub fn confirmation(&self) -> ConfirmationText {
+        if let Some(plan) = self.plan() {
+            return plan.confirmation();
+        }
+        ConfirmationText {
+            id: FORGET_DIALOG_ID,
+            title: "Forget closed sessions?".into(),
+            body: "No closed session has gone unused for that long. Choose another age.".into(),
+            names: Vec::new(),
+            more: None,
+            after: None,
+            confirm: "Forget".into(),
+            confirm_enabled: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +548,27 @@ mod tests {
                 pending_messages,
             },
         }
+    }
+
+    #[test]
+    fn age_takes_only_sessions_unused_for_longer_than_the_choice() {
+        let now = 100 * DAY_MS;
+        // At the limit, past it, never known, and used after the clock.
+        let last_used = [now - 7 * DAY_MS, now - 7 * DAY_MS - 1, 0, now + 1];
+        let sessions: Vec<_> = (1..)
+            .zip(last_used)
+            .map(|(key, used)| {
+                let mut session = target(key, 0);
+                session.request.last_used_at_ms = used;
+                session
+            })
+            .collect();
+        let keys = |age: ForgetAge| -> Vec<u64> {
+            let picked = age.pick(&sessions, now);
+            picked.iter().map(|session| session.request.key).collect()
+        };
+        assert_eq!(keys(ForgetAge::Week), [2]);
+        assert_eq!(keys(ForgetAge::Any), [1, 2, 3, 4]);
     }
 
     #[test]

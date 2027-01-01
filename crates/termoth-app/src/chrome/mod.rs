@@ -15,6 +15,7 @@ pub mod palette;
 pub mod panel_resize;
 pub mod peer_actions;
 pub mod scroll_hint;
+pub mod segmented;
 pub mod settings_sheet;
 pub mod sidebar;
 pub mod split_view;
