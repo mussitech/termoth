@@ -6365,6 +6365,7 @@ name = "termoth-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui",
  "serde",
  "serde_json",
