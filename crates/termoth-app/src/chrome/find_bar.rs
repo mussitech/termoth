@@ -12,23 +12,60 @@ use crate::chrome::{
     is_disallowed_ui_char, mono_metric_font, overlay_hairline, ui_body_font,
 };
 
+/// Wide enough for `10,000 of 10,000+`.
+const COUNTER_WIDTH: f32 = 120.0;
+
 /// Maximum number of characters allowed in the terminal find query input.
 pub const MAX_QUERY_CHARS: usize = DEFAULT_MAX_DISPLAY_CHARS;
 
+/// What the find bar knows about the current query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindStatus {
+    /// Nothing to search for, or nothing known about it.
+    #[default]
+    Idle,
+    /// No answer yet; `slow` once it is worth saying so.
+    Searching {
+        slow: bool,
+    },
+    /// In the whole history. `index` counts from 1, the oldest; 0 when there is no match.
+    History {
+        index: u32,
+        total: u32,
+        more: bool,
+    },
+    /// In the visible rows only, for a daemon too old to search the history.
+    Screen {
+        index: usize,
+        total: usize,
+    },
+    Disconnected,
+    Failed,
+}
+
 /// Interactive state for the floating terminal find bar.
 ///
-/// In-viewport matching and highlight geometry are owned by each pane's
-/// `termoth_ui::TerminalCanvas` (`ViewportSearch`). `FindState` keeps only the
-/// active query, case-sensitivity toggle, and latest `(active_index, total_matches)`
-/// summary mirrored from the focused canvas.
-#[derive(Debug, Clone, Default)]
+/// The highlights are owned by each pane's `termoth_ui::TerminalCanvas` (`ViewportSearch`). The
+/// query is private: `Debug` does not show it.
+#[derive(Clone, Default)]
 pub struct FindState {
     pub open: bool,
     pub open_generation: u64,
     pub query: String,
     pub case_sensitive: bool,
-    pub active_index: usize,
-    pub total_matches: usize,
+    pub status: FindStatus,
+    /// The daemon searches the visible rows only.
+    pub screen_only: bool,
+}
+
+impl std::fmt::Debug for FindState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FindState")
+            .field("open", &self.open)
+            .field("query_len", &self.query.len())
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FindState {
@@ -40,11 +77,10 @@ impl FindState {
         self.open = true;
     }
 
-    /// Closes the find bar and resets displayed match counts while preserving the query.
+    /// Closes the find bar and forgets the counts while preserving the query.
     pub fn close(&mut self) {
         self.open = false;
-        self.active_index = 0;
-        self.total_matches = 0;
+        self.status = FindStatus::Idle;
     }
 
     /// Appends filtered text (capped at [`MAX_QUERY_CHARS`]) to the query.
@@ -80,30 +116,58 @@ impl FindState {
         self.case_sensitive = !self.case_sensitive;
     }
 
-    /// Mirrors `(active_1_based, total_matches)` returned by `TerminalCanvas::search_match_summary`.
-    pub fn sync_summary(&mut self, summary: (usize, usize)) {
-        let (active_1_based, total) = summary;
-        self.total_matches = total;
-        self.active_index = if total == 0 {
-            0
+    /// Takes `(active_1_based, total_matches)` of the visible rows from
+    /// `TerminalCanvas::search_match_summary`.
+    pub fn show_screen_summary(&mut self, (index, total): (usize, usize)) {
+        self.status = if self.query.is_empty() {
+            FindStatus::Idle
         } else {
-            active_1_based.clamp(1, total)
+            FindStatus::Screen { index, total }
         };
     }
 
-    /// Formats the `tabular-nums` counter string (`"0 / 0"` or `"1 / 7"`).
+    /// The text of the counter.
     #[must_use]
     pub fn counter_label(&self) -> SharedString {
-        if self.total_matches == 0 {
-            SharedString::from("0 / 0")
-        } else {
-            SharedString::from(format!(
-                "{} / {}",
-                self.active_index.clamp(1, self.total_matches),
-                self.total_matches
-            ))
+        match self.status {
+            FindStatus::Idle | FindStatus::Searching { slow: false } => SharedString::default(),
+            FindStatus::Searching { slow: true } => "…".into(),
+            FindStatus::History { total: 0, .. } => "No results".into(),
+            FindStatus::History { index, total, more } => format!(
+                "{} of {}{}",
+                grouped(index),
+                grouped(total),
+                if more { "+" } else { "" }
+            )
+            .into(),
+            FindStatus::Screen { total: 0, .. } => "None on screen".into(),
+            FindStatus::Screen { index, total } => format!("{index}/{total} on screen").into(),
+            FindStatus::Disconnected => "Disconnected".into(),
+            FindStatus::Failed => "Search failed".into(),
         }
     }
+
+    fn found_nothing(&self) -> bool {
+        matches!(
+            self.status,
+            FindStatus::History { total: 0, .. }
+                | FindStatus::Screen { total: 0, .. }
+                | FindStatus::Failed
+        )
+    }
+}
+
+/// `12345` as `12,345`.
+fn grouped(count: u32) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Callbacks wired from the floating find bar into `WorkspaceView`.
@@ -175,7 +239,6 @@ pub(crate) fn render_query_box(
 pub fn render_find_bar(
     theme: &TermothTheme,
     state: &FindState,
-    has_pane_header: bool,
     actions: &FindBarActions,
 ) -> AnyElement {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
@@ -189,7 +252,12 @@ pub fn render_find_bar(
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
 
-    let query_box = render_query_box(theme, &state.query, "Find in terminal…", true)
+    let placeholder = if state.screen_only {
+        "Find on screen…"
+    } else {
+        "Find in terminal…"
+    };
+    let query_box = render_query_box(theme, &state.query, placeholder, true)
         .w(px(184.0))
         .min_w(px(0.0));
 
@@ -242,25 +310,23 @@ pub fn render_find_bar(
             .child(symbol)
     };
 
-    // Fixed minimum width on match counter prevents horizontal CLS as counts change.
+    // One width for every text of the counter, so that nothing moves as it changes.
     let counter = div()
-        .min_w(px(52.0))
+        .w(px(COUNTER_WIDTH))
         .flex_shrink_0()
-        .px(px(4.0))
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
         .font(metric_font)
         .text_size(metric_size)
         .line_height(metric_lh)
-        .text_color(if state.total_matches == 0 && !state.query.is_empty() {
+        .text_color(if state.found_nothing() {
             theme.colors.erro
         } else {
             theme.colors.apagado
         })
         .child(state.counter_label());
-
-    let top_inset = if has_pane_header { px(36.0) } else { px(10.0) };
 
     let bar = div()
         .id("termoth-find-bar")
@@ -304,11 +370,11 @@ pub fn render_find_bar(
         )
         .into_any_element()
     };
-    // Held between both edges: in a narrow terminal only the query gives way.
+    // Held between both edges of its pane: in a narrow one only the query gives way.
     div()
         .absolute()
-        .top(top_inset)
-        .left(px(18.0))
+        .top(px(10.0))
+        .left(px(8.0))
         .right(px(18.0))
         .flex()
         .justify_end()
@@ -321,25 +387,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_state_caps_and_strips_disallowed_query_chars_and_formats_summary() {
+    fn find_state_caps_and_strips_disallowed_query_chars_and_keeps_them_out_of_debug() {
         let mut state = FindState::default();
         let hostile_query = format!("\u{202E}\u{200B}\x07{}", "x".repeat(MAX_QUERY_CHARS + 50));
         assert!(state.push_str(&hostile_query));
         assert_eq!(state.query.chars().count(), MAX_QUERY_CHARS);
         assert!(!state.query.chars().any(is_disallowed_ui_char));
-
-        state.sync_summary((0, 0));
-        assert_eq!(state.counter_label().as_ref(), "0 / 0");
-
-        state.sync_summary((3, 7));
-        assert_eq!(state.counter_label().as_ref(), "3 / 7");
-
-        state.sync_summary((99, 7));
-        assert_eq!(state.counter_label().as_ref(), "7 / 7");
-
-        state.close();
-        assert!(!state.open);
-        assert_eq!(state.active_index, 0);
-        assert_eq!(state.total_matches, 0);
+        assert!(!format!("{state:?}").contains("xx"));
     }
 }

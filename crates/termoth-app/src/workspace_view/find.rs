@@ -1,0 +1,406 @@
+//! The find bar: what is searched, asking the daemon, and which answers still count. What is
+//! searched is private and never logged.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{Context, Entity, Task, WeakEntity, Window};
+use termoth_protocol::{FindOutcome, FindStep, PaneId};
+use termoth_ui::TerminalCanvas;
+
+use super::WorkspaceView;
+use crate::chrome::find_bar::{FindBarActions, FindStatus};
+use crate::runtime::{FindReply, FindRequest};
+
+/// Wait after the last keystroke, so that each letter does not start a search.
+const TYPING_PAUSE: Duration = Duration::from_millis(120);
+/// How long a first answer takes before the bar says it is still searching.
+const SLOW_AFTER: Duration = Duration::from_millis(150);
+
+/// When the daemon is asked about a new query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    Now,
+    AfterPause,
+}
+
+/// The one request whose answer is still wanted.
+#[derive(Debug, Default)]
+struct Wanted {
+    ticket: u64,
+    /// The pane whose daemon holds a search of this window, to be closed.
+    pane: Option<PaneId>,
+}
+
+impl Wanted {
+    /// No answer on its way counts any more.
+    fn forget(&mut self) {
+        self.ticket = self.ticket.wrapping_add(1);
+    }
+
+    /// The ticket of a new request, which replaces the one before.
+    fn ask(&mut self, pane: PaneId) -> u64 {
+        self.forget();
+        self.pane = Some(pane);
+        self.ticket
+    }
+
+    /// The pane an answer is for, if it still counts with `active` in front.
+    fn answers(&self, ticket: u64, active: Option<PaneId>) -> Option<PaneId> {
+        self.pane
+            .filter(|_| ticket == self.ticket && self.pane == active)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FindSearch {
+    wanted: Wanted,
+    /// A query typed and not asked yet.
+    unsent: Option<Task<()>>,
+    slow: Option<Task<()>>,
+}
+
+impl FindSearch {
+    fn stop_waiting(&mut self) {
+        self.wanted.forget();
+        self.unsent = None;
+        self.slow = None;
+    }
+}
+
+pub(super) fn find_bar_actions(view: &WeakEntity<WorkspaceView>) -> FindBarActions {
+    let action = |run: fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)| {
+        let view = view.clone();
+        Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
+            let _ = view.update(cx, |this, cx| {
+                this.dismiss_inline_rename_if_active(window, cx);
+                run(this, window, cx);
+                cx.notify();
+            });
+        })
+    };
+    FindBarActions {
+        on_focus: action(|this, window, cx| this.sync_focus(window, cx)),
+        on_toggle_case: action(|this, window, cx| {
+            this.find_bar.toggle_case_sensitive();
+            this.find_changed(When::Now, cx);
+            this.sync_focus(window, cx);
+        }),
+        on_prev: action(|this, window, cx| {
+            this.find_prev_match(cx);
+            this.sync_focus(window, cx);
+        }),
+        on_next: action(|this, window, cx| {
+            this.find_next_match(cx);
+            this.sync_focus(window, cx);
+        }),
+        on_close: action(|this, window, cx| this.close_find_bar(window, cx)),
+    }
+}
+
+impl WorkspaceView {
+    fn canvas_of(&self, pane: Option<PaneId>) -> Option<Entity<TerminalCanvas>> {
+        pane.and_then(|id| self.panes.get(&id))
+            .map(|entry| entry.canvas.clone())
+    }
+
+    fn active_canvas(&self) -> Option<Entity<TerminalCanvas>> {
+        self.canvas_of(self.workspace.active_pane())
+    }
+
+    /// The query, its case, the pane or the connection changed.
+    pub(super) fn find_changed(&mut self, when: When, cx: &mut Context<Self>) {
+        self.find_search.stop_waiting();
+        let pane = self.workspace.active_pane();
+        if self.find_search.wanted.pane != pane {
+            self.close_daemon_search();
+        }
+        let connected = self.daemon.accepts_pane_ops();
+        self.find_bar.screen_only = connected && !self.daemon.takes_find();
+        let Some(canvas) = self.canvas_of(pane) else {
+            self.find_bar.status = FindStatus::Idle;
+            return;
+        };
+        let query = self.find_bar.query.clone();
+        let empty = query.is_empty();
+        let case_sensitive = self.find_bar.case_sensitive;
+        // The visible matches show at once; the daemon only chooses one and counts.
+        canvas.update(cx, |canvas, cx| {
+            canvas.set_search_query(query, case_sensitive, cx);
+        });
+        if self.find_bar.screen_only {
+            let summary = canvas.update(cx, |canvas, cx| {
+                canvas.follow_visible_match(cx);
+                canvas.search_match_summary()
+            });
+            self.find_bar.show_screen_summary(summary);
+            return;
+        }
+        canvas.update(cx, |canvas, cx| canvas.follow_history_match(None, cx));
+        if empty {
+            self.close_daemon_search();
+            self.find_bar.status = FindStatus::Idle;
+        } else if !connected {
+            self.find_bar.status = FindStatus::Disconnected;
+        } else {
+            self.find_bar.status = FindStatus::Searching { slow: false };
+            match when {
+                When::Now => self.send_find(FindStep::Nearest, cx),
+                When::AfterPause => {
+                    self.find_search.unsent = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TYPING_PAUSE).await;
+                        // A closed window has nothing left to search.
+                        let _ = this.update(cx, |this, cx| {
+                            this.send_find(FindStep::Nearest, cx);
+                        });
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Asks the daemon at once for what is typed.
+    fn send_find(&mut self, step: FindStep, cx: &mut Context<Self>) {
+        self.find_search.unsent = None;
+        let Some(pane_id) = self.workspace.active_pane() else {
+            return;
+        };
+        let ticket = self.find_search.wanted.ask(pane_id);
+        let sent = self.daemon.find_in_pane(FindRequest {
+            pane_id,
+            query: self.find_bar.query.clone(),
+            case_sensitive: self.find_bar.case_sensitive,
+            step,
+            ticket,
+        });
+        if !sent {
+            self.find_bar.status = FindStatus::Disconnected;
+        } else if self.find_bar.status == (FindStatus::Searching { slow: false }) {
+            self.find_search.slow = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOW_AFTER).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.find_bar.status == (FindStatus::Searching { slow: false }) {
+                        this.find_bar.status = FindStatus::Searching { slow: true };
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Ends the daemon's search, which leaves its view where the match is.
+    fn close_daemon_search(&mut self) {
+        if let Some(pane_id) = self.find_search.wanted.pane.take()
+            && self.panes.contains_key(&pane_id)
+        {
+            // No answer to this is wanted. Without a connection there is no search to end.
+            self.daemon.find_in_pane(FindRequest {
+                pane_id,
+                query: String::new(),
+                case_sensitive: false,
+                step: FindStep::Nearest,
+                ticket: 0,
+            });
+        }
+    }
+
+    pub(super) fn find_answered(&mut self, ticket: u64, reply: FindReply, cx: &mut Context<Self>) {
+        let active = self.workspace.active_pane();
+        if !self.find_bar.open {
+            return;
+        }
+        let Some(pane_id) = self.find_search.wanted.answers(ticket, active) else {
+            return;
+        };
+        self.find_search.slow = None;
+        let canvas = self.canvas_of(Some(pane_id));
+        match reply {
+            FindReply::Answered(FindOutcome::Found {
+                total,
+                more,
+                selected,
+            }) => {
+                self.find_bar.status = FindStatus::History {
+                    index: selected.map_or(0, |hit| hit.index),
+                    total,
+                    more,
+                };
+                if let Some(canvas) = canvas {
+                    canvas.update(cx, |canvas, cx| canvas.follow_history_match(selected, cx));
+                }
+            }
+            FindReply::Answered(FindOutcome::Stopped) => {
+                if matches!(self.find_bar.status, FindStatus::Searching { .. }) {
+                    self.find_bar.status = FindStatus::Idle;
+                }
+            }
+            FindReply::Unsupported => {
+                self.find_bar.screen_only = true;
+                if let Some(canvas) = canvas {
+                    let summary = canvas.update(cx, |canvas, cx| {
+                        canvas.follow_visible_match(cx);
+                        canvas.search_match_summary()
+                    });
+                    self.find_bar.show_screen_summary(summary);
+                }
+            }
+            FindReply::Failed => self.find_bar.status = FindStatus::Failed,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn find_disconnected(&mut self, cx: &mut Context<Self>) {
+        if !self.find_bar.open {
+            return;
+        }
+        self.find_search.stop_waiting();
+        self.find_search.wanted.pane = None;
+        self.find_bar.screen_only = false;
+        if let Some(canvas) = self.active_canvas() {
+            canvas.update(cx, |canvas, cx| canvas.follow_history_match(None, cx));
+        }
+        self.find_bar.status = if self.find_bar.query.is_empty() {
+            FindStatus::Idle
+        } else {
+            FindStatus::Disconnected
+        };
+        cx.notify();
+    }
+
+    /// An attach is what lets a pane be searched, as after a reconnect. A pane already answered
+    /// is not asked again: any request moves the selection.
+    pub(super) fn find_pane_attached(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self.find_bar.open
+            && self.workspace.active_pane() == Some(pane_id)
+            && (self.find_search.wanted.pane != Some(pane_id)
+                || !matches!(self.find_bar.status, FindStatus::History { .. }))
+        {
+            self.find_changed(When::Now, cx);
+        }
+    }
+
+    /// After a frame of `pane_id`. The daemon's count is not pushed on new output.
+    pub(super) fn sync_find_summary_from_active_canvas(
+        &mut self,
+        pane_id: PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_bar.open
+            && self.find_bar.screen_only
+            && self.workspace.active_pane() == Some(pane_id)
+            && let Some(canvas) = self.active_canvas()
+        {
+            let summary = canvas.read(cx).search_match_summary();
+            self.find_bar.show_screen_summary(summary);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_find_after_pane_switch(
+        &mut self,
+        prev_pane: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.find_bar.open || prev_pane == self.workspace.active_pane() {
+            return;
+        }
+        if let Some(old_canvas) = self.canvas_of(prev_pane) {
+            old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
+        }
+        self.find_changed(When::Now, cx);
+    }
+
+    pub(super) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient_overlays(cx);
+        self.find_bar.open();
+        self.find_changed(When::Now, cx);
+        self.sync_focus(window, cx);
+    }
+
+    /// Closes the bar's search and highlights; the caller gives the focus back.
+    pub(super) fn end_find(&mut self, cx: &mut Context<Self>) {
+        let canvases: Vec<Entity<TerminalCanvas>> = self
+            .panes
+            .values()
+            .map(|entry| entry.canvas.clone())
+            .collect();
+        for canvas in canvases {
+            canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
+        }
+        self.find_search.stop_waiting();
+        self.close_daemon_search();
+        self.find_bar.close();
+    }
+
+    pub(super) fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_find(cx);
+        self.sync_focus(window, cx);
+    }
+
+    pub(super) fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.open {
+            self.close_find_bar(window, cx);
+        } else {
+            self.open_find_bar(window, cx);
+        }
+    }
+
+    pub(super) fn find_next_match(&mut self, cx: &mut Context<Self>) {
+        self.find_step(FindStep::Next, cx);
+    }
+
+    pub(super) fn find_prev_match(&mut self, cx: &mut Context<Self>) {
+        self.find_step(FindStep::Previous, cx);
+    }
+
+    /// `Enter` and the arrows, which act at once on what is typed.
+    fn find_step(&mut self, step: FindStep, cx: &mut Context<Self>) {
+        if self.find_bar.query.is_empty() {
+            return;
+        }
+        if self.find_bar.screen_only {
+            let Some(canvas) = self.active_canvas() else {
+                return;
+            };
+            let summary = canvas.update(cx, |canvas, cx| {
+                let _ = if step == FindStep::Previous {
+                    canvas.search_prev(cx)
+                } else {
+                    canvas.search_next(cx)
+                };
+                canvas.search_match_summary()
+            });
+            self.find_bar.show_screen_summary(summary);
+            return;
+        }
+        if matches!(
+            self.find_bar.status,
+            FindStatus::Idle | FindStatus::Disconnected | FindStatus::Failed
+        ) {
+            self.find_bar.status = FindStatus::Searching { slow: false };
+        }
+        self.send_find(step, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_answer_for_another_text_pane_or_connection_is_dropped() {
+        let (first, other) = (PaneId(1), PaneId(2));
+        let mut wanted = Wanted::default();
+
+        let typed = wanted.ask(first);
+        let retyped = wanted.ask(first);
+        assert_eq!(wanted.answers(typed, Some(first)), None);
+        assert_eq!(wanted.answers(retyped, Some(first)), Some(first));
+        assert_eq!(wanted.answers(retyped, Some(other)), None);
+
+        // A new text not yet asked, or a lost connection.
+        wanted.forget();
+        assert_eq!(wanted.answers(retyped, Some(first)), None);
+    }
+}

@@ -1,6 +1,7 @@
 mod agent_bar;
 mod deny_field;
 mod dismiss;
+mod find;
 mod held_keys;
 mod local_files;
 mod quota;
@@ -52,7 +53,6 @@ use self::deny_field::{DenyField, HubShortcut};
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use crate::agent_panes::{PaneBar, pane_bar};
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -81,7 +81,7 @@ use crate::chrome::daemon_restart::{
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
-use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
+use crate::chrome::find_bar::{FindState, render_find_bar};
 use crate::chrome::footer::{
     DaemonConnectionState, FooterActions, FooterModel, FooterState, FooterTelemetry,
     format_footer_cwd, render_footer,
@@ -625,6 +625,7 @@ pub struct WorkspaceView {
     was_fullscreen: bool,
     palette: PaletteState,
     find_bar: FindState,
+    find_search: find::FindSearch,
     inline_rename: Option<InlineRenameState>,
     context_menu: Option<ContextMenuState>,
     live_drag: Option<LiveDragState>,
@@ -977,6 +978,7 @@ impl WorkspaceView {
             was_fullscreen: window.is_fullscreen() || window.is_simple_fullscreen(),
             palette: PaletteState::default(),
             find_bar: FindState::default(),
+            find_search: find::FindSearch::default(),
             inline_rename: None,
             context_menu: None,
             live_drag: None,
@@ -1344,8 +1346,7 @@ impl WorkspaceView {
         self.inline_rename = None;
         self.blur_agent_composer();
         if self.find_bar.open {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
+            self.end_find(cx);
         }
         self.question_dismiss.close_dialog();
         if self.control_plane.asks_hub.open {
@@ -2798,8 +2799,7 @@ impl WorkspaceView {
             return;
         }
         if matches!(mode, SurfaceMode::AgentView) && self.find_bar.open {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
+            self.end_find(cx);
         }
         self.control_plane.set_surface_mode(mode);
         self.quota.close_sheet();
@@ -3926,12 +3926,6 @@ impl WorkspaceView {
                     self.reconcile_agent_composer_target();
                     self.sync_find_after_pane_switch(prev_pane, cx);
                     cx.notify();
-                } else if self.find_bar.open {
-                    let prev_summary = (self.find_bar.active_index, self.find_bar.total_matches);
-                    self.sync_find_summary_from_active_canvas(cx);
-                    if prev_summary != (self.find_bar.active_index, self.find_bar.total_matches) {
-                        cx.notify();
-                    }
                 }
                 if self.inline_rename.is_some() {
                     self.commit_inline_rename(window, cx);
@@ -4196,6 +4190,7 @@ impl WorkspaceView {
                 }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.find_disconnected(cx);
                 if retry {
                     self.daemon.wait_for_daemon(connection_generation);
                 }
@@ -4222,7 +4217,17 @@ impl WorkspaceView {
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.reset_quota();
+                self.find_disconnected(cx);
                 self.daemon.wait_for_daemon(connection_generation);
+            }
+            DaemonUiEvent::Find {
+                ticket,
+                reply,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.find_answered(ticket, reply, cx);
+                }
             }
             DaemonUiEvent::AgentReports {
                 reports,
@@ -4334,6 +4339,7 @@ impl WorkspaceView {
                         let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
                         let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
                         if stale_seq && !needs_resync {
+                            self.find_pane_attached(pane_id, cx);
                             if self.workspace.active_pane() == Some(pane_id)
                                 && !self.has_modal_or_inline_focus()
                                 && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
@@ -4389,16 +4395,13 @@ impl WorkspaceView {
                 {
                     self.daemon.resize_pane(pane_id, live_size, true);
                 }
-                if self.workspace.active_pane() == Some(pane_id) {
-                    if !self.has_modal_or_inline_focus()
-                        && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
-                    {
-                        self.focus_active_canvas(window, cx);
-                    }
-                    if self.find_bar.open {
-                        self.apply_find_query_to_active_canvas(cx);
-                    }
+                if self.workspace.active_pane() == Some(pane_id)
+                    && !self.has_modal_or_inline_focus()
+                    && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+                {
+                    self.focus_active_canvas(window, cx);
                 }
+                self.find_pane_attached(pane_id, cx);
             }
             DaemonUiEvent::RenderDelta {
                 pane_id,
@@ -4428,9 +4431,7 @@ impl WorkspaceView {
                     }
                 });
                 self.daemon.frame_ack(pane_id, seq);
-                if self.find_bar.open && self.workspace.active_pane() == Some(pane_id) {
-                    self.sync_find_summary_from_active_canvas(cx);
-                }
+                self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             DaemonUiEvent::KeyModeChanged {
                 pane_id,
@@ -5045,9 +5046,6 @@ impl WorkspaceView {
 
         if attached_any {
             self.reconcile_agent_composer_target();
-            if self.find_bar.open {
-                self.apply_find_query_to_active_canvas(cx);
-            }
             self.sync_focus(window, cx);
         }
     }
@@ -5918,114 +5916,6 @@ impl WorkspaceView {
                 self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             }
         }
-    }
-
-    fn clear_all_canvas_searches(&self, cx: &mut Context<Self>) {
-        let canvases: Vec<Entity<TerminalCanvas>> = self
-            .panes
-            .values()
-            .map(|entry| entry.canvas.clone())
-            .collect();
-        for canvas in canvases {
-            canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
-        }
-    }
-
-    fn apply_find_query_to_active_canvas(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let query = self.find_bar.query.clone();
-        let case_sensitive = self.find_bar.case_sensitive;
-        let summary = canvas.update(cx, |canvas, cx| {
-            canvas.set_search_query(query, case_sensitive, cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn sync_find_summary_from_active_canvas(&mut self, cx: &App) {
-        let summary = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map_or((0, 0), |entry| entry.canvas.read(cx).search_match_summary());
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn sync_find_after_pane_switch(&mut self, prev_pane: Option<PaneId>, cx: &mut Context<Self>) {
-        if !self.find_bar.open {
-            return;
-        }
-        let current_pane = self.workspace.active_pane();
-        if prev_pane != current_pane
-            && let Some(old_id) = prev_pane
-            && let Some(old_canvas) = self.panes.get(&old_id).map(|e| e.canvas.clone())
-        {
-            old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
-        }
-        self.apply_find_query_to_active_canvas(cx);
-    }
-
-    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_transient_overlays(cx);
-        self.find_bar.open();
-        self.apply_find_query_to_active_canvas(cx);
-        self.sync_focus(window, cx);
-    }
-
-    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_all_canvas_searches(cx);
-        self.find_bar.close();
-        self.sync_focus(window, cx);
-    }
-
-    fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_bar.open {
-            self.close_find_bar(window, cx);
-        } else {
-            self.open_find_bar(window, cx);
-        }
-    }
-
-    fn find_next_match(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let summary = canvas.update(cx, |canvas, cx| {
-            let _ = canvas.search_next(cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn find_prev_match(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let summary = canvas.update(cx, |canvas, cx| {
-            let _ = canvas.search_prev(cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
     }
 
     fn execute_palette_command(
@@ -6914,7 +6804,7 @@ impl WorkspaceView {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && self.find_bar.push_str(&text)
                         {
-                            self.apply_find_query_to_active_canvas(cx);
+                            self.find_changed(find::When::AfterPause, cx);
                             cx.notify();
                         }
                     } else {
@@ -7100,7 +6990,7 @@ impl WorkspaceView {
                 }
                 "backspace" => {
                     if self.find_bar.pop_char() {
-                        self.apply_find_query_to_active_canvas(cx);
+                        self.find_changed(find::When::AfterPause, cx);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -7110,7 +7000,7 @@ impl WorkspaceView {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && self.find_bar.push_str(&text)
                         {
-                            self.apply_find_query_to_active_canvas(cx);
+                            self.find_changed(find::When::AfterPause, cx);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -7123,7 +7013,7 @@ impl WorkspaceView {
                         && !text.chars().all(is_disallowed_ui_char)
                         && self.find_bar.push_str(text)
                     {
-                        self.apply_find_query_to_active_canvas(cx);
+                        self.find_changed(find::When::AfterPause, cx);
                         cx.notify();
                     }
                     if !ks.is_modifier_key() {
@@ -9192,6 +9082,8 @@ impl Render for WorkspaceView {
         let footer = render_footer(&theme, &footer_model, footer_state, &footer_actions);
 
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
+        let find_actions = find::find_bar_actions(&view);
+
         let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
@@ -9440,11 +9332,20 @@ impl Render for WorkspaceView {
                         canvas.set_active_under_find(active_under_find);
                     });
                 }
-                render_pane_canvas(
+                let canvas = render_pane_canvas(
                     pane_id,
                     panes.get(&pane_id).map(|entry| entry.canvas.clone()),
                     &pane_theme,
-                )
+                );
+                if !(is_focused && self.find_bar.open) {
+                    return canvas;
+                }
+                div()
+                    .relative()
+                    .size_full()
+                    .child(canvas)
+                    .child(render_find_bar(&pane_theme, &self.find_bar, &find_actions))
+                    .into_any_element()
             };
 
             let split_ctx = SplitViewContext {
@@ -9481,77 +9382,13 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .child(canvas_element);
 
-        let active_has_pane_header = self.workspace.active_tab().is_some_and(|tab| {
-            pane_bar(
-                tab.pane_count() >= 2 || tab.zoomed_pane.is_some(),
-                self.resume_header(tab.active_pane, &[]).is_some(),
-                self.agent_kind(tab.active_pane).is_some(),
-            ) != PaneBar::None
-        });
-
-        // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar (Terminal surface only).
-        if self.find_bar.open && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
-            let find_actions = FindBarActions {
-                on_focus: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.sync_focus(window, cx);
-                        });
-                    })
-                },
-                on_toggle_case: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_bar.toggle_case_sensitive();
-                            this.apply_find_query_to_active_canvas(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_prev: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_prev_match(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_next: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_next_match(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_close: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.close_find_bar(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-            };
-            workspace_area = workspace_area.child(render_find_bar(
-                &theme,
-                &self.find_bar,
-                active_has_pane_header,
-                &find_actions,
-            ));
+        // With no terminal to hold it, the bar that takes the keys still shows.
+        if self.find_bar.open
+            && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            && self.workspace.active_pane().is_none()
+        {
+            workspace_area =
+                workspace_area.child(render_find_bar(&theme, &self.find_bar, &find_actions));
         }
 
         // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,

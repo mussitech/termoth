@@ -1,6 +1,8 @@
 mod dismiss;
+mod find;
 
 pub use dismiss::{DismissRun, DismissStop, DismissSupportAnswer};
+pub use find::{FindReply, FindRequest};
 
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -396,6 +398,12 @@ pub enum DaemonUiEvent {
     },
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
+    /// Reply to [`DaemonBridge::find_in_pane`].
+    Find {
+        ticket: u64,
+        reply: FindReply,
+        connection_generation: u64,
+    },
     /// Response to an explicit `list_panes` refresh.
     PaneList {
         panes: Vec<PaneSummary>,
@@ -577,6 +585,11 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("Disconnected")
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::Find { ticket, reply, .. } => f
+                .debug_struct("Find")
+                .field("ticket", ticket)
+                .field("reply", reply)
                 .finish(),
             Self::AgentReports { reports, .. } => f
                 .debug_struct("AgentReports")
@@ -1269,6 +1282,8 @@ struct ConnectionState {
     daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
+    /// Started by the first search of the connection.
+    find_tx: Option<mpsc::UnboundedSender<FindRequest>>,
     /// The place in the lane of each release still to come, taken with its press.
     releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
@@ -1288,6 +1303,7 @@ struct ConnectionState {
 fn clear_active_connection(guard: &mut ConnectionState) {
     guard.client = None;
     guard.input_tx = None;
+    guard.find_tx = None;
     guard.releases.clear();
     guard.pending_acks = None;
     guard.pending_resizes = None;
