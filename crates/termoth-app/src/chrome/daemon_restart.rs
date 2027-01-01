@@ -100,6 +100,7 @@ pub fn render_daemon_restart(
         confirm: "Restart daemon".into(),
         confirm_enabled: true,
         destructive: true,
+        roomy: false,
     };
     render_confirmation(
         theme,
@@ -125,6 +126,9 @@ pub struct ConfirmationText {
     pub confirm_enabled: bool,
     /// The action ends or deletes something: it is drawn in red.
     pub destructive: bool,
+    /// Each listed name is an entry of several lines: entries are set further apart, and a card
+    /// with a choice is taller.
+    pub roomy: bool,
 }
 
 /// A segmented choice that changes what a confirmation is about.
@@ -156,6 +160,7 @@ impl fmt::Debug for ConfirmationText {
             .field("confirm_len", &self.confirm.len())
             .field("confirm_enabled", &self.confirm_enabled)
             .field("destructive", &self.destructive)
+            .field("roomy", &self.roomy)
             .finish()
     }
 }
@@ -211,7 +216,9 @@ pub(crate) fn name_chip(theme: &TermothTheme, name: SharedString) -> gpui::Div {
 }
 
 /// Height of a confirmation with a choice, which therefore does not move as the choice changes.
+/// A smaller window gives it less.
 const CHOICE_CARD_HEIGHT_PX: f32 = 380.0;
+const ROOMY_CHOICE_CARD_HEIGHT_PX: f32 = 640.0;
 
 /// The app's confirmation of a destructive action: a scrim, Cancel and the action in red. The
 /// title, the choice and the buttons stay on screen; what is between them scrolls with `scroll`.
@@ -359,7 +366,7 @@ pub fn render_confirmation(
                         .line_height(body_lh)
                         .text_color(theme.colors.texto)
                         .child(text.body)
-                        .children(text.names.into_iter().map(|listed| {
+                        .children(text.names.into_iter().enumerate().map(|(index, listed)| {
                             let mut names = div()
                                 .min_w(px(0.0))
                                 .flex()
@@ -389,6 +396,9 @@ pub fn render_confirmation(
                                 .flex()
                                 .flex_col()
                                 .gap(theme.geometry.spacing_xs)
+                                .when(text.roomy && index > 0, |el| {
+                                    el.mt(theme.geometry.spacing_sm)
+                                })
                                 .child(row)
                                 .children(listed.quote.map(|quote| {
                                     div()
@@ -396,7 +406,13 @@ pub fn render_confirmation(
                                         .w_full()
                                         .text_color(theme.colors.apagado)
                                         .tooltip(text_tooltip(theme, vec![quote.whole]))
-                                        .child(div().w_full().line_clamp(2).child(quote.text))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_ellipsis()
+                                                .line_clamp(2)
+                                                .child(quote.text),
+                                        )
                                 }))
                         }))
                         .children(text.after),
@@ -451,7 +467,11 @@ pub fn render_confirmation(
                 }),
         );
     if has_choice {
-        card = card.h(px(CHOICE_CARD_HEIGHT_PX));
+        card = card.h(px(if text.roomy {
+            ROOMY_CHOICE_CARD_HEIGHT_PX
+        } else {
+            CHOICE_CARD_HEIGHT_PX
+        }));
     }
 
     let card: AnyElement = if theme.source.reduced_motion {

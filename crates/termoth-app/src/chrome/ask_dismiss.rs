@@ -252,6 +252,7 @@ impl DismissDialog {
             confirm: confirm.into(),
             confirm_enabled: total > 0,
             destructive: true,
+            roomy: true,
         }
     }
 }
