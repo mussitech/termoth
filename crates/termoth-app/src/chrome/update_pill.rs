@@ -176,5 +176,6 @@ pub fn restart_confirmation(hosts_daemon: bool, connected: bool) -> Confirmation
         confirm: "Restart Termoth".into(),
         confirm_enabled: true,
         destructive: hosts_daemon,
+        roomy: false,
     }
 }

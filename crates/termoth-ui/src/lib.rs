@@ -26,6 +26,7 @@
 
 pub mod badges;
 pub mod canvas;
+mod cells;
 pub mod fonts;
 mod held_selection;
 pub mod layout;
@@ -48,7 +49,7 @@ pub use fonts::{
     BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY,
     NERD_SYMBOLS_FONT_FAMILY, ShapedGlyph, ShapedRun, UI_FONT_FAMILY, bundled_font_blobs,
     load_bundled_fonts, mono_font, mono_font_fallbacks, shape_mono_run, tabular_nums_features,
-    ui_font,
+    terminal_font, ui_font,
 };
 pub use layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutError, LayoutRect, MAX_SPLIT_DEPTH,
