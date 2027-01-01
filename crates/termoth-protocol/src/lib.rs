@@ -7,10 +7,15 @@
 //! bounded strictly by [`MAX_FRAME_BYTES`] (16 MiB) and validated against
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
+mod exact;
 mod frame;
 mod hooks;
 mod messages;
 
+pub use exact::{
+    EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
+    MAX_EXACT_WORDS,
+};
 pub use frame::{
     ENVELOPE_HEADER_LEN, Envelope, EnvelopeHeader, FRAME_HEADER_LEN, FrameHeader, Lane, MAGIC,
     MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, decode_payload, encode_frame,
@@ -663,6 +668,7 @@ mod tests {
         let (_, env) = decode_frame::<ClientRequest>(&old)?;
         assert_eq!(env.payload.hook_detail, None);
         let request = ClientRequest {
+            exact: None,
             message: submit.clone(),
             hook_detail: Some(HookDetail {
                 kind: HookDetailKind::Command,
@@ -834,13 +840,25 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[24]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[27]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
         assert_eq!(reply.first(), Some(&24));
+        let ask = ClientMessage::GetExactCommand {
+            approval_id: ApprovalId(1),
+            expected_payload_sha256: [0; 32],
+        };
+        assert_eq!(postcard::to_allocvec(&ask)?.first(), Some(&26));
+        let reply = postcard::to_allocvec(&DaemonMessage::ExactCommand {
+            approval_id: ApprovalId(1),
+            payload_sha256: [0; 32],
+            command: None,
+        })?;
+        assert_eq!(reply.first(), Some(&25));
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
+        const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };
         Ok(())
     }
 }

@@ -5,9 +5,11 @@
 //! All regex matching runs on `regex-automata` finite automata (ReDoS-immune),
 //! accelerated by an `aho-corasick` prefilter on the common path.
 
+mod pieces;
 mod redactor;
 mod risk;
 
+pub use pieces::{MarkedKind, TextPiece, display_pieces};
 pub use redactor::{
     CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,

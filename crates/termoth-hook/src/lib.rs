@@ -13,6 +13,7 @@
 //!   fields through `termoth-redact` BEFORE UTF-8 boundary truncation.
 
 pub mod decision;
+mod exact;
 pub mod ipc;
 pub mod payload;
 
@@ -130,7 +131,14 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
             agent,
             event,
             request,
-        } => match submit_approval(&endpoint, request, Some(detail)).await {
+        } => match submit_approval(
+            &endpoint,
+            request,
+            Some(detail),
+            exact::exact_command(raw_stdin),
+        )
+        .await
+        {
             Ok(result) => format_decision_json_with_redactor(
                 agent,
                 &event,
