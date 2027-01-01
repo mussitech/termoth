@@ -1,11 +1,20 @@
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// Current SQLite schema version managed via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+///
+/// Step 3 removes the text earlier versions stored. It is not applied here: it can fail without
+/// making the store unusable, so the daemon runs it with [`crate::Store::clear_stored_text`].
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
-const BUSY_TIMEOUT_MS: i64 = 5_000;
+/// Version of a database that has every table.
+const TABLES_VERSION: i32 = 2;
+
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -153,14 +162,17 @@ CREATE INDEX IF NOT EXISTS idx_hook_events_ts_seq
 ///
 /// Checks `PRAGMA user_version` read-only before changing `journal_mode` so a
 /// database written by a newer Termoth release is rejected fail-closed without
-/// mutating even a single header byte. When the database is already at
-/// `CURRENT_SCHEMA_VERSION`, returns immediately without taking a
-/// `BEGIN IMMEDIATE` write lock.
+/// mutating even a single header byte. When the database already has every table, returns
+/// immediately without taking a `BEGIN IMMEDIATE` write lock.
 pub(crate) fn configure_and_migrate(
     conn: &mut Connection,
     file_backed: bool,
 ) -> Result<(), StoreError> {
-    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    // A tampered file's triggers and views must not run: they could copy stored text elsewhere
+    // or stall the start. The schema uses neither, and foreign key actions still run.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -183,7 +195,7 @@ pub(crate) fn configure_and_migrate(
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
 
-    if precheck_version == CURRENT_SCHEMA_VERSION {
+    if precheck_version >= TABLES_VERSION {
         return Ok(());
     }
 
@@ -191,14 +203,26 @@ pub(crate) fn configure_and_migrate(
     let version = read_user_version(&tx)?;
     validate_supported_version(version)?;
 
-    if version < CURRENT_SCHEMA_VERSION {
+    if version < TABLES_VERSION {
+        // Asked before the tables are created. A version of 0 alone does not make a file new.
+        let new_database: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get(0),
+        )?;
         if version < 1 {
             tx.execute_batch(MIGRATION_V1_SQL)?;
         }
         if version < 2 {
             tx.execute_batch(MIGRATION_V2_SQL)?;
         }
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        // A new database never held old text, so it has nothing left to do.
+        let reached = if new_database {
+            CURRENT_SCHEMA_VERSION
+        } else {
+            TABLES_VERSION
+        };
+        tx.pragma_update(None, "user_version", reached)?;
         tx.commit()?;
     }
 

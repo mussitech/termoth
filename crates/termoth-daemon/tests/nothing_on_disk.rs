@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rusqlite::Connection;
 use serde_json::json;
 use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonEvent, DaemonEventStream, DaemonServer, IpcEndpoint,
@@ -21,7 +22,10 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, ApprovalRiskLevel, HookDetailKind, HookEventNotice,
     HookHistoryQuery, PaneId, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
 };
-use termoth_store::{NOT_KEPT, Store};
+use termoth_store::{
+    ApprovalOutcome, ApprovalRiskLevel as StoredRiskLevel, CURRENT_SCHEMA_VERSION, NOT_KEPT,
+    NotificationSeverity, PaneStatus, Store,
+};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
@@ -69,7 +73,8 @@ impl Write for Log {
     }
 }
 
-fn assert_no_marker_on_disk(dir: &Path) -> Result<(), Box<dyn Error>> {
+/// The first file under `dir` that holds the marker.
+fn file_with_marker(dir: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let mut checked = 0_usize;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -78,15 +83,21 @@ fn assert_no_marker_on_disk(dir: &Path) -> Result<(), Box<dyn Error>> {
             continue;
         };
         checked += 1;
-        assert!(
-            !bytes
-                .windows(MARKER.len())
-                .any(|window| window == MARKER.as_bytes()),
-            "marker found in {}",
-            path.display()
-        );
+        if bytes
+            .windows(MARKER.len())
+            .any(|window| window == MARKER.as_bytes())
+        {
+            return Ok(Some(path));
+        }
     }
     assert!(checked > 0, "no database file was read");
+    Ok(None)
+}
+
+fn assert_no_marker_on_disk(dir: &Path) -> Result<(), Box<dyn Error>> {
+    if let Some(path) = file_with_marker(dir)? {
+        panic!("marker found in {}", path.display());
+    }
     Ok(())
 }
 
@@ -349,5 +360,137 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     let log = log.text();
     assert!(log.contains("log capture started"));
     assert!(!log.contains(MARKER), "marker found in the log");
+    Ok(())
+}
+
+/// Rows as earlier versions wrote them, with the marker in every column that held text from an
+/// agent or a shell. The file also has a value that is not UTF-8 and a trigger that would copy
+/// the text elsewhere.
+fn write_old_rows(db_path: &Path) -> Result<(), Box<dyn Error>> {
+    drop(Store::open(db_path)?);
+    let raw = Connection::open(db_path)?;
+    raw.execute_batch(&format!(
+        "INSERT INTO projects VALUES ('default', 'Default', '.', NULL, 0, 10, 10);
+         INSERT INTO workspaces
+             VALUES ('default', 'default', 'Default', '{{}}', 'pane-1', 10, 10);
+         INSERT INTO panes VALUES
+             ('pane-1', 'default', '{MARKER}', '/{MARKER}', '{MARKER}', 'exited', 3, 20, 21, 22);
+         INSERT INTO command_blocks VALUES (5, 'pane-1', '{MARKER}', '/{MARKER}', 2, 30, 31);
+         INSERT INTO notifications
+             VALUES (6, 'pane-1', 'osc777', 'info', '{MARKER}', '{MARKER}', 40, 41, NULL);
+         INSERT INTO approvals VALUES
+             (7, 1, '{MARKER}', '{MARKER}', 'Bash: {MARKER}', '{MARKER}',
+              CAST('0123456789abcdef0123456789abcdef' AS BLOB), 'critical',
+              '{MARKER}', 'denied', '{MARKER}', 50, 60, 55);
+         INSERT INTO timeline_events VALUES
+             (8, 'approval-res-55-1', 1, 'user', 'approval', 'Bash {MARKER}', 'denied: {MARKER}',
+              NULL, '/{MARKER}', 1, 2, 55),
+             (9, 'hook-56-2', 1, 'hook', 'hook', '{MARKER}', '{MARKER}', NULL, NULL, 0, 0, 56);
+         INSERT INTO hook_events VALUES
+             (10, 1, 'claude', 'claude:PostToolUse', 'Bash: {MARKER}', 0, 12, NULL, 70),
+             (11, 1, '{MARKER}', '{MARKER}', CAST(x'ff' AS TEXT) || '{MARKER}', NULL, NULL,
+              '{MARKER}', 71);
+         CREATE TABLE copied (text TEXT);
+         CREATE TRIGGER copy_text BEFORE UPDATE ON panes
+             BEGIN INSERT INTO copied VALUES (OLD.title); END;
+         PRAGMA user_version = 2;"
+    ))?;
+    Ok(())
+}
+
+async fn start_and_stop(dir: &Path, db_path: &Path) -> Result<(), Box<dyn Error>> {
+    let endpoint = IpcEndpoint::from_path(dir.join("r").join("d.sock"));
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.to_path_buf()));
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let client = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client.list_hook_events(Some(100)).await?.len(), 2);
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(WAIT, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_stored_by_an_older_version_is_gone_after_a_start() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir(std::env::temp_dir().join(format!("tmc-{}-old", std::process::id())));
+    let db_dir = tmp.0.join("db");
+    let db_path = db_dir.join("state.db");
+    write_old_rows(&db_path)?;
+
+    // A reader that holds its snapshot keeps the first run from emptying the log, so the database
+    // file keeps the old rows. The daemon still starts and answers.
+    let reader = Connection::open(&db_path)?;
+    reader.execute_batch("BEGIN; SELECT * FROM panes;")?;
+    start_and_stop(&tmp.0, &db_path).await?;
+    reader.execute_batch("COMMIT")?;
+    let version: i32 = reader.pragma_query_one(None, "user_version")?;
+    assert!(version < CURRENT_SCHEMA_VERSION);
+    // The reader stays open: closing the last connection would empty the log by itself.
+    assert!(
+        file_with_marker(&db_dir)?.is_some(),
+        "the interrupted run was expected to leave text behind"
+    );
+
+    start_and_stop(&tmp.0, &db_path).await?;
+    assert_no_marker_on_disk(&db_dir)?;
+    drop(reader);
+
+    let store = Store::open(&db_path)?;
+    assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+
+    let pane = store.get_pane("pane-1")?.ok_or("pane")?;
+    assert_eq!(
+        (pane.title.as_str(), pane.cwd.as_str(), pane.shell.as_str()),
+        (NOT_KEPT, NOT_KEPT, NOT_KEPT)
+    );
+    assert_eq!(
+        (pane.status, pane.exit_code, pane.closed_at_ms),
+        (PaneStatus::Exited, Some(3), Some(22))
+    );
+    let block = store.list_command_blocks("pane-1", 10)?.remove(0);
+    assert_eq!(
+        (block.id, block.command_redacted.as_str(), block.exit_code),
+        (5, NOT_KEPT, Some(2))
+    );
+    let notification = store.list_notifications(10)?.remove(0);
+    assert_eq!(
+        (notification.source.as_str(), notification.severity),
+        ("osc777", NotificationSeverity::Info)
+    );
+    assert_eq!(notification.read_at_ms, Some(41));
+
+    let approval = store.get_approval(7)?.ok_or("approval")?;
+    assert_eq!(approval.agent_kind, "other");
+    assert_eq!(approval.summary, format!("Bash: {NOT_KEPT}"));
+    assert_eq!(approval.resolution_reason, None);
+    assert_eq!(
+        (
+            approval.pane_id,
+            approval.payload_sha256,
+            approval.risk_level
+        ),
+        (Some(1), [0; 32], StoredRiskLevel::Critical)
+    );
+    assert_eq!(
+        (approval.outcome, approval.resolved_at_ms),
+        (Some(ApprovalOutcome::Denied), Some(55))
+    );
+
+    let timeline = store.list_timeline_events(None, 10)?;
+    assert_eq!(timeline[0].event_id, "approval-res-55-1");
+    assert_eq!(timeline[0].title, "Bash");
+    assert_eq!(timeline[0].body, format!("denied: {NOT_KEPT}"));
+    assert_eq!(
+        (timeline[0].diff_additions, timeline[0].diff_deletions),
+        (1, 2)
+    );
+    assert_eq!(timeline[1].body, NOT_KEPT);
+
+    let hooks = store.list_hook_events(10)?;
+    assert_eq!(hooks[1].hook_name, "claude:PostToolUse");
+    assert_eq!(hooks[1].detail, format!("Bash: {NOT_KEPT}"));
+    assert_eq!(hooks[1].duration_ms, Some(12));
     Ok(())
 }
