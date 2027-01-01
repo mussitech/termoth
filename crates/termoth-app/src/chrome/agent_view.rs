@@ -1,16 +1,18 @@
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, Font, FontWeight, Hsla,
+    Animation, AnimationExt, AnyElement, App, Bounds, DispatchPhase, Div, Font, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseExitEvent, MouseMoveEvent, ParentElement,
     Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled,
     TextRun, Window, WindowTextSystem, canvas, div, ease_out_quint, point, px,
 };
 use termoth_protocol::{
-    MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, MthopResumeRefusal, MthopResumeRequest,
-    PaneId, PendingAskPriority, PendingAskSummary, TimelineActor, TimelineDiffOrigin,
+    CodingAgent, MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, MthopResumeRefusal,
+    MthopResumeRequest, PaneId, PendingAskPriority, PendingAskSummary, TimelineActor,
+    TimelineDiffOrigin,
 };
 use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_invisibles};
 use termoth_theme::CursorState;
@@ -50,6 +52,8 @@ const ROW_BORDER_PX: f32 = 1.0;
 /// Where a peer name starts, from the row's edge: border, padding, status dot and gap.
 const PEER_TEXT_INSET_PX: f32 = ROW_BORDER_PX + 8.0 + 7.0 + 6.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
+/// Under this the context bar has no room for its title beside the buttons.
+const TITLELESS_BAR_WIDTH_PX: f32 = 470.0;
 const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
 /// The peer filter appears once the list is longer than this.
@@ -525,6 +529,7 @@ impl PeerListArea {
 pub struct PeerCursorView {
     reveal: Rc<Cell<bool>>,
     out_of_view: Rc<Cell<bool>>,
+    scrolled_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl PeerCursorView {
@@ -539,8 +544,18 @@ impl PeerCursorView {
         self.out_of_view.get()
     }
 
+    /// `true` from [`Self::reveal`] until the row is drawn: where it is, is not yet known.
+    pub(crate) fn reveal_is_pending(&self) -> bool {
+        self.reveal.get()
+    }
+
+    /// When a reveal last moved the list, once.
+    pub(crate) fn take_scrolled_at(&self) -> Option<Instant> {
+        self.scrolled_at.take()
+    }
+
     /// Fills the selected row and notes where it lands in `scroll`.
-    fn probe(&self, scroll: &ScrollHandle) -> AnyElement {
+    pub(crate) fn probe(&self, scroll: &ScrollHandle) -> AnyElement {
         let (view, scroll) = (self.clone(), scroll.clone());
         canvas(
             move |row, window, _| {
@@ -553,6 +568,7 @@ impl PeerCursorView {
                     let offset = scroll.offset();
                     scroll.set_offset(point(offset.x, offset.y + px(delta)));
                     view.out_of_view.set(false);
+                    view.scrolled_at.set(Some(Instant::now()));
                     window.request_animation_frame();
                 } else {
                     view.out_of_view.set(delta != 0.0);
@@ -723,6 +739,10 @@ pub struct AgentViewModel {
     pub peer_list_area: PeerListArea,
     /// A dialog is over the view, so no tooltip shows.
     pub dialog_open: bool,
+    /// Accounts with a limit that is low, said on the quota button.
+    pub quota_low: usize,
+    /// Whether a closed session is offered another account.
+    pub offer_account_resume: bool,
     pub cursor_view: PeerCursorView,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub timeline_filter_pane: Option<PaneId>,
@@ -808,6 +828,9 @@ pub struct AgentViewActions {
     /// The same for the closed group, where an age picks among them.
     pub on_ask_forget_closed: UiCallback<Vec<u64>>,
     pub on_dismiss_peer_report: UiAction,
+    pub on_open_quota: UiAction,
+    /// Opens the choice of account for the closed session a row showed.
+    pub on_choose_account: UiCallback<MthopResumeRequest>,
 }
 
 impl fmt::Debug for AgentViewActions {
@@ -1020,14 +1043,16 @@ fn render_context_bar(
         .items_center()
         .gap(if narrow_bar { px(6.0) } else { px(10.0) })
         .overflow_hidden()
-        .child(
-            div()
-                .flex_shrink_0()
-                .font(heading_font)
-                .text_size(heading_size)
-                .line_height(heading_lh)
-                .text_color(theme.colors.papel)
-                .child("Agent View"),
+        .children(
+            (!content_width.is_finite() || content_width >= TITLELESS_BAR_WIDTH_PX).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .font(heading_font)
+                    .text_size(heading_size)
+                    .line_height(heading_lh)
+                    .text_color(theme.colors.papel)
+                    .child("Agent View")
+            }),
         );
 
     let asks_for_you = model
@@ -1166,6 +1191,52 @@ fn render_context_bar(
         })
         .child(asks_label);
 
+    let quota_label = match (model.quota_low, compact_bar) {
+        (0, _) => SharedString::from("Quota"),
+        (_, true) => SharedString::from("Quota · low"),
+        (low, false) => SharedString::from(format!("Quota · {low} low")),
+    };
+    let on_open_quota = Rc::clone(&actions.on_open_quota);
+    let on_blur_quota = Rc::clone(&actions.on_blur_composer);
+    let mut quota_btn = div()
+        .id("agent-view-open-quota")
+        .h(px(24.0))
+        .px(px(8.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(if model.quota_low > 0 {
+            theme.colors.cursor.alpha(0.42)
+        } else {
+            chrome_hairline(theme)
+        })
+        .font(cap_font.clone())
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        .text_color(theme.colors.texto)
+        .cursor_pointer()
+        .hover(move |s| s.bg(ghost_hover_bg).text_color(ghost_hover_fg))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_blur_quota(window, cx);
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_open_quota(window, cx);
+        })
+        .child(quota_label);
+    if !model.dialog_open {
+        let shortcut = format_secondary_shift_shortcut("L");
+        quota_btn = quota_btn.tooltip(text_tooltip(
+            theme,
+            vec![SharedString::from(format!("Account quota ({shortcut})"))],
+        ));
+    }
+
     let return_label = if compact_bar {
         SharedString::from("Terminal")
     } else {
@@ -1226,6 +1297,7 @@ fn render_context_bar(
                 .items_center()
                 .gap(px(6.0))
                 .child(refresh_btn)
+                .child(quota_btn)
                 .child(asks_btn)
                 .child(return_btn),
         )
@@ -2044,7 +2116,8 @@ fn render_peer_row(
                 .text_color(theme.colors.apagado)
                 .child(SharedString::from(label))
         }))
-        .children(render_peer_place(theme, peer, model, actions));
+        .children(render_peer_place(theme, peer, model, actions))
+        .children(render_account_resume(theme, peer, model, actions));
 
     // Without the builder GPUI also drops a tooltip already up or about to show.
     if !model.dialog_open {
@@ -2162,6 +2235,60 @@ fn render_peer_place(
     )
 }
 
+/// Whether a closed session's row offers another account: one that can be resumed, of a tool
+/// `mthop` has accounts for.
+#[must_use]
+pub fn offers_account_resume(peer: &AgentPeerItem) -> bool {
+    peer.link == PeerLink::Resumable
+        && matches!(
+            peer.agent
+                .as_deref()
+                .and_then(CodingAgent::from_process_name),
+            Some(CodingAgent::Claude | CodingAgent::Antigravity)
+        )
+}
+
+/// The third line of such a row. `Resume` itself stays one click on the row.
+fn render_account_resume(
+    theme: &TermothTheme,
+    peer: &AgentPeerItem,
+    model: &AgentViewModel,
+    actions: &AgentViewActions,
+) -> Option<Div> {
+    if !model.offer_account_resume || !offers_account_resume(peer) {
+        return None;
+    }
+    // The arrow names the key that does it from the selected row.
+    let label = if model.peer_cursor == Some(peer.key) {
+        "Resume on another account… →"
+    } else {
+        "Resume on another account…"
+    };
+    let choose = model.resuming.is_none().then(|| {
+        let on_choose = Rc::clone(&actions.on_choose_account);
+        let request = MthopResumeRequest {
+            key: peer.key,
+            last_used_at_ms: peer.last_used_at_ms,
+        };
+        Rc::new(move |window: &mut Window, cx: &mut App| on_choose(request, window, cx)) as UiAction
+    });
+    Some(
+        div()
+            .w_full()
+            .h(px(18.0))
+            .pl(px(13.0))
+            .flex()
+            .flex_row()
+            .child(row_button(
+                theme,
+                SharedString::from(format!("agent-view-account-{}", peer.key)),
+                label.into(),
+                choose,
+                actions,
+            )),
+    )
+}
+
 /// Disabled, and dimmed, without `keys`.
 fn forget_button(
     theme: &TermothTheme,
@@ -2169,6 +2296,22 @@ fn forget_button(
     label: SharedString,
     keys: Option<Vec<u64>>,
     on_ask: &UiCallback<Vec<u64>>,
+    actions: &AgentViewActions,
+) -> Stateful<Div> {
+    let action = keys.map(|keys| {
+        let on_ask = Rc::clone(on_ask);
+        Rc::new(move |window: &mut Window, cx: &mut App| on_ask(keys.clone(), window, cx))
+            as UiAction
+    });
+    row_button(theme, id, label, action, actions)
+}
+
+/// A small button inside a peer row. Disabled, and dimmed, without an `action`.
+fn row_button(
+    theme: &TermothTheme,
+    id: SharedString,
+    label: SharedString,
+    action: Option<UiAction>,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
     let (cap_font, _, _) = caption_font(theme);
@@ -2187,13 +2330,12 @@ fn forget_button(
         .text_size(px(10.5))
         .line_height(px(13.0))
         .child(label);
-    let Some(keys) = keys else {
+    let Some(action) = action else {
         // The press must not reach the row under it, which may resume this very session.
         return button
             .text_color(theme.colors.apagado)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     };
-    let on_ask = Rc::clone(on_ask);
     let on_blur = Rc::clone(&actions.on_blur_composer);
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
@@ -2207,7 +2349,7 @@ fn forget_button(
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            on_ask(keys.clone(), window, cx);
+            action(window, cx);
         })
 }
 
@@ -3827,6 +3969,8 @@ mod tests {
             cursor_view: PeerCursorView::default(),
             peer_list_area: PeerListArea::default(),
             dialog_open: false,
+            quota_low: 0,
+            offer_account_resume: true,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             timeline_filter_pane: Some(PaneId(7)),
             timeline_filter_label: Some(SharedString::from(format!("filter-{canary}"))),

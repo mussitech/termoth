@@ -146,13 +146,15 @@ impl Inner {
         })
     }
 
+    fn clean(&self, text: &str) -> String {
+        self.redactor
+            .redact_and_sanitize(text, true, MAX_TEXT_BYTES)
+    }
+
     /// Read field by field: one that is missing, of another type or out of range is unknown, and
     /// what `mthop` may add is ignored. `None` without an account name, which says nothing.
     fn entry(&self, raw: &Value) -> Option<MthopQuotaEntry> {
-        let clean = |text: &str| {
-            self.redactor
-                .redact_and_sanitize(text, true, MAX_TEXT_BYTES)
-        };
+        let clean = |text: &str| self.clean(text);
         let text = |key: &str| raw.get(key).and_then(Value::as_str);
         let name = text("account")?;
         let account = clean(name);
@@ -235,6 +237,12 @@ impl MthopQuotaReader {
         is_account_name(account) && self.inner.state().accounts.iter().any(|a| a == account)
     }
 
+    /// Whether `account`, read from the bus, may be told to a client: the rule an entry of the
+    /// quota must pass to be selectable.
+    pub(crate) fn can_name(&self, account: &str) -> bool {
+        is_account_name(account) && self.inner.clean(account) == account
+    }
+
     /// The kept answer, or that of the run going on, or of a new one.
     pub(crate) async fn read(&self, refresh: bool) -> MthopQuota {
         let answer = {
@@ -271,7 +279,7 @@ fn is_account_name(name: &str) -> bool {
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b'+'))
 }
 
 fn failed(reason: &str) -> MthopQuota {
@@ -320,7 +328,8 @@ echo '[{{"account":"one","tool":"claude","group":"","window":"5h","percent_left"
 {{"account":"--two","tool":"claude","group":"","window":null,"percent_left":null,"resets":"","resets_at":null,"read_at":1,"error":"no usage"}},
 {{"account":"odd","tool":"claude","group":null,"window":"month","percent_left":5,"resets":null,"resets_at":-62135596800000,"error":null}},
 {{"account":"part","tool":"claude","group":"","window":"week","percent_left":"5","resets":"","resets_at":1.5,"error":null}},
-{{"account":null,"tool":"claude","window":"5h","percent_left":5}}]'
+{{"account":null,"tool":"claude","window":"5h","percent_left":5}},
+{{"account":"claude-a+b@example.com","tool":"claude"}}]'
 exit 1"#,
                 runs.display()
             ),
@@ -364,10 +373,13 @@ exit 1"#,
                 (false, None, None, None, true),
                 (true, other, Some(5), None, false),
                 (true, week, None, None, false),
+                (true, None, None, None, false),
             ]
         );
         assert!(reader.accepts("one"));
         assert!(!reader.accepts("--two"));
+        assert!(reader.accepts("claude-a+b@example.com"));
+        assert!(!reader.can_name("@user") && !reader.can_name("+x"));
         assert!(!reader.accepts("three"));
 
         reader.gap = Duration::ZERO;
