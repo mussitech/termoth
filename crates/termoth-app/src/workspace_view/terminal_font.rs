@@ -10,6 +10,7 @@ use gpui::{
 use termoth_ui::{TerminalCanvas, TermothTheme};
 
 use super::WorkspaceView;
+use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::{FontCommand, TerminalControl, TerminalFontModel};
 use crate::control_plane_state::SettingsSection;
 use crate::terminal_font::{
@@ -198,7 +199,8 @@ impl WorkspaceView {
     }
 
     /// Brings the rows of `control` into view: the font ones are the first of the tab, the
-    /// others end the same section.
+    /// others end the same section. The `Shell` row may be taller than what is left, so its
+    /// title stays clear of the top fade.
     fn reveal_terminal_control(&self, control: TerminalControl, cx: &App) {
         let hidden = match control {
             TerminalControl::Size | TerminalControl::Family => px(0.0),
@@ -209,7 +211,15 @@ impl WorkspaceView {
                     .map_or(px(0.0), |section| {
                         let below = section.size.height + padding * 2.0
                             - self.settings_scroll.bounds().size.height;
-                        below.max(px(0.0))
+                        let mut hidden = below.max(px(0.0));
+                        let row = self.new_terminals.row.bounds();
+                        if control == TerminalControl::Shell && row.size.height > px(0.0) {
+                            let top = row.top()
+                                - self.settings_scroll.bounds().top()
+                                - self.settings_scroll.offset().y;
+                            hidden = hidden.min((top - px(FADE_DEPTH_PX)).max(px(0.0)));
+                        }
+                        hidden
                     })
             }
         };

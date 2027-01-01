@@ -17,6 +17,8 @@ use crate::terminal_font::{MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE};
 const FONT_ROW_HEIGHT: f32 = 28.0;
 /// The list keeps this height while it loads, so nothing below moves.
 const FONT_ROWS_SHOWN: f32 = 5.0;
+/// What a list adds to its rows: the ring, the hairline and the padding, above and below.
+pub(crate) const LIST_CHROME: f32 = 8.0;
 
 /// The control of the `TERMINAL` rows that the keyboard is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +241,7 @@ fn family_list(
     let scroll = model.scroll.clone();
     focus_ring(theme, model.focus == Some(TerminalControl::Family))
         .w_full()
-        .h(px(FONT_ROW_HEIGHT * FONT_ROWS_SHOWN + 6.0))
+        .h(px(FONT_ROW_HEIGHT * FONT_ROWS_SHOWN + LIST_CHROME))
         .bg(theme.colors.noite)
         .on_scroll(move |_, _, cx| {
             if scroll.max_offset().y > px(0.0) {

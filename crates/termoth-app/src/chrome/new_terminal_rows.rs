@@ -10,7 +10,7 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::settings_sheet::settings_row;
-use crate::chrome::terminal_font_rows::{TerminalControl, focus_ring};
+use crate::chrome::terminal_font_rows::{LIST_CHROME, TerminalControl, focus_ring};
 use crate::chrome::{UiCallback, caption_font, overlay_hairline, text_tooltip, ui_body_font};
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, ShellOption, StartFolder};
 
@@ -29,6 +29,8 @@ pub struct NewTerminalsModel {
     pub folder: StartFolder,
     pub focus: Option<TerminalControl>,
     pub scroll: ScrollHandle,
+    /// Measures where the whole `Shell` row is, to bring it into view.
+    pub row: ScrollHandle,
 }
 
 fn shell_row(
@@ -137,7 +139,7 @@ fn shell_list(
     let scroll = model.scroll.clone();
     focus_ring(theme, model.focus == Some(TerminalControl::Shell))
         .w_full()
-        .h(px(SHELL_ROW_HEIGHT * shown as f32 + 8.0))
+        .h(px(SHELL_ROW_HEIGHT * shown as f32 + LIST_CHROME))
         .bg(theme.colors.noite)
         .on_scroll(move |_, _, cx| {
             if scroll.max_offset().y > px(0.0) {
@@ -170,6 +172,8 @@ pub(crate) fn new_terminal_rows(
         ),
     };
     let shell = div()
+        .id("settings-shell-row")
+        .track_scroll(&model.row)
         .w_full()
         .flex()
         .flex_col()
@@ -209,5 +213,5 @@ pub(crate) fn new_terminal_rows(
     )
     .child(track);
 
-    [shell, folder]
+    [div().w_full().child(shell), folder]
 }

@@ -36,6 +36,7 @@ pub(super) struct NewTerminals {
     searching: bool,
     system_shell: Option<SharedString>,
     scroll: ScrollHandle,
+    pub(super) row: ScrollHandle,
 }
 
 impl NewTerminals {
@@ -46,6 +47,7 @@ impl NewTerminals {
             searching: false,
             system_shell: None,
             scroll: ScrollHandle::new(),
+            row: ScrollHandle::new(),
         }
     }
 
@@ -62,6 +64,7 @@ impl NewTerminals {
             folder: self.saved.choice.folder(),
             focus,
             scroll: self.scroll.clone(),
+            row: self.row.clone(),
         }
     }
 
