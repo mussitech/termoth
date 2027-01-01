@@ -30,6 +30,7 @@ pub mod exact_view;
 pub mod git_bridge;
 pub mod monitor_bridge;
 pub mod mthop_notice;
+pub mod new_terminals;
 pub mod runtime;
 pub mod session_memory;
 pub mod state_persist;

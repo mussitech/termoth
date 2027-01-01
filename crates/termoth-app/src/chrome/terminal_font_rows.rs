@@ -1,4 +1,4 @@
-//! The `TERMINAL` rows of Settings: text size and font.
+//! The text size and font rows of Settings' `TERMINAL`.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,19 +10,23 @@ use gpui::{
 };
 use termoth_ui::{MONO_FONT_FAMILY, TermothTheme, terminal_font};
 
-use crate::chrome::settings_sheet::{row_button, settings_row, settings_section};
+use crate::chrome::settings_sheet::{row_button, settings_row};
 use crate::chrome::{UiCallback, caption_font, mono_metric_font, overlay_hairline, ui_body_font};
 use crate::terminal_font::{MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE};
 
 const FONT_ROW_HEIGHT: f32 = 28.0;
 /// The list keeps this height while it loads, so nothing below moves.
 const FONT_ROWS_SHOWN: f32 = 5.0;
+/// What a list adds to its rows: the ring, the hairline and the padding, above and below.
+pub(crate) const LIST_CHROME: f32 = 8.0;
 
-/// The control of these rows that the keyboard is on.
+/// The control of the `TERMINAL` rows that the keyboard is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontControl {
+pub enum TerminalControl {
     Size,
     Family,
+    Shell,
+    Folder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +47,7 @@ pub struct TerminalFontModel {
     pub highlight: Option<SharedString>,
     /// `None` while the fonts are being looked for.
     pub installed: Option<Rc<[SharedString]>>,
-    pub focus: Option<FontControl>,
+    pub focus: Option<TerminalControl>,
     pub scroll: ScrollHandle,
 }
 
@@ -69,7 +73,7 @@ fn step_button(
 }
 
 /// A border that is always there, so that focus moves nothing.
-fn focus_ring(theme: &TermothTheme, focused: bool) -> Div {
+pub(crate) fn focus_ring(theme: &TermothTheme, focused: bool) -> Div {
     div().border_1().rounded(px(8.0)).border_color(if focused {
         theme.colors.asa
     } else {
@@ -83,7 +87,7 @@ fn size_row(
     on_command: &UiCallback<FontCommand>,
 ) -> Div {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
-    let stepper = focus_ring(theme, model.focus == Some(FontControl::Size))
+    let stepper = focus_ring(theme, model.focus == Some(TerminalControl::Size))
         .flex_shrink_0()
         .p(px(2.0))
         .flex()
@@ -235,9 +239,9 @@ fn family_list(
 
     // Keeps a wheel over a list that can scroll from also scrolling the sheet behind it.
     let scroll = model.scroll.clone();
-    focus_ring(theme, model.focus == Some(FontControl::Family))
+    focus_ring(theme, model.focus == Some(TerminalControl::Family))
         .w_full()
-        .h(px(FONT_ROW_HEIGHT * FONT_ROWS_SHOWN + 6.0))
+        .h(px(FONT_ROW_HEIGHT * FONT_ROWS_SHOWN + LIST_CHROME))
         .bg(theme.colors.noite)
         .on_scroll(move |_, _, cx| {
             if scroll.max_offset().y > px(0.0) {
@@ -254,11 +258,11 @@ fn family_list(
         )
 }
 
-pub(crate) fn terminal_font_section(
+pub(crate) fn terminal_font_rows(
     theme: &TermothTheme,
     model: &TerminalFontModel,
     on_command: &UiCallback<FontCommand>,
-) -> Div {
+) -> [Div; 2] {
     let (note, color): (SharedString, _) = match &model.missing {
         Some(missing) => (
             format!("{missing} is not installed. Using {MONO_FONT_FAMILY}.").into(),
@@ -281,9 +285,5 @@ pub(crate) fn terminal_font_section(
                 .pb(px(10.0))
                 .child(family_list(theme, model, on_command)),
         );
-    settings_section(
-        theme,
-        "TERMINAL",
-        vec![size_row(theme, model, on_command), family_row],
-    )
+    [size_row(theme, model, on_command), family_row]
 }

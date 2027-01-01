@@ -620,6 +620,7 @@ impl WorkspaceView {
     /// first is given up: the file then belongs to the window opening tabs. Runs when the app
     /// quits and when the window goes, whichever is first; the second time nothing is left.
     pub(super) fn save_before_quit(&mut self) {
+        self.record_highlighted_font();
         if self.resume.save_due.get() {
             self.resume.take_claim(self.ui_state_saver.as_ref());
             // No time to ask which are live: only the ones closed here are known to be gone. The
@@ -741,7 +742,7 @@ impl WorkspaceView {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            shell: None,
+            shell: self.shell_for_new_terminal(),
             args: Vec::new(),
             env: Vec::new(),
             size: self.default_terminal_size(cx),
@@ -1051,7 +1052,7 @@ impl WorkspaceView {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            shell: None,
+            shell: self.shell_for_new_terminal(),
             args: Vec::new(),
             env: Vec::new(),
             size: self.default_terminal_size(cx),

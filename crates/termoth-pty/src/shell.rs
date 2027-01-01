@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::collections::hash_map::Entry;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -50,6 +54,105 @@ pub fn discover_shells() -> Vec<ShellInfo> {
 #[must_use]
 pub fn default_shell() -> Option<ShellInfo> {
     discover_shells().into_iter().next()
+}
+
+/// A shell a person may choose for a new terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedShell {
+    pub name: String,
+    pub path: PathBuf,
+    /// The other paths the same shell goes by, such as `/usr/bin/bash` for `/bin/bash`.
+    pub also: Vec<PathBuf>,
+}
+
+/// What `/etc/shells` may name that is no shell: they refuse a login or run something else.
+#[cfg(unix)]
+const NOT_SHELLS: [&str; 12] = [
+    "nologin",
+    "false",
+    "true",
+    "sync",
+    "halt",
+    "shutdown",
+    "git-shell",
+    "scponly",
+    "tmux",
+    "screen",
+    "byobu",
+    "zellij",
+];
+
+/// The shells a person may choose for a new terminal, found without running any of them: on Unix
+/// those of `/etc/shells` that are executable files, on Windows [`discover_shells`]. Only
+/// absolute paths. It looks at files, so keep it off a UI thread.
+#[must_use]
+pub fn listed_shells() -> Vec<ListedShell> {
+    #[cfg(unix)]
+    {
+        // Lossy, so that one stray byte spoils its own line only.
+        std::fs::read("/etc/shells")
+            .map(|list| shells_in(&String::from_utf8_lossy(&list)))
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        discover_shells()
+            .into_iter()
+            .filter(|shell| shell.path.is_absolute())
+            .map(|shell| ListedShell {
+                name: shell.name,
+                path: shell.path,
+                also: Vec::new(),
+            })
+            .collect()
+    }
+}
+
+/// Two paths of one shell are one entry; `sh` linked to `dash` stays apart, as a shell behaves by
+/// the name it is run under.
+#[cfg(unix)]
+fn shells_in(list: &str) -> Vec<ListedShell> {
+    let mut shells: Vec<ListedShell> = Vec::new();
+    let mut entries: HashMap<PathBuf, usize> = HashMap::new();
+    let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into());
+    let system_folders = ["/bin", "/usr/bin"].map(|folder| (folder, real(Path::new(folder))));
+    for line in list.lines() {
+        let path = PathBuf::from(line.split('#').next().unwrap_or_default().trim());
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(folder) = path.parent() else {
+            continue;
+        };
+        if NOT_SHELLS.contains(&name) || !path.is_absolute() || !is_executable_file(&path) {
+            continue;
+        }
+        let folder = real(folder);
+        match entries.entry(folder.join(name)) {
+            Entry::Occupied(entry) => {
+                if let Some(shell) = shells.get_mut(*entry.get()) {
+                    shell.also.push(path);
+                }
+            }
+            Entry::Vacant(entry) => {
+                // Saved from a list that named it by another path.
+                let mut also = vec![folder.join(name)];
+                also.extend(
+                    system_folders
+                        .iter()
+                        .filter(|(_, real)| *real == folder)
+                        .map(|(spelled, _)| Path::new(spelled).join(name)),
+                );
+                entry.insert(shells.len());
+                shells.push(ListedShell {
+                    name: name.to_owned(),
+                    path,
+                    also,
+                });
+            }
+        }
+    }
+    shells
 }
 
 #[cfg(unix)]

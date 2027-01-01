@@ -20,6 +20,7 @@ use thiserror::Error;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
+use crate::new_terminals::NewTerminalChoice;
 use crate::runtime::{DaemonStamp, same_daemon};
 use crate::session_memory::{RememberedSession, lenient_sessions};
 use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
@@ -268,6 +269,9 @@ pub struct PersistedUiState {
     /// The terminal's font and text size, as the person chose them.
     #[serde(flatten)]
     pub terminal_font: TerminalFontChoice,
+    /// The shell and folder of new terminals, as the person chose them.
+    #[serde(flatten)]
+    pub new_terminals: NewTerminalChoice,
 }
 
 /// A value that is not a boolean counts as never chosen instead of failing the file.
@@ -322,6 +326,7 @@ impl Default for PersistedUiState {
             forget_age: ForgetAge::default(),
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
+            new_terminals: NewTerminalChoice::default(),
         }
     }
 }
@@ -406,6 +411,7 @@ impl PersistedUiState {
             forget_age: ForgetAge::default(),
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
+            new_terminals: NewTerminalChoice::default(),
         }
     }
 
