@@ -3,10 +3,10 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookEventSummary,
-    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId, PaneStatus,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
+    HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopPeerSummary, PaneId,
+    PaneStatus, PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -199,6 +199,96 @@ struct ResolvedTombstone {
     applied: bool,
 }
 
+/// What the daemon left out of the hook history the app holds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HistoryCut {
+    #[default]
+    None,
+    /// Older events are left out; the kept approvals are all there.
+    Events,
+    /// Older approvals are left out too.
+    Approvals,
+}
+
+/// A reply about the hook history, newest event first.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HookHistoryUpdate {
+    /// Replaces what the app holds.
+    Full {
+        /// `None` from a daemon too old to say which run recorded an event.
+        instance_id: Option<u64>,
+        events: Vec<HookHistoryEntry>,
+        cut: HistoryCut,
+        /// Rows that were asked for.
+        limit: u32,
+    },
+    /// Events recorded since the previous reply.
+    New { events: Vec<HookHistoryEntry> },
+}
+
+impl HookHistoryUpdate {
+    /// The reply of a daemon that lists events without their tool, risk or detail kind.
+    #[must_use]
+    pub fn legacy(events: Vec<HookEventSummary>, limit: u32) -> Self {
+        let full = usize::try_from(limit).is_ok_and(|limit| events.len() >= limit);
+        Self::Full {
+            instance_id: None,
+            cut: if full {
+                HistoryCut::Events
+            } else {
+                HistoryCut::None
+            },
+            events: events
+                .into_iter()
+                .map(|event| HookHistoryEntry {
+                    event,
+                    instance_id: None,
+                    tool: None,
+                    risk_level: None,
+                    detail_kind: HookDetailKind::Unknown,
+                })
+                .collect(),
+            limit,
+        }
+    }
+
+    pub fn events_mut(&mut self) -> &mut Vec<HookHistoryEntry> {
+        match self {
+            Self::Full { events, .. } | Self::New { events } => events,
+        }
+    }
+}
+
+impl fmt::Debug for HookHistoryUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full { events, cut, .. } => f
+                .debug_struct("Full")
+                .field("count", &events.len())
+                .field("cut", cut)
+                .finish_non_exhaustive(),
+            Self::New { events } => f.debug_struct("New").field("count", &events.len()).finish(),
+        }
+    }
+}
+
+const fn history_order(entry: &HookHistoryEntry) -> (u64, u64) {
+    (entry.event.created_at_ms, entry.event.hook_event_id)
+}
+
+fn bound_hook_entry(entry: &mut HookHistoryEntry) {
+    let event = &mut entry.event;
+    truncate_string_in_place(&mut event.hook_name, MAX_PROTOCOL_TAG_BYTES);
+    truncate_string_in_place(&mut event.agent_kind, MAX_PROTOCOL_TAG_BYTES);
+    truncate_string_in_place(&mut event.detail, MAX_PROTOCOL_TEXT_BYTES);
+    if let Some(outcome) = event.outcome.as_mut() {
+        truncate_string_in_place(outcome, MAX_PROTOCOL_TAG_BYTES);
+    }
+    if let Some(tool) = entry.tool.as_mut() {
+        truncate_string_in_place(&mut tool.0, MAX_PROTOCOL_TAG_BYTES);
+    }
+}
+
 /// Pure-Rust, UI-agnostic mirror of the `termoth-daemon` M3 control plane.
 ///
 /// Tracks pending user-attention asks (P0..P3), discovered read-only `mthop` peers,
@@ -213,11 +303,24 @@ pub struct ControlPlaneState {
     pub asks_hub: PendingAsksHubState,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
+    pub inspector_open: bool,
     pub timeline_filter_pane: Option<PaneId>,
     pub pending_asks: Vec<PendingAskSummary>,
     pub mthop_peers: Vec<MthopPeerSummary>,
     pub timeline: Vec<TimelineEventSummary>,
-    pub hook_events: Vec<HookEventSummary>,
+    /// Newest first.
+    pub hook_events: Vec<HookHistoryEntry>,
+    /// The daemon run that listed the history; `None` for a daemon too old to say.
+    pub hook_instance: Option<u64>,
+    pub hook_cut: HistoryCut,
+    /// The Hook Inspector holds the whole history, not only the latest events.
+    hook_history_full: bool,
+    /// The whole history was asked for and has not arrived.
+    pub hook_full_pending: bool,
+    /// A hook history snapshot arrived on this connection.
+    pub hook_events_loaded: bool,
+    /// The latest attempt to list the hook history failed.
+    pub hook_events_failed: bool,
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
     pub snapshot_generation: u64,
     active_connection_generation: Option<u64>,
@@ -225,6 +328,8 @@ pub struct ControlPlaneState {
     last_snapshot_seq: Option<u64>,
     optimistic_approvals: BTreeMap<ApprovalId, (u64, PendingAskSummary)>,
     resolved_tombstones: BTreeMap<ApprovalId, ResolvedTombstone>,
+    /// Approvals this connection has shown as pending.
+    listed_approvals: BTreeSet<ApprovalId>,
 }
 
 impl fmt::Debug for ControlPlaneState {
@@ -233,6 +338,7 @@ impl fmt::Debug for ControlPlaneState {
             .field("surface_mode", &self.surface_mode)
             .field("asks_hub", &self.asks_hub)
             .field("settings_open", &self.settings_open)
+            .field("inspector_open", &self.inspector_open)
             .field("settings_section", &self.settings_section)
             .field("timeline_filter_pane", &self.timeline_filter_pane)
             .field("pending_asks_count", &self.pending_asks.len())
@@ -356,6 +462,9 @@ impl ControlPlaneState {
         for ask in &mut merged {
             bound_pending_ask_summary(ask);
         }
+        for approval_id in merged.iter().filter_map(|ask| ask.approval_id) {
+            self.record_listed_approval(approval_id);
+        }
         self.pending_asks = merged;
         self.bump_generation();
         self.reconcile_selection_only();
@@ -399,20 +508,81 @@ impl ControlPlaneState {
         self.bump_generation();
     }
 
-    /// Replaces the persisted hook-events list from an authoritative daemon snapshot (newest
-    /// first), capped to [`MAX_HOOK_EVENTS`] with bounded string lengths.
-    pub fn apply_hook_events(&mut self, mut events: Vec<HookEventSummary>) {
-        events.truncate(MAX_HOOK_EVENTS);
-        for event in &mut events {
-            truncate_string_in_place(&mut event.hook_name, MAX_PROTOCOL_TAG_BYTES);
-            truncate_string_in_place(&mut event.agent_kind, MAX_PROTOCOL_TAG_BYTES);
-            truncate_string_in_place(&mut event.detail, MAX_PROTOCOL_TEXT_BYTES);
-            if let Some(outcome) = event.outcome.as_mut() {
-                truncate_string_in_place(outcome, MAX_PROTOCOL_TAG_BYTES);
+    /// Asks for the whole history to be held; the rows already here stay until it arrives.
+    pub fn open_hook_history(&mut self) {
+        self.hook_history_full = true;
+        self.hook_full_pending = true;
+    }
+
+    /// Goes back to holding the latest events only.
+    pub fn release_hook_history(&mut self) {
+        self.hook_history_full = false;
+        self.hook_full_pending = false;
+        self.trim_hook_events();
+    }
+
+    /// Applies a hook history reply. Returns whether the rows changed.
+    pub fn apply_hook_history(&mut self, mut update: HookHistoryUpdate) -> bool {
+        update.events_mut().iter_mut().for_each(bound_hook_entry);
+        self.hook_events_loaded = true;
+        self.hook_events_failed = false;
+        match update {
+            HookHistoryUpdate::Full {
+                instance_id,
+                events,
+                cut,
+                limit,
+            } => {
+                self.hook_instance = instance_id;
+                self.hook_events = events;
+                self.hook_cut = cut;
+                self.hook_full_pending &=
+                    usize::try_from(limit).is_ok_and(|limit| limit < MAX_HOOK_EVENTS);
+            }
+            HookHistoryUpdate::New { events } => {
+                if events.is_empty() {
+                    return false;
+                }
+                for entry in events {
+                    let key = history_order(&entry);
+                    let at = self
+                        .hook_events
+                        .partition_point(|held| history_order(held) > key);
+                    if self.hook_events.get(at).map(history_order) != Some(key) {
+                        self.hook_events.insert(at, entry);
+                    }
+                }
             }
         }
-        self.hook_events = events;
+        self.trim_hook_events();
         self.bump_generation();
+        true
+    }
+
+    /// Keeps the newest events. The whole history keeps as many approvals and as many other
+    /// events as the daemon does, so that a flood of notices cannot push approvals out.
+    fn trim_hook_events(&mut self) {
+        if !self.hook_history_full {
+            let limit = usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX);
+            self.hook_events.truncate(limit);
+            return;
+        }
+        let (mut approvals, mut notices) = (0_usize, 0_usize);
+        let mut cut = self.hook_cut;
+        self.hook_events.retain(|entry| {
+            let (count, dropped) = if entry.event.outcome.is_some() {
+                (&mut approvals, HistoryCut::Approvals)
+            } else {
+                (&mut notices, HistoryCut::Events)
+            };
+            *count += 1;
+            let keep = *count <= MAX_HOOK_EVENTS;
+            if !keep {
+                cut = cut.max(dropped);
+            }
+            keep
+        });
+        self.hook_cut = cut;
     }
 
     /// Updates [`Self::timeline_filter_pane`], clearing stale timeline rows when the filter
@@ -507,6 +677,7 @@ impl ControlPlaneState {
         self.pending_asks.truncate(MAX_PENDING_ASKS);
         self.reconcile_selection_only();
         self.bump_generation();
+        self.record_listed_approval(req.approval_id);
         true
     }
 
@@ -575,7 +746,27 @@ impl ControlPlaneState {
         } else {
             ResolutionFeedbackKind::NotApplied
         };
+        // A request that was never shown or answered here has nothing to report.
+        let ours = self.listed_approvals.contains(&approval_id)
+            || self.in_flight_resolutions.contains(&approval_id)
+            || self
+                .asks_hub
+                .last_feedback
+                .as_ref()
+                .is_some_and(|fb| fb.approval_id == approval_id);
+        let previous = self.asks_hub.last_feedback.clone();
         self.apply_resolution_outcome(approval_id, kind, reason, event_seq);
+        if !ours {
+            self.asks_hub.last_feedback = previous;
+        }
+    }
+
+    /// Remembers that `approval_id` was shown, dropping the oldest beyond the ask limit.
+    fn record_listed_approval(&mut self, approval_id: ApprovalId) {
+        self.listed_approvals.insert(approval_id);
+        while self.listed_approvals.len() > MAX_PENDING_ASKS {
+            self.listed_approvals.pop_first();
+        }
     }
 
     /// Reconciles local state when a client-initiated CAS `resolve_approval` RPC finishes,
@@ -732,6 +923,12 @@ impl ControlPlaneState {
         self.mthop_peers.clear();
         self.timeline.clear();
         self.hook_events.clear();
+        self.hook_instance = None;
+        self.hook_cut = HistoryCut::None;
+        self.hook_full_pending = self.hook_history_full;
+        self.listed_approvals.clear();
+        self.hook_events_loaded = false;
+        self.hook_events_failed = false;
         self.in_flight_resolutions.clear();
         self.active_connection_generation = None;
         self.latest_event_seq = 0;
@@ -894,6 +1091,7 @@ impl ControlPlaneState {
     pub const fn is_control_plane_active(&self) -> bool {
         matches!(self.surface_mode, SurfaceMode::AgentView)
             || self.asks_hub.open
+            || self.inspector_open
             || (self.settings_open && matches!(self.settings_section, SettingsSection::Hooks))
     }
 
@@ -1442,6 +1640,11 @@ mod tests {
             Some(ResolutionFeedbackKind::Applied)
         );
 
+        // A resolution for a request that was never shown or answered says nothing.
+        let shown = state.asks_hub.last_feedback.clone();
+        state.on_approval_resolved(ApprovalId(99), false, None, Some(5));
+        assert_eq!(state.asks_hub.last_feedback, shown);
+
         // `on_disconnected` clears snapshots, feedback, connection generation, snapshot seq, and in-flight.
         state.apply_mthop_peers(vec![MthopPeerSummary {
             name: "peer-1".to_owned(),
@@ -1463,7 +1666,7 @@ mod tests {
                 timestamp_ms: 1,
             }],
         );
-        state.apply_hook_events(vec![HookEventSummary {
+        state.apply_hook_history(legacy(vec![HookEventSummary {
             hook_event_id: 1,
             pane_id: Some(PaneId(4)),
             hook_name: "pre".to_owned(),
@@ -1473,7 +1676,7 @@ mod tests {
             exit_code: Some(0),
             duration_ms: Some(1),
             created_at_ms: 1,
-        }]);
+        }]));
         state.toggle_inspect_ask("mthop-5");
         assert_eq!(state.asks_hub.expanded_ask_id.as_deref(), Some("mthop-5"));
         let active_req = ApprovalRequest {
@@ -1848,6 +2051,10 @@ mod tests {
         assert_eq!(state.pane_attention_override(pane_id), None);
     }
 
+    fn legacy(events: Vec<HookEventSummary>) -> HookHistoryUpdate {
+        HookHistoryUpdate::legacy(events, DEFAULT_HOOK_EVENTS_LIMIT)
+    }
+
     #[test]
     fn debug_formatting_redacts_all_sensitive_payload_and_reason_fields()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1910,7 +2117,7 @@ mod tests {
                 timestamp_ms: 1002,
             }],
         );
-        state.apply_hook_events(vec![HookEventSummary {
+        state.apply_hook_history(legacy(vec![HookEventSummary {
             hook_event_id: 1,
             pane_id: Some(PaneId(3)),
             hook_name: "canary-hook-name".to_owned(),
@@ -1920,7 +2127,7 @@ mod tests {
             exit_code: Some(0),
             duration_ms: Some(4),
             created_at_ms: 1003,
-        }]);
+        }]));
 
         state.open_asks_hub();
         state.toggle_inspect_ask(canary_ask_id);
@@ -2046,7 +2253,7 @@ mod tests {
         assert_eq!(tl.kind.len(), MAX_PROTOCOL_TAG_BYTES);
         assert_eq!(tl.summary.len(), MAX_PROTOCOL_TEXT_BYTES);
 
-        state.apply_hook_events(vec![HookEventSummary {
+        state.apply_hook_history(legacy(vec![HookEventSummary {
             hook_event_id: 1,
             pane_id: None,
             hook_name: long_tag.clone(),
@@ -2056,8 +2263,12 @@ mod tests {
             exit_code: Some(0),
             duration_ms: Some(1),
             created_at_ms: 1,
-        }]);
-        let hook = state.hook_events.first().ok_or("expected bounded hook")?;
+        }]));
+        let hook = &state
+            .hook_events
+            .first()
+            .ok_or("expected bounded hook")?
+            .event;
         assert_eq!(hook.hook_name.len(), MAX_PROTOCOL_TAG_BYTES);
         assert_eq!(hook.agent_kind.len(), MAX_PROTOCOL_TAG_BYTES);
         assert_eq!(hook.detail.len(), MAX_PROTOCOL_TEXT_BYTES);

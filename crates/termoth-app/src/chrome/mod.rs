@@ -7,6 +7,7 @@ pub mod daemon_restart;
 pub mod drag_preview;
 pub mod find_bar;
 pub mod footer;
+pub mod hook_inspector;
 pub mod monitor_modal;
 pub mod palette;
 pub mod panel_resize;
