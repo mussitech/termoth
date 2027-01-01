@@ -1405,7 +1405,14 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         })
         .await?;
 
-    let hook_events = observer.list_hook_events(Some(10)).await?;
+    let (approval_events, hook_events): (Vec<_>, Vec<_>) = observer
+        .list_hook_events(Some(100))
+        .await?
+        .into_iter()
+        .partition(|ev| ev.outcome.is_some());
+    // Approvals resolved above list how long their requester waited.
+    assert!(!approval_events.is_empty());
+    assert!(approval_events.iter().all(|ev| ev.duration_ms.is_some()));
     assert_eq!(hook_events.len(), 2);
     assert_eq!(hook_events[0].hook_name, "codex:PostToolUse");
     assert_eq!(hook_events[0].agent_kind, "codex");

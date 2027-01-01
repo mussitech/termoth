@@ -37,6 +37,24 @@ const PRUNE_RESOLVED_APPROVALS_SQL: &str = "DELETE FROM approvals
        LIMIT -1 OFFSET ?1
    )";
 
+/// Result of a committed (or refused) approval transition and of the hook event written with it.
+#[derive(Debug)]
+pub struct ApprovalCommit {
+    /// Approval rows moved out of `pending` by this call.
+    pub resolved: usize,
+    /// Why the hook event for those rows was dropped; the transition itself is committed.
+    pub event_error: Option<StoreError>,
+}
+
+struct CasUpdate<'a> {
+    approval_id: i64,
+    expected_payload_sha256: &'a [u8; 32],
+    outcome: ApprovalOutcome,
+    resolution_reason: Option<String>,
+    resolved_at_ms: i64,
+    waited_ms: Option<u64>,
+}
+
 const MAX_TAG_BYTES: usize = 128;
 const MAX_TITLE_BYTES: usize = 512;
 const MAX_DIFF_PATH_BYTES: usize = 512;
@@ -177,14 +195,65 @@ impl Store {
         resolution_reason: Option<&str>,
         resolved_at_ms: u64,
     ) -> Result<bool, StoreError> {
-        let approval_id_i64 = u64_to_i64(approval_id, "approval_id exceeds SQLite integer range")?;
-        let resolved_at_ms_i64 = u64_to_i64(
+        self.resolve_approval_cas_waited(
+            approval_id,
+            expected_payload_sha256,
+            outcome,
+            resolution_reason,
             resolved_at_ms,
-            "approval resolved_at_ms exceeds SQLite integer range",
-        )?;
-        let redacted_reason =
-            resolution_reason.map(|text| redact_text(&self.redactor, text, MAX_TEXT_BYTES, false));
+            None,
+        )
+        .map(|commit| commit.resolved == 1)
+    }
 
+    /// [`Store::resolve_approval_cas`] recording how long the requester waited.
+    ///
+    /// The winning transition writes exactly one hook event in the same transaction. If that
+    /// write fails, the transition is committed alone and the failure is returned in
+    /// [`ApprovalCommit::event_error`].
+    pub fn resolve_approval_cas_waited(
+        &self,
+        approval_id: u64,
+        expected_payload_sha256: &[u8; 32],
+        outcome: ApprovalOutcome,
+        resolution_reason: Option<&str>,
+        resolved_at_ms: u64,
+        waited_ms: Option<u64>,
+    ) -> Result<ApprovalCommit, StoreError> {
+        let update = CasUpdate {
+            approval_id: u64_to_i64(approval_id, "approval_id exceeds SQLite integer range")?,
+            expected_payload_sha256,
+            outcome,
+            resolution_reason: resolution_reason
+                .map(|text| redact_text(&self.redactor, text, MAX_TEXT_BYTES, false)),
+            resolved_at_ms: u64_to_i64(
+                resolved_at_ms,
+                "approval resolved_at_ms exceeds SQLite integer range",
+            )?,
+            waited_ms,
+        };
+        match self.try_resolve(&update, true)? {
+            Ok(resolved) => Ok(ApprovalCommit {
+                resolved,
+                event_error: None,
+            }),
+            Err(event_error) => {
+                let resolved = self.try_resolve(&update, false)??;
+                Ok(ApprovalCommit {
+                    resolved,
+                    event_error: Some(event_error),
+                })
+            }
+        }
+    }
+
+    /// Runs one CAS transaction. The outer error means the transition failed; the inner one
+    /// means the hook event spoiled the transaction, which was rolled back.
+    fn try_resolve(
+        &self,
+        update: &CasUpdate<'_>,
+        with_event: bool,
+    ) -> Result<Result<usize, StoreError>, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let resolved = {
             let mut stmt = tx.prepare_cached(
@@ -195,19 +264,70 @@ impl Store {
                    AND payload_sha256 = ?5",
             )?;
             stmt.execute(params![
-                outcome.as_str(),
-                redacted_reason,
-                resolved_at_ms_i64,
-                approval_id_i64,
-                expected_payload_sha256.as_slice(),
-            ])? == 1
+                update.outcome.as_str(),
+                update.resolution_reason,
+                update.resolved_at_ms,
+                update.approval_id,
+                update.expected_payload_sha256.as_slice(),
+            ])?
         };
-        if resolved {
-            let mut prune_stmt = tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?;
-            prune_stmt.execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
+        if resolved == 0 {
+            return Ok(Ok(0));
         }
-        tx.commit()?;
-        Ok(resolved)
+        if with_event
+            && let Err(err) =
+                self.insert_approval_hook_event(&tx, update.approval_id, update.waited_ms)
+        {
+            return Ok(Err(err));
+        }
+        tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?
+            .execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
+        match tx.commit() {
+            Ok(()) => Ok(Ok(resolved)),
+            Err(err) if with_event => Ok(Err(err.into())),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Writes the hook event describing an approval that just reached its final state, built
+    /// only from the already-redacted approval row.
+    fn insert_approval_hook_event(
+        &self,
+        tx: &Transaction<'_>,
+        approval_id: i64,
+        waited_ms: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let (pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms) = tx
+            .prepare_cached(
+                "SELECT pane_id, agent_kind, hook_event, summary, outcome, resolved_at_ms
+                 FROM approvals
+                 WHERE approval_id = ?1",
+            )?
+            .query_row(params![approval_id], |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+        self.insert_hook_event(
+            tx,
+            &NewHookEventRecord {
+                pane_id: pane_id
+                    .map(|id| i64_to_u64(id, "approvals", "pane_id"))
+                    .transpose()?,
+                hook_name: format!("{agent_kind}:{hook_event}"),
+                agent_kind,
+                detail: summary,
+                exit_code: None,
+                duration_ms: waited_ms,
+                outcome: Some(outcome),
+                timestamp_ms: i64_to_u64(resolved_at_ms, "approvals", "resolved_at_ms")?,
+            },
+        )
     }
 
     /// Retains at most `max_retained` most recently resolved approval records, deleting older
@@ -252,32 +372,68 @@ impl Store {
     pub fn supersede_stale_pending_approvals(
         &self,
         resolved_at_ms: i64,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<ApprovalCommit, StoreError> {
         if resolved_at_ms < 0 {
             return Err(StoreError::InvalidArgument(
                 "approval resolved_at_ms must not be negative",
             ));
         }
 
+        match self.try_supersede(resolved_at_ms, true)? {
+            Ok(resolved) => Ok(ApprovalCommit {
+                resolved,
+                event_error: None,
+            }),
+            Err(event_error) => {
+                let resolved = self.try_supersede(resolved_at_ms, false)??;
+                Ok(ApprovalCommit {
+                    resolved,
+                    event_error: Some(event_error),
+                })
+            }
+        }
+    }
+
+    /// Same error layering as [`Store::try_resolve`].
+    fn try_supersede(
+        &self,
+        resolved_at_ms: i64,
+        with_event: bool,
+    ) -> Result<Result<usize, StoreError>, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let updated = {
-            let mut stmt = tx.prepare_cached(
+        let pending_ids = tx
+            .prepare_cached("SELECT approval_id FROM approvals WHERE outcome IS NULL")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if pending_ids.is_empty() {
+            return Ok(Ok(0));
+        }
+        let updated = tx
+            .prepare_cached(
                 "UPDATE approvals
                  SET outcome = ?1, resolution_reason = ?2, resolved_at_ms = ?3
                  WHERE outcome IS NULL",
-            )?;
-            stmt.execute(params![
+            )?
+            .execute(params![
                 ApprovalOutcome::Superseded.as_str(),
                 "superseded on daemon restart",
                 resolved_at_ms,
-            ])?
-        };
-        if updated > 0 {
-            let mut prune_stmt = tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?;
-            prune_stmt.execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
+            ])?;
+        if with_event {
+            // The process that started these waits is gone, so their length is unknown.
+            for approval_id in pending_ids {
+                if let Err(err) = self.insert_approval_hook_event(&tx, approval_id, None) {
+                    return Ok(Err(err));
+                }
+            }
         }
-        tx.commit()?;
-        Ok(updated)
+        tx.prepare_cached(PRUNE_RESOLVED_APPROVALS_SQL)?
+            .execute(params![clamp_limit(self.max_stored_resolved_approvals)])?;
+        match tx.commit() {
+            Ok(()) => Ok(Ok(updated)),
+            Err(err) if with_event => Ok(Err(err.into())),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Lists up to `min(limit, MAX_PENDING_ASKS)` pending approvals (`outcome IS NULL`),
@@ -437,6 +593,17 @@ impl Store {
     /// Oldest rows beyond the configured hook-event retention cap are pruned atomically in the
     /// same transaction.
     pub fn record_hook_event(&self, record: &NewHookEventRecord) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.insert_hook_event(&tx, record)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_hook_event(
+        &self,
+        tx: &Transaction<'_>,
+        record: &NewHookEventRecord,
+    ) -> Result<(), StoreError> {
         let pane_id = record
             .pane_id
             .map(|id| u64_to_i64(id, "hook event pane_id exceeds SQLite integer range"))
@@ -460,7 +627,6 @@ impl Store {
             .as_deref()
             .map(|text| redact_text(&self.redactor, text, MAX_TAG_BYTES, true));
 
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO hook_events (
@@ -490,7 +656,6 @@ impl Store {
             )?;
             prune_stmt.execute(params![clamp_limit(self.max_stored_hook_events)])?;
         }
-        tx.commit()?;
         Ok(())
     }
 
