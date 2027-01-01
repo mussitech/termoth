@@ -25,8 +25,8 @@ use termoth_daemon::{
     IpcEndpoint, IpcListener, MAX_COLS, StoreConfig, read_framed, write_framed,
 };
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
+    ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FindOutcome, FindStep, FrameHeader,
+    Lane, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
 use termoth_store::{NOT_KEPT, Store};
 use termoth_vt::{RenderDirtyKind, RenderFrameDelta};
@@ -994,5 +994,63 @@ fn a_runtime_dropped_with_an_open_pane_ends() -> Result<(), Box<dyn Error>> {
     dropped_rx
         .recv_timeout(Duration::from_secs(30))
         .map_err(|_| "dropping the runtime did not end with a pane open")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_still_reading_is_stopped_by_the_next_request() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("f")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let server = DaemonServer::bind(DaemonConfig::new(
+        endpoint.clone(),
+        StoreConfig::Path(db_path),
+    ))
+    .await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    client.ping().await?;
+    let request = SpawnPaneRequest {
+        args: vec![
+            "-c".to_owned(),
+            "seq 100000; echo filled; exec sleep 600".to_owned(),
+        ],
+        ..interactive_shell_request(size)
+    };
+    let pane_id = client.spawn_pane(request, None).await?;
+    let attached = client.attach_pane(pane_id, size).await?;
+    let mut screen = BTreeMap::new();
+    apply_delta_to_screen(&mut screen, &attached.frame);
+    wait_for_screen_marker(
+        &mut client,
+        pane_id,
+        &mut screen,
+        "filled",
+        Duration::from_secs(60),
+    )
+    .await?;
+
+    let find =
+        |query: &str| client.find_in_pane(pane_id, query.to_owned(), true, FindStep::Nearest);
+    // Nothing matches the first, so it reads the whole history.
+    let (first, second) = tokio::join!(find("absent"), find("filled"));
+    assert_eq!(first?, Some(FindOutcome::Stopped));
+    assert!(matches!(second?, Some(FindOutcome::Found { total: 1, .. })));
+
+    let (open, closed) = tokio::join!(find("absent"), find(""));
+    assert_eq!(open?, Some(FindOutcome::Stopped));
+    assert_eq!(closed?, Some(FindOutcome::Stopped));
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
     Ok(())
 }
