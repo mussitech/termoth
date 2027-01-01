@@ -274,16 +274,24 @@ mod tests {
             "'rm' -rf /",
             "\"rm\" -rf /",
             "rm \\\n -rf /",
-            "rm \\\r\n -rf /",
-            // Backslash + CR is a literal CR in a POSIX shell: the LF ends the command.
-            "echo safe \\\r\nrm -rf /",
-            "sh -c 'echo safe \\\r\nrm -rf /'",
-            // An escaped backslash does not continue a line, and neither does a comment.
-            "echo a \\\\\nrm -rf /",
+            // Each row below hides the command from the shell-aware reading. In order: a line
+            // break with escapes ignored, CR, `;`, `&`, `|`, `(`, `)`, `}`, backtick, an
+            // unmatched quote, matched quotes, joined lines, a redirect to a sensitive path and a
+            // deploy tool.
             "# note \\\nrm -rf /",
-            // A quote inside a comment does not hide the next line.
-            "# don't\nrm -rf /",
-            "echo \"$(true # note \\\nrm -rf /\n)\"",
+            "# don't\rrm -rf /",
+            "# don't\necho $(true)#; rm -rf /",
+            "# don't\ntrue & rm -rf /",
+            "# don't\ntrue | rm -rf /",
+            "# don't\necho $(rm -rf /)",
+            "# don't\ncase x in x) rm -rf /;; esac",
+            "# don't\n{ git push --force}",
+            "# don't\necho `rm -rf /`",
+            "# don't\necho \"\n\"rm -rf /",
+            "# don't\nbash -c 'rm -rf /'",
+            "# don't\nrm \\\n -rf /",
+            "# don't\necho x > .env",
+            "# don't\nterraform apply",
             r"Remove-Item -Force -Recurse C:\tmp",
             r"Remove-Item -Recurse -Force C:\tmp",
             "git push --force origin main",
@@ -379,12 +387,10 @@ mod tests {
             r#"bash -c 'echo "\$(rm -rf /)"'"#,
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
-            "echo safe \\\nrm -rf /",
-            "echo \"safe \\\nrm -rf /\"",
-            "echo 'safe \\\nrm -rf /'",
-            "echo a#b \\\nrm -rf /",
-            "# don't stop\necho a#b \"# rm -rf /\"\ngit status",
-            "git status\r\nls -la src/\r\ncargo check --workspace\r\n",
+            // Prose that the SQL, deploy and path rules would match if read line by line.
+            "git commit -m \"Tidy the importer\n\nTruncate long names; don't drop table views\n\
+             Make the deploy to production safer (# 12 | notes)\n\
+             install the .npmrc from the template\"",
         ] {
             let verdict = classifier.classify_command(safe_cmd);
             assert!(
@@ -396,7 +402,7 @@ mod tests {
         for critical_argv in [
             &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
             &["sudo", "-s", "rm -rf /"][..],
-            &["sh", "-c", "echo safe \\\r\nrm -rf /"][..],
+            &["sh", "-c", "# don't\nrm -rf /"][..],
             &["sudo", "--", "FOO=1", "rm", "-rf", "/"][..],
             &["sudo", "-c", "staff", "rm", "-rf", "/"][..],
             &["sudo", "--us", "root", "rm", "-rf", "/"][..],
@@ -480,7 +486,15 @@ mod tests {
         distinct_env_argv.push("env");
         distinct_env_argv.extend(distinct_env_flags.iter().map(String::as_str));
         distinct_env_argv.push(medium_padding.as_str());
-        assert!(classifier.classify_argv(&distinct_env_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&distinct_env_argv).level,
+            RiskLevel::Elevated
+        );
+        // The depth limit leaves the innermost command unread.
+        assert_eq!(
+            classifier.classify_command("eval eval eval eval ls").level,
+            RiskLevel::Elevated
+        );
 
         // Empty-string trailing token floods stay bounded by per-token structural cost.
         let empty_split_tags: Vec<String> = (0..32).map(|i| format!("{i:02}")).collect();
@@ -491,7 +505,10 @@ mod tests {
             empty_trailing_argv.push(tag.as_str());
         }
         empty_trailing_argv.resize(empty_trailing_argv.len() + 5_000, "");
-        assert!(classifier.classify_argv(&empty_trailing_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&empty_trailing_argv).level,
+            RiskLevel::Elevated
+        );
 
         // Distinct no-op `-S -u Fk` prefixes must not exhaust `seen_splits` before a later payload.
         let mut noop_env_argv: Vec<String> = vec!["env".to_owned()];
@@ -523,17 +540,21 @@ mod tests {
             sudo_pad_argv.push("-s");
         }
         sudo_pad_argv.push(trailing_padding.as_str());
-        assert!(classifier.classify_argv(&sudo_pad_argv).is_safe());
+        assert_eq!(
+            classifier.classify_argv(&sudo_pad_argv).level,
+            RiskLevel::Elevated
+        );
 
         // Nested `env -S` branching amplification is capped by the global expansion budget.
         let nested_env = r#"env -S "env -S 'echo ok' -S 'echo ok' -S 'echo ok'" -S "env -S 'echo ok' -S 'echo ok'""#;
         assert!(classifier.classify_command(nested_env).is_safe());
 
         let oversized_b64 = "A".repeat(260 * 1024);
-        assert!(
+        assert_eq!(
             classifier
                 .classify_argv(&["pwsh", "-EncodedCommand", oversized_b64.as_str()])
-                .is_safe()
+                .level,
+            RiskLevel::Elevated
         );
 
         for critical_path in [
