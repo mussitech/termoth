@@ -3,9 +3,10 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Div, Font, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, TextRun, Window, WindowTextSystem, canvas, div, point, px,
+    Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, Font, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseExitEvent, MouseMoveEvent, ParentElement,
+    Pixels, ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled,
+    TextRun, Window, WindowTextSystem, canvas, div, ease_out_quint, point, px,
 };
 use termoth_protocol::{
     MAX_MTHOP_PEERS, MthopBusState, MthopPeerStatus, MthopResumeRefusal, MthopResumeRequest,
@@ -46,6 +47,8 @@ pub const AGENT_VIEW_WIDE_BREAKPOINT_PX: f32 = 880.0;
 
 /// The border of a peer row, as `border_1` draws it.
 const ROW_BORDER_PX: f32 = 1.0;
+/// Where a peer name starts, from the row's edge: border, padding, status dot and gap.
+const PEER_TEXT_INSET_PX: f32 = ROW_BORDER_PX + 8.0 + 7.0 + 6.0;
 const COMPACT_HEADER_WIDTH_PX: f32 = 680.0;
 const NARROW_LAYOUT_WIDTH_PX: f32 = 520.0;
 const ULTRA_COMPACT_COMPOSER_WIDTH_PX: f32 = 500.0;
@@ -474,21 +477,40 @@ pub fn forgettable_shown_keys(groups: &PeerGroups<'_>, offline_shown: bool) -> V
 
 /// Where the peer list is on screen, as last drawn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PeerListArea(Rc<Cell<Bounds<Pixels>>>);
+pub struct PeerListArea {
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The pointer left the window and has not moved in it since: the window keeps its last
+    /// position.
+    pointer_left: Rc<Cell<bool>>,
+}
 
 impl PeerListArea {
     /// Whether the pointer is over the list.
     #[must_use]
     pub fn holds_pointer(&self, window: &Window) -> bool {
-        window.is_window_hovered() && self.0.get().contains(&window.mouse_position())
+        !self.pointer_left.get()
+            && window.is_window_hovered()
+            && self.bounds.get().contains(&window.mouse_position())
     }
 
-    /// Notes where its parent lands.
+    /// Notes where its parent lands, and whether the pointer is in the window.
     fn probe(&self) -> AnyElement {
-        let area = self.0.clone();
+        let area = self.bounds.clone();
+        let (exited, moved) = (self.pointer_left.clone(), self.pointer_left.clone());
         canvas(
             move |bounds, window, _| area.set(bounds.intersect(&window.content_mask().bounds)),
-            |_, (), _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        exited.set(true);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        moved.set(false);
+                    }
+                });
+            },
         )
         .absolute()
         .top(px(0.0))
@@ -695,6 +717,8 @@ pub struct AgentViewModel {
     pub forgetting: Option<ForgetPlan>,
     /// How the last request to forget ended.
     pub peer_report: Option<ForgetReport>,
+    /// A successful report is fading out.
+    pub peer_report_fading: bool,
     /// Where the list was last drawn.
     pub peer_list_area: PeerListArea,
     /// A dialog is over the view, so no tooltip shows.
@@ -1509,7 +1533,14 @@ fn render_roster_sections(
                                 said = said.tooltip(text_tooltip(theme, vec![notice]));
                             }
                             said
-                        })),
+                        }))
+                        .children(
+                            model
+                                .peer_notice
+                                .is_none()
+                                .then(|| render_peer_confirmation(theme, model))
+                                .flatten(),
+                        ),
                 )
                 .child(
                     div()
@@ -1522,8 +1553,12 @@ fn render_roster_sections(
                 ),
         );
 
-    if model.forgetting.is_some() || model.peer_report.is_some() {
-        peers_section = peers_section.child(render_peer_report(theme, model, actions));
+    if let Some(report) = model
+        .peer_report
+        .as_ref()
+        .filter(|report| !report.leaves_by_itself())
+    {
+        peers_section = peers_section.child(render_peer_report(theme, model, report, actions));
     }
     peers_section = peers_section.relative().child(model.peer_list_area.probe());
 
@@ -2176,86 +2211,127 @@ fn forget_button(
         })
 }
 
-/// One line in the place of a row: what is being forgotten, or how it ended. A success is cut to
-/// its line; anything else takes two at most, whole in the tooltip.
-fn render_peer_report(
-    theme: &TermothTheme,
-    model: &AgentViewModel,
-    actions: &AgentViewActions,
-) -> Stateful<Div> {
-    let (label_font, _, _) = ui_label_font(theme);
-    let (line, tooltip, success, done) = if let Some(plan) = &model.forgetting {
+/// A forget that needs nothing from the person, said inside the section header so that no row
+/// moves: while it runs, and once all of it was done.
+fn render_peer_confirmation(theme: &TermothTheme, model: &AgentViewModel) -> Option<AnyElement> {
+    let (said, tooltip, done) = if let Some(plan) = &model.forgetting {
         let (sentence, name) = plan.progress();
-        let line = match name {
+        let said = match name {
             Some(name) => format!("Forgetting {name}…"),
             None => sentence.clone(),
         };
         let tooltip = std::iter::once(sentence)
             .chain(name.map(str::to_owned))
             .collect();
-        (line, tooltip, true, false)
+        (said, tooltip, false)
     } else {
-        let report = model.peer_report.clone().unwrap_or_default();
+        let report = model
+            .peer_report
+            .as_ref()
+            .filter(|report| report.leaves_by_itself())?;
         let ForgetSummary { line, tooltip } = report.summary();
-        (line, tooltip, report.leaves_by_itself(), true)
+        (line, tooltip, true)
     };
     let tooltip: Vec<SharedString> = tooltip.into_iter().map(SharedString::from).collect();
-    let hover_fg = theme.colors.papel;
-    let dismiss = done.then(|| {
-        let dismiss = Rc::clone(&actions.on_dismiss_peer_report);
-        div()
-            .id("agent-view-peer-report-dismiss")
-            .flex_shrink_0()
-            .w(px(16.0))
-            .h(px(16.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(theme.colors.apagado)
-            .cursor_pointer()
-            .hover(move |s| s.text_color(hover_fg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                dismiss(window, cx);
-            })
-            .child("×")
-    });
-    let said = div()
+    let (cap_font, _, _) = caption_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
+    let mut confirmation = div()
+        .id("agent-view-peer-confirmation")
         .flex_1()
         .min_w(px(0.0))
-        .child(SharedString::from(line));
-    let said = if success {
-        said.truncate()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .font(cap_font)
+        .text_size(px(10.5))
+        .line_height(px(14.0))
+        .text_color(theme.colors.apagado)
+        // The mono face has the glyph.
+        .children(done.then(|| div().flex_shrink_0().font(metric_font).child("✓")))
+        .child(div().min_w(px(0.0)).truncate().child(said));
+    if !model.dialog_open {
+        confirmation = confirmation.tooltip(text_tooltip(theme, tooltip));
+    }
+    if !done || theme.source.reduced_motion {
+        return Some(confirmation.into_any_element());
+    }
+    let fading = model.peer_report_fading;
+    let id = if fading {
+        "agent-view-peer-confirmation-out"
     } else {
-        said.line_clamp(2).text_ellipsis()
+        "agent-view-peer-confirmation-in"
     };
+    Some(
+        confirmation
+            .with_animation(
+                id,
+                Animation::new(theme.motion.surface).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(if fading { 1.0 - t } else { t }),
+            )
+            .into_any_element(),
+    )
+}
+
+/// A forget that did not all go through, under the header until dismissed: inline error text,
+/// never a box that reads as a field. Three lines at most, whole in the tooltip.
+fn render_peer_report(
+    theme: &TermothTheme,
+    model: &AgentViewModel,
+    report: &ForgetReport,
+    actions: &AgentViewActions,
+) -> Stateful<Div> {
+    let (label_font, _, _) = ui_label_font(theme);
+    let ForgetSummary { line, tooltip } = report.summary();
+    let tooltip: Vec<SharedString> = tooltip.into_iter().map(SharedString::from).collect();
+    let hover_fg = theme.colors.papel;
+    let dismiss = Rc::clone(&actions.on_dismiss_peer_report);
+    let dismiss = div()
+        .id("agent-view-peer-report-dismiss")
+        .flex_shrink_0()
+        .w(px(20.0))
+        .h(px(20.0))
+        // Centred on the first line.
+        .mt(px(-2.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme.colors.apagado)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover_fg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            dismiss(window, cx);
+        })
+        .child("×");
     let mut notice = div()
         .id("agent-view-peer-report")
         .w_full()
         .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(5.0))
+        .pl(px(PEER_TEXT_INSET_PX))
+        // The rows' right column.
+        .pr(px(ROW_BORDER_PX + 8.0))
+        .py(px(2.0))
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap(px(6.0))
-        .rounded(px(6.0))
-        .bg(theme.colors.noite)
-        .border_1()
-        .border_color(chrome_hairline(theme))
         .font(label_font)
         .text_size(px(12.0))
         .line_height(px(16.0))
-        .text_color(if success {
-            theme.colors.apagado
-        } else {
-            theme.colors.texto
-        })
-        .child(said)
-        .children(dismiss);
+        .text_color(theme.colors.erro)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .line_clamp(3)
+                .text_ellipsis()
+                .child(SharedString::from(line)),
+        )
+        .child(dismiss);
     // Holds the names and reasons the line has no room for.
     if !model.dialog_open {
         notice = notice.tooltip(text_tooltip(theme, tooltip));
@@ -3747,6 +3823,7 @@ mod tests {
             forget_age: ForgetAge::default(),
             forgetting: None,
             peer_report: Some(ForgetReport::unknown(format!("report-{canary}"))),
+            peer_report_fading: false,
             cursor_view: PeerCursorView::default(),
             peer_list_area: PeerListArea::default(),
             dialog_open: false,

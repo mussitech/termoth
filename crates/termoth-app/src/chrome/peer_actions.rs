@@ -411,7 +411,7 @@ impl fmt::Debug for KeptSessions {
     }
 }
 
-/// A report as its notice says it: one line, and what the tooltip adds.
+/// A report as its notice says it: one line, and what its tooltip says.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForgetSummary {
     pub line: String,
@@ -482,11 +482,13 @@ impl ForgetReport {
         }
         let mut tooltip = Vec::new();
         if self.kept.is_empty() {
-            list_names(&mut tooltip, &self.forgotten);
-            return ForgetSummary {
-                line: format!("Forgotten {}", one_or_count(&self.forgotten)),
-                tooltip,
-            };
+            let line = format!("Forgotten {}", one_or_count(&self.forgotten));
+            tooltip.push(line.clone());
+            // A lone name is already in the line.
+            if self.forgotten.len() > 1 {
+                list_names(&mut tooltip, &self.forgotten);
+            }
+            return ForgetSummary { line, tooltip };
         }
         let not = if self.kept.iter().all(|kept| kept.refused) {
             "not forgotten"
@@ -513,13 +515,18 @@ impl ForgetReport {
                 left.len()
             )
         };
-        tooltip.push(line.clone());
+        // Not the line: each name and reason is said once.
         if !self.forgotten.is_empty() {
             tooltip.push("Forgotten:".to_owned());
             list_names(&mut tooltip, &self.forgotten);
         }
         for kept in &self.kept {
-            tooltip.push(format!("{}:", kept.why));
+            let not = if kept.refused {
+                "Not forgotten"
+            } else {
+                "Not confirmed as forgotten"
+            };
+            tooltip.push(format!("{not}, {}:", kept.why));
             list_names(&mut tooltip, &kept.names);
         }
         ForgetSummary { line, tooltip }
@@ -555,6 +562,8 @@ pub struct PeerForget {
     pub report: Option<ForgetReport>,
     /// Takes a successful report down. Dropping it cancels.
     pub leaving: Option<Task<()>>,
+    /// The successful report is fading out.
+    pub fading: bool,
 }
 
 /// What the keyboard is on in a confirmation.

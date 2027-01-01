@@ -448,16 +448,20 @@ struct FooterNotices {
     resume: Option<String>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
-    /// Latest daemon error; one slot, so repeats never pile up.
+    /// A restart that failed.
+    restart: Option<DaemonNotice>,
+    /// Latest other daemon error; one slot, so repeats never pile up.
     daemon: Option<DaemonNotice>,
     /// An action was refused for lack of a daemon; not true once one answers.
     offline: bool,
 }
 
 impl FooterNotices {
-    /// A failed restart is not replaced by a later, smaller error.
+    /// A failed restart and a later error are both said.
     fn daemon_failed(&mut self, notice: DaemonNotice) {
-        if notice.important || !self.daemon.as_ref().is_some_and(|n| n.important) {
+        if notice.important {
+            self.restart = Some(notice);
+        } else {
             self.daemon = Some(notice);
         }
     }
@@ -469,13 +473,14 @@ impl FooterNotices {
 
     /// Only the failure of the restart being retried goes.
     fn retry_restart(&mut self) {
-        self.daemon.take_if(|notice| notice.important);
+        self.restart = None;
     }
 
     fn text(&self) -> Option<String> {
         let said = [
             self.resume.as_deref(),
             self.resume_slow.then_some(STILL_RESUMING),
+            self.restart.as_ref().map(|notice| notice.text.as_str()),
             self.daemon.as_ref().map(|notice| notice.text.as_str()),
             self.offline.then_some(NOT_CONNECTED_NOTICE),
         ];
@@ -3220,27 +3225,39 @@ impl WorkspaceView {
         }
     }
 
-    /// Takes a success notice down after a while, waiting for the pointer to leave the list so
-    /// that no row moves under it. Dropping the task cancels.
+    /// Fades a success notice out after a while, unless the pointer is over the list. Dropping
+    /// the task cancels.
     fn dismiss_peer_report_later(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             let mut wait = PEER_FORGOTTEN_LINGER;
-            loop {
+            let fade = loop {
                 cx.background_executor().timer(wait).await;
-                let held = this.update_in(cx, |view, window, cx| {
+                let fade = this.update_in(cx, |view, window, cx| {
                     let held = matches!(view.control_plane.surface_mode, SurfaceMode::AgentView)
                         && view.peer_list_area.holds_pointer(window);
-                    if !held {
-                        view.peer_forget.report = None;
+                    (!held).then(|| {
+                        view.peer_forget.fading = true;
                         cx.notify();
-                    }
-                    held
+                        let theme = cx.global::<TermothTheme>();
+                        if theme.source.reduced_motion {
+                            Duration::ZERO
+                        } else {
+                            theme.motion.surface
+                        }
+                    })
                 });
-                if !matches!(held, Ok(true)) {
-                    break;
+                match fade {
+                    Ok(Some(fade)) => break fade,
+                    Ok(None) => wait = PEER_FORGOTTEN_HELD_RECHECK,
+                    Err(_) => return,
                 }
-                wait = PEER_FORGOTTEN_HELD_RECHECK;
-            }
+            };
+            cx.background_executor().timer(fade).await;
+            let _ = this.update(cx, |view, cx| {
+                view.peer_forget.report = None;
+                view.peer_forget.fading = false;
+                cx.notify();
+            });
         })
     }
 
@@ -3456,6 +3473,7 @@ impl WorkspaceView {
             return;
         }
         self.peer_forget.leaving = None;
+        self.peer_forget.fading = false;
         if self.daemon.forget_mthop_sessions(plan.requests()) {
             self.peer_forget.report = None;
             self.peer_forget.running = Some(plan);
@@ -5768,8 +5786,10 @@ impl WorkspaceView {
         }
         self.focus_active_canvas(window, cx);
         let mut keystroke = keystroke.clone();
-        // A command shortcut never types, whatever character the platform gave its key.
-        if keystroke.modifiers.platform {
+        // A shortcut never types, whatever character the platform gave its key. Windows reports
+        // AltGr, which does type, as Control.
+        let mods = keystroke.modifiers;
+        if mods.platform || (mods.control && !cfg!(target_os = "windows")) {
             keystroke.key_char = None;
         }
         window.defer(cx, move |window, cx| {
@@ -7108,6 +7128,7 @@ impl WorkspaceView {
             forget_age: self.forget_age.age,
             forgetting: self.peer_forget.running.clone(),
             peer_report: self.peer_forget.report.clone(),
+            peer_report_fading: self.peer_forget.fading,
             peer_list_area: self.peer_list_area.clone(),
             dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
             cursor_view: self.agent_peer_cursor_view.clone(),
