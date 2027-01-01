@@ -459,6 +459,7 @@ fn render_pane_header_bar(
                     cursor_state,
                     14.0,
                     is_focused,
+                    theme.colors.linha,
                 ))
                 .child(title_el),
         )
