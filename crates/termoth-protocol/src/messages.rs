@@ -85,8 +85,13 @@ pub enum ScrollTo {
 pub const MOUSE_MIN_MINOR: u16 = 15;
 
 /// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::SpawnPaneTagged`] and [`ClientMessage::ListPaneTags`]. Same rule as
+/// [`DAEMON_INFO_MIN_MINOR`].
+pub const PANE_TAGS_MIN_MINOR: u16 = 16;
+
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
 /// [`ClientMessage::ReadAgentReports`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
-pub const AGENT_REPORTS_MIN_MINOR: u16 = 16;
+pub const AGENT_REPORTS_MIN_MINOR: u16 = 17;
 
 /// What the program in a terminal last said about its own turn, over OSC 7501. The moments are
 /// the daemon's wall clock in Unix milliseconds, which counts the time the machine sleeps.
@@ -1200,6 +1205,20 @@ pub enum ClientMessage {
         pane_id: PaneId,
         input: MouseInput,
     },
+    /// [`ClientMessage::SpawnPane`] with a number the client picked, so that it can recognise the
+    /// pane later even when it never read the reply. The daemon neither reads nor logs it and
+    /// keeps it only as long as the pane. Send only when the daemon's `Pong` reports at least
+    /// [`PANE_TAGS_MIN_MINOR`].
+    ///
+    /// A tag has one live pane at most: while it lives or is starting, another request with the
+    /// tag is answered with it, and what that request asks for is not applied.
+    SpawnPaneTagged {
+        request: SpawnPaneRequest,
+        tag: u64,
+    },
+    /// Which live panes were opened by [`ClientMessage::SpawnPaneTagged`], answered with
+    /// [`DaemonMessage::PaneTags`]. Same version rule.
+    ListPaneTags,
     /// What each pane's program says it is doing, answered with [`DaemonMessage::AgentReports`].
     /// Send only when the daemon's `Pong` reports at least [`AGENT_REPORTS_MIN_MINOR`].
     ReadAgentReports,
@@ -1296,6 +1315,11 @@ impl fmt::Debug for ClientMessage {
                 .debug_struct("ForgetMthopSessions")
                 .field("sessions_len", &sessions.len())
                 .finish(),
+            Self::SpawnPaneTagged { request, .. } => f
+                .debug_struct("SpawnPaneTagged")
+                .field("request", request)
+                .finish_non_exhaustive(),
+            Self::ListPaneTags => f.write_str("ListPaneTags"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -1364,6 +1388,8 @@ impl ClientMessage {
             | Self::GetExactCommand { .. } => Lane::EventsHooks,
             Self::SpawnPane(_)
             | Self::SpawnPaneWithTitle { .. }
+            | Self::SpawnPaneTagged { .. }
+            | Self::ListPaneTags
             | Self::AttachPane { .. }
             | Self::DetachPane { .. }
             | Self::ResizePane { .. }
@@ -1529,6 +1555,10 @@ pub enum DaemonMessage {
     MthopQuestionsDismissed {
         reply: MthopDismissReply,
     },
+    /// Reply to [`ClientMessage::ListPaneTags`].
+    PaneTags {
+        tags: Vec<(PaneId, u64)>,
+    },
     /// Reply to [`ClientMessage::ReadAgentReports`]: only the panes whose program has said.
     AgentReports {
         reports: Vec<AgentReport>,
@@ -1685,6 +1715,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopDismissSupport")
                 .field("support", support)
                 .finish(),
+            Self::PaneTags { tags } => f
+                .debug_struct("PaneTags")
+                .field("tags_len", &tags.len())
+                .finish(),
             Self::MthopQuestionsDismissed { reply } => f
                 .debug_struct("MthopQuestionsDismissed")
                 .field("reply", reply)
@@ -1740,6 +1774,7 @@ impl DaemonMessage {
             | Self::MthopQuota { .. }
             | Self::MthopDismissSupport { .. }
             | Self::MthopQuestionsDismissed { .. }
+            | Self::PaneTags { .. }
             | Self::AgentReports { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
