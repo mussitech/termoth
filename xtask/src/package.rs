@@ -66,8 +66,6 @@ struct Package {
     triple: &'static str,
     build_dir: PathBuf,
     toolchain: Toolchain,
-    /// Commit and tree state of the packaged checkout.
-    source: String,
     /// `None` while no `libghostty-vt` archive is pinned (Linux): it is built from source.
     vt: Option<(CachedArchive, TargetSpec, String)>,
     conpty: Option<CachedArchive>,
@@ -90,8 +88,6 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     let version = workspace_version(&root)?;
     check_metadata_versions(&root, &version)?;
 
-    let source = source_state(&root);
-    print!("Source:\n{source}");
     let toolchain = Toolchain::resolve(&root)?;
 
     let triple = default_host_target()?;
@@ -113,7 +109,6 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
         triple,
         build_dir,
         toolchain,
-        source,
         vt,
         conpty,
     };
@@ -131,11 +126,14 @@ pub(super) fn cmd_package(args: &[String]) -> Result<(), Box<dyn Error>> {
     // our feet. The output is checked before anything in the build directory is deleted.
     let _build_lock = lock_build_dir(&package.build_dir)?;
     let output = Output::open(&out_dir, &package.build_dir, &name, &archive_name)?;
+    // Read only now: waiting for a lock can take long enough for the checkout to move.
+    let source = source_state(&package.root);
+    print!("Source:\n{source}");
     clean_build_dir(&package)?;
     build_binaries(&package)?;
 
-    let archive =
-        output.publish(|work, archive| stage_and_archive(&package, &name, work, archive))?;
+    let archive = output
+        .publish(|work, archive| stage_and_archive(&package, &source, &name, work, archive))?;
     println!("Packaged -> {}", archive.display());
     println!(
         "Checksums -> {}",
@@ -160,10 +158,17 @@ fn source_state(root: &Path) -> String {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
+    // A copy without its own repository would otherwise report the one around it.
+    let own_repository = git(&["rev-parse", "--show-toplevel"]).is_some_and(
+        |top| matches!((fs::canonicalize(top), fs::canonicalize(root)), (Ok(a), Ok(b)) if a == b),
+    );
+    let git = |args: &[&str]| own_repository.then(|| git(args)).flatten();
     let commit = git(&["rev-parse", "HEAD"]);
-    let state = git(&["status", "--porcelain"]).map(|changes| match changes.is_empty() {
-        true => "clean",
-        false => "dirty",
+    let state = git(&["status", "--porcelain", "--untracked-files=normal"]).map(|changes| {
+        match changes.is_empty() {
+            true => "clean",
+            false => "dirty",
+        }
     });
     format!(
         "commit {}\ntree {}\n",
@@ -338,6 +343,7 @@ fn clean_build_dir(package: &Package) -> Result<(), Box<dyn Error>> {
 
 fn stage_and_archive(
     package: &Package,
+    source: &str,
     name: &str,
     work: &Path,
     archive: &Path,
@@ -385,15 +391,18 @@ fn stage_and_archive(
     for parts in LICENSE_FILES {
         stage_repo_file(&package.root, parts, &top, parts, 0o644)?;
     }
-    let source = top.join(SOURCE_FILE);
-    fs::write(&source, &package.source)?;
-    set_unix_mode(&source, 0o644)?;
+    let source_file = top.join(SOURCE_FILE);
+    fs::write(&source_file, source)?;
+    set_unix_mode(&source_file, 0o644)?;
 
     let prefixes: Vec<String> = path_remaps(package)?
         .into_iter()
         .map(|(from, _)| from)
         .collect();
     scan_for_prefixes(&tree, &prefixes)?;
+    if source_state(&package.root) != source {
+        return Err("the checkout changed while it was being packaged; run package again".into());
+    }
     write_archive(work, &tree, archive)
 }
 
@@ -845,7 +854,17 @@ impl Output {
                 let target = self.dir.join(name);
                 let archive_name = archive_file_name(name);
                 if fs::symlink_metadata(&target).is_ok() {
-                    remove_package_dir(&path, &archive_name);
+                    if ensure_replaceable(&target, &archive_name).is_ok()
+                        && is_intact(&target, &archive_name)
+                    {
+                        remove_package_dir(&path, &archive_name);
+                    } else {
+                        println!(
+                            "Keeping {}: {} is not an intact package",
+                            path.display(),
+                            target.display()
+                        );
+                    }
                 } else if is_intact(&path, &archive_name) {
                     fs::rename(&path, &target)?;
                 } else {
@@ -936,7 +955,8 @@ mod tests {
     }
 
     fn open(out: &Path) -> Result<Output, Box<dyn Error>> {
-        Output::open(out, &out.join("no-build-dir"), "pkg", "pkg.tar.gz")
+        let archive_name = archive_file_name("pkg");
+        Output::open(out, &out.join("no-build-dir"), "pkg", &archive_name)
     }
 
     #[test]

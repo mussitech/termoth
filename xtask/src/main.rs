@@ -1586,7 +1586,9 @@ fn system_tar_exe() -> PathBuf {
 
 fn tar_command(tar: &Path) -> Command {
     let mut command = Command::new(tar);
-    command.env_remove("TAR_OPTIONS");
+    for name in ["TAR_OPTIONS", "TAR_READER_OPTIONS", "TAR_WRITER_OPTIONS"] {
+        command.env_remove(name);
+    }
     command
 }
 

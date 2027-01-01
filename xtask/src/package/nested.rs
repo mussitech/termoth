@@ -91,6 +91,7 @@ const UNIX_LINKER: &str = "cc";
 /// which picks a toolchain from the folder each crate is compiled in.
 #[derive(Debug)]
 pub(super) struct Toolchain {
+    sysroot: PathBuf,
     cargo: PathBuf,
     rustc: PathBuf,
 }
@@ -119,6 +120,7 @@ impl Toolchain {
         let bin = Path::new(&sysroot).join("bin");
         let tool = |name: &str| bin.join(format!("{name}{}", env::consts::EXE_SUFFIX));
         let toolchain = Self {
+            sysroot: PathBuf::from(&sysroot),
             cargo: tool("cargo"),
             rustc: tool("rustc"),
         };
@@ -271,7 +273,17 @@ pub(super) fn path_remaps(
     }
     for home in homes {
         dirs.push((home.join(".cargo"), REMAP_CARGO));
+        dirs.push((home.join(".rustup"), REMAP_RUSTUP));
         dirs.push((home, REMAP_HOME));
+    }
+
+    // A system-wide toolchain is no private path, and every binary mentions these prefixes.
+    let sysroot = &package.toolchain.sysroot;
+    if !["/usr", "/usr/local"]
+        .map(Path::new)
+        .contains(&sysroot.as_path())
+    {
+        dirs.push((sysroot.clone(), REMAP_RUSTUP));
     }
 
     let mut remaps = Vec::new();
@@ -342,14 +354,45 @@ pub(super) fn check_dependencies(package: &Package) -> Result<(), Box<dyn Error>
         .args(["fetch", "--locked", "--offline", "--target", package.triple])
         .status()?;
     if !status.success() {
-        return Err(
-            "dependencies are not all available offline: run `cargo fetch --locked` first".into(),
-        );
+        return Err(format!(
+            "the offline dependency check failed with {status}; see cargo's error above \
+             (a missing download needs `cargo fetch --locked`, a stale Cargo.lock an update)"
+        )
+        .into());
     }
     Ok(())
 }
 
+/// Names the Zig that `termoth-vt-sys` will run, looked up the way its build script does.
+fn report_zig() {
+    let name = non_empty_env("TERMOTH_VT_ZIG")
+        .or_else(|| non_empty_env("ZIG"))
+        .unwrap_or_else(|| "zig".to_owned());
+    let path = env::var_os("PATH")
+        .filter(|_| !name.contains('/'))
+        .and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|dir| dir.join(&name))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(&name));
+    let version = Command::new(&path)
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    println!(
+        "Zig: {} at {}",
+        version.as_deref().unwrap_or("unknown version"),
+        path.display()
+    );
+}
+
 pub(super) fn build_binaries(package: &Package) -> Result<(), Box<dyn Error>> {
+    if package.vt.is_none() {
+        report_zig();
+    }
     let remaps = path_remaps(package)?;
     let mut rustflags: Vec<String> = remaps
         .iter()
