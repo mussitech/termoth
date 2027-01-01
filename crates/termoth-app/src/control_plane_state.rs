@@ -46,6 +46,7 @@ pub enum SettingsSection {
     General,
     Hooks,
     Shortcuts,
+    About,
 }
 
 /// Control-plane attention elevation derived from unresolved asks targeting a pane.

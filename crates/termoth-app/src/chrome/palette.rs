@@ -48,10 +48,11 @@ pub enum PaletteCommand {
     FindInTerminal,
     RestartShell,
     RestartDaemon,
+    About,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 26] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 27] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -78,6 +79,7 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 26] = [
     PaletteCommand::FindInTerminal,
     PaletteCommand::RestartShell,
     PaletteCommand::RestartDaemon,
+    PaletteCommand::About,
 ];
 
 impl PaletteCommand {
@@ -111,6 +113,7 @@ impl PaletteCommand {
             Self::FindInTerminal => "Find in Terminal",
             Self::RestartShell => "Restart Shell",
             Self::RestartDaemon => "Restart Daemon…",
+            Self::About => "About Termoth",
         }
     }
 
@@ -134,7 +137,10 @@ impl PaletteCommand {
             | Self::FocusRight
             | Self::FocusUp
             | Self::FocusDown => "Panes",
-            Self::ToggleSidebar | Self::ToggleSystemMonitor | Self::SettingsAndTools => "View",
+            Self::ToggleSidebar
+            | Self::ToggleSystemMonitor
+            | Self::SettingsAndTools
+            | Self::About => "View",
             Self::PendingAsksHub
             | Self::HookInspector
             | Self::ToggleAgentView
@@ -173,7 +179,8 @@ impl PaletteCommand {
             | Self::TogglePinTab
             | Self::CycleWorkspaceColor
             | Self::RefreshControlPlane
-            | Self::RestartDaemon => None,
+            | Self::RestartDaemon
+            | Self::About => None,
         }
     }
 }

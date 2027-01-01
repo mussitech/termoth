@@ -217,3 +217,20 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Stability:** rows are virtualised; the selection follows its event; new or pruned rows move the list only when it is at the top with nothing selected or open, and otherwise the first visible row stays.
 - **States:** loading, loading the rest, load failed, empty, no match, disconnected, older daemon, cut history.
 
+---
+
+## 15. Settings & About
+
+- **Surface:** opaque sheet at most `600px` wide with one height for every tab (the window height less `88px`, at most `520px`), so nothing moves on a tab switch. Each tab scrolls inside, from the top, and a line under it says `More below` or `More above`.
+- **Tabs:** `General`, `Hooks`, `Shortcuts`, `About`.
+- **Rows:** `General`, `Shortcuts` and `About` group rows on a `carvao` card under a caption; `Hooks` keeps its own layout. A row is a title, an optional note under it, and one value or control on the right.
+- **Reduced Motion:** saved with the layout once the person chooses.
+- **General:** `SETTINGS` (what can be changed), then `STATUS` (read only: daemon connection, shell integration, agent environment, typography), then `QUICK ACTIONS`.
+- **About:** icon, name and one line on what Termoth is; `THIS BUILD` (version with the short commit, the daemon's version, `Copy details`); `CREDITS`; `LINKS`.
+- **Build:** the commit is set when the app is compiled. A build outside a git checkout shows the version alone. A commit does not say whether the tree had uncommitted changes.
+- **Daemon version:** only version numbers are compared. A difference is said in words, in the accent color.
+- **Copy details:** version, commit, daemon version, operating system and architecture, nothing else.
+- **Credits:** read from `THIRD_PARTY_NOTICES.md` at compile time; there is no second list. An entry's `Also includes` line is shown under its name.
+- **Links:** only pages of the public repository, opened in the browser. There is no update check.
+- **Opening:** `About Termoth` in the macOS application menu and in the command palette; both open this tab.
+

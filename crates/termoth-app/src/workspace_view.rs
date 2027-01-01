@@ -34,6 +34,7 @@ use termoth_ui::{
     smart_session_title,
 };
 
+use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -114,12 +115,13 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED, ResumedPane,
-    SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
+    DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
+    RESTART_DAEMON_FAILED, ResumedPane, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
+    TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
-    layout_for_connection, load_ui_state_or_default,
+    LatestLayout, PersistedUiState, SavedMotion, StatePersistError, UiStateSaver,
+    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
 
 const DEFAULT_COLS: u16 = 80;
@@ -435,6 +437,14 @@ struct DaemonNotice {
     important: bool,
 }
 
+/// Puts the person's Reduced Motion choice on the theme; without one the theme stays as it is.
+fn apply_reduced_motion(choice: Option<bool>, cx: &mut App) {
+    if let Some(on) = choice {
+        let theme = cx.global::<TermothTheme>().clone();
+        cx.set_global(theme.with_reduced_motion(on));
+    }
+}
+
 /// Wall clock in milliseconds, comparable with the daemon's event times.
 fn unix_now_ms() -> u64 {
     SystemTime::now()
@@ -525,6 +535,10 @@ pub struct WorkspaceView {
     persisted_hydrated: bool,
     panels: PanelResize,
     forget_age: SavedForgetAge,
+    reduced_motion: SavedMotion,
+    settings_scroll: ScrollHandle,
+    /// Deny reason set aside by About, as `(ask id, draft)`, for the next time the hub opens.
+    parked_deny_reason: Option<(String, String)>,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -679,6 +693,8 @@ impl WorkspaceView {
                 (PersistedUiState::default(), None)
             }
         };
+
+        apply_reduced_motion(persisted_ui.reduced_motion, cx);
 
         let (git, git_pump) = match GitBridge::start() {
             Ok((git, git_rx)) => {
@@ -838,6 +854,9 @@ impl WorkspaceView {
             ui_state_saver,
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
+            reduced_motion: SavedMotion::new(persisted_ui.reduced_motion),
+            settings_scroll: ScrollHandle::new(),
+            parked_deny_reason: None,
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -890,6 +909,7 @@ impl WorkspaceView {
         snapshot.set_daemon_stamp(self.layout_daemon);
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
+        snapshot.reduced_motion = self.reduced_motion.choice;
         Some(snapshot)
     }
 
@@ -2437,6 +2457,13 @@ impl WorkspaceView {
         self.control_plane.open_asks_hub();
         self.asks_hub_generation = self.asks_hub_generation.wrapping_add(1);
         self.cancel_asks_hub_deny_reason_editing();
+        if let Some((ask_id, draft)) = self.parked_deny_reason.take()
+            && self.ask_is_actionable(&ask_id)
+            && self.control_plane.select_ask(&ask_id)
+        {
+            self.control_plane.asks_hub.set_deny_reason_draft(&draft);
+            self.asks_hub_deny_reason_editing = Some(ask_id);
+        }
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
         self.sync_control_plane_active();
@@ -2472,6 +2499,7 @@ impl WorkspaceView {
         self.close_transient_overlays(cx);
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.open_settings(section);
+        self.settings_scroll = ScrollHandle::new();
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
         self.sync_control_plane_active();
@@ -2480,6 +2508,18 @@ impl WorkspaceView {
                 .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
         }
         self.sync_focus(window, cx);
+    }
+
+    /// Opens Settings on About, for the application menu.
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings closes what is open: a rename is committed, a deny reason is set aside.
+        self.dismiss_inline_rename_if_active(window, cx);
+        if let Some(ask_id) = self.sync_asks_hub_deny_reason_editing() {
+            let draft = self.control_plane.asks_hub.deny_reason_draft.clone();
+            self.parked_deny_reason = Some((ask_id, draft));
+        }
+        self.open_settings(SettingsSection::About, window, cx);
+        cx.notify();
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2502,6 +2542,7 @@ impl WorkspaceView {
     fn select_settings_section(&mut self, section: SettingsSection) {
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
+        self.settings_scroll = ScrollHandle::new();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2876,15 +2917,21 @@ impl WorkspaceView {
     }
 
     fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
-        let current = cx.global::<TermothTheme>().clone();
-        let next = !current.source.reduced_motion;
+        let next = !cx.global::<TermothTheme>().source.reduced_motion;
         self.settings_animate_enter = false;
-        cx.set_global(current.with_reduced_motion(next));
+        self.reduced_motion.choose(next, self.layout_pending());
+        apply_reduced_motion(Some(next), cx);
+        self.schedule_ui_state_save();
     }
 
     fn copy_command(&mut self, command: &'static str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
-        self.copied_command = Some(command);
+        self.copy_text(command.to_owned(), command, cx);
+    }
+
+    /// Copies `text` and marks the button named `key` as used for a moment.
+    fn copy_text(&mut self, text: String, key: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_command = Some(key);
         self._copy_reset_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1800))
@@ -3410,6 +3457,7 @@ impl WorkspaceView {
         };
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
+        mine.reduced_motion = self.reduced_motion.choice;
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3421,6 +3469,9 @@ impl WorkspaceView {
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
         self.persisted_ui.forget_age = self.forget_age.load(self.persisted_ui.forget_age);
+        self.persisted_ui.reduced_motion =
+            self.reduced_motion.load(self.persisted_ui.reduced_motion);
+        apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -5579,6 +5630,9 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::About => {
+                self.open_settings(SettingsSection::About, window, cx);
+            }
             PaletteCommand::RestartDaemon => {
                 self.open_daemon_restart(window, cx);
                 cx.notify();
@@ -6996,12 +7050,15 @@ impl WorkspaceView {
             active_section: self.control_plane.settings_section,
             daemon_state: self.daemon_state.clone(),
             daemon_embedded: self.daemon_embedded,
+            daemon_build: self.daemon_build.clone(),
+            details_copied: self.copied_command == Some(about::DETAILS_COPIED),
             font_size: self.font_size,
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             forget_age: self.forget_age.age,
+            scroll: self.settings_scroll.clone(),
             hook_events,
         }
     }
@@ -7125,7 +7182,9 @@ impl WorkspaceView {
             monitor_open: self.monitor_modal_open,
             daemon_notice: match &self.daemon_build {
                 DaemonBuild::Current => None,
-                DaemonBuild::Unknown => Some(SharedString::from("Older daemon · Restart…")),
+                DaemonBuild::Unknown => Some(SharedString::from(format!(
+                    "{DAEMON_VERSION_UNKNOWN} · Restart…"
+                ))),
                 DaemonBuild::Older(version) => Some(SharedString::from(format!(
                     "Daemon {version}, app {} · Restart…",
                     env!("CARGO_PKG_VERSION")
@@ -9174,6 +9233,21 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_copy_details: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let daemon = about::daemon_report(
+                                &this.daemon_state,
+                                this.daemon_embedded,
+                                &this.daemon_build,
+                            );
+                            this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
             };
             root = root.child(render_settings_sheet(
                 &theme,

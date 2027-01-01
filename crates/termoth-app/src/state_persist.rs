@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
@@ -182,6 +182,49 @@ pub struct PersistedUiState {
     /// Age "Forget N closed" starts at.
     #[serde(default)]
     pub forget_age: ForgetAge,
+    /// Reduced Motion as the person chose it; absent until they do.
+    #[serde(
+        default,
+        deserialize_with = "bool_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reduced_motion: Option<bool>,
+}
+
+/// A value that is not a boolean counts as never chosen instead of failing the file.
+fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
+}
+
+/// The Reduced Motion choice of one window. While `None` the theme's own value stands.
+#[derive(Debug, Default)]
+pub struct SavedMotion {
+    pub choice: Option<bool>,
+    keep_over_load: bool,
+}
+
+impl SavedMotion {
+    #[must_use]
+    pub fn new(choice: Option<bool>) -> Self {
+        Self {
+            choice,
+            keep_over_load: false,
+        }
+    }
+
+    /// `unsaved` makes the next [`Self::load`] keep this choice.
+    pub fn choose(&mut self, on: bool, unsaved: bool) {
+        self.choice = Some(on);
+        self.keep_over_load |= unsaved;
+    }
+
+    /// Takes the choice of a loaded layout. A layout without one never clears a choice.
+    pub fn load(&mut self, stored: Option<bool>) -> Option<bool> {
+        if !std::mem::take(&mut self.keep_over_load) {
+            self.choice = stored.or(self.choice);
+        }
+        self.choice
+    }
 }
 
 fn default_schema_version() -> u32 {
@@ -198,6 +241,7 @@ impl Default for PersistedUiState {
             daemon_stamped: true,
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
+            reduced_motion: None,
         }
     }
 }
@@ -272,6 +316,7 @@ impl PersistedUiState {
             daemon_stamped: true,
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
+            reduced_motion: None,
         }
     }
 
