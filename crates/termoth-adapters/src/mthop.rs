@@ -42,6 +42,31 @@ const RESERVED_NAMES: [&str; 3] = ["cli", "mthop", "all"];
 /// Seeded once per process, so a key cannot be turned back into the name it stands for.
 static SESSION_KEY_SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
+/// The one choice and order of the sessions listed, so a snapshot and
+/// [`MthopBridge::listed_sessions`] cannot differ. Takes the row limit as `?1`.
+macro_rules! select_listed_sessions {
+    ($columns:expr) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM sessions \
+             WHERE LOWER(name) NOT LIKE '% (forgotten)' \
+               AND name NOT IN ('cli', 'mthop', 'all') \
+             ORDER BY name ASC \
+             LIMIT ?1"
+        )
+    };
+}
+
+/// The columns of a [`MthopSessionRow`].
+macro_rules! session_row_columns {
+    () => {
+        "name, pid, used_at, \
+         (SELECT COUNT(*) FROM messages \
+          WHERE recipient = sessions.name AND delivered_at IS NULL)"
+    };
+}
+
 /// What the daemon needs about one peer beyond its public summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MthopSession {
@@ -50,6 +75,27 @@ pub struct MthopSession {
     pub key: u64,
     /// The launcher's process id; `None` when the session is closed.
     pub pid: Option<u32>,
+}
+
+/// One listed session with its real name, for handing back to `mthop`. Never shown or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MthopSessionRow {
+    /// [`MthopSession::key`] of the same row.
+    pub key: u64,
+    pub name: String,
+    pub used_at_ms: u64,
+    /// Messages not delivered to it yet.
+    pub pending_messages: u32,
+    pub open: bool,
+}
+
+impl fmt::Debug for MthopSessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopSessionRow")
+            .field("key", &self.key)
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Resolves the default `mthop` bus SQLite path without creating or mutating any files.
@@ -83,6 +129,11 @@ pub fn default_mthop_db_path() -> Result<PathBuf, AdapterError> {
         }
         Err(AdapterError::MissingHomeDirectory)
     }
+}
+
+/// 0 when the OS cannot tell, which leaves every row newer than the boot.
+fn booted_at_ms() -> u64 {
+    sysinfo::System::boot_time().saturating_mul(1_000)
 }
 
 fn non_empty_env_os(name: &str) -> Option<OsString> {
@@ -218,9 +269,70 @@ impl MthopBridge {
         now_ms: u64,
         redactor: &Redactor,
     ) -> Result<MthopSnapshot, AdapterError> {
-        // 0 when the OS cannot tell, which leaves every row newer than the boot.
-        let booted_at_ms = sysinfo::System::boot_time().saturating_mul(1_000);
-        self.snapshot_with_liveness(now_ms, redactor, booted_at_ms, termoth_pty::process_exists)
+        self.snapshot_with_liveness(
+            now_ms,
+            redactor,
+            booted_at_ms(),
+            termoth_pty::process_exists,
+        )
+    }
+
+    /// The sessions a snapshot lists, with their real names.
+    pub fn listed_sessions(&self) -> Result<Vec<MthopSessionRow>, AdapterError> {
+        let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
+        self.session_rows(select_listed_sessions!(session_row_columns!()), [limit])
+    }
+
+    /// The session with exactly this name, listed or not.
+    pub fn session_named(&self, name: &str) -> Result<Option<MthopSessionRow>, AdapterError> {
+        let rows = self.session_rows(
+            concat!(
+                "SELECT ",
+                session_row_columns!(),
+                " FROM sessions WHERE name = ?1"
+            ),
+            [name],
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn session_rows(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<MthopSessionRow>, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
+        let booted_at_ms = booted_at_ms();
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (name, pid, used_at, pending) = row?;
+            let status = derive_peer_status(
+                pid,
+                None,
+                used_at,
+                None,
+                booted_at_ms,
+                &termoth_pty::process_exists,
+            );
+            sessions.push(MthopSessionRow {
+                key: SESSION_KEY_SEED.hash_one(&name),
+                used_at_ms: u64::try_from(used_at).unwrap_or(0),
+                pending_messages: u32::try_from(pending).unwrap_or(u32::MAX),
+                open: status != MthopPeerStatus::Offline,
+                name,
+            });
+        }
+        Ok(sessions)
     }
 
     /// Captures a redacted read-only snapshot using a caller-provided boot time and OS process
@@ -450,14 +562,9 @@ where
     F: Fn(u32) -> bool,
 {
     let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
-    let mut stmt = conn.prepare(
-        "SELECT name, agent, pid, listener_pid, used_at, limit_text \
-         FROM sessions \
-         WHERE LOWER(name) NOT LIKE '% (forgotten)' \
-           AND name NOT IN ('cli', 'mthop', 'all') \
-         ORDER BY name ASC \
-         LIMIT ?1",
-    )?;
+    let mut stmt = conn.prepare(select_listed_sessions!(
+        "name, agent, pid, listener_pid, used_at, limit_text"
+    ))?;
     let rows = stmt.query_map([limit], |row| {
         Ok((
             row.get::<_, String>(0)?,

@@ -7,9 +7,10 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
     HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MthopBusState, MthopPeerLocated,
-    MthopPeerSummary, PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
+    MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerSummary,
+    PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -651,6 +652,23 @@ impl DaemonClient {
         }
     }
 
+    /// Has `mthop` forget closed sessions; one result per session. `None` from a daemon too old to
+    /// answer. The reply can take the better part of a minute.
+    pub async fn forget_mthop_sessions(
+        &self,
+        sessions: Vec<MthopForgetRequest>,
+    ) -> Result<Option<Vec<MthopForgetResult>>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_FORGET_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::ForgetMthopSessions { sessions };
+        match self.request(msg).await? {
+            DaemonMessage::MthopSessionsForgotten { results } => Ok(Some(results)),
+            other => Err(unexpected_reply("MthopSessionsForgotten", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -771,7 +789,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PacksList { .. }
         | DaemonMessage::MthopBusState { .. }
         | DaemonMessage::ExactCommand { .. }
-        | DaemonMessage::MthopPeerLocations { .. } => None,
+        | DaemonMessage::MthopPeerLocations { .. }
+        | DaemonMessage::MthopSessionsForgotten { .. } => None,
     }
 }
 
@@ -804,6 +823,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopBusState { .. } => "MthopBusState",
         DaemonMessage::ExactCommand { .. } => "ExactCommand",
         DaemonMessage::MthopPeerLocations { .. } => "MthopPeerLocations",
+        DaemonMessage::MthopSessionsForgotten { .. } => "MthopSessionsForgotten",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
