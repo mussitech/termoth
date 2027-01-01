@@ -510,16 +510,32 @@ impl ExtractedCommand {
     /// `["env", "API_KEY=", "<value>"]`) are redacted BEFORE POSIX shell quoting so quoting or
     /// escaping `'` as `'\''` cannot defeat secret patterns, then a post-format redaction pass
     /// runs as defense-in-depth.
-    fn format_redacted_display(&self, redactor: &Redactor) -> String {
+    /// `posix` is set when the tool hands the command to a POSIX shell.
+    fn format_redacted_display(&self, redactor: &Redactor, posix: bool) -> String {
+        let script = |s: &str| {
+            if posix {
+                redactor.separate_shell_values(s).into_owned()
+            } else {
+                s.to_owned()
+            }
+        };
         match self {
-            Self::ShellString(s) => redactor.redact_and_sanitize(s, false, usize::MAX),
+            Self::ShellString(s) => redactor.redact_and_sanitize(&script(s), false, usize::MAX),
             Self::Argv(args) => {
-                let redacted_args = redact_argv_cross_arg(args, redactor);
+                let mut args = args.clone();
+                if posix {
+                    separate_script_arg(&mut args, redactor);
+                }
+                let redacted_args = redact_argv_cross_arg(&args, redactor);
                 let formatted = format_posix_argv(&redacted_args);
                 redactor.redact_and_sanitize(&formatted, false, usize::MAX)
             }
             Self::ShellWithArgs(s, args) => {
-                let mut redacted = redact_argv_cross_arg(&shell_argv(s, args), redactor);
+                let mut argv = shell_argv(&script(s), args);
+                if posix {
+                    separate_script_arg(&mut argv, redactor);
+                }
+                let mut redacted = redact_argv_cross_arg(&argv, redactor);
                 let tail = redacted.split_off(1);
                 let formatted = format!("{} {}", redacted.concat(), format_posix_argv(&tail));
                 redactor.redact_and_sanitize(&formatted, false, usize::MAX)
@@ -566,6 +582,23 @@ impl ExtractedCommand {
                 Self::ShellWithArgs(s, args)
             }
         }
+    }
+}
+
+/// Separates shell values in the script of a `sh -c <script>` argv.
+fn separate_script_arg(argv: &mut [String], redactor: &Redactor) {
+    let mut args = argv.iter_mut();
+    let shell = args.next().is_some_and(|program| {
+        let name = program.rsplit('/').next().unwrap_or_default();
+        matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+    });
+    let takes_script =
+        |arg: &String| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c');
+    if shell
+        && args.any(|arg| takes_script(arg))
+        && let Some(script) = args.next()
+    {
+        *script = redactor.separate_shell_values(script).into_owned();
     }
 }
 
@@ -1005,10 +1038,15 @@ fn prepare_reading(
 
     let mut extracted = extract_fields(root, read_command_line);
     let has_command_line = extracted.has_command_line;
+    // PowerShell escapes and assigns otherwise, and other tools' `command` may be a patch or a file.
+    let posix = extracted
+        .tool_name
+        .as_deref()
+        .is_some_and(|tool| is_shell_tool(tool) && tool != "PowerShell");
     // A `CommandLine` shown with anything redacted or removed is not shown as it will run.
     if extracted.command_line_promoted
         && let Some(cmd) = &extracted.command
-        && (escape_untrusted(&cmd.format_redacted_display(redactor), redactor)
+        && (escape_untrusted(&cmd.format_redacted_display(redactor, posix), redactor)
             != escape_notice_openers(&cmd.unchanged_display())
             || trim_drops_more_than_blanks(&cmd.unchanged_display()))
     {
@@ -1030,7 +1068,7 @@ fn prepare_reading(
     let bare_display = extracted
         .bare_command
         .as_ref()
-        .map(|cmd| cmd.format_redacted_display(redactor));
+        .map(|cmd| cmd.format_redacted_display(redactor, posix));
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
     // A whole input is rated before redaction. It is dropped if redacting it as one text differs
@@ -1060,7 +1098,7 @@ fn prepare_reading(
     let redacted_cmd_display = extracted
         .command
         .as_ref()
-        .map(|cmd| cmd.format_redacted_display(redactor));
+        .map(|cmd| cmd.format_redacted_display(redactor, posix));
     let (summary, kind, summary_dropped) = build_summary(
         agent,
         &event,
@@ -1079,7 +1117,7 @@ fn prepare_reading(
         build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
     if !extracted.omissions.shown.is_empty() {
         let options = ExtractedCommand::Argv(extracted.omissions.shown.clone())
-            .format_redacted_display(redactor);
+            .format_redacted_display(redactor, false);
         let line = collapse_single_line_whitespace(&options);
         if joins_cleanly(redactor, &[&summary, &line], " ")
             && joins_cleanly(redactor, &[&redacted_command, &options], " ")
@@ -1185,6 +1223,7 @@ fn prepare_reading(
         escape_untrusted(&redacted_command, redactor),
         &escape_untrusted(&summary, redactor),
         redactor,
+        posix,
     );
     if texts.command != whole_text {
         omissions
@@ -2957,6 +2996,7 @@ fn compose_texts(
     mut command: String,
     summary: &str,
     redactor: &Redactor,
+    posix: bool,
 ) -> ApprovalTexts {
     for (key, dir) in std::mem::take(&mut omissions.dirs) {
         if is_shown_dir(&dir, redactor) {
@@ -2969,7 +3009,7 @@ fn compose_texts(
     let mut unshown = Vec::new();
     let mut shown = 0usize;
     for (key, cmd) in &omissions.conflicting {
-        let display = cmd.format_redacted_display(redactor);
+        let display = cmd.format_redacted_display(redactor, posix);
         let display = escape_target_lines(display.trim(), true, redactor);
         let line = format!("{key}: {}", escape_untrusted(&display, redactor));
         // The second separator stops a match left open by the text above from taking the label.

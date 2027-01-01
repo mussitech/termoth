@@ -2578,3 +2578,113 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 
     Ok(())
 }
+
+#[test]
+fn hidden_shell_value_never_hides_the_command_after_it() -> Result<(), Box<dyn Error>> {
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+    let tag = |value: &str| format!("[REDACTED:env_secret:{}]", sha256_prefix4(value.as_bytes()));
+    let show = |tool: &str, command: serde_json::Value| -> Result<_, Box<dyn Error>> {
+        let input = serde_json::json!({ "tool_name": tool, "tool_input": { "command": command } });
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            input.to_string().as_bytes(),
+            HookAgent::Claude,
+            None,
+            None,
+            1_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected an approval".into());
+        };
+        Ok(request)
+    };
+    let (t, sub) = (tag("abcd"), tag("TOKEN"));
+    assert_ne!(t, sub);
+
+    // The command that follows is shown, and the daemon's second pass keeps it.
+    for (command, shown) in [
+        (
+            "TOKEN=abcd;/tmp/evil.sh",
+            format!("TOKEN={t} ;/tmp/evil.sh"),
+        ),
+        (
+            "TOKEN=abcd&&/tmp/evil.sh",
+            format!("TOKEN={t} &&/tmp/evil.sh"),
+        ),
+        (
+            "TOKEN=abcd||/tmp/evil.sh",
+            format!("TOKEN={t} ||/tmp/evil.sh"),
+        ),
+        (
+            "TOKEN=abcd|/tmp/evil.sh",
+            format!("TOKEN={t} |/tmp/evil.sh"),
+        ),
+        (
+            "TOKEN=abcd&/tmp/evil.sh",
+            format!("TOKEN={t} &/tmp/evil.sh"),
+        ),
+        (
+            "TOKEN=abcd\n/tmp/evil.sh",
+            format!("TOKEN={t} \n/tmp/evil.sh"),
+        ),
+        ("(TOKEN=abcd)", format!("(TOKEN={t} )")),
+        ("echo `TOKEN=abcd`", format!("echo `TOKEN={t} `")),
+        (
+            "TOKEN=abcd$(/tmp/evil.sh)",
+            format!("TOKEN={t}''$(/tmp/evil.sh)"),
+        ),
+        (
+            "TOKEN=$(/tmp/evil.sh)",
+            "TOKEN=''$(/tmp/evil.sh)".to_owned(),
+        ),
+        ("TOKEN=;/tmp/evil.sh", "TOKEN='';/tmp/evil.sh".to_owned()),
+        ("TOKEN=x\n/tmp/evil.sh", "TOKEN=x \n/tmp/evil.sh".to_owned()),
+        (
+            "TOKEN=abcd;TOKEN=abcd;/tmp/evil.sh",
+            format!("TOKEN={t} ;TOKEN={t} ;/tmp/evil.sh"),
+        ),
+    ] {
+        let request = show("Bash", serde_json::json!(command))?;
+        assert_eq!(request.redacted_command, shown, "{command:?}");
+        assert_eq!(redactor.redact(&shown), shown, "{command:?}");
+    }
+    let argv = show(
+        "shell",
+        serde_json::json!(["bash", "-lc", "TOKEN=abcd;/tmp/evil.sh"]),
+    )?;
+    assert_eq!(
+        argv.redacted_command,
+        format!("bash -lc 'TOKEN={t} ;/tmp/evil.sh'")
+    );
+    let rated = show("Bash", serde_json::json!("TOKEN=abcd;rm -rf /"))?;
+    assert_eq!(rated.risk_level, ApprovalRiskLevel::Critical);
+
+    // Where the character may belong to the secret, the tail stays hidden and marked.
+    for (tool, command) in [
+        ("Bash", "echo \"TOKEN=abcd;tailvalue\""),
+        ("Bash", "TOKEN='abcd;tailvalue'"),
+        ("Bash", "TOKEN=\"$(tailvalue)\""),
+        ("Bash", "TOKEN=abcd\\;tailvalue"),
+        ("Bash", "TOKEN=abcd)tailvalue"),
+        ("Bash", "# TOKEN=abcd;tailvalue"),
+        ("Bash", "cat >.env <<EOF\nTOKEN=abcd;tailvalue\nEOF"),
+        ("Bash", "psql postgres://u:abcd;tailvalue@db/x"),
+        ("apply_patch", "+TOKEN=abcd;tailvalue"),
+        ("PowerShell", "$env:TOKEN=abcd`;tailvalue"),
+    ] {
+        let request = show(tool, serde_json::json!(command))?;
+        assert!(
+            !request.redacted_command.contains("tailvalue")
+                && request.redacted_command.contains("[REDACTED:"),
+            "{command:?} -> {}",
+            request.redacted_command
+        );
+    }
+    assert_eq!(
+        redactor.redact("TOKEN=abcd;tailvalue"),
+        format!("TOKEN={}", tag("abcd;tailvalue"))
+    );
+    Ok(())
+}

@@ -8,6 +8,7 @@
 mod pieces;
 mod redactor;
 mod risk;
+mod shell;
 
 pub use pieces::{MarkedKind, TextPiece, display_pieces};
 pub use redactor::{

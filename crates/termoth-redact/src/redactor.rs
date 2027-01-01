@@ -18,6 +18,8 @@ const MAX_NFA_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DFA_SIZE_BYTES: usize = 64 * 1024;
 
 const ENV_SECRET_TRIGGER_PATTERN: &str = r"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=";
+/// Text that ends where the unquoted `env_secret` rule would still be reading its value.
+const ENV_SECRET_OPEN_VALUE_PATTERN: &str = r#"(?i)(?:API_KEY|APIKEY|SECRET(?:_KEY|_ACCESS_KEY)?|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD)\s*=\s*[^\s"']*$"#;
 const TRUNCATED_PEM_PATTERN: &str = r#"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?:(?:\r\n|\n|\r)(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r))*[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r|$|["']))?"#;
 const JWT_MIN_SEG_LEN: usize = 6;
 const JWT_MIN_HEADER_LEN: usize = 3 + JWT_MIN_SEG_LEN;
@@ -461,6 +463,7 @@ pub struct Redactor {
     regex: MetaRegex,
     collapsed_rules: Vec<CompiledCollapsedRule>,
     rule_kinds: Vec<String>,
+    pub(crate) open_env_value: MetaRegex,
 }
 
 impl fmt::Debug for Redactor {
@@ -590,6 +593,9 @@ impl Redactor {
             regex,
             collapsed_rules,
             rule_kinds,
+            open_env_value: MetaBuilder::new()
+                .configure(meta_config())
+                .build(ENV_SECRET_OPEN_VALUE_PATTERN)?,
         })
     }
 
