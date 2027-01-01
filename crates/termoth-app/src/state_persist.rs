@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
+use crate::runtime::{DaemonStamp, same_daemon};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -37,8 +38,14 @@ pub const MAX_PERSISTED_PANES_PER_TAB: usize = 64;
 /// Maximum Unicode scalar count for persisted workspace root paths.
 const MAX_PERSISTED_PATH_CHARS: usize = 1024;
 
+/// Reads tried while other windows keep replacing the file.
+const CHANGED_READ_ATTEMPTS: usize = 3;
+
 /// Default debounce duration coalescing rapid workspace UI mutations off the UI thread.
 const DEFAULT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Longest a quit waits for the last write.
+const QUIT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static UI_STATE_REDACTOR: OnceLock<Option<Redactor>> = OnceLock::new();
@@ -79,6 +86,8 @@ pub enum StatePersistError {
     },
     #[error("UI state file exceeds maximum allowed size of {max} bytes")]
     FileTooLarge { max: usize },
+    #[error("UI state file `{}` changed while it was read", .path.display())]
+    ChangedDuringRead { path: PathBuf },
     #[error("unsupported UI state schema version {found} (supported {supported})")]
     UnsupportedVersion { found: u32, supported: u32 },
     #[error("filesystem I/O error at `{}`: {source}", .path.display())]
@@ -89,6 +98,23 @@ pub enum StatePersistError {
     },
     #[error("failed to parse or serialize UI state JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl StatePersistError {
+    /// A fixed name for logs, which must not carry the local path.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingStateDir => "missing state directory",
+            Self::RedactorUnavailable => "redactor unavailable",
+            Self::UnsafePath { .. } => "unsafe path",
+            Self::InsecurePermissions { .. } => "insecure permissions",
+            Self::FileTooLarge { .. } => "file too large",
+            Self::ChangedDuringRead { .. } => "changed while read",
+            Self::UnsupportedVersion { .. } => "unsupported version",
+            Self::Io { .. } => "io",
+            Self::Json(_) => "json",
+        }
+    }
 }
 
 /// Persisted customization for a single tab inside a workspace.
@@ -114,6 +140,8 @@ pub struct PersistedWorkspace {
     #[serde(default)]
     pub collapsed: bool,
     #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
     pub tabs: Vec<PersistedTab>,
 }
 
@@ -137,6 +165,15 @@ pub struct PersistedUiState {
     pub version: u32,
     #[serde(default)]
     pub workspaces: Vec<PersistedWorkspace>,
+    /// Daemon instance the saved pane ids belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_instance: Option<u64>,
+    /// Process id of that daemon, only when it reports no instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+    /// `false` only for a file written before the daemon was recorded, even as unknown.
+    #[serde(default)]
+    pub daemon_stamped: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -148,6 +185,9 @@ impl Default for PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces: Vec::new(),
+            daemon_instance: None,
+            daemon_pid: None,
+            daemon_stamped: true,
         }
     }
 }
@@ -208,6 +248,7 @@ impl PersistedUiState {
                     root_path,
                     color: project.color.as_str().to_owned(),
                     collapsed: project.collapsed,
+                    active: workspace.active_project_id() == Some(project.id),
                     tabs,
                 }
             })
@@ -216,6 +257,35 @@ impl PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces,
+            daemon_instance: None,
+            daemon_pid: None,
+            daemon_stamped: true,
+        }
+    }
+
+    /// The daemon the saved pane ids belong to.
+    #[must_use]
+    pub fn daemon_stamp(&self) -> DaemonStamp {
+        DaemonStamp {
+            instance_id: self.daemon_instance,
+            pid: self.daemon_pid,
+            old_format: !self.daemon_stamped
+                && self.daemon_instance.is_none()
+                && self.daemon_pid.is_none(),
+        }
+    }
+
+    /// Records the daemon the pane ids belong to.
+    pub fn set_daemon_stamp(&mut self, stamp: DaemonStamp) {
+        self.daemon_instance = stamp.instance_id;
+        self.daemon_pid = stamp.pid;
+        self.daemon_stamped = true;
+    }
+
+    /// Drops every saved tab, and with it every pane id. Workspaces stay.
+    pub fn forget_tabs(&mut self) {
+        for workspace in &mut self.workspaces {
+            workspace.tabs.clear();
         }
     }
 
@@ -290,6 +360,27 @@ impl PersistedUiState {
         let key = root_path.to_string_lossy();
         self.workspaces.iter().find(|ws| ws.root_path == key)
     }
+}
+
+/// The layout a new connection is restored from.
+///
+/// `saved` is the newest written one and wins over `mine`: every window writes the same file, so
+/// what a window holds may be older. Tabs holding another daemon's pane ids are dropped.
+#[must_use]
+pub fn layout_for_connection(
+    mine: PersistedUiState,
+    saved: Option<&PersistedUiState>,
+    connected: DaemonStamp,
+    restarted: bool,
+) -> PersistedUiState {
+    let mut layout = saved.cloned().unwrap_or(mine);
+    // With an instance id, a file already written for the new daemon is recognized.
+    let restarted_blind = restarted && connected.instance_id.is_none();
+    if !same_daemon(layout.daemon_stamp(), connected, restarted_blind) {
+        layout.forget_tabs();
+    }
+    layout.set_daemon_stamp(connected);
+    layout
 }
 
 fn sanitize_persisted_label(redactor: Option<&Redactor>, raw: &str) -> String {
@@ -416,7 +507,11 @@ fn validate_state_path(path: &Path) -> Result<&Path, StatePersistError> {
 /// (Unix), reparse points (Windows), files larger than [`MAX_UI_STATE_BYTES`], and unsupported
 /// schema versions (`version != 1`).
 pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError> {
-    let redactor = shared_redactor()?;
+    parse_ui_state(&read_state_file(path)?)
+}
+
+/// The verified, size-bounded bytes of the state file.
+fn read_state_file(path: &Path) -> Result<Vec<u8>, StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::validate_existing_parent_dir(parent)?;
     let file = platform_fs::open_verified_file_for_read(path)?;
@@ -434,8 +529,12 @@ pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError>
             max: MAX_UI_STATE_BYTES,
         });
     }
+    Ok(raw)
+}
 
-    let parsed: PersistedUiState = serde_json::from_slice(&raw)?;
+fn parse_ui_state(raw: &[u8]) -> Result<PersistedUiState, StatePersistError> {
+    let redactor = shared_redactor()?;
+    let parsed: PersistedUiState = serde_json::from_slice(raw)?;
     if parsed.version == 0 || parsed.version > UI_STATE_SCHEMA_VERSION {
         return Err(StatePersistError::UnsupportedVersion {
             found: parsed.version,
@@ -445,18 +544,36 @@ pub fn load_ui_state(path: &Path) -> Result<PersistedUiState, StatePersistError>
     Ok(parsed.normalized_with_redactor(redactor))
 }
 
+/// [`read_state_file`], tried again a few times when another window replaced the file mid-read.
+/// `None` means there is no file.
+fn read_state_file_if_present(path: &Path) -> Result<Option<Vec<u8>>, StatePersistError> {
+    let mut result = read_state_file(path);
+    for _ in 1..CHANGED_READ_ATTEMPTS {
+        if !matches!(result, Err(StatePersistError::ChangedDuringRead { .. })) {
+            break;
+        }
+        result = read_state_file(path);
+    }
+    match result {
+        Ok(raw) => Ok(Some(raw)),
+        Err(StatePersistError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Fail-open loader used at app startup: returns an empty [`PersistedUiState`] when the file is
 /// missing, corrupt, oversized, or rejected for safety.
 #[must_use]
 pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
-    match load_ui_state(path) {
-        Ok(state) => state,
-        Err(StatePersistError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            PersistedUiState::default()
-        }
+    let loaded = read_state_file_if_present(path)
+        .and_then(|raw| raw.as_deref().map(parse_ui_state).transpose());
+    match loaded {
+        Ok(state) => state.unwrap_or_default(),
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                kind = err.kind(),
                 "ignoring unreadable or invalid workspace-ui.json; starting with defaults"
             );
             PersistedUiState::default()
@@ -467,6 +584,11 @@ pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
 /// Atomically redacts and writes `state` to `path` with owner-only `0o700` directory and `0o600`
 /// file permissions (on Unix), rejecting symlink, hardlink, or foreign-owned targets.
 pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StatePersistError> {
+    write_state_file(path, state).map(drop)
+}
+
+/// [`save_ui_state`], returning the bytes now in the file.
+fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
     let redactor = shared_redactor()?;
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
@@ -518,7 +640,7 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
         });
     }
 
-    Ok(())
+    Ok(payload)
 }
 
 fn random_temp_nonce(pid: u32, seq: u64) -> (u64, u64) {
@@ -563,9 +685,51 @@ fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), StatePe
     })
 }
 
-struct SaverShared {
-    pending: Option<PersistedUiState>,
+#[derive(Default)]
+struct SaverState {
+    /// Newest scheduled layout, kept until it is on disk or another window replaces the file.
+    unsaved: Option<PersistedUiState>,
+    /// The worker has not tried to write `unsaved` yet.
+    queued: bool,
+    /// Counts schedules, so a finished write drops only the layout it wrote.
+    revision: u64,
     stopped: bool,
+    /// The worker thread has not finished yet.
+    running: bool,
+}
+
+#[derive(Default)]
+struct SaverShared {
+    state: Mutex<SaverState>,
+    wake: Condvar,
+    /// The file as this window last read or wrote it, `None` for no file. Locked across each
+    /// read and write, so this window's own write never looks like another window's.
+    file: Mutex<Option<Vec<u8>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether another window wrote the file since this one last read or wrote it. Every write
+/// replaces the whole file, so its bytes tell; a missing file holds nothing to protect.
+fn is_replaced(current: Option<&[u8]>, known: Option<&[u8]>) -> bool {
+    current.is_some() && current != known
+}
+
+fn drop_superseded(state: &mut SaverState) {
+    state.unsaved = None;
+    state.queued = false;
+    tracing::warn!("workspace-ui.json was replaced by another window; dropped an unsaved layout");
+}
+
+/// What [`UiStateSaver::latest`] found.
+#[derive(Debug)]
+pub struct LatestLayout {
+    /// `None` means there is no layout.
+    pub state: Option<PersistedUiState>,
+    /// An unsaved layout was just dropped because another window replaced the file.
+    pub superseded: bool,
 }
 
 /// Non-blocking, debounced background writer for `workspace-ui.json`.
@@ -573,7 +737,7 @@ struct SaverShared {
 /// UI callbacks call [`Self::schedule`] in O(1) without touching the filesystem; a dedicated
 /// background thread coalesces rapid updates and atomically writes the latest state to disk.
 pub struct UiStateSaver {
-    shared: Arc<(Mutex<SaverShared>, Condvar)>,
+    shared: Arc<SaverShared>,
     path: PathBuf,
 }
 
@@ -593,78 +757,161 @@ impl UiStateSaver {
 
     /// Spawns a background persistence thread with a custom coalescing debounce interval.
     pub fn spawn_with_debounce(path: PathBuf, debounce: Duration) -> io::Result<Self> {
-        let shared = Arc::new((
-            Mutex::new(SaverShared {
-                pending: None,
-                stopped: false,
-            }),
-            Condvar::new(),
-        ));
-        let worker_shared = Arc::clone(&shared);
-        let worker_path = path.clone();
+        let saver = Self::without_worker(path);
+        lock(&saver.shared.state).running = true;
+        let worker_shared = Arc::clone(&saver.shared);
+        let worker_path = saver.path.clone();
 
         thread::Builder::new()
             .name("termoth-ui-state-saver".to_owned())
             .spawn(move || {
-                run_saver_loop(worker_path, debounce, worker_shared);
+                run_saver_loop(&worker_path, debounce, &worker_shared);
             })?;
 
-        Ok(Self { shared, path })
+        Ok(saver)
+    }
+
+    fn without_worker(path: PathBuf) -> Self {
+        let shared = SaverShared {
+            file: Mutex::new(read_state_file_if_present(&path).unwrap_or_default()),
+            ..SaverShared::default()
+        };
+        Self {
+            shared: Arc::new(shared),
+            path,
+        }
+    }
+
+    /// The newest layout: one not yet written (waiting or failed), unless another window has
+    /// replaced the file since, which drops it; otherwise the file.
+    ///
+    /// # Errors
+    ///
+    /// The file exists but could not be read, so what it holds is unknown.
+    pub fn latest(&self) -> Result<LatestLayout, StatePersistError> {
+        let mut file = lock(&self.shared.file);
+        let current = read_state_file_if_present(&self.path)?;
+        let mut superseded = false;
+        {
+            let mut state = lock(&self.shared.state);
+            if let Some(unsaved) = &state.unsaved {
+                if !is_replaced(current.as_deref(), file.as_deref()) {
+                    return Ok(LatestLayout {
+                        state: Some(unsaved.clone()),
+                        superseded,
+                    });
+                }
+                drop_superseded(&mut state);
+                superseded = true;
+            }
+        }
+        let state = current.as_deref().map(parse_ui_state).transpose()?;
+        *file = current;
+        Ok(LatestLayout { state, superseded })
+    }
+
+    /// Whether a scheduled layout is not on disk yet.
+    #[must_use]
+    pub fn has_unsaved(&self) -> bool {
+        lock(&self.shared.state).unsaved.is_some()
     }
 
     /// Schedules an atomic background write of `state` without blocking the UI thread.
     pub fn schedule(&self, state: PersistedUiState) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.pending = Some(state);
-        cvar.notify_one();
+        let mut guard = lock(&self.shared.state);
+        guard.unsaved = Some(state);
+        guard.queued = true;
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared.wake.notify_all();
+    }
+
+    /// Stops the worker after its last write, waiting at most [`QUIT_WRITE_TIMEOUT`].
+    pub fn finish(&self) {
+        let mut guard = lock(&self.shared.state);
+        guard.stopped = true;
+        self.shared.wake.notify_all();
+        drop(
+            self.shared
+                .wake
+                .wait_timeout_while(guard, QUIT_WRITE_TIMEOUT, |state| state.running),
+        );
     }
 }
 
 impl Drop for UiStateSaver {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.stopped = true;
-        cvar.notify_one();
+        self.finish();
     }
 }
 
-fn run_saver_loop(path: PathBuf, debounce: Duration, shared: Arc<(Mutex<SaverShared>, Condvar)>) {
-    let (lock, cvar) = &*shared;
+fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
     loop {
-        let snapshot = {
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while guard.pending.is_none() && !guard.stopped {
-                guard = cvar
+        let (queued, stopped) = {
+            let mut guard = lock(&shared.state);
+            while !guard.queued && !guard.stopped {
+                guard = shared
+                    .wake
                     .wait(guard)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
             }
-            if guard.pending.is_some() && !guard.stopped && !debounce.is_zero() {
-                let (next_guard, _) = cvar
+            if guard.queued && !guard.stopped && !debounce.is_zero() {
+                let (next_guard, _) = shared
+                    .wake
                     .wait_timeout(guard, debounce)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard = next_guard;
             }
-            let taken = guard.pending.take();
-            let stopped = guard.stopped;
-            (taken, stopped)
+            (guard.queued, guard.stopped)
         };
 
-        if let Some(state) = snapshot.0
-            && let Err(err) = save_ui_state(&path, &state)
-        {
-            tracing::warn!(error = %err, "failed to persist workspace-ui.json");
+        if queued {
+            write_unsaved(path, shared, false);
+        } else if stopped {
+            // A failed write gets one more try, unless another window has written since.
+            write_unsaved(path, shared, true);
         }
-        if snapshot.1 {
+        if stopped {
             break;
         }
+    }
+    lock(&shared.state).running = false;
+    shared.wake.notify_all();
+}
+
+/// Writes the newest scheduled layout. A failed write leaves it in place for
+/// [`UiStateSaver::latest`]. With `keep_newer_file`, a replaced file is left as it is.
+fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
+    let mut file = lock(&shared.file);
+    let (state, revision) = {
+        let mut guard = lock(&shared.state);
+        guard.queued = false;
+        let Some(state) = guard.unsaved.clone() else {
+            return;
+        };
+        (state, guard.revision)
+    };
+    if keep_newer_file {
+        match read_state_file_if_present(path) {
+            Ok(current) if !is_replaced(current.as_deref(), file.as_deref()) => {}
+            Ok(_) => {
+                drop_superseded(&mut lock(&shared.state));
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(kind = err.kind(), "failed to persist workspace-ui.json");
+                return;
+            }
+        }
+    }
+    match write_state_file(path, &state) {
+        Ok(written) => {
+            *file = Some(written);
+            let mut guard = lock(&shared.state);
+            if guard.revision == revision {
+                guard.unsaved = None;
+            }
+        }
+        Err(err) => tracing::warn!(kind = err.kind(), "failed to persist workspace-ui.json"),
     }
 }
 
@@ -850,9 +1097,8 @@ mod platform_fs {
         reject_unsafe_file_meta(path, &fd_meta, euid, true)?;
 
         if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
-            return Err(StatePersistError::UnsafePath {
+            return Err(StatePersistError::ChangedDuringRead {
                 path: path.to_path_buf(),
-                reason: "UI state file changed between metadata check and open",
             });
         }
         if fd_meta.len() > MAX_UI_STATE_BYTES as u64 {
@@ -891,6 +1137,12 @@ mod platform_fs {
             return Err(StatePersistError::UnsafePath {
                 path: path.to_path_buf(),
                 reason: "UI state target is not a regular file",
+            });
+        }
+        // No link left: the file was renamed over after it was opened.
+        if meta.nlink() == 0 {
+            return Err(StatePersistError::ChangedDuringRead {
+                path: path.to_path_buf(),
             });
         }
         if meta.nlink() != 1 {
@@ -1082,6 +1334,87 @@ mod platform_fs {
         _path: &Path,
         _file: &File,
     ) -> Result<(), StatePersistError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_in_memory_layout_does_not_replace_a_newer_file() {
+        let layout = |name: &str, instance| PersistedUiState {
+            workspaces: vec![PersistedWorkspace {
+                name: name.to_owned(),
+                tabs: vec![PersistedTab::default()],
+                ..PersistedWorkspace::default()
+            }],
+            daemon_instance: Some(instance),
+            ..PersistedUiState::default()
+        };
+        let connected = DaemonStamp {
+            instance_id: Some(2),
+            ..DaemonStamp::default()
+        };
+        // Another window renamed the workspace and restarted the daemon.
+        let newer = layout("renamed", 2);
+        let restored = layout_for_connection(layout("old", 1), Some(&newer), connected, false);
+        assert_eq!(restored, newer);
+        // Its file still names the dead daemon: the name stays, the dead tabs go.
+        let dead = layout("renamed", 1);
+        let restored = layout_for_connection(layout("old", 1), Some(&dead), connected, true);
+        assert_eq!(
+            restored.workspaces.first().map(|ws| ws.name.as_str()),
+            Some("renamed")
+        );
+        assert!(restored.workspaces.iter().all(|ws| ws.tabs.is_empty()));
+    }
+
+    #[test]
+    fn unsaved_changes_survive_a_failed_write_and_win_the_rebuild() -> Result<(), StatePersistError>
+    {
+        let dir = env::temp_dir().join(format!("termoth-ui-unsaved-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        let older = PersistedUiState {
+            daemon_instance: Some(2),
+            ..PersistedUiState::default()
+        };
+        save_ui_state(&path, &older)?;
+
+        // Over the size limit, so the write fails on every platform.
+        let workspace = PersistedWorkspace {
+            name: "renamed".to_owned(),
+            color: default_color_key(),
+            tabs: vec![PersistedTab::default(); MAX_PERSISTED_TABS_PER_WORKSPACE],
+            ..PersistedWorkspace::default()
+        };
+        let newer = PersistedUiState {
+            workspaces: vec![workspace; 16],
+            ..older.clone()
+        };
+        // No worker thread: the write runs here, before the rebuild reads.
+        let saver = UiStateSaver::without_worker(path.clone());
+        saver.schedule(newer.clone());
+        write_unsaved(&path, &saver.shared, false);
+        assert_eq!(load_ui_state(&path)?, older);
+
+        let latest = saver.latest()?.state;
+        let connected = older.daemon_stamp();
+        let restored = layout_for_connection(older, latest.as_ref(), connected, false);
+        assert_eq!(restored, newer);
+
+        // Another window saves: its file wins, and the old unsaved layout is gone.
+        let other = PersistedUiState {
+            daemon_instance: Some(3),
+            ..PersistedUiState::default()
+        };
+        save_ui_state(&path, &other)?;
+        let latest = saver.latest()?;
+        assert!(latest.superseded);
+        assert_eq!(latest.state, Some(other));
+        assert!(!saver.has_unsaved());
+        let _ = fs::remove_dir_all(dir);
         Ok(())
     }
 }

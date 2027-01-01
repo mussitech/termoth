@@ -3,6 +3,7 @@ pub mod agent_view;
 pub mod asks_hub;
 pub mod click_sequence;
 pub mod context_menu;
+pub mod daemon_restart;
 pub mod drag_preview;
 pub mod find_bar;
 pub mod footer;
@@ -74,16 +75,117 @@ pub fn workspace_accent(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
     theme.workspace_card_colors(color).swatch
 }
 
-/// Soft tint of the active tab row, composited over the sidebar surface.
+// Share of the accent mixed into `carvao` for each surface of a colored workspace.
+const SECTION_TINT: f32 = 0.12;
+const HOVER_TINT: f32 = 0.17;
+const ACTIVE_TINT: f32 = 0.23;
+
+// Share of `texto` mixed into `apagado` so secondary text stays readable (4.5:1) on a surface.
+const TINTED_MUTED_LIFT: f32 = 0.55;
+const ACTIVE_MUTED_LIFT: f32 = 0.75;
+
+/// Background of a whole workspace section, header and tabs; the neutral color keeps the
+/// sidebar surface.
 #[must_use]
-pub fn workspace_active_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
-    workspace_tint(theme, color, 0.13, 0.08)
+pub fn workspace_section_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    workspace_tint(theme, color, SECTION_TINT, 0.0)
 }
 
-/// Fainter tint for hovered sidebar rows.
+/// Tint of the active tab row, the strongest surface of a section.
+#[must_use]
+pub fn workspace_active_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    workspace_tint(theme, color, ACTIVE_TINT, 0.08)
+}
+
+/// Tint of hovered sidebar rows, between the section and the active row.
 #[must_use]
 pub fn workspace_hover_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
-    workspace_tint(theme, color, 0.06, 0.04)
+    workspace_tint(theme, color, HOVER_TINT, 0.04)
+}
+
+/// Secondary text and icons on a section or on its hovered rows.
+#[must_use]
+pub fn workspace_muted(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    if color == WorkspaceColor::Default {
+        theme.colors.apagado
+    } else {
+        blend_hsla(theme.colors.apagado, theme.colors.texto, TINTED_MUTED_LIFT)
+    }
+}
+
+/// Secondary text and icons on the active tab row.
+#[must_use]
+pub fn workspace_active_muted(theme: &TermothTheme) -> Hsla {
+    blend_hsla(theme.colors.apagado, theme.colors.texto, ACTIVE_MUTED_LIFT)
+}
+
+/// Branch glyph, lifted on tinted and active surfaces.
+#[must_use]
+pub fn workspace_branch_ink(theme: &TermothTheme, color: WorkspaceColor, active: bool) -> Hsla {
+    if color == WorkspaceColor::Default && !active {
+        theme.colors.asa
+    } else {
+        blend_hsla(theme.colors.asa, theme.colors.papel, 0.3)
+    }
+}
+
+/// Error text and glyphs, lifted on tinted surfaces.
+#[must_use]
+pub fn workspace_error_ink(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    if color == WorkspaceColor::Default {
+        theme.colors.erro
+    } else {
+        blend_hsla(theme.colors.erro, theme.colors.papel, 0.35)
+    }
+}
+
+/// Inks of an inline session glyph that is not emphasized.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphInk {
+    idle_dot: Hsla,
+    muted: Hsla,
+    alpha: f32,
+}
+
+/// Glyph inks on the neutral chrome bars.
+#[must_use]
+pub fn chrome_glyph_ink(theme: &TermothTheme) -> GlyphInk {
+    GlyphInk {
+        idle_dot: theme.colors.linha,
+        muted: theme.colors.apagado,
+        alpha: 0.76,
+    }
+}
+
+/// Glyph inks on a sidebar section; a tinted one fades less to stay at 3:1.
+#[must_use]
+pub fn workspace_glyph_ink(theme: &TermothTheme, color: WorkspaceColor) -> GlyphInk {
+    GlyphInk {
+        idle_dot: idle_mark(theme, workspace_section_surface(theme, color)),
+        muted: workspace_muted(theme, color),
+        alpha: if color == WorkspaceColor::Default {
+            0.76
+        } else {
+            0.9
+        },
+    }
+}
+
+/// Tab rail: a chosen color at full strength, the neutral one dimmed.
+#[must_use]
+pub fn workspace_rail(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    let accent = workspace_accent(theme, color);
+    if color == WorkspaceColor::Default {
+        accent.alpha(0.55)
+    } else {
+        accent
+    }
+}
+
+/// Quiet idle mark that keeps the same step above any sidebar surface.
+#[must_use]
+pub fn idle_mark(theme: &TermothTheme, surface: Hsla) -> Hsla {
+    blend_hsla(surface, theme.colors.papel, 0.14)
 }
 
 /// The neutral default color tints with `papel` so it does not pick up its muted swatch.
@@ -895,6 +997,7 @@ pub fn session_glyph_with_status(
     cursor_state: CursorState,
     glyph_box_px: f32,
     emphasized: bool,
+    ink: GlyphInk,
 ) -> Div {
     let colors = kind.colors();
     let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
@@ -906,19 +1009,16 @@ pub fn session_glyph_with_status(
         if emphasized {
             theme.colors.papel
         } else {
-            theme.colors.apagado
+            ink.muted
         }
     } else if emphasized {
         colors.fg
     } else {
-        colors.fg.alpha(0.76)
+        colors.fg.alpha(ink.alpha)
     };
 
     let dot_color = match cursor_state {
-        CursorState::Idle => theme
-            .colors
-            .linha
-            .alpha(if emphasized { 0.9 } else { 0.65 }),
+        CursorState::Idle => ink.idle_dot.alpha(if emphasized { 0.9 } else { 0.65 }),
         state => theme.cursor_color(state),
     };
 
@@ -968,10 +1068,9 @@ pub fn session_badge_with_status(
     session_badge(
         theme,
         kind,
-        cursor_state,
         ring_bg,
         size_px,
-        (colors.circle_bg, border),
+        (colors.circle_bg, border, theme.cursor_color(cursor_state)),
     )
 }
 
@@ -987,23 +1086,25 @@ pub fn quiet_session_badge_with_status(
     // Composited on the row and lifted toward `papel`, so the disc stays visible on every tint.
     let tinted = blend_hsla(ring_bg, kind.colors().circle_bg, 0.6);
     let fill = blend_hsla(tinted, theme.colors.papel, 0.10);
+    let dot = match cursor_state {
+        CursorState::Idle => idle_mark(theme, ring_bg),
+        state => theme.cursor_color(state),
+    };
     session_badge(
         theme,
         kind,
-        cursor_state,
         ring_bg,
         size_px,
-        (fill, gpui::transparent_black()),
+        (fill, gpui::transparent_black(), dot),
     )
 }
 
 fn session_badge(
     theme: &TermothTheme,
     kind: SessionBadgeKind,
-    cursor_state: CursorState,
     ring_bg: Hsla,
     size_px: f32,
-    (fill, border): (Hsla, Hsla),
+    (fill, border, dot): (Hsla, Hsla, Hsla),
 ) -> Div {
     let colors = kind.colors();
     let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
@@ -1057,7 +1158,7 @@ fn session_badge(
                         .w(px(dot_inner))
                         .h(px(dot_inner))
                         .rounded(theme.geometry.radius_pill)
-                        .bg(theme.cursor_color(cursor_state)),
+                        .bg(dot),
                 ),
         )
 }

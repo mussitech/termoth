@@ -5,13 +5,16 @@ mod pack;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonServer, IpcEndpoint, MAX_QUEUED_INPUT_BYTES,
-    StoreConfig, default_ipc_endpoint, init_tracing, wait_for_termination_signal,
+    DaemonClient, DaemonConfig, DaemonError, IpcEndpoint, MAX_QUEUED_INPUT_BYTES, StoreConfig,
+    default_ipc_endpoint, init_tracing, normalize_local_cwd, run_daemon_process,
+    shutdown_daemon_runtime,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
@@ -20,9 +23,10 @@ use termoth_protocol::{
     TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
-use tokio::sync::oneshot;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
+/// How long `ctl spawn` waits on the filesystem to check `--cwd`.
+const CWD_CHECK_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -164,7 +168,9 @@ enum CtlAction {
         /// Shell or executable path to spawn (defaults to auto-discovered user shell).
         #[arg(long)]
         shell: Option<String>,
-        /// Working directory for the spawned process.
+        /// Working directory for the spawned process; a relative path starts from the current
+        /// directory. An unusable directory prints a warning and opens the default one. A path that
+        /// is empty, ends in whitespace or is not valid UTF-8 is refused.
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Initial terminal column width.
@@ -264,6 +270,8 @@ enum CliError {
     Daemon(#[from] DaemonError),
     #[error(transparent)]
     Pack(#[from] pack::PackError),
+    #[error("cannot use --cwd: {0}")]
+    Cwd(io::Error),
 }
 
 /// Prints a clap usage error, help or version and returns clap's exit code.
@@ -307,7 +315,8 @@ fn main() -> ExitCode {
         Err(err) => return report_parse_error(&err),
     };
 
-    if matches!(cli.command, TopCommand::Daemon(_)) {
+    let is_daemon = matches!(cli.command, TopCommand::Daemon(_));
+    if is_daemon {
         init_tracing();
     }
 
@@ -325,7 +334,11 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(dispatch(cli)) {
+    let result = runtime.block_on(dispatch(cli));
+    if is_daemon {
+        shutdown_daemon_runtime(runtime);
+    }
+    match result {
         Ok(code) => code,
         Err(err) => {
             eprintln!("termoth: {}", sanitize_terminal_text(&err.to_string()));
@@ -338,7 +351,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
         TopCommand::Pack(args) => return Ok(pack::run(args)?),
         TopCommand::Daemon(args) => run_daemon(args).await,
-        TopCommand::Ctl(args) => run_ctl(args).await,
+        TopCommand::Ctl(args) => return run_ctl(args).await.map(|()| ExitCode::SUCCESS),
         TopCommand::Asks(args) => run_asks(args).await,
         TopCommand::Hooks(args) => run_hooks(args).await,
         TopCommand::Mthop(args) => run_mthop(args).await,
@@ -354,11 +367,10 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), DaemonError> {
         None => StoreConfig::Default,
     };
 
-    let config = DaemonConfig::new(endpoint, store).with_default_mthop();
-    let server = DaemonServer::bind(config).await?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    tokio::spawn(wait_for_termination_signal(shutdown_tx));
-    server.serve_until(shutdown_rx).await
+    let config = DaemonConfig::new(endpoint, store)
+        .with_default_mthop()
+        .with_default_packs();
+    run_daemon_process(config).await
 }
 
 async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
@@ -554,7 +566,7 @@ async fn run_timeline(args: TimelineArgs) -> Result<(), DaemonError> {
     Ok(())
 }
 
-async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
+async fn run_ctl(args: CtlArgs) -> Result<(), CliError> {
     let endpoint = resolve_endpoint(args.socket.as_deref())?;
     let client = DaemonClient::connect(&endpoint).await?;
 
@@ -615,8 +627,10 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
             rows,
             title,
         } => {
+            let cwd = cwd.map(cwd_to_send).transpose()?;
+            let warning = cwd.as_deref().and_then(cwd_warning);
             let request = SpawnPaneRequest {
-                cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                cwd,
                 shell,
                 args: Vec::new(),
                 env: Vec::new(),
@@ -640,6 +654,10 @@ async fn run_ctl(args: CtlArgs) -> Result<(), DaemonError> {
                 })?;
             } else {
                 println!("{pane_id}");
+            }
+            if let Some(warning) = warning {
+                // A closed stderr must not change the exit code.
+                let _ = writeln!(io::stderr(), "termoth: warning: {warning}");
             }
         }
         CtlAction::Send {
@@ -751,6 +769,63 @@ fn read_bounded_stdin() -> Result<Vec<u8>, DaemonError> {
         ));
     }
     Ok(buf)
+}
+
+/// `--cwd` as the daemon is to receive it. A `file://` URI goes as it is; a path is made
+/// absolute against this process's current directory, which the daemon does not share.
+fn cwd_to_send(dir: PathBuf) -> Result<String, CliError> {
+    let is_uri = dir.to_str().is_some_and(|dir| {
+        let head = dir.trim_start().get(..7);
+        head.is_some_and(|head| head.eq_ignore_ascii_case("file://"))
+    });
+    let dir = if is_uri {
+        dir
+    } else {
+        std::path::absolute(dir).map_err(CliError::Cwd)?
+    };
+    let refuse = |why: &str| CliError::Cwd(io::Error::other(why.to_owned()));
+    let sent = dir
+        .into_os_string()
+        .into_string()
+        .map_err(|_| refuse("the path is not valid UTF-8"))?;
+    // The daemon trims what it gets, which can name another directory.
+    let trimmed = if is_uri {
+        sent.trim_end() != sent
+    } else {
+        normalize_local_cwd(&sent).is_some_and(|used| used != sent)
+    };
+    if trimmed {
+        return Err(refuse(
+            "the daemon drops the whitespace at the end of this path",
+        ));
+    }
+    Ok(sent)
+}
+
+/// What to tell the caller when the pane is not going to open in `sent`, judged as the
+/// daemon judges it: by [`normalize_local_cwd`] and then by whether it is a directory.
+fn cwd_warning(sent: &str) -> Option<String> {
+    let is_dir = match normalize_local_cwd(sent) {
+        None => Some(false),
+        Some(dir) => {
+            // On its own thread, so that a stalled mount does not hold the command.
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()));
+            });
+            rx.recv_timeout(CWD_CHECK_WAIT).ok()
+        }
+    };
+    let outcome = match is_dir {
+        Some(true) => return None,
+        Some(false) => "is not a usable directory; the pane opens in the default directory",
+        None => "could not be checked; the pane may open in the default directory",
+    };
+    let shown = Redactor::new().map_or_else(
+        |_| "(not shown)".to_owned(),
+        |redactor| redactor.redact_and_sanitize(sent, true, usize::MAX),
+    );
+    Some(format!("--cwd {shown} {outcome}"))
 }
 
 /// Strips ANSI CSI/OSC escape sequences, C0/C1 controls, Unicode BiDi overrides, and
@@ -991,6 +1066,19 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), DaemonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A script acts in the directory it named, so no other one may be opened in silence.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_cwd_is_never_swapped_for_another_directory() -> Result<(), CliError> {
+        assert!(cwd_to_send("/work/project ".into()).is_err());
+        assert!(cwd_to_send("file:///work/project ".into()).is_err());
+        let uri = "file://localhost/work/a%20";
+        assert_eq!(cwd_to_send(uri.into())?, uri);
+        let relative = PathBuf::from(cwd_to_send("project".into())?);
+        assert!(relative.is_absolute() && relative.ends_with("project"));
+        Ok(())
+    }
 
     #[test]
     fn sha256_hex_parser_accepts_valid_64_hex_and_rejects_malformed_inputs()

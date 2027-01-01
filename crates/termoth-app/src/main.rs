@@ -7,6 +7,7 @@
     windows_subsystem = "windows"
 )]
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 #[cfg(not(target_os = "macos"))]
@@ -177,10 +178,14 @@ fn main() -> ExitCode {
         let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(window, cx))
         });
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_| {
             if let Err(err) = open_task.await {
                 tracing::error!(error = %err, "failed to open Termoth desktop window");
-                cx.update(|cx| cx.quit());
+                // The log can be filtered out; this line cannot. A closed stderr is ignored.
+                let _ = writeln!(std::io::stderr(), "termoth: could not open the window");
+                // Quitting through the platform exits with success, and on macOS `run` never
+                // returns. No window means no view, so there is nothing to tear down.
+                std::process::exit(1);
             }
         })
         .detach();

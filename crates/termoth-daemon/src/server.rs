@@ -1,9 +1,12 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
@@ -16,9 +19,12 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
+use crate::cwd_probe::{CwdProbes, Unused};
 use crate::pane_actor::{
-    ClientId, PaneHandle, PaneSpawnParams, validate_spawn_request, validate_terminal_size,
+    ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
+    validate_terminal_size,
 };
+use crate::pane_start::PaneStarts;
 use crate::store_worker::StoreHandle;
 use crate::transport::{
     BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
@@ -30,6 +36,11 @@ const MAX_KEY_EVENT_LEN: usize = 64;
 const MAX_INFLIGHT_SUBMITS_PER_CONN: usize = 16;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Soft limit on open files that the daemon asks for. At 64 panes and 64 clients it holds about
+/// 400 descriptors, and macOS may start a process with 256. Programs in panes inherit the value,
+/// so it is no higher than what `select()` can take.
+#[cfg(unix)]
+const OPEN_FILE_LIMIT: u64 = 1024;
 
 #[derive(Default)]
 struct PaneRegistry {
@@ -43,10 +54,13 @@ struct DaemonState {
     store: StoreHandle,
     redactor: Arc<Redactor>,
     control_plane: Arc<ControlPlane>,
+    cwd_probes: CwdProbes,
+    pane_starts: PaneStarts,
     panes: StdMutex<PaneRegistry>,
     pane_slots: Arc<Semaphore>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
+    instance_id: u64,
     next_client_id: AtomicU64,
     exited_tx: mpsc::UnboundedSender<PaneId>,
     shutdown_requested: AtomicBool,
@@ -90,10 +104,33 @@ impl DaemonState {
             .try_acquire_owned()
             .map_err(|_| DaemonError::LimitExceeded("maximum live pane limit reached"))?;
 
+        let requested = match request.cwd.as_deref().map(normalize_local_cwd) {
+            Some(Some(dir)) => Some(self.cwd_probes.find_dir(PathBuf::from(dir)).await),
+            Some(None) => Some(Err(Unused::Invalid)),
+            None => None,
+        };
+        // Registered before the check, so no later request to stop is missed.
+        let shutdown_notified = self.shutdown_notify.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        // The daemon may have been told to stop during that wait.
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Err(DaemonError::ShuttingDown);
+        }
+
         let pane_id = PaneId(self.next_pane_id.fetch_add(1, Ordering::Relaxed));
-        let handle = PaneHandle::spawn(PaneSpawnParams {
+        if let Some(Err(cause)) = &requested {
+            tracing::info!(
+                %pane_id,
+                ?cause,
+                "spawn cwd not used; starting in the default directory"
+            );
+        }
+        let cwd = requested.and_then(Result::ok);
+        let params = PaneSpawnParams {
             pane_id,
             request,
+            cwd,
             initial_title,
             pane_config: self.config.pane_config,
             pty_grace_period_ms: self.config.pty_grace_period_ms,
@@ -104,7 +141,13 @@ impl DaemonState {
             store: self.store.clone(),
             redactor: Arc::clone(&self.redactor),
             exited_tx: self.exited_tx.clone(),
-        })?;
+        };
+        // A stop does not wait for the process to start.
+        let handle = tokio::select! {
+            biased;
+            () = &mut shutdown_notified => return Err(DaemonError::ShuttingDown),
+            spawned = PaneHandle::spawn(params, &self.pane_starts) => spawned?,
+        };
 
         // Synchronously register the spawned handle BEFORE any `.await` so `abort_all()` during
         // shutdown can never drop a live `PaneHandle` before it is tracked for reaping.
@@ -200,12 +243,17 @@ impl DaemonServer {
         // Claimed first, so a duplicate daemon learns it should connect instead.
         let claim = EndpointClaim::acquire(config.endpoint.clone()).await?;
         let store = StoreHandle::open(&config.store)?;
+        #[cfg(unix)]
+        raise_open_file_limit();
         let started = ControlPlane::new(
             store.clone(),
             Arc::clone(&redactor),
             config.mthop_db_path.clone(),
             config.workspace_roots.clone(),
         )
+        .map(|control_plane| {
+            control_plane.with_packs(config.packs_dir.clone(), config.pack_scan_interval)
+        })
         .and_then(|control_plane| Ok((Arc::new(control_plane), claim.listen()?)));
         let (control_plane, listener) = match started {
             Ok(started) => started,
@@ -226,11 +274,14 @@ impl DaemonServer {
             store,
             redactor,
             control_plane,
+            cwd_probes: CwdProbes::default(),
+            pane_starts: PaneStarts::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
+            instance_id: random_instance_id(),
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -389,6 +440,9 @@ impl DaemonServer {
         let close_timeout = Duration::from_millis(self.state.config.pty_grace_period_ms)
             .saturating_add(Duration::from_secs(5));
 
+        // A start under way closes its own process; give it the time a pane gets.
+        let starts_settled = tokio::time::timeout(close_timeout, self.state.pane_starts.settled());
+
         let mut close_tasks = Vec::with_capacity(live_handles.len() + closing_handles.len());
         for handle in live_handles.into_iter().chain(closing_handles) {
             close_tasks.push(tokio::spawn(async move {
@@ -401,12 +455,53 @@ impl DaemonServer {
 
         // Commits queued writes and releases the database. On timeout the worker keeps the
         // database lock until it really stops.
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.store.close()).await;
+        if tokio::time::timeout(Duration::from_secs(5), self.state.store.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("store close timed out; queued writes may be lost");
+        }
         self.listener.cleanup_socket();
         drop(self.listener);
+        // Last: a caller that gives up on this wait has lost nothing else of the shutdown.
+        let _ = starts_settled.await;
         tracing::info!("termothd shutdown complete");
         Ok(())
     }
+}
+
+/// Raises the soft limit on open files to [`OPEN_FILE_LIMIT`], or to the hard limit if that is
+/// lower. Never lowers it.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit
+        .maximum
+        .map_or(OPEN_FILE_LIMIT, |hard| hard.min(OPEN_FILE_LIMIT));
+    // `None` is no limit at all.
+    if limit.current.is_some_and(|soft| soft < wanted) {
+        let raised = Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if let Err(err) = setrlimit(Resource::Nofile, raised) {
+            tracing::warn!(error = %err, "failed to raise the open file limit");
+        }
+    }
+}
+
+/// An id for this daemon start, from the standard library's randomly keyed hasher. Not a secret.
+fn random_instance_id() -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos()),
+    );
+    hasher.finish()
 }
 
 /// Aborts a spawned connection writer task if the owning connection handler is cancelled or times
@@ -645,6 +740,10 @@ async fn dispatch_client_message(
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
         }),
+        ClientMessage::DaemonInfo => DispatchOutcome::Reply(DaemonMessage::DaemonInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            instance_id: state.instance_id,
+        }),
         ClientMessage::ListPanes => {
             let panes = state.list_panes().await;
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
@@ -823,14 +922,14 @@ async fn dispatch_client_message(
         },
         ClientMessage::SubmitApproval(_) => DispatchOutcome::Handled,
         ClientMessage::ListPendingAsks => {
-            let active_cwds: Vec<PathBuf> = state
-                .list_panes()
-                .await
-                .into_iter()
-                .filter_map(|pane| pane.cwd.map(PathBuf::from))
-                .collect();
-            let asks = state.control_plane.list_pending_asks(active_cwds).await;
+            let panes = active_pane_cwds(state).await;
+            let asks = state.control_plane.list_pending_asks(panes).await;
             DispatchOutcome::Reply(DaemonMessage::PendingAsksList { asks })
+        }
+        ClientMessage::ListPacks => {
+            let panes = active_pane_cwds(state).await;
+            let packs = state.control_plane.list_packs(panes);
+            DispatchOutcome::Reply(DaemonMessage::PacksList { packs })
         }
         ClientMessage::ListMthopPeers => {
             let peers = state.control_plane.list_mthop_peers().await;
@@ -850,6 +949,15 @@ async fn dispatch_client_message(
         }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
+}
+
+async fn active_pane_cwds(state: &Arc<DaemonState>) -> Vec<(PaneId, PathBuf)> {
+    state
+        .list_panes()
+        .await
+        .into_iter()
+        .filter_map(|pane| Some((pane.pane_id, PathBuf::from(pane.cwd?))))
+        .collect()
 }
 
 fn optional_reply(req_id: u64, msg: DaemonMessage) -> DispatchOutcome {

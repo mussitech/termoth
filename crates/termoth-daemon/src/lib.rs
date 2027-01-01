@@ -21,8 +21,12 @@
 
 mod client;
 mod control_plane;
+mod cwd_probe;
 mod lock_file;
+mod offload;
 mod pane_actor;
+mod pane_start;
+mod scan_monitor;
 mod server;
 mod store_worker;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
@@ -32,8 +36,11 @@ mod sys;
 mod transport;
 
 use std::fmt;
-use std::path::PathBuf;
-use std::time::Duration;
+#[cfg(unix)]
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
@@ -45,10 +52,11 @@ use termoth_redact::RedactError;
 use termoth_store::StoreError;
 use termoth_timeline::TimelineError;
 use termoth_vt::{KeyModeState, PaneConfig, RenderFrameDelta, VtError};
+use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
-pub use client::{DaemonClient, DaemonEventStream};
+pub use client::{DaemonClient, DaemonEventStream, DaemonIdentity};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
     sanitize_ipc_error_message,
@@ -56,6 +64,7 @@ pub use control_plane::{
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
 };
+pub use pane_start::{PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK};
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
 pub use transport::{
@@ -216,6 +225,10 @@ pub enum StoreConfig {
     InMemory,
 }
 
+const DEFAULT_PACK_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a daemon process that is done waits for its blocking threads before it exits.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Configuration for binding and running [`DaemonServer`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -241,6 +254,10 @@ pub struct DaemonConfig {
     pub mthop_db_path: Option<PathBuf>,
     /// Additional workspace root directories scanned read-only for P3 pending-decision files.
     pub workspace_roots: Vec<PathBuf>,
+    /// Directory of TOML workflow packs (`None` loads none).
+    pub packs_dir: Option<PathBuf>,
+    /// Minimum time between two reads of the packs and their watch files.
+    pub pack_scan_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -259,13 +276,15 @@ impl DaemonConfig {
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
             mthop_db_path: termoth_adapters::default_mthop_db_path().ok(),
             workspace_roots: Vec::new(),
+            packs_dir: termoth_adapters::default_packs_dir().ok(),
+            pack_scan_interval: DEFAULT_PACK_SCAN_INTERVAL,
         })
     }
 
     /// Builds a daemon configuration targeting an explicit IPC endpoint and store configuration.
     ///
-    /// Leaves `mthop_db_path = None` and `workspace_roots = []` by default so isolated instances
-    /// and tests never read host `mthop` state unless configured explicitly.
+    /// Leaves `mthop_db_path = None`, `packs_dir = None` and `workspace_roots = []` by default so
+    /// isolated instances and tests never read host state unless configured explicitly.
     #[must_use]
     pub fn new(endpoint: IpcEndpoint, store: StoreConfig) -> Self {
         Self {
@@ -280,7 +299,16 @@ impl DaemonConfig {
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
             mthop_db_path: None,
             workspace_roots: Vec::new(),
+            packs_dir: None,
+            pack_scan_interval: DEFAULT_PACK_SCAN_INTERVAL,
         }
+    }
+
+    /// Loads the user's workflow packs directory when resolvable.
+    #[must_use]
+    pub fn with_default_packs(mut self) -> Self {
+        self.packs_dir = termoth_adapters::default_packs_dir().ok();
+        self
     }
 
     /// Enables default read-only `mthop` v5 discovery on this daemon configuration when resolvable.
@@ -474,8 +502,86 @@ pub fn init_tracing() {
         .try_init();
 }
 
+/// Builds the command that starts `termothd` in the background, apart from whatever launched it.
+///
+/// On Unix the daemon leads its own process group, so the launching terminal's `Ctrl+C` and
+/// hang-up do not reach it. Its standard streams are null, so nothing fails once that terminal is
+/// gone. On Windows it gets no console window.
+#[must_use]
+pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Runs a daemon process until it is told to stop: what `termothd` and `termoth daemon` share.
+///
+/// Must be called from within a Tokio runtime. A daemon hosted inside another program uses
+/// [`DaemonServer`] directly and leaves that program's signals alone.
+pub async fn run_daemon_process(config: DaemonConfig) -> Result<(), DaemonError> {
+    // Before binding, so that a terminal closing during startup is already survived.
+    survive_hangup_when_detached();
+    let server = DaemonServer::bind(config).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(wait_for_termination_signal(shutdown_tx));
+    server.serve_until(shutdown_rx).await
+}
+
+/// Shuts down the runtime of a daemon process, after [`run_daemon_process`] has returned.
+///
+/// Dropping a runtime waits for its blocking threads without a limit, and one may never return,
+/// such as a write to a pane that nothing reads or a read from a stalled mount. The process would
+/// then stay, with its socket already gone. Anything still running after a short wait is left to
+/// end with the process.
+pub fn shutdown_daemon_runtime(runtime: Runtime) {
+    let started = Instant::now();
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    // The runtime does not say whether it gave up, only the time taken does.
+    if started.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
+        tracing::warn!("exiting with blocking work still running");
+    }
+}
+
+/// Keeps the daemon alive through `SIGHUP` when no standard stream is a terminal.
+///
+/// A terminal closing may signal every process still attached to it, including a background
+/// daemon. A daemon run by hand in a terminal keeps the default and stops. A handler is used
+/// rather than ignoring the signal, so that programs started by the daemon get the default back.
+/// Must be called from within a Tokio runtime. Does nothing outside Unix.
+fn survive_hangup_when_detached() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal()
+        {
+            return;
+        }
+        // The handler stays installed for the life of the process after the stream is dropped.
+        if let Err(err) = signal(SignalKind::hangup()) {
+            tracing::warn!(error = %err, "failed to handle SIGHUP");
+        }
+    }
+}
+
 /// Waits for `Ctrl+C` (or `SIGTERM` on Unix) and signals graceful daemon shutdown on `shutdown_tx`.
-pub async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
+async fn wait_for_termination_signal(shutdown_tx: oneshot::Sender<()>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

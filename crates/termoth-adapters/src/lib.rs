@@ -19,6 +19,7 @@ mod fs_guard;
 
 pub mod agents;
 pub mod mthop;
+pub mod pack_watch;
 pub mod packs;
 pub mod traits;
 pub mod work_state;
@@ -28,6 +29,10 @@ pub use fs_guard::validate_real_directory;
 pub use mthop::{
     MTHOP_SCHEMA_VERSION, MthopBridge, MthopSnapshot, MthopWalWatcher, MthopWatchSignal,
     default_mthop_db_path,
+};
+pub use pack_watch::{
+    MAX_PACK_ASKS, MAX_PACK_SCAN_BYTES, MAX_PACK_SCAN_LOOKUPS, PackAsk, PackScan, counted,
+    notice_ask, scan_packs,
 };
 pub use packs::{
     AgentCaps, DEFAULT_HOOK_TIMEOUT_MS, LoadedPack, MAX_HOOK_TIMEOUT_MS, MAX_PACK_BYTES,

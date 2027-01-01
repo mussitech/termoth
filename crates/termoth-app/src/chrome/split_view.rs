@@ -17,7 +17,7 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
-    render_inline_rename_input, session_glyph_with_status, srgb, ui_label_font,
+    chrome_glyph_ink, render_inline_rename_input, session_glyph_with_status, srgb, ui_label_font,
 };
 
 /// Callback invoked continuously while dragging a split divider handle.
@@ -459,6 +459,7 @@ fn render_pane_header_bar(
                     cursor_state,
                     14.0,
                     is_focused,
+                    chrome_glyph_ink(theme),
                 ))
                 .child(title_el),
         )

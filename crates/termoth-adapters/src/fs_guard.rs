@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use termoth_redact::{Redactor, is_unsafe_invisible_or_control};
 
@@ -169,6 +169,11 @@ pub(crate) fn validate_regular_file_not_symlink(path: &Path) -> Result<Metadata,
 
 /// Verifies `dir` exists as a real non-symlink directory (and non-reparse-point on Windows).
 pub(crate) fn validate_real_dir_not_symlink(dir: &Path) -> Result<Metadata, AdapterError> {
+    // A trailing separator or `/.` would make the lookup follow a link. Windows looks up `dir` as
+    // given, since without the separator `ws \` would name `ws`; a link spelled with one is not
+    // proven to be refused there.
+    #[cfg(unix)]
+    let dir = dir.components().as_path();
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || is_reparse_point(&meta) {
         return Err(AdapterError::UnsafePath {
@@ -192,8 +197,37 @@ pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Whether a component ends in a dot or a space. Win32 drops them, so without the `\\?\` prefix
+/// such a path would open a different directory.
+pub(crate) fn has_trailing_dot_or_space(path: &Path) -> bool {
+    path.components().any(|part| {
+        matches!(part, Component::Normal(name)
+            if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
+    })
+}
+
+/// The directory `root` names, following links, so that everything under it can be checked as
+/// under any other real directory.
+pub(crate) fn resolve_root_directory(root: &Path) -> Result<PathBuf, AdapterError> {
+    validate_absolute_local_dir_path(root)?;
+    let resolved = fs::canonicalize(root)?;
+    // Windows resolves to a `\\?\C:\` path, which the checks would take for a network one.
+    #[cfg(windows)]
+    let resolved = match resolved.to_str().and_then(|raw| raw.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => resolved,
+    };
+    if cfg!(windows) && has_trailing_dot_or_space(&resolved) {
+        return Err(AdapterError::UnsafePath {
+            reason: "directory names must not end in a dot or a space",
+        });
+    }
+    validate_real_directory(&resolved)?;
+    Ok(resolved)
+}
+
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UnixFileIdentity {
     pub(crate) dev: u64,
     pub(crate) ino: u64,
@@ -206,6 +240,28 @@ pub(crate) fn unix_file_identity(meta: &Metadata) -> UnixFileIdentity {
     UnixFileIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+    }
+}
+
+/// Names one file however its path is spelled: a case-insensitive disk opens `A.md` and `a.md`
+/// as the same file, a case-sensitive one does not.
+#[cfg(unix)]
+pub(crate) type FileKey = UnixFileIdentity;
+
+/// The resolved path, which Windows returns in the casing stored on disk.
+#[cfg(not(unix))]
+pub(crate) type FileKey = PathBuf;
+
+fn file_key(path: &Path, meta: &Metadata) -> Result<FileKey, AdapterError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(unix_file_identity(meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(fs::canonicalize(path)?)
     }
 }
 
@@ -276,6 +332,15 @@ pub(crate) fn read_bounded_utf8_file(
     max_bytes: usize,
 ) -> Result<String, AdapterError> {
     let (file, open_meta) = open_verified_regular_file(path)?;
+    read_open_utf8_file(file, &open_meta, max_bytes, &mut 0)
+}
+
+fn read_open_utf8_file(
+    file: File,
+    open_meta: &Metadata,
+    max_bytes: usize,
+    spent: &mut usize,
+) -> Result<String, AdapterError> {
     let max_u64 = max_bytes as u64;
     if open_meta.len() > max_u64 {
         return Err(AdapterError::FileTooLarge {
@@ -287,7 +352,9 @@ pub(crate) fn read_bounded_utf8_file(
     let initial_cap = usize::try_from(open_meta.len()).unwrap_or(0).min(max_bytes);
     let mut buf = Vec::with_capacity(initial_cap);
     let read_limit = max_u64.saturating_add(1);
-    file.take(read_limit).read_to_end(&mut buf)?;
+    let read = file.take(read_limit).read_to_end(&mut buf);
+    *spent = spent.saturating_add(buf.len());
+    read?;
     if buf.len() > max_bytes {
         return Err(AdapterError::FileTooLarge {
             actual: buf.len() as u64,
@@ -297,6 +364,73 @@ pub(crate) fn read_bounded_utf8_file(
 
     String::from_utf8(buf)
         .map_err(|_| AdapterError::Io(std::io::Error::new(ErrorKind::InvalidData, "invalid UTF-8")))
+}
+
+/// Joins `relative` onto `root`, requiring the root and every directory on the way to be a real
+/// directory, so no symlink can lead the path outside `root`.
+fn checked_path_under(root: &Path, relative: &Path) -> Result<PathBuf, AdapterError> {
+    validate_real_directory(root)?;
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(AdapterError::UnsafePath {
+                reason: "path must stay inside its root",
+            });
+        };
+        path.push(name);
+        if parts.peek().is_some() {
+            validate_real_dir_not_symlink(&path)?;
+        }
+    }
+    Ok(path)
+}
+
+/// Identity and size of the regular file at `relative` under `root`, without opening it.
+pub(crate) fn stat_file_under(
+    root: &Path,
+    relative: &Path,
+) -> Result<(FileKey, u64), AdapterError> {
+    let path = checked_path_under(root, relative)?;
+    let meta = validate_regular_file_not_symlink(&path)?;
+    Ok((file_key(&path, &meta)?, meta.len()))
+}
+
+/// [`read_bounded_utf8_file`] for a path that must stay under `root`, checked at read time.
+/// `spent` grows by every byte read, also when the result is an error.
+///
+/// Unix also refuses hard-linked files, since they can name a file outside the root, and compares
+/// the file identity after the read. Windows only repeats the link and reparse-point checks after
+/// the read: hard links are accepted there, and a directory swapped for a link and back during the
+/// read goes unnoticed.
+pub(crate) fn read_bounded_utf8_file_under(
+    root: &Path,
+    relative: &Path,
+    max_bytes: usize,
+    spent: &mut usize,
+) -> Result<String, AdapterError> {
+    let path = checked_path_under(root, relative)?;
+    let (file, open_meta) = open_verified_regular_file(&path)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&open_meta) > 1 {
+        return Err(AdapterError::UnsafePath {
+            reason: "hard-linked files are not permitted",
+        });
+    }
+    let content = read_open_utf8_file(file, &open_meta, max_bytes, spent)?;
+    // A directory swapped for a symlink between the check and the open is caught here: the
+    // symlink-free path must still name the file that was read.
+    checked_path_under(root, relative)?;
+    let after = validate_regular_file_not_symlink(&path)?;
+    #[cfg(unix)]
+    if unix_file_identity(&after) != unix_file_identity(&open_meta) {
+        return Err(AdapterError::UnsafePath {
+            reason: "file changed concurrently while reading",
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = after;
+    Ok(content)
 }
 
 /// Truncates `input` safely to at most `max_bytes` on a valid UTF-8 character boundary.

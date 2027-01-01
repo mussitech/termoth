@@ -1,4 +1,5 @@
 use core::fmt;
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -10,8 +11,8 @@ use termoth_protocol::MAX_APPROVAL_TIMEOUT_MS;
 
 use crate::AdapterError;
 use crate::fs_guard::{
-    is_disallowed_control, read_bounded_utf8_file, validate_absolute_local_dir_path,
-    validate_real_dir_not_symlink,
+    has_trailing_dot_or_space, is_disallowed_control, read_bounded_utf8_file,
+    validate_absolute_local_dir_path, validate_real_dir_not_symlink,
 };
 
 /// Maximum file size accepted for a TOML workflow pack manifest (128 KiB).
@@ -39,6 +40,7 @@ const MAX_PACK_DESCRIPTION_BYTES: usize = 512;
 const MAX_HOOK_TAG_BYTES: usize = 64;
 const MAX_HOOK_COMMAND_BYTES: usize = 4 * 1024;
 const MAX_WATCH_PATH_BYTES: usize = 1024;
+const MAX_WATCH_PATH_COMPONENTS: usize = 16;
 
 const fn default_hook_timeout_ms() -> u64 {
     DEFAULT_HOOK_TIMEOUT_MS
@@ -353,6 +355,20 @@ fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {
     for (idx, wf) in pack.watch_files.iter_mut().enumerate() {
         validate_watch_file(wf, idx)?;
     }
+    let mut paths = HashSet::new();
+    // Exact spelling only: a case-sensitive disk holds `A.md` and `a.md` as two files, and the
+    // scan reads each file once however it is spelled.
+    for (idx, wf) in pack.watch_files.iter().enumerate() {
+        let normalized: PathBuf = Path::new(&wf.path)
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir))
+            .collect();
+        if !paths.insert(normalized) {
+            return Err(AdapterError::InvalidPack {
+                reason: format!("watch_files[{idx}].path is listed twice"),
+            });
+        }
+    }
 
     Ok(())
 }
@@ -504,6 +520,32 @@ fn unsafe_watch_path_reason(path_str: &str) -> Option<&'static str> {
             .is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'.'))
     }) {
         return Some("must not contain '..' path traversal");
+    }
+    if path_str
+        .split(['/', '\\'])
+        .any(|segment| has_trailing_dot_or_space(Path::new(segment)))
+    {
+        return Some("must not contain a component ending in a dot or a space");
+    }
+    if path_str
+        .split(['/', '\\'])
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .count()
+        > MAX_WATCH_PATH_COMPONENTS
+    {
+        return Some("has too many components");
+    }
+    if path_str
+        .split(['/', '\\'])
+        .any(|segment| segment != "." && segment.starts_with('.'))
+    {
+        return Some("must not name hidden files or directories");
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Some("must name a '.md' file");
     }
     None
 }

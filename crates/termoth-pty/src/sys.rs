@@ -159,8 +159,8 @@ pub(crate) mod unix_reader {
 
     /// Interruptible POSIX PTY master reader backed by `poll(2)` + a self-pipe wakeup channel.
     ///
-    /// Leaves the underlying PTY master file description in blocking mode so shared open file
-    /// description flags (`O_NONBLOCK`) never disturb the master or writer descriptors.
+    /// Never changes the flags of the PTY master's open file description, which the master and the
+    /// writer share. On Linux the writer makes it non-blocking, so reading tolerates `EAGAIN`.
     pub(crate) struct UnixPtyReader {
         pty_fd: OwnedFd,
         wake_read: OwnedFd,
@@ -268,7 +268,11 @@ pub(crate) mod unix_reader {
                     };
                     if n < 0 {
                         let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
+                        // `WouldBlock`: nothing to read after all, so wait in `poll` again.
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) {
                             continue;
                         }
                         if err.raw_os_error() == Some(libc::EIO) {
@@ -283,7 +287,7 @@ pub(crate) mod unix_reader {
         }
     }
 
-    fn dup_cloexec(master_fd: RawFd) -> io::Result<OwnedFd> {
+    pub(super) fn dup_cloexec(master_fd: RawFd) -> io::Result<OwnedFd> {
         if master_fd < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -317,7 +321,7 @@ pub(crate) mod unix_reader {
         Ok((read_end, write_end))
     }
 
-    fn set_cloexec_and_nonblock(fd: &OwnedFd) -> io::Result<()> {
+    pub(super) fn set_cloexec_and_nonblock(fd: &OwnedFd) -> io::Result<()> {
         let raw = fd.as_raw_fd();
         // SAFETY: `raw` is a valid open descriptor owned by `fd`.
         let fd_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
@@ -339,6 +343,153 @@ pub(crate) mod unix_reader {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// PTY input writer that a close can always stop.
+///
+/// A blocking write to a Linux PTY master whose input buffer is full does not return when the
+/// child is killed, or even once every slave descriptor is closed. So the master is made
+/// non-blocking and the wait for room happens in `poll(2)`, where it can be given up.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_writer {
+    use super::unix_reader::{dup_cloexec, set_cloexec_and_nonblock};
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    /// How long a wait for room may go without noticing [`WriterGate::stop`].
+    const STOP_CHECK_MS: u8 = 50;
+
+    /// Waits for room in the PTY input buffer until told to stop.
+    pub(crate) struct WriterGate {
+        /// Owned, so that `poll` can never watch a closed and reused descriptor number.
+        master: File,
+        stopped: AtomicBool,
+    }
+
+    impl WriterGate {
+        pub(crate) fn stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+
+        /// `true` once the PTY takes input again, `false` after [`Self::stop`] or a hangup.
+        pub(crate) fn wait_for_room(&self) -> io::Result<bool> {
+            while !self.stopped.load(Ordering::Acquire) {
+                let mut fds = libc::pollfd {
+                    fd: self.master.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `fds` is one initialized `pollfd`, matching the count of 1, and its
+                // descriptor is owned by `self` for the whole call.
+                let rc = unsafe { libc::poll(&mut fds, 1, STOP_CHECK_MS.into()) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                } else if (fds.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return Ok(false);
+                } else if (fds.revents & libc::POLLOUT) != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        /// The terminal's end-of-file character, unless it is disabled or cannot be read.
+        fn eof_char(&self) -> Option<u8> {
+            let mut termios = MaybeUninit::<libc::termios>::zeroed();
+            // SAFETY: the descriptor is owned by `self` and `termios` is a valid writable pointer.
+            if unsafe { libc::tcgetattr(self.master.as_raw_fd(), termios.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `termios` is plain integers, zeroed above and filled by `tcgetattr(3)`.
+            let eof = unsafe { termios.assume_init() }.c_cc[libc::VEOF];
+            (eof != 0).then_some(eof)
+        }
+    }
+
+    /// Used instead of `portable_pty`'s writer, whose drop always sends a newline and EOF: after
+    /// a cut write, those would make a surviving shell run the part of the line it got.
+    pub(crate) struct LinuxPtyWriter {
+        gate: Arc<WriterGate>,
+        /// A write failed, so the input may end in the middle of a line.
+        cut: bool,
+    }
+
+    impl LinuxPtyWriter {
+        /// Writes to the master `master_fd`, making it non-blocking. The slave is a separate
+        /// open file description, so the child's side stays blocking.
+        pub(crate) fn new(master_fd: RawFd) -> io::Result<(Self, Arc<WriterGate>)> {
+            let fd = dup_cloexec(master_fd)?;
+            set_cloexec_and_nonblock(&fd)?;
+            let gate = Arc::new(WriterGate {
+                master: File::from(fd),
+                stopped: AtomicBool::new(false),
+            });
+            let writer = Self {
+                gate: Arc::clone(&gate),
+                cut: false,
+            };
+            Ok((writer, gate))
+        }
+
+        fn write_when_room(&self, buf: &[u8]) -> io::Result<usize> {
+            let mut refused_after_room = false;
+            loop {
+                match (&self.gate.master).write(buf) {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    result => return result,
+                }
+                // Should `poll` report room that the write then refuses, do not spin on it.
+                if refused_after_room {
+                    thread::sleep(Duration::from_millis(STOP_CHECK_MS.into()));
+                }
+                if !self.gate.wait_for_room()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PTY closed with input still unwritten",
+                    ));
+                }
+                refused_after_room = true;
+            }
+        }
+    }
+
+    impl Write for LinuxPtyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let result = self.write_when_room(buf);
+            // `write_all` retries an interrupted write, so that one cuts nothing.
+            if let Err(err) = &result
+                && err.kind() != io::ErrorKind::Interrupted
+            {
+                self.cut = true;
+            }
+            result
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for LinuxPtyWriter {
+        /// Ends the input as `portable_pty`'s writer does, unless a write was cut.
+        fn drop(&mut self) {
+            if !self.cut
+                && let Some(eof) = self.gate.eof_char()
+            {
+                // Refused when the input buffer is full; there is nothing to do about it here.
+                let _ = (&self.gate.master).write_all(&[b'\n', eof]);
+            }
+        }
     }
 }
 

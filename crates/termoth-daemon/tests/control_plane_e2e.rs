@@ -19,9 +19,9 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PaneId,
-    PendingAskPriority, PendingAskSource, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
-    TimelineActor, encode_frame,
+    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PackStatus, PaneId,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
@@ -665,7 +665,15 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     });
     let _p0_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
 
-    let asks = client.list_pending_asks().await?;
+    // A slow read of the decision file shows in a later reply.
+    let asks = poll_asks(&client, |asks| {
+        asks.len() >= 4
+            && asks.iter().any(|ask| {
+                ask.source == PendingAskSource::DecisionFile
+                    && ask.title.contains(&expected_aws_tag)
+            })
+    })
+    .await?;
     assert_eq!(asks.len(), 4, "expected P0, P1, P2, P3 asks: {asks:?}");
     let priorities: Vec<PendingAskPriority> = asks.iter().map(|a| a.priority).collect();
     assert_eq!(
@@ -1727,5 +1735,92 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .map_err(|_| "timed out waiting for daemon shutdown")???;
+    Ok(())
+}
+
+async fn poll_asks(
+    client: &DaemonClient,
+    done: impl Fn(&[PendingAskSummary]) -> bool,
+) -> Result<Vec<PendingAskSummary>, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let asks = client.list_pending_asks().await?;
+        if done(&asks) {
+            return Ok(asks);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("pending asks never settled: {asks:?}").into());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("pck")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let packs_dir = tmp.path().join("packs");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&packs_dir)?;
+    fs::create_dir_all(ws_dir.join("notes"))?;
+    fs::write(packs_dir.join("broken.toml"), "[pack")?;
+    fs::write(
+        packs_dir.join("good.toml"),
+        "[pack]\nid = \"good\"\nname = \"Good\"\nversion = \"1\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"notes/open.md\"\n\
+         [agent_caps]\nday_limit = 3\n",
+    )?;
+    let decisions = ws_dir.join("notes").join("open.md");
+    fs::write(&decisions, "- Ship it? | yes / no | yes\n")?;
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    config.workspace_roots = vec![ws_dir];
+    config.packs_dir = Some(packs_dir);
+    config.pack_scan_interval = Duration::ZERO;
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let client = DaemonClient::connect(&endpoint).await?;
+
+    // Packs are scanned in the background, so a change shows up a poll or so later.
+    let raised =
+        |asks: &[PendingAskSummary]| asks.iter().any(|ask| ask.title.starts_with("[pack "));
+    let cleared = |asks: &[PendingAskSummary]| !raised(asks);
+    let mut asks = poll_asks(&client, raised).await?;
+    // The broken pack file is said in the list too.
+    assert_eq!(asks.len(), 2, "expected one notice and one ask: {asks:?}");
+    asks.retain(|ask| ask.title.starts_with("[pack "));
+    assert_eq!(asks[0].source, PendingAskSource::DecisionFile);
+    assert_eq!(asks[0].priority, PendingAskPriority::P3Decision);
+    assert_eq!(asks[0].approval_id, None);
+    assert_eq!(asks[0].title, "[pack good] Ship it?");
+
+    let packs = client.list_packs().await?;
+    let statuses: Vec<_> = packs
+        .iter()
+        .map(|pack| (pack.file_name.as_str(), pack.status, pack.day_limit))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("broken.toml", PackStatus::Invalid, None),
+            ("good.toml", PackStatus::Loaded, Some(3)),
+        ]
+    );
+
+    fs::write(&decisions, "- [x] Ship it? | yes / no | yes\n")?;
+    poll_asks(&client, cleared).await?;
+    fs::write(&decisions, "- Ship it? | yes / no | yes\n")?;
+    poll_asks(&client, raised).await?;
+    fs::remove_file(&decisions)?;
+    poll_asks(&client, cleared).await?;
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
     Ok(())
 }

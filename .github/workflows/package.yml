@@ -1,0 +1,114 @@
+name: Package
+
+# Builds the local, unsigned package on each system and proves that it starts.
+# Started by hand only. Publishes nothing and keeps no artifact.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.101.0"
+  # Keep the Zig values the same as in ci.yml.
+  ZIG_VERSION: "0.17.1"
+  ZIG_LINUX_X64_URL: "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+  ZIG_LINUX_X64_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+jobs:
+  package:
+    name: package-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    # Guard against a hang, not a target: the package build always starts clean.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            python: python3
+          - name: linux
+            os: ubuntu-latest
+            python: python3
+          - name: windows
+            os: windows-latest
+            python: python
+    # No step restores a cache or an artifact: a package must not be built from files
+    # another run could write.
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GPUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      # Downloaded on every run. The pinned digest is checked before the archive is
+      # unpacked and before any build script runs.
+      - name: Download, verify and unpack Zig
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig_dir="$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$ZIG_LINUX_X64_URL" -o "$tmp_dir/zig.tar.xz"
+          echo "${ZIG_LINUX_X64_SHA256}  $tmp_dir/zig.tar.xz" | sha256sum -c -
+          rm -rf "$zig_dir"
+          mkdir -p "$zig_dir"
+          tar -xJf "$tmp_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # artifacts.toml has no Linux digest yet, so on Linux the package command
+      # accepts only a build from the pinned source, not a prebuilt library.
+      - name: Select the pinned libghostty-vt source on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "TERMOTH_VT_FROM_SOURCE=1"
+            echo "TERMOTH_VT_ZIG=$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux/zig"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch crates (the package build is offline)
+        run: cargo fetch --locked
+
+      - name: Fetch pinned libghostty-vt archive
+        if: runner.os != 'Linux'
+        run: cargo --locked xtask fetch-vt
+
+      - name: Stage pinned ConPTY binaries
+        if: runner.os == 'Windows'
+        run: cargo --locked xtask stage-conpty
+
+      - name: Build package
+        run: cargo --locked xtask package
+
+      - name: Check, unpack and start the package
+        timeout-minutes: 5
+        run: ${{ matrix.python }} scripts/package-smoke.py

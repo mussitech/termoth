@@ -22,7 +22,7 @@ mod types;
 
 pub use error::PtyError;
 pub use queue::{BoundedOutputQueue, PtyRead};
-pub use session::{PtySession, PtyWriter};
+pub use session::{PtySession, PtyWriter, default_working_dir};
 pub use shell::{ShellInfo, ShellKind, default_shell, discover_shells};
 pub use shell_integration::{
     SHELL_INTEGRATION_ENV_KEY, StagedShellIntegration, is_shell_integration_disabled_value,

@@ -38,33 +38,53 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Cache libghostty-vt (linux x86_64)
+      # Build output has no pinned digest to check on a hit, so it is saved right
+      # after the build, before any later step can change it.
+      - name: Restore libghostty-vt (linux x86_64)
         id: vt-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/termoth/vt/1.1.0-x86_64-linux-gnu.2.28
-          key: vt-1.1.0-x86_64-linux-gnu.2.28-zig-0.17.1-e6bc7f12-a4165a3a
+          key: vt-built-1.1.0-x86_64-linux-gnu.2.28-zig-0.17.1-e6bc7f12-a4165a3a
 
-      - name: Cache Zig toolchain (linux x86_64)
+      # The cache holds the original archive. Its pinned digest is checked on every
+      # run, hit or miss.
+      - name: Restore Zig archive (linux x86_64)
         if: steps.vt-cache.outputs.cache-hit != 'true'
         id: zig-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/termoth/zig/0.17.1-x86_64-linux
-          key: zig-0.17.1-x86_64-linux-3581863e3cbc
+          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}/zig.tar.xz
+          key: zig-archive-${{ env.ZIG_VERSION }}-x86_64-linux-${{ env.ZIG_LINUX_X64_SHA256 }}
 
-      - name: Install Zig (on VT cache miss)
-        if: steps.vt-cache.outputs.cache-hit != 'true' && steps.zig-cache.outputs.cache-hit != 'true'
+      - name: Verify and unpack Zig
+        if: steps.vt-cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.zig-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           zig_dir="$HOME/.cache/termoth/zig/${ZIG_VERSION}-x86_64-linux"
+          cache_dir="$HOME/.cache/termoth/zig-archive/${ZIG_VERSION}"
+          archive="$cache_dir/zig.tar.xz"
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
-          curl --proto '=https' --tlsv1.2 -fsSL "$ZIG_LINUX_X64_URL" -o "$tmp_dir/zig.tar.xz"
-          echo "${ZIG_LINUX_X64_SHA256}  $tmp_dir/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$cache_dir"
+          if [[ "$CACHE_HIT" != "true" || ! -f "$archive" ]]; then
+            curl --proto '=https' --tlsv1.2 -fsSL "$ZIG_LINUX_X64_URL" -o "$tmp_dir/zig.tar.xz"
+            mv "$tmp_dir/zig.tar.xz" "$archive"
+          fi
+          echo "${ZIG_LINUX_X64_SHA256}  $archive" | sha256sum -c -
+          rm -rf "$zig_dir"
           mkdir -p "$zig_dir"
-          tar -xJf "$tmp_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+          tar -xJf "$archive" --strip-components=1 -C "$zig_dir"
+
+      - name: Save verified Zig archive (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true' && steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/zig-archive/${{ env.ZIG_VERSION }}/zig.tar.xz
+          key: zig-archive-${{ env.ZIG_VERSION }}-x86_64-linux-${{ env.ZIG_LINUX_X64_SHA256 }}
 
       - name: Build libghostty-vt offline (on VT cache miss)
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -100,6 +120,13 @@ jobs:
           test -f "$vt_dir/lib/libghostty-vt.a"
           test -f "$vt_dir/include/ghostty/vt.h"
 
+      - name: Save built libghostty-vt (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt/1.1.0-x86_64-linux-gnu.2.28
+          key: vt-built-1.1.0-x86_64-linux-gnu.2.28-zig-0.17.1-e6bc7f12-a4165a3a
+
       - name: Stage libghostty-vt Linux artifact
         shell: bash
         run: |
@@ -128,6 +155,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux GPUI system libraries
         shell: bash
@@ -155,6 +184,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint-linux
+          cache-bin: false
 
       - name: Download libghostty-vt (linux x86_64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -187,6 +217,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -231,41 +263,63 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          persist-credentials: false
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-macos
-
-      - name: Cache libghostty-vt (macOS prebuilt)
+      # The cache holds the original archive. Its pinned digest is checked on every
+      # run, hit or miss, before any Cargo cache or build script runs.
+      - name: Restore libghostty-vt archive (macOS prebuilt)
         id: vt-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/termoth/vt/1.1.0-macos-arm64
-          key: vt-1.1.0-macos-b5f38b438b15
+          path: ~/.cache/termoth/vt-archive/${{ env.VT_VERSION }}-macos/xcf.zip
+          key: vt-archive-${{ env.VT_VERSION }}-macos-${{ env.VT_MACOS_SHA256 }}
 
-      - name: Download and verify libghostty-vt xcframework
-        if: steps.vt-cache.outputs.cache-hit != 'true'
+      - name: Verify and unpack libghostty-vt xcframework
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.vt-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-macos-arm64"
+          cache_dir="$HOME/.cache/termoth/vt-archive/${VT_VERSION}-macos"
+          archive="$cache_dir/xcf.zip"
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
-          curl --proto '=https' --tlsv1.2 -fsSL "$VT_MACOS_URL" -o "$tmp_dir/xcf.zip"
-          echo "${VT_MACOS_SHA256}  $tmp_dir/xcf.zip" | shasum -a 256 -c -
-          unzip -q "$tmp_dir/xcf.zip" -d "$tmp_dir/unpack"
+          mkdir -p "$cache_dir"
+          if [[ "$CACHE_HIT" != "true" || ! -f "$archive" ]]; then
+            curl --proto '=https' --tlsv1.2 -fsSL "$VT_MACOS_URL" -o "$tmp_dir/xcf.zip"
+            mv "$tmp_dir/xcf.zip" "$archive"
+          fi
+          echo "${VT_MACOS_SHA256}  $archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$tmp_dir/unpack"
           rm -rf "$vt_dir"
           mkdir -p "$vt_dir/lib" "$vt_dir/include"
           cp "$tmp_dir/unpack/ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a" "$vt_dir/lib/libghostty-vt.a"
           cp -R "$tmp_dir/unpack/ghostty-vt.xcframework/macos-arm64_x86_64/Headers/." "$vt_dir/include/"
           test -f "$vt_dir/lib/libghostty-vt.a"
           test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Save verified libghostty-vt archive (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt-archive/${{ env.VT_VERSION }}-macos/xcf.zip
+          key: vt-archive-${{ env.VT_VERSION }}-macos-${{ env.VT_MACOS_SHA256 }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Holds the test and the Clippy builds. An entry is never rewritten, so
+          # change this key when a step starts to build something new.
+          shared-key: test-clippy-macos
+          cache-bin: false
 
       - name: Export TERMOTH_VT_PREBUILT_DIR
         shell: bash
@@ -276,6 +330,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # The lint job runs on Linux and never sees code behind cfg for macOS.
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   test-windows:
     name: test-windows
     runs-on: windows-latest
@@ -283,37 +341,38 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          persist-credentials: false
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-windows
-
-      - name: Cache libghostty-vt (Windows x86_64 prebuilt)
+      # The cache holds the original archive. Its pinned digest is checked on every
+      # run, hit or miss, before any Cargo cache or build script runs.
+      - name: Restore libghostty-vt archive (Windows x86_64 prebuilt)
         id: vt-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/termoth/vt/1.1.0-x86_64-windows-gnu
-          key: vt-1.1.0-windows-x64-60682358c929
+          path: ~/.cache/termoth/vt-archive/${{ env.VT_VERSION }}-windows-x64/win.zip
+          key: vt-archive-${{ env.VT_VERSION }}-windows-x64-${{ env.VT_WIN_X64_SHA256 }}
 
-      - name: Download and verify libghostty-vt Windows zip
-        if: steps.vt-cache.outputs.cache-hit != 'true'
+      - name: Verify and unpack libghostty-vt Windows zip
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.vt-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           vt_dir="$HOME/.cache/termoth/vt/${VT_VERSION}-x86_64-windows-gnu"
+          cache_dir="$HOME/.cache/termoth/vt-archive/${VT_VERSION}-windows-x64"
+          archive="$cache_dir/win.zip"
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
-          curl --proto '=https' --tlsv1.2 -fsSL "$VT_WIN_X64_URL" -o "$tmp_dir/win.zip"
-          echo "${VT_WIN_X64_SHA256}  $tmp_dir/win.zip" | sha256sum -c -
+          mkdir -p "$cache_dir"
+          if [[ "$CACHE_HIT" != "true" || ! -f "$archive" ]]; then
+            curl --proto '=https' --tlsv1.2 -fsSL "$VT_WIN_X64_URL" -o "$tmp_dir/win.zip"
+            mv "$tmp_dir/win.zip" "$archive"
+          fi
+          echo "${VT_WIN_X64_SHA256}  $archive" | sha256sum -c -
           mkdir -p "$tmp_dir/unpack"
           sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
-          "$sysroot/System32/tar.exe" -xf "$(cygpath -w "$tmp_dir/win.zip")" -C "$(cygpath -w "$tmp_dir/unpack")"
+          "$sysroot/System32/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$tmp_dir/unpack")"
           rm -rf "$vt_dir"
           mkdir -p "$vt_dir"
           cp -r "$tmp_dir/unpack/ghostty-vt-${VT_VERSION}-x86_64-windows-gnu/." "$vt_dir/"
@@ -321,6 +380,27 @@ jobs:
           test -f "$vt_dir/lib/ghostty-vt.lib"
           test -f "$vt_dir/bin/ghostty-vt.dll"
           test -f "$vt_dir/include/ghostty/vt.h"
+
+      - name: Save verified libghostty-vt archive (on cache miss)
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/termoth/vt-archive/${{ env.VT_VERSION }}-windows-x64/win.zip
+          key: vt-archive-${{ env.VT_VERSION }}-windows-x64-${{ env.VT_WIN_X64_SHA256 }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Holds the test and the Clippy builds. An entry is never rewritten, so
+          # change this key when a step starts to build something new.
+          shared-key: test-clippy-windows
+          cache-bin: false
 
       - name: Export TERMOTH_VT_PREBUILT_DIR
         shell: bash
@@ -343,6 +423,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # The lint job runs on Linux and never sees code behind cfg for Windows.
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   test-linux:
     name: test-linux
     needs: [build-vt-linux]
@@ -351,6 +435,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux GPUI system libraries
         shell: bash
@@ -378,6 +464,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-linux
+          cache-bin: false
 
       - name: Download libghostty-vt (linux x86_64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

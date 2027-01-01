@@ -1005,6 +1005,24 @@ impl WorkspaceTree {
         Ok(())
     }
 
+    /// Adds a project with no tabs. It becomes active only if no project is.
+    pub fn add_empty_project(
+        &mut self,
+        id: ProjectId,
+        name: impl Into<String>,
+        root_path: impl Into<PathBuf>,
+    ) -> Result<(), LayoutError> {
+        if self.projects.iter().any(|p| p.id == id) {
+            return Err(LayoutError::DuplicateProject(id));
+        }
+        let placeholder = TabState::new(TabId(0), "", PaneId(0));
+        let mut project = ProjectState::new(id, name, root_path, placeholder);
+        project.tabs.clear();
+        self.projects.push(project);
+        self.active_project.get_or_insert(id);
+        Ok(())
+    }
+
     /// Adds a new single-pane tab to `project_id` and makes it active.
     pub fn add_tab(
         &mut self,

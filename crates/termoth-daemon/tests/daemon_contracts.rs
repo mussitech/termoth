@@ -3,8 +3,16 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -13,12 +21,12 @@ use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonServer, IpcEndpoint, MAX_COLS,
-    StoreConfig,
+    DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity, DaemonServer,
+    IpcEndpoint, IpcListener, MAX_COLS, StoreConfig, read_framed, write_framed,
 };
 use termoth_protocol::{
-    EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
-    SpawnPaneRequest, TerminalSize,
+    ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::sha256_prefix4;
 use termoth_store::Store;
@@ -198,6 +206,9 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     // Client 1: connect, verify protocol version, spawn real interactive PTY/VT pane, attach.
     let mut client1 = DaemonClient::connect(&endpoint).await?;
     assert_eq!(client1.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+    let identity = client1.daemon_info().await?;
+    assert_eq!(identity.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(identity.instance_id.is_some());
 
     let pane_id = client1
         .spawn_pane(
@@ -510,6 +521,30 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
         "expected remote rejection for oversized cols spawn, got {bad_huge_spawn:?}"
     );
 
+    // A pane that cannot have the directory it asked for reports the one it started in.
+    let home = tmp.path().join("pane-home");
+    fs::create_dir_all(&home)?;
+    let mut request = interactive_shell_request(TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    request.cwd = Some(tmp.path().join("gone").to_string_lossy().into_owned());
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    request.env = vec![(home_var.to_owned(), home.to_string_lossy().into_owned())];
+    let fallback_pane = healthy.spawn_pane(request, None).await?;
+    let summaries = healthy.list_panes().await?;
+    let reported = summaries
+        .iter()
+        .find(|pane| pane.pane_id == fallback_pane)
+        .and_then(|pane| pane.cwd.as_deref());
+    assert!(
+        reported.is_some_and(|cwd| cwd.ends_with("pane-home")),
+        "expected the default directory, got {reported:?}"
+    );
+    healthy.close_pane(fallback_pane, true).await?;
+
     // (b1) Rogue client 1: sends oversized frame header (> MAX_FRAME_BYTES) — must be rejected
     //      and disconnected without allocating or crashing termothd.
     {
@@ -696,5 +731,193 @@ async fn security_boundary_ipc_permissions_hostile_frames_and_osc9_redaction()
     assert!(!osc9_row.title_redacted.contains(&fake_aws));
     assert!(!osc9_row.title_redacted.contains(&fake_gh));
 
+    Ok(())
+}
+
+/// A daemon built before `DaemonInfo` drops the connection when it receives it, so the client must
+/// stop at the `Pong` minor version and stay connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("old")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let listener = IpcListener::bind(endpoint.clone()).await?;
+    let old_daemon = tokio::spawn(async move {
+        let mut stream = listener.accept().await?;
+        // Answers two pings and fails on anything else.
+        for _ in 0..2 {
+            let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
+                break;
+            };
+            if env.payload != ClientMessage::Ping {
+                return Err(DaemonError::InvalidRequest("expected ping"));
+            }
+            let pong = DaemonMessage::Pong {
+                proto_major: PROTOCOL_MAJOR,
+                proto_minor: 3,
+            };
+            write_framed(&mut stream, lane, &Envelope::new(env.req_id, pong)).await?;
+        }
+        Ok(())
+    });
+
+    let client = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client.daemon_info().await?, DaemonIdentity::default());
+    assert_eq!(client.ping().await?, (PROTOCOL_MAJOR, 3));
+    old_daemon.await??;
+    Ok(())
+}
+
+/// Set only in the re-executed test process that plays the application.
+#[cfg(unix)]
+const LAUNCHER_DIR_ENV: &str = "TERMOTH_TEST_LAUNCHER_DIR";
+
+/// Starts `termothd` the way the app does, then waits to be signalled. A no-op in a normal run.
+#[cfg(unix)]
+#[test]
+fn detached_daemon_launcher() -> Result<(), Box<dyn Error>> {
+    let Some(dir) = std::env::var_os(LAUNCHER_DIR_ENV).map(PathBuf::from) else {
+        return Ok(());
+    };
+    let binary = Path::new(env!("CARGO_BIN_EXE_termothd"));
+    let mut command = termoth_daemon::detached_daemon_command(binary, &dir);
+    // Only stdout differs from the app: its log tells the test that the daemon is listening.
+    let daemon = command
+        .arg("--socket")
+        .arg(dir.join("r").join("d.sock"))
+        .arg("--db")
+        .arg(dir.join("db").join("state.db"))
+        .stdout(Stdio::inherit())
+        .spawn()?;
+    println!("\nlaunched-daemon={}", daemon.id());
+    std::io::stdin().read_line(&mut String::new())?;
+    Ok(())
+}
+
+/// Runs `script` in `/bin/sh` with `pid` as `$1`, returning what it printed.
+#[cfg(unix)]
+fn sh_with_pid(script: &str, pid: u32) -> Result<String, Box<dyn Error>> {
+    // `kill` reads 0 and 1 as "my group" and "every process".
+    if pid <= 1 {
+        return Err(format!("refusing to act on pid {pid}").into());
+    }
+    let out = Command::new("/bin/sh")
+        .args(["-c", script, "sh", &pid.to_string()])
+        .output()?;
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// Kills the daemon this test started if the test ends before shutting it down.
+#[cfg(unix)]
+struct DaemonKillGuard(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for DaemonKillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = sh_with_pid("kill -s KILL \"$1\"", pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_daemon_outlives_launcher_signals_and_panes_keep_defaults()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("d")?;
+    let mut launcher = Command::new(std::env::current_exe()?)
+        .args(["detached_daemon_launcher", "--exact", "--nocapture"])
+        .env(LAUNCHER_DIR_ENV, tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
+        .env("XDG_STATE_HOME", tmp.path())
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let launcher_pid = launcher.id();
+    let stdout = launcher.stdout.take().ok_or("launcher stdout not piped")?;
+
+    // Keeps draining after the test stops listening, so the daemon's log never hits a closed pipe.
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let mut daemon = DaemonKillGuard(None);
+    let mut listening = false;
+    while daemon.0.is_none() || !listening {
+        let line = line_rx.recv_timeout(Duration::from_secs(30))?;
+        if let Some((_, pid)) = line.split_once("launched-daemon=") {
+            daemon.0 = Some(pid.trim().parse()?);
+        }
+        listening |= line.contains("termothd listening");
+    }
+    let daemon_pid = daemon.0.ok_or("daemon pid missing")?;
+
+    let group = sh_with_pid("ps -o pgid= -p \"$1\"", daemon_pid)?;
+    assert_eq!(
+        group,
+        daemon_pid.to_string(),
+        "daemon must lead its own group"
+    );
+
+    // Interrupt and hang up the launcher's whole group, as its terminal would.
+    sh_with_pid(
+        "kill -s INT -- \"-$1\"; kill -s HUP -- \"-$1\"",
+        launcher_pid,
+    )?;
+    drop(launcher.stdin.take());
+    let status = launcher.wait()?;
+    assert!(
+        status.signal().is_some(),
+        "launcher not signalled: {status}"
+    );
+    // A terminal may also hang up each process still attached to it.
+    sh_with_pid("kill -s HUP \"$1\"", daemon_pid)?;
+
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(client.ping().await?, (PROTOCOL_MAJOR, PROTOCOL_MINOR));
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    let pane_id = client
+        .spawn_pane(interactive_shell_request(size), None)
+        .await?;
+    let attached = client.attach_pane(pane_id, size).await?;
+    let mut screen = BTreeMap::new();
+    apply_delta_to_screen(&mut screen, &attached.frame);
+    // A child that inherited an ignored signal would survive and report 0.
+    for (signal, marker) in [("INT", "status=130"), ("HUP", "status=129")] {
+        let input = format!("sh -c 'kill -s {signal} $$'\necho status=$?\n");
+        client.send_input(pane_id, input.into_bytes()).await?;
+        wait_for_screen_marker(
+            &mut client,
+            pane_id,
+            &mut screen,
+            marker,
+            Duration::from_secs(10),
+        )
+        .await?;
+    }
+
+    client.shutdown().await?;
+    // The log closes only when the daemon has exited.
+    loop {
+        match line_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(_) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(err @ RecvTimeoutError::Timeout) => return Err(err.into()),
+        }
+    }
+    daemon.0 = None;
     Ok(())
 }
