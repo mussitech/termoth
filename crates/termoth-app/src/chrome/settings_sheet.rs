@@ -10,6 +10,7 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::about::render_about_tab;
+use crate::chrome::attention_rows::{AttentionCommand, AttentionModel, notify_row};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::new_terminal_rows::{NewTerminalsModel, new_terminal_rows};
@@ -75,6 +76,7 @@ pub struct SettingsSheetModel {
     pub terminal_font: TerminalFontModel,
     pub new_terminals: NewTerminalsModel,
     pub reduced_motion: bool,
+    pub attention: AttentionModel,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
     pub hook_cmd_copied: bool,
@@ -99,6 +101,7 @@ pub struct SettingsSheetActions {
     pub on_dismiss: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_toggle_reduced_motion: UiAction,
+    pub on_attention: UiCallback<AttentionCommand>,
     pub on_font_command: UiCallback<FontCommand>,
     pub on_new_terminal_command: UiCallback<NewTerminalCommand>,
     pub on_select_forget_age: UiCallback<ForgetAge>,
@@ -454,7 +457,7 @@ pub(crate) fn settings_row(
 }
 
 /// A `problem` is drawn over the note, which keeps its room so that nothing below moves.
-fn settings_row_with_problem(
+pub(crate) fn settings_row_with_problem(
     theme: &TermothTheme,
     title: impl Into<SharedString>,
     note: Option<(SharedString, Hsla)>,
@@ -690,6 +693,7 @@ fn render_general_tab(
         theme,
         "SETTINGS",
         vec![
+            notify_row(theme, &model.attention, &actions.on_attention),
             settings_row(
                 theme,
                 "Reduced Motion",

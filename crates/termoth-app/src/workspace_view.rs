@@ -51,6 +51,7 @@ use termoth_ui::{
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
 use self::new_terminals::NewTerminals;
+use self::notifications::Notifications;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
@@ -503,6 +504,7 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+mod notifications;
 mod waiting;
 
 /// The confirmation on screen.
@@ -618,6 +620,7 @@ pub struct WorkspaceView {
     panels: PanelResize,
     forget_age: SavedForgetAge,
     reduced_motion: SavedSwitch,
+    notifications: Notifications,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
     redactor: Option<Redactor>,
@@ -727,6 +730,7 @@ impl WorkspaceView {
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
+                this.recheck_notification_refusal(cx);
             } else {
                 this.end_panel_drag(window, cx);
             }
@@ -745,6 +749,7 @@ impl WorkspaceView {
         cx.on_release(|this, _| this.save_before_quit()).detach();
         // Looked for at once, so that Settings rarely opens without the shells.
         cx.defer_in(window, |this, _, cx| this.find_shells(cx));
+        cx.defer_in(window, Self::listen_for_notification_clicks);
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -970,6 +975,7 @@ impl WorkspaceView {
             panels: PanelResize::new(persisted_ui.panels),
             forget_age: SavedForgetAge::new(persisted_ui.forget_age),
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
+            notifications: Notifications::new(persisted_ui.notify_when_waiting),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
             update: UpdateFlow::start(cx),
@@ -1027,6 +1033,7 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
+        snapshot.notify_when_waiting = self.notifications.saved.choice;
         snapshot.terminal_font = self.terminal_font.saved.choice.clone();
         snapshot.new_terminals = self.new_terminals.saved.choice.clone();
         self.write_sessions(&mut snapshot);
@@ -3800,6 +3807,7 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
+        mine.notify_when_waiting = self.notifications.saved.choice;
         mine.terminal_font = self.terminal_font.saved.choice.clone();
         mine.new_terminals = self.new_terminals.saved.choice.clone();
         // Before reading, so that no other window goes on from what is read here.
@@ -3818,6 +3826,10 @@ impl WorkspaceView {
         self.persisted_ui.reduced_motion =
             self.reduced_motion.load(self.persisted_ui.reduced_motion);
         apply_reduced_motion(self.persisted_ui.reduced_motion, cx);
+        self.persisted_ui.notify_when_waiting = self
+            .notifications
+            .saved
+            .load(self.persisted_ui.notify_when_waiting);
         self.persisted_ui.terminal_font = self
             .terminal_font
             .saved
@@ -4818,6 +4830,7 @@ impl WorkspaceView {
                 cx.notify();
             }
         }
+        self.sync_notifications(window, cx);
     }
 
     fn sync_existing_panes(
@@ -6687,7 +6700,9 @@ impl WorkspaceView {
             if let Some(command) = font_zoom_command(mods, key) {
                 self.run_font_command(command, cx);
                 cx.notify();
-            } else if self.handle_terminal_font_key(key, mods, cx) {
+            } else if self.handle_attention_key(key, mods, window, cx)
+                || self.handle_terminal_font_key(key, mods, cx)
+            {
                 cx.notify();
             }
             if !ks.is_modifier_key() {
@@ -7714,6 +7729,7 @@ impl WorkspaceView {
             terminal_font: self.terminal_font.model(cx),
             new_terminals: self.new_terminals.model(self.terminal_font.focus),
             reduced_motion: theme.source.reduced_motion,
+            attention: self.notifications.model(),
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
@@ -9992,6 +10008,14 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.select_settings_section(section, cx);
                             cx.notify();
+                        });
+                    })
+                },
+                on_attention: {
+                    let view = view.clone();
+                    Rc::new(move |command, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_attention_command(command, window, cx);
                         });
                     })
                 },

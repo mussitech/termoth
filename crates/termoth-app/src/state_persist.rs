@@ -266,6 +266,13 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub reduced_motion: Option<bool>,
+    /// Whether to notify when an agent waits, as the person chose; absent until they do.
+    #[serde(
+        default,
+        deserialize_with = "bool_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notify_when_waiting: Option<bool>,
     /// The terminal's font and text size, as the person chose them.
     #[serde(flatten)]
     pub terminal_font: TerminalFontChoice,
@@ -325,6 +332,7 @@ impl Default for PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            notify_when_waiting: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }
@@ -410,6 +418,7 @@ impl PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            notify_when_waiting: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }
