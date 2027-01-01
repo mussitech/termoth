@@ -28,6 +28,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::DaemonError;
+#[cfg(unix)]
+use crate::lock_file::LockFile;
 
 /// Bounded per-connection channel capacity for control & event lanes.
 pub(crate) const CONTROL_OUTBOUND_CAPACITY: usize = 64;
@@ -303,29 +305,46 @@ fn normalize_windows_pipe_name(raw: &str) -> String {
     }
 }
 
-/// Bound local IPC listener that enforces owner-only permissions and safe socket cleanup.
-pub(crate) struct BoundListener {
-    listener: LocalSocketListener,
+/// Exclusive ownership of an endpoint before anything listens on it, so a daemon can prepare its
+/// state while clients still see no listener.
+///
+/// On Unix ownership is the lock file `<socket>.lock`. Windows needs no file: a live listener is
+/// detected by connecting to it, and of two daemons starting together the database lock, or the
+/// exclusive first pipe instance when their databases differ, lets only one listen.
+#[derive(Debug)]
+pub(crate) struct EndpointClaim {
     endpoint: IpcEndpoint,
     #[cfg(unix)]
-    socket_identity: Option<unix_fs::SocketIdentity>,
+    lock: LockFile,
 }
 
-impl fmt::Debug for BoundListener {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoundListener")
-            .field("endpoint", &self.endpoint)
-            .finish_non_exhaustive()
-    }
-}
-
-impl BoundListener {
-    /// Binds a local IPC listener with owner-only security and stale-socket / duplicate-bind
-    /// protection.
-    pub(crate) async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
+impl EndpointClaim {
+    /// Fails with [`DaemonError::AlreadyRunning`] when `endpoint` is already owned or served.
+    pub(crate) async fn acquire(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
         #[cfg(unix)]
         {
-            unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
+            let lock = unix_fs::prepare_socket_path(&endpoint.socket_path).await?;
+            Ok(Self { endpoint, lock })
+        }
+
+        #[cfg(windows)]
+        {
+            validate_windows_pipe_name(&endpoint.pipe_name)?;
+            probe_live_pipe(&endpoint)?;
+            Ok(Self { endpoint })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self { endpoint })
+        }
+    }
+
+    /// Creates the owner-only listener, keeping ownership for as long as it lives.
+    pub(crate) fn listen(self) -> Result<BoundListener, DaemonError> {
+        #[cfg(unix)]
+        {
+            let Self { endpoint, lock } = self;
             let name = endpoint.to_local_socket_name()?;
             let opts = ListenerOptions::new().name(name).reclaim_name(false);
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -337,7 +356,10 @@ impl BoundListener {
                 if err.kind() == io::ErrorKind::AddrInUse {
                     DaemonError::AlreadyRunning(endpoint.to_string())
                 } else {
-                    DaemonError::Io(err)
+                    DaemonError::ListenFailed {
+                        endpoint: endpoint.to_string(),
+                        source: err,
+                    }
                 }
             })?;
             let identity = match unix_fs::harden_socket_file(&endpoint.socket_path) {
@@ -350,10 +372,11 @@ impl BoundListener {
                     return Err(err);
                 }
             };
-            Ok(Self {
+            Ok(BoundListener {
                 listener,
                 endpoint,
                 socket_identity: Some(identity),
+                _endpoint_lock: lock,
             })
         }
 
@@ -361,7 +384,7 @@ impl BoundListener {
         {
             use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
 
-            validate_windows_pipe_name(&endpoint.pipe_name)?;
+            let Self { endpoint } = self;
             let sd = crate::sys::win::current_user_owner_only_sd()?;
             let name = endpoint.to_local_socket_name()?;
             // `interprocess`'s `PipeListenerOptions::new()` sets `accept_remote: false`
@@ -376,18 +399,70 @@ impl BoundListener {
                     if crate::sys::win::is_pipe_already_running_error(&err) {
                         DaemonError::AlreadyRunning(endpoint.to_string())
                     } else {
-                        DaemonError::Io(err)
+                        DaemonError::ListenFailed {
+                            endpoint: endpoint.to_string(),
+                            source: err,
+                        }
                     }
                 })?;
-            Ok(Self { listener, endpoint })
+            Ok(BoundListener { listener, endpoint })
         }
 
         #[cfg(not(any(unix, windows)))]
         {
+            let Self { endpoint } = self;
             let name = endpoint.to_local_socket_name()?;
             let listener = ListenerOptions::new().name(name).create_tokio()?;
-            Ok(Self { listener, endpoint })
+            Ok(BoundListener { listener, endpoint })
         }
+    }
+}
+
+/// Detects a live server without creating a pipe instance of our own.
+#[cfg(windows)]
+fn probe_live_pipe(endpoint: &IpcEndpoint) -> Result<(), DaemonError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Keeps a foreign pipe server from impersonating this process.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(endpoint.to_string())
+    {
+        Ok(_) => Err(DaemonError::AlreadyRunning(endpoint.to_string())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if crate::sys::win::is_pipe_already_running_error(&err) => {
+            Err(DaemonError::AlreadyRunning(endpoint.to_string()))
+        }
+        Err(err) => Err(DaemonError::Io(err)),
+    }
+}
+
+/// Bound local IPC listener that enforces owner-only permissions and safe socket cleanup.
+pub(crate) struct BoundListener {
+    listener: LocalSocketListener,
+    endpoint: IpcEndpoint,
+    #[cfg(unix)]
+    socket_identity: Option<unix_fs::SocketIdentity>,
+    // Declared after `listener` so ownership is released only once the listener is closed.
+    #[cfg(unix)]
+    _endpoint_lock: LockFile,
+}
+
+impl fmt::Debug for BoundListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundListener")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundListener {
+    /// Takes ownership of `endpoint` and listens on it at once.
+    pub(crate) async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
+        EndpointClaim::acquire(endpoint).await?.listen()
     }
 
     pub(crate) fn endpoint(&self) -> &IpcEndpoint {
@@ -831,12 +906,13 @@ mod unix_fs {
     use std::fs::{self, DirBuilder, Metadata, Permissions};
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::net::UnixStream;
 
     use crate::DaemonError;
+    use crate::lock_file::LockFile;
 
     const DIR_MODE_OWNER_ONLY: u32 = 0o700;
     const SOCKET_MODE_OWNER_ONLY: u32 = 0o600;
@@ -953,11 +1029,20 @@ mod unix_fs {
         Ok(())
     }
 
-    pub(super) async fn prepare_socket_path(path: &Path) -> Result<(), DaemonError> {
+    fn lock_socket_path(path: &Path) -> Result<LockFile, DaemonError> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        LockFile::try_acquire("endpoint", &PathBuf::from(lock_path))?
+            .ok_or_else(|| DaemonError::AlreadyRunning(path.display().to_string()))
+    }
+
+    /// Takes ownership of the socket path and clears a stale socket left at it.
+    pub(super) async fn prepare_socket_path(path: &Path) -> Result<LockFile, DaemonError> {
         let parent = validate_basic_socket_path(path)?;
         let euid = crate::sys::effective_uid();
 
         ensure_owner_only_dir(parent, euid)?;
+        let lock = lock_socket_path(path)?;
 
         match fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -1034,7 +1119,7 @@ mod unix_fs {
             Err(err) => return Err(DaemonError::Io(err)),
         }
 
-        Ok(())
+        Ok(lock)
     }
 
     fn ensure_owner_only_dir(dir: &Path, euid: u32) -> Result<(), DaemonError> {

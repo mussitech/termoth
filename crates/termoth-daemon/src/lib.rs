@@ -21,6 +21,7 @@
 
 mod client;
 mod control_plane;
+mod lock_file;
 mod pane_actor;
 mod server;
 mod store_worker;
@@ -50,6 +51,7 @@ use tracing_subscriber::EnvFilter;
 pub use client::{DaemonClient, DaemonEventStream};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
+    sanitize_ipc_error_message,
 };
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,
@@ -149,8 +151,29 @@ pub enum DaemonError {
         mode: u32,
         expected: u32,
     },
-    #[error("another termothd instance is already listening at `{0}`")]
+    #[error("another termothd instance already owns the IPC endpoint `{0}`")]
     AlreadyRunning(String),
+    #[error("another termothd instance already owns the database `{}`", .0.display())]
+    DatabaseInUse(PathBuf),
+    #[error("unsafe {lock} lock file `{}`: {reason}", .path.display())]
+    UnsafeLockFile {
+        lock: &'static str,
+        path: PathBuf,
+        reason: &'static str,
+    },
+    #[error("cannot use the {lock} lock file `{}`: {source}", .path.display())]
+    LockFailed {
+        lock: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to listen on IPC endpoint `{endpoint}`: {source}")]
+    ListenFailed {
+        endpoint: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid IPC endpoint `{endpoint}`: {reason}")]
     InvalidEndpoint {
         endpoint: String,

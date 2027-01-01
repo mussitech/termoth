@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
@@ -11,6 +12,7 @@ use termoth_store::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::control_plane::sanitize_ipc_error_message;
+use crate::lock_file::LockFile;
 use crate::{DaemonError, StoreConfig};
 
 /// Canonical default project ID ensured in SQLite for daemon-managed panes.
@@ -75,6 +77,14 @@ enum StoreOp {
         reply: oneshot::Sender<Result<Vec<HookEventRecord>, StoreError>>,
     },
     Flush(oneshot::Sender<()>),
+    Close(oneshot::Sender<()>),
+}
+
+/// A store together with the database lock that protects it. Fields drop in declaration order, so
+/// SQLite is closed before the lock is released on every path, early failures included.
+struct OwnedStore {
+    store: Store,
+    _lock: Option<LockFile>,
 }
 
 /// Asynchronous FIFO handle to the daemon's serialized [`Store`] writer worker.
@@ -100,21 +110,32 @@ impl StoreHandle {
     /// Opens the configured [`Store`], initializes the default project/workspace rows if absent,
     /// supersedes orphaned pending approvals from prior crashed processes, and starts the
     /// dedicated background writer worker.
+    ///
+    /// A persistent database is locked before it is opened and stays locked until the worker
+    /// stops, so a second daemon fails with [`DaemonError::DatabaseInUse`] without writing to it.
     pub fn open(config: &StoreConfig) -> Result<Self, DaemonError> {
-        let store = match config {
-            StoreConfig::Default => {
-                let path = default_db_path()?;
-                Store::open(&path)?
-            }
-            StoreConfig::Path(path) => Store::open(path)?,
-            StoreConfig::InMemory => Store::open_in_memory()?,
+        let path = match config {
+            StoreConfig::Default => default_db_path()?,
+            StoreConfig::Path(path) => path.clone(),
+            StoreConfig::InMemory => return Self::from_store(Store::open_in_memory()?),
         };
-        Self::from_store(store)
+        termoth_store::prepare_database_dir(&path)?;
+        let lock = lock_database(&path)?;
+        Self::start(OwnedStore {
+            store: Store::open(&path)?,
+            _lock: Some(lock),
+        })
     }
 
-    /// Wraps an already-opened [`Store`] inside a dedicated background writer worker.
+    /// Wraps an already-opened [`Store`] inside a dedicated background writer worker. Takes no
+    /// database lock; daemons use [`Self::open`].
     pub fn from_store(store: Store) -> Result<Self, DaemonError> {
-        ensure_default_hierarchy(&store)?;
+        Self::start(OwnedStore { store, _lock: None })
+    }
+
+    fn start(owned: OwnedStore) -> Result<Self, DaemonError> {
+        let store = &owned.store;
+        ensure_default_hierarchy(store)?;
         let superseded = store.supersede_stale_pending_approvals(now_unix_ms())?;
         if let Some(err) = superseded.event_error {
             tracing::warn!(
@@ -138,8 +159,18 @@ impl StoreHandle {
                 let mut active_blocks: HashMap<String, i64> = HashMap::new();
                 // Monotonic start of every approval wait this process has seen begin.
                 let mut approval_starts: HashMap<u64, Instant> = HashMap::new();
+                let mut closed = None;
                 while let Some(op) = rx.blocking_recv() {
-                    execute_store_op(&store, &mut active_blocks, &mut approval_starts, op);
+                    if let StoreOp::Close(reply) = op {
+                        closed = Some(reply);
+                        break;
+                    }
+                    execute_store_op(&owned.store, &mut active_blocks, &mut approval_starts, op);
+                }
+                // SQLite closes before another daemon may open the database.
+                drop(owned);
+                if let Some(reply) = closed {
+                    let _ = reply.send(());
                 }
             })
             .map_err(DaemonError::Io)?;
@@ -355,6 +386,36 @@ impl StoreHandle {
             .map_err(|_| DaemonError::InternalClosed)?;
         reply_rx.await.map_err(|_| DaemonError::InternalClosed)
     }
+
+    /// Commits previously enqueued writes, stops the worker, and releases the database. Later
+    /// operations on any clone fail.
+    pub(crate) async fn close(&self) -> Result<(), DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::Close(reply_tx))
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        reply_rx.await.map_err(|_| DaemonError::InternalClosed)
+    }
+}
+
+fn lock_database(path: &Path) -> Result<LockFile, DaemonError> {
+    // Resolved, so that every spelling of the database path names the same lock file.
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return Err(DaemonError::Store(StoreError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "database path must name a file",
+        }));
+    };
+    let mut lock_name = file_name.to_owned();
+    lock_name.push(".daemon-lock");
+    let dir = std::fs::canonicalize(parent).map_err(|source| DaemonError::LockFailed {
+        lock: "database",
+        path: parent.join(&lock_name),
+        source,
+    })?;
+    LockFile::try_acquire("database", &dir.join(lock_name))?
+        .ok_or_else(|| DaemonError::DatabaseInUse(path.to_path_buf()))
 }
 
 fn ensure_default_hierarchy(store: &Store) -> Result<(), DaemonError> {
@@ -538,7 +599,7 @@ fn execute_store_op(
             let res = store.list_hook_events(limit);
             let _ = reply.send(res);
         }
-        StoreOp::Flush(reply) => {
+        StoreOp::Flush(reply) | StoreOp::Close(reply) => {
             let _ = reply.send(());
         }
     }

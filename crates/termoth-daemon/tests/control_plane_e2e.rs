@@ -1634,3 +1634,98 @@ async fn multiplexed_submit_approval_and_split_frame_cancel_safety() -> Result<(
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("own")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+
+    // A store that fails to open (the path is a directory) must release the endpoint. The
+    // directory is nested because the store hardens the parent of its database path.
+    let not_a_file = tmp.path().join("broken").join("state.db");
+    fs::create_dir_all(&not_a_file)?;
+    let broken_store = StoreConfig::Path(not_a_file);
+    let failed = DaemonServer::bind(DaemonConfig::new(endpoint.clone(), broken_store)).await;
+    assert!(
+        matches!(failed, Err(DaemonError::Store(_))),
+        "expected a store error, got {failed:?}"
+    );
+    #[cfg(unix)]
+    if let Some(sock_path) = endpoint.unix_path() {
+        assert!(!sock_path.exists(), "failed start left a stale socket");
+    }
+
+    let server = DaemonServer::bind(config.clone()).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    let mut events = client.take_events().ok_or("expected events stream")?;
+    // A reply proves the daemon registered this client, so it receives the approval broadcast.
+    client.ping().await?;
+    let digest = compute_payload_sha256(b"pending-across-duplicate-start");
+    let submitter = DaemonClient::connect(&endpoint).await?;
+    let submit_task = tokio::spawn(async move {
+        submitter
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: "Pending approval".to_owned(),
+                redacted_command: "echo pending".to_owned(),
+                payload_sha256: digest,
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "pending".to_owned(),
+                timeout_ms: 30_000,
+            })
+            .await
+    });
+    let request = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    let duplicate = DaemonServer::bind(config.clone()).await;
+    assert!(
+        matches!(duplicate, Err(DaemonError::AlreadyRunning(_))),
+        "expected AlreadyRunning, got {duplicate:?}"
+    );
+    let other_endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("o.sock"));
+    let same_db = DaemonServer::bind(DaemonConfig::new(
+        other_endpoint,
+        StoreConfig::Path(db_path),
+    ))
+    .await;
+    assert!(
+        matches!(same_db, Err(DaemonError::DatabaseInUse(_))),
+        "expected DatabaseInUse, got {same_db:?}"
+    );
+    // Ownership must not depend on the socket file: a racing starter can see it missing or stale.
+    #[cfg(unix)]
+    if let Some(sock_path) = endpoint.unix_path() {
+        fs::remove_file(sock_path)?;
+        let racing = DaemonServer::bind(config).await;
+        assert!(
+            matches!(racing, Err(DaemonError::AlreadyRunning(_))),
+            "expected AlreadyRunning without a socket file, got {racing:?}"
+        );
+    }
+
+    let ack = client
+        .resolve_approval(request.approval_id, digest, ApprovalDecision::Approve, None)
+        .await?;
+    assert!(
+        ack.applied,
+        "duplicate start superseded the pending approval"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(10), submit_task)
+        .await
+        .map_err(|_| "timed out awaiting submit")???;
+    assert_eq!(outcome.outcome, ApprovalOutcome::Approved);
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for daemon shutdown")???;
+    Ok(())
+}

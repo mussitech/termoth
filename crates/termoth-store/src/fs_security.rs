@@ -113,6 +113,22 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Validates `path` and creates or checks its parent directory without touching the database, so
+/// a lock file can be placed beside it before it is opened.
+pub fn prepare_database_dir(path: &Path) -> Result<(), StoreError> {
+    validate_db_path(path)?;
+
+    #[cfg(unix)]
+    {
+        unix::prepare_parent_dir(path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        non_unix::prepare_parent_dir(path)
+    }
+}
+
 /// Validates and prepares the parent directory, database file, and any existing
 /// SQLite sidecars before opening SQLite.
 ///
@@ -176,14 +192,18 @@ mod unix {
         (masked & FILE_DISALLOWED_BITS) == 0 && masked == FILE_MODE_OWNER_ONLY
     }
 
-    pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
+    pub(super) fn prepare_parent_dir(path: &Path) -> Result<(), StoreError> {
         let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Err(StoreError::UnsafePath {
                 path: path.to_path_buf(),
                 reason: "database path must have a parent directory",
             });
         };
-        ensure_owner_only_dir(parent)?;
+        ensure_owner_only_dir(parent)
+    }
+
+    pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
+        prepare_parent_dir(path)?;
         ensure_owner_only_db_file(path)?;
         harden_existing_sidecars(path)?;
         Ok(())
@@ -485,6 +505,16 @@ mod non_unix {
     }
 
     pub(super) fn prepare_storage_path(path: &Path) -> Result<(), StoreError> {
+        prepare_parent_dir(path)?;
+
+        reject_unsafe_file(path)?;
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            reject_unsafe_file(&sidecar_path(path, suffix))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_parent_dir(path: &Path) -> Result<(), StoreError> {
         let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Err(StoreError::UnsafePath {
                 path: path.to_path_buf(),
@@ -512,11 +542,6 @@ mod non_unix {
                     source,
                 });
             }
-        }
-
-        reject_unsafe_file(path)?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            reject_unsafe_file(&sidecar_path(path, suffix))?;
         }
         Ok(())
     }

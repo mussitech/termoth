@@ -21,7 +21,8 @@ use crate::pane_actor::{
 };
 use crate::store_worker::StoreHandle;
 use crate::transport::{
-    BoundListener, ClientOutbound, IpcEndpoint, OutboundStatus, SharedStream, read_framed,
+    BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
+    read_framed,
 };
 use crate::{DaemonConfig, DaemonError};
 
@@ -187,18 +188,33 @@ impl fmt::Debug for DaemonServer {
 }
 
 impl DaemonServer {
-    /// Opens the SQLite store, hardens/binds the owner-only IPC listener, and prepares
-    /// [`DaemonServer`] to accept client connections.
+    /// Takes ownership of the IPC endpoint and the database, opens the store, and only then
+    /// listens for clients.
+    ///
+    /// Nothing is written to a database this process does not own: a taken endpoint fails with
+    /// [`DaemonError::AlreadyRunning`] and a database owned by another daemon with
+    /// [`DaemonError::DatabaseInUse`]. Until the store is ready clients find no listener, and a
+    /// store that fails to open never creates one.
     pub async fn bind(config: DaemonConfig) -> Result<Self, DaemonError> {
         let redactor = Arc::new(Redactor::new()?);
+        // Claimed first, so a duplicate daemon learns it should connect instead.
+        let claim = EndpointClaim::acquire(config.endpoint.clone()).await?;
         let store = StoreHandle::open(&config.store)?;
-        let control_plane = Arc::new(ControlPlane::new(
+        let started = ControlPlane::new(
             store.clone(),
             Arc::clone(&redactor),
             config.mthop_db_path.clone(),
             config.workspace_roots.clone(),
-        )?);
-        let listener = BoundListener::bind(config.endpoint.clone()).await?;
+        )
+        .and_then(|control_plane| Ok((Arc::new(control_plane), claim.listen()?)));
+        let (control_plane, listener) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                // Release the database before reporting, so a retry can open it.
+                let _ = store.close().await;
+                return Err(err);
+            }
+        };
         let (exited_tx, exited_rx) = mpsc::unbounded_channel();
 
         let pane_slots = Arc::new(Semaphore::new(config.max_panes.max(1)));
@@ -383,7 +399,9 @@ impl DaemonServer {
             let _ = task.await;
         }
 
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.store.flush()).await;
+        // Commits queued writes and releases the database. On timeout the worker keeps the
+        // database lock until it really stops.
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.store.close()).await;
         self.listener.cleanup_socket();
         drop(self.listener);
         tracing::info!("termothd shutdown complete");
