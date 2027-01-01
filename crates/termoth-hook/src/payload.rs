@@ -47,15 +47,15 @@ const ARG_KEYS: [&str; 7] = [
     "script_args",
 ];
 /// Fields of one group of built-in agent tools that never change what runs or where it writes.
-/// Any field of a call that is neither displayed nor listed here is announced and raises the risk,
-/// unless [`is_shown_option`] shows it after the target.
+/// Any other undisplayed field is shown after the target if [`is_shown_option`] allows it, and else
+/// announced, raising the risk as [`field_effect`] decides.
 struct KnownTool {
     names: &'static [&'static str],
     /// Search, read and permission-prompt options: not shown and not announced.
     options: &'static [&'static str],
     /// Like `options`, only while the value is a number or a boolean.
     switches: &'static [&'static str],
-    /// Only searches or reads: any other plain field is announced without raising risk.
+    /// Only searches or reads: its options are not quiet once the call carries a command.
     read_only: bool,
 }
 const KNOWN_TOOLS: [KnownTool; 5] = [
@@ -154,8 +154,20 @@ const SECRET_KEY_WORDS: [&str; 12] = [
     "session",
     "sessionid",
 ];
-/// Keys, folded, whose string with a `*` selects the files read.
+/// Keys, folded, that select the files read: shown like `glob` and rated like it.
 const FILTER_KEYS: [&str; 4] = ["include", "includepattern", "filepattern", "fileglob"];
+/// Last words of a key that holds prose. Prose with spaces is not rated as a path.
+const PROSE_WORDS: [&str; 9] = [
+    "message",
+    "body",
+    "text",
+    "comment",
+    "description",
+    "content",
+    "prompt",
+    "title",
+    "summary",
+];
 /// Text about a call: quiet when it is the summary's own text, else announced for a known tool.
 const TEXT_KEYS: [&str; 7] = [
     "description",
@@ -198,8 +210,6 @@ const GUARDED_KEY_PARTS: [&str; 16] = [
     "permission",
     "sudo",
 ];
-/// Fields of an unknown tool that only address something: announced without raising risk.
-const ADDRESS_KEYS: [&str; 4] = ["owner", "repo", "branch", "ref"];
 /// `shell` values that name a standard shell.
 const STANDARD_SHELLS: [&str; 21] = [
     "bash",
@@ -551,10 +561,9 @@ struct Omissions {
     rated: Vec<ExtractedCommand>,
     /// `key=value` options displayed after the target of a call without a command.
     shown: Vec<String>,
-    /// Values rated as a path: those options other than search terms and file filters, and what a
-    /// read-only tool only announces under a path-like key.
+    /// Values rated as a path, shown or not: prose, search terms and file filters are left out.
     shown_values: Vec<String>,
-    /// Shown file filters, rated like `glob`.
+    /// Shown file filters other than exclusions, rated like `glob`.
     filters: Vec<String>,
 }
 
@@ -983,15 +992,15 @@ pub fn prepare_hook_action(
         .map(|cmd| classify_extracted_command(cmd, classifier))
         .max_by_key(|assessment| assessment.level);
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
-    let filtered: Vec<String> = extracted
-        .path_filter
-        .iter()
-        .chain(&omissions.filters)
+    let filters = extracted.path_filter.iter().chain(&omissions.filters);
+    let filtered: Vec<String> = filters
+        .clone()
         .flat_map(|filter| {
             filter.split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
         })
         .filter(|glob| !glob.starts_with('!'))
         .map(|glob| glob.replace('*', ""))
+        .chain(filters.flat_map(|filter| dotted_alternatives(filter)))
         .collect();
     let path_assessment = filtered
         .iter()
@@ -1261,8 +1270,8 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     if default_value || bound || summary_text || option {
         return FieldEffect::Quiet;
     }
-    // Another path than the target is never harmless.
-    if PATH_KEYS.contains(&key) {
+    // Beside a command, or as anything but one string, another path is never harmless.
+    if PATH_KEYS.contains(&key) && (has_command || !value.is_string()) {
         return FieldEffect::Raise;
     }
     let escalates = matches!(
@@ -1271,25 +1280,22 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     );
     let written = BULK_KEYS.contains(&key);
     if !has_command && scalar && !escalates && !written {
-        if is_secret_key(key) {
+        if !is_secret_key(key) {
+            if is_shown_option(key, value) {
+                return FieldEffect::Show;
+            }
+        } else if !value.is_string() {
             return FieldEffect::Announce;
         }
-        if is_shown_option(key, value) {
-            return FieldEffect::Show;
-        }
     }
-    let harmless = match call.tool {
-        _ if written && !has_command && call.target_path.is_some() => true,
-        Some(tool) if tool.read_only && !has_command => {
-            let runs = COMMAND_KEYS.contains(&key)
-                || ARG_KEYS.contains(&key)
-                || names_command(key)
-                || key == "shell";
-            scalar && !runs && !escalates
-        }
-        Some(_) => false,
-        None => (ADDRESS_KEYS.contains(&key) && scalar || is_object_id(key, value)) && !has_command,
-    };
+    // Beside a path and no command, one unshown string is rated instead of raising by itself.
+    let harmless = !has_command
+        && call.target_path.is_some()
+        && if value.is_string() {
+            !names_runner(key)
+        } else {
+            written
+        };
     if harmless {
         FieldEffect::Announce
     } else {
@@ -1297,28 +1303,61 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
     }
 }
 
-/// A git object id: 40 or 64 hex digits under `sha`.
-fn is_object_id(key: &str, value: &Value) -> bool {
-    key == "sha"
-        && value.as_str().is_some_and(|id| {
-            matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-}
-
-fn is_file_filter(key: &str, text: &str) -> bool {
-    text.contains('*') && FILTER_KEYS.contains(&fold_key(key).as_str())
-}
-
-fn names_path(key: &str) -> bool {
-    let folded = key.to_ascii_lowercase();
-    ["path", "file", "dir", "dest"]
-        .iter()
-        .any(|part| folded.contains(part))
-}
-
 fn names_command(key: &str) -> bool {
     let folded = key.to_ascii_lowercase();
     folded.contains("command") || folded.contains("cmd")
+}
+
+/// Whether a key names something that runs, or the rights it runs with.
+fn names_runner(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    ARG_KEYS.contains(&key)
+        || names_command(key)
+        || ["shell", "sandbox", "permission"]
+            .iter()
+            .any(|part| folded.contains(part))
+        || key_words(key).iter().any(|word| {
+            matches!(word.as_str(), "code" | "sql" | "sudo" | "expression")
+                || word.starts_with("exec")
+                || word.starts_with("eval")
+                // Not `description`, which only contains it.
+                || word.ends_with("script")
+                || word.ends_with("scripts")
+        })
+}
+
+fn is_prose(key: &str, text: &str) -> bool {
+    text.trim().contains(char::is_whitespace)
+        && (TEXT_KEYS.contains(&key)
+            || BULK_KEYS.contains(&key)
+            || key_words(key)
+                .last()
+                .is_some_and(|word| PROSE_WORDS.contains(&word.as_str())))
+}
+
+/// Queues a value to be rated as a path, unless it is prose.
+fn rate_as_path(key: &str, text: &str, omissions: &mut Omissions) {
+    if !is_prose(key, text) {
+        omissions.shown_values.push(text.to_owned());
+    }
+}
+
+/// `*.{env,pem}` also as `.env` and `.pem`: splitting at the braces loses the dot.
+fn dotted_alternatives(filter: &str) -> impl Iterator<Item = String> {
+    filter
+        .match_indices('{')
+        .filter_map(|(at, _)| {
+            let before = filter.get(..at)?;
+            let word = before.rsplit(char::is_whitespace).next()?;
+            let after = filter.get(at + 1..)?;
+            (before.ends_with(['.', '*']) && !word.starts_with('!'))
+                .then(|| after.split_once('}').map_or(after, |(inner, _)| inner))
+        })
+        .flat_map(|inner| inner.split(','))
+        .map(|alternative| {
+            let name = alternative.trim_matches(|c: char| c == '{' || c.is_whitespace());
+            format!(".{}", name.replace('*', ""))
+        })
 }
 
 /// Whether a whole input is also rated as a command: one of its keys names something to run. The
@@ -1331,10 +1370,13 @@ fn names_something_to_run(input: &Value) -> bool {
 }
 
 /// Whether a scalar field of a call without a command is shown as `key=value`: a search term, a
-/// number or flag, a short file filter, or a short plain string whose key does not name anything
-/// guarded.
+/// file filter, a number or flag, or a short plain string whose key does not name anything guarded.
 fn is_shown_option(key: &str, value: &Value) -> bool {
-    if SEARCH_KEYS.contains(&key) {
+    let folded_key = fold_key(key);
+    if SEARCH_KEYS.contains(&key)
+        || FILTER_KEYS.contains(&folded_key.as_str())
+        || folded_key == "exclude"
+    {
         return true;
     }
     let short = |s: &str| s.len() <= MAX_ANNOUNCED_NAME_BYTES;
@@ -1347,12 +1389,8 @@ fn is_shown_option(key: &str, value: &Value) -> bool {
         || names_command(key)
         || GUARDED_KEY_PARTS.iter().any(|part| folded.contains(part));
     let number = text.bytes().all(|b| b.is_ascii_digit());
-    let filter = is_file_filter(key, text);
-    let plain = || {
-        text.chars()
-            .all(|c| is_plain(c) || filter && "*{},".contains(c))
-    };
-    short(key) && short(text) && (number || (filter || !guarded) && plain())
+    let plain = || text.chars().all(is_plain);
+    short(key) && short(text) && (number || !guarded && plain())
 }
 
 /// Appends argument fields to the command and records every tool input field left undisplayed.
@@ -1462,7 +1500,15 @@ fn note_omissions(
         if displayed || is_blank(value) {
             continue;
         }
-        match field_effect(call, has_command, key, value) {
+        let effect = field_effect(call, has_command, key, value);
+        // What is announced instead of shown is still rated.
+        if matches!(effect, FieldEffect::Announce | FieldEffect::Raise)
+            && (!has_command || is_secret_key(key))
+            && let Some(text) = value.as_str()
+        {
+            rate_as_path(key, text, omissions);
+        }
+        match effect {
             FieldEffect::Quiet => {}
             FieldEffect::Show => {
                 let search = SEARCH_KEYS.contains(&key);
@@ -1470,22 +1516,14 @@ fn note_omissions(
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned);
                 omissions.shown.push(format!("{key}={value}"));
-                if is_file_filter(key, &value) {
+                let folded = fold_key(key);
+                if FILTER_KEYS.contains(&folded.as_str()) {
                     omissions.filters.push(value);
-                } else if !search {
-                    omissions.shown_values.push(value);
+                } else if !search && folded != "exclude" {
+                    rate_as_path(key, &value, omissions);
                 }
             }
-            FieldEffect::Announce => {
-                let read_only = !has_command && call.tool.is_some_and(|tool| tool.read_only);
-                if read_only
-                    && names_path(key)
-                    && let Some(path) = value.as_str()
-                {
-                    omissions.shown_values.push(path.to_owned());
-                }
-                omissions.hidden.push(key.to_owned());
-            }
+            FieldEffect::Announce => omissions.hidden.push(key.to_owned()),
             FieldEffect::Raise => omissions.hide(key),
         }
     }
@@ -1539,10 +1577,8 @@ fn is_dir_key(key: &str) -> bool {
     DIR_KEYS.contains(&fold_key(key).as_str())
 }
 
-/// Whether a key names a secret. A last word `key` counts after another word: `key` alone is mostly
-/// an ordinary option, such as a key press or an issue key.
-fn is_secret_key(key: &str) -> bool {
-    let folded = fold_key(key);
+/// The words of a key, lowercased: split at punctuation and where lower case turns to upper.
+fn key_words(key: &str) -> Vec<String> {
     let mut words = String::with_capacity(key.len());
     let mut after_lower = false;
     for c in key.chars() {
@@ -1552,13 +1588,23 @@ fn is_secret_key(key: &str) -> bool {
         after_lower = c.is_ascii_lowercase();
         words.push(c.to_ascii_lowercase());
     }
-    let words: Vec<&str> = words
+    words
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
-        .collect();
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a key names a secret. A last word `key` counts after another word: `key` alone is mostly
+/// an ordinary option, such as a key press or an issue key.
+fn is_secret_key(key: &str) -> bool {
+    let folded = fold_key(key);
+    let words = key_words(key);
     SECRET_KEY_PARTS.iter().any(|part| folded.contains(part))
-        || words.iter().any(|word| SECRET_KEY_WORDS.contains(word))
-        || words.len() > 1 && words.last() == Some(&"key")
+        || words
+            .iter()
+            .any(|word| SECRET_KEY_WORDS.contains(&word.as_str()))
+        || words.len() > 1 && words.last().is_some_and(|word| word == "key")
 }
 
 /// Queues a working folder for display, or hides one that is not a string or is too long.
