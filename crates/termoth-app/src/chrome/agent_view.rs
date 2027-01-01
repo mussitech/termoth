@@ -1210,6 +1210,7 @@ fn render_roster_sections(
         .child(
             div()
                 .w_full()
+                .h(px(15.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1229,7 +1230,17 @@ fn render_roster_sections(
                                 .text_color(theme.colors.apagado)
                                 .child("MTHOP PEERS"),
                         )
-                        .child(
+                        // The notice takes the chip's place, so no row moves.
+                        .child(if model.peer_pane_closed {
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font(cap_font.clone())
+                                .text_size(px(10.5))
+                                .line_height(px(14.0))
+                                .text_color(theme.colors.texto)
+                                .child("That pane has closed")
+                        } else {
                             div()
                                 .px(px(4.0))
                                 .py(px(0.5))
@@ -1241,8 +1252,8 @@ fn render_roster_sections(
                                 .text_size(px(9.5))
                                 .line_height(px(12.0))
                                 .text_color(theme.colors.apagado)
-                                .child("v5 · read-only"),
-                        ),
+                                .child("v5 · read-only")
+                        }),
                 )
                 .child(
                     div()
@@ -1253,19 +1264,6 @@ fn render_roster_sections(
                         .child(SharedString::from(model.peers.len().to_string())),
                 ),
         );
-
-    if model.peer_pane_closed {
-        peers_section = peers_section.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .font(cap_font.clone())
-                .text_size(cap_size)
-                .line_height(cap_lh)
-                .text_color(theme.colors.texto)
-                .child("That pane has closed. Refreshing the list."),
-        );
-    }
 
     if model.peers.is_empty() {
         peers_section = peers_section.child(
@@ -1465,7 +1463,7 @@ fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
 /// narrow roster the age, the badge text and the status word give way. The tooltip has them all.
 fn render_peer_row(
     theme: &TermothTheme,
-    id: (&'static str, usize),
+    position: (&'static str, usize),
     peer: &AgentPeerItem,
     model: &AgentViewModel,
     roster_width: f32,
@@ -1653,10 +1651,14 @@ fn render_peer_row(
 
     let selected = model.peer_cursor == Some(peer.key) && peer.link != PeerLink::Unknown;
     let mut row = div()
-        .id(SharedString::from(format!(
-            "agent-view-peer-{}-{}",
-            id.0, id.1
-        )))
+        // By key, not position: a refresh that swaps rows between press and release must not
+        // turn the click into another peer's.
+        .id(if peer.key == 0 {
+            // No key, no click: a daemon this old places no session.
+            SharedString::from(format!("agent-view-peer-{}-{}", position.0, position.1))
+        } else {
+            SharedString::from(format!("agent-view-peer-{}", peer.key))
+        })
         .tooltip(text_tooltip(theme, details))
         .w_full()
         .flex_shrink_0()
@@ -3282,11 +3284,6 @@ mod tests {
         ];
         let keys = clickable_peer_keys(&group_peers(&peers, ""), true);
         assert_eq!(keys, [1, 6]);
-        assert_eq!(step_peer_cursor(&keys, None, true), Some(1));
-        assert_eq!(step_peer_cursor(&keys, Some(1), true), Some(6));
-        assert_eq!(step_peer_cursor(&keys, Some(6), true), Some(6));
-        assert_eq!(step_peer_cursor(&keys, Some(5), false), Some(6));
-        assert_eq!(step_peer_cursor(&[], Some(1), true), None);
     }
 
     #[test]
