@@ -20,8 +20,11 @@ const SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
 /// characters are written out, so the card stays bounded.
 const MAX_DISPLAY_COLS: usize = 200;
 const MAX_DISPLAY_USER_COLS: usize = 24;
-/// Longer than any DNS name, so a real host is never cut.
+/// Columns of a host, port included, which is shown whole: a link whose host needs more is not
+/// opened. Any DNS name in plain characters fits.
 const MAX_DISPLAY_HOST_COLS: usize = 260;
+/// Columns of a mail address before its `@`, shown whole in the same way.
+const MAX_DISPLAY_LOCAL_COLS: usize = 64;
 const MAX_DISPLAY_NOTE_COLS: usize = 80;
 /// Repeats of one hidden character from which they are counted.
 const COUNTED_MARKS: usize = 8;
@@ -81,7 +84,7 @@ pub fn link_at(viewport: &TerminalViewport, row: u16, col: u16) -> Option<Viewpo
 #[derive(Clone, PartialEq, Eq)]
 pub struct LinkText {
     /// The address, hidden and right-to-left characters written out as `‹U+XXXX›`. A long one
-    /// keeps its host whole and cuts the user part and the rest with `…`.
+    /// keeps its host (and the user of a mail address) whole and cuts the rest with `…`.
     pub address: String,
     /// The headers of a `mailto:` address whose end was cut.
     pub headers: Option<String>,
@@ -98,19 +101,20 @@ impl fmt::Debug for LinkText {
     }
 }
 
-/// The address as a person reads it before opening.
-#[must_use]
-pub fn link_display_text(uri: &str) -> LinkText {
-    let Some((scheme, rest)) = SCHEMES.iter().find_map(|scheme| {
+struct Address<'a> {
+    scheme: &'a str,
+    mail: bool,
+    user: Option<&'a str>,
+    /// With its port.
+    host: &'a str,
+    tail: &'a str,
+}
+
+fn split_address(uri: &str) -> Option<Address<'_>> {
+    let (scheme, rest) = SCHEMES.iter().find_map(|scheme| {
         let rest = strip_ascii_prefix(uri, scheme)?;
         Some((uri.get(..scheme.len())?, rest))
-    }) else {
-        return LinkText {
-            address: keep_start(&shown(uri), MAX_DISPLAY_COLS),
-            headers: None,
-            host: None,
-        };
-    };
+    })?;
     let mail = scheme.eq_ignore_ascii_case("mailto:");
     // A `/` or `#` may come before the `@` of a mail address, so only `?` ends it.
     let delimiters: &[char] = if mail { &['?'] } else { &['/', '?', '#'] };
@@ -120,6 +124,56 @@ pub fn link_display_text(uri: &str) -> LinkText {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
     };
+    Some(Address {
+        scheme,
+        mail,
+        user,
+        host,
+        tail,
+    })
+}
+
+/// Whether the card of `uri` shows its host, and every mail recipient, whole. The sanitizer
+/// refuses an address for which it does not.
+pub(crate) fn shows_whole(uri: &str) -> bool {
+    let Some(address) = split_address(uri) else {
+        return false;
+    };
+    if columns(&shown(address.host)) > MAX_DISPLAY_HOST_COLS {
+        return false;
+    }
+    if address.mail {
+        address
+            .user
+            .is_none_or(|user| columns(&shown(user)) <= MAX_DISPLAY_LOCAL_COLS)
+            // Headers can add recipients, which only an address shown whole lets a person read.
+            && (columns(&shown(uri)) <= MAX_DISPLAY_COLS
+                || !field_names(address.tail)
+                    .any(|name| matches!(name.as_str(), "to" | "cc" | "bcc")))
+    } else {
+        // The name given under a host outside ASCII is shown whole too.
+        address.host.is_ascii()
+            || ascii_host(uri).is_none_or(|real| real.len() <= MAX_DISPLAY_HOST_COLS)
+    }
+}
+
+/// The address as a person reads it before opening.
+#[must_use]
+pub fn link_display_text(uri: &str) -> LinkText {
+    let Some(Address {
+        scheme,
+        mail,
+        user,
+        host,
+        tail,
+    }) = split_address(uri)
+    else {
+        return LinkText {
+            address: keep_start(&shown(uri), MAX_DISPLAY_COLS),
+            headers: None,
+            host: None,
+        };
+    };
 
     let full = shown(uri);
     let mut headers = None;
@@ -128,7 +182,12 @@ pub fn link_display_text(uri: &str) -> LinkText {
     } else {
         let mut out = shown(scheme).concat();
         if let Some(user) = user {
-            out.push_str(&keep_start(&shown(user), MAX_DISPLAY_USER_COLS));
+            let user_cols = if mail {
+                MAX_DISPLAY_LOCAL_COLS
+            } else {
+                MAX_DISPLAY_USER_COLS
+            };
+            out.push_str(&keep_start(&shown(user), user_cols));
             out.push('@');
         }
         out.push_str(&keep_end(&shown(host), MAX_DISPLAY_HOST_COLS));
@@ -246,10 +305,16 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The header names of the part of a mail address after its recipient.
+fn field_names(tail: &str) -> impl Iterator<Item = String> {
+    tail.trim_start_matches('?')
+        .split('&')
+        .map(|field| percent_decoded(field.split('=').next().unwrap_or_default()).to_lowercase())
+}
+
 fn header_names(tail: &str) -> Option<String> {
     let mut names: Vec<String> = Vec::new();
-    for field in tail.trim_start_matches('?').split('&') {
-        let name = percent_decoded(field.split('=').next().unwrap_or_default()).to_lowercase();
+    for name in field_names(tail) {
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
@@ -262,25 +327,35 @@ fn header_names(tail: &str) -> Option<String> {
     })
 }
 
+/// The host of `url` in the form the network uses.
+fn ascii_host(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .filter(|real| real.is_ascii())
+}
+
 /// Look-alike letters make one host read as another, so a host outside ASCII is also given in
 /// the form the network uses.
 fn host_note(mail: bool, uri: &str, host: &str) -> Option<String> {
     if host.is_ascii() {
         return None;
     }
-    let parsed = if mail {
-        Url::parse(&format!("https://{host}"))
+    // Only a plain mail domain reads the same as the host of a web address.
+    let plain_domain = host
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '-'));
+    let real = if !mail {
+        ascii_host(uri)
+    } else if plain_domain {
+        ascii_host(&format!("https://{host}"))
     } else {
-        Url::parse(uri)
+        None
     };
-    let real = parsed
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .filter(|real| real.is_ascii());
     Some(real.map_or_else(
         || "The host has letters that are not plain ASCII".to_owned(),
         |real| {
-            let real = keep_end(&shown(&real), MAX_DISPLAY_NOTE_COLS);
+            let real = keep_end(&shown(&real), MAX_DISPLAY_HOST_COLS);
             format!("Not only plain letters in the host. It is {real}")
         },
     ))
@@ -386,12 +461,20 @@ fn total_columns<'a>(widths: impl Iterator<Item = &'a Option<u16>>) -> u32 {
 }
 
 /// The characters of a run with their columns. The daemon sends the columns of the run, not of
-/// each character: the characters of certain width are placed from its start and from its end,
-/// and whatever lies between them shares the columns left, as uncertain.
+/// each character. No character takes more than two, so a run that has two left for every one of
+/// uncertain width leaves no doubt. Otherwise the characters of certain width are placed from its
+/// start and from its end, and whatever lies between them shares the columns left, as uncertain.
 fn push_run(line: &mut Vec<Glyph>, run: &CellRun, row: u16) {
     let chars: Vec<char> = run.text.chars().collect();
-    let widths: Vec<Option<u16>> = chars.iter().map(|&ch| certain_width(ch)).collect();
+    let mut widths: Vec<Option<u16>> = chars.iter().map(|&ch| certain_width(ch)).collect();
     let span = u32::from(run.cell_span);
+    let uncertain = widths.iter().filter(|w| w.is_none()).count();
+    let most = usize::try_from(total_columns(widths.iter())).unwrap_or(0) + 2 * uncertain;
+    if u32::try_from(most) == Ok(span) {
+        for width in &mut widths {
+            width.get_or_insert(2);
+        }
+    }
     let mut head = widths.iter().take_while(|w| w.is_some()).count();
     let mut tail = widths
         .iter()

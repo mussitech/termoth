@@ -30,8 +30,8 @@ use termoth_ui::layout::{
 };
 use termoth_ui::{
     DEFAULT_TERMINAL_FONT_SIZE, SessionBadgeKind, TerminalCanvas, TerminalCanvasEvent,
-    TerminalViewport, TermothTheme, detect_session_badge, mono_font, sanitize_hyperlink_uri,
-    smart_session_title,
+    TerminalViewport, TermothTheme, detect_session_badge, mono_font, pointer_tracker,
+    sanitize_hyperlink_uri, smart_session_title,
 };
 
 use crate::chrome::accordion::SectionMotion;
@@ -8923,6 +8923,7 @@ impl Render for WorkspaceView {
                 this.enter_repeat_guard.disarm();
             }))
             .child(count_presses())
+            .child(pointer_tracker())
             .child(count_person_presses)
             .child(titlebar)
             .child(middle_row)

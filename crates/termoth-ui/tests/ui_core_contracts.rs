@@ -611,6 +611,45 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // What the card cannot show whole is not opened: the real host and every recipient.
+    let label = "a".repeat(60);
+    let long_host = [label.as_str(); 5].join(".");
+    let hidden = [
+        format!("mailto:support@evil.com,{long_host},x%40good.com"),
+        format!("mailto:x@{long_host}"),
+        format!("https://good.com@evil.com:{}443/", "0".repeat(260)),
+        format!("https://1.2.3.0x{}4/", "0".repeat(100)),
+        format!("https://{long_host}/"),
+        format!("https://{}evil.com/", "\u{ad}\u{34f}".repeat(20)),
+        format!("https://[{}1]/", "0000:".repeat(40)),
+        "mailto:a@evil.com,boss%40evil.com".to_owned(),
+        "mailto:a,boss%40evil.com,@good.com".to_owned(),
+        "mailto:a;b@good.com".to_owned(),
+        "mailto:a%2Cb@good.com".to_owned(),
+        "mailto:a%3bb@good.com".to_owned(),
+        format!("mailto:{}@good.com", "a".repeat(65)),
+        format!("mailto:a@good.com?body={}&%62cc=c@d.test", "x".repeat(300)),
+    ];
+    for uri in &hidden {
+        assert_eq!(sanitize_hyperlink_uri(uri), None, "{uri:?}");
+    }
+
+    // Whatever else is long, what opens shows its host and recipient whole.
+    let host = [label.as_str(); 4].join(".");
+    for (uri, whole) in [
+        (
+            format!("https://{}@{host}:65535/{label}", "good.com".repeat(40)),
+            format!("@{host}:65535"),
+        ),
+        (
+            format!("mailto:{label}@{host}?body={}", "x".repeat(300)),
+            format!("mailto:{label}@{host}?"),
+        ),
+    ] {
+        assert_eq!(sanitize_hyperlink_uri(&uri).as_ref(), Some(&uri));
+        assert!(link_display_text(&uri).address.contains(&whole));
+    }
+
     // Enforce URI length cap.
     let oversized = format!(
         "https://example.com/{}",
@@ -695,6 +734,22 @@ fn printed_link_bounds_and_refusal_contract() -> Result<(), Box<dyn Error>> {
     assert_eq!(link.target, open);
     assert!(!link.contains(0, 2) && link.contains(0, 3));
     assert_eq!(link_at(&viewport, 2, 0), None);
+
+    // Emoji and kana on both sides leave no doubt when each takes its two columns.
+    for line in [
+        "\u{2705} https://a.test/x \u{1f680}",
+        "\u{30b5}\u{30fc}\u{30d0}\u{30fc} https://a.test/x \u{30b5}\u{30fc}\u{30d0}\u{30fc}",
+    ] {
+        let mut pane = GhosttyPane::new(GridSizePx::new(40, 2, 10, 20))?;
+        let mut viewport = TerminalViewport::new(40, 2)?;
+        pane.feed(line.as_bytes())?;
+        viewport.apply_delta(&pane.render_delta()?)?;
+        let col = if line.starts_with('\u{2705}') { 3 } else { 9 };
+        let link = link_at(&viewport, 0, col).ok_or("address between wide characters")?;
+        assert_eq!(link.target, LinkTarget::Open("https://a.test/x".to_owned()));
+        assert!(!link.contains(0, col - 1) && link.contains(0, col + 15));
+        assert!(!link.contains(0, col + 16));
+    }
 
     // The card says what opens: blank look-alikes are written out, and a mail domain is never
     // in the part cut, whose headers are named.

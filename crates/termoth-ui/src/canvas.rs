@@ -2,18 +2,18 @@ use core::fmt;
 use core::ops::Range;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Anchor, App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle as GpuiCursorStyle, Edges, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Global,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Task,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle, Window, anchored,
-    deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative, size,
+    ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Subscription,
+    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle, Window,
+    anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative, size,
     transparent_black,
 };
 use smallvec::smallvec;
@@ -34,7 +34,7 @@ use crate::selection::{
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
     CachedKittyImage, CommandBlockMarker, MAX_VIEWPORT_COLS, MAX_VIEWPORT_ROWS, TerminalViewport,
-    ViewportError,
+    ViewportError, ViewportRow,
 };
 
 /// Default monospace terminal font size in logical pixels (`14.0px` per design spec).
@@ -61,6 +61,8 @@ const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 const LINK_TOOLTIP_MAX_WIDTH: f32 = 320.0;
 const LINK_TOOLTIP_REFUSED_WIDTH: f32 = 260.0;
 const LINK_TOOLTIP_MIN_WIDTH: f32 = 160.0;
+/// How long a card brought by new output must be on screen before a press opens its link.
+const LINK_CARD_SETTLE: Duration = Duration::from_millis(300);
 /// Room over a link that fits the tallest tooltip.
 const LINK_TOOLTIP_ROOM: f32 = 200.0;
 
@@ -77,6 +79,51 @@ const fn opens_links(modifiers: Modifiers) -> bool {
     } else {
         modifiers.control
     }
+}
+
+/// Whether the pointer left the window. macOS says so once and keeps the last position.
+struct PointerOutside(bool);
+
+impl Global for PointerOutside {}
+
+fn set_pointer_outside(outside: bool, cx: &mut App) {
+    if cx
+        .try_global::<PointerOutside>()
+        .is_none_or(|p| p.0 != outside)
+    {
+        cx.set_global(PointerOutside(outside));
+    }
+}
+
+/// Windows sends no exit event when the pointer leaves the window. On macOS "window hovered" only
+/// means the window is active.
+fn pointer_in_window(window: &Window, cx: &App) -> bool {
+    !cx.try_global::<PointerOutside>().is_some_and(|p| p.0)
+        && (cfg!(target_os = "macos") || window.is_window_hovered())
+}
+
+/// Follows the pointer out of and into the window, also while no terminal is drawn. The root view
+/// holds one.
+pub fn pointer_tracker() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |_, (), window, _| {
+            window.on_mouse_event(|_: &MouseExitEvent, phase, _, cx| {
+                if phase.capture() {
+                    set_pointer_outside(true, cx);
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() {
+                    let inside = Bounds::new(Point::default(), window.viewport_size())
+                        .contains(&event.position);
+                    set_pointer_outside(!inside, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// The link under a resting or moving pointer.
@@ -167,8 +214,16 @@ pub struct TerminalCanvas {
     link_hover: Option<LinkHover>,
     /// The link a modified press landed on; it opens if the release lands on it too.
     link_press: Option<ViewportLink>,
-    /// The link of the card last drawn; only it can be pressed open.
-    link_card: Option<ViewportLink>,
+    /// The link of the card last drawn, and since when; only it can be pressed open.
+    link_card: Option<(ViewportLink, Instant)>,
+    /// The row a link was last looked for on.
+    pointer_row: Option<u16>,
+    /// Output rewrote that row, or moved the hovered link, since the pointer came to it.
+    rewritten_under_pointer: bool,
+    /// The area of the terminal as last drawn. One no longer on screen is never hovered.
+    hitbox: Option<Hitbox>,
+    /// Any key takes the card away, also one that never reaches this terminal.
+    _keystrokes: Subscription,
     /// The link the last press opened, so that a double click does not open it twice.
     link_opened: Option<ViewportLink>,
     ime_marked_text: Option<String>,
@@ -236,6 +291,13 @@ impl TerminalCanvas {
     ) -> Self {
         let default_line_h = terminal_line_height(DEFAULT_TERMINAL_FONT_SIZE);
         let default_cell_w = (DEFAULT_TERMINAL_FONT_SIZE * 0.6).max(1.0);
+        let this = cx.weak_entity();
+        let keystrokes = cx.intercept_keystrokes(move |event, _, cx| {
+            if !is_bare_modifier_key(&event.keystroke.key.to_ascii_lowercase()) {
+                // A dropped canvas has no card left to take away.
+                let _ = this.update(cx, Self::dismiss_link_hover);
+            }
+        });
         Self {
             pane_id,
             viewport,
@@ -249,6 +311,10 @@ impl TerminalCanvas {
             link_hover: None,
             link_press: None,
             link_card: None,
+            pointer_row: None,
+            rewritten_under_pointer: false,
+            hitbox: None,
+            _keystrokes: keystrokes,
             link_opened: None,
             ime_marked_text: None,
             ime_selected_utf16: None,
@@ -270,9 +336,18 @@ impl TerminalCanvas {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if opens_links(modifiers) && !window.last_input_was_keyboard() && self.link_hover.is_none()
-        {
-            let pointed = self.point_in_grid(window.mouse_position());
+        // Every pane hears this: only the one on screen with the pointer on it may react.
+        let pointer = window.mouse_position();
+        let under_pointer = pointer_in_window(window, cx)
+            && self
+                .hitbox
+                .as_ref()
+                .is_some_and(|hitbox| hitbox.is_hovered_at(pointer, window));
+        if !under_pointer {
+            return;
+        }
+        if opens_links(modifiers) && self.link_hover.is_none() {
+            let pointed = self.point_in_grid(pointer);
             self.hover_link(pointed, cx);
         }
         if self.link_hover.is_some() {
@@ -288,6 +363,12 @@ impl TerminalCanvas {
 
     /// Follows the pointer onto or off a link. Returns `true` when what is shown changed.
     fn hover_link(&mut self, at: Option<GridPoint>, cx: &mut Context<Self>) -> bool {
+        if let Some(at) = at
+            && self.pointer_row != Some(at.row)
+        {
+            self.pointer_row = Some(at.row);
+            self.rewritten_under_pointer = false;
+        }
         let Some((at, link)) =
             at.and_then(|at| Some((at, link_at(&self.viewport, at.row, at.col)?)))
         else {
@@ -442,7 +523,9 @@ impl TerminalCanvas {
         let prev_cols = self.viewport.cols();
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
+        let prev_row = self.pointed_row().cloned();
         self.viewport.apply_delta(delta)?;
+        self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         cx.notify();
         Ok(())
@@ -458,7 +541,9 @@ impl TerminalCanvas {
         let prev_cols = self.viewport.cols();
         let prev_rows = self.viewport.rows();
         let prev_alt = self.viewport.alt_screen();
+        let prev_row = self.pointed_row().cloned();
         self.viewport.apply_delta_with_modes(delta, modes)?;
+        self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         cx.notify();
         Ok(())
@@ -649,6 +734,10 @@ impl TerminalCanvas {
         self.last_reported_size = None;
     }
 
+    fn pointed_row(&self) -> Option<&ViewportRow> {
+        self.viewport.row(self.pointer_row?)
+    }
+
     fn after_viewport_update(&mut self, prev_cols: u16, prev_rows: u16, prev_alt: bool) {
         if self.viewport.cols() != prev_cols
             || self.viewport.rows() != prev_rows
@@ -661,6 +750,7 @@ impl TerminalCanvas {
             link_at(&self.viewport, hover.at.row, hover.at.col).as_ref() != Some(&hover.link)
         }) {
             self.link_hover = None;
+            self.rewritten_under_pointer = true;
         }
         if !self.search.query().is_empty() {
             self.search.recompute(&self.viewport);
@@ -839,7 +929,6 @@ impl TerminalCanvas {
         if is_bare_modifier_key(&key_lower) {
             return;
         }
-        self.dismiss_link_hover(cx);
 
         // Never swallow app-level Cmd/Super shortcuts (e.g. Cmd+T/W/D/K/F/B/C/V on macOS).
         if event.keystroke.modifiers.platform {
@@ -902,8 +991,14 @@ impl TerminalCanvas {
             self.selection_dragging = false;
             if event.click_count > 1 && opened.as_ref() == Some(&link) {
                 self.link_opened = opened;
-            } else if self.link_card.as_ref() == Some(&link) {
+            } else if self.link_card.as_ref().is_some_and(|(card, since)| {
+                *card == link
+                    && (!self.rewritten_under_pointer || since.elapsed() >= LINK_CARD_SETTLE)
+            }) {
                 self.link_press = Some(link);
+            } else if self.hover_link(Some(link_pt), cx) {
+                // Not opened: the card shows, or stays, for the next press.
+                cx.notify();
             }
             cx.stop_propagation();
             return;
@@ -1255,10 +1350,13 @@ impl Render for TerminalCanvas {
             hover.tooltip = true;
         }
         let tooltip = self.link_tooltip(window, cx);
-        self.link_card = tooltip
-            .as_ref()
-            .and(self.link_hover.as_ref())
-            .map(|hover| hover.link.clone());
+        let previous = self.link_card.take();
+        self.link_card = tooltip.as_ref().and(self.link_hover.as_ref()).map(|hover| {
+            let since = previous
+                .filter(|(link, _)| *link == hover.link)
+                .map_or_else(Instant::now, |(_, since)| since);
+            (hover.link.clone(), since)
+        });
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1427,15 +1525,15 @@ impl Element for TerminalGridElement {
             cx,
         );
 
-        // A link stays hovered only while the pointer is on it with nothing in front. Typing,
-        // keyboard shortcuts and a covering overlay all make the hitbox report not hovered.
+        // A link stays hovered only while the pointer is on it with nothing in front. Unlike
+        // `is_hovered`, this holds after typing, so that the modifier brings the card then too.
         let pointer = window.mouse_position();
-        // Windows sends no exit event when the pointer leaves the window. macOS does, and there
-        // "window hovered" only means the window is active.
-        let over_canvas = prepaint.hitbox.is_hovered(window)
-            && (cfg!(target_os = "macos") || window.is_window_hovered());
+        let over_canvas =
+            prepaint.hitbox.should_handle_scroll(window) && pointer_in_window(window, cx);
+        let hitbox = prepaint.hitbox.clone();
         let modifiers = window.modifiers();
         let (hovering, openable) = self.canvas.update(cx, |canvas, cx| {
+            canvas.hitbox = Some(hitbox);
             let stays = over_canvas
                 && canvas.link_hover.as_ref().is_some_and(|hover| {
                     canvas

@@ -263,7 +263,9 @@ impl TerminalSelection {
 /// Enforces a strict scheme allowlist (`http://`, `https://`, `mailto:` only),
 /// rejects C0/C1 control characters, backslashes, Unicode whitespace, zero-width
 /// and Bidi override/isolate characters, validates HTTP(S) authorities (including
-/// bracketed IPv6 hosts) and `mailto:` targets, and enforces [`MAX_HYPERLINK_URI_BYTES`].
+/// bracketed IPv6 hosts) and `mailto:` targets, and enforces [`MAX_HYPERLINK_URI_BYTES`]. Refuses
+/// what the card of a link could not show whole: a host or mail recipient past its limits, or
+/// more than one recipient.
 #[must_use]
 pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_HYPERLINK_URI_BYTES {
@@ -301,7 +303,7 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
     let mut normalized = String::with_capacity(scheme.len().saturating_add(rest.len()));
     normalized.push_str(scheme);
     normalized.push_str(rest);
-    Some(normalized)
+    crate::links::shows_whole(&normalized).then_some(normalized)
 }
 
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
@@ -750,6 +752,17 @@ fn is_forbidden_uri_char(ch: char) -> bool {
         )
 }
 
+/// DNS limits. A longer name reaches no one and only pushes the real one out of sight.
+const MAX_HOST_BYTES: usize = 253;
+const MAX_HOST_LABEL_BYTES: usize = 63;
+
+fn fits_dns(host: &str) -> bool {
+    host.len() <= MAX_HOST_BYTES
+        && host
+            .split('.')
+            .all(|label| label.len() <= MAX_HOST_LABEL_BYTES)
+}
+
 fn has_valid_http_authority(rest: &str) -> bool {
     if rest.is_empty() {
         return false;
@@ -767,12 +780,7 @@ fn has_valid_http_authority(rest: &str) -> bool {
         let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
             return false;
         };
-        if ipv6_host.is_empty()
-            || !ipv6_host.contains(':')
-            || !ipv6_host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if ipv6_host.parse::<core::net::Ipv6Addr>().is_err() {
             return false;
         }
         return validate_optional_port(suffix);
@@ -786,7 +794,7 @@ fn has_valid_http_authority(rest: &str) -> bool {
         Some((h, p)) => (h, Some(p)),
         None => (host_port, None),
     };
-    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+    if !fits_dns(host) || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
         return false;
     }
     port_suffix.is_none_or(is_valid_port)
@@ -797,7 +805,9 @@ fn validate_optional_port(suffix: &str) -> bool {
 }
 
 fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    (1..=5).contains(&port.len())
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 fn has_valid_mailto_target(rest: &str) -> bool {
@@ -805,10 +815,19 @@ fn has_valid_mailto_target(rest: &str) -> bool {
         return false;
     }
     let address = rest.split('?').next().unwrap_or("");
+    // One recipient: no list, and nothing a mail program would decode into one.
+    let decoded_later = address.to_ascii_lowercase();
+    if address.contains([',', ';'])
+        || ["%40", "%2c", "%3b"]
+            .iter()
+            .any(|code| decoded_later.contains(code))
+    {
+        return false;
+    }
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
-    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    !local.is_empty() && !domain.is_empty() && !domain.contains(['@', '%']) && fits_dns(domain)
 }
 
 fn strip_bracketed_paste_escapes(input: &str) -> String {
