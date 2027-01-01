@@ -89,6 +89,25 @@ pub struct MthopSessionRow {
     pub open: bool,
 }
 
+/// What resuming a listed session needs to know, with its real name and folder. Never shown or
+/// logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MthopResumeRow {
+    pub session: MthopSessionRow,
+    /// The folder the session ran in.
+    pub folder: String,
+    pub has_conversation: bool,
+}
+
+impl fmt::Debug for MthopResumeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopResumeRow")
+            .field("session", &self.session)
+            .field("has_conversation", &self.has_conversation)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for MthopSessionRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MthopSessionRow")
@@ -281,6 +300,31 @@ impl MthopBridge {
     pub fn listed_sessions(&self) -> Result<Vec<MthopSessionRow>, AdapterError> {
         let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
         self.session_rows(select_listed_sessions!(session_row_columns!()), [limit])
+    }
+
+    /// The listed sessions with what resuming them needs.
+    pub fn resume_rows(&self) -> Result<Vec<MthopResumeRow>, AdapterError> {
+        let sessions = self.listed_sessions()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT cwd, conversation IS NOT NULL AND conversation <> '' \
+             FROM sessions WHERE name = ?1",
+        )?;
+        let mut rows = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let found = stmt.query_map([&session.name], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
+            })?;
+            // A name that left the bus between the two reads is not listed.
+            for found in found {
+                let (folder, has_conversation) = found?;
+                rows.push(MthopResumeRow {
+                    session: session.clone(),
+                    folder: folder.unwrap_or_default(),
+                    has_conversation,
+                });
+            }
+        }
+        Ok(rows)
     }
 
     /// The session with exactly this name, listed or not.

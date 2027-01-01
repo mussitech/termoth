@@ -21,6 +21,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
 use crate::cwd_probe::{CwdProbes, Unused};
 use crate::mthop_forget::MthopForgetter;
+use crate::mthop_resume::MthopResumer;
 use crate::pane_actor::{
     ClientId, PaneHandle, PaneSpawnParams, normalize_local_cwd, validate_spawn_request,
     validate_terminal_size,
@@ -64,6 +65,7 @@ struct DaemonState {
     pane_slots: Arc<Semaphore>,
     peer_locator: Arc<PeerLocator>,
     mthop_forgetter: Arc<MthopForgetter>,
+    mthop_resumer: Arc<MthopResumer>,
     connection_slots: Arc<Semaphore>,
     next_pane_id: AtomicU64,
     instance_id: u64,
@@ -274,6 +276,7 @@ impl DaemonServer {
         let pane_slots = Arc::new(Semaphore::new(config.max_panes.max(1)));
         let connection_slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
         let mthop_watcher = control_plane.start_mthop_watcher();
+        let mthop_resumer = Arc::new(MthopResumer::new(config.mthop_db_path.clone()));
         let mthop_forgetter = Arc::new(MthopForgetter::new(
             config.mthop_db_path.clone(),
             Arc::clone(&redactor),
@@ -290,6 +293,7 @@ impl DaemonServer {
             pane_slots,
             peer_locator: Arc::new(PeerLocator::new()),
             mthop_forgetter,
+            mthop_resumer,
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
@@ -703,6 +707,39 @@ async fn handle_connection(
                             let _ = out.send_reply(req_id, reply).await;
                         });
                     }
+                    ClientMessage::ResumeMthopSession { session, size } => {
+                        // Shares the forget requests' limit: both run the user's shell.
+                        let Ok(slot) = Arc::clone(&conn_forget_slots).try_acquire_owned() else {
+                            let reply = DaemonMessage::Error {
+                                code: "too_many_pending_mthop".to_owned(),
+                                message: "too many mthop requests in flight".to_owned(),
+                            };
+                            match outbound.send_reply(req_id, reply).await {
+                                Ok(OutboundStatus::Sent) => continue,
+                                Ok(OutboundStatus::Full | OutboundStatus::Closed) | Err(_) => {
+                                    break;
+                                }
+                            }
+                        };
+                        // Starts programs, so it must not hold up this connection.
+                        let state = Arc::clone(&state);
+                        let out = outbound.clone();
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            let outcome = state
+                                .mthop_resumer
+                                .resume(
+                                    session,
+                                    size,
+                                    &state.cwd_probes,
+                                    |pane_id| state.get_pane(pane_id).is_some(),
+                                    async |request| state.spawn_pane(request, None).await.ok(),
+                                )
+                                .await;
+                            let reply = DaemonMessage::MthopSessionResumed { outcome };
+                            let _ = out.send_reply(req_id, reply).await;
+                        });
+                    }
                     msg => {
                         match dispatch_client_message(
                             client_id,
@@ -991,8 +1028,12 @@ async fn dispatch_client_message(
             }),
             Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
         },
-        ClientMessage::SubmitApproval(_) | ClientMessage::ForgetMthopSessions { .. } => {
-            DispatchOutcome::Handled
+        ClientMessage::SubmitApproval(_)
+        | ClientMessage::ForgetMthopSessions { .. }
+        | ClientMessage::ResumeMthopSession { .. } => DispatchOutcome::Handled,
+        ClientMessage::ListMthopResumable => {
+            let sessions = state.mthop_resumer.resumable().await;
+            DispatchOutcome::Reply(DaemonMessage::MthopResumableSessions { sessions })
         }
         ClientMessage::GetExactCommand {
             approval_id,

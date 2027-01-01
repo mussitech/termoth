@@ -162,7 +162,7 @@ fn unsent(verdicts: Vec<Verdict>, err: RunError) -> Vec<MthopForgetOutcome> {
 
 /// `mthop`'s rule for a session name, minus the reserved words. A name that passes cannot be read
 /// as an option.
-fn is_forgettable_name(name: &str) -> bool {
+pub(crate) fn is_forgettable_name(name: &str) -> bool {
     name.len() <= MAX_NAME_LEN
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
@@ -224,7 +224,7 @@ async fn look_up(
 }
 
 /// A fresh read of the bus, off the async threads.
-async fn read_bus<T: Send + 'static>(
+pub(crate) async fn read_bus<T: Send + 'static>(
     db_path: &Path,
     read: impl FnOnce(&MthopBridge) -> Result<T, AdapterError> + Send + 'static,
 ) -> Option<T> {

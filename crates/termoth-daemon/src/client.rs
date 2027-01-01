@@ -8,9 +8,10 @@ use termoth_protocol::{
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
     HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR,
     MTHOP_BUS_STATE_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerSummary,
-    PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    MTHOP_RESUME_MIN_MINOR, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocated,
+    MthopPeerSummary, MthopResumable, MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId,
+    PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -669,6 +670,35 @@ impl DaemonClient {
         }
     }
 
+    /// Which closed `mthop` sessions can be resumed. `None` from a daemon too old to say.
+    pub async fn list_mthop_resumable(&self) -> Result<Option<Vec<MthopResumable>>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_RESUME_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::ListMthopResumable).await? {
+            DaemonMessage::MthopResumableSessions { sessions } => Ok(Some(sessions)),
+            other => Err(unexpected_reply("MthopResumableSessions", &other)),
+        }
+    }
+
+    /// Has the daemon open a pane that resumes a closed session. `None` from a daemon too old to.
+    pub async fn resume_mthop_session(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+    ) -> Result<Option<MthopResumeOutcome>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_RESUME_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::ResumeMthopSession { session, size };
+        match self.request(msg).await? {
+            DaemonMessage::MthopSessionResumed { outcome } => Ok(Some(outcome)),
+            other => Err(unexpected_reply("MthopSessionResumed", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -790,7 +820,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopBusState { .. }
         | DaemonMessage::ExactCommand { .. }
         | DaemonMessage::MthopPeerLocations { .. }
-        | DaemonMessage::MthopSessionsForgotten { .. } => None,
+        | DaemonMessage::MthopSessionsForgotten { .. }
+        | DaemonMessage::MthopResumableSessions { .. }
+        | DaemonMessage::MthopSessionResumed { .. } => None,
     }
 }
 
@@ -824,6 +856,8 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::ExactCommand { .. } => "ExactCommand",
         DaemonMessage::MthopPeerLocations { .. } => "MthopPeerLocations",
         DaemonMessage::MthopSessionsForgotten { .. } => "MthopSessionsForgotten",
+        DaemonMessage::MthopResumableSessions { .. } => "MthopResumableSessions",
+        DaemonMessage::MthopSessionResumed { .. } => "MthopSessionResumed",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
