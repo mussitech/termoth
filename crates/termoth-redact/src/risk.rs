@@ -1157,8 +1157,8 @@ enum SplitFrame {
 /// Splits a preprocessed command into simple command segments on top-level shell separators
 /// (`;`, `\n`, `&&`, `||`, `|`, background `&`, `$(`, `)`, and backticks), respecting quotes and
 /// extracting nested `$(...)` / `` `...` `` command substitutions inside double quotes in a single
-/// linear pass. Also returns where the outermost quote left open starts, and sets `cut` when the
-/// nesting limit hides some syntax. `ansi` honors the escapes of `$'...'`.
+/// linear pass. Also returns where the outermost quote left open starts, and sets `cut` when
+/// nesting reaches its limit. `ansi` honors the escapes of `$'...'`.
 fn split_command_segments<'a>(
     cmd: &'a str,
     ansi: bool,
@@ -1176,6 +1176,9 @@ fn split_command_segments<'a>(
         let Some(&top) = stack.last() else {
             break;
         };
+
+        // At the limit, deeper quotes and substitutions are not followed.
+        *cut |= stack.len() >= MAX_LEX_NESTING;
 
         match top {
             SplitFrame::SingleQuote { escapes, .. } => {
@@ -1197,11 +1200,6 @@ fn split_command_segments<'a>(
                     stack.pop();
                     i += 1;
                     continue;
-                }
-                if stack.len() >= MAX_LEX_NESTING
-                    && (b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'(')))
-                {
-                    *cut = true;
                 }
                 if b == b'$' && bytes.get(i + 1) == Some(&b'(') && stack.len() < MAX_LEX_NESTING {
                     i += 2;
@@ -1248,10 +1246,6 @@ fn split_command_segments<'a>(
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
                         stack.push(SplitFrame::DoubleQuote { at: i });
-                        i += 1;
-                    }
-                    b'\'' | b'"' => {
-                        *cut = true;
                         i += 1;
                     }
                     b';' | b'\n' | b'\r' | b')' => {
@@ -1336,10 +1330,6 @@ fn split_command_segments<'a>(
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
                         stack.push(SplitFrame::DoubleQuote { at: i });
-                        i += 1;
-                    }
-                    b'\'' | b'"' => {
-                        *cut = true;
                         i += 1;
                     }
                     b'(' if subst_paren_depth > 0 => {
