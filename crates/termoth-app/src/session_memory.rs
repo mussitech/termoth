@@ -54,13 +54,14 @@ impl RememberedSession {
     }
 
     /// The name is the same, but something else may have been done under it: the tool is another,
-    /// or it was used well after this terminal last ran it.
+    /// or it was used well after this terminal last ran it. A record without either counts as such.
     fn used_since(&self, peer: &MthopPeerSummary) -> bool {
         let tool = tool_of(peer.agent.as_deref());
-        (self.tool.is_some() && tool.is_some() && self.tool != tool)
+        self.tool.is_none()
+            || (tool.is_some() && self.tool != tool)
             || self
                 .last_used_at_ms
-                .is_some_and(|seen| peer.last_used_at_ms.saturating_sub(seen) > USED_SINCE_MS)
+                .is_none_or(|seen| peer.last_used_at_ms.saturating_sub(seen) > USED_SINCE_MS)
     }
 }
 

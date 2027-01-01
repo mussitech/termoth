@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::Global;
 use termoth_daemon::{
@@ -375,6 +375,8 @@ pub enum DaemonUiEvent {
     /// Response to an explicit `list_panes` refresh.
     PaneList {
         panes: Vec<PaneSummary>,
+        /// When the list was asked for: a terminal opened later may be missing.
+        asked_at: Instant,
         connection_generation: u64,
     },
     /// Response to a `list_pane_pids` telemetry refresh mapping live panes to shell PIDs.
@@ -1770,12 +1772,14 @@ impl DaemonBridge {
             return;
         };
         let event_tx = self.event_tx.clone();
+        let asked_at = Instant::now();
         self.rt.spawn(async move {
             match run_rpc(client.list_panes()).await {
                 Ok(panes) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::PaneList {
                             panes,
+                            asked_at,
                             connection_generation,
                         })
                         .await;

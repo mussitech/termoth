@@ -736,6 +736,7 @@ impl WorkspaceView {
 
         // Quitting does not always drop the view, so the saver is finished here too.
         let app_quit_sub = cx.on_app_quit(|this, _| {
+            this.save_before_quit();
             if let Some(saver) = this.ui_state_saver.as_ref() {
                 saver.finish();
             }
@@ -1031,7 +1032,7 @@ impl WorkspaceView {
         let Some(saver) = self.ui_state_saver.as_ref() else {
             return;
         };
-        if self.layout_pending() {
+        if self.layout_pending() || self.resume.hold_save() {
             return;
         }
         if let Some(snapshot) = self.layout_snapshot() {
@@ -3619,6 +3620,8 @@ impl WorkspaceView {
         mine.panels = self.panels.widths;
         mine.forget_age = self.forget_age.age;
         mine.reduced_motion = self.reduced_motion.choice;
+        // Before reading, so that no other window goes on from what is read here.
+        let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
         let saved = self.ui_state_saver.as_ref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3640,7 +3643,15 @@ impl WorkspaceView {
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
         self.workspace = WorkspaceTree::new();
-        self.resume.reset();
+        // The terminals were listed before this window had the turn, so what the file says was
+        // opened is looked at once more, with a new list.
+        let recall = self
+            .persisted_ui
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.recall);
+        let settled = recall.into_iter().all(|tab| tab.opened.is_empty());
+        self.resume.reset(has_turn && settled);
         self.section_motion.clear();
         self.hovered_sidebar_project = None;
         self.hovered_sidebar_tab = None;
@@ -3857,6 +3868,7 @@ impl WorkspaceView {
                 let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
                 // A failed read or a dropped layout is no reason to write: another window's file
                 // may be, or is, newer.
+                let unread = matches!(reloaded, Some(Err(_)));
                 let (saved, hold_save) = match reloaded {
                     Some(Ok(latest)) => (latest.state, latest.superseded),
                     Some(Err(err)) => {
@@ -3876,8 +3888,15 @@ impl WorkspaceView {
                 // draft against a half-built tree.
                 let pinned = self.agent_composer_target.take();
                 let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
-                self.resume.keep_live_shells(&live);
+                if !rebuild {
+                    self.follow_file(|pane| live.contains(&pane));
+                }
                 self.sync_existing_panes(existing_panes, window, cx);
+                if !unread && self.resume.opens_tabs() {
+                    // Read in this window's turn, the file is the newest there is, and it must
+                    // say what is opened from now on.
+                    self.hold_autosave.set(false);
+                }
                 self.drop_dead_pane_status(&live, cx);
                 if rebuild {
                     let reselected =
@@ -3921,6 +3940,7 @@ impl WorkspaceView {
                 {
                     self.schedule_ui_state_save();
                 }
+                self.save_if_due();
                 self.daemon.list_pane_pids();
                 self.sync_control_plane_active();
                 // The list above may be older than the pane a lost resume opened.
@@ -3983,25 +4003,35 @@ impl WorkspaceView {
             }
             DaemonUiEvent::PaneList {
                 panes,
+                asked_at,
                 connection_generation,
             } => {
                 if !self.daemon.is_accepted_generation(connection_generation) {
                     return;
                 }
-                if self.defer_pane_list() {
+                if self.resume.defer_pane_list(asked_at) {
                     return;
                 }
+                let live: HashSet<PaneId> = panes
+                    .iter()
+                    .filter(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
+                    .map(|pane| pane.pane_id)
+                    .collect();
+                self.follow_file(|pane| live.contains(&pane));
                 // Asked for to find panes that have no tab; the others stay as they are.
                 let missing: Vec<PaneSummary> = panes
                     .into_iter()
                     .filter(|pane| !self.workspace.contains_pane(pane.pane_id))
                     .collect();
                 // An empty list would ask for a first terminal.
-                if !missing.is_empty() {
+                if missing.is_empty() {
+                    self.adopt_recorded(&HashMap::new());
+                } else {
                     self.sync_existing_panes(missing, window, cx);
                     self.daemon.list_pane_pids();
                     self.autosave_layout();
                 }
+                self.save_if_due();
                 self.spawn_next_recall(cx);
             }
             DaemonUiEvent::PanePids {
@@ -4673,12 +4703,20 @@ impl WorkspaceView {
                 if let Some(tab_id) = selected_tab {
                     let _ = self.workspace.select_tab(project_id, tab_id);
                 }
-                self.queue_recall(project_id, ws.recall, &summary_by_id);
+                self.queue_recall(project_id, ws.recall);
             }
             if let Some(project_id) = saved_active {
                 let _ = self.workspace.select_project(project_id);
             }
             self.persisted_hydrated = true;
+        }
+
+        if for_waiting_tabs {
+            let recorded = self.adopt_recorded(&summary_by_id);
+            ordered_ids.retain(|pane_id| !recorded.contains(pane_id));
+            let tree = &self.workspace;
+            self.resume
+                .hold_unrecorded(&mut ordered_ids, |pane| tree.contains_pane(pane));
         }
 
         if summary_by_id.is_empty() {
@@ -4689,12 +4727,6 @@ impl WorkspaceView {
         }
 
         let keep = keep.or_else(|| Selection::of(&self.workspace));
-        let waiting = if for_waiting_tabs {
-            self.adopt_recalled(&summary_by_id)
-        } else {
-            BTreeSet::new()
-        };
-        ordered_ids.retain(|pane_id| !waiting.contains(pane_id));
         let mut attached_any = false;
         for pane_id in ordered_ids {
             let Some(summary) = summary_by_id.get(&pane_id) else {
@@ -4752,7 +4784,9 @@ impl WorkspaceView {
         {
             self.keyless_pane = Some(pane_id);
         }
-        self.show_ready_recalls(window, cx);
+        if for_waiting_tabs {
+            self.show_ready_recalls(true, window, cx);
+        }
 
         if attached_any {
             self.reconcile_agent_composer_target();
@@ -5343,7 +5377,7 @@ impl WorkspaceView {
         let Ok(mut pane_ids) = self.workspace.close_project(project_id) else {
             return;
         };
-        pane_ids.extend(self.resume.drop_workspace(project_id));
+        pane_ids.extend(self.resume.drop_workspace(project_id, &self.workspace));
         for pane_id in pane_ids {
             if let Some(removed) = self.panes.remove(&pane_id) {
                 removed

@@ -893,6 +893,8 @@ struct SaverState {
     unsaved: Option<PersistedUiState>,
     /// The worker has not tried to write `unsaved` yet.
     queued: bool,
+    /// Write `unsaved` without waiting for more changes.
+    urgent: bool,
     /// Counts schedules, so a finished write drops only the layout it wrote.
     revision: u64,
     stopped: bool,
@@ -1057,6 +1059,13 @@ impl UiStateSaver {
         self.shared.wake.notify_all();
     }
 
+    /// Writes the scheduled layout now: it says what was just opened, which a crash must not lose.
+    pub fn hurry(&self) {
+        let mut guard = lock(&self.shared.state);
+        guard.urgent = guard.queued;
+        self.shared.wake.notify_all();
+    }
+
     /// Stops the worker after its last write, waiting at most [`QUIT_WRITE_TIMEOUT`].
     pub fn finish(&self) {
         let mut guard = lock(&self.shared.state);
@@ -1086,7 +1095,7 @@ fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
                     .wait(guard)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if guard.queued && !guard.stopped && !debounce.is_zero() {
+            if guard.queued && !guard.stopped && !guard.urgent && !debounce.is_zero() {
                 let (next_guard, _) = shared
                     .wake
                     .wait_timeout(guard, debounce)
@@ -1117,6 +1126,7 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
     let (state, revision) = {
         let mut guard = lock(&shared.state);
         guard.queued = false;
+        guard.urgent = false;
         let Some(state) = guard.unsaved.clone() else {
             return;
         };

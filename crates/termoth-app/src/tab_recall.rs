@@ -13,7 +13,7 @@ use termoth_ui::layout::{
     SplitNode, TabId, WorkspaceTree,
 };
 
-use crate::state_persist::{MAX_PERSISTED_TABS_PER_WORKSPACE, PersistedTab};
+use crate::state_persist::{MAX_PERSISTED_TABS_PER_WORKSPACE, PersistedTab, PersistedWorkspace};
 use crate::workspace_view::sanitize_local_cwd;
 
 /// One node of a split tree in reading order. The list is flat, so a deep tree never nests the
@@ -194,37 +194,50 @@ pub fn folder_of(tab: &PersistedTab, old: u64, root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-/// Which live terminals already stand for one of the `waiting` tabs, each given with its
-/// workspace's folder: the recorded ones, and the ones of `unknown` in the folder of a terminal
-/// still to be opened. Those are recorded here, because the app can stop, or an answer get lost,
-/// between a shell opening and the file saying so.
-pub fn adopt_opened(
-    waiting: &mut [(&Path, &mut PersistedTab)],
-    unknown: &[(PaneId, PathBuf)],
+/// The record rule: a live terminal belongs to a waiting tab only when that tab's `opened` names
+/// it. Drops every entry whose terminal is not `free` (live and without a tab) or is named twice,
+/// and returns the rest. Any other live terminal is to get a tab of its own.
+pub fn keep_recorded<'a>(
+    waiting: impl IntoIterator<Item = &'a mut PersistedTab>,
+    free: impl Fn(PaneId) -> bool,
 ) -> BTreeSet<PaneId> {
-    let mut taken: BTreeSet<PaneId> = waiting
-        .iter()
-        .flat_map(|(_, tab)| tab.opened.values())
-        .map(|&pane| PaneId(pane))
-        .collect();
-    for (pane, folder) in unknown {
-        if taken.contains(pane) {
-            continue;
-        }
-        let found = waiting.iter_mut().any(|(root, tab)| {
-            let free = tab.pane_ids.iter().copied().find(|&old| {
-                !tab.opened.contains_key(&old) && folder_of(tab, old, root) == *folder
-            });
-            if let Some(old) = free {
-                tab.opened.insert(old, pane.0);
-            }
-            free.is_some()
+    let mut kept = BTreeSet::new();
+    for tab in waiting {
+        let PersistedTab {
+            pane_ids, opened, ..
+        } = tab;
+        opened.retain(|old, pane| {
+            let pane = PaneId(*pane);
+            pane_ids.contains(old) && free(pane) && kept.insert(pane)
         });
-        if found {
-            taken.insert(*pane);
-        }
     }
-    taken
+    kept
+}
+
+/// The tabs of a workspace, as another window saved it, that a window without them waits for: the
+/// ones in `recall` that it does not show yet, and the open ones with the live terminals of theirs
+/// that have no tab here.
+#[must_use]
+pub fn tabs_to_follow(
+    workspace: PersistedWorkspace,
+    is_live: impl Fn(PaneId) -> bool,
+    has_tab: impl Fn(PaneId) -> bool,
+) -> Vec<PersistedTab> {
+    let open = workspace.tabs.into_iter().enumerate();
+    let open = open.filter_map(|(position, mut tab)| {
+        tab.pane_ids
+            .retain(|&pane| is_live(PaneId(pane)) && !has_tab(PaneId(pane)));
+        tab.opened = tab.pane_ids.iter().map(|&pane| (pane, pane)).collect();
+        tab.position = Some(position);
+        (!tab.pane_ids.is_empty()).then_some(tab)
+    });
+    // All opened, and here: this window showed it before the file could say so.
+    let shown = |tab: &PersistedTab| {
+        tab.opened.len() >= tab.pane_ids.len()
+            && tab.opened.values().any(|&pane| has_tab(PaneId(pane)))
+    };
+    let waiting = workspace.recall.into_iter().filter(|tab| !shown(tab));
+    waiting.chain(open).collect()
 }
 
 #[cfg(test)]
@@ -266,24 +279,37 @@ mod tests {
         assert_eq!(tree.active_tab().map(|tab| &tab.root), Some(&expected));
     }
 
-    /// The app stopped while reopening tabs: what it opened must not show up as extra tabs.
+    /// The app stopped while reopening tabs: only what the file says it opened goes to them.
     #[test]
-    fn shells_opened_before_a_crash_are_taken_by_the_tab_waiting_for_them() {
+    fn a_terminal_joins_a_waiting_tab_only_by_the_record() {
         let mut saved = tab(&[1, 2, 3]);
-        saved.pane_dirs = BTreeMap::from([(2, "/work/b".to_owned())]);
-        saved.opened = BTreeMap::from([(1, 11)]);
+        saved.opened = BTreeMap::from([(1, 11), (2, 12), (3, 13), (9, 15)]);
         let json = serde_json::to_string(&saved).unwrap_or_default();
-        let mut split: PersistedTab = serde_json::from_str(&json).unwrap_or_default();
+        let mut first: PersistedTab = serde_json::from_str(&json).unwrap_or_default();
+        let mut second = tab(&[1, 2]);
+        second.opened = BTreeMap::from([(1, 11), (2, 14)]);
 
-        // 12 started without being recorded; 13 was opened by something else.
-        let unknown = [
-            (PaneId(11), PathBuf::from("/work")),
-            (PaneId(12), PathBuf::from("/work/b")),
-            (PaneId(13), PathBuf::from("/other")),
-        ];
-        let taken = adopt_opened(&mut [(Path::new("/work"), &mut split)], &unknown);
-        assert_eq!(taken, BTreeSet::from([PaneId(11), PaneId(12)]));
-        assert_eq!(split.opened, BTreeMap::from([(1, 11), (2, 12)]));
+        // 12 has a tab already and 13 is gone. 15 is recorded for no terminal of the tab.
+        let free = |pane| [11, 14, 15].map(PaneId).contains(&pane);
+        let kept = keep_recorded([&mut first, &mut second], free);
+        assert_eq!(kept, BTreeSet::from([PaneId(11), PaneId(14)]));
+        assert_eq!(first.opened, BTreeMap::from([(1, 11)]));
+        assert_eq!(second.opened, BTreeMap::from([(2, 14)]));
+    }
+
+    /// One started from the command line, in the very folder a half open split waits for.
+    #[test]
+    fn an_unknown_terminal_is_left_to_get_its_own_tab() {
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut split = tab(&[1, 2]);
+        split.pane_dirs = BTreeMap::from([(1, folder.clone()), (2, folder)]);
+        split.opened = BTreeMap::from([(1, 11)]);
+        let live = BTreeSet::from([PaneId(11), PaneId(12)]);
+
+        let kept = keep_recorded([&mut split], |pane| live.contains(&pane));
+        let own_tab: Vec<&PaneId> = live.difference(&kept).collect();
+        assert_eq!(own_tab, [&PaneId(12)]);
+        assert_eq!(split.opened, BTreeMap::from([(1, 11)]));
     }
 
     #[test]
