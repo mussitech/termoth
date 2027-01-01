@@ -175,6 +175,8 @@ pub struct MthopResumeRow {
     /// The folder the session ran in.
     pub folder: String,
     pub has_conversation: bool,
+    /// The account it was last started or resumed on; empty when the bus holds no usable text.
+    pub account: String,
 }
 
 impl fmt::Debug for MthopResumeRow {
@@ -387,23 +389,30 @@ impl MthopBridge {
         let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
         verify_schema_version(&self.conn)?;
         let sessions = self.listed_sessions()?;
-        // A folder that is no text, or too long to be a path, is left unread.
+        // A folder or account that is no text, or too long to be one, is left unread.
         let mut stmt = self.conn.prepare(
             "SELECT CASE WHEN typeof(cwd) = 'text' AND length(CAST(cwd AS BLOB)) <= ?2 \
-             THEN cwd END, conversation IS NOT NULL AND conversation <> '' \
+             THEN cwd END, conversation IS NOT NULL AND conversation <> '', \
+             CASE WHEN typeof(account) = 'text' AND length(CAST(account AS BLOB)) <= ?3 \
+             THEN account END \
              FROM sessions WHERE name = ?1",
         )?;
         let mut rows = Vec::with_capacity(sessions.len());
         for session in sessions {
-            let (folder, has_conversation) =
-                stmt.query_row((&session.name, MAX_FOLDER_BYTES), |row| {
-                    let folder = row.get_ref(0)?.as_str().unwrap_or_default().to_owned();
-                    Ok((folder, row.get::<_, bool>(1)?))
+            let max_account = i64::try_from(MAX_PROTOCOL_TAG_BYTES).unwrap_or(128);
+            let (folder, has_conversation, account) =
+                stmt.query_row((&session.name, MAX_FOLDER_BYTES, max_account), |row| {
+                    let text = |column| {
+                        let value = row.get_ref(column)?;
+                        Ok::<_, rusqlite::Error>(value.as_str().unwrap_or_default().to_owned())
+                    };
+                    Ok((text(0)?, row.get::<_, bool>(1)?, text(2)?))
                 })?;
             rows.push(MthopResumeRow {
                 session,
                 folder,
                 has_conversation,
+                account,
             });
         }
         drop(stmt);

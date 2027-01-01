@@ -19,9 +19,9 @@ use termoth_protocol::{
     HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
-    MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
-    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
-    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -482,6 +482,7 @@ pub enum DaemonUiEvent {
         peers: Vec<MthopPeerSummary>,
         /// By index of `peers`; empty from a daemon too old to place them.
         places: Vec<PeerPlace>,
+        accounts: Vec<MthopSessionAccount>,
         can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
@@ -498,6 +499,12 @@ pub enum DaemonUiEvent {
     },
     /// The resume is taking long; [`DaemonUiEvent::MthopResumeFinished`] still follows.
     MthopResumeSlow { connection_generation: u64 },
+    /// The answer to [`DaemonBridge::read_mthop_quota`]; `None` from a daemon too old to say,
+    /// and the error is sanitised.
+    MthopQuotaRead {
+        quota: Result<Option<MthopQuota>, String>,
+        connection_generation: u64,
+    },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
     TimelineSnapshot {
         pane_id: Option<PaneId>,
@@ -682,6 +689,7 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("MthopResumeSlow")
                 .field("connection_generation", connection_generation)
                 .finish(),
+            Self::MthopQuotaRead { .. } => f.debug_struct("MthopQuotaRead").finish_non_exhaustive(),
             Self::MthopResumeFinished { outcome, .. } => f
                 .debug_struct("MthopResumeFinished")
                 .field("outcome", &outcome.as_ref().map_err(String::len))
@@ -2095,6 +2103,12 @@ impl DaemonBridge {
             .is_some_and(|client| client.takes_mouse())
     }
 
+    /// Whether the connected daemon is known to read the quota and resume on an account.
+    pub fn takes_quota(&self) -> bool {
+        self.unaddressed_client()
+            .is_some_and(|(client, _)| client.takes_quota())
+    }
+
     /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
     pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
         let Some(mut guard) = self.pane_connection() else {
@@ -2292,6 +2306,50 @@ impl DaemonBridge {
     /// [`DaemonUiEvent::MthopResumeFinished`]. `false` when no daemon takes pane requests.
     #[must_use]
     pub fn resume_mthop_session(&self, session: MthopResumeRequest, size: TerminalSize) -> bool {
+        self.start_mthop_resume(session, size, None)
+    }
+
+    /// [`Self::resume_mthop_session`] on an account the quota reported.
+    #[must_use]
+    pub fn resume_mthop_session_on(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: String,
+    ) -> bool {
+        self.start_mthop_resume(session, size, Some(account))
+    }
+
+    /// Reads what is left of each account and reports one [`DaemonUiEvent::MthopQuotaRead`].
+    /// `false` when no daemon is connected.
+    #[must_use]
+    pub fn read_mthop_quota(&self, refresh: bool) -> bool {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
+            return false;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let quota =
+                match tokio::time::timeout(FORGET_TIMEOUT, client.mthop_quota(refresh)).await {
+                    Ok(answer) => answer.map_err(|err| sanitize_ipc_error_message(&err)),
+                    Err(_) => Err("The daemon did not answer".to_owned()),
+                };
+            let _ = event_tx
+                .send(DaemonUiEvent::MthopQuotaRead {
+                    quota,
+                    connection_generation,
+                })
+                .await;
+        });
+        true
+    }
+
+    fn start_mthop_resume(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: Option<String>,
+    ) -> bool {
         let Some((client, connection_generation)) = self
             .pane_connection()
             .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
@@ -2300,7 +2358,12 @@ impl DaemonBridge {
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let request = client.resume_mthop_session(session, size);
+            let request = async {
+                match account {
+                    Some(account) => client.resume_mthop_session_on(session, size, account).await,
+                    None => client.resume_mthop_session(session, size).await,
+                }
+            };
             tokio::pin!(request);
             let answer = match tokio::time::timeout(FORGET_TIMEOUT, &mut request).await {
                 Ok(answer) => answer,
@@ -2903,9 +2966,14 @@ async fn fetch_and_emit_asks(
 async fn read_peers(
     client: &DaemonClient,
     proto_minor: &mut Option<u16>,
-) -> Result<(Vec<MthopPeerSummary>, Vec<PeerPlace>, bool), DaemonError> {
+) -> Result<PeersRead, DaemonError> {
     let Some(located) = client.list_mthop_peer_locations().await? else {
-        return Ok((client.list_mthop_peers().await?, Vec::new(), false));
+        return Ok(PeersRead {
+            peers: client.list_mthop_peers().await?,
+            places: Vec::new(),
+            accounts: Vec::new(),
+            can_forget: false,
+        });
     };
     let minor = match *proto_minor {
         Some(known) => known,
@@ -2916,18 +2984,17 @@ async fn read_peers(
     let any_closed = located
         .iter()
         .any(|located| located.location == MthopPeerLocation::Closed);
-    let resumable = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
-        // Failing or hanging, it costs the resume rows only, never the list.
-        match tokio::time::timeout(RPC_TIMEOUT / 2, client.list_mthop_resumable()).await {
-            Ok(answer) => answer
-                .inspect_err(|err| log_control_plane_rpc_error("list_mthop_resumable", err))
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+    let (resumable, accounts) = if !cfg!(windows) && minor >= MTHOP_RESUME_MIN_MINOR && any_closed {
+        // At once, so that both together take no longer than one may.
+        tokio::join!(
+            read_extra("list_mthop_resumable", client.list_mthop_resumable()),
+            read_extra(
+                "list_mthop_session_accounts",
+                client.list_mthop_session_accounts()
+            ),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let (peers, places) = located
         .into_iter()
@@ -2943,7 +3010,35 @@ async fn read_peers(
             (located.peer, place)
         })
         .unzip();
-    Ok((peers, places, can_forget))
+    Ok(PeersRead {
+        peers,
+        places,
+        accounts,
+        can_forget,
+    })
+}
+
+/// What one read of the peers gave.
+struct PeersRead {
+    peers: Vec<MthopPeerSummary>,
+    places: Vec<PeerPlace>,
+    accounts: Vec<MthopSessionAccount>,
+    can_forget: bool,
+}
+
+/// Something shown beside the list: failing or hanging, it costs only itself, never the list.
+async fn read_extra<T>(
+    what: &'static str,
+    read: impl Future<Output = Result<Option<Vec<T>>, DaemonError>>,
+) -> Vec<T> {
+    match tokio::time::timeout(RPC_TIMEOUT / 2, read).await {
+        Ok(answer) => answer
+            .inspect_err(|err| log_control_plane_rpc_error(what, err))
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn fetch_and_emit_peers(
@@ -2957,7 +3052,12 @@ async fn fetch_and_emit_peers(
         return true;
     }
     match run_rpc(read_peers(client, proto_minor)).await {
-        Ok((peers, places, can_forget)) => {
+        Ok(PeersRead {
+            peers,
+            places,
+            accounts,
+            can_forget,
+        }) => {
             let bus = if peers.is_empty() {
                 run_rpc(client.mthop_bus_state())
                     .await
@@ -2970,6 +3070,7 @@ async fn fetch_and_emit_peers(
                 .send(DaemonUiEvent::MthopPeersSnapshot {
                     peers,
                     places,
+                    accounts,
                     can_forget,
                     bus,
                     connection_generation,

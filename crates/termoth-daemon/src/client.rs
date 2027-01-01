@@ -9,10 +9,11 @@ use termoth_protocol::{
     HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
     LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
     MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MouseInput, MthopBusState, MthopDismissReply, MthopDismissRequest,
-    MthopDismissSupport, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerSummary,
-    MthopQuota, MthopResumable, MthopResumeOutcome, MthopResumeRequest, PANE_TAGS_MIN_MINOR,
-    PackSummary, PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo,
+    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
+    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
+    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
+    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary,
+    PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo,
     SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
@@ -522,6 +523,15 @@ impl DaemonClient {
         Ok(minor)
     }
 
+    /// Whether the daemon is known to take [`Self::mthop_quota`] and
+    /// [`Self::resume_mthop_session_on`].
+    #[must_use]
+    pub fn takes_quota(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
+    }
+
     /// What each pane's program says it is doing. `None` from a daemon too old to say.
     pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
         if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
@@ -801,6 +811,23 @@ impl DaemonClient {
         }
     }
 
+    /// The account each closed `mthop` session is on. `None` from a daemon too old to say.
+    pub async fn list_mthop_session_accounts(
+        &self,
+    ) -> Result<Option<Vec<MthopSessionAccount>>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < MTHOP_SESSION_ACCOUNTS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ListMthopSessionAccounts)
+            .await?
+        {
+            DaemonMessage::MthopSessionAccounts { sessions } => Ok(Some(sessions)),
+            other => Err(unexpected_reply("MthopSessionAccounts", &other)),
+        }
+    }
+
     /// Has the daemon open a pane that resumes a closed session. `None` from a daemon too old to.
     pub async fn resume_mthop_session(
         &self,
@@ -985,7 +1012,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopDismissSupport { .. }
         | DaemonMessage::MthopQuestionsDismissed { .. }
         | DaemonMessage::PaneTags { .. }
-        | DaemonMessage::AgentReports { .. } => None,
+        | DaemonMessage::AgentReports { .. }
+        | DaemonMessage::MthopSessionAccounts { .. } => None,
     }
 }
 
@@ -1026,6 +1054,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopQuota { .. } => "MthopQuota",
         DaemonMessage::PaneTags { .. } => "PaneTags",
         DaemonMessage::AgentReports { .. } => "AgentReports",
+        DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }
