@@ -1822,6 +1822,15 @@ bash_command: d"#,
             "[not shown: shell]\nmake install",
             Elevated,
         ),
+        // Flat shape without a path or a command: what is not shown is named, the envelope is not.
+        (
+            HookAgent::Generic,
+            "mcp__x__query",
+            r#"+"query":"x","body":"hi","session_id":"s","model":"m","effort":{"level":"high"}"#,
+            "[not shown: body] PermissionRequest mcp__x__query query=x",
+            "[not shown: body]\nmcp__x__query query=x",
+            Normal,
+        ),
         // A call without arguments: the agent's own envelope fields do not raise it.
         (
             HookAgent::Claude,
@@ -2052,8 +2061,12 @@ bash_command: d"#,
             Normal,
         ),
     ] {
+        // A leading `+` gives root fields of the flat shape, in place of a tool input.
+        let fields = input
+            .strip_prefix('+')
+            .map_or_else(|| format!(r#""tool_input":{input}"#), str::to_owned);
         let payload = format!(
-            r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
+            r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}",{fields}}}"#
         );
         let PreparedHook::Approval { request, .. } = prepare_hook_action(
             payload.as_bytes(),
@@ -2332,6 +2345,41 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
             serde_json::json!({ "file_path": "dir/token=abcd1234" }),
             Some("abcd1234"),
         ),
+        (
+            "apply_patch",
+            text("*** Begin Patch\n*** Add File: a.env\n+TOKEN=abcd1234\n*** End Patch"),
+            Some("abcd1234"),
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "query": "UPDATE users SET token=abcd;DROP TABLE users" }),
+            Some("DROP"),
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "description": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "title": "token=abcd1234" }),
+            Some("abcd1234"),
+        ),
+        (
+            "apply_patch",
+            text("*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"),
+            None,
+        ),
+        (
+            "mcp__flat__query",
+            serde_json::json!({ "query": "select 1" }),
+            None,
+        ),
+        (
+            "mcp__runner__exec",
+            serde_json::json!({ "command": "ls", "description": "list files" }),
+            None,
+        ),
         ("Bash", text("ls; echo done"), None),
         ("Bash", text("cargo test"), None),
         ("Bash", text("echo '[REDACTED:'"), None),
@@ -2369,7 +2417,7 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
         });
         // The flat shape has the fields of the call at the root.
         match (payload.as_object_mut(), tool_input.as_object()) {
-            (Some(root), Some(fields)) if tool_name == "mcp__flat__query" => {
+            (Some(root), Some(fields)) if tool_name.starts_with("mcp__flat__") => {
                 root.extend(fields.clone());
             }
             (Some(root), _) => {
