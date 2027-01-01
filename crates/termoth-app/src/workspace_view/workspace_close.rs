@@ -383,6 +383,7 @@ impl WorkspaceView {
             confirm: "Close workspace".into(),
             confirm_enabled: true,
             destructive: true,
+            roomy: false,
         };
         let actions = DaemonRestartActions {
             on_confirm: {

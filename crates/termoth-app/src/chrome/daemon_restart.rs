@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div,
-    ease_out_quint, prelude::FluentBuilder as _, px,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TextOverflow,
+    div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use termoth_ui::TermothTheme;
 
@@ -14,8 +14,8 @@ use crate::chrome::asks_hub::badge_chip;
 use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
-    UiAction, UiCallback, caption_font, chrome_hairline, overlay_hairline, ui_body_font,
-    ui_label_font,
+    UiAction, UiCallback, caption_font, chrome_hairline, overlay_hairline, text_tooltip,
+    ui_body_font, ui_label_font,
 };
 use crate::workspace_view::ASKS_HUB_REORDER_ACTION_GUARD;
 
@@ -100,6 +100,7 @@ pub fn render_daemon_restart(
         confirm: "Restart daemon".into(),
         confirm_enabled: true,
         destructive: true,
+        roomy: false,
     };
     render_confirmation(
         theme,
@@ -125,6 +126,8 @@ pub struct ConfirmationText {
     pub confirm_enabled: bool,
     /// The action ends or deletes something: it is drawn in red.
     pub destructive: bool,
+    /// Each listed name is an entry of several lines: entries are set further apart.
+    pub roomy: bool,
 }
 
 /// A segmented choice that changes what a confirmation is about.
@@ -134,6 +137,9 @@ pub struct ConfirmationChoice {
     pub selected: usize,
     pub focused: bool,
     pub on_select: UiCallback<usize>,
+    /// What the option that lists the most says. The card then takes its height from it, within
+    /// bounds, and not from the selected one. `None` for a card of one fixed height.
+    pub longest: Option<ConfirmationText>,
 }
 
 impl fmt::Debug for ConfirmationChoice {
@@ -156,6 +162,7 @@ impl fmt::Debug for ConfirmationText {
             .field("confirm_len", &self.confirm.len())
             .field("confirm_enabled", &self.confirm_enabled)
             .field("destructive", &self.destructive)
+            .field("roomy", &self.roomy)
             .finish()
     }
 }
@@ -165,9 +172,27 @@ pub struct ListedName {
     pub name: SharedString,
     /// The app's word and a second name, each apart so that neither name can pass for it.
     pub asked: Option<(SharedString, SharedString)>,
-    /// Text from outside the app, on its own line.
-    pub quote: Option<SharedString>,
+    /// Text from outside the app, on its own line under the names.
+    pub quote: Option<ListedQuote>,
     pub note: Option<SharedString>,
+}
+
+/// Text from outside the app that a listed name is told apart by.
+pub struct ListedQuote {
+    /// Of what is quoted, so that a tooltip never stays over other text.
+    pub key: SharedString,
+    /// What is shown, already marked as a quotation.
+    pub text: SharedString,
+    /// All of it, for its tooltip.
+    pub whole: SharedString,
+}
+
+impl fmt::Debug for ListedQuote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedQuote")
+            .field("whole_len", &self.whole.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ListedName {
@@ -192,8 +217,82 @@ pub(crate) fn name_chip(theme: &TermothTheme, name: SharedString) -> gpui::Div {
     .min_w(px(0.0))
 }
 
-/// Height of a confirmation with a choice, which therefore does not move as the choice changes.
+/// Height of a confirmation with a choice, which therefore does not move as the choice changes,
+/// and the least and most of one sized by its longest option. A smaller window gives it less.
 const CHOICE_CARD_HEIGHT_PX: f32 = 380.0;
+const SIZED_CARD_MAX_HEIGHT_PX: f32 = 640.0;
+
+/// The part of a confirmation between the title or choice and the buttons. With an `id`, its
+/// quotes have their tooltips; without one, it is only there to be measured.
+fn confirmation_body(
+    theme: &TermothTheme,
+    id: Option<&'static str>,
+    body: SharedString,
+    names: Vec<ListedName>,
+    after: Option<SharedString>,
+    roomy: bool,
+) -> gpui::Div {
+    let (body_font, body_size, body_lh) = ui_body_font(theme);
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme.geometry.spacing_xs)
+        .font(body_font)
+        .text_size(body_size)
+        .line_height(body_lh)
+        .text_color(theme.colors.texto)
+        .child(body)
+        .children(names.into_iter().enumerate().map(|(index, listed)| {
+            let mut names = div()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(theme.geometry.spacing_xs)
+                .child(name_chip(theme, listed.name));
+            if let Some((word, asked)) = listed.asked {
+                names = names
+                    .child(div().flex_shrink_0().child(word))
+                    .child(name_chip(theme, asked));
+            }
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(theme.geometry.spacing_sm)
+                .child(names)
+                .children(listed.note.map(|note| {
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.colors.apagado)
+                        .child(note)
+                }));
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.geometry.spacing_xs)
+                .when(roomy && index > 0, |el| el.mt(theme.geometry.spacing_sm))
+                .child(row)
+                .children(listed.quote.map(|quote| {
+                    let shown = div().w_full().text_color(theme.colors.apagado).child(
+                        div()
+                            .w_full()
+                            .text_overflow(TextOverflow::Truncate("…”".into()))
+                            .line_clamp(2)
+                            .child(quote.text),
+                    );
+                    match id {
+                        Some(id) => shown
+                            .id(SharedString::from(format!("{id}-quote-{}", quote.key)))
+                            .tooltip(text_tooltip(theme, vec![quote.whole]))
+                            .into_any_element(),
+                        None => shown.into_any_element(),
+                    }
+                }))
+        }))
+        .children(after)
+}
 
 /// The app's confirmation of a destructive action: a scrim, Cancel and the action in red. The
 /// title, the choice and the buttons stay on screen; what is between them scrolls with `scroll`.
@@ -225,7 +324,6 @@ pub fn render_confirmation(
             .child(label)
     });
     let (label_font, label_size, label_lh) = ui_label_font(theme);
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
 
     let button = |id: SharedString, label: SharedString, focused: bool, action: &UiAction| {
         let action = Rc::clone(action);
@@ -260,6 +358,8 @@ pub fn render_confirmation(
             .child(label)
     };
 
+    let mut choice = choice;
+    let longest = choice.as_mut().and_then(|choice| choice.longest.take());
     let choice = choice.map(|choice| {
         let track = choice.options.into_iter().enumerate().fold(
             segmented_track(theme, choice.focused),
@@ -297,6 +397,48 @@ pub fn render_confirmation(
             .child(track)
     });
     let has_choice = choice.is_some();
+    let sized = longest.is_some();
+    let area = div()
+        .id(SharedString::from(format!("{id}-text")))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .child(confirmation_body(
+            theme,
+            Some(id),
+            text.body,
+            text.names,
+            text.after,
+            text.roomy,
+        ));
+    // A sized card is as tall as the longest option's text, measured unseen, with the selected
+    // one laid over it.
+    let area =
+        match longest {
+            Some(longest) => {
+                div()
+                    .relative()
+                    .flex_auto()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(div().min_h(px(0.0)).overflow_hidden().invisible().child(
+                        confirmation_body(
+                            theme,
+                            None,
+                            longest.body,
+                            longest.names,
+                            longest.after,
+                            longest.roomy,
+                        ),
+                    ))
+                    .child(area.absolute().top(px(0.0)).left(px(0.0)).size_full())
+                    .into_any_element()
+            }
+            None => area
+                .when(has_choice, |el| el.flex_1())
+                .min_h(px(0.0))
+                .into_any_element(),
+        };
 
     let mut card = div()
         .w(px(380.0))
@@ -324,64 +466,7 @@ pub fn render_confirmation(
                 .child(text.title),
         )
         .children(choice)
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}-text")))
-                .when(has_choice, |el| el.flex_1())
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.geometry.spacing_xs)
-                        .font(body_font)
-                        .text_size(body_size)
-                        .line_height(body_lh)
-                        .text_color(theme.colors.texto)
-                        .child(text.body)
-                        .children(text.names.into_iter().map(|listed| {
-                            let mut names = div()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(theme.geometry.spacing_xs)
-                                .child(name_chip(theme, listed.name));
-                            if let Some((word, asked)) = listed.asked {
-                                names = names
-                                    .child(div().flex_shrink_0().child(word))
-                                    .child(name_chip(theme, asked));
-                            }
-                            let row = div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(theme.geometry.spacing_sm)
-                                .child(names)
-                                .children(listed.note.map(|note| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(theme.colors.apagado)
-                                        .child(note)
-                                }));
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(theme.geometry.spacing_xs)
-                                .child(row)
-                                .children(listed.quote.map(|quote| {
-                                    div()
-                                        .w_full()
-                                        .text_color(theme.colors.apagado)
-                                        .child(div().w_full().line_clamp(2).child(quote))
-                                }))
-                        }))
-                        .children(text.after),
-                ),
-        )
+        .child(area)
         .child(watch_scroll_hint(scroll, shown_hint))
         .children(hint)
         .child(
@@ -430,7 +515,9 @@ pub fn render_confirmation(
                         .into_any_element()
                 }),
         );
-    if has_choice {
+    if sized {
+        card = card.min_h(px(CHOICE_CARD_HEIGHT_PX));
+    } else if has_choice {
         card = card.h(px(CHOICE_CARD_HEIGHT_PX));
     }
 
@@ -450,6 +537,22 @@ pub fn render_confirmation(
             },
         )
         .into_any_element()
+    };
+
+    // Bounds a sized card by both its most and the window.
+    let card = if sized {
+        div()
+            .w(px(380.0))
+            .max_w_full()
+            .h_full()
+            .max_h(px(SIZED_CARD_MAX_HEIGHT_PX))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(card)
+            .into_any_element()
+    } else {
+        card
     };
 
     let on_cancel = Rc::clone(&actions.on_cancel);

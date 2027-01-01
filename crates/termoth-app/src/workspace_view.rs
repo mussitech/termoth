@@ -10193,6 +10193,7 @@ impl Render for WorkspaceView {
                     .position(|option| *option == age)
                     .unwrap_or_default(),
                 focused: dialog.focus == DialogFocus::Age,
+                longest: None,
                 on_select: {
                     let view = view.clone();
                     Rc::new(move |index, _, cx| {

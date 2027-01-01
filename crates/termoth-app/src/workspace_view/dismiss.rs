@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, ScrollHandle, SharedString, WeakEntity};
-use termoth_protocol::{MthopDismissSupport, PendingAskSummary};
+use termoth_protocol::{MAX_PROTOCOL_TEXT_BYTES, MthopDismissSupport, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
 use super::{WorkspaceView, unix_now_ms};
@@ -17,6 +17,7 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, PressGuard, render_confirmation,
 };
 use crate::chrome::peer_actions::{DialogFocus, ForgetAge};
+use crate::chrome::sanitize_display_text_opt;
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::control_plane_state::agent_question_parties;
 use crate::runtime::{DismissRun, DismissStop, DismissSupportAnswer};
@@ -120,7 +121,7 @@ impl WorkspaceView {
             None => (self.sanitize(&ask.title), None),
         };
         let question = if quoted {
-            self.sanitize(&ask.detail)
+            sanitize_display_text_opt(self.redactor.as_ref(), &ask.detail, MAX_PROTOCOL_TEXT_BYTES)
         } else {
             String::new()
         };
@@ -132,11 +133,16 @@ impl WorkspaceView {
         if !self.can_dismiss() || !self.control_plane.asks_hub.open {
             return;
         }
+        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
         let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
-            self.question_target(ask, ask_id == Some(ask.ask_id.as_str()))
+            let quoted = match ask_id {
+                Some(id) => id == ask.ask_id,
+                // No offered age takes a younger one, so its text is never shown.
+                None => ForgetAge::Day.takes(ask.created_at_ms, now),
+            };
+            self.question_target(ask, quoted)
         });
         let presses = PressGuard::new(Instant::now());
-        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
         let dialog = match ask_id {
             Some(ask_id) => DismissDialog::one(targets, ask_id, now, opened_in, presses),
             None => DismissDialog::old(targets, now, opened_in, presses),
@@ -304,6 +310,7 @@ impl WorkspaceView {
                     .position(|option| *option == age)
                     .unwrap_or_default(),
                 focused: dialog.focus == DialogFocus::Age,
+                longest: dialog.longest_confirmation(),
                 on_select: Rc::new(move |index, _, cx| {
                     let Some(age) = ages.get(index).copied() else {
                         return;
