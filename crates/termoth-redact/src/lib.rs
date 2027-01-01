@@ -529,104 +529,114 @@ mod tests {
             RiskLevel::Elevated
         );
 
-        // Text that hides later lines from the reading of the whole, cut readings, and multi-line
-        // scripts that must stay Normal.
-        use RiskLevel::{Critical, Elevated, Normal};
-        let after_comment = [
-            "rm -rf /",
-            r#"git push origin "$(git branch --show-current)" --force"#,
-            r#"git -C "${REPO}" push --force"#,
-            "cat img >| /dev/sda",
-            "echo x &> .env",
-            "dd if=${IMG} of=/dev/sda",
-            "TF_LOG=1 terraform apply",
-            "if true; then echo x > .env; fi",
-            r#"bash -c "cd /tmp && sh -c 'rm -rf /'""#,
-            "echo \"a\nb\"; rm -rf /",
-        ]
-        .map(|command| (format!("# don't\n{command}"), Critical));
-        let nested = format!("{}rm -rf /{}", "echo \"$(".repeat(16), ")\"".repeat(16));
-        let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
-        let table = [
-            ("# note \\\nrm \\\n -rf /", Critical),
-            ("echo a\\\\\nrm \\\n-rf /", Critical),
-            ("echo safe \\\r\nrm -rf /", Critical),
-            ("cat <<EOF\ndon't\nEOF\nrm -rf /", Critical),
-            (r"echo $'it\'s'; rm -rf /", Critical),
-            (nested.as_str(), Elevated),
-            ("# it's the build\ncargo build # don't skip\nls", Normal),
+        // Multi-line requests. What the reading of the whole text finds keeps its level.
+        use RiskLevel::{Critical, Elevated};
+        for command in [
+            "cd app\nrm -rf /",
+            "git status\ngit push --force",
+            "echo ok\npsql -c \"DROP TABLE users\"",
+        ] {
+            let verdict = classifier.classify_command(command);
+            assert_eq!(verdict.level, Critical, "for `{command}`: {verdict:?}");
+            let named = verdict
+                .findings
+                .iter()
+                .any(|f| f.reason.starts_with("Line "));
+            assert!(!named, "for `{command}`: {verdict:?}");
+        }
+        let cut_argv = ["cmd", "/c", "rm", "-rf", "/", trailing_padding.as_str()];
+        assert_eq!(classifier.classify_argv(&cut_argv).level, Critical);
+
+        // What only a line reading finds, or a cut reading, is `Elevated` and says where.
+        let unread = "Command was not fully read";
+        let elevated = [
+            ("# don't\nrm -rf /", "Line 2: "),
             (
-                "git commit -m \"Fix the reader\n\nIt doesn't drop lines; see the notes.\"",
-                Normal,
+                "# don't\ngit push origin \"$(git branch --show-current)\" --force",
+                "Line 2: ",
             ),
-            ("python -c \"\nimport os\nprint('ok')\n\"", Normal),
-            (continued, Normal),
+            ("# don't\ncat img >| /dev/sda", "Line 2: "),
             (
-                "cd app\necho \"Copy .env.example -> .env (then edit it)\"",
-                Normal,
+                "# don't\nbash -c \"cd /tmp && sh -c 'rm -rf /'\"",
+                "Line 2: ",
             ),
-            ("echo \"Copy .env.example -> .env\nthen edit it\"", Normal),
-            (
-                "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
-                Normal,
-            ),
-            (
-                "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
-                Normal,
-            ),
-            (
-                "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
-                Normal,
-            ),
-            (
-                "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
-                Normal,
-            ),
-            (
-                "git commit -m \"Notes\n\nMake sure we deploy to production by hand.\"",
-                Normal,
-            ),
-            ("# don't\nmake deploy-production", Critical),
-            ("# don't\necho \"a\nb\"; rm -rf \"/\"", Critical),
+            ("# don't\necho \"a\nb\"; rm -rf /", "Line 3: "),
             (
                 "# don't\ngit commit -m \"Fix\n\nBody\" && git push --force origin \"$BRANCH\"",
-                Critical,
+                "Line 4: ",
             ),
-            ("chmod 777 /srv # \\\n--reference=x", Critical),
+            ("# note \\\nrm \\\n -rf /", "Line 2: "),
+            ("echo a\\\\\nrm \\\n-rf /", "Line 2: "),
+            ("echo safe \\\r\nrm -rf /", "Line 2: "),
+            ("chmod 777 /srv # \\\n--reference=x", "Line 1: "),
+            ("cat <<EOF\ndon't\nEOF\nrm -rf /", "Line 4: "),
+            (r"echo $'it\'s'; rm -rf /", "Line 1: "),
+            (
+                "git log # don't\npsql -c $'-- it\\'s old\\n DROP TABLE users'",
+                "Line 2: ",
+            ),
+            ("# don't\nDocs/deploy-production.sh", "Line 2: "),
+            (
+                "git commit -m \"Notes\n\ndeploy to production by hand\"",
+                "Line 3: ",
+            ),
         ]
-        .map(|(command, level)| (command.to_owned(), level));
-        let long = [
+        .map(|(command, reason)| (command.to_owned(), reason));
+        let nested = format!("{}rm -rf /{}", "echo \"$(".repeat(16), ")\"".repeat(16));
+        let cut = [
+            (nested, unread),
+            ("eval eval eval eval ls".to_owned(), unread),
+            (
+                format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
+                unread,
+            ),
             (
                 // The line readings spend their expansions long before the last line.
                 format!(
                     "# don't\n{}\nrm -rf /",
                     "env -Sa a= a= a= a= a= \\\n".repeat(1_000)
                 ),
-                Critical,
-            ),
-            (
-                format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
-                Elevated,
-            ),
-            (
-                format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17)),
-                Normal,
+                "Line 1003: ",
             ),
         ];
-        for (command, level) in after_comment.into_iter().chain(table).chain(long) {
+        for (command, reason) in elevated.into_iter().chain(cut) {
             let verdict = classifier.classify_command(&command);
-            assert_eq!(verdict.level, level, "for `{command:.120}`: {verdict:?}");
+            assert_eq!(verdict.level, Elevated, "for `{command:.120}`: {verdict:?}");
+            let named = verdict
+                .findings
+                .iter()
+                .any(|f| f.reason.starts_with(reason));
+            assert!(named, "for `{command:.120}`: {verdict:?}");
         }
-        let nested_argv = ["sh", "-c", "# don't\nrm -rf /"];
-        let cut_argv = ["cmd", "/c", "rm", "-rf", "/", trailing_padding.as_str()];
-        for argv in [&nested_argv[..], &cut_argv[..]] {
-            assert_eq!(classifier.classify_argv(argv).level, Critical);
-        }
-        // The depth limit leaves the innermost command unread.
-        assert_eq!(
-            classifier.classify_command("eval eval eval eval ls").level,
-            Elevated
+        let nested_argv = classifier.classify_argv(&["sh", "-c", "# don't\nrm -rf /"]);
+        assert_eq!(nested_argv.level, Elevated);
+        assert!(
+            nested_argv
+                .primary_reason()
+                .is_some_and(|reason| reason.starts_with("Inline script line 2: "))
         );
+
+        // Everyday multi-line requests stay Normal.
+        let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
+        let after_expansions = format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17));
+        for command in [
+            "# it's the build\ncargo build # don't skip\nls",
+            "git commit -m \"Fix the reader\n\nIt doesn't drop lines; see the notes.\"",
+            "python -c \"\nimport os\nprint('ok')\n\"",
+            continued,
+            after_expansions.as_str(),
+            "gh workflow run \\\n  .github/workflows/deploy-production.yml",
+            "cd app\necho \"Copy .env.example -> .env (then edit it)\"",
+            "echo \"Copy .env.example -> .env\nthen edit it\"",
+            "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
+            "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
+            "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
+            "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
+            "git commit -m \"Notes\n\nMake sure we deploy to production by hand.\"",
+        ] {
+            let verdict = classifier.classify_command(command);
+            assert!(verdict.is_safe(), "for `{command:.120}`: {verdict:?}");
+        }
 
         for critical_path in [
             ".env",

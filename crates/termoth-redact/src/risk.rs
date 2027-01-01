@@ -363,9 +363,12 @@ impl RiskClassifier {
     /// Reads again what the reading of the whole text can miss. There, a comment, apostrophe,
     /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
     /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
-    /// Findings only accumulate, so these readings can only raise the level. A line may be prose, so
-    /// they count SQL only in closed quotes, and take neither `->` for a redirect nor a capitalised
-    /// word for a deploy command.
+    ///
+    /// A line may as well be prose or an argument, so what only these readings find is at most
+    /// `Elevated` and its reason names the line. Findings only accumulate, so the level never drops.
+    /// To keep everyday text quiet, they take neither `->` for a redirect, nor a capitalised word or
+    /// a data file for a deploy command, and they match SQL only in a closed quoted word or in a
+    /// segment that has quotes, none of them left open.
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
     /// first line (`n`) and from later lines ([`MAX_TOTAL_EXPANSION_BYTES`]), each read at most
@@ -390,15 +393,38 @@ impl RiskClassifier {
         if !nested {
             budget.switch_readings();
         }
-        for unit in continued_lines(text, &mut budget.reread_bytes, &mut budget.stopped) {
+        let label = if depth == 0 {
+            "Line"
+        } else {
+            "Inline script line"
+        };
+        for (line, unit) in continued_lines(text, &mut budget.reread_bytes, &mut budget.stopped) {
+            let mut found = Vec::new();
+            let mut found_highest = RiskLevel::Normal;
             for ansi in [false, true] {
                 let wanted = if ansi { unit.contains("$'") } else { multiline };
                 if !wanted {
                     continue;
                 }
-                for rest in self.read_command(unit, ansi, depth, budget, findings, highest) {
-                    self.read_command(&rest, ansi, depth, budget, findings, highest);
+                for rest in
+                    self.read_command(unit, ansi, depth, budget, &mut found, &mut found_highest)
+                {
+                    self.read_command(&rest, ansi, depth, budget, &mut found, &mut found_highest);
                 }
+            }
+            // A script inside a line reading is named by the line of the outer one.
+            if nested {
+                for finding in found {
+                    push_finding(
+                        findings,
+                        highest,
+                        finding.level,
+                        finding.category,
+                        &finding.reason,
+                    );
+                }
+            } else {
+                push_line_findings(found, label, line, findings, highest);
             }
         }
         if !nested {
@@ -432,8 +458,9 @@ impl RiskClassifier {
 
         let (segments, open_quote) =
             split_command_segments(&preprocessed, ansi, &mut budget.stopped);
+        let closed = open_quote.is_none();
         for segment in segments {
-            self.evaluate_segment(segment, depth, budget, findings, highest);
+            self.evaluate_segment(segment, closed, depth, budget, findings, highest);
         }
         let Some(open) = open_quote else {
             return Vec::new();
@@ -456,6 +483,7 @@ impl RiskClassifier {
     fn evaluate_segment(
         &self,
         segment: &str,
+        closed: bool,
         depth: u8,
         budget: &mut ExpansionBudget,
         findings: &mut Vec<RiskFinding>,
@@ -495,7 +523,10 @@ impl RiskClassifier {
             cmd_tokens.push(tok);
         }
 
-        self.evaluate_tokens(&cmd_tokens, Some(segment), depth, budget, findings, highest);
+        // SQL in `$'...'` or among escaped quotes is split over several words.
+        let raw =
+            Some(segment).filter(|raw| !budget.extra || (closed && raw.contains(['\'', '"'])));
+        self.evaluate_tokens(&cmd_tokens, raw, depth, budget, findings, highest);
     }
 
     fn evaluate_extra_tokens(
@@ -587,7 +618,7 @@ impl RiskClassifier {
                 )
             });
         if !is_git_metadata_cmd {
-            if let Some(segment) = raw_segment.filter(|_| !budget.extra) {
+            if let Some(segment) = raw_segment {
                 for matched in self.sql_regex.find_iter(segment) {
                     if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
                         push_finding(findings, highest, rule.level, rule.category, rule.reason);
@@ -769,11 +800,15 @@ impl RiskClassifier {
             _ => {}
         }
 
-        let prose = budget.extra
-            && cmd_tokens
-                .get(verb_idx)
-                .is_some_and(|tok| tok.text.starts_with(|c: char| c.is_ascii_uppercase()));
-        if !prose && is_production_deploy_command(&verb, args) {
+        let not_a_command = budget.extra
+            && (is_data_file_name(&verb)
+                || cmd_tokens.get(verb_idx).is_some_and(|tok| {
+                    tok.text
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+                }));
+        if !not_a_command && is_production_deploy_command(&verb, args) {
             push_finding(
                 findings,
                 highest,
@@ -824,6 +859,38 @@ fn push_finding(
         category,
         reason: reason.to_owned(),
     });
+}
+
+/// Adds what one line reading found, at most `Elevated` and naming the line. A danger already
+/// reported is left as it is.
+fn push_line_findings(
+    found: Vec<RiskFinding>,
+    label: &str,
+    line: usize,
+    findings: &mut Vec<RiskFinding>,
+    highest: &mut RiskLevel,
+) {
+    for finding in found {
+        let reported = findings.iter().any(|known| {
+            known.category == finding.category && known.reason.ends_with(&finding.reason)
+        });
+        if !reported {
+            push_finding(
+                findings,
+                highest,
+                finding.level.min(RiskLevel::Elevated),
+                finding.category,
+                &format!("{label} {line}: {}", finding.reason),
+            );
+        }
+    }
+}
+
+/// Whether a lowercased file name is that of data or documentation, which a shell does not run.
+fn is_data_file_name(name: &str) -> bool {
+    [".json", ".md", ".toml", ".txt", ".yaml", ".yml"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
 }
 
 struct ExpansionBudget {
@@ -995,9 +1062,13 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
 }
 
 /// Each physical line of `text` alone and, when a trailing backslash continues it, together with
-/// the lines it continues onto. Joins that start in the middle of a continued command are charged to
+/// the lines it continues onto, each with its line number counted from 1. Joins that start in the middle of a continued command are charged to
 /// `reread_bytes`.
-fn continued_lines<'a>(text: &'a str, reread_bytes: &mut usize, cut: &mut bool) -> Vec<&'a str> {
+fn continued_lines<'a>(
+    text: &'a str,
+    reread_bytes: &mut usize,
+    cut: &mut bool,
+) -> Vec<(usize, &'a str)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let continues = |line: &str| line.ends_with("\\\n") || line.ends_with("\\\r\n");
     let mut units = Vec::with_capacity(lines.len());
@@ -1015,14 +1086,15 @@ fn continued_lines<'a>(text: &'a str, reread_bytes: &mut usize, cut: &mut bool) 
                 break;
             }
         }
-        units.extend(text.get(start..start + line.len()));
+        let numbered = |unit: &'a str| (first + 1, unit);
+        units.extend(text.get(start..start + line.len()).map(numbered));
         let joined = end - start;
         if joined > line.len() {
             if !mid_command {
-                units.extend(text.get(start..end));
+                units.extend(text.get(start..end).map(numbered));
             } else if let Some(left) = reread_bytes.checked_sub(joined) {
                 *reread_bytes = left;
-                units.extend(text.get(start..end));
+                units.extend(text.get(start..end).map(numbered));
             } else {
                 *cut = true;
             }
