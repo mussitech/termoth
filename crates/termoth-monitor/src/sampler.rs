@@ -10,6 +10,7 @@ use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
     UpdateKind,
 };
+use termoth_pty::process_lineage_reader;
 
 use crate::aggregate::{
     ProcessRecord, aggregate_with_current_names, normalize_targets, sanitize_percent,
@@ -106,10 +107,15 @@ impl ResourceSampler {
             });
         }
 
-        let aggregated =
-            aggregate_with_current_names(&records, self.app_pid, daemon_pid, targets, |pid| {
-                self.current_name(pid)
-            });
+        let lineage = process_lineage_reader();
+        let aggregated = aggregate_with_current_names(
+            &records,
+            self.app_pid,
+            daemon_pid,
+            targets,
+            |pid| self.current_name(pid),
+            |pid| lineage(pid).map(|process| process.started_at_ms),
+        );
 
         SystemMonitorSnapshot {
             host_cpu_percent: sanitize_percent(self.system.global_cpu_usage(), 100.0),

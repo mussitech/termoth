@@ -17,19 +17,20 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui::{App, Context, Subscription, Window, px};
+use gpui::{App, Context, Subscription, Window};
 use termoth_daemon::DEFAULT_MAX_PANES;
 use termoth_protocol::{
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId, PaneStatus, PaneSummary,
     SpawnPaneRequest, TerminalSize, is_shell_or_wrapper,
 };
+use termoth_ui::SessionBadgeKind;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
-use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use super::{
     ATTACH_WITHOUT_RESIZE, DaemonNotice, JumpTrigger, PendingResume, Selection, WorkspaceView,
     resume_takes_focus, sanitize_local_cwd,
 };
+use crate::agent_panes::agent_of;
 use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
@@ -1294,23 +1295,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The size a terminal taking this one's place has once the offer, and on a lone terminal the
-    /// header with it, is gone: it starts with it and is not resized again.
+    /// The size a terminal taking this one's place has: it runs an agent, whose bar takes the
+    /// header the offer had, so it is not resized again.
     fn resumed_size(&self, pane_id: PaneId, cx: &App) -> TerminalSize {
-        let lone = self
-            .workspace
-            .projects()
-            .iter()
-            .flat_map(|project| &project.tabs)
-            .any(|tab| tab.pane_count() == 1 && tab.root.contains_pane(pane_id));
-        let header = if lone {
-            cx.global::<TermothTheme>().geometry.pane_header_height
-        } else {
-            px(0.0)
-        };
         self.panes
             .get(&pane_id)
-            .and_then(|entry| entry.canvas.read(cx).size_with_extra_height(header))
+            .and_then(|entry| entry.canvas.read(cx).painted_size())
             .unwrap_or_else(|| self.default_terminal_size(cx))
     }
 
@@ -1461,6 +1451,9 @@ impl WorkspaceView {
         if self.workspace.contains_pane(new_pane) {
             self.resume.memory.forget(slot);
             if let Some(session) = session {
+                if let Some(kind) = session.tool.as_deref().and_then(agent_of) {
+                    self.agent_bar.panes.expect(new_pane, kind, Instant::now());
+                }
                 self.resume.memory.adopt(new_pane, session);
                 self.refresh_tab_metadata_for_pane(new_pane);
             }

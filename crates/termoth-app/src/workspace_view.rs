@@ -1,3 +1,4 @@
+mod agent_bar;
 mod local_files;
 mod resume;
 mod update_flow;
@@ -41,8 +42,10 @@ use termoth_ui::{
     mono_font, pointer_tracker, scroll_shortcut, smart_session_title,
 };
 
+use self::agent_bar::AgentBar;
 use self::resume::ResumeState;
 use self::update_flow::UpdateFlow;
+use crate::agent_panes::{PaneBar, pane_bar};
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -515,7 +518,7 @@ fn apply_reduced_motion(choice: Option<bool>, cx: &mut App) {
 }
 
 /// Wall clock in milliseconds, comparable with the daemon's event times.
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -610,6 +613,7 @@ pub struct WorkspaceView {
     enter_repeat_guard: EnterRepeatGuard,
     /// When each waiting pane was seen to start waiting.
     waiting_seen_ms: HashMap<PaneId, u64>,
+    agent_bar: AgentBar,
     sidebar_scroll: ScrollHandle,
     /// A jumped-to pane whose sidebar row still has to scroll into view.
     sidebar_reveal: Option<PaneId>,
@@ -836,6 +840,7 @@ impl WorkspaceView {
                         }
                         let updated = this.update(cx, |view, cx| {
                             view.monitor_state.apply_snapshot(latest);
+                            view.observe_agents(cx);
                             cx.notify();
                         });
                         if updated.is_err() {
@@ -885,6 +890,9 @@ impl WorkspaceView {
                 let keep_alive = this.update(cx, |view, cx| {
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
+                        if view.agent_bar.panes.any() {
+                            view.daemon.read_agent_reports();
+                        }
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
@@ -952,6 +960,7 @@ impl WorkspaceView {
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
             waiting_seen_ms: HashMap::new(),
+            agent_bar: AgentBar::default(),
             sidebar_scroll: ScrollHandle::new(),
             sidebar_reveal: None,
             agent_composer_draft: String::new(),
@@ -1185,6 +1194,7 @@ impl WorkspaceView {
         self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
         let _ = self.sync_asks_hub_deny_reason_editing();
         self.waiting_seen_ms.remove(&pane_id);
+        self.agent_bar.forget(pane_id);
     }
 
     fn sanitize_path(&self, raw: &str) -> String {
@@ -3701,6 +3711,7 @@ impl WorkspaceView {
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
+        self.agent_bar = AgentBar::default();
         self.workspace = WorkspaceTree::new();
         // The terminals were listed before this window had the turn, so what the file says was
         // opened is looked at once more, with a new list.
@@ -3949,6 +3960,7 @@ impl WorkspaceView {
                 self.control_plane.on_connected(connection_generation);
                 // A wait that went on while disconnected has no known start.
                 self.waiting_seen_ms.clear();
+                self.agent_bar.panes.forget_reports();
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
@@ -4100,6 +4112,14 @@ impl WorkspaceView {
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.daemon.wait_for_daemon(connection_generation);
+            }
+            DaemonUiEvent::AgentReports {
+                reports,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.apply_agent_reports(&reports, cx);
+                }
             }
             DaemonUiEvent::PaneList {
                 panes,
@@ -7692,7 +7712,11 @@ impl WorkspaceView {
         }
     }
 
-    fn build_pane_headers(&self, tab: &TabState) -> HashMap<PaneId, PaneHeaderInfo> {
+    fn build_pane_headers(
+        &self,
+        tab: &TabState,
+        project: &ProjectState,
+    ) -> HashMap<PaneId, PaneHeaderInfo> {
         let mut map = HashMap::new();
         let resumable = self.resumable_panes();
         for pane_id in tab.root.pane_ids() {
@@ -7704,6 +7728,7 @@ impl WorkspaceView {
                     badge: self.pane_badge(pane_id),
                     cursor_state: pane_status_to_cursor_state(status),
                     resume: self.resume_header(pane_id, &resumable),
+                    agent: self.agent_header(pane_id, tab, project),
                 },
             );
         }
@@ -9057,13 +9082,19 @@ impl Render for WorkspaceView {
                 &roster_border,
                 &agent_actions,
             )
-        } else if let Some(active_tab) = self.workspace.active_tab() {
+        } else if let Some(active_tab) = self.workspace.active_tab()
+            && let Some(project) = self
+                .workspace
+                .projects()
+                .iter()
+                .find(|project| project.tabs.iter().any(|tab| tab.id == active_tab.id))
+        {
             let active_tab_id = active_tab.id;
             let split_root = active_tab.root.clone();
             let active_pane = active_tab.active_pane;
             let zoomed_pane = active_tab.zoomed_pane;
             let split_pane_count = split_root.pane_count();
-            let pane_headers = self.build_pane_headers(active_tab);
+            let pane_headers = self.build_pane_headers(active_tab, project);
 
             let on_resize: SplitResizeCallback = {
                 let view = view.clone();
@@ -9226,6 +9257,14 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
+                on_open_ask: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_pane_ask(pane_id, window, cx);
+                        });
+                    })
+                },
                 on_dismiss_rename,
             };
 
@@ -9286,9 +9325,11 @@ impl Render for WorkspaceView {
             .child(canvas_element);
 
         let active_has_pane_header = self.workspace.active_tab().is_some_and(|tab| {
-            tab.pane_count() >= 2
-                || tab.zoomed_pane.is_some()
-                || self.resume_header(tab.active_pane, &[]).is_some()
+            pane_bar(
+                tab.pane_count() >= 2 || tab.zoomed_pane.is_some(),
+                self.resume_header(tab.active_pane, &[]).is_some(),
+                self.agent_kind(tab.active_pane).is_some(),
+            ) != PaneBar::None
         });
 
         // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar (Terminal surface only).

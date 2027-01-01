@@ -42,8 +42,8 @@ pub struct ResumeHeader {
 const CHAR_WIDTH: f32 = 6.6;
 /// Padding, tool glyph, its gap, and the `×` button with its gap.
 const ALWAYS_SHOWN_WIDTH: f32 = 16.0 + 18.0 + 6.0 + 29.0;
-const GRIP_WIDTH: f32 = 16.0;
-const SPLIT_CONTROLS_WIDTH: f32 = 103.0;
+pub(crate) const GRIP_WIDTH: f32 = 16.0;
+pub(crate) const SPLIT_CONTROLS_WIDTH: f32 = 103.0;
 /// Under this a name says nothing. The detail gives way before it.
 const MIN_NAME_WIDTH: f32 = 48.0;
 

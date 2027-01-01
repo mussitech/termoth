@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory,
-    HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
+    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
     MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
@@ -385,6 +385,11 @@ pub enum DaemonUiEvent {
         /// Waiting for a daemon may heal this: see [`DaemonBridge::wait_for_daemon`].
         retry: bool,
     },
+    /// Reply to [`DaemonBridge::read_agent_reports`].
+    AgentReports {
+        reports: Vec<AgentReport>,
+        connection_generation: u64,
+    },
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
     /// Response to an explicit `list_panes` refresh.
@@ -561,6 +566,10 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("Disconnected")
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::AgentReports { reports, .. } => f
+                .debug_struct("AgentReports")
+                .field("reports", &reports.len())
                 .finish(),
             Self::PaneList { panes, .. } => f
                 .debug_struct("PaneList")
@@ -1296,6 +1305,8 @@ pub struct DaemonBridge {
     state: Arc<StdMutex<ConnectionState>>,
     control_plane_refresh: Arc<ControlPlaneRefreshState>,
     redactor: Option<Arc<Redactor>>,
+    /// A [`Self::read_agent_reports`] has not answered yet.
+    reading_agent_reports: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1333,6 +1344,7 @@ impl DaemonBridge {
             state: Arc::new(StdMutex::new(ConnectionState::default())),
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
+            reading_agent_reports: Arc::default(),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1875,6 +1887,34 @@ impl DaemonBridge {
                 Err(err) => {
                     log_control_plane_rpc_error("list_pane_pids", &err);
                 }
+            }
+        });
+    }
+
+    /// Asks what each pane's agent says it is doing. A daemon too old to say answers nothing.
+    pub fn read_agent_reports(&self) {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
+            return;
+        };
+        if self.reading_agent_reports.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let reading = Arc::clone(&self.reading_agent_reports);
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let answer = run_rpc(client.agent_reports()).await;
+            reading.store(false, Ordering::Release);
+            match answer {
+                Ok(Some(reports)) => {
+                    let _ = event_tx
+                        .send(DaemonUiEvent::AgentReports {
+                            reports,
+                            connection_generation,
+                        })
+                        .await;
+                }
+                Ok(None) => {}
+                Err(err) => log_control_plane_rpc_error("agent_reports", &err),
             }
         });
     }
@@ -3999,6 +4039,7 @@ mod tests {
             })),
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor: None,
+            reading_agent_reports: Arc::default(),
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 

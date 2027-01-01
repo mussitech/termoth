@@ -46,22 +46,36 @@ fn process_lineage(pid: u32) -> Option<ProcessLineage> {
 }
 
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
-/// one walk of the process tree. The boot time is read once, here, so that a clock step cannot
-/// reorder the start times of one walk. Never reads arguments or environment.
+/// one walk of the process tree. The boot time is worked out once, here, so that a clock step
+/// cannot reorder the start times of one walk. Never reads arguments or environment.
 #[cfg(target_os = "linux")]
 pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
-    let boot_seconds: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
-        stat.lines()
-            .find_map(|line| line.strip_prefix("btime "))?
-            .trim()
-            .parse()
-            .ok()
-    });
-    move |pid| process_lineage(pid, boot_seconds?)
+    let boot = boot_time_ms();
+    move |pid| process_lineage(pid, boot?)
+}
+
+/// When the machine booted, in Unix milliseconds. The `btime` of `/proc/stat` is in whole seconds,
+/// which would put a process before what was said up to a second earlier.
+#[cfg(target_os = "linux")]
+fn boot_time_ms() -> Option<u64> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    // SAFETY: `timespec` is a plain C struct of integers, for which all zeroes is valid.
+    let mut since: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `since` is a valid output buffer for one `timespec`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut since) } != 0 {
+        return None;
+    }
+    let since = Duration::new(
+        u64::try_from(since.tv_sec).ok()?,
+        u32::try_from(since.tv_nsec).ok()?,
+    );
+    let boot = SystemTime::now().checked_sub(since)?;
+    u64::try_from(boot.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 #[cfg(target_os = "linux")]
-fn process_lineage(pid: u32, boot_seconds: u64) -> Option<ProcessLineage> {
+fn process_lineage(pid: u32, boot_ms: u64) -> Option<ProcessLineage> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     let stat = String::from_utf8_lossy(&stat);
     // The process name sits in parentheses and may itself hold spaces and parentheses.
@@ -75,9 +89,7 @@ fn process_lineage(pid: u32, boot_seconds: u64) -> Option<ProcessLineage> {
         .filter(|hz| *hz > 0)?;
     Some(ProcessLineage {
         parent_pid,
-        started_at_ms: boot_seconds
-            .saturating_mul(1_000)
-            .saturating_add(ticks.saturating_mul(1_000) / per_second),
+        started_at_ms: boot_ms.saturating_add(ticks.saturating_mul(1_000) / per_second),
     })
 }
 

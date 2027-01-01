@@ -1555,7 +1555,7 @@ fn process_lineage_gives_the_real_parent_and_start_time() -> Result<(), Box<dyn 
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Linux gives the boot time in whole seconds.
+    /// Room for a loaded machine and a clock being adjusted.
     const TOLERANCE_MS: u128 = 2_000;
     let now_ms = || {
         SystemTime::now()

@@ -36,6 +36,7 @@ mod pane_mouse;
 mod pane_scroll;
 mod pane_start;
 mod peer_pane;
+mod program_turn;
 mod scan_monitor;
 mod server;
 mod store_worker;

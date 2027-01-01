@@ -14,11 +14,14 @@ use termoth_ui::layout::{
 };
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
+use crate::agent_panes::{PaneBar, pane_bar};
+use crate::chrome::agent_header::{AgentHeader, render_agent_items};
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
 use crate::chrome::resume_header::{ResumeActions, ResumeHeader, render_resume_items};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
-    chrome_glyph_ink, render_inline_rename_input, session_glyph_with_status, srgb, ui_label_font,
+    chrome_glyph_ink, quiet_session_badge_with_status, render_inline_rename_input,
+    session_glyph_with_status, srgb, ui_label_font,
 };
 
 /// Callback invoked continuously while dragging a split divider handle.
@@ -35,6 +38,8 @@ pub struct PaneHeaderInfo {
     pub cursor_state: CursorState,
     /// Takes the title's place, and shows the header on a lone pane too.
     pub resume: Option<ResumeHeader>,
+    /// The same for the agent running there; the resume offer comes first.
+    pub agent: Option<AgentHeader>,
 }
 
 /// Interactive callbacks exposed by each `26px` split pane usability header bar.
@@ -50,6 +55,7 @@ pub struct SplitPaneActions {
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_dismiss_rename: UiAction,
     pub resume: ResumeActions,
+    pub on_open_ask: UiCallback<PaneId>,
 }
 
 impl fmt::Debug for SplitPaneActions {
@@ -134,11 +140,12 @@ fn render_pane_leaf(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let offers_resume = ctx
-        .pane_headers
-        .get(&pane_id)
-        .is_some_and(|info| info.resume.is_some());
-    let show_header = ctx.pane_count >= 2 || ctx.zoomed_pane.is_some() || offers_resume;
+    let info = ctx.pane_headers.get(&pane_id);
+    let show_header = pane_bar(
+        ctx.pane_count >= 2 || ctx.zoomed_pane.is_some(),
+        info.is_some_and(|info| info.resume.is_some()),
+        info.is_some_and(|info| info.agent.is_some()),
+    ) != PaneBar::None;
     let is_tiled_multi = ctx.pane_count >= 2 && ctx.zoomed_pane.is_none();
     let canvas_el = (ctx.render_pane)(pane_id, is_focused, window, cx);
 
@@ -223,12 +230,17 @@ fn render_pane_header_bar(
     let is_dragged_source = ctx.dragging_pane == Some(pane_id);
     let (label_font, _, _) = ui_label_font(theme);
 
-    // A lone pane shows the header only for a session to resume: nothing to split or drag.
+    // A lone pane shows the header only for a session or an agent: nothing to split or drag.
     let lone = ctx.pane_count < 2 && ctx.zoomed_pane.is_none();
     let resume = ctx
         .pane_headers
         .get(&pane_id)
         .and_then(|info| info.resume.as_ref());
+    let agent = ctx
+        .pane_headers
+        .get(&pane_id)
+        .and_then(|info| info.agent.as_ref())
+        .filter(|_| resume.is_none());
     let fallback_title = SharedString::from("Shell");
     let (title, badge, cursor_state) = match ctx.pane_headers.get(&pane_id) {
         Some(info) => (info.title.clone(), info.badge, info.cursor_state),
@@ -274,7 +286,13 @@ fn render_pane_header_bar(
     let fit = resume
         .filter(|_| !is_renaming)
         .map(|resume| resume.fit(width, lone));
-    let split_controls = !lone && fit.is_none_or(|fit| fit.split_controls);
+    let agent_fit = agent
+        .filter(|_| !is_renaming)
+        .map(|agent| agent.fit(width, lone));
+    let split_controls = !lone
+        && fit.is_none_or(|fit| fit.split_controls)
+        && agent_fit.is_none_or(|fit| fit.split_controls);
+    let grip = !lone && agent_fit.is_none_or(|fit| fit.grip);
     let title_el = if let Some(resume) = resume
         && let Some(fit) = fit
     {
@@ -295,6 +313,11 @@ fn render_pane_header_bar(
                 px(16.0),
             ))
             .into_any_element()
+    } else if let Some(agent) = agent
+        && let Some(fit) = agent_fit
+    {
+        let on_open_ask = &ctx.pane_actions.on_open_ask;
+        render_agent_items(theme, pane_id, agent, fit, on_open_ask, is_focused)
     } else {
         div()
             .flex_1()
@@ -432,7 +455,6 @@ fn render_pane_header_bar(
         .bg(header_bg)
         .border_b_1()
         .border_color(header_bottom_border)
-        .cursor_grab()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss_header(window, cx);
@@ -449,10 +471,6 @@ fn render_pane_header_bar(
                 on_focus(pane_id, window, cx);
             }
         })
-        .on_drag(drag_payload, move |drag, _, window, cx| {
-            on_start_drag(tab_id, pane_id, window, cx);
-            cx.new(|_| DragPreviewView::pane(drag))
-        })
         .can_drop(move |drag_any, _, _| {
             drag_any
                 .downcast_ref::<DraggedPane>()
@@ -467,7 +485,7 @@ fn render_pane_header_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .children((!lone).then(|| {
+                .children(grip.then(|| {
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.0))
@@ -480,14 +498,23 @@ fn render_pane_header_bar(
                         .group_hover(header_group, move |s| s.text_color(grip_hover_color))
                         .child("⋮⋮")
                 }))
-                .child(session_glyph_with_status(
-                    theme,
-                    resume.map_or(badge, |resume| resume.badge),
-                    cursor_state,
-                    14.0,
-                    is_focused,
-                    chrome_glyph_ink(theme),
-                ))
+                .child(match agent {
+                    Some(agent) => quiet_session_badge_with_status(
+                        theme,
+                        agent.kind,
+                        agent.cursor_state(),
+                        header_bg,
+                        18.0,
+                    ),
+                    None => session_glyph_with_status(
+                        theme,
+                        resume.map_or(badge, |resume| resume.badge),
+                        cursor_state,
+                        14.0,
+                        is_focused,
+                        chrome_glyph_ink(theme),
+                    ),
+                })
                 .child(title_el),
         )
         .children(split_controls.then(|| {
@@ -503,6 +530,14 @@ fn render_pane_header_bar(
                 .child(close_btn)
         }));
 
+    if !lone {
+        bar = bar
+            .cursor_grab()
+            .on_drag(drag_payload, move |drag, _, window, cx| {
+                on_start_drag(tab_id, pane_id, window, cx);
+                cx.new(|_| DragPreviewView::pane(drag))
+            });
+    }
     if is_focused {
         // Subtle `inset 0 1px 0` neutral top-rim specular reinforcing active surface elevation.
         bar = bar.shadow(vec![

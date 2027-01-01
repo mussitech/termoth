@@ -410,7 +410,7 @@ fn waiting_mark(theme: &TermothTheme, tab_id: TabId, calm: bool) -> AnyElement {
 }
 
 /// Small amber pill that counts waiting tabs.
-fn waiting_chip(
+pub(crate) fn waiting_chip(
     theme: &TermothTheme,
     id: SharedString,
     label: String,
