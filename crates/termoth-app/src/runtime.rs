@@ -324,6 +324,18 @@ fn is_other_daemon(old: DaemonStamp, now: DaemonStamp) -> bool {
     old.instance_id != now.instance_id || matches!((old.pid, now.pid), (Some(a), Some(b)) if a != b)
 }
 
+/// What is known of the pane a resume named.
+#[derive(Debug, Clone)]
+pub enum ResumedPane {
+    Listed(PaneSummary),
+    /// The daemon listed its panes and this one is not among them.
+    Gone,
+    /// No pane was named, or the list failed: nothing is known.
+    Unlisted,
+    /// The request ended with the connection.
+    Lost,
+}
+
 /// Events bridged from Tokio `termoth-daemon` tasks back onto the GPUI foreground thread.
 pub enum DaemonUiEvent {
     /// Connected to `termothd` (external or in-process) with the current live pane list.
@@ -434,9 +446,8 @@ pub enum DaemonUiEvent {
     /// The answer to [`DaemonBridge::resume_mthop_session`]; the error is sanitised.
     MthopResumeFinished {
         outcome: Result<MthopResumeOutcome, String>,
-        /// The pane the outcome names, if it names one. For a new one that the daemon did not
-        /// list, what is known of it.
-        pane: Option<PaneSummary>,
+        /// What is known of the pane the outcome names.
+        pane: ResumedPane,
         connection_generation: u64,
     },
     /// The resume is taking long; [`DaemonUiEvent::MthopResumeFinished`] still follows.
@@ -2060,10 +2071,14 @@ impl DaemonBridge {
                     request.await
                 }
             };
+            let mut lost = false;
             let outcome = match answer {
                 Ok(Some(outcome)) => Ok(outcome),
                 Ok(None) => Err("The daemon is too old to resume".to_owned()),
-                Err(err) => Err(sanitize_ipc_error_message(&err)),
+                Err(err) => {
+                    lost = is_disconnect_error(&err);
+                    Err(sanitize_ipc_error_message(&err))
+                }
             };
             let named = match outcome {
                 Ok(MthopResumeOutcome::Started(pane_id)) => Some((pane_id, true)),
@@ -2073,20 +2088,23 @@ impl DaemonBridge {
                 _ => None,
             };
             let pane = match named {
-                Some((pane_id, new)) => run_rpc(client.list_panes())
-                    .await
-                    .ok()
-                    .and_then(|panes| panes.into_iter().find(|pane| pane.pane_id == pane_id))
-                    .or_else(|| {
-                        new.then_some(PaneSummary {
-                            pane_id,
-                            status: PaneStatus::Idle,
-                            title: None,
-                            cwd: None,
-                            size,
-                        })
+                Some((pane_id, new)) => match run_rpc(client.list_panes()).await {
+                    Ok(panes) => panes
+                        .into_iter()
+                        .find(|pane| pane.pane_id == pane_id)
+                        .map_or(ResumedPane::Gone, ResumedPane::Listed),
+                    // The pane just opened, so it gets its tab without the list.
+                    Err(_) if new => ResumedPane::Listed(PaneSummary {
+                        pane_id,
+                        status: PaneStatus::Idle,
+                        title: None,
+                        cwd: None,
+                        size,
                     }),
-                None => None,
+                    Err(_) => ResumedPane::Unlisted,
+                },
+                None if lost => ResumedPane::Lost,
+                None => ResumedPane::Unlisted,
             };
             let _ = event_tx
                 .send(DaemonUiEvent::MthopResumeFinished {

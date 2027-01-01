@@ -1387,12 +1387,17 @@ fn render_roster_sections(
                 .gap(px(6.0))
                 .child(
                     div()
+                        // Shrinks, so a long notice is cut and the count stays.
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font(cap_font.clone())
                                 .text_size(px(10.5))
                                 .line_height(px(14.0))
@@ -1403,6 +1408,7 @@ fn render_roster_sections(
                         .child(if let Some(notice) = model.peer_notice.clone() {
                             let mut said = div()
                                 .id("agent-view-peer-notice")
+                                .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
                                 .font(cap_font.clone())
@@ -1437,6 +1443,7 @@ fn render_roster_sections(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font(metric_font.clone())
                         .text_size(px(10.5))
                         .line_height(px(14.0))

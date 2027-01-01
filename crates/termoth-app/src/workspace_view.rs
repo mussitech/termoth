@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div,
-    Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    Size, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window, canvas, div, px,
+    Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
+    ScrollHandle, SharedString, Size, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -112,7 +112,7 @@ use crate::git_bridge::{
 };
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
-    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED,
+    DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, RESTART_DAEMON_FAILED, ResumedPane,
     SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose, TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
@@ -196,7 +196,7 @@ struct PersonAt {
     surface: SurfaceMode,
     project: Option<ProjectId>,
     pane: Option<PaneId>,
-    /// Key and mouse presses so far.
+    /// Keys, clicks and wheel moves so far; a double-click counts once.
     presses: u64,
 }
 
@@ -497,7 +497,7 @@ pub struct WorkspaceView {
     peer_press: Option<PeerAction>,
     /// What the row the arrows are on showed when they got there.
     peer_cursor_aim: Option<PeerAction>,
-    /// Key and mouse presses so far.
+    /// Keys, clicks and wheel moves so far; a double-click counts once.
     presses: u64,
     enter_repeat_guard: EnterRepeatGuard,
     agent_composer_draft: String,
@@ -3021,7 +3021,7 @@ impl WorkspaceView {
             self.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.daemon.list_mthop_peers();
-        } else {
+        } else if !self.daemon_notice.as_ref().is_some_and(|n| n.important) {
             self.daemon_notice = Some(DaemonNotice {
                 text: text.into(),
                 important: false,
@@ -3043,7 +3043,7 @@ impl WorkspaceView {
         &mut self,
         asked: PersonAt,
         outcome: Result<MthopResumeOutcome, String>,
-        pane: Option<PaneSummary>,
+        pane: ResumedPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3063,6 +3063,8 @@ impl WorkspaceView {
             Err(reason) => {
                 // The request may have gone through all the same.
                 self.daemon.list_panes();
+                // On a lost connection that list is dropped: list again after the next one.
+                self.resume_unheard |= matches!(pane, ResumedPane::Lost);
                 let reason = self.sanitize(&reason);
                 self.say_about_resume(reason);
             }
@@ -3075,17 +3077,27 @@ impl WorkspaceView {
         &mut self,
         asked: PersonAt,
         pane_id: PaneId,
-        pane: Option<PaneSummary>,
+        pane: ResumedPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Judged before the tab is added, which may make it the active one.
         let follow = resume_takes_focus(asked, self.person_at(), self.has_modal_or_inline_focus());
+        let had_terminal = self.workspace.active_pane().is_some();
         if !self.workspace.contains_pane(pane_id) {
-            let Some(summary) = pane else {
-                self.say_about_resume("That pane has closed");
-                return;
+            let summary = match pane {
+                ResumedPane::Listed(summary) => summary,
+                ResumedPane::Gone => {
+                    self.say_about_resume("That pane has closed");
+                    return;
+                }
+                ResumedPane::Unlisted | ResumedPane::Lost => {
+                    self.daemon.list_panes();
+                    self.say_about_resume("Could not look up the resumed terminal");
+                    return;
+                }
             };
+            let keep = Selection::held(&self.workspace);
             if let Some(project_id) = asked.project {
                 let cwd = summary
                     .cwd
@@ -3093,15 +3105,10 @@ impl WorkspaceView {
                     .and_then(sanitize_local_cwd)
                     .unwrap_or_else(|| self.default_cwd.clone());
                 let title = self.initial_title_for_summary(Some(&summary), &cwd);
-                let selection = Selection::of(&self.workspace);
                 let tab_id = self.alloc_tab_id();
-                // Fails if that workspace was closed: the session's folder then picks one.
-                let _ = self.workspace.add_tab(project_id, tab_id, title, pane_id);
-                if let Some(selection) = selection {
-                    selection.restore(&mut self.workspace);
-                }
+                add_tab_behind(&mut self.workspace, project_id, tab_id, title, pane_id);
             }
-            self.sync_existing_panes(vec![summary], window, cx);
+            self.sync_panes(vec![summary], keep, window, cx);
             self.daemon.list_pane_pids();
             self.schedule_ui_state_save();
         }
@@ -3109,6 +3116,10 @@ impl WorkspaceView {
             self.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
         } else {
             self.resumed_behind = Some(pane_id);
+            if !had_terminal {
+                // The new tab may be all its workspace shows; it still gets no keys.
+                window.focus(&self.focus_handle, cx);
+            }
         }
     }
 
@@ -4218,6 +4229,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_panes(existing, None, window, cx);
+    }
+
+    /// Gives each unknown pane a tab, then selects `keep` again, or else what was selected.
+    fn sync_panes(
+        &mut self,
+        existing: Vec<PaneSummary>,
+        keep: Option<Selection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut summary_by_id: HashMap<PaneId, PaneSummary> =
             HashMap::with_capacity(existing.len());
         let mut ordered_ids: Vec<PaneId> = Vec::with_capacity(existing.len());
@@ -4364,7 +4386,7 @@ impl WorkspaceView {
             return;
         }
 
-        let selection = Selection::of(&self.workspace);
+        let keep = keep.or_else(|| Selection::of(&self.workspace));
         let mut attached_any = false;
         for pane_id in ordered_ids {
             let Some(summary) = summary_by_id.get(&pane_id) else {
@@ -4417,8 +4439,8 @@ impl WorkspaceView {
             self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
         }
-        if let Some(selection) = selection {
-            selection.restore(&mut self.workspace);
+        if let Some(keep) = keep {
+            keep.restore(&mut self.workspace);
         }
 
         if attached_any {
@@ -7041,6 +7063,7 @@ impl WorkspaceView {
             },
             daemon_restart_offered: self.daemon_build.offers_restart(),
             resumed_behind: self.resumed_behind.is_some(),
+            dialog_open: self.daemon_restart_dialog.is_some() || self.peer_forget.dialog.is_some(),
             error_notice: self
                 .daemon_notice
                 .as_ref()
@@ -8696,14 +8719,26 @@ impl Render for WorkspaceView {
         }
         let middle_row = sidebar_border.track(middle_row);
 
-        // Every mouse press in the window, also over what hides the root from hit tests.
+        // Every click and wheel move in the window, also over what hides the root from hit tests.
         let count_presses = {
             let view = view.clone();
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
-                    window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture {
+                    let pressed = view.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        // The second click of a double-click is part of the first.
+                        if phase == DispatchPhase::Capture && event.click_count <= 1 {
+                            let _ = pressed.update(cx, |this, _| {
+                                this.presses = this.presses.wrapping_add(1);
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        let moved = event.delta.pixel_delta(window.line_height());
+                        if phase == DispatchPhase::Capture
+                            && !(moved.x.is_zero() && moved.y.is_zero())
+                        {
                             let _ = view.update(cx, |this, _| {
                                 this.presses = this.presses.wrapping_add(1);
                             });
@@ -9213,9 +9248,14 @@ struct Selection {
 }
 
 impl Selection {
-    /// `None` while there is no active terminal to keep.
+    /// `None` while there is no active terminal to keep, so that a learned one takes its place.
     fn of(tree: &WorkspaceTree) -> Option<Self> {
         tree.active_pane()?;
+        Self::held(tree)
+    }
+
+    /// What is selected, also on a workspace without a terminal. `None` with no workspace.
+    fn held(tree: &WorkspaceTree) -> Option<Self> {
         Some(Self {
             project: tree.active_project_id()?,
             tabs: tree
@@ -9232,6 +9272,23 @@ impl Selection {
             let _ = tree.select_tab(project, tab);
         }
         let _ = tree.select_project(self.project);
+    }
+}
+
+/// Adds the tab of a resumed pane to `project` and leaves the selection where it is. A
+/// workspace that had no tab still shows the new one.
+fn add_tab_behind(
+    tree: &mut WorkspaceTree,
+    project: ProjectId,
+    tab: TabId,
+    title: String,
+    pane: PaneId,
+) {
+    let held = Selection::held(tree);
+    // Fails if that workspace was closed: the session's folder then picks one.
+    let _ = tree.add_tab(project, tab, title, pane);
+    if let Some(held) = held {
+        held.restore(tree);
     }
 }
 
@@ -9438,6 +9495,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_resumed_tab_opened_behind_leaves_the_person_on_an_empty_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (asked, empty) = (ProjectId(1), ProjectId(2));
+        let mut tree = WorkspaceTree::new();
+        tree.add_project(asked, "p", "/p", TabId(1), "t", PaneId(1))?;
+        tree.add_empty_project(empty, "q", "/q")?;
+        tree.select_project(empty)?;
+
+        add_tab_behind(&mut tree, asked, TabId(2), "resumed".to_owned(), PaneId(2));
+
+        assert!(tree.contains_pane(PaneId(2)));
+        assert_eq!(tree.active_project_id(), Some(empty));
+        assert_eq!(tree.active_pane(), None);
+        Ok(())
+    }
 
     #[test]
     fn the_enter_that_made_a_jump_never_reaches_the_terminal_by_repeating() {

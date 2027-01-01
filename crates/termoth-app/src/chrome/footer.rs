@@ -13,6 +13,7 @@ use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
     format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
     pane_status_to_cursor_state, status_dot, telemetry_bar_color, telemetry_text_color,
+    text_tooltip,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
@@ -50,6 +51,8 @@ pub struct FooterModel {
     pub daemon_restart_offered: bool,
     /// A resumed session has a tab that was opened behind what the person is doing.
     pub resumed_behind: bool,
+    /// A confirmation is open: no tooltip from behind shows.
+    pub dialog_open: bool,
     /// Latest daemon error, shown in place of the working directory until dismissed.
     pub error_notice: Option<SharedString>,
 }
@@ -189,8 +192,9 @@ pub fn render_footer(
         left = left.child(sep()).child(
             div()
                 .id("footer-resumed-session")
-                .min_w(px(0.0))
-                .truncate()
+                // The only way to the tab from here: never cut.
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .cursor_pointer()
                 .text_color(theme.colors.cursor)
                 .hover(move |s| s.text_color(hover_fg))
@@ -198,33 +202,46 @@ pub fn render_footer(
                     cx.stop_propagation();
                     on_go(window, cx);
                 })
-                .child("Session resumed in a new tab · Go to it"),
+                .child(if compact_chrome {
+                    "Go to resumed tab"
+                } else {
+                    "Session resumed in a new tab · Go to it"
+                }),
         );
     }
 
     if let Some(error) = model.error_notice.as_ref() {
         let on_dismiss = Rc::clone(&actions.on_dismiss_error);
         let hover_fg = theme.colors.papel;
-        left = left.child(sep()).child(
-            div()
-                .id("footer-daemon-error")
-                .max_w(px(420.0))
-                // Room for the dismiss control and some text at the narrowest window.
-                .min_w(px(96.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_color(theme.colors.erro)
-                .hover(move |s| s.text_color(hover_fg))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_dismiss(window, cx);
-                })
-                .child(div().min_w(px(0.0)).truncate().child(error.clone()))
-                .child(div().flex_shrink_0().child("×")),
-        );
+        let mut segment = div()
+            .id("footer-daemon-error")
+            .max_w(px(420.0))
+            // Room for the dismiss control and some text at the narrowest window.
+            .min_w(px(96.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .text_color(theme.colors.erro)
+            .child(div().min_w(px(0.0)).truncate().child(error.clone()))
+            .child(
+                // Only this dismisses: a click on a cut error must not lose it.
+                div()
+                    .id("footer-daemon-error-dismiss")
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(hover_fg))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_dismiss(window, cx);
+                    })
+                    .child("×"),
+            );
+        if !model.dialog_open {
+            segment = segment.tooltip(text_tooltip(theme, vec![error.clone()]));
+        }
+        left = left.child(sep()).child(segment);
     } else if !compact_chrome {
         left = left.child(sep()).child(
             div()
