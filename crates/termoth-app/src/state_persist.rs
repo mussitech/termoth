@@ -21,6 +21,7 @@ use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
 use crate::runtime::{DaemonStamp, same_daemon};
+use crate::session_memory::{RememberedSession, lenient_sessions};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
@@ -130,6 +131,13 @@ pub struct PersistedTab {
     pub pane_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pane_titles: BTreeMap<u64, String>,
+    /// Agent session of each terminal, to offer it again once that terminal is gone.
+    #[serde(
+        default,
+        deserialize_with = "lenient_sessions",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub sessions: BTreeMap<u64, RememberedSession>,
 }
 
 /// Persisted customization for a single sidebar workspace section.
@@ -145,6 +153,10 @@ pub struct PersistedWorkspace {
     pub active: bool,
     #[serde(default)]
     pub tabs: Vec<PersistedTab>,
+    /// Tabs of a daemon that is gone which hold sessions, until their terminals are opened
+    /// again. Their pane ids only tie a terminal to its record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recall: Vec<PersistedTab>,
 }
 
 impl PersistedWorkspace {
@@ -293,6 +305,7 @@ impl PersistedUiState {
                             pinned: tab.pinned,
                             pane_ids,
                             pane_titles,
+                            sessions: BTreeMap::new(),
                         }
                     })
                     .collect();
@@ -304,6 +317,7 @@ impl PersistedUiState {
                     collapsed: project.collapsed,
                     active: workspace.active_project_id() == Some(project.id),
                     tabs,
+                    recall: Vec::new(),
                 }
             })
             .collect();
@@ -339,10 +353,21 @@ impl PersistedUiState {
         self.daemon_stamped = true;
     }
 
-    /// Drops every saved tab, and with it every pane id. Workspaces stay.
+    /// Drops every saved tab, and with it every pane id. Workspaces stay. A tab holding agent
+    /// sessions is set aside in `recall`, with each of them offered.
     pub fn forget_tabs(&mut self) {
         for workspace in &mut self.workspaces {
-            workspace.tabs.clear();
+            let closed = std::mem::take(&mut workspace.tabs);
+            for mut tab in closed {
+                if tab.sessions.is_empty() {
+                    continue;
+                }
+                for session in tab.sessions.values_mut() {
+                    session.offered = true;
+                }
+                workspace.recall.push(tab);
+            }
+            workspace.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
         }
     }
 
@@ -357,7 +382,8 @@ impl PersistedUiState {
             ws.root_path = redact_and_cap(redactor, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
             ws.color = ws.resolved_color().as_str().to_owned();
             ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
-            for tab in &mut ws.tabs {
+            ws.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            for tab in ws.tabs.iter_mut().chain(&mut ws.recall) {
                 tab.custom_title = tab
                     .custom_title
                     .as_deref()
@@ -372,6 +398,10 @@ impl PersistedUiState {
                     }
                 }
                 tab.pane_titles = clean_titles;
+                tab.sessions.retain(|_, session| {
+                    redact_and_cap(redactor, &session.name, MAX_WORKSPACE_NAME_CHARS)
+                        == session.name
+                });
             }
         }
         self
@@ -391,7 +421,8 @@ impl PersistedUiState {
             ws.root_path = sanitize_display_text_opt(None, &ws.root_path, MAX_PERSISTED_PATH_CHARS);
             ws.color = ws.resolved_color().as_str().to_owned();
             ws.tabs.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
-            for tab in &mut ws.tabs {
+            ws.recall.truncate(MAX_PERSISTED_TABS_PER_WORKSPACE);
+            for tab in ws.tabs.iter_mut().chain(&mut ws.recall) {
                 tab.custom_title = tab
                     .custom_title
                     .as_deref()

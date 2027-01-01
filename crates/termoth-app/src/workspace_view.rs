@@ -1,3 +1,5 @@
+mod resume;
+
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,6 +37,7 @@ use termoth_ui::{
     sanitize_hyperlink_uri, smart_session_title,
 };
 
+use self::resume::ResumeState;
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -83,6 +86,7 @@ use crate::chrome::peer_actions::{
     DialogFocus, ForgetAge, ForgetDialog, ForgetReport, ForgetTarget, PeerForget, SavedForgetAge,
     is_forgettable_name,
 };
+use crate::chrome::resume_header::ResumeActions;
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::chrome::settings_sheet::{
     SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
@@ -227,6 +231,8 @@ fn resume_takes_focus(asked: PersonAt, now: PersonAt, modal_open: bool) -> bool 
 struct PendingResume {
     key: u64,
     asked: PersonAt,
+    /// The terminal the session goes into; `None` when asked from the peer list.
+    slot: Option<PaneId>,
 }
 
 /// A notice in the peer list header: why a click on a peer did not go through.
@@ -624,6 +630,7 @@ pub struct WorkspaceView {
     _daemon_pump: Task<()>,
     _git_pump: Option<Task<()>>,
     _monitor_pump: Option<Task<()>>,
+    resume: ResumeState,
     _pid_poll_task: Task<()>,
 }
 
@@ -842,6 +849,9 @@ impl WorkspaceView {
                 let keep_alive = this.update(cx, |view, _| {
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
+                        if view.resume.poll_is_due() {
+                            view.daemon.list_mthop_peers();
+                        }
                     }
                 });
                 if keep_alive.is_err() {
@@ -945,6 +955,7 @@ impl WorkspaceView {
             _daemon_pump: daemon_pump,
             _git_pump: git_pump,
             _monitor_pump: monitor_pump,
+            resume: ResumeState::default(),
             _pid_poll_task: pid_poll_task,
         }
     }
@@ -968,6 +979,7 @@ impl WorkspaceView {
         snapshot.panels = self.panels.widths;
         snapshot.forget_age = self.forget_age.age;
         snapshot.reduced_motion = self.reduced_motion.choice;
+        self.write_sessions(&mut snapshot);
         Some(snapshot)
     }
 
@@ -1095,6 +1107,7 @@ impl WorkspaceView {
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
+        self.resume.memory.forget(pane_id);
         let before_blocking = self
             .is_approval_surface_visible()
             .then(|| self.blocking_ask_order());
@@ -2443,6 +2456,7 @@ impl WorkspaceView {
         let mut bytes = Vec::with_capacity(cleaned.len().saturating_add(1));
         bytes.extend_from_slice(cleaned.as_bytes());
         bytes.push(b'\r');
+        self.resume.memory.note_input(expected_target);
         if self.daemon.send_input_async(expected_target, bytes) {
             self.agent_composer_draft.clear();
             self.agent_composer_notice = None;
@@ -3118,6 +3132,7 @@ impl WorkspaceView {
             self.peer_resume = Some(PendingResume {
                 key: session.key,
                 asked: self.person_at(),
+                slot: None,
             });
         }
     }
@@ -3543,6 +3558,7 @@ impl WorkspaceView {
             self.live_drag = None;
             let mut mine = PersistedUiState::capture(&self.workspace, self.redactor.as_ref());
             mine.set_daemon_stamp(self.layout_daemon);
+            self.write_sessions(&mut mine);
             mine
         };
         mine.panels = self.panels.widths;
@@ -3569,6 +3585,7 @@ impl WorkspaceView {
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
         self.workspace = WorkspaceTree::new();
+        self.resume.reset();
         self.section_motion.clear();
         self.hovered_sidebar_project = None;
         self.hovered_sidebar_tab = None;
@@ -3642,6 +3659,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
+                self.resume.memory.note_input(pane_id);
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
             TerminalCanvasEvent::Resize(size) => {
@@ -3817,9 +3835,13 @@ impl WorkspaceView {
                 }
                 // No workspace at all: `sync_existing_panes` asked for the first terminal.
                 let mut auto_spawn = none_live && self.workspace.projects().is_empty();
+                // Tabs that held a session come back, and then no other terminal is needed.
+                self.spawn_next_recall(cx);
+                auto_spawn |= self.resume.is_spawning();
                 if (changed || none_live)
                     && let Some(project) = self.workspace.active_project()
                     && project.tabs.is_empty()
+                    && !self.resume.has_recall(project.id)
                 {
                     let project_id = project.id;
                     self.action_new_tab_in_project(project_id, cx);
@@ -3890,6 +3912,7 @@ impl WorkspaceView {
                 self.blur_agent_composer();
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_disconnected();
+                self.resume.connection_lost();
                 self.question_texts.clear();
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
@@ -4268,6 +4291,8 @@ impl WorkspaceView {
                 self.control_plane.mthop_places = places;
                 self.control_plane.mthop_can_forget = can_forget;
                 self.expire_peer_notice(cx);
+                self.observe_sessions();
+                cx.notify();
             }
             DaemonUiEvent::MthopResumeSlow {
                 connection_generation,
@@ -4292,7 +4317,15 @@ impl WorkspaceView {
                 self.peer_notice
                     .take_if(|notice| notice.text.as_ref() == STILL_RESUMING);
                 if self.daemon.is_accepted_generation(connection_generation) {
-                    self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
+                    match pending.slot {
+                        Some(slot) => {
+                            self.finish_slot_resume(pending, slot, outcome, pane, window, cx);
+                        }
+                        None => {
+                            self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
+                            self.resume_next(cx);
+                        }
+                    }
                 } else {
                     self.find_unheard_resume();
                 }
@@ -4526,7 +4559,9 @@ impl WorkspaceView {
                 }
 
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
+                self.resume.queue_recall(project_id, ws.recall);
                 for (persisted_tab, live_panes) in matched_tabs {
+                    self.resume.adopt_tab(&persisted_tab, &live_panes);
                     let Some(&first_pane) = live_panes.first() else {
                         continue;
                     };
@@ -4835,6 +4870,7 @@ impl WorkspaceView {
                     .workspace
                     .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
             }
+            SpawnPurpose::Recall => self.place_recalled(pane_id, cx),
             SpawnPurpose::Restart { replacing_pane } => {
                 self.cleanup_closed_pane_control_plane(replacing_pane);
                 if self
@@ -5726,6 +5762,17 @@ impl WorkspaceView {
                 self.open_settings(SettingsSection::General, window, cx);
                 cx.notify();
                 return;
+            }
+            PaletteCommand::ResumeHere => {
+                if let Some(pane_id) = self.workspace.active_pane() {
+                    self.resume_here(pane_id, cx);
+                }
+            }
+            PaletteCommand::ResumeAll => self.resume_all(cx),
+            PaletteCommand::DismissResume => {
+                if let Some(pane_id) = self.workspace.active_pane() {
+                    self.dismiss_resume(pane_id, cx);
+                }
             }
             PaletteCommand::About => {
                 self.open_settings(SettingsSection::About, window, cx);
@@ -7339,6 +7386,7 @@ impl WorkspaceView {
 
     fn build_pane_headers(&self, tab: &TabState) -> HashMap<PaneId, PaneHeaderInfo> {
         let mut map = HashMap::new();
+        let resumable = self.resumable_panes();
         for pane_id in tab.root.pane_ids() {
             let status = self.effective_pane_status(pane_id);
             map.insert(
@@ -7347,6 +7395,7 @@ impl WorkspaceView {
                     title: SharedString::from(self.pane_display_title(pane_id)),
                     badge: self.pane_badge(pane_id),
                     cursor_state: pane_status_to_cursor_state(status),
+                    resume: self.resume_header(pane_id, &resumable),
                 },
             );
         }
@@ -7967,6 +8016,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_hook_pane_labels();
         self.sync_exact_command();
+        self.sync_resume_commands();
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.live_drag.is_some() && !cx.has_active_drag() {
@@ -8682,6 +8732,26 @@ impl Render for WorkspaceView {
             };
 
             let pane_actions = SplitPaneActions {
+                resume: ResumeActions {
+                    on_resume: {
+                        let view = view.clone();
+                        Rc::new(move |pane_id, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.resume_here(pane_id, cx));
+                        })
+                    },
+                    on_resume_all: {
+                        let view = view.clone();
+                        Rc::new(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.resume_all(cx));
+                        })
+                    },
+                    on_dismiss: {
+                        let view = view.clone();
+                        Rc::new(move |pane_id, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.dismiss_resume(pane_id, cx));
+                        })
+                    },
+                },
                 on_focus_pane: {
                     let view = view.clone();
                     Rc::new(move |pane_id, window, cx| {
@@ -8848,10 +8918,11 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .child(canvas_element);
 
-        let active_has_pane_header = self
-            .workspace
-            .active_tab()
-            .is_some_and(|tab| tab.pane_count() >= 2 || tab.zoomed_pane.is_some());
+        let active_has_pane_header = self.workspace.active_tab().is_some_and(|tab| {
+            tab.pane_count() >= 2
+                || tab.zoomed_pane.is_some()
+                || self.resume_header(tab.active_pane, &[]).is_some()
+        });
 
         // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar (Terminal surface only).
         if self.find_bar.open && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {

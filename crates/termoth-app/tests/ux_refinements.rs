@@ -151,11 +151,13 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
             color: "moss".to_owned(),
             active: false,
             collapsed: false,
+            recall: Vec::new(),
             tabs: vec![PersistedTab {
                 custom_title: Some(format!("Tab {direct_secret}")),
                 pinned: false,
                 pane_ids: vec![7],
                 pane_titles: direct_pane_titles,
+                sessions: Default::default(),
             }],
         }],
     };

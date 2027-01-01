@@ -366,6 +366,21 @@ impl SplitNode {
         }
     }
 
+    fn rename_leaf(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        if self.exceeds_max_depth() {
+            return Err(LayoutError::MaxSplitDepthExceeded);
+        }
+        match self {
+            Self::Leaf(id) if *id == old => *id = new_pane,
+            Self::Leaf(_) => {}
+            Self::Split { first, second, .. } => {
+                first.rename_leaf(old, new_pane)?;
+                second.rename_leaf(old, new_pane)?;
+            }
+        }
+        Ok(())
+    }
+
     fn exceeds_max_depth(&self) -> bool {
         self.exceeds_max_depth_at(0)
     }
@@ -676,6 +691,20 @@ impl TabState {
         self.root.split_pane(target, axis, new_pane)?;
         self.active_pane = new_pane;
         self.zoomed_pane = None;
+        Ok(())
+    }
+
+    fn take_leaf_over(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        self.root.rename_leaf(old, new_pane)?;
+        if self.active_pane == old {
+            self.active_pane = new_pane;
+        }
+        if self.zoomed_pane == Some(old) {
+            self.zoomed_pane = Some(new_pane);
+        }
+        if let Some(title) = self.pane_titles.remove(&old) {
+            self.pane_titles.insert(new_pane, title);
+        }
         Ok(())
     }
 
@@ -1115,6 +1144,20 @@ impl WorkspaceTree {
             }
         }
         Err(LayoutError::PaneNotFound(target))
+    }
+
+    /// Puts `new_pane` exactly where `old` is: same tab, split and focus.
+    pub fn replace_pane(&mut self, old: PaneId, new_pane: PaneId) -> Result<(), LayoutError> {
+        if self.contains_pane(new_pane) {
+            return Err(LayoutError::DuplicatePane(new_pane));
+        }
+        let tab = self
+            .projects
+            .iter_mut()
+            .flat_map(|project| &mut project.tabs)
+            .find(|tab| tab.root.contains_pane(old))
+            .ok_or(LayoutError::PaneNotFound(old))?;
+        tab.take_leaf_over(old, new_pane)
     }
 
     /// Removes `target` from its split tree, promotes its sibling automatically (zero

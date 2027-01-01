@@ -193,6 +193,8 @@ pub enum SpawnPurpose {
     NewWorkspace { name: String, root_path: PathBuf },
     /// Fresh replacement shell for an existing pane.
     Restart { replacing_pane: PaneId },
+    /// Empty shell reopening one terminal of a tab that held an agent session.
+    Recall,
 }
 
 /// What the footer and About call a daemon whose version the app cannot read.

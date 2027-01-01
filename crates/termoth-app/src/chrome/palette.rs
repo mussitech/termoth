@@ -49,10 +49,13 @@ pub enum PaletteCommand {
     RestartShell,
     RestartDaemon,
     About,
+    ResumeHere,
+    ResumeAll,
+    DismissResume,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 27] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 30] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -80,6 +83,9 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 27] = [
     PaletteCommand::RestartShell,
     PaletteCommand::RestartDaemon,
     PaletteCommand::About,
+    PaletteCommand::ResumeHere,
+    PaletteCommand::ResumeAll,
+    PaletteCommand::DismissResume,
 ];
 
 impl PaletteCommand {
@@ -114,6 +120,9 @@ impl PaletteCommand {
             Self::RestartShell => "Restart Shell",
             Self::RestartDaemon => "Restart Daemon…",
             Self::About => "About Termoth",
+            Self::ResumeHere => "Resume Session Here",
+            Self::ResumeAll => "Resume All Sessions",
+            Self::DismissResume => "Dismiss Session Offer",
         }
     }
 
@@ -146,7 +155,11 @@ impl PaletteCommand {
             | Self::ToggleAgentView
             | Self::RefreshControlPlane
             | Self::RestartDaemon => "Control Plane",
-            Self::FindInTerminal | Self::RestartShell => "Terminal",
+            Self::FindInTerminal
+            | Self::RestartShell
+            | Self::ResumeHere
+            | Self::ResumeAll
+            | Self::DismissResume => "Terminal",
         }
     }
 
@@ -180,7 +193,10 @@ impl PaletteCommand {
             | Self::CycleWorkspaceColor
             | Self::RefreshControlPlane
             | Self::RestartDaemon
-            | Self::About => None,
+            | Self::About
+            | Self::ResumeHere
+            | Self::ResumeAll
+            | Self::DismissResume => None,
         }
     }
 }
@@ -198,6 +214,10 @@ pub struct PaletteState {
     pub scroll_handle: ScrollHandle,
     /// Lists [`PaletteCommand::RestartDaemon`], only while the daemon version notice shows.
     pub offer_daemon_restart: bool,
+    /// Lists the commands of the focused terminal's session to resume, while it has one.
+    pub offer_resume_here: bool,
+    pub offer_dismiss_resume: bool,
+    pub offer_resume_all: bool,
 }
 
 impl std::fmt::Debug for PaletteState {
@@ -272,9 +292,13 @@ impl PaletteState {
     #[must_use]
     pub fn filtered_commands(&self) -> Vec<PaletteCommand> {
         let mut commands = filter_commands(&self.query);
-        if !self.offer_daemon_restart {
-            commands.retain(|cmd| *cmd != PaletteCommand::RestartDaemon);
-        }
+        commands.retain(|cmd| match cmd {
+            PaletteCommand::RestartDaemon => self.offer_daemon_restart,
+            PaletteCommand::ResumeHere => self.offer_resume_here,
+            PaletteCommand::ResumeAll => self.offer_resume_all,
+            PaletteCommand::DismissResume => self.offer_dismiss_resume,
+            _ => true,
+        });
         commands
     }
 

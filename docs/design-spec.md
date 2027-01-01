@@ -249,3 +249,14 @@ The history of the agents' hook events, in its own panel rather than inside Sett
 - **Links:** only pages of the public repository, opened in the browser. There is no update check.
 - **Opening:** `About Termoth` in the macOS application menu and in the command palette; both open this tab.
 
+## 16. Resume after a restart
+
+A terminal that was running an mthop session offers to bring it back once its daemon is gone. It is a state of the pane header of §2, with the same height, padding, glyph size and type, never a floating layer. A lone pane shows the header only while it has something to offer, without the split controls.
+
+- Content: tool glyph, "`name` was running here", `Resume`, and `×` to stop offering. With two or more to bring back, the first also has `Resume all`, which starts them one after another.
+- Nothing starts without a click. The same actions are in the command palette.
+- `Resume` puts the session in the place of the empty shell. A shell that was used stays, and the session opens in a new tab.
+- While resuming the button reads `Resuming…` and does nothing. A refusal is written after the name and the button stays. A session that cannot be resumed, or that mthop no longer knows, is said in one line with no `Resume`.
+- The offer leaves once the session is open anywhere or is dismissed. It does not appear over a terminal already typed in, and there is none while mthop is missing or the daemon is too old to say where sessions run.
+- Disk: per terminal, the session name, its tool and whether it waits to be offered. Nothing else.
+- Closing a session on purpose is told from a shutdown by time: it is forgotten only after a connected daemon has shown the terminal alive without it for 15 seconds.

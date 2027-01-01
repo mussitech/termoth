@@ -28,5 +28,6 @@ pub mod exact_view;
 pub mod git_bridge;
 pub mod monitor_bridge;
 pub mod runtime;
+pub mod session_memory;
 pub mod state_persist;
 pub mod workspace_view;

@@ -15,6 +15,7 @@ use termoth_ui::layout::{
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
+use crate::chrome::resume_header::{ResumeActions, ResumeHeader, render_resume_items};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
     chrome_glyph_ink, render_inline_rename_input, session_glyph_with_status, srgb, ui_label_font,
@@ -32,6 +33,8 @@ pub struct PaneHeaderInfo {
     pub title: SharedString,
     pub badge: SessionBadgeKind,
     pub cursor_state: CursorState,
+    /// Takes the title's place, and shows the header on a lone pane too.
+    pub resume: Option<ResumeHeader>,
 }
 
 /// Interactive callbacks exposed by each `26px` split pane usability header bar.
@@ -46,6 +49,7 @@ pub struct SplitPaneActions {
     pub on_start_rename_pane: UiCallback<PaneId>,
     pub on_open_pane_menu: UiCallback3<TabId, PaneId, Point<Pixels>>,
     pub on_dismiss_rename: UiAction,
+    pub resume: ResumeActions,
 }
 
 impl fmt::Debug for SplitPaneActions {
@@ -127,7 +131,11 @@ fn render_pane_leaf(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let show_header = ctx.pane_count >= 2 || ctx.zoomed_pane.is_some();
+    let offers_resume = ctx
+        .pane_headers
+        .get(&pane_id)
+        .is_some_and(|info| info.resume.is_some());
+    let show_header = ctx.pane_count >= 2 || ctx.zoomed_pane.is_some() || offers_resume;
     let is_tiled_multi = ctx.pane_count >= 2 && ctx.zoomed_pane.is_none();
     let canvas_el = (ctx.render_pane)(pane_id, is_focused, window, cx);
 
@@ -211,6 +219,12 @@ fn render_pane_header_bar(
     let is_dragged_source = ctx.dragging_pane == Some(pane_id);
     let (label_font, _, _) = ui_label_font(theme);
 
+    // A lone pane shows the header only for a session to resume: nothing to split or drag.
+    let lone = ctx.pane_count < 2 && ctx.zoomed_pane.is_none();
+    let resume = ctx
+        .pane_headers
+        .get(&pane_id)
+        .and_then(|info| info.resume.as_ref());
     let fallback_title = SharedString::from("Shell");
     let (title, badge, cursor_state) = match ctx.pane_headers.get(&pane_id) {
         Some(info) => (info.title.clone(), info.badge, info.cursor_state),
@@ -253,7 +267,11 @@ fn render_pane_header_bar(
         .inline_rename
         .is_some_and(|r| r.matches(RenameTarget::Pane(pane_id), RenameSurface::PaneHeader));
 
-    let title_el = if is_renaming && let Some(rename) = ctx.inline_rename {
+    let title_el = if let Some(resume) = resume
+        && !is_renaming
+    {
+        render_resume_items(theme, pane_id, resume, &ctx.pane_actions.resume, is_focused)
+    } else if is_renaming && let Some(rename) = ctx.inline_rename {
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -440,7 +458,7 @@ fn render_pane_header_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(
+                .children((!lone).then(|| {
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.0))
@@ -451,11 +469,11 @@ fn render_pane_header_bar(
                             0.35
                         }))
                         .group_hover(header_group, move |s| s.text_color(grip_hover_color))
-                        .child("⋮⋮"),
-                )
+                        .child("⋮⋮")
+                }))
                 .child(session_glyph_with_status(
                     theme,
-                    badge,
+                    resume.map_or(badge, |resume| resume.badge),
                     cursor_state,
                     14.0,
                     is_focused,
@@ -463,7 +481,7 @@ fn render_pane_header_bar(
                 ))
                 .child(title_el),
         )
-        .child(
+        .children((!lone).then(|| {
             div()
                 .flex_shrink_0()
                 .flex()
@@ -473,8 +491,8 @@ fn render_pane_header_bar(
                 .child(split_r_btn)
                 .child(split_d_btn)
                 .child(zoom_btn)
-                .child(close_btn),
-        );
+                .child(close_btn)
+        }));
 
     if is_focused {
         // Subtle `inset 0 1px 0` neutral top-rim specular reinforcing active surface elevation.
