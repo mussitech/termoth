@@ -274,6 +274,10 @@ mod tests {
             "'rm' -rf /",
             "\"rm\" -rf /",
             "rm \\\n -rf /",
+            "rm \\\r\n -rf /",
+            // Backslash + CR is a literal CR in a POSIX shell: the LF ends the command.
+            "echo safe \\\r\nrm -rf /",
+            "sh -c 'echo safe \\\r\nrm -rf /'",
             r"Remove-Item -Force -Recurse C:\tmp",
             r"Remove-Item -Recurse -Force C:\tmp",
             "git push --force origin main",
@@ -369,6 +373,8 @@ mod tests {
             r#"bash -c 'echo "\$(rm -rf /)"'"#,
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
+            "echo safe \\\nrm -rf /",
+            "git status\r\nls -la src/\r\ncargo check --workspace\r\n",
         ] {
             let verdict = classifier.classify_command(safe_cmd);
             assert!(
@@ -380,6 +386,7 @@ mod tests {
         for critical_argv in [
             &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
             &["sudo", "-s", "rm -rf /"][..],
+            &["sh", "-c", "echo safe \\\r\nrm -rf /"][..],
             &["sudo", "--", "FOO=1", "rm", "-rf", "/"][..],
             &["sudo", "-c", "staff", "rm", "-rf", "/"][..],
             &["sudo", "--us", "root", "rm", "-rf", "/"][..],

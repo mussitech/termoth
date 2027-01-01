@@ -201,15 +201,9 @@ impl RiskClassifier {
             };
         }
 
-        let mut findings = Vec::new();
-        let mut highest = RiskLevel::Normal;
-        let mut budget = ExpansionBudget::new();
-        self.evaluate_command_recursive(command, 0, &mut budget, &mut findings, &mut highest);
-
-        RiskAssessment {
-            level: highest,
-            findings,
-        }
+        assess_crlf_readings(|budget, findings, highest| {
+            self.evaluate_command_recursive(command, 0, budget, findings, highest);
+        })
     }
 
     /// Evaluates a pre-tokenized command `argv` slice (such as an `execve` array) and returns all
@@ -230,15 +224,9 @@ impl RiskClassifier {
             };
         }
 
-        let mut findings = Vec::new();
-        let mut highest = RiskLevel::Normal;
-        let mut budget = ExpansionBudget::new();
-        self.evaluate_tokens(&tokens, None, 0, &mut budget, &mut findings, &mut highest);
-
-        RiskAssessment {
-            level: highest,
-            findings,
-        }
+        assess_crlf_readings(|budget, findings, highest| {
+            self.evaluate_tokens(&tokens, None, 0, budget, findings, highest);
+        })
     }
 
     /// Evaluates a target filesystem path for write sensitivity (supports Unix and Windows paths).
@@ -332,7 +320,8 @@ impl RiskClassifier {
             command
         };
 
-        let preprocessed = preprocess_command(command_slice);
+        budget.saw_backslash_crlf |= command_slice.contains("\\\r\n");
+        let preprocessed = preprocess_command(command_slice, budget.crlf_reading);
         if preprocessed.trim().is_empty() {
             return;
         }
@@ -673,6 +662,37 @@ impl RiskClassifier {
     }
 }
 
+/// How a backslash followed by CR LF is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrlfReading {
+    /// The two lines are one command.
+    Continuation,
+    /// As in a POSIX shell: the CR is literal and the LF ends the command.
+    CommandEnd,
+}
+
+/// Runs `evaluate` with backslash + CR LF read as a continuation and, when any evaluated text
+/// holds that sequence, again with it ending the command. Findings from both are kept, so the
+/// more dangerous reading decides the level. Each reading has its own expansion budget, so one
+/// cannot starve the other.
+fn assess_crlf_readings(
+    mut evaluate: impl FnMut(&mut ExpansionBudget, &mut Vec<RiskFinding>, &mut RiskLevel),
+) -> RiskAssessment {
+    let mut findings = Vec::new();
+    let mut highest = RiskLevel::Normal;
+    let mut budget = ExpansionBudget::new(CrlfReading::Continuation);
+    evaluate(&mut budget, &mut findings, &mut highest);
+    if budget.saw_backslash_crlf {
+        let mut budget = ExpansionBudget::new(CrlfReading::CommandEnd);
+        evaluate(&mut budget, &mut findings, &mut highest);
+    }
+
+    RiskAssessment {
+        level: highest,
+        findings,
+    }
+}
+
 fn push_finding(
     findings: &mut Vec<RiskFinding>,
     highest: &mut RiskLevel,
@@ -699,13 +719,17 @@ fn push_finding(
 struct ExpansionBudget {
     remaining_expansions: usize,
     remaining_bytes: usize,
+    crlf_reading: CrlfReading,
+    saw_backslash_crlf: bool,
 }
 
 impl ExpansionBudget {
-    const fn new() -> Self {
+    const fn new(crlf_reading: CrlfReading) -> Self {
         Self {
             remaining_expansions: MAX_TOTAL_EXPANSIONS,
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
+            crlf_reading,
+            saw_backslash_crlf: false,
         }
     }
 
@@ -832,12 +856,12 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
 
 /// Joins `\<newline>` shell line continuations and strips simple single/double quote wrappers
 /// around whitespace-free command/argument tokens (such as `'rm'`, `"git"`, `"/dev/sda"`).
-fn preprocess_command(command: &str) -> String {
-    let joined = join_line_continuations(command);
+fn preprocess_command(command: &str, crlf_reading: CrlfReading) -> String {
+    let joined = join_line_continuations(command, crlf_reading);
     strip_simple_token_quotes(&joined)
 }
 
-fn join_line_continuations(input: &str) -> String {
+fn join_line_continuations(input: &str, crlf_reading: CrlfReading) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -848,7 +872,10 @@ fn join_line_continuations(input: &str) -> String {
                 i += 2;
                 continue;
             }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+            if crlf_reading == CrlfReading::Continuation
+                && bytes.get(i + 1) == Some(&b'\r')
+                && bytes.get(i + 2) == Some(&b'\n')
+            {
                 i += 3;
                 continue;
             }
