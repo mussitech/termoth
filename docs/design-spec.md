@@ -17,7 +17,7 @@ This document is the canonical visual and interaction specification for Termoth.
 | `noite` | `#121315` | Deepest terminal canvas and root backdrop |
 | `carvao` | `#1c1d1f` | Primary window chrome: titlebar, sidebar, status footer |
 | `grafite` | `#26282a` | Elevated opaque surfaces: menus, popovers, active pills, command palette |
-| `linha` | `#3a3d3e` | `1px` structural hairlines, split dividers, idle cursor, subtle borders |
+| `linha` | `#3a3d3e` | `1px` structural hairlines, split dividers, idle cursor on chrome bars, subtle borders |
 | `apagado` | `#8b918a` | Muted secondary metadata, timestamps, inactive icons and hints |
 | `texto` | `#c9cec5` | Primary UI copy and default terminal foreground |
 | `papel` | `#f2f5ef` | High-emphasis headings, active tab labels, focused foreground |
@@ -35,7 +35,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | --- | --- | --- | --- | --- |
 | `Working` | `luz` | `#8fcf7d` | Steady (no blink) | Active process or agent currently executing |
 | `NeedsYou` | `cursor` | `#d9b36a` | Blinks (steady under reduced motion) | Interactive prompt, pending approval, or user input required |
-| `Idle` | `linha` | `#3a3d3e` | Steady (no blink) | Shell resting at prompt with no pending action |
+| `Idle` | `linha`; sidebar: `papel` at 14% over the surface | `#3a3d3e` on chrome bars | Steady (no blink) | Shell resting at prompt with no pending action |
 | `Stuck` | `erro` | `#e0736b` | Steady (no blink) | Failed command, blocked process, or error needing recovery |
 
 ## 4. Typography
@@ -94,7 +94,7 @@ Sidebar workspace groups are borderless editorial sections: no card box, no box-
 - **Name:** double-click renames inline. The first click toggles the section and the second reverses it from the current height, so the section moves briefly and ends as it started.
 - **Multi-click:** rows can move under a still pointer, so a second or later click acts only when it lands on the exact target of the first press (a header outside its name, a name, a row, a button or the empty canvas); otherwise nothing happens. `×` and unpin never act on a second click. Repeated clicks on the same `+` or header keep acting, except that a `+` click is ignored while a section is still animating. A double-click that began on a name renames that workspace wherever the second click lands, completing on release; pressing again and dragging drags instead, after restoring the section to how it was before the first click.
 - **Collapsed attention:** an `8px` ring (`erro` for `Stuck`, else `cursor` for `NeedsYou`) when any hidden tab needs attention. It stays visible during inline rename.
-- **Body (expanded only):** an `18px` git subline aligned to the header (icon under the color dot, branch on the name's x; left-packed and never past the right edge of the `+`; plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `3px` rail in the workspace color (full strength; `default` at 55%).
+- **Body (expanded only):** an `18px` git subline aligned to the header (icon under the color dot, branch on the name's x; left-packed and never past the right edge of the `+`; plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `3px` rail in the workspace color (full strength; `default` at 55%) that stops `3px` short of the section's rounded bottom.
 - **Rows:** the active tab is the strongest surface (`swatch` at 23% over `carvao`, `papel` at 8% for `default`) with a top-rim highlight and no border; hover sits between it and the section (17% / 4%). Secondary text is lifted from `apagado` toward `texto` on tinted and active surfaces to keep at least 4.5:1.
 - **Dragging:** the source section or tab becomes a ghost slot outlined in `luz`; floating previews use the same borderless rows and drop shadow.
 

@@ -20,12 +20,12 @@ use crate::chrome::drag_preview::{
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
-    UiCallback2, UiCallback3, aggregate_cursor_state, blend_hsla, caption_font, chrome_hairline,
-    idle_mark, mono_metric_font, overlay_hairline, quiet_session_badge_with_status,
+    UiCallback2, UiCallback3, aggregate_cursor_state, caption_font, chrome_hairline, idle_mark,
+    mono_metric_font, overlay_hairline, quiet_session_badge_with_status,
     render_inline_rename_input, session_glyph_with_status, ui_body_font, ui_label_font,
     ui_semibold_font, workspace_accent, workspace_active_muted, workspace_active_surface,
-    workspace_branch_ink, workspace_hover_surface, workspace_muted, workspace_rail,
-    workspace_section_surface,
+    workspace_branch_ink, workspace_error_ink, workspace_glyph_ink, workspace_hover_surface,
+    workspace_muted, workspace_rail, workspace_section_surface,
 };
 
 /// Live vertical drag-move geometry when a dragged workspace hovers over another section.
@@ -267,7 +267,7 @@ const HEADER_PAD_LEFT: f32 = 6.0;
 const HEADER_PAD_RIGHT: f32 = 3.0;
 const HEADER_GAP: f32 = 6.0;
 const CHEVRON_SIZE: f32 = 10.0;
-const COLOR_DOT_SIZE: f32 = 6.0;
+pub(crate) const COLOR_DOT_SIZE: f32 = 6.0;
 // Painted larger than its layout slot, so the name and git columns stay where they are.
 pub(crate) const COLOR_DOT_PAINT: f32 = 8.0;
 const ACTION_SIZE: f32 = 20.0;
@@ -284,6 +284,8 @@ const ACTION_INSET: f32 = HEADER_PAD_RIGHT + ACTION_SIZE / 2.0 - ADD_GLYPH_ARM;
 const SECTION_BORDER_WIDTH: f32 = 1.0;
 pub(crate) const RAIL_WIDTH: f32 = 3.0;
 pub(crate) const RAIL_GAP: f32 = 3.0;
+// Keeps the rail's end inside the section's rounded bottom corner.
+const RAIL_END_INSET: f32 = 3.0;
 /// Right seam of the sidebar drawer, taken out of the configured sidebar width.
 pub const SIDEBAR_HAIRLINE_WIDTH: f32 = 1.0;
 
@@ -555,7 +557,7 @@ pub fn render_sidebar(
             section = section.bg(theme.colors.noite.alpha(0.45));
         }
 
-        let mut section_content = div().w_full().flex().flex_col();
+        let mut section_content = div().relative().w_full().flex().flex_col();
         if is_dragged_ws {
             section_content = section_content.opacity(0.22);
         }
@@ -572,7 +574,7 @@ pub fn render_sidebar(
         let icon_hover_bg = theme.colors.papel.alpha(0.10);
         let icon_hover_fg = theme.colors.papel;
         let close_hover_bg = theme.colors.erro.alpha(0.22);
-        let close_hover_fg = theme.colors.erro;
+        let close_hover_fg = workspace_error_ink(theme, project.color);
 
         let is_renaming_ws = inline_rename.is_some_and(|r| {
             r.matches(RenameTarget::Workspace(project_id), RenameSurface::Sidebar)
@@ -977,11 +979,7 @@ pub fn render_sidebar(
                         .font(cap_font.clone())
                         .text_size(cap_size)
                         .line_height(cap_lh)
-                        .text_color(if project.color == WorkspaceColor::Default {
-                            theme.colors.erro
-                        } else {
-                            blend_hsla(theme.colors.erro, theme.colors.papel, 0.35)
-                        })
+                        .text_color(workspace_error_ink(theme, project.color))
                         .child("Worktree volume unmounted"),
                 );
                 body_height += SUBLINE_HEIGHT + ROW_GAP;
@@ -995,6 +993,9 @@ pub fn render_sidebar(
             .flex()
             .flex_col()
             .gap(px(ROW_GAP));
+        // The rail hangs from the section, not the clipped body, so it also ends inside the
+        // rounded corner while the accordion moves.
+        let rail_top = SECTION_HEADER_HEIGHT + body_height;
         body_height += tab_list_height(&project.tabs);
 
         if project.tabs.is_empty() {
@@ -1520,7 +1521,7 @@ pub fn render_sidebar(
                             pane.cursor_state,
                             14.0,
                             pane.active,
-                            idle_mark(theme, section_surface),
+                            workspace_glyph_ink(theme, project.color),
                         ))
                         .child(pane_label_el);
 
@@ -1558,13 +1559,7 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .gap(px(RAIL_GAP))
-                .child(
-                    div()
-                        .w(px(RAIL_WIDTH))
-                        .flex_shrink_0()
-                        .rounded(theme.geometry.radius_pill)
-                        .bg(workspace_rail(theme, project.color)),
-                )
+                .child(div().w(px(RAIL_WIDTH)).flex_shrink_0())
                 .child(tabs_col),
         );
         section_content = section_content.child(Accordion::new(
@@ -1574,6 +1569,16 @@ pub fn render_sidebar(
             px(body_height),
             body,
         ));
+        section_content = section_content.child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(rail_top))
+                .bottom(px(RAIL_END_INSET))
+                .w(px(RAIL_WIDTH))
+                .rounded(theme.geometry.radius_pill)
+                .bg(workspace_rail(theme, project.color)),
+        );
         project_list = project_list.child(section.child(section_content));
     }
 

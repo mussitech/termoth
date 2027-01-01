@@ -129,6 +129,48 @@ pub fn workspace_branch_ink(theme: &TermothTheme, color: WorkspaceColor, active:
     }
 }
 
+/// Error text and glyphs, lifted on tinted surfaces.
+#[must_use]
+pub fn workspace_error_ink(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    if color == WorkspaceColor::Default {
+        theme.colors.erro
+    } else {
+        blend_hsla(theme.colors.erro, theme.colors.papel, 0.35)
+    }
+}
+
+/// Inks of an inline session glyph that is not emphasized.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphInk {
+    idle_dot: Hsla,
+    muted: Hsla,
+    alpha: f32,
+}
+
+/// Glyph inks on the neutral chrome bars.
+#[must_use]
+pub fn chrome_glyph_ink(theme: &TermothTheme) -> GlyphInk {
+    GlyphInk {
+        idle_dot: theme.colors.linha,
+        muted: theme.colors.apagado,
+        alpha: 0.76,
+    }
+}
+
+/// Glyph inks on a sidebar section; a tinted one fades less to stay at 3:1.
+#[must_use]
+pub fn workspace_glyph_ink(theme: &TermothTheme, color: WorkspaceColor) -> GlyphInk {
+    GlyphInk {
+        idle_dot: idle_mark(theme, workspace_section_surface(theme, color)),
+        muted: workspace_muted(theme, color),
+        alpha: if color == WorkspaceColor::Default {
+            0.76
+        } else {
+            0.9
+        },
+    }
+}
+
 /// Tab rail: a chosen color at full strength, the neutral one dimmed.
 #[must_use]
 pub fn workspace_rail(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
@@ -955,7 +997,7 @@ pub fn session_glyph_with_status(
     cursor_state: CursorState,
     glyph_box_px: f32,
     emphasized: bool,
-    idle_dot: Hsla,
+    ink: GlyphInk,
 ) -> Div {
     let colors = kind.colors();
     let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
@@ -967,16 +1009,16 @@ pub fn session_glyph_with_status(
         if emphasized {
             theme.colors.papel
         } else {
-            theme.colors.apagado
+            ink.muted
         }
     } else if emphasized {
         colors.fg
     } else {
-        colors.fg.alpha(0.76)
+        colors.fg.alpha(ink.alpha)
     };
 
     let dot_color = match cursor_state {
-        CursorState::Idle => idle_dot.alpha(if emphasized { 0.9 } else { 0.65 }),
+        CursorState::Idle => ink.idle_dot.alpha(if emphasized { 0.9 } else { 0.65 }),
         state => theme.cursor_color(state),
     };
 
