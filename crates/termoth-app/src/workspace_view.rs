@@ -2724,11 +2724,6 @@ impl WorkspaceView {
             JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
             JumpTrigger::Direct => {}
         }
-        // The keyboard goes to the pane, so the find bar cannot stay open.
-        if self.find_bar.open {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
-        }
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
@@ -8614,6 +8609,12 @@ impl Render for WorkspaceView {
                     })
                 },
                 list_scroll: self.sidebar_scroll.clone(),
+                on_scroll_list: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, _| this.sidebar_reveal = None);
+                    })
+                },
                 on_new_workspace: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {
