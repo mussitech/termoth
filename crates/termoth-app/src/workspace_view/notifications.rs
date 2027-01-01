@@ -67,6 +67,10 @@ impl Notifications {
         self.windows.set_front(active);
     }
 
+    pub(super) fn hold_front(&mut self) {
+        self.windows.hold_front();
+    }
+
     pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
         AttentionModel {
             notify: self.on,

@@ -774,6 +774,22 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
 pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+    replace_private_file(path, payload, fs::File::sync_all)
+}
+
+/// [`write_private_file`] without waiting for the disk, for what may be lost in a power cut.
+pub(crate) fn write_private_cache_file(
+    path: &Path,
+    payload: &[u8],
+) -> Result<(), StatePersistError> {
+    replace_private_file(path, payload, |_| Ok(()))
+}
+
+fn replace_private_file(
+    path: &Path,
+    payload: &[u8],
+    sync: fn(&fs::File) -> std::io::Result<()>,
+) -> Result<(), StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;
@@ -787,12 +803,10 @@ pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), Stat
                 path: tmp_path.clone(),
                 source,
             })?;
-        tmp_file
-            .sync_all()
-            .map_err(|source| StatePersistError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
+        sync(&tmp_file).map_err(|source| StatePersistError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
         Ok(())
     })();
 
@@ -824,8 +838,9 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StatePersistError> {
     platform_fs::ensure_owner_only_dir(dir)
 }
 
-/// Opens, creating it, a file that is only ever locked. On Unix nobody can open it to read it,
-/// so a program that may only read the disk cannot lock it either.
+/// Opens, creating it, a file that is only ever locked, so that a program that may only read the
+/// disk cannot lock it unseen: on Unix it cannot open it, and on Windows the open here fails while
+/// someone has it open to read.
 pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, StatePersistError> {
     platform_fs::reject_unsafe_target_before_write(path)?;
     platform_fs::open_write_only(path)
@@ -1670,15 +1685,18 @@ mod platform_fs {
     }
 
     pub(super) fn open_write_only(path: &Path) -> Result<File, StatePersistError> {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|source| StatePersistError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_SHARE_WRITE | FILE_SHARE_DELETE`: reading is not shared.
+            options.share_mode(0x2 | 0x4);
+        }
+        options.open(path).map_err(|source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     pub(super) fn open_new_owner_only_file(path: &Path) -> io::Result<File> {

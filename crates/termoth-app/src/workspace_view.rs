@@ -887,6 +887,7 @@ impl WorkspaceView {
             loop {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
                 let keep_alive = this.update(cx, |view, cx| {
+                    view.notifications.hold_front();
                     view.refresh_notification_choice(cx);
                     view.sync_notifications(cx);
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {

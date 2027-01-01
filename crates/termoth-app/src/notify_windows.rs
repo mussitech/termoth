@@ -4,11 +4,12 @@
 //! drops when a process ends, however it ends. Where a file or a lock fails, a window decides
 //! alone: a notice may then be sent twice, and is never lost.
 //!
-//! The files that are locked hold nothing and cannot be opened to be read, and no lock is waited
-//! for without a limit.
+//! The files that are locked hold nothing and who may only read cannot open them (Unix) or keeps
+//! them from being locked at all (Windows). Every lock is exclusive, as a network disk takes no
+//! other on a file that is only written, and none is waited for without a limit.
 //!
 //! - `turn` is locked while a window decides what to send.
-//! - `front` is held, shared, by every window that is in front.
+//! - `front` is held by the window in front.
 //! - a file per notification is held by the window that sent it or saw its wait, while it goes on.
 //! - `sent` is the [`Ledger`].
 //! - `choice` is the setting. Only the person's change writes it, so that no window puts back
@@ -17,30 +18,42 @@
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::path::PathBuf;
+use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::notify::{Judge, Ledger};
 use crate::state_persist::{
     StatePersistError, ensure_private_dir, open_lock_file, read_state_file_if_present,
-    write_private_file,
+    write_private_cache_file, write_private_file,
 };
 
 /// Longest the screen waits for a lock, which a window holds for an instant.
 const LOCK_LIMIT: Duration = Duration::from_millis(50);
 
-/// `false` when the lock is not to be had within [`LOCK_LIMIT`].
-fn lock_within(attempt: impl Fn() -> Result<(), TryLockError>) -> bool {
-    let deadline = Instant::now() + LOCK_LIMIT;
+/// Locks `file`, trying a busy one again for `patience`. `Some(false)` while someone holds it, and
+/// `None` when the lock cannot work here, so that this window decides alone.
+fn take(file: &File, patience: Duration) -> Option<bool> {
+    let deadline = Instant::now() + patience;
     loop {
-        match attempt() {
-            Ok(()) => return true,
+        match file.try_lock() {
+            Ok(()) => return Some(true),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(1));
             }
-            Err(_) => return false,
+            Err(TryLockError::WouldBlock) => return Some(false),
+            Err(TryLockError::Error(err)) => {
+                cannot_lock(err.kind());
+                return None;
+            }
         }
     }
+}
+
+/// Said once, as it would repeat at every decision.
+fn cannot_lock(kind: impl std::fmt::Debug) {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| tracing::warn!(?kind, "could not lock a file of the notifications"));
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +64,8 @@ pub struct SharedWindows {
     front: Option<File>,
     claims: HashMap<String, File>,
     ledger: Ledger,
+    /// `sent` could not be replaced, so the ledger here is newer than the file.
+    unwritten: bool,
     /// The setting as this window last knew it, for when the file cannot say.
     on: bool,
     /// What the file said when a change could not be saved: the change holds here until the file
@@ -92,7 +107,9 @@ impl SharedWindows {
     }
 
     fn open(&self, name: &str) -> Option<File> {
-        open_lock_file(&self.dir.as_ref()?.join(name)).ok()
+        open_lock_file(&self.dir.as_ref()?.join(name))
+            .map_err(|err| cannot_lock(err.kind()))
+            .ok()
     }
 
     /// `None` when the file cannot say.
@@ -123,7 +140,7 @@ impl SharedWindows {
         // Not while another window decides what to send.
         let turn = self
             .open("turn")
-            .filter(|file| lock_within(|| file.try_lock()));
+            .filter(|file| take(file, LOCK_LIMIT) == Some(true));
         let value: &[u8] = if on { b"on\n" } else { b"off\n" };
         let saved = self
             .dir
@@ -143,23 +160,26 @@ impl SharedWindows {
     /// Says whether this window is in front, for the others to see.
     pub fn set_front(&mut self, active: bool) {
         self.active = active;
-        if !active {
+        self.hold_front();
+    }
+
+    /// Holds `front` while this window is in front. When the last one has not let go yet, a later
+    /// call takes it.
+    pub fn hold_front(&mut self) {
+        if !self.active {
             self.front = None;
         } else if self.front.is_none() {
-            // Another window holds it alone only for the instant it takes to look.
             self.front = self
                 .open("front")
-                .filter(|file| lock_within(|| file.try_lock_shared()));
+                .filter(|file| take(file, LOCK_LIMIT) == Some(true));
         }
     }
 
-    fn any_in_front(&self) -> bool {
-        // Windows in front share it; one held by a single holder says nothing.
+    fn any_in_front(&self, patience: Duration) -> bool {
         self.active
-            || self.open("front").is_some_and(|file| {
-                matches!(file.try_lock(), Err(TryLockError::WouldBlock))
-                    && file.try_lock_shared().is_ok()
-            })
+            || self
+                .open("front")
+                .is_some_and(|file| take(&file, patience) == Some(false))
     }
 
     /// One decision, alone among the windows from its first question until it is dropped.
@@ -181,8 +201,8 @@ pub struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    /// Nothing is read or locked for a decision that asks nothing, as most do. The lock is tried
-    /// once: without it this window decides alone.
+    /// Nothing is read or locked for a decision that asks nothing, as most do. Without the lock
+    /// this window decides alone.
     fn enter(&mut self) {
         if self.read.is_some() {
             return;
@@ -190,20 +210,32 @@ impl Turn<'_> {
         self.lock = self
             .windows
             .open("turn")
-            .filter(|file| lock_within(|| file.try_lock()));
-        if let Some(dir) = &self.windows.dir
+            .filter(|file| take(file, LOCK_LIMIT) == Some(true));
+        if !self.windows.unwritten
+            && let Some(dir) = &self.windows.dir
             && let Ok(Some(text)) = read_state_file_if_present(&dir.join("sent"))
         {
             self.windows.ledger = serde_json::from_slice(&text).unwrap_or_default();
         }
         self.read = Some(self.windows.ledger.clone());
     }
+
+    /// How long a busy lock is tried again. Without `turn`, it may be busy only for the instant
+    /// another window takes to look.
+    fn patience(&self) -> Duration {
+        if self.lock.is_some() {
+            Duration::ZERO
+        } else {
+            LOCK_LIMIT
+        }
+    }
 }
 
 impl Judge for Turn<'_> {
     fn may_send(&mut self) -> bool {
         self.enter();
-        self.windows.on() && !self.windows.any_in_front()
+        let patience = self.patience();
+        self.windows.on() && !self.windows.any_in_front(patience)
     }
 
     fn claim(&mut self, tag: &str) -> bool {
@@ -214,14 +246,11 @@ impl Judge for Turn<'_> {
         let Some(file) = self.windows.open(tag) else {
             return true;
         };
-        match file.try_lock() {
-            Ok(()) => {
-                self.windows.claims.insert(tag.to_owned(), file);
-                true
-            }
-            Err(TryLockError::WouldBlock) => false,
-            Err(TryLockError::Error(_)) => true,
+        let taken = take(&file, self.patience());
+        if taken == Some(true) {
+            self.windows.claims.insert(tag.to_owned(), file);
         }
+        taken != Some(false)
     }
 
     fn release(&mut self, tag: &str) {
@@ -253,7 +282,8 @@ impl Drop for Turn<'_> {
         }
         let written = serde_json::to_vec(&self.windows.ledger)
             .map_err(StatePersistError::from)
-            .and_then(|text| write_private_file(&dir.join("sent"), &text));
+            .and_then(|text| write_private_cache_file(&dir.join("sent"), &text));
+        self.windows.unwritten = written.is_err();
         if let Err(err) = written {
             tracing::warn!(kind = err.kind(), "could not note what was notified");
         }
@@ -265,27 +295,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lock_held_by_someone_else_never_silences_a_notice_nor_blocks()
+    fn the_window_in_front_is_seen_and_a_stuck_turn_silences_nobody()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("termoth-notify-{}", std::process::id()));
-        let mut windows = SharedWindows::new(Some(dir.clone()));
-        windows.choose(true);
+        let mut first = SharedWindows::new(Some(dir.clone()));
+        let mut second = SharedWindows::new(Some(dir.clone()));
+        first.choose(true);
         let turn_held = open_lock_file(&dir.join("turn"))?;
         turn_held.lock()?;
-        let front_held = open_lock_file(&dir.join("front"))?;
-        front_held.lock()?;
-        // Who may only read cannot open them, and so cannot lock them.
-        #[cfg(unix)]
-        for name in ["turn", "front"] {
-            assert!(File::open(dir.join(name)).is_err(), "{name}");
-        }
 
-        windows.set_front(true);
-        windows.set_front(false);
-        let mut turn = windows.turn();
+        first.set_front(true);
+        assert!(!second.turn().may_send());
+        // The second comes to the front before the first has let go, and takes over later.
+        second.set_front(true);
+        first.set_front(false);
+        second.hold_front();
+        assert!(!first.turn().may_send());
+        second.set_front(false);
+        let mut turn = first.turn();
         assert!(turn.may_send());
         assert!(turn.claim("termoth.wait.1.1"));
         drop(turn);
+
+        // Who may only read cannot open them. Seen in the mode, as root opens anything.
+        #[cfg(unix)]
+        for name in ["turn", "front"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(name))?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o200, "{name}");
+        }
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
