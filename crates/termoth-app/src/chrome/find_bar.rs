@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -79,6 +80,103 @@ pub struct FindState {
     pub status: FindStatus,
     /// The daemon searches the visible rows only.
     pub screen_only: bool,
+    /// Where the bar was last drawn.
+    pub position: FindPosition,
+}
+
+/// Which end of its pane the bar is at. It changes as the bar is drawn, so it is held in cells.
+#[derive(Debug, Clone, Default)]
+pub struct FindPosition {
+    spot: Cell<Spot>,
+    drawn: Cell<Option<FindPlace>>,
+    pointer_over: Rc<Cell<bool>>,
+}
+
+impl FindPosition {
+    /// Back to the top of a pane, with no pointer over the bar: one that goes away under the
+    /// pointer does not say that it left.
+    pub fn reset(&self) {
+        self.spot.set(Spot::Top);
+        self.drawn.set(None);
+        self.pointer_over.set(false);
+    }
+
+    /// Whether a selected match now at `chosen`, in a pane `height` high, moves the bar from
+    /// where it was drawn.
+    #[must_use]
+    pub fn moves_for(&self, chosen: Option<Bounds<Pixels>>, height: f32) -> bool {
+        self.drawn.get().is_some_and(|drawn| {
+            let place = FindPlace {
+                chosen,
+                height,
+                ..drawn
+            };
+            self.spot_for(&place) != self.spot.get()
+        })
+    }
+
+    fn spot_for(&self, place: &FindPlace) -> Spot {
+        let hold = place.hold || self.pointer_over.get();
+        next_spot(self.spot.get(), hold, place, &Fit::new(place))
+    }
+
+    /// The bar's rectangle in `place`, which is remembered.
+    fn draw(&self, place: &FindPlace) -> Fit {
+        let spot = self.spot_for(place);
+        self.spot.set(spot);
+        self.drawn.set(Some(*place));
+        let mut at = Fit::new(place);
+        at.y = spot.top(place.height, at.height);
+        at
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Spot {
+    #[default]
+    Top,
+    Bottom,
+    /// Just past the match, outside a pane too short for both.
+    Outside(f32),
+}
+
+impl Spot {
+    /// The bar's top, from the pane's.
+    fn top(self, pane_height: f32, height: f32) -> f32 {
+        match self {
+            Self::Top => EDGE,
+            Self::Bottom => pane_height - EDGE - height,
+            Self::Outside(y) => y,
+        }
+    }
+}
+
+/// The bar stays where it is unless it hides the selected match there, or `hold` keeps it still:
+/// what is typed is not answered yet, or the pointer is on it and the next click must land on it.
+fn next_spot(spot: Spot, hold: bool, place: &FindPlace, at: &Fit) -> Spot {
+    let Some(hit) = place.chosen.filter(|_| !hold) else {
+        return spot;
+    };
+    let (hit_left, hit_top) = (hit.origin.x.as_f32(), hit.origin.y.as_f32());
+    let hit_right = hit_left + hit.size.width.as_f32();
+    let hit_bottom = hit_top + hit.size.height.as_f32();
+    let hides = |y: f32| {
+        hit_left < at.x + at.width && hit_right > at.x && hit_top < y + at.height && hit_bottom > y
+    };
+    let stays = !matches!(spot, Spot::Outside(_)) && !hides(spot.top(place.height, at.height));
+    let low = Spot::Bottom.top(place.height, at.height);
+    if stays {
+        spot
+    } else if !hides(EDGE) {
+        Spot::Top
+    } else if low >= hit_bottom {
+        Spot::Bottom
+    } else if place.at_bottom {
+        // On the side that is in the window.
+        Spot::Outside(hit_top - at.height - GAP)
+    } else {
+        Spot::Outside(hit_bottom + GAP)
+    }
 }
 
 impl std::fmt::Debug for FindState {
@@ -96,6 +194,7 @@ impl FindState {
     pub fn open(&mut self) {
         if !self.open {
             self.open_generation = self.open_generation.wrapping_add(1);
+            self.position.reset();
         }
         self.open = true;
     }
@@ -233,6 +332,8 @@ pub struct FindPlace {
     pub chosen: Option<Bounds<Pixels>>,
     /// Draw over the neighbouring panes; not while a menu or modal is open, which stays on top.
     pub over_neighbours: bool,
+    /// What is typed is not answered yet, so the bar stays where it is.
+    pub hold: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,46 +356,32 @@ struct Fit {
     height: f32,
 }
 
-fn fit(place: &FindPlace) -> Fit {
-    let pane = place.width;
-    let (shape, right, width) = if pane >= line_width(FIELD_MIN_WIDTH, COUNTER_WIDTH) + 26.0 {
-        let max = line_width(FIELD_MAX_WIDTH, COUNTER_WIDTH);
-        (Shape::Full, 18.0, (pane - 26.0).min(max))
-    } else if pane >= line_width(FIELD_MIN_WIDTH, SHORT_COUNTER_WIDTH) + 8.0 {
-        let max = line_width(FIELD_MAX_WIDTH, SHORT_COUNTER_WIDTH);
-        (Shape::Short, 4.0, (pane - 8.0).min(max))
-    } else {
-        (Shape::Stacked, 4.0, (pane - 8.0).max(STACKED_MIN_WIDTH))
-    };
-    let mut height = FIELD_HEIGHT + 2.0 * (PADDING + BORDER);
-    if shape == Shape::Stacked {
-        height += GAP + BUTTON_WIDTH;
-    }
-    // A pane narrower than the bar: it goes over the neighbour, never out of the workspace.
-    let x = (pane - right - width).max(-place.left);
-    let mut y = EDGE;
-    if let Some(hit) = place.chosen {
-        let (hit_left, hit_top) = (hit.origin.x.as_f32(), hit.origin.y.as_f32());
-        let hit_right = hit_left + hit.size.width.as_f32();
-        let hit_bottom = hit_top + hit.size.height.as_f32();
-        if hit_left < x + width && hit_right > x && hit_top < y + height && hit_bottom > y {
-            let low = place.height - EDGE - height;
-            y = if low >= hit_bottom {
-                low
-            } else if place.at_bottom {
-                // A pane too short for both: outside it, on the side that is in the window.
-                hit_top - height - GAP
-            } else {
-                hit_bottom + GAP
-            };
+impl Fit {
+    /// The shape and the place across the pane, at its top.
+    fn new(place: &FindPlace) -> Self {
+        let pane = place.width;
+        let (shape, right, width) = if pane >= line_width(FIELD_MIN_WIDTH, COUNTER_WIDTH) + 26.0 {
+            let max = line_width(FIELD_MAX_WIDTH, COUNTER_WIDTH);
+            (Shape::Full, 18.0, (pane - 26.0).min(max))
+        } else if pane >= line_width(FIELD_MIN_WIDTH, SHORT_COUNTER_WIDTH) + 8.0 {
+            let max = line_width(FIELD_MAX_WIDTH, SHORT_COUNTER_WIDTH);
+            (Shape::Short, 4.0, (pane - 8.0).min(max))
+        } else {
+            (Shape::Stacked, 4.0, (pane - 8.0).max(STACKED_MIN_WIDTH))
+        };
+        let mut height = FIELD_HEIGHT + 2.0 * (PADDING + BORDER);
+        if shape == Shape::Stacked {
+            height += GAP + BUTTON_WIDTH;
         }
-    }
-    Fit {
-        shape,
-        x,
-        y,
-        width,
-        height,
+        // A pane narrower than the bar: it goes over the neighbour, never out of the workspace.
+        let x = (pane - right - width).max(-place.left);
+        Self {
+            shape,
+            x,
+            y: EDGE,
+            width,
+            height,
+        }
     }
 }
 
@@ -372,7 +459,8 @@ pub fn render_find_bar(
     place: &FindPlace,
 ) -> AnyElement {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
-    let at = fit(place);
+    let at = state.position.draw(place);
+    let pointer_over = Rc::clone(&state.position.pointer_over);
 
     let on_focus = Rc::clone(&actions.on_focus);
     let on_case = Rc::clone(&actions.on_toggle_case);
@@ -502,6 +590,11 @@ pub fn render_find_bar(
         .shadow(theme.overlay_shadows())
         // The pane under it, or a neighbour, takes no pointer through the bar.
         .occlude()
+        // Drawn again once the pointer leaves, to move if it was kept from moving.
+        .on_hover(move |over, window, _| {
+            pointer_over.set(*over);
+            window.refresh();
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_focus(window, cx);

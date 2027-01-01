@@ -9377,6 +9377,7 @@ impl Render for WorkspaceView {
                     at_bottom: span.at_bottom,
                     chosen,
                     over_neighbours: !self.has_overlay(),
+                    hold: self.find_search.awaits_answer(),
                 };
                 div()
                     .relative()
@@ -9442,6 +9443,7 @@ impl Render for WorkspaceView {
                 at_bottom: false,
                 chosen: None,
                 over_neighbours: false,
+                hold: false,
             };
             workspace_area = workspace_area.child(render_find_bar(
                 &theme,

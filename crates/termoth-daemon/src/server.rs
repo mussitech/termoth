@@ -45,6 +45,9 @@ const MAX_INFLIGHT_FORGETS_PER_CONN: usize = 4;
 /// Apart from the other `mthop` requests: a quota read is slow and must not hold them up.
 const MAX_INFLIGHT_QUOTA_PER_CONN: usize = 2;
 /// Apart too: asking whether questions can be closed must not use up the slots that close them.
+/// A new search of a pane ends the one before, so only searches of many panes, or replies the
+/// client does not read, hold several of these.
+const MAX_INFLIGHT_FINDS_PER_CONN: usize = 16;
 const MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN: usize = 2;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -653,6 +656,12 @@ enum DispatchOutcome {
     Disconnect,
 }
 
+/// What one connection holds of the panes.
+struct ConnectionPanes {
+    attached: HashSet<PaneId>,
+    find_slots: Arc<Semaphore>,
+}
+
 async fn handle_connection(
     stream: LocalSocketStream,
     state: Arc<DaemonState>,
@@ -672,7 +681,10 @@ async fn handle_connection(
     let conn_forget_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_FORGETS_PER_CONN));
     let conn_quota_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_QUOTA_PER_CONN));
     let conn_support_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN));
-    let mut attached_panes: HashSet<PaneId> = HashSet::new();
+    let mut panes = ConnectionPanes {
+        attached: HashSet::new(),
+        find_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_FINDS_PER_CONN)),
+    };
     let mut shutdown_requested_by_client = false;
 
     'conn: loop {
@@ -873,7 +885,7 @@ async fn handle_connection(
                             hook_detail,
                             &state,
                             &outbound,
-                            &mut attached_panes,
+                            &mut panes,
                         )
                         .await
                         {
@@ -932,6 +944,7 @@ async fn handle_connection(
     }
 
     // Detach all pane subscriptions owned by this client WITHOUT closing any running panes.
+    let attached_panes = panes.attached;
     if !attached_panes.is_empty() {
         let handles: Vec<PaneHandle> = {
             let reg = state.lock_panes();
@@ -1009,7 +1022,7 @@ async fn dispatch_client_message(
     hook_detail: Option<HookDetail>,
     state: &Arc<DaemonState>,
     outbound: &ClientOutbound,
-    attached_panes: &mut HashSet<PaneId>,
+    panes: &mut ConnectionPanes,
 ) -> DispatchOutcome {
     match msg {
         ClientMessage::Ping => DispatchOutcome::Reply(DaemonMessage::Pong {
@@ -1064,7 +1077,7 @@ async fn dispatch_client_message(
                 .await
             {
                 Ok(()) => {
-                    attached_panes.insert(pane_id);
+                    panes.attached.insert(pane_id);
                     // `PaneActor::handle_attach` already enqueued `PaneAttached` onto `outbound`
                     // strictly ahead of any subsequent `RenderDelta`.
                     DispatchOutcome::Handled
@@ -1080,7 +1093,7 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::DetachPane { pane_id } => {
-            attached_panes.remove(&pane_id);
+            panes.attached.remove(&pane_id);
             if let Some(handle) = state.get_pane(pane_id) {
                 let _ = handle.detach(client_id).await;
             }
@@ -1124,14 +1137,24 @@ async fn dispatch_client_message(
             }
             // Only who sees the pane searches it.
             let handle = state.get_pane(pane_id);
-            let Some(handle) = handle.filter(|_| attached_panes.contains(&pane_id)) else {
+            let Some(handle) = handle.filter(|_| panes.attached.contains(&pane_id)) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            let Ok(slot) = Arc::clone(&panes.find_slots).try_acquire_owned() else {
+                return optional_reply(
+                    req_id,
+                    DaemonMessage::Error {
+                        code: "too_many_pending_finds".to_owned(),
+                        message: "too many searches in flight".to_owned(),
+                    },
+                );
             };
             match handle.find(client_id, query, case_sensitive, step).await {
                 Ok(answer) => {
                     // The search takes its time, and this connection's other requests do not wait.
                     let outbound = outbound.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         let reply = match answer.await.unwrap_or(Ok(FindOutcome::Stopped)) {
                             Ok(outcome) => DaemonMessage::FindResult { pane_id, outcome },
                             Err(err) => error_reply("find_failed", &err),
@@ -1147,7 +1170,7 @@ async fn dispatch_client_message(
         }
         ClientMessage::MouseInput { pane_id, input } => {
             // Only who sees the pane has a pointer on it.
-            if !attached_panes.contains(&pane_id) {
+            if !panes.attached.contains(&pane_id) {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             }
             let Some(handle) = state.get_pane(pane_id) else {
@@ -1159,7 +1182,7 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::ClosePane { pane_id, force } => {
-            attached_panes.remove(&pane_id);
+            panes.attached.remove(&pane_id);
             let Some(handle) = state.begin_close_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };

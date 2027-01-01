@@ -24,6 +24,8 @@ use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonEvent, DaemonIdentity, DaemonServer,
     IpcEndpoint, IpcListener, MAX_COLS, StoreConfig, read_framed, write_framed,
 };
+#[cfg(unix)]
+use termoth_protocol::FindStep;
 use termoth_protocol::{
     ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
@@ -161,6 +163,80 @@ fn interactive_shell_request(size: TerminalSize) -> SpawnPaneRequest {
             size,
         }
     }
+}
+
+/// Takes frames until one marks a selected match, or with `marked` false until one marks none.
+#[cfg(unix)]
+async fn wait_for_mark(client: &mut DaemonClient, marked: bool) -> Result<(), Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout_at(deadline, client.recv_event())
+            .await
+            .map_err(|_| format!("timed out waiting for a frame with marked={marked}"))?
+            .ok_or("daemon disconnected")?;
+        if let DaemonEvent::RenderDelta {
+            pane_id,
+            seq,
+            delta,
+        } = event
+        {
+            client.frame_ack(pane_id, seq).await?;
+            if delta.find.is_some() == marked {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_selected_match_is_marked_only_in_the_window_that_searches()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("f")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    let mut first = DaemonClient::connect(&endpoint).await?;
+    let mut second = DaemonClient::connect(&endpoint).await?;
+    let request = SpawnPaneRequest {
+        cwd: None,
+        shell: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), "echo needle; exec sleep 600".to_owned()],
+        env: Vec::new(),
+        size,
+    };
+    let pane_id = first.spawn_pane(request, None).await?;
+    let mut screen = BTreeMap::new();
+    let attached = first.attach_pane(pane_id, size).await?;
+    apply_delta_to_screen(&mut screen, &attached.frame);
+    let timeout = Duration::from_secs(10);
+    wait_for_screen_marker(&mut first, pane_id, &mut screen, "needle", timeout).await?;
+    second.attach_pane(pane_id, size).await?;
+
+    let query = || "needle".to_owned();
+    let step = FindStep::Nearest;
+    first.find_in_pane(pane_id, query(), true, step).await?;
+    wait_for_mark(&mut first, true).await?;
+    // The same match as the other window had: the frame still has to come.
+    second.find_in_pane(pane_id, query(), true, step).await?;
+    wait_for_mark(&mut second, true).await?;
+    wait_for_mark(&mut first, false).await?;
+    // A window that attaches while another searches gets no mark.
+    let third = DaemonClient::connect(&endpoint).await?;
+    let snapshot = third.attach_pane(pane_id, size).await?;
+    assert!(snapshot.frame.find.is_none());
+
+    first.close_pane(pane_id, true).await?;
+    Ok(())
 }
 
 async fn connect_raw_local_socket(

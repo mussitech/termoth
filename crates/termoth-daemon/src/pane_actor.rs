@@ -773,6 +773,8 @@ struct SubscriberState {
     pending_rows: BTreeMap<i32, DirtyRow>,
     pending_kitty: Option<PendingKittyState>,
     last_acked_seq: u64,
+    /// The selected match this client was last told of: only who searches has one.
+    sent_find: Option<FindMatch>,
 }
 
 impl SubscriberState {
@@ -785,6 +787,7 @@ impl SubscriberState {
             pending_rows: BTreeMap::new(),
             pending_kitty: None,
             last_acked_seq: initial_seq,
+            sent_find: None,
         }
     }
 
@@ -1157,6 +1160,7 @@ impl PaneActor {
                 batch.deferred_cmd
             }
             PaneCmd::FrameAck { client_id, seq } => {
+                let mark = self.find_mark_of(client_id);
                 let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
                     if let Some(in_flight) = sub.in_flight_seq {
                         if seq == in_flight {
@@ -1164,7 +1168,10 @@ impl PaneActor {
                             sub.in_flight_seq = None;
                             self.sync_hold_deadline.is_none()
                                 && self.post_resize_hold_deadline.is_none()
-                                && (sub.dirty || self.has_vt_dirty || self.force_full_next_render)
+                                && (sub.dirty
+                                    || sub.sent_find != mark
+                                    || self.has_vt_dirty
+                                    || self.force_full_next_render)
                         } else {
                             // Ignore stale, duplicate, or out-of-order FrameAck.
                             false
@@ -1246,11 +1253,18 @@ impl PaneActor {
             extracted_existing = true;
         }
 
+        let searches = self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id);
+        let mut sent_find = None;
         let attach_res = (|| -> Result<(u64, FrameMeta, KeyModeState), DaemonError> {
             let mut full_frame = self.vt.render_full_delta()?;
             cap_kitty_delta(&mut full_frame.kitty);
             let mut next_meta = self.last_frame_meta.clone();
             next_meta.update_from(&full_frame);
+            full_frame.find = full_frame.find.filter(|_| searches);
+            sent_find = full_frame.find;
 
             let key_mode = self.vt.key_mode_state()?;
             let seq = self.frame_seq.saturating_add(1);
@@ -1299,8 +1313,9 @@ impl PaneActor {
         self.frame_seq = seq;
 
         let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
-        self.subscribers
-            .insert(client_id, SubscriberState::new(outbound, seq));
+        let mut state = SubscriberState::new(outbound, seq);
+        state.sent_find = sent_find;
+        self.subscribers.insert(client_id, state);
 
         if (resized_existing || had_post_resize_hold || extracted_existing)
             && self.sync_hold_deadline.is_none()
@@ -1458,10 +1473,25 @@ impl PaneActor {
         if query.is_empty() && self.find.as_ref().is_some_and(others) {
             return;
         }
+        // The match of another window's search is not the new one's before it is answered.
+        if self.find.as_ref().is_some_and(others) {
+            self.last_frame_meta.find = None;
+        }
         self.find = self.vt.find_start(query, case_sensitive).then(|| FindJob {
             client_id,
             waiting: Some((step, reply)),
         });
+        // A window that searched until now loses the mark without waiting for the answer.
+        self.flush_if_ready();
+    }
+
+    /// The selected match as `client_id` is to see it: only who searches has it marked.
+    fn find_mark_of(&self, client_id: ClientId) -> Option<FindMatch> {
+        let searches = self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id);
+        self.last_frame_meta.find.filter(|_| searches)
     }
 
     fn find_slice(&mut self) {
@@ -1481,6 +1511,7 @@ impl PaneActor {
         let Some((step, reply)) = job.waiting.take() else {
             return;
         };
+        let searcher = job.client_id;
         let before = self.vt.scroll_position().ok();
         match ready.and_then(|_| self.vt.find_select(step)) {
             Ok(outcome) => {
@@ -1489,7 +1520,11 @@ impl PaneActor {
                 if !self.vt.alt_screen_active().unwrap_or(true) {
                     self.viewport_may_have_moved(before);
                 }
-                // The selected match may be another one on the same view.
+                // The selected match may be another one on the same view, and an answered search
+                // always reaches its client, whatever it was told before.
+                if let Some(sub) = self.subscribers.get_mut(&searcher) {
+                    sub.dirty = true;
+                }
                 self.has_vt_dirty = true;
                 self.flush_if_ready();
             }
@@ -1596,11 +1631,11 @@ impl PaneActor {
             Ok(delta) => {
                 self.has_vt_dirty = false;
                 self.force_full_next_render = false;
-                // Output under a scrolled viewport changes no visible row, only the position, the
-                // end of a command only its code, and a search only its selected match.
+                // Output under a scrolled viewport changes no visible row, only the position, and
+                // the end of a command only its code. The selected match is compared for each
+                // client when it is sent.
                 let annotated = delta.scroll != self.last_frame_meta.scroll
-                    || delta.exit_codes != self.last_frame_meta.exit_codes
-                    || delta.find != self.last_frame_meta.find;
+                    || delta.exit_codes != self.last_frame_meta.exit_codes;
                 self.last_frame_meta.update_from(&delta);
                 if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed || annotated {
                     for sub in self.subscribers.values_mut() {
@@ -1628,7 +1663,13 @@ impl PaneActor {
         let searcher = self.find.as_ref().map(|job| job.client_id);
         let mut closed_clients = Vec::new();
         for (&client_id, sub) in &mut self.subscribers {
-            if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
+            let mark = self
+                .last_frame_meta
+                .find
+                .filter(|_| searcher == Some(client_id));
+            if (!force_flush && sub.in_flight_seq.is_some())
+                || (!sub.dirty && sub.sent_find == mark)
+            {
                 continue;
             }
 
@@ -1658,14 +1699,12 @@ impl PaneActor {
                 kitty,
                 scroll: self.last_frame_meta.scroll,
                 exit_codes: self.last_frame_meta.exit_codes.clone(),
-                find: self
-                    .last_frame_meta
-                    .find
-                    .filter(|_| searcher == Some(client_id)),
+                find: mark,
             };
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
                 tracing::warn!(pane_id = %self.pane_id, client_id, "failed to encode RenderFrameDelta; clearing pending delta");
+                sub.sent_find = mark;
                 sub.clear_pending();
                 if matches!(
                     sub.outbound.try_send_message(
@@ -1706,6 +1745,7 @@ impl PaneActor {
             {
                 Ok(OutboundStatus::Sent) => {
                     sub.in_flight_seq = Some(seq);
+                    sub.sent_find = mark;
                     sub.clear_pending();
                 }
                 Ok(OutboundStatus::Full) => {
@@ -1728,6 +1768,7 @@ impl PaneActor {
                         error = %err,
                         "failed to frame RenderDelta for client; clearing pending delta"
                     );
+                    sub.sent_find = mark;
                     sub.clear_pending();
                     if matches!(
                         sub.outbound.try_send_message(
