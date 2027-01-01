@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use termoth_vt::{
     CellRun, CursorSnapshot, CursorStyle, DirtyRow, KeyEncoder, KeyEventInput, KeyModeState,
-    KittyDelta, KittyImageData, KittyImageFormat, KittyPlacement, RenderColors, RenderDirtyKind,
-    RenderFrameDelta, SemanticKind, SemanticPromptKind, VtError,
+    KittyDelta, KittyImageData, KittyImageFormat, KittyPlacement, PromptExitCode, RenderColors,
+    RenderDirtyKind, RenderFrameDelta, ScrollPosition, SemanticKind, SemanticPromptKind, VtError,
 };
 use thiserror::Error;
 
@@ -99,7 +99,7 @@ impl ViewportRow {
             .any(|run| run.text.bytes().any(|b| b != b' '))
     }
 
-    fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         self.runs.iter().fold(0usize, |acc, run| {
             acc.saturating_add(run_retained_bytes(run))
         })
@@ -246,6 +246,9 @@ pub struct TerminalViewport {
     alt_screen: bool,
     synchronized_output: bool,
     command_blocks: Vec<CommandBlockMarker>,
+    /// As the last frame gave them: the daemon knows which command each code belongs to.
+    exit_codes: Vec<PromptExitCode>,
+    scroll: Option<ScrollPosition>,
     kitty_cache: BTreeMap<u32, CachedKittyImage>,
     kitty_lru: BTreeSet<(u64, u32)>,
     kitty_cached_bytes: usize,
@@ -286,6 +289,8 @@ impl TerminalViewport {
             alt_screen: false,
             synchronized_output: false,
             command_blocks: Vec::new(),
+            exit_codes: Vec::new(),
+            scroll: None,
             kitty_cache: BTreeMap::new(),
             kitty_lru: BTreeSet::new(),
             kitty_cached_bytes: 0,
@@ -363,6 +368,19 @@ impl TerminalViewport {
     #[must_use]
     pub fn command_blocks(&self) -> &[CommandBlockMarker] {
         &self.command_blocks
+    }
+
+    /// Where the viewport sits in the history; `None` from a daemon too old to scroll.
+    #[must_use]
+    pub const fn scroll(&self) -> Option<ScrollPosition> {
+        self.scroll
+    }
+
+    /// Whether the view is above the newest row.
+    #[must_use]
+    pub fn scrolled_back(&self) -> bool {
+        self.scroll
+            .is_some_and(|scroll| scroll.offset_from_bottom > 0)
     }
 
     /// Visible Kitty graphics placements sorted by `(layer, z_index)`.
@@ -451,13 +469,6 @@ impl TerminalViewport {
         Ok(self.key_encoder.encode(input)?)
     }
 
-    /// Attaches an OSC 133;D exit code to the latest visible command block, if any.
-    pub fn set_latest_command_exit_code(&mut self, exit_code: Option<i32>) {
-        if let Some(last) = self.command_blocks.last_mut() {
-            last.exit_code = exit_code;
-        }
-    }
-
     /// Immediately drops all cached Kitty RGBA images and visible placements, bringing
     /// cached VRAM byte usage to `0` for zero-GPU hidden tabs and background panes, and
     /// marks the viewport as needing a full Kitty graphics resync when shown again.
@@ -495,22 +506,11 @@ impl TerminalViewport {
         let prev_alt_screen = self.alt_screen;
         let cleared_grid = delta.dirty == RenderDirtyKind::Full || resized;
 
-        let prev_exit_codes: BTreeMap<u16, ([u64; 2], i32)> =
-            if !resized && !delta.active_screen_alt && !self.command_blocks.is_empty() {
-                self.command_blocks
-                    .iter()
-                    .filter_map(|block| {
-                        let code = block.exit_code?;
-                        let row_id = self
-                            .grid_rows
-                            .get(usize::from(block.start_row))
-                            .map_or([0, 0], |r| r.row_id);
-                        Some((block.start_row, (row_id, code)))
-                    })
-                    .collect()
-            } else {
-                BTreeMap::new()
-            };
+        self.scroll = delta.scroll;
+        let codes_changed = self.exit_codes != delta.exit_codes;
+        if codes_changed {
+            self.exit_codes.clone_from(&delta.exit_codes);
+        }
 
         if resized {
             self.cols = delta.cols;
@@ -567,8 +567,12 @@ impl TerminalViewport {
 
         if self.alt_screen {
             self.command_blocks.clear();
-        } else if resized || delta.dirty != RenderDirtyKind::Clean || prev_alt_screen {
-            self.rebuild_command_blocks(&prev_exit_codes);
+        } else if resized
+            || delta.dirty != RenderDirtyKind::Clean
+            || prev_alt_screen
+            || codes_changed
+        {
+            self.rebuild_command_blocks();
         }
 
         self.apply_kitty_delta(&delta.kitty);
@@ -739,7 +743,7 @@ impl TerminalViewport {
         );
     }
 
-    fn rebuild_command_blocks(&mut self, prev_exit_codes: &BTreeMap<u16, ([u64; 2], i32)>) {
+    fn rebuild_command_blocks(&mut self) {
         self.command_blocks.clear();
         if self.alt_screen {
             return;
@@ -766,14 +770,10 @@ impl TerminalViewport {
                 if let Some(finished) = active.take() {
                     self.command_blocks.push(finished);
                 }
-                let exit_code = prev_exit_codes
-                    .get(&row_u16)
-                    .and_then(|(old_row_id, code)| {
-                        let same_row = *old_row_id == row.row_id
-                            || *old_row_id == [0, 0]
-                            || row.row_id == [0, 0];
-                        same_row.then_some(*code)
-                    });
+                let exit_code = self
+                    .exit_codes
+                    .iter()
+                    .find_map(|known| (known.row == row_u16).then_some(known.code));
                 active = Some(CommandBlockMarker {
                     start_row: row_u16,
                     end_row: row_u16,

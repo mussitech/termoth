@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use termoth_protocol::{
     DaemonMessage, HookEventNotice, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    RenderDeltaPayload, SpawnPaneRequest, TerminalSize,
+    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -16,12 +16,14 @@ use termoth_store::{
 };
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
-    KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, RenderColors, RenderDirtyKind,
-    RenderFrameDelta, SemanticEventKind, VtEffect, VtEngine, VtError,
+    KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, PromptExitCode, RenderColors,
+    RenderDirtyKind, RenderFrameDelta, ScrollPosition, SemanticEventKind, VtEffect, VtEngine,
+    VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::pane_scroll::PendingScrolls;
 use crate::pane_start::PaneStarts;
 use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
 use crate::transport::{ClientOutbound, OutboundStatus};
@@ -169,6 +171,7 @@ pub(crate) struct PaneHandle {
     cmd_tx: mpsc::Sender<PaneCmd>,
     input_tx: mpsc::Sender<InputPacket>,
     input_budget: Arc<Semaphore>,
+    scrolls: Arc<PendingScrolls>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -295,6 +298,7 @@ impl PaneHandle {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PaneCmd>(CMD_QUEUE_CAPACITY);
         let (done_tx, done_rx) = watch::channel(false);
+        let scrolls = Arc::new(PendingScrolls::default());
         let actor = PaneActor {
             pane_id: params.pane_id,
             vt,
@@ -330,6 +334,8 @@ impl PaneHandle {
             pty_grace_period_ms: params.pty_grace_period_ms,
             last_activity: Instant::now(),
             compressed_since_activity: false,
+            scrolls: Arc::clone(&scrolls),
+            bottom_after_alt: false,
         };
 
         tokio::spawn(actor.run());
@@ -340,6 +346,7 @@ impl PaneHandle {
             cmd_tx,
             input_tx,
             input_budget,
+            scrolls,
             done_rx,
         })
     }
@@ -420,7 +427,10 @@ impl PaneHandle {
             .map_err(|_| DaemonError::InputBackpressure(self.pane_id))?;
 
         match self.input_tx.try_send((bytes, budget_permit)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.scrolls.return_to_bottom();
+                Ok(())
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 Err(DaemonError::InputBackpressure(self.pane_id))
             }
@@ -447,6 +457,15 @@ impl PaneHandle {
 
     pub(crate) fn frame_ack(&self, client_id: ClientId, seq: u64) {
         let _ = self.cmd_tx.try_send(PaneCmd::FrameAck { client_id, seq });
+    }
+
+    /// Never waits: a scroll joins those `client_id` still has on the way.
+    pub(crate) fn scroll(&self, client_id: ClientId, to: ScrollTo) -> Result<(), DaemonError> {
+        if self.cmd_tx.is_closed() {
+            return Err(DaemonError::PaneNotFound(self.pane_id));
+        }
+        self.scrolls.push(client_id, to);
+        Ok(())
     }
 
     pub(crate) async fn set_title(&self, title: String) -> Result<(), DaemonError> {
@@ -518,6 +537,8 @@ struct FrameMeta {
     active_screen_alt: bool,
     cursor: CursorSnapshot,
     colors: RenderColors,
+    scroll: Option<ScrollPosition>,
+    exit_codes: Vec<PromptExitCode>,
 }
 
 impl FrameMeta {
@@ -529,6 +550,8 @@ impl FrameMeta {
             active_screen_alt: false,
             cursor: CursorSnapshot::default(),
             colors: RenderColors::default(),
+            scroll: None,
+            exit_codes: Vec::new(),
         }
     }
 
@@ -539,6 +562,8 @@ impl FrameMeta {
         self.active_screen_alt = delta.active_screen_alt;
         self.cursor = delta.cursor;
         self.colors = delta.colors;
+        self.scroll = delta.scroll;
+        self.exit_codes.clone_from(&delta.exit_codes);
     }
 }
 
@@ -718,6 +743,10 @@ struct PaneActor {
     pty_grace_period_ms: u64,
     last_activity: Instant,
     compressed_since_activity: bool,
+    /// Shared with the [`PaneHandle`].
+    scrolls: Arc<PendingScrolls>,
+    /// The primary screen must return to the bottom once the alternate one closes.
+    bottom_after_alt: bool,
 }
 
 /// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
@@ -735,6 +764,9 @@ impl Drop for PaneActor {
 impl PaneActor {
     async fn run(mut self) {
         let mut pending_cmd: Option<PaneCmd> = None;
+        // After a scroll, output and timers go first, so that a flood of scrolls holds neither.
+        let mut scrolled_last = false;
+        let scrolls = Arc::clone(&self.scrolls);
         loop {
             if let Some(cmd) = pending_cmd.take() {
                 match cmd {
@@ -758,6 +790,8 @@ impl PaneActor {
                 None
             };
 
+            let scrolls_first = !std::mem::take(&mut scrolled_last);
+
             tokio::select! {
                 biased;
 
@@ -776,6 +810,11 @@ impl PaneActor {
                             break;
                         }
                     }
+                }
+
+                () = scrolls.changed(), if scrolls_first => {
+                    self.handle_scrolls();
+                    scrolled_last = true;
                 }
 
                 maybe_pty = recv_pty_event(&mut self.pty_out_rx) => {
@@ -814,6 +853,11 @@ impl PaneActor {
                     self.compress_scrollback();
                     self.compressed_since_activity = true;
                 }
+
+                () = scrolls.changed(), if !scrolls_first => {
+                    self.handle_scrolls();
+                    scrolled_last = true;
+                }
             }
         }
 
@@ -848,6 +892,7 @@ impl PaneActor {
         match self.vt.feed(&combined) {
             Ok(report) => {
                 self.has_vt_dirty = true;
+                self.settle_bottom_after_alt();
                 self.handle_vt_effects(&report.effects);
 
                 if let Ok(key_mode) = self.vt.key_mode_state()
@@ -1112,6 +1157,70 @@ impl PaneActor {
         Ok(())
     }
 
+    /// Moves the viewport and renders only if some client can take a frame now. Otherwise the
+    /// next `FrameAck` renders wherever the viewport is by then, so a fast wheel queues nothing.
+    fn handle_scrolls(&mut self) {
+        let work = self.scrolls.take();
+        if self.vt.alt_screen_active().unwrap_or(false) {
+            // This screen has no history, and the primary one's place is out of reach.
+            self.bottom_after_alt |= work.to_bottom;
+            self.scrolls.set_scrolled(!work.to_bottom);
+            return;
+        }
+        let before = self.vt.scroll_position();
+        if work.to_bottom {
+            self.scroll_vt(ScrollTo::Bottom);
+        }
+        for request in work.requests.into_values() {
+            if let Some(from) = request.from {
+                self.scroll_vt(from);
+            }
+            if request.rows() != 0 {
+                self.scroll_vt(ScrollTo::Rows(request.rows()));
+            }
+        }
+        let now = self.vt.scroll_position();
+        self.scrolls.set_scrolled(
+            now.as_ref()
+                .map_or(true, |position| position.offset_from_bottom > 0),
+        );
+        if before.is_ok_and(|before| now.is_ok_and(|now| now == before)) {
+            return;
+        }
+        self.has_vt_dirty = true;
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+        if self.sync_hold_deadline.is_none()
+            && self.post_resize_hold_deadline.is_none()
+            && self
+                .subscribers
+                .values()
+                .any(|sub| sub.in_flight_seq.is_none())
+        {
+            self.flush_render_deltas();
+        }
+    }
+
+    fn scroll_vt(&mut self, to: ScrollTo) {
+        let moved = match to {
+            ScrollTo::Rows(delta) => self.vt.scroll_viewport(delta),
+            ScrollTo::Top => self.vt.scroll_to_top(),
+            ScrollTo::Bottom => self.vt.scroll_to_bottom(),
+            ScrollTo::Row(row) => self.vt.scroll_to_row(row),
+        };
+        if let Err(err) = moved {
+            tracing::warn!(pane_id = %self.pane_id, error = %err, "VT scroll error");
+        }
+    }
+
+    /// Input typed on the alternate screen still returns the primary one to the bottom.
+    fn settle_bottom_after_alt(&mut self) {
+        if self.bottom_after_alt && !self.vt.alt_screen_active().unwrap_or(true) {
+            self.bottom_after_alt = false;
+            self.scroll_vt(ScrollTo::Bottom);
+        }
+    }
+
     fn handle_resize(&mut self, size: TerminalSize) -> Result<(), DaemonError> {
         match self.apply_resize(size)? {
             ResizeOutcome::Unchanged => {}
@@ -1188,8 +1297,12 @@ impl PaneActor {
             Ok(delta) => {
                 self.has_vt_dirty = false;
                 self.force_full_next_render = false;
+                // Output under a scrolled viewport changes no visible row, only the position, and
+                // the end of a command only its code.
+                let annotated = delta.scroll != self.last_frame_meta.scroll
+                    || delta.exit_codes != self.last_frame_meta.exit_codes;
                 self.last_frame_meta.update_from(&delta);
-                if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed {
+                if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed || annotated {
                     for sub in self.subscribers.values_mut() {
                         sub.merge_delta(&delta);
                     }
@@ -1242,6 +1355,8 @@ impl PaneActor {
                 colors: self.last_frame_meta.colors,
                 dirty_rows: dirty_rows_vec,
                 kitty,
+                scroll: self.last_frame_meta.scroll,
+                exit_codes: self.last_frame_meta.exit_codes.clone(),
             };
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {

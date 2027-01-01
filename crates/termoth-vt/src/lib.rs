@@ -13,6 +13,7 @@ mod error;
 mod key_encoder;
 mod kitty;
 mod pane;
+mod prompt_marks;
 mod types;
 
 pub use capabilities::query_capabilities;
@@ -27,7 +28,7 @@ pub use types::{
     CursorSnapshot, CursorStyle, DirtyRow, FeedReport, FormatKind, FormatOpts, GridPos, GridSizePx,
     ImageLayer, KeyModeState, KittyDelta, KittyImageData, KittyImageFormat, KittyPlacement,
     KittyPlacementKind, MemorySnapshot, OptimizeMode, ProgramStatusKind, ProgramStatusState,
-    ProgressState, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor, RowRange,
-    SemanticEventKind, SemanticKind, SemanticPromptKind, SemanticZone, SnapshotRow, UnderlineStyle,
-    VtCapabilities, VtEffect,
+    ProgressState, PromptExitCode, RenderColors, RenderDirtyKind, RenderFrameDelta, RgbColor,
+    RowRange, ScrollPosition, SemanticEventKind, SemanticKind, SemanticPromptKind, SemanticZone,
+    SnapshotRow, UnderlineStyle, VtCapabilities, VtEffect,
 };

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage,
@@ -12,8 +12,8 @@ use termoth_protocol::{
     MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, PackSummary, PaneId, PanePidInfo, PaneSummary,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
-    encode_frame,
+    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -107,6 +107,8 @@ pub struct DaemonClient {
     writer_tx: mpsc::Sender<Vec<u8>>,
     pending: PendingMap,
     next_req_id: AtomicU64,
+    /// Learned once: a connection is to one daemon.
+    daemon_minor: OnceLock<u16>,
     events: Option<DaemonEventStream>,
     lagged_events: Arc<AtomicU64>,
     reader_task: JoinHandle<()>,
@@ -251,6 +253,7 @@ impl DaemonClient {
             writer_tx,
             pending,
             next_req_id: AtomicU64::new(1),
+            daemon_minor: OnceLock::new(),
             events: Some(event_stream),
             lagged_events,
             reader_task,
@@ -348,7 +351,10 @@ impl DaemonClient {
             DaemonMessage::Pong {
                 proto_major,
                 proto_minor,
-            } => Ok((proto_major, proto_minor)),
+            } => {
+                self.daemon_minor.get_or_init(|| proto_minor);
+                Ok((proto_major, proto_minor))
+            }
             other => Err(unexpected_reply("Pong", &other)),
         }
     }
@@ -477,6 +483,25 @@ impl DaemonClient {
             DaemonMessage::Ack => Ok(()),
             other => Err(unexpected_reply("Ack", &other)),
         }
+    }
+
+    /// Moves the viewport of `pane_id` without waiting for a reply; the frames that follow carry
+    /// the position in [`RenderFrameDelta::scroll`]. `false` from a daemon too old to scroll.
+    pub async fn scroll_pane(&self, pane_id: PaneId, to: ScrollTo) -> Result<bool, DaemonError> {
+        let proto_minor = match self.daemon_minor.get() {
+            Some(minor) => *minor,
+            None => {
+                // Known already to a client that asked who the daemon is when it connected.
+                let (_, minor) = self.ping().await?;
+                minor
+            }
+        };
+        if proto_minor < SCROLL_MIN_MINOR {
+            return Ok(false);
+        }
+        self.send_fire_and_forget(ClientMessage::ScrollPane { pane_id, to })
+            .await?;
+        Ok(true)
     }
 
     /// Acknowledges presentation of frame `seq` for `pane_id`, releasing credit for the next

@@ -126,6 +126,16 @@ An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as 
 - **Leaving:** it goes when the pointer leaves the link or the window, on scroll, on output that moves the link, on typing or a shortcut, and when something covers it. Nothing shows while the pointer is outside the window. After typing, the modifier brings the card back under a resting pointer.
 - **Opening:** modifier click opens once, on release, only if the card of that link is on screen at the press and the release is on the same link. When output rewrote what is under the pointer, the card must have been on screen for `300ms`. A double click never opens it twice. A plain click, drag, double click and triple click select as before.
 
+### Scrolling the history
+
+The wheel, the trackpad (momentum included) and `Shift+PageUp` / `PageDown` / `Home` / `End` (on macOS also `⌘↑` `⌘↓` `⌘Home` `⌘End`) move the normal screen over its history; the alternate screen keeps its arrow keys, and plain keys always reach the program. Input returns to the bottom, also when it was typed in a full-screen program opened while scrolled back.
+
+- **Scroll bar:** `4px` (`6px` held), in the right padding, never over text. It shows while scrolling or under the pointer, drags and jumps on a press, and fades after `900ms`. There is none without history or with a daemon too old to scroll.
+- **Jump to bottom:** an opaque `grafite` control at the bottom right while scrolled back; it reads `New output · Jump to bottom` once output arrives below.
+- **Selection:** it stays on its text, and copies what was highlighted. It is dropped when that text can no longer be told apart. A drag past the top or bottom edge scrolls on.
+- **Command rails:** green (`asa`) for a command that ended with `0`, `erro` for any other exit code, neutral (`linha`) while it runs or when its result is not known, which is never drawn as a success. A code stays on its own command while scrolled back, after a resize and when the oldest history is discarded; the last `256` prompts keep theirs. With a daemon too old to say which command a code belongs to, every rail is neutral.
+- **Find:** searches the visible rows only. In a narrow terminal the query field shrinks, so that the count, the arrows and close always fit.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

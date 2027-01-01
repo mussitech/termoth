@@ -1,8 +1,8 @@
 use std::error::Error;
 use termoth_vt::{
     CompressionMode, FormatKind, FormatOpts, GhosttyPane, GridSizePx, KeyCode, KeyEncoder,
-    KeyEventInput, KeyMods, RenderDirtyKind, RgbColor, RowRange, SemanticEventKind, SemanticKind,
-    SemanticPromptKind, VtEffect, VtEngine, kitty_key_flags,
+    KeyEventInput, KeyMods, PaneConfig, RenderDirtyKind, RgbColor, RowRange, ScrollPosition,
+    SemanticEventKind, SemanticKind, SemanticPromptKind, VtEffect, VtEngine, kitty_key_flags,
 };
 
 fn default_grid() -> GridSizePx {
@@ -579,5 +579,80 @@ fn osc133_multiline_prompt_resize_blanks_instead_of_duplicating_and_mode_2027_de
         );
     }
 
+    Ok(())
+}
+
+fn top_row_text(pane: &mut GhosttyPane) -> Result<String, Box<dyn Error>> {
+    let delta = pane.render_full_delta()?;
+    let row = delta.dirty_rows.first().ok_or("frame without rows")?;
+    let text: String = row.runs.iter().map(|run| run.text.as_str()).collect();
+    Ok(text.trim_end().to_owned())
+}
+
+fn feed_lines(pane: &mut GhosttyPane, count: u32) -> Result<(), Box<dyn Error>> {
+    for line in 0..count {
+        pane.feed(format!("line {line}\r\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn vt_scrolled_viewport_stays_on_its_rows() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    feed_lines(&mut pane, 200)?;
+
+    pane.scroll_viewport(-50)?;
+    let frame = pane.render_delta()?;
+    assert_eq!(frame.scroll, Some(pane.scroll_position()?));
+    let reading = top_row_text(&mut pane)?;
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 50);
+    feed_lines(&mut pane, 10)?;
+    assert_eq!(top_row_text(&mut pane)?, reading);
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 60);
+
+    // Compressed history and the alternate screen keep the place.
+    pane.compress(CompressionMode::Full)?;
+    assert_eq!(top_row_text(&mut pane)?, reading);
+    pane.feed(b"\x1b[?1049h")?;
+    pane.scroll_viewport(-5)?;
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 0);
+    pane.feed(b"\x1b[?1049l")?;
+    assert_eq!(top_row_text(&mut pane)?, reading);
+
+    // Hostile values are clamped, and the bottom follows the output again.
+    pane.scroll_viewport(i32::MIN)?;
+    assert_eq!(top_row_text(&mut pane)?, "line 0");
+    pane.scroll_to_row(u32::MAX)?;
+    feed_lines(&mut pane, 3)?;
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 0);
+
+    pane.scroll_viewport(-20)?;
+    pane.feed(b"\x1b[3J")?;
+    assert_eq!(
+        pane.scroll_position()?,
+        ScrollPosition {
+            offset_from_bottom: 0,
+            total_rows: 24
+        }
+    );
+    feed_lines(&mut pane, 30)?;
+    assert_eq!(pane.scroll_position()?.offset_from_bottom, 0);
+    Ok(())
+}
+
+#[test]
+fn vt_discarded_history_moves_a_scrolled_viewport_to_the_oldest_row() -> Result<(), Box<dyn Error>>
+{
+    let config = PaneConfig {
+        scrollback_max_bytes: 1,
+        ..PaneConfig::default()
+    };
+    let mut pane = GhosttyPane::with_config(default_grid(), config)?;
+    feed_lines(&mut pane, 100)?;
+    pane.scroll_viewport(-40)?;
+    feed_lines(&mut pane, 50_000)?;
+    let position = pane.scroll_position()?;
+    assert!(position.total_rows < 50_000);
+    assert_eq!(position.offset_from_bottom, position.total_rows - 24);
     Ok(())
 }

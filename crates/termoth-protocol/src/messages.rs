@@ -63,6 +63,23 @@ pub const MTHOP_QUOTA_MIN_MINOR: u16 = 12;
 /// rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_DISMISS_MIN_MINOR: u16 = 13;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ScrollPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const SCROLL_MIN_MINOR: u16 = 14;
+
+/// Where to move a pane's viewport. The daemon clamps every value to the retained history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollTo {
+    /// By this many rows; negative is up, into the history.
+    Rows(i32),
+    /// To the oldest retained row.
+    Top,
+    /// To the newest row, following the output again.
+    Bottom,
+    /// So the first visible row is this one, counted from the oldest retained row.
+    Row(u32),
+}
+
 /// Whether the daemon can have `mthop` close questions.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopDismissSupport {
@@ -1096,6 +1113,13 @@ pub enum ClientMessage {
     DismissMthopQuestions {
         questions: Vec<MthopDismissRequest>,
     },
+    /// Moves the pane's one viewport, which every attached client sees. The position comes back
+    /// in the render frames. Input to the pane returns it to the bottom. Send only when the
+    /// daemon's `Pong` reports at least [`SCROLL_MIN_MINOR`].
+    ScrollPane {
+        pane_id: PaneId,
+        to: ScrollTo,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1115,6 +1139,11 @@ impl fmt::Debug for ClientMessage {
                 .debug_struct("ResizePane")
                 .field("pane_id", pane_id)
                 .field("size", size)
+                .finish(),
+            Self::ScrollPane { pane_id, to } => f
+                .debug_struct("ScrollPane")
+                .field("pane_id", pane_id)
+                .field("to", to)
                 .finish(),
             Self::ClosePane { pane_id, force } => f
                 .debug_struct("ClosePane")
@@ -1249,6 +1278,7 @@ impl ClientMessage {
             | Self::AttachPane { .. }
             | Self::DetachPane { .. }
             | Self::ResizePane { .. }
+            | Self::ScrollPane { .. }
             | Self::ClosePane { .. }
             | Self::InputBytes { .. }
             | Self::KeyEvent { .. }

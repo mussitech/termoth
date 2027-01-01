@@ -39,9 +39,9 @@ pub use messages::{
     MthopPeerSummary, MthopQuota, MthopQuotaEntry, MthopQuotaWindow, MthopResumable,
     MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PackStatus, PackSummary, PaneId,
     PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, RenderDeltaPayload, SHA256_HEX_LEN, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex,
-    encode_sha256_hex,
+    PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper};
 
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[35]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[36]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
@@ -954,6 +954,12 @@ mod tests {
         };
         assert_eq!(postcard::to_allocvec(&reply)?, [32, 3]);
         assert_eq!(MTHOP_DISMISS_MIN_MINOR, 13);
+        let request = ClientMessage::ScrollPane {
+            pane_id: PaneId(1),
+            to: ScrollTo::Rows(-3),
+        };
+        assert_eq!(postcard::to_allocvec(&request)?, [35, 1, 0, 5]);
+        assert_eq!(SCROLL_MIN_MINOR, 14);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };

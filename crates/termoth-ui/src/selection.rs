@@ -95,6 +95,27 @@ impl TerminalSelection {
         }
     }
 
+    /// Inclusive columns selected on `row` of a grid `cols` wide, if any of it is.
+    pub(crate) fn columns(&self, row: u16, cols: u16) -> Option<(u16, u16)> {
+        let (start, end) = self.normalized();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let max_col = cols.checked_sub(1)?;
+        let whole = self.mode == SelectionMode::Line;
+        let low = if !whole && row == start.row {
+            start.col.min(max_col)
+        } else {
+            0
+        };
+        let high = if !whole && row == end.row {
+            end.col.min(max_col)
+        } else {
+            max_col
+        };
+        Some((low, high))
+    }
+
     /// Builds a double-click word selection expanded around `point` within `viewport`.
     #[must_use]
     pub fn word_at(viewport: &TerminalViewport, point: GridPoint) -> Self {
@@ -168,14 +189,19 @@ impl TerminalSelection {
     /// [`MAX_SELECTION_EXTRACT_BYTES`] with trailing ASCII whitespace trimmed per line.
     #[must_use]
     pub fn extract_text(&self, viewport: &TerminalViewport) -> String {
-        let cols = viewport.cols();
-        let rows = viewport.rows();
-        if cols == 0 || rows == 0 {
+        let rows: Vec<&ViewportRow> = viewport.grid_rows().iter().collect();
+        self.extract_rows(&rows, viewport.cols())
+    }
+
+    /// [`Self::extract_text`] over rows held apart from a viewport.
+    pub(crate) fn extract_rows(&self, rows: &[&ViewportRow], cols: u16) -> String {
+        let Some(max_row) = u16::try_from(rows.len()).unwrap_or(u16::MAX).checked_sub(1) else {
+            return String::new();
+        };
+        if cols == 0 {
             return String::new();
         }
 
-        let max_row = rows.saturating_sub(1);
-        let max_col = cols.saturating_sub(1);
         let (start, end) = self.normalized();
         let start_row = start.row.min(max_row);
         let end_row = end.row.min(max_row);
@@ -183,20 +209,17 @@ impl TerminalSelection {
         let mut out = String::new();
 
         for row_idx in start_row..=end_row {
-            let Some(row) = viewport.row(row_idx) else {
+            let Some(&row) = rows.get(usize::from(row_idx)) else {
                 continue;
             };
 
-            let (col_lo, col_hi) = if self.mode == SelectionMode::Line {
-                (0, max_col)
-            } else if start_row == end_row {
-                (start.col.min(max_col), end.col.min(max_col))
-            } else if row_idx == start_row {
-                (start.col.min(max_col), max_col)
-            } else if row_idx == end_row {
-                (0, end.col.min(max_col))
-            } else {
-                (0, max_col)
+            let clamped = Self::new(
+                GridPoint::new(start_row, start.col),
+                GridPoint::new(end_row, end.col),
+                self.mode,
+            );
+            let Some((col_lo, col_hi)) = clamped.columns(row_idx, cols) else {
+                continue;
             };
 
             let mut line = String::new();
