@@ -320,8 +320,7 @@ impl RiskClassifier {
             command
         };
 
-        budget.saw_backslash_newline |=
-            command_slice.contains("\\\n") || command_slice.contains("\\\r\n");
+        budget.needs_shell_reading |= may_read_differently_in_shell(command_slice);
         let preprocessed = preprocess_command(command_slice, budget.reading);
         if preprocessed.trim().is_empty() {
             return;
@@ -672,10 +671,9 @@ enum LineReading {
     Shell,
 }
 
-/// Runs `evaluate` with the joined reading and, when any evaluated text holds a backslash before a
-/// line break, again with the shell reading. Findings from both are kept, so the more dangerous
-/// reading decides the level. Each reading has its own expansion budget, so one cannot starve the
-/// other.
+/// Runs `evaluate` with the joined reading and, when any evaluated text may read differently in a
+/// shell, again with the shell reading. Findings from both are kept, so the more dangerous reading
+/// decides the level. Each reading has its own expansion budget, so one cannot starve the other.
 fn assess_line_readings(
     mut evaluate: impl FnMut(&mut ExpansionBudget, &mut Vec<RiskFinding>, &mut RiskLevel),
 ) -> RiskAssessment {
@@ -683,7 +681,7 @@ fn assess_line_readings(
     let mut highest = RiskLevel::Normal;
     let mut budget = ExpansionBudget::new(LineReading::Joined);
     evaluate(&mut budget, &mut findings, &mut highest);
-    if budget.saw_backslash_newline {
+    if budget.needs_shell_reading {
         let mut budget = ExpansionBudget::new(LineReading::Shell);
         evaluate(&mut budget, &mut findings, &mut highest);
     }
@@ -721,7 +719,7 @@ struct ExpansionBudget {
     remaining_expansions: usize,
     remaining_bytes: usize,
     reading: LineReading,
-    saw_backslash_newline: bool,
+    needs_shell_reading: bool,
 }
 
 impl ExpansionBudget {
@@ -730,7 +728,7 @@ impl ExpansionBudget {
             remaining_expansions: MAX_TOTAL_EXPANSIONS,
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
             reading,
-            saw_backslash_newline: false,
+            needs_shell_reading: false,
         }
     }
 
@@ -889,6 +887,14 @@ fn join_line_continuations(input: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the shell reading can differ: a backslash before a line break, or a `#` that may start
+/// a comment in text with more than one line.
+fn may_read_differently_in_shell(text: &str) -> bool {
+    text.contains("\\\n")
+        || text.contains("\\\r\n")
+        || (text.contains('#') && text.contains(['\r', '\n']))
 }
 
 /// Lexical context tracked by [`join_shell_continuations`].

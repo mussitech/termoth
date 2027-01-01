@@ -281,6 +281,8 @@ mod tests {
             // An escaped backslash does not continue a line, and neither does a comment.
             "echo a \\\\\nrm -rf /",
             "# note \\\nrm -rf /",
+            // A quote inside a comment does not hide the next line.
+            "# don't\nrm -rf /",
             "echo \"$(true # note \\\nrm -rf /\n)\"",
             r"Remove-Item -Force -Recurse C:\tmp",
             r"Remove-Item -Recurse -Force C:\tmp",
@@ -381,6 +383,7 @@ mod tests {
             "echo \"safe \\\nrm -rf /\"",
             "echo 'safe \\\nrm -rf /'",
             "echo a#b \\\nrm -rf /",
+            "# don't stop\necho a#b \"# rm -rf /\"\ngit status",
             "git status\r\nls -la src/\r\ncargo check --workspace\r\n",
         ] {
             let verdict = classifier.classify_command(safe_cmd);
