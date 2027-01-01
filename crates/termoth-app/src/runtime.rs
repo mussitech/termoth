@@ -19,8 +19,8 @@ use termoth_protocol::{
     HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
-    MthopPeerSummary, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, PaneId,
-    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
+    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskSummary, ScrollTo,
     SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
@@ -498,6 +498,12 @@ pub enum DaemonUiEvent {
     },
     /// The resume is taking long; [`DaemonUiEvent::MthopResumeFinished`] still follows.
     MthopResumeSlow { connection_generation: u64 },
+    /// The answer to [`DaemonBridge::read_mthop_quota`]; `None` from a daemon too old to say,
+    /// and the error is sanitised.
+    MthopQuotaRead {
+        quota: Result<Option<MthopQuota>, String>,
+        connection_generation: u64,
+    },
     /// Authoritative redacted timeline snapshot returned by `termothd`.
     TimelineSnapshot {
         pane_id: Option<PaneId>,
@@ -682,6 +688,7 @@ impl fmt::Debug for DaemonUiEvent {
                 .debug_struct("MthopResumeSlow")
                 .field("connection_generation", connection_generation)
                 .finish(),
+            Self::MthopQuotaRead { .. } => f.debug_struct("MthopQuotaRead").finish_non_exhaustive(),
             Self::MthopResumeFinished { outcome, .. } => f
                 .debug_struct("MthopResumeFinished")
                 .field("outcome", &outcome.as_ref().map_err(String::len))
@@ -2095,6 +2102,12 @@ impl DaemonBridge {
             .is_some_and(|client| client.takes_mouse())
     }
 
+    /// Whether the connected daemon is known to read the quota and resume on an account.
+    pub fn takes_quota(&self) -> bool {
+        self.unaddressed_client()
+            .is_some_and(|(client, _)| client.takes_quota())
+    }
+
     /// Tells the daemon what the person did with the mouse over `pane_id`, without waiting.
     pub fn mouse_input(&self, pane_id: PaneId, input: MouseInput) {
         let Some(mut guard) = self.pane_connection() else {
@@ -2292,6 +2305,50 @@ impl DaemonBridge {
     /// [`DaemonUiEvent::MthopResumeFinished`]. `false` when no daemon takes pane requests.
     #[must_use]
     pub fn resume_mthop_session(&self, session: MthopResumeRequest, size: TerminalSize) -> bool {
+        self.start_mthop_resume(session, size, None)
+    }
+
+    /// [`Self::resume_mthop_session`] on an account the quota reported.
+    #[must_use]
+    pub fn resume_mthop_session_on(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: String,
+    ) -> bool {
+        self.start_mthop_resume(session, size, Some(account))
+    }
+
+    /// Reads what is left of each account and reports one [`DaemonUiEvent::MthopQuotaRead`].
+    /// `false` when no daemon is connected.
+    #[must_use]
+    pub fn read_mthop_quota(&self, refresh: bool) -> bool {
+        let Some((client, connection_generation)) = self.unaddressed_client() else {
+            return false;
+        };
+        let event_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let quota =
+                match tokio::time::timeout(FORGET_TIMEOUT, client.mthop_quota(refresh)).await {
+                    Ok(answer) => answer.map_err(|err| sanitize_ipc_error_message(&err)),
+                    Err(_) => Err("The daemon did not answer".to_owned()),
+                };
+            let _ = event_tx
+                .send(DaemonUiEvent::MthopQuotaRead {
+                    quota,
+                    connection_generation,
+                })
+                .await;
+        });
+        true
+    }
+
+    fn start_mthop_resume(
+        &self,
+        session: MthopResumeRequest,
+        size: TerminalSize,
+        account: Option<String>,
+    ) -> bool {
         let Some((client, connection_generation)) = self
             .pane_connection()
             .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
@@ -2300,7 +2357,12 @@ impl DaemonBridge {
         };
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let request = client.resume_mthop_session(session, size);
+            let request = async {
+                match account {
+                    Some(account) => client.resume_mthop_session_on(session, size, account).await,
+                    None => client.resume_mthop_session(session, size).await,
+                }
+            };
             tokio::pin!(request);
             let answer = match tokio::time::timeout(FORGET_TIMEOUT, &mut request).await {
                 Ok(answer) => answer,

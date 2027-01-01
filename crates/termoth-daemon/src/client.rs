@@ -522,6 +522,15 @@ impl DaemonClient {
         Ok(minor)
     }
 
+    /// Whether the daemon is known to take [`Self::mthop_quota`] and
+    /// [`Self::resume_mthop_session_on`].
+    #[must_use]
+    pub fn takes_quota(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
+    }
+
     /// What each pane's program says it is doing. `None` from a daemon too old to say.
     pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
         if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
