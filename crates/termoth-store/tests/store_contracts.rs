@@ -407,6 +407,10 @@ fn writes_keep_only_closed_values_and_leave_old_approvals_as_they_are() -> Resul
         "Read"
     );
     assert_eq!(ToolName::from_summary("unknown: text"), ToolName::OTHER);
+    assert_eq!(
+        ToolName::from_summary("[in: /a[1]] [not shown: hidden characters] Bash: ls").as_str(),
+        "Bash"
+    );
     assert_eq!(HookSource::parse("a:b").to_string(), "other:other");
     assert_eq!(HookSource::parse("free text").to_string(), "hook");
 

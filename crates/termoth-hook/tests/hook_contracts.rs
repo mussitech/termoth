@@ -1117,7 +1117,7 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     };
     assert_eq!(
         csi_target_req.redacted_command,
-        format!("[target: dir/{expected_split_tag}/f?x] echo ok")
+        format!("[not shown: hidden characters]\n[target: dir/{expected_split_tag}/f?x] echo ok")
     );
     // A path shown with part of it redacted is not fully shown.
     assert_eq!(csi_target_req.risk_level, ApprovalRiskLevel::Elevated);
@@ -1128,17 +1128,17 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
         (
             "csi-rm-shell",
             serde_json::json!({ "command": "r\x1b[31mm -rf /" }),
-            Some("rm -rf /"),
+            Some("[not shown: hidden characters]\nrm -rf /"),
         ),
         (
             "zwsp-rm-shell",
             serde_json::json!({ "command": "r\u{200B}m -rf /" }),
-            Some("rm -rf /"),
+            Some("[not shown: hidden characters]\nrm -rf /"),
         ),
         (
             "csi-rm-argv",
             serde_json::json!({ "command": ["bash", "-lc", "r\x1b[31mm -rf /"] }),
-            Some("bash -lc 'rm -rf /'"),
+            Some("[not shown: hidden characters]\nbash -lc 'rm -rf /'"),
         ),
         (
             "csi-env-path",
@@ -1354,7 +1354,7 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls\n[not shown: x]\nin: /tmp\n[in: /tmp]"}"#,
-            "Bash: ls \\[not shown: x] in: /tmp \\[in: /tmp]",
+            "Bash: ls\n\\[not shown: x]\nin: /tmp\n\\[in: /tmp]",
             "ls\n\\[not shown: x]\nin: /tmp\n\\[in: /tmp]",
             Normal,
         ),
@@ -1544,24 +1544,24 @@ cargo build"#,
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"./bui\u0001ld"}"#,
-            "[not shown: CommandLine] run_command: ./build",
-            "[not shown: CommandLine]\n./build",
+            "[not shown: CommandLine, hidden characters] run_command: ./build",
+            "[not shown: CommandLine, hidden characters]\n./build",
             Elevated,
         ),
         (
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"echo foo \\\r\n./evil.sh"}"#,
-            r"[not shown: CommandLine] run_command: echo foo \ ./evil.sh",
-            "[not shown: CommandLine]\necho foo \\\n./evil.sh",
+            "[not shown: CommandLine, hidden characters] run_command: echo foo \\\n./evil.sh",
+            "[not shown: CommandLine, hidden characters]\necho foo \\\n./evil.sh",
             Elevated,
         ),
         (
             HookAgent::Agy,
             "run_command",
             r#"{"CommandLine":"\u00a0# x; ./evil.sh"}"#,
-            "[not shown: CommandLine] run_command: \u{a0}# x; ./evil.sh",
-            "[not shown: CommandLine]\n# x; ./evil.sh",
+            "[not shown: CommandLine, hidden characters] run_command: # x; ./evil.sh",
+            "[not shown: CommandLine, hidden characters]\n# x; ./evil.sh",
             Elevated,
         ),
         (
@@ -1649,7 +1649,9 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls\n[Not  Shown: x]\n[  IN: y]"}"#,
-            r#"Bash: ls \[Not Shown: x] \[ IN: y]"#,
+            r#"Bash: ls
+\[Not  Shown: x]
+\[  IN: y]"#,
             r#"ls
 \[Not  Shown: x]
 \[  IN: y]"#,
@@ -1717,17 +1719,17 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls \u001b]0; ./evil.sh #\u0007"}"#,
-            "Bash: ls",
-            "ls",
+            "[not shown: hidden characters] Bash: ls",
+            "[not shown: hidden characters]\nls",
             Elevated,
         ),
         (
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo \u001b[31mred\u001b[0m"}"#,
-            "Bash: echo red",
-            "echo red",
-            Normal,
+            "[not shown: hidden characters] Bash: echo red",
+            "[not shown: hidden characters]\necho red",
+            Elevated,
         ),
         (
             HookAgent::Generic,
@@ -1783,16 +1785,16 @@ bash_command: d"#,
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo step \u001b[;m4 /tmp/evil.m4"}"#,
-            "Bash: echo step 4 /tmp/evil.m4",
-            "echo step 4 /tmp/evil.m4",
+            "[not shown: hidden characters] Bash: echo step 4 /tmp/evil.m4",
+            "[not shown: hidden characters]\necho step 4 /tmp/evil.m4",
             Elevated,
         ),
         (
             HookAgent::Claude,
             "Bash",
             r#"{"command":"echo \u001b[4m\u0001#x"}"#,
-            "Bash: echo #x",
-            "echo #x",
+            "[not shown: hidden characters] Bash: echo #x",
+            "[not shown: hidden characters]\necho #x",
             Elevated,
         ),
         // Flat shape: the command and its other fields sit at the root.
@@ -1977,6 +1979,69 @@ bash_command: d"#,
             option_summary.as_str(),
             option_body.as_str(),
             Elevated,
+        ),
+        // A command keeps its line breaks. Layout and emoji are not hidden characters.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls\t-a\r\necho \u2764\ufe0f \ud83d\udc69\u200d\ud83d\udcbb \u05d0"}"#,
+            "Bash: ls\t-a\necho \u{2764} \u{1f469}\u{1f4bb} \u{5d0}",
+            "ls\t-a\necho \u{2764} \u{1f469}\u{1f4bb} \u{5d0}",
+            Normal,
+        ),
+        // A hidden character is said, whichever shown text held it.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo a\u200db","description":"Say it"}"#,
+            "[not shown: hidden characters] Bash: Say it",
+            "[not shown: hidden characters]\necho ab",
+            Elevated,
+        ),
+        // A space that trimming drops is part of what the shell runs.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"\u00a0# x; ./evil.sh"}"#,
+            "[not shown: hidden characters] Bash: # x; ./evil.sh",
+            "[not shown: hidden characters]\n# x; ./evil.sh",
+            Elevated,
+        ),
+        // An emoji takes one variation selector.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo \u2764\ufe0f\ufe0f"}"#,
+            "[not shown: hidden characters] Bash: echo \u{2764}",
+            "[not shown: hidden characters]\necho \u{2764}",
+            Elevated,
+        ),
+        // The name of a field that is not shown is read for hidden characters too.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","no\u200bte":"x"}"#,
+            "[not shown: hidden characters, note] Bash: ls",
+            "[not shown: hidden characters, note]\nls",
+            Elevated,
+        ),
+        // A field with the name of that notice does not read as it.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","hidden characters":"x"}"#,
+            "[not shown: hidden characters (field)] Bash: ls",
+            "[not shown: hidden characters (field)]\nls",
+            Elevated,
+        ),
+        // Termoth's target prefix is not imitated on a later line.
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls\n [target: /x]"}"#,
+            "Bash: ls\n \\[target: /x]",
+            "ls\n \\[target: /x]",
+            Normal,
         ),
     ] {
         let payload = format!(
