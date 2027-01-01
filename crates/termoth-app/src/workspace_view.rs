@@ -90,6 +90,7 @@ use crate::chrome::sidebar::{
 use crate::chrome::split_view::{
     PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
 };
+use crate::chrome::steady_press::count_presses;
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
@@ -8447,6 +8448,7 @@ impl Render for WorkspaceView {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.enter_repeat_guard.disarm();
             }))
+            .child(count_presses())
             .child(titlebar)
             .child(middle_row)
             .child(footer);
