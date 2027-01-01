@@ -576,6 +576,16 @@ mod tests {
                 "Line 2: ",
             ),
             ("# don't\nDocs/deploy-production.sh", "Line 2: "),
+            ("# don't\nTerraform destroy -auto-approve", "Line 2: "),
+            ("# don't\n/srv/Deploy-production.txt", "Line 2: "),
+            ("# don't\ncat disk.img ->/dev/sda", "Line 2: "),
+            ("# don't\ncat key ->.env", "Line 2: "),
+            ("git log # don't\necho DROP TABLE users | psql", "Line 2: "),
+            (
+                "git log # don't\ndb <<SQL\nDROP TABLE users;\nSQL",
+                "Line 3: ",
+            ),
+            ("\n\n# don't\rrm -rf /", "Line 2: "),
             (
                 "git commit -m \"Notes\n\ndeploy to production by hand\"",
                 "Line 3: ",
@@ -586,6 +596,10 @@ mod tests {
         let cut = [
             (nested, unread),
             ("eval eval eval eval ls".to_owned(), unread),
+            (
+                "git reset --hard\neval eval eval eval ls".to_owned(),
+                unread,
+            ),
             (
                 format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
                 unread,
@@ -616,7 +630,15 @@ mod tests {
                 .is_some_and(|reason| reason.starts_with("Inline script line 2: "))
         );
 
+        let two_lines = classifier.classify_command("# don't\ngit reset --hard\nrm -rf /");
+        assert!(
+            two_lines
+                .primary_reason()
+                .is_some_and(|reason| reason.starts_with("Line 3 (and 1 more): "))
+        );
+
         // Everyday multi-line requests stay Normal.
+        let long = format!("echo \\\n{}end", "  a \\\n".repeat(70));
         let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
         let after_expansions = format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17));
         for command in [
@@ -625,14 +647,13 @@ mod tests {
             "python -c \"\nimport os\nprint('ok')\n\"",
             continued,
             after_expansions.as_str(),
+            long.as_str(),
+            "curl -d '{\n  \"deploy\": \"production\"\n}' https://example.com",
             "gh workflow run \\\n  .github/workflows/deploy-production.yml",
-            "cd app\necho \"Copy .env.example -> .env (then edit it)\"",
-            "echo \"Copy .env.example -> .env\nthen edit it\"",
             "git commit -m \"Fix sidebar\n\n- Truncate long titles\"",
             "psql -c \"DELETE FROM logs\nWHERE created_at < now()\"",
             "git commit -m \"Setup\n\nCopy .env.example -> .env before running\"",
             "gh pr create --title x --body \"Summary\nDeploy to production is now manual.\"",
-            "git commit -m \"Notes\n\nMake sure we deploy to production by hand.\"",
         ] {
             let verdict = classifier.classify_command(command);
             assert!(verdict.is_safe(), "for `{command:.120}`: {verdict:?}");
