@@ -89,6 +89,28 @@ pub struct MthopSessionRow {
     pub open: bool,
 }
 
+/// The longest session folder that is read.
+const MAX_FOLDER_BYTES: i64 = 8 * 1024;
+
+/// What resuming a listed session needs to know, with its real name and folder. Never shown or
+/// logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MthopResumeRow {
+    pub session: MthopSessionRow,
+    /// The folder the session ran in.
+    pub folder: String,
+    pub has_conversation: bool,
+}
+
+impl fmt::Debug for MthopResumeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MthopResumeRow")
+            .field("session", &self.session)
+            .field("has_conversation", &self.has_conversation)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for MthopSessionRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MthopSessionRow")
@@ -281,6 +303,38 @@ impl MthopBridge {
     pub fn listed_sessions(&self) -> Result<Vec<MthopSessionRow>, AdapterError> {
         let limit = i64::try_from(MAX_MTHOP_PEERS).unwrap_or(256);
         self.session_rows(select_listed_sessions!(session_row_columns!()), [limit])
+    }
+
+    /// The listed sessions with what resuming them needs.
+    pub fn resume_rows(&self) -> Result<Vec<MthopResumeRow>, AdapterError> {
+        validate_parent_and_sidecars(&self.db_path)?;
+        self.verify_opened_identity()?;
+        // One transaction, so every session is read as listed.
+        let tx = ReadTransactionGuard::begin_deferred(&self.conn)?;
+        verify_schema_version(&self.conn)?;
+        let sessions = self.listed_sessions()?;
+        // A folder that is no text, or too long to be a path, is left unread.
+        let mut stmt = self.conn.prepare(
+            "SELECT CASE WHEN typeof(cwd) = 'text' AND length(CAST(cwd AS BLOB)) <= ?2 \
+             THEN cwd END, conversation IS NOT NULL AND conversation <> '' \
+             FROM sessions WHERE name = ?1",
+        )?;
+        let mut rows = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let (folder, has_conversation) =
+                stmt.query_row((&session.name, MAX_FOLDER_BYTES), |row| {
+                    let folder = row.get_ref(0)?.as_str().unwrap_or_default().to_owned();
+                    Ok((folder, row.get::<_, bool>(1)?))
+                })?;
+            rows.push(MthopResumeRow {
+                session,
+                folder,
+                has_conversation,
+            });
+        }
+        drop(stmt);
+        tx.finish()?;
+        Ok(rows)
     }
 
     /// The session with exactly this name, listed or not.

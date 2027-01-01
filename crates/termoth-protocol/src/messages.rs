@@ -48,6 +48,71 @@ pub const MTHOP_PEER_LOCATIONS_MIN_MINOR: u16 = 9;
 /// [`ClientMessage::ForgetMthopSessions`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_FORGET_MIN_MINOR: u16 = 10;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ListMthopResumable`] and [`ClientMessage::ResumeMthopSession`]. Same rule as
+/// [`DAEMON_INFO_MIN_MINOR`].
+pub const MTHOP_RESUME_MIN_MINOR: u16 = 11;
+
+/// One closed session to resume, as the person saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopResumeRequest {
+    /// [`MthopPeerLocated::key`].
+    pub key: u64,
+    /// `last_used_at_ms` of the summary shown. A session used since, also a new one under the same
+    /// name, is not resumed.
+    pub last_used_at_ms: u64,
+}
+
+/// Why a session is not resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopResumeRefusal {
+    StillOpen,
+    /// Its name is not one that can be given to `mthop`.
+    InvalidName,
+    /// No listed session has this key.
+    Gone,
+    /// It was used since it was shown.
+    Changed,
+    /// `mthop` kept no conversation to go back to.
+    NoConversation,
+    /// `mthop` opens a conversation only in its own folder.
+    FolderMissing,
+    /// A pane is being opened for it (`None`), or one was and is still there.
+    AlreadyResuming(Option<PaneId>),
+}
+
+/// Whether one closed session can be resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MthopResumable {
+    /// [`MthopPeerLocated::key`].
+    pub key: u64,
+    /// `None` when it can, as far as the bus tells.
+    pub blocked: Option<MthopResumeRefusal>,
+}
+
+/// What happened to [`ClientMessage::ResumeMthopSession`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MthopResumeOutcome {
+    /// A new pane runs `mthop resume`. What `mthop` then does shows in the pane.
+    Started(PaneId),
+    Refused(MthopResumeRefusal),
+    /// A short reason with no text from the bus.
+    Failed(String),
+}
+
+impl fmt::Debug for MthopResumeOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Started(pane_id) => f.debug_tuple("Started").field(pane_id).finish(),
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Failed(reason) => f
+                .debug_struct("Failed")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
 /// One session to forget, as the person saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MthopForgetRequest {
@@ -798,6 +863,17 @@ pub enum ClientMessage {
     ForgetMthopSessions {
         sessions: Vec<MthopForgetRequest>,
     },
+    /// Which closed sessions can be resumed, answered with
+    /// [`DaemonMessage::MthopResumableSessions`]. Send only when the daemon's `Pong` reports at
+    /// least [`MTHOP_RESUME_MIN_MINOR`].
+    ListMthopResumable,
+    /// Opens a pane that runs `mthop resume` for a closed session, answered with
+    /// [`DaemonMessage::MthopSessionResumed`]. The daemon reads the name from the bus itself and
+    /// opens at most one pane per session. Same version rule.
+    ResumeMthopSession {
+        session: MthopResumeRequest,
+        size: TerminalSize,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -858,6 +934,11 @@ impl fmt::Debug for ClientMessage {
             Self::ListPacks => f.write_str("ListPacks"),
             Self::MthopBusState => f.write_str("MthopBusState"),
             Self::ListMthopPeerLocations => f.write_str("ListMthopPeerLocations"),
+            Self::ListMthopResumable => f.write_str("ListMthopResumable"),
+            Self::ResumeMthopSession { session, .. } => f
+                .debug_struct("ResumeMthopSession")
+                .field("session", session)
+                .finish(),
             Self::ForgetMthopSessions { sessions } => f
                 .debug_struct("ForgetMthopSessions")
                 .field("sessions_len", &sessions.len())
@@ -948,6 +1029,8 @@ impl ClientMessage {
             | Self::MthopBusState
             | Self::ListMthopPeerLocations
             | Self::ForgetMthopSessions { .. }
+            | Self::ListMthopResumable
+            | Self::ResumeMthopSession { .. }
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1065,6 +1148,14 @@ pub enum DaemonMessage {
     /// Reply to [`ClientMessage::ForgetMthopSessions`], one result per session in its order.
     MthopSessionsForgotten {
         results: Vec<MthopForgetResult>,
+    },
+    /// Reply to [`ClientMessage::ListMthopResumable`]: one entry per closed listed session.
+    MthopResumableSessions {
+        sessions: Vec<MthopResumable>,
+    },
+    /// Reply to [`ClientMessage::ResumeMthopSession`].
+    MthopSessionResumed {
+        outcome: MthopResumeOutcome,
     },
 }
 
@@ -1205,6 +1296,14 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopPeerLocations")
                 .field("peers_len", &peers.len())
                 .finish(),
+            Self::MthopResumableSessions { sessions } => f
+                .debug_struct("MthopResumableSessions")
+                .field("sessions_len", &sessions.len())
+                .finish(),
+            Self::MthopSessionResumed { outcome } => f
+                .debug_struct("MthopSessionResumed")
+                .field("outcome", outcome)
+                .finish(),
             Self::MthopSessionsForgotten { results } => f
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
@@ -1247,6 +1346,8 @@ impl DaemonMessage {
             | Self::MthopBusState { .. }
             | Self::MthopPeerLocations { .. }
             | Self::MthopSessionsForgotten { .. }
+            | Self::MthopResumableSessions { .. }
+            | Self::MthopSessionResumed { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }
