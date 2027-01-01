@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[40]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[41]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
