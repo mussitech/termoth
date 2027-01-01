@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 use termoth_protocol::PaneId;
 
 use self::client::Client;
-use super::package::{source_state, stage_cached_conpty};
+use super::package::{source_state_skipping, stage_cached_conpty};
 use super::{
-    create_private_dir, default_host_target, non_empty_env, unpredictable_suffix, windows_system32,
-    workspace_root,
+    copy_if_changed, create_private_dir, default_host_target, non_empty_env, unpredictable_suffix,
+    windows_system32, workspace_root,
 };
 
 const USAGE: &str = "usage: cargo xtask bench [--target-dir <dir>] [--json]";
 const PANE_CHILD_FLAG: &str = "--pane-child";
+const CONPTY_CHILD_FLAG: &str = "--conpty-child";
 
 const START_SAMPLES: usize = 20;
 const ECHO_SAMPLES: usize = 200;
@@ -51,6 +52,7 @@ const MEASUREMENT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 const TOOL_LIMIT: Duration = Duration::from_secs(30);
+const REMOVE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Longest socket path every supported Unix accepts.
 const MAX_SOCKET_PATH_BYTES: usize = 100;
@@ -62,6 +64,7 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<(), Box<dyn Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             PANE_CHILD_FLAG => return pane_child(),
+            CONPTY_CHILD_FLAG => return conpty_child(Path::new(args.next().ok_or(USAGE)?)),
             "--json" => json = true,
             "--target-dir" => target_dir = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             _ => return Err(USAGE.into()),
@@ -74,8 +77,23 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<(), Box<dyn Error>> {
             .or_else(|| non_empty_env("CARGO_TARGET_DIR").map(PathBuf::from))
             .unwrap_or_else(|| root.join("target")),
     )?;
-    let source = source_state(&root, &target_dir);
-    let binaries = build(&root, &target_dir)?;
+    let triple = default_host_target()?;
+    let read_source = || {
+        source_state_skipping(&root, |path| {
+            is_bench_output(path, &root, &target_dir, triple)
+        })
+    };
+    let source = read_source();
+    let binaries = build(&root, &target_dir, triple)?;
+    // The build takes long enough for the checkout to move under it.
+    let now = read_source();
+    if now != source {
+        return Err(match now.contains("unknown") {
+            true => "git failed while re-reading the source state; nothing was measured",
+            false => "the checkout changed during the build; nothing was measured, run bench again",
+        }
+        .into());
+    }
     let results = measure(&binaries)?;
 
     let report = Report { source, results };
@@ -83,6 +101,59 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("{}", report.to_json());
     } else {
         print!("{}", report.to_table());
+    }
+    Ok(())
+}
+
+/// Whether an untracked file is what building into `target_dir` leaves there.
+fn is_bench_output(path: &Path, root: &Path, target_dir: &Path, triple: &str) -> bool {
+    let (Ok(root), Ok(target)) = (fs::canonicalize(root), fs::canonicalize(target_dir)) else {
+        return false;
+    };
+    // The checkout itself as target directory gets no exception.
+    let Ok(inside) = path.strip_prefix(&target) else {
+        return false;
+    };
+    let Some(first) = inside.components().next().map(|part| part.as_os_str()) else {
+        return false;
+    };
+    // `cargo xtask` builds this program there too when `CARGO_TARGET_DIR` names the directory.
+    let holds_this_program = env::current_exe()
+        .and_then(fs::canonicalize)
+        .is_ok_and(|exe| exe.starts_with(target.join(first)));
+    target != root
+        && (holds_this_program
+            || [triple, "release", "CACHEDIR.TAG", ".rustc_info.json"]
+                .iter()
+                .any(|name| first == *name))
+}
+
+/// Stages ConPTY into `work/staged`. A process of its own, so that nothing the extractors print
+/// reaches the report or the terminal.
+fn conpty_child(work: &Path) -> Result<(), Box<dyn Error>> {
+    let staged = work.join("staged");
+    fs::create_dir(&staged)?;
+    stage_cached_conpty(default_host_target()?, work, &staged)
+}
+
+fn stage_conpty(profile_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let work = Sandbox::create()?;
+    let mut child = Command::new(env::current_exe()?);
+    child.args(["bench", CONPTY_CHILD_FLAG]).arg(&work.dir);
+    let (status, _) = run_bounded(child, &[], false, MEASUREMENT_LIMIT, "ConPTY staging")?;
+    if !status.success() {
+        return Err(
+            "ConPTY could not be prepared from the verified cache; check that \
+                    TERMOTH_CONPTY_NUPKG_URL and TERMOTH_CONPTY_NUPKG_SHA256 are unset and that \
+                    `cargo xtask stage-conpty` has run"
+                .into(),
+        );
+    }
+    for name in ["conpty.dll", "OpenConsole.exe"] {
+        // The cause is dropped because it names local paths.
+        copy_if_changed(&work.dir.join("staged").join(name), &profile_dir.join(name)).map_err(
+            |_| format!("could not copy {name} into the release folder; it may be in use"),
+        )?;
     }
     Ok(())
 }
@@ -121,10 +192,9 @@ struct Binaries {
     pane: PathBuf,
 }
 
-fn build(root: &Path, target_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
+fn build(root: &Path, target_dir: &Path, triple: &str) -> Result<Binaries, Box<dyn Error>> {
     eprintln!("bench: building release binaries...");
-    // Explicit, so a configured build target cannot leave older binaries to be measured.
-    let triple = default_host_target()?;
+    // The target is explicit, so a configured one cannot leave older binaries to be measured.
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(root)
@@ -150,17 +220,14 @@ fn build(root: &Path, target_dir: &Path) -> Result<Binaries, Box<dyn Error>> {
         // Build scripts put runtime libraries beside the build directory's binaries.
         .env("CARGO_BUILD_BUILD_DIR", target_dir);
     // Compiler output is dropped because it names local paths.
-    let (status, _) = run_bounded(cargo, &[], BUILD_LIMIT, "cargo build")?;
+    let (status, _) = run_bounded(cargo, &[], false, BUILD_LIMIT, "cargo build")?;
     if !status.success() {
         return Err("release build failed; run `cargo build --release` to see why".into());
     }
 
     let profile_dir = target_dir.join(triple).join("release");
     if cfg!(windows) {
-        let work = Sandbox::create()?;
-        // The cause is dropped because it names local paths.
-        stage_cached_conpty(triple, &work.dir, &profile_dir)
-            .map_err(|_| "could not stage ConPTY; run `cargo xtask stage-conpty` once")?;
+        stage_conpty(&profile_dir)?;
     }
     let binary = |name: &str| profile_dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
     Ok(Binaries {
@@ -217,13 +284,24 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.dir)
+        // Windows refuses to remove files while a process using them is still exiting.
+        let retry = if cfg!(windows) {
+            REMOVE_LIMIT
+        } else {
+            Duration::ZERO
+        };
+        let deadline = Instant::now() + retry;
+        while let Err(err) = fs::remove_dir_all(&self.dir)
             && err.kind() != io::ErrorKind::NotFound
         {
-            eprintln!(
-                "bench: a temporary `tb-*` directory was left behind ({:?})",
-                err.kind()
-            );
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "bench: a temporary `tb-*` directory was left behind ({:?})",
+                    err.kind()
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -306,16 +384,20 @@ impl Daemon {
         let child = Arc::new(Mutex::new(child));
         let (watchdog, stopped) = mpsc::channel::<()>();
         let watched = Arc::clone(&child);
-        thread::spawn(move || {
-            while stopped.recv_timeout(MEASUREMENT_LIMIT).is_ok() {}
-            // Killing the daemon ends any read still waiting on it. Does nothing once it exited.
-            let _ = lock(&watched).kill();
-        });
+        // Owned before the watchdog starts, so a failure to start it still stops the daemon.
         let daemon = Self {
             child,
             watchdog,
             sandbox,
         };
+        thread::Builder::new()
+            .spawn(move || {
+                while stopped.recv_timeout(MEASUREMENT_LIMIT).is_ok() {}
+                // Killing the daemon ends any read still waiting on it. Does nothing once it
+                // exited.
+                let _ = lock(&watched).kill();
+            })
+            .map_err(|err| format!("could not start a thread ({:?})", err.kind()))?;
 
         let mut client = loop {
             match Client::connect(&daemon.sandbox.endpoint) {
@@ -380,26 +462,39 @@ impl Drop for Daemon {
     }
 }
 
-/// Runs a process to completion, killing it after `limit`, and returns its standard output.
+/// Runs a process to completion, killing it after `limit`. Returns its standard output if
+/// `capture` is set; otherwise the output is discarded without a pipe.
 fn run_bounded(
     mut command: Command,
     input: &[u8],
+    capture: bool,
     limit: Duration,
     label: &str,
 ) -> Result<(ExitStatus, Vec<u8>), Box<dyn Error>> {
     let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("could not start {label} ({:?})", err.kind()))?;
-    let (done, output) = mpsc::channel();
+    let mut output = None;
     if let Some(mut stdout) = child.stdout.take() {
-        thread::spawn(move || {
+        let (done, received) = mpsc::channel();
+        let reader = thread::Builder::new().spawn(move || {
             let mut bytes = Vec::new();
             let read = stdout.read_to_end(&mut bytes);
             let _ = done.send(read.map(|_| bytes));
         });
+        if let Err(err) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("could not start a thread ({:?})", err.kind()).into());
+        }
+        output = Some(received);
     }
     let written = child
         .stdin
@@ -417,14 +512,28 @@ fn run_bounded(
     written.map_err(|err| format!("could not write to {label} ({:?})", err.kind()))?;
     let status = status.ok_or_else(|| format!("{label} timed out"))?;
     // Bounded on its own: a process left behind by this one can hold the pipe open.
-    let bytes = output
-        .recv_timeout(STOP_LIMIT)
-        .map_err(|_| format!("{label} left its output open"))??;
+    let bytes = match output {
+        Some(output) => output
+            .recv_timeout(STOP_LIMIT)
+            .map_err(|_| format!("{label} left its output open"))??,
+        None => Vec::new(),
+    };
     Ok((status, bytes))
 }
 
 /// Resident memory of a process in MiB.
 fn resident_mib(pid: u32) -> Result<f64, Box<dyn Error>> {
+    if cfg!(target_os = "linux") {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))
+            .map_err(|err| format!("the memory query failed ({:?})", err.kind()))?;
+        let kib: f64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:")?.trim().strip_suffix("kB"))
+            .ok_or("the memory query failed")?
+            .trim()
+            .parse()?;
+        return Ok(kib / 1024.0);
+    }
     let (command, unit_bytes) = if cfg!(windows) {
         let mut command =
             Command::new(windows_system32().join(r"WindowsPowerShell\v1.0\powershell.exe"));
@@ -436,7 +545,7 @@ fn resident_mib(pid: u32) -> Result<f64, Box<dyn Error>> {
         command.args(["-o", "rss=", "-p"]).arg(pid.to_string());
         (command, 1024.0)
     };
-    let (status, output) = run_bounded(command, &[], TOOL_LIMIT, "the memory query")?;
+    let (status, output) = run_bounded(command, &[], true, TOOL_LIMIT, "the memory query")?;
     if !status.success() {
         return Err("the memory query failed".into());
     }
@@ -616,6 +725,7 @@ fn measure_hook(
         let (status, _) = run_bounded(
             hook,
             br#"{"hook_event_name":"Notification","message":"bench"}"#,
+            true,
             TOOL_LIMIT,
             "termoth-hook",
         )?;
@@ -635,7 +745,7 @@ fn measure_hook(
     query
         .args(["hooks", "--json", "--limit", "1000", "--socket"])
         .arg(&daemon.sandbox.endpoint);
-    let (status, output) = run_bounded(query, &[], TOOL_LIMIT, "termoth hooks")?;
+    let (status, output) = run_bounded(query, &[], true, TOOL_LIMIT, "termoth hooks")?;
     let recorded = String::from_utf8_lossy(&output)
         .matches("\"hook_event_id\"")
         .count();
@@ -656,6 +766,30 @@ const NOT_COVERED: [&str; 4] = [
     "GPU rendering",
 ];
 
+/// Build of this program, which decodes the daemon's frames inside the timed sections.
+const CLIENT_BUILD: &str = if cfg!(debug_assertions) {
+    "debug"
+} else {
+    "release"
+};
+
+/// What the commit and tree lines cannot tell about the measured code.
+fn source_note(source: &str) -> Option<&'static str> {
+    if source.contains("unknown") {
+        Some(
+            "git could not describe the source: the measured code is not identified, and changes \
+             during the build cannot be ruled out",
+        )
+    } else if source.contains("tree dirty") {
+        Some(
+            "uncommitted changes: the commit alone does not identify the measured code, and \
+             edits made during the build cannot be detected unless they moved the commit",
+        )
+    } else {
+        None
+    }
+}
+
 #[derive(Debug)]
 struct Report {
     source: String,
@@ -672,11 +806,15 @@ impl Report {
 
     fn to_table(&self) -> String {
         let mut out = format!(
-            "\nTermoth bench\nos {}\narch {}\nprofile release\n{}\n",
+            "\nTermoth bench\nos {}\narch {}\nprofile release\nmeasuring client {CLIENT_BUILD} build\n{}",
             env::consts::OS,
             env::consts::ARCH,
             self.source
         );
+        if let Some(note) = source_note(&self.source) {
+            out.push_str(&format!("note: {note}\n"));
+        }
+        out.push('\n');
         out.push_str(&format!(
             "{:<42} {:>7} {:>10} {:>10}  {}\n",
             "measurement", "samples", "median", "p95", "unit"
@@ -708,6 +846,8 @@ impl Report {
             .filter_map(|line| line.split_once(' '))
             .map(|(name, value)| format!("\"{name}\":\"{value}\","))
             .collect();
+        let note = source_note(&self.source)
+            .map_or_else(String::new, |note| format!("\"source_note\":\"{note}\","));
         let results: Vec<String> = self
             .results
             .iter()
@@ -726,7 +866,7 @@ impl Report {
             format!("\"output_mib_per_s\":{rate:.1},")
         });
         format!(
-            "{{\"os\":\"{}\",\"arch\":\"{}\",\"profile\":\"release\",{source}{rate}\"not_covered\":[\"{}\"],\"results\":[{}]}}",
+            "{{\"os\":\"{}\",\"arch\":\"{}\",\"profile\":\"release\",\"client_build\":\"{CLIENT_BUILD}\",{source}{note}{rate}\"not_covered\":[\"{}\"],\"results\":[{}]}}",
             env::consts::OS,
             env::consts::ARCH,
             NOT_COVERED.join("\",\""),
