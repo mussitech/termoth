@@ -2,6 +2,7 @@ use core::fmt;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -234,25 +235,67 @@ fn line_col_for_byte_offset(src: &str, byte_offset: usize) -> (usize, usize) {
 
 /// Loads and validates a single regular non-symlink `.toml` workflow pack file.
 pub fn load_workflow_pack_file(path: &Path) -> Result<WorkflowPack, AdapterError> {
+    if !has_pack_extension(path) {
+        return Err(AdapterError::InvalidPack {
+            reason: "file extension must be .toml".to_owned(),
+        });
+    }
     let raw = read_bounded_utf8_file(path, MAX_PACK_BYTES)?;
     parse_workflow_pack(&raw)
 }
 
+/// A workflow pack file that failed to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFileError {
+    /// File name inside the packs directory. Untrusted: sanitize before display.
+    pub file_name: String,
+    /// Why the file was rejected. Never quotes the pack content, but may name
+    /// another file: sanitize before display.
+    pub reason: String,
+}
+
+/// A valid pack and the file it was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedPack {
+    /// File name inside the packs directory. Untrusted: sanitize before display.
+    pub file_name: String,
+    pub pack: WorkflowPack,
+}
+
+/// Outcome of loading a packs directory, each list in filename order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackDirectory {
+    pub packs: Vec<LoadedPack>,
+    pub errors: Vec<PackFileError>,
+}
+
+fn has_pack_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+}
+
 /// Loads all `.toml` workflow packs from `dir` in deterministic filename order.
 ///
-/// Rejects a symlinked directory, skips non-`.toml` entries, and validates every
-/// pack file as a regular non-symlink file bounded by [`MAX_PACK_BYTES`].
-pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError> {
-    let _meta = validate_real_dir_not_symlink(dir)?;
+/// A missing directory holds no packs. Each file is validated on its own as a
+/// regular non-symlink file bounded by [`MAX_PACK_BYTES`], so one bad file is
+/// reported in [`PackDirectory::errors`] without hiding the others. Non-`.toml`
+/// entries are skipped. A pack id belongs to the first file that declares it;
+/// later files with the same id are errors. A symlinked directory, or one holding more than
+/// [`MAX_PACKS_PER_DIR`] packs, fails the whole load.
+pub fn load_packs_from_dir(dir: &Path) -> Result<PackDirectory, AdapterError> {
+    match validate_real_dir_not_symlink(dir) {
+        Ok(_) => {}
+        Err(AdapterError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return Ok(PackDirectory::default());
+        }
+        Err(err) => return Err(err),
+    }
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let is_toml = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
-        if is_toml {
+        if has_pack_extension(&path) {
             if paths.len() >= MAX_PACKS_PER_DIR {
                 return Err(AdapterError::InvalidPack {
                     reason: format!(
@@ -265,11 +308,26 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<WorkflowPack>, AdapterError
     }
     paths.sort();
 
-    let mut packs = Vec::with_capacity(paths.len());
+    let mut loaded = PackDirectory::default();
     for path in paths {
-        packs.push(load_workflow_pack_file(&path)?);
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let reason = match load_workflow_pack_file(&path) {
+            Ok(pack) => match loaded.packs.iter().find(|p| p.pack.pack.id == pack.pack.id) {
+                Some(first) => format!("duplicate pack id, already taken by {}", first.file_name),
+                None => {
+                    loaded.packs.push(LoadedPack { file_name, pack });
+                    continue;
+                }
+            },
+            Err(err) => err.to_string(),
+        };
+        loaded.errors.push(PackFileError { file_name, reason });
     }
-    Ok(packs)
+    Ok(loaded)
 }
 
 fn validate_pack(pack: &mut WorkflowPack) -> Result<(), AdapterError> {
