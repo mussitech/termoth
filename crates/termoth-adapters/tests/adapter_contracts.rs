@@ -1854,6 +1854,28 @@ command = "   "
 
 #[cfg(unix)]
 #[test]
+fn a_trailing_separator_does_not_pass_a_link_as_a_real_directory() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("link-slash")?;
+    let (real, link) = (tmp.path().join("real. "), tmp.path().join("link"));
+    fs::create_dir_all(&real)?;
+    std::os::unix::fs::symlink(&real, &link)?;
+    for suffix in ["/", "//", "/."] {
+        let spelled = |dir: &std::path::Path| {
+            let mut path = dir.as_os_str().to_owned();
+            path.push(suffix);
+            std::path::PathBuf::from(path)
+        };
+        assert!(matches!(
+            termoth_adapters::validate_real_directory(&spelled(&link)),
+            Err(AdapterError::UnsafePath { .. })
+        ));
+        termoth_adapters::validate_real_directory(&spelled(&real))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("pack-escape")?;
     let base = tmp.path();
