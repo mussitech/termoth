@@ -255,9 +255,9 @@ impl DecisionScans {
     /// The turn of each root.
     ///
     /// A scan starts in a workspace root, or where there is a pane with fewer than
-    /// [`MAX_LEFT_SCANS`] running scans charged to it, and is charged to those panes. Nothing
-    /// is added to a pane's count while it stays where it is, so a directory it was let into
-    /// goes on being scanned. Each scan is marked as running and charged under the one lock, so
+    /// [`MAX_LEFT_SCANS`] running scans charged to it, and is charged to those panes. While
+    /// a pane stays where it is, only a request that saw it elsewhere can add to its count, so
+    /// a directory it was let into normally goes on being scanned. Each scan is marked as running and charged under the one lock, so
     /// concurrent requests cannot pass the limit together.
     fn admit(&self, roots: &[PathBuf], panes: &[PaneCwd]) -> Vec<Admitted> {
         let mut book = self
