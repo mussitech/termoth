@@ -1,4 +1,5 @@
 mod agent_bar;
+mod dismiss;
 mod local_files;
 mod resume;
 mod update_flow;
@@ -587,6 +588,7 @@ pub struct WorkspaceView {
     /// The text of the open confirmation; new for each one.
     confirmation_scroll: ScrollHandle,
     peer_forget: PeerForget,
+    question_dismiss: dismiss::QuestionDismiss,
     workspace_close: Option<workspace_close::CloseDialog>,
     workspace_close_check: Option<workspace_close::CloseCheck>,
     /// The daemon's process id and each terminal's shell, as last listed.
@@ -946,6 +948,7 @@ impl WorkspaceView {
             peer_list_area: PeerListArea::default(),
             confirmation_scroll: ScrollHandle::default(),
             peer_forget: PeerForget::default(),
+            question_dismiss: dismiss::QuestionDismiss::default(),
             workspace_close: None,
             workspace_close_check: None,
             pane_pids: (None, Vec::new()),
@@ -2633,6 +2636,7 @@ impl WorkspaceView {
         }
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
+        self.dismiss_on_hub_opened(cx);
         self.sync_control_plane_active();
         self.daemon
             .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -3156,6 +3160,7 @@ impl WorkspaceView {
         self.daemon_build = build;
         self.palette.offer_daemon_restart = self.daemon_build.offers_restart();
         // A confirmation never carries over to another connection.
+        self.dismiss_on_connection_change(cx);
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
         let close = self.workspace_close.take();
@@ -6162,6 +6167,12 @@ impl WorkspaceView {
             return;
         }
 
+        if self.handle_dismiss_key(key, mods.shift, event.is_held, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -6494,6 +6505,22 @@ impl WorkspaceView {
                                     self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                                     cx.notify();
                                 }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "x" => {
+                                if let Some(ask_id) =
+                                    self.control_plane.selected_ask().map(|a| a.ask_id.clone())
+                                {
+                                    self.ask_dismiss_questions(Some(&ask_id));
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "o" => {
+                                self.ask_dismiss_questions(None);
+                                cx.notify();
                                 cx.stop_propagation();
                                 return;
                             }
@@ -7305,6 +7332,7 @@ impl WorkspaceView {
             feedback,
             deny_reason_editing,
             deny_reason_draft,
+            dismiss: self.dismiss_view(),
         }
     }
 
@@ -9663,6 +9691,7 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.daemon
                                 .refresh_control_plane(this.control_plane.timeline_filter_pane);
+                            this.check_dismiss_support(cx);
                             cx.notify();
                         });
                     })
@@ -9755,6 +9784,33 @@ impl Render for WorkspaceView {
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.cancel_asks_hub_deny_reason_editing();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_question: {
+                    let view = view.clone();
+                    Rc::new(move |ask_id, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.ask_dismiss_questions(Some(&ask_id));
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_old_questions: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.ask_dismiss_questions(None);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss_dismiss_report: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.clear_dismiss_report();
                             cx.notify();
                         });
                     })
@@ -10014,6 +10070,7 @@ impl Render for WorkspaceView {
             ));
         }
 
+        root = root.children(self.render_dismiss_confirmation(&theme, view.clone()));
         root = root.children(self.render_app_restart(&theme, view.clone()));
         root = root.children(self.render_workspace_close(&theme, view.clone()));
 

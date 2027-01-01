@@ -1,3 +1,7 @@
+mod dismiss;
+
+pub use dismiss::{DismissRun, DismissStop, DismissSupportAnswer};
+
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

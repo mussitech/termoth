@@ -346,6 +346,9 @@ pub struct ControlPlaneState {
     latest_event_seq: u64,
     last_snapshot_seq: Option<u64>,
     optimistic_approvals: BTreeMap<ApprovalId, (u64, PendingAskSummary)>,
+    /// Id and time of questions the daemon reported closed, which a list read earlier may still
+    /// carry.
+    dismissed_questions: BTreeSet<(String, u64)>,
     resolved_tombstones: BTreeMap<ApprovalId, ResolvedTombstone>,
     /// Approvals this connection has shown as pending.
     listed_approvals: BTreeSet<ApprovalId>,
@@ -461,6 +464,7 @@ impl ControlPlaneState {
 
         let mut merged: Vec<PendingAskSummary> = asks
             .into_iter()
+            .filter(|ask| !self.is_dismissed_question(ask))
             .filter(|ask| {
                 !ask.approval_id.is_some_and(|id| {
                     self.resolved_tombstones
@@ -503,6 +507,24 @@ impl ControlPlaneState {
             self.record_listed_approval(approval_id);
         }
         self.pending_asks = merged;
+        self.bump_generation();
+        self.reconcile_selection_only();
+    }
+
+    fn is_dismissed_question(&self, ask: &PendingAskSummary) -> bool {
+        ask.source == PendingAskSource::MthopMessage
+            && !self.dismissed_questions.is_empty()
+            && self
+                .dismissed_questions
+                .contains(&(ask.ask_id.clone(), ask.created_at_ms))
+    }
+
+    /// Takes the questions the daemon reported closed, by id and time, off the list.
+    pub fn drop_dismissed_questions(&mut self, closed: &[(String, u64)]) {
+        self.dismissed_questions.extend(closed.iter().cloned());
+        let mut asks = std::mem::take(&mut self.pending_asks);
+        asks.retain(|ask| !self.is_dismissed_question(ask));
+        self.pending_asks = asks;
         self.bump_generation();
         self.reconcile_selection_only();
     }
@@ -956,6 +978,7 @@ impl ControlPlaneState {
         self.timeline_filter_pane = None;
         self.pending_asks.clear();
         self.optimistic_approvals.clear();
+        self.dismissed_questions.clear();
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
         self.mthop_places.clear();

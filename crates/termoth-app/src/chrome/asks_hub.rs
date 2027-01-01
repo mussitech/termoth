@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
@@ -218,7 +219,8 @@ fn footer_legend_text(model: &AsksHubModel) -> String {
     if !model.items.is_empty() {
         keys.push("↑↓ navigate");
     }
-    if let Some(item) = model.items.iter().find(|item| item.selected) {
+    let selected = model.items.iter().find(|item| item.selected);
+    if let Some(item) = selected {
         let decidable = item.resolvable && !item.in_flight;
         if decidable {
             keys.push("s approve");
@@ -229,6 +231,17 @@ fn footer_legend_text(model: &AsksHubModel) -> String {
         }
         if item.pane_id.is_some() {
             keys.push("↵ jump to pane");
+        }
+    }
+    let dismiss = &model.dismiss;
+    if dismiss.offered && dismiss.running.is_empty() {
+        let on_question =
+            selected.is_some_and(|item| item.source == PendingAskSource::MthopMessage);
+        if on_question {
+            keys.push("x dismiss");
+        }
+        if dismiss.old && (on_question || selected.is_none()) {
+            keys.push("o dismiss old");
         }
     }
     keys.push("Esc close");
@@ -254,6 +267,35 @@ impl fmt::Debug for AsksHubAskItem {
     }
 }
 
+/// What the hub shows about dismissing questions between agents. Nothing of it applies to any
+/// other ask.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DismissView {
+    /// `mthop` can close questions.
+    pub offered: bool,
+    /// The ids of the request running.
+    pub running: BTreeSet<String>,
+    /// Some question is older than a day, and dismissing is offered.
+    pub old: bool,
+    /// What runs, or what to do before questions can be dismissed.
+    pub status: Option<SharedString>,
+    /// Why each question of the last request stays, by id.
+    pub notes: BTreeMap<String, SharedString>,
+    /// How the last request ended.
+    pub summary: Option<AsksHubFeedback>,
+}
+
+impl fmt::Debug for DismissView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DismissView")
+            .field("offered", &self.offered)
+            .field("running_len", &self.running.len())
+            .field("notes_len", &self.notes.len())
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Complete sanitized snapshot passed into [`render_asks_hub`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct AsksHubModel {
@@ -264,6 +306,7 @@ pub struct AsksHubModel {
     pub feedback: Option<AsksHubFeedback>,
     pub deny_reason_editing: bool,
     pub deny_reason_draft: SharedString,
+    pub dismiss: DismissView,
 }
 
 impl fmt::Debug for AsksHubModel {
@@ -292,6 +335,9 @@ pub struct AsksHubActions {
     pub on_jump_to_pane: UiCallback<PaneId>,
     pub on_begin_deny_reason: UiCallback<String>,
     pub on_cancel_deny_reason: UiAction,
+    pub on_dismiss_question: UiCallback<String>,
+    pub on_dismiss_old_questions: UiAction,
+    pub on_dismiss_dismiss_report: UiAction,
 }
 
 impl fmt::Debug for AsksHubActions {
@@ -1059,6 +1105,109 @@ pub(crate) fn render_cas_action_buttons(
     primary_actions
 }
 
+/// A small action of a question between agents; without `on_press` it is disabled.
+fn dismiss_button(
+    theme: &TermothTheme,
+    id: SharedString,
+    label: &'static str,
+    width: f32,
+    on_press: Option<UiAction>,
+) -> Stateful<Div> {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let button = div()
+        .id(id)
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .bg(theme.colors.noite)
+        .border_1()
+        .border_color(overlay_hairline(theme))
+        .font(cap_font)
+        .text_size(cap_size)
+        .line_height(cap_lh)
+        // Also when disabled: the press must not select the card under it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(label);
+    let Some(on_press) = on_press else {
+        return button.text_color(theme.colors.apagado);
+    };
+    let hover_bg = theme.colors.papel.alpha(0.10);
+    let hover_fg = theme.colors.papel;
+    button
+        .text_color(theme.colors.texto)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            if event.click_count() <= 1 {
+                on_press(window, cx);
+            }
+        })
+}
+
+/// The heading of the questions between agents, with the action for the old ones and, under it,
+/// what runs or what is needed. Its first line keeps one height whether the action is there.
+fn question_heading(
+    theme: &TermothTheme,
+    label: &'static str,
+    dismiss: &DismissView,
+    on_old: &UiAction,
+) -> Div {
+    let (cap_font, cap_size, cap_lh) = caption_font(theme);
+    let action = dismiss.old.then(|| {
+        let on_press = dismiss.running.is_empty().then(|| Rc::clone(on_old));
+        dismiss_button(
+            theme,
+            "asks-hub-dismiss-old".into(),
+            "Dismiss old… (o)",
+            118.0,
+            on_press,
+        )
+        .h(px(20.0))
+    });
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(20.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font(cap_font.clone())
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme.colors.apagado)
+                        .child(label),
+                )
+                .children(action),
+        )
+        .children(dismiss.status.clone().map(|status| {
+            div()
+                .w_full()
+                .font(cap_font)
+                .text_size(cap_size)
+                .line_height(cap_lh)
+                .text_color(theme.colors.texto)
+                .child(status)
+        }))
+}
+
 /// Renders the strictly **100% opaque** (`grafite` `#26282a` + `1px` `overlay_hairline` +
 /// top-rim specular + ambient `overlay_shadows()`, ZERO backdrop blur) **Pending Asks Hub** modal.
 #[must_use]
@@ -1212,6 +1361,17 @@ pub fn render_asks_hub(
         .border_b_1()
     });
 
+    let dismiss_banner = model.dismiss.summary.as_ref().map(|summary| {
+        render_feedback_banner(
+            theme,
+            summary,
+            "asks-hub-dismiss",
+            Rc::clone(&actions.on_dismiss_dismiss_report),
+        )
+        .px(theme.geometry.spacing_md)
+        .border_b_1()
+    });
+
     let mut list = div()
         .id("asks-hub-list")
         .w_full()
@@ -1270,7 +1430,16 @@ pub fn render_asks_hub(
             // An expanded approval can outgrow the list, so its buttons stay under it.
             let pinned = item.expanded && item.resolvable;
             let group = ask_group_label(item.source);
-            if last_group.replace(group) != Some(group) {
+            let is_question = item.source == PendingAskSource::MthopMessage;
+            let new_group = last_group.replace(group) != Some(group);
+            if new_group && is_question {
+                list = list.child(question_heading(
+                    theme,
+                    group,
+                    &model.dismiss,
+                    &actions.on_dismiss_old_questions,
+                ));
+            } else if new_group {
                 list = list.child(
                     div()
                         .w_full()
@@ -1331,6 +1500,18 @@ pub fn render_asks_hub(
                         .line_height(cap_lh)
                         .text_color(meta_ink(theme, item.selected))
                         .child(SharedString::from(question_status_line(question))),
+                );
+            }
+
+            if is_question && let Some(note) = model.dismiss.notes.get(&item.ask_id) {
+                card_content = card_content.child(
+                    div()
+                        .w_full()
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.cursor)
+                        .child(div().w_full().line_clamp(2).child(note.clone())),
                 );
             }
 
@@ -1413,6 +1594,26 @@ pub fn render_asks_hub(
                         })
                         .child("Deny with reason…"),
                 );
+            }
+
+            let running = model.dismiss.running.contains(&item.ask_id);
+            if is_question && (running || model.dismiss.offered) {
+                let id = SharedString::from(format!("asks-hub-dismiss-{item_key}"));
+                let label = if running {
+                    "Dismissing…"
+                } else {
+                    "Dismiss (x)"
+                };
+                // One request at a time.
+                let on_press: Option<UiAction> = model.dismiss.running.is_empty().then(|| {
+                    let on_dismiss_question = Rc::clone(&actions.on_dismiss_question);
+                    let ask_id = item.ask_id.clone();
+                    let press: UiAction =
+                        Rc::new(move |window, cx| on_dismiss_question(ask_id.clone(), window, cx));
+                    press
+                });
+                secondary_actions = secondary_actions
+                    .child(dismiss_button(theme, id, label, 86.0, on_press).h(px(24.0)));
             }
 
             if let Some(pane_id) = item.pane_id {
@@ -1719,6 +1920,9 @@ pub fn render_asks_hub(
     if let Some(banner) = feedback_banner {
         modal_card = modal_card.child(banner);
     }
+    if let Some(banner) = dismiss_banner {
+        modal_card = modal_card.child(banner);
+    }
 
     let modal_card = modal_card
         .child(list)
@@ -1910,6 +2114,7 @@ mod tests {
             }),
             deny_reason_editing: true,
             deny_reason_draft: SharedString::from(secret),
+            dismiss: DismissView::default(),
         };
         let dbg = format!("{model:?}");
         assert!(!dbg.contains(secret));
