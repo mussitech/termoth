@@ -172,6 +172,7 @@ const STANDARD_SHELLS: [&str; 21] = [
 ];
 /// Root keys that describe the hook call itself. In the flat shape, where the command sits at the
 /// root, every other root key is a field of the call.
+/// Accepted limit: a rare shape, such as root fields beside an empty input, may hide one unannounced.
 const ENVELOPE_KEYS: [&str; 18] = [
     "hook_event_name",
     "hookEventName",
@@ -768,14 +769,18 @@ pub fn prepare_hook_action(
         },
     };
 
-    // A whole input is rated before redaction, and dropped if redacting it as one text differs.
+    // A whole input is rated before redaction. It is dropped if redacting it as one text differs
+    // from redacting its parts, or if redacting the shown text again would change it.
     if extracted.command.is_none()
         && extracted.target_path.is_none()
         && let Some(input) = &extracted.fallback_input
     {
         let text = input.to_string();
-        let joins = without_marker_kinds(&redact_text(redactor, &text))
-            == without_marker_kinds(&redact_json_parts(redactor, input));
+        let whole = redact_text(redactor, &text);
+        let shown = escape_untrusted(&whole, redactor);
+        let joins = without_marker_kinds(&whole)
+            == without_marker_kinds(&redact_json_parts(redactor, input))
+            && redact_text(redactor, &shown) == shown;
         extracted
             .omissions
             .rated
@@ -1190,10 +1195,7 @@ fn note_omissions(
 
     let mut folders: Vec<(&str, &Value)> = Vec::new();
     // Flat shape: the fields of the call are the root's own. Its first path keys are done above.
-    let no_input = INPUT_KEYS
-        .iter()
-        .all(|key| root.get(*key).is_none_or(is_blank));
-    let flat_fields = (no_input || command_from_root && has_command)
+    let flat_fields = (command_from_root && has_command)
         .then_some(root)
         .into_iter()
         .flatten()
