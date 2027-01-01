@@ -467,7 +467,13 @@ impl TerminalCanvas {
                 theme.colors.papel,
             ))
             .child(mono_block(
-                text.written.into_iter().chain(text.sets).collect(),
+                text.written,
+                mono_size,
+                mono_line,
+                theme.colors.apagado,
+            ))
+            .child(mono_block(
+                text.sets.into_iter().collect(),
                 mono_size,
                 mono_line,
                 theme.colors.texto,

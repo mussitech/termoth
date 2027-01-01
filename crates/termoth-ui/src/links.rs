@@ -4,6 +4,7 @@
 //! so nothing is scanned or kept while no one points at the terminal.
 
 use core::fmt;
+use core::net::Ipv6Addr;
 
 use gpui::http_client::Url;
 use termoth_redact::{TextPiece, display_pieces};
@@ -83,7 +84,7 @@ pub struct LinkCard {
     /// What opening does (`Opens host`, `Writes to user@domain`), whole and in ASCII. Empty for
     /// an address that is not opened.
     pub opens: Vec<String>,
-    /// A host with characters outside ASCII, as it is written.
+    /// `Written as host`, for a host with characters outside ASCII.
     pub written: Vec<String>,
     /// The headers a `mailto:` address fills in.
     pub sets: Option<String>,
@@ -108,8 +109,9 @@ pub(crate) struct Destination<'a> {
     opens: Vec<String>,
 }
 
-/// `None` when the written host is not the one the parser reads (letter case and punycode
-/// aside), or when what opens does not fit the card whole.
+/// `None` when the written host is not the one the parser reads (letter case, punycode and
+/// the spelling of an IPv6 address aside) or has no letter or digit, or when what opens does
+/// not fit the card whole.
 pub(crate) fn destination(uri: &str) -> Option<Destination<'_>> {
     let (mail, rest) = match strip_ascii_prefix(uri, "mailto:") {
         Some(rest) => (true, rest),
@@ -143,7 +145,11 @@ pub(crate) fn destination(uri: &str) -> Option<Destination<'_>> {
     };
     let url = url.ok()?;
     let host = url.host_str()?;
-    let same = if written.is_ascii() {
+    let same = if let Some(address) = ipv6(written) {
+        ipv6(host) == Some(address)
+    } else if !written.chars().any(char::is_alphanumeric) {
+        false
+    } else if written.is_ascii() {
         written.eq_ignore_ascii_case(host)
     } else {
         idna::domain_to_unicode(host).0 == written.to_lowercase()
@@ -164,6 +170,11 @@ pub(crate) fn destination(uri: &str) -> Option<Destination<'_>> {
     })
 }
 
+/// The address of a bracketed IPv6 host.
+fn ipv6(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
 /// What the card says about `target` before it is opened.
 #[must_use]
 pub fn link_card(target: &LinkTarget) -> LinkCard {
@@ -175,7 +186,9 @@ pub fn link_card(target: &LinkTarget) -> LinkCard {
     let written = if host.is_ascii() {
         Vec::new()
     } else {
-        wrap(drawn(host, |_| true), DETAIL_COLS, MAX_WRITTEN_LINES).0
+        // Never the host alone: a look-alike would read as where the link goes.
+        let text = format!("Written as {host}");
+        wrap(drawn(&text, |_| true), DETAIL_COLS, MAX_WRITTEN_LINES).0
     };
     let sets = to.as_ref().and_then(|_| sets_line(uri));
     // Outside ASCII only letters and numbers are drawn: those of the host, and those of a

@@ -582,6 +582,7 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         "https://[/",
         "https://[]/",
         "https://[::1]:99999/",
+        "https://***/x",
         "https://evil%2eexample.com/",
         "https://example.com/\x00null",
         "https://example.com/\x07bell",
@@ -696,6 +697,10 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
             "Opens [2001:db8::1]:8080".to_owned(),
         ),
         (
+            "https://[2001:0db8::1]/".to_owned(),
+            "Opens [2001:db8::1]".to_owned(),
+        ),
+        (
             "https://Evil.com./".to_owned(),
             "Opens evil.com.".to_owned(),
         ),
@@ -729,6 +734,12 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
     let card = link_card(&LinkTarget::Open(mail.to_owned()));
     assert_eq!(card.opens.concat(), "Writes to a@example.com");
     assert_eq!(card.sets.as_deref(), Some("Also sets: subject, body"));
+    // A host as written never stands alone, where it could pass for the destination.
+    let lookalike = "https://\u{435}x\u{430}mple.com/".to_owned();
+    assert_eq!(
+        link_card(&LinkTarget::Open(lookalike)).written.concat(),
+        "Written as \u{435}x\u{430}mple.com"
+    );
     // A refused address never says that it opens.
     let refused = link_card(&LinkTarget::Refused("https://good.com\\@evil.com/".into()));
     assert!(refused.opens.is_empty());
