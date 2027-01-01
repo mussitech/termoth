@@ -29,7 +29,7 @@ use crate::pane_mouse::{MouseReporter, MouseTarget, PendingMouse};
 use crate::pane_scroll::PendingScrolls;
 use crate::pane_start::PaneStarts;
 use crate::program_turn::ProgramTurn;
-use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms};
+use crate::store_worker::{DEFAULT_WORKSPACE_ID, StoreHandle, now_unix_ms, now_unix_u64};
 use crate::transport::{ClientOutbound, OutboundStatus};
 use crate::{
     DaemonError, MAX_COLS, MAX_KITTY_PLACEMENTS, MAX_METADATA_STR_BYTES, MAX_PENDING_KITTY_BYTES,
@@ -1022,7 +1022,7 @@ impl PaneActor {
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(effects, std::time::Instant::now(), || {
+            .observe(effects, std::time::Instant::now(), now_unix_u64(), || {
                 self.pty.foreground_group()
             });
         let mut state = PaneEffectState {

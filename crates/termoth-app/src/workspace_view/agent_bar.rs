@@ -1,7 +1,7 @@
 //! The view's side of [`crate::agent_panes`].
 
 use std::collections::HashMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Window};
 use termoth_protocol::{AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus};
@@ -17,7 +17,7 @@ use crate::control_plane_state::is_ask_resolvable;
 pub(super) struct AgentBar {
     pub(super) panes: AgentPanes,
     /// One clock for each running turn, by when it began.
-    clocks: HashMap<PaneId, (Instant, Entity<ElapsedClock>)>,
+    clocks: HashMap<PaneId, (u64, Entity<ElapsedClock>)>,
 }
 
 impl AgentBar {
@@ -45,14 +45,7 @@ impl WorkspaceView {
 
     /// Takes what the daemon says the agents are doing.
     pub(super) fn apply_agent_reports(&mut self, reports: &[AgentReport], cx: &mut Context<Self>) {
-        let now_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|since| u64::try_from(since.as_millis()).ok())
-            .unwrap_or_default();
-        self.agent_bar
-            .panes
-            .set_reports(reports, Instant::now(), now_unix_ms);
+        self.agent_bar.panes.set_reports(reports);
         self.sync_agent_clocks(cx);
     }
 
@@ -64,13 +57,13 @@ impl WorkspaceView {
                 && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
         });
         for &pane_id in self.panes.keys() {
-            if let Some(Reported::Working { since }) = panes.reported(pane_id)
+            if let Some(Reported::Working { since_ms }) = panes.reported(pane_id)
                 && clocks
                     .get(&pane_id)
-                    .is_none_or(|(began, _)| *began != since)
+                    .is_none_or(|(began, _)| *began != since_ms)
             {
-                let clock = cx.new(|_| ElapsedClock::new(since));
-                clocks.insert(pane_id, (since, clock));
+                let clock = cx.new(|_| ElapsedClock::new(since_ms));
+                clocks.insert(pane_id, (since_ms, clock));
             }
         }
     }

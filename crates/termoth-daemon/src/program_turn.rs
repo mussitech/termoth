@@ -17,10 +17,12 @@ const HOLD: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Default)]
 pub(crate) struct ProgramTurn {
-    since: Option<Instant>,
+    /// When the turn began, in Unix milliseconds.
+    since_ms: Option<u64>,
+    /// Monotonic, as it only measures [`HOLD`].
     ended: Option<Instant>,
-    /// The latest report.
-    heard: Option<Instant>,
+    /// The latest report, in Unix milliseconds.
+    heard_ms: Option<u64>,
     /// Blocked on the person, or failed.
     waiting: bool,
     /// The terminal's foreground process group when that report came.
@@ -32,6 +34,7 @@ impl ProgramTurn {
         &mut self,
         effects: &[VtEffect],
         now: Instant,
+        now_ms: u64,
         foreground_group: impl Fn() -> Option<u32>,
     ) {
         for effect in effects {
@@ -47,25 +50,25 @@ impl ProgramTurn {
                         ..Self::default()
                     };
                 }
-                self.report(*state, now);
+                self.report(*state, now, now_ms);
             }
         }
     }
 
-    fn report(&mut self, state: ProgramStatusState, now: Instant) {
-        self.heard = Some(now);
+    fn report(&mut self, state: ProgramStatusState, now: Instant, now_ms: u64) {
+        self.heard_ms = Some(now_ms);
         self.waiting = matches!(
             state,
             ProgramStatusState::Blocked | ProgramStatusState::Error
         );
         match state {
             ProgramStatusState::Working => {
-                self.since = self.running_since(now).or(Some(now));
+                self.since_ms = self.running_since(now).or(Some(now_ms));
                 self.ended = None;
             }
             // Asking the person neither starts a turn nor ends one.
             ProgramStatusState::Blocked => {
-                self.since = self.running_since(now);
+                self.since_ms = self.running_since(now);
                 self.ended = None;
             }
             ProgramStatusState::Idle | ProgramStatusState::Done | ProgramStatusState::Error => {
@@ -75,8 +78,8 @@ impl ProgramTurn {
         }
     }
 
-    fn running_since(&self, now: Instant) -> Option<Instant> {
-        self.since.filter(|_| {
+    fn running_since(&self, now: Instant) -> Option<u64> {
+        self.since_ms.filter(|_| {
             self.ended
                 .is_none_or(|ended| now.saturating_duration_since(ended) < HOLD)
         })
@@ -84,20 +87,15 @@ impl ProgramTurn {
 
     /// `None` when the program has not said.
     pub(crate) fn activity(&self, now: Instant) -> Option<AgentActivity> {
-        let ago = |then| {
-            u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX)
-        };
         if self.waiting {
-            return self
-                .heard
-                .map(|heard| AgentActivity::Waiting { for_ms: ago(heard) });
+            return self.heard_ms.map(|at_ms| AgentActivity::Waiting { at_ms });
         }
         match self.running_since(now) {
-            Some(since) => Some(AgentActivity::Working { for_ms: ago(since) }),
+            Some(since_ms) => Some(AgentActivity::Working { since_ms }),
             None => self
                 .ended
-                .and(self.heard)
-                .map(|heard| AgentActivity::Idle { for_ms: ago(heard) }),
+                .and(self.heard_ms)
+                .map(|at_ms| AgentActivity::Idle { at_ms }),
         }
     }
 }
@@ -127,33 +125,29 @@ mod tests {
         assert_eq!(turn.activity(at(0)), None);
 
         let say = |turn: &mut ProgramTurn, state, id, secs, group| {
-            turn.observe(&[report(state, id)], at(secs), || Some(group));
+            turn.observe(&[report(state, id)], at(secs), secs * 1000, || Some(group));
         };
 
         say(&mut turn, ProgramStatusState::Idle, "", 0, 1);
-        let idle = |secs: u64| {
-            Some(AgentActivity::Idle {
-                for_ms: secs * 1000,
-            })
-        };
+        let idle = |secs: u64| Some(AgentActivity::Idle { at_ms: secs * 1000 });
         assert_eq!(turn.activity(at(0)), idle(0));
 
         say(&mut turn, ProgramStatusState::Working, "", 10, 1);
         say(&mut turn, ProgramStatusState::Blocked, "", 20, 1);
         assert_eq!(
             turn.activity(at(20)),
-            Some(AgentActivity::Waiting { for_ms: 0 })
+            Some(AgentActivity::Waiting { at_ms: 20_000 })
         );
         say(&mut turn, ProgramStatusState::Working, "", 30, 1);
         say(&mut turn, ProgramStatusState::Blocked, "task", 30, 1);
         say(&mut turn, ProgramStatusState::Done, "", 40, 1);
-        let running = Some(AgentActivity::Working { for_ms: 30_000 });
+        let running = Some(AgentActivity::Working { since_ms: 10_000 });
         assert_eq!(turn.activity(at(40)), running);
-        assert_eq!(turn.activity(at(42)), idle(2));
+        assert_eq!(turn.activity(at(42)), idle(40));
 
         say(&mut turn, ProgramStatusState::Working, "", 50, 1);
         say(&mut turn, ProgramStatusState::Working, "", 60, 2);
-        let another = Some(AgentActivity::Working { for_ms: 0 });
+        let another = Some(AgentActivity::Working { since_ms: 60_000 });
         assert_eq!(turn.activity(at(60)), another);
 
         say(&mut turn, ProgramStatusState::Clear, "", 70, 2);

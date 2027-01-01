@@ -88,15 +88,16 @@ pub const MOUSE_MIN_MINOR: u16 = 15;
 /// [`ClientMessage::ReadAgentReports`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const AGENT_REPORTS_MIN_MINOR: u16 = 16;
 
-/// What the program in a terminal last said about its own turn, over OSC 7501.
+/// What the program in a terminal last said about its own turn, over OSC 7501. The moments are
+/// the daemon's wall clock in Unix milliseconds, which counts the time the machine sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentActivity {
-    /// A turn is running, and began this long ago.
-    Working { for_ms: u64 },
-    /// The turn waits for the person or failed, as last said this long ago.
-    Waiting { for_ms: u64 },
-    /// The turn ended, as last said this long ago.
-    Idle { for_ms: u64 },
+    /// A turn is running, and began then.
+    Working { since_ms: u64 },
+    /// The turn waits for the person or failed, as last said then.
+    Waiting { at_ms: u64 },
+    /// The turn ended, as last said then.
+    Idle { at_ms: u64 },
 }
 
 /// [`AgentActivity`] of one pane.

@@ -515,7 +515,7 @@ fn apply_reduced_motion(choice: Option<bool>, cx: &mut App) {
 }
 
 /// Wall clock in milliseconds, comparable with the daemon's event times.
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

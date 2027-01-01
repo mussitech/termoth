@@ -14,9 +14,6 @@ use termoth_ui::{SessionBadgeKind, detect_session_badge};
 
 use crate::attention::{WaitReason, Waiting};
 
-/// Start times of one turn that differ by less than this come from the two clocks, not a new turn.
-const SINCE_JITTER: Duration = Duration::from_secs(2);
-
 /// How long a terminal opened for a session keeps its bar while the agent starts.
 const AGENT_START_GRACE: Duration = Duration::from_secs(10);
 
@@ -34,7 +31,10 @@ pub fn agent_of(process: &str) -> Option<SessionBadgeKind> {
 /// What the agent itself reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reported {
-    Working { since: Instant },
+    /// `since_ms` is when the turn began, in Unix milliseconds.
+    Working {
+        since_ms: u64,
+    },
     Waiting,
     Idle,
 }
@@ -155,36 +155,20 @@ impl AgentPanes {
     }
 
     /// Replaces what the agents reported with the daemon's latest answer.
-    pub fn set_reports(&mut self, reports: &[AgentReport], now: Instant, now_unix_ms: u64) {
-        let next = reports
+    pub fn set_reports(&mut self, reports: &[AgentReport]) {
+        self.reports = reports
             .iter()
             .map(|report| {
-                let (reported, for_ms) = match report.activity {
-                    AgentActivity::Idle { for_ms } => (Reported::Idle, for_ms),
-                    AgentActivity::Waiting { for_ms } => (Reported::Waiting, for_ms),
-                    AgentActivity::Working { for_ms } => {
-                        let since = now
-                            .checked_sub(Duration::from_millis(for_ms))
-                            .unwrap_or(now);
-                        let since = match self.reports.get(&report.pane_id) {
-                            Some(Report {
-                                reported: Reported::Working { since: old },
-                                ..
-                            }) if since.saturating_duration_since(*old) < SINCE_JITTER
-                                && old.saturating_duration_since(since) < SINCE_JITTER =>
-                            {
-                                *old
-                            }
-                            _ => since,
-                        };
-                        (Reported::Working { since }, for_ms)
+                let (reported, at_ms) = match report.activity {
+                    AgentActivity::Idle { at_ms } => (Reported::Idle, at_ms),
+                    AgentActivity::Waiting { at_ms } => (Reported::Waiting, at_ms),
+                    AgentActivity::Working { since_ms } => {
+                        (Reported::Working { since_ms }, since_ms)
                     }
                 };
-                let at_ms = now_unix_ms.saturating_sub(for_ms);
                 (report.pane_id, Report { reported, at_ms })
             })
             .collect();
-        self.reports = next;
     }
 
     /// A new connection may be to a daemon that cannot say.
@@ -247,14 +231,10 @@ mod tests {
         agents.observe(PANE, Some("codex"), Some(1), now);
         assert_eq!(agent_state(None, agents.reported(PANE)), None);
 
-        agents.set_reports(
-            &[AgentReport {
-                pane_id: PANE,
-                activity: AgentActivity::Working { for_ms: 0 },
-            }],
-            now,
-            5_000,
-        );
+        agents.set_reports(&[AgentReport {
+            pane_id: PANE,
+            activity: AgentActivity::Working { since_ms: 5_000 },
+        }]);
         assert_eq!(
             agent_state(None, agents.reported(PANE)),
             Some(AgentState::Working)
@@ -275,18 +255,20 @@ mod tests {
         let now = Instant::now();
         let turn = AgentReport {
             pane_id: PANE,
-            activity: AgentActivity::Working { for_ms: 1_000 },
+            activity: AgentActivity::Working { since_ms: 100_000 },
         };
         // The first report may come before the sample that sees the agent: it began at 100s.
-        agents.set_reports(&[turn], now, 101_000);
+        agents.set_reports(&[turn]);
         assert_eq!(agents.reported(PANE), None);
         agents.observe(PANE, Some("claude"), Some(99), now);
         assert!(matches!(
             agents.reported(PANE),
             Some(Reported::Working { .. })
         ));
-        // That process ended and another took its place.
+        // That process ended and another took its place. Read again after any length of sleep,
+        // the old report is no newer.
         agents.observe(PANE, Some("claude"), Some(200), now);
+        agents.set_reports(&[turn]);
         assert_eq!(agents.reported(PANE), None);
     }
 }

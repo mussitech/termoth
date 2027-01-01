@@ -1,7 +1,7 @@
 //! The pane header of a terminal that runs an agent: who is there and what it is doing.
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, Entity, InteractiveElement, IntoElement,
@@ -16,6 +16,7 @@ use crate::agent_panes::AgentState;
 use crate::chrome::resume_header::{GRIP_WIDTH, SPLIT_CONTROLS_WIDTH};
 use crate::chrome::sidebar::waiting_chip;
 use crate::chrome::{UiCallback, mono_metric_font, text_tooltip, ui_label_font};
+use crate::workspace_view::unix_now_ms;
 
 /// What the header of one terminal says about its agent.
 #[derive(Debug, Clone)]
@@ -28,23 +29,28 @@ pub struct AgentHeader {
     pub clock: Option<Entity<ElapsedClock>>,
 }
 
-/// How long the agent has worked. It draws again once a second, only while it is drawn.
+/// How long the agent has worked, by the wall clock, so that sleep counts. It draws again once a
+/// second, only while it is drawn.
 #[derive(Debug)]
 pub struct ElapsedClock {
-    since: Instant,
+    since_ms: u64,
     tick: Option<Task<()>>,
 }
 
 impl ElapsedClock {
     #[must_use]
-    pub const fn new(since: Instant) -> Self {
-        Self { since, tick: None }
+    pub const fn new(since_ms: u64) -> Self {
+        Self {
+            since_ms,
+            tick: None,
+        }
     }
 }
 
 impl Render for ElapsedClock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = self.since.elapsed();
+        // Zero, never less, while a clock set back is behind the start.
+        let elapsed = Duration::from_millis(unix_now_ms().saturating_sub(self.since_ms));
         if self.tick.is_none() {
             let rest =
                 Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos()));
