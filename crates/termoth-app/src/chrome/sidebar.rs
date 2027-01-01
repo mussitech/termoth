@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, BoxShadow, FontWeight, InteractiveElement, IntoElement, LineCap,
-    LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, Point, SharedString,
-    StatefulInteractiveElement, StrokeOptions, Styled, canvas, div, point, px,
+    AnyElement, AppContext as _, Bounds, BoxShadow, FontWeight, InteractiveElement, IntoElement,
+    LineCap, LineJoin, MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, Point,
+    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, canvas, div, fill, point, px,
+    size,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::{CursorState, WorkspaceColor};
@@ -145,17 +146,77 @@ fn render_collapse_chevron(collapsed: bool) -> impl IntoElement {
                 builder.line_to(point(px(cx + 2.0), px(cy)));
                 builder.line_to(point(px(cx - 1.5), px(cy + 3.5)));
             } else {
-                builder.move_to(point(px(cx - 3.5), px(cy - 1.5)));
-                builder.line_to(point(px(cx), px(cy + 2.0)));
-                builder.line_to(point(px(cx + 3.5), px(cy - 1.5)));
+                builder.move_to(point(px(cx - 3.5), px(cy - 1.75)));
+                builder.line_to(point(px(cx), px(cy + 1.75)));
+                builder.line_to(point(px(cx + 3.5), px(cy - 1.75)));
             }
             if let Ok(path) = builder.build() {
                 window.paint_path(path, stroke_color);
             }
         },
     )
-    .w(px(10.0))
-    .h(px(10.0))
+    .w(px(CHEVRON_SIZE))
+    .h(px(CHEVRON_SIZE))
+    .flex_shrink_0()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeaderGlyph {
+    Close,
+    Menu,
+    Add,
+}
+
+/// Header action marks drawn as geometry, because font metrics put `× ⋮ +` on three different
+/// axes. Takes the button's text color, so hover styles apply.
+fn render_header_glyph(glyph: HeaderGlyph) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            if !cx.is_finite() || !cy.is_finite() {
+                return;
+            }
+            let color = window.text_style().color;
+            let segments: [((f32, f32), (f32, f32)); 2] = match glyph {
+                HeaderGlyph::Close => [
+                    ((-2.75, -2.75), (2.75, 2.75)),
+                    ((-2.75, 2.75), (2.75, -2.75)),
+                ],
+                HeaderGlyph::Add => [
+                    ((-ADD_GLYPH_ARM, 0.0), (ADD_GLYPH_ARM, 0.0)),
+                    ((0.0, -ADD_GLYPH_ARM), (0.0, ADD_GLYPH_ARM)),
+                ],
+                HeaderGlyph::Menu => {
+                    for dy in [-3.25, 0.0, 3.25] {
+                        let dot = Bounds::new(
+                            point(px(cx - 1.0), px(cy + dy - 1.0)),
+                            size(px(2.0), px(2.0)),
+                        );
+                        window.paint_quad(fill(dot, color).corner_radii(px(1.0)));
+                    }
+                    return;
+                }
+            };
+            let mut builder =
+                PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: 1.5,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.0,
+                }));
+            for ((x0, y0), (x1, y1)) in segments {
+                builder.move_to(point(px(cx + x0), px(cy + y0)));
+                builder.line_to(point(px(cx + x1), px(cy + y1)));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(CHEVRON_SIZE))
+    .h(px(CHEVRON_SIZE))
     .flex_shrink_0()
 }
 
@@ -166,6 +227,23 @@ const TAB_ROW_HEIGHT: f32 = 46.0;
 const PANE_ROW_HEIGHT: f32 = 26.0;
 const EMPTY_ROW_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 3.0;
+
+const HEADER_PAD_LEFT: f32 = 6.0;
+const HEADER_PAD_RIGHT: f32 = 3.0;
+const HEADER_GAP: f32 = 6.0;
+const CHEVRON_SIZE: f32 = 10.0;
+const COLOR_DOT_SIZE: f32 = 6.0;
+const ACTION_SIZE: f32 = 20.0;
+/// Half the drawn width of the header `+`.
+const ADD_GLYPH_ARM: f32 = 3.75;
+const GIT_ICON_SLOT: f32 = 12.0;
+/// The git subline follows the header spine: icon centered under the color dot, text on the
+/// name's x, and its end on the right edge of the `+`.
+const COLOR_DOT_CENTER: f32 = HEADER_PAD_LEFT + CHEVRON_SIZE + HEADER_GAP + COLOR_DOT_SIZE / 2.0;
+const NAME_X: f32 = COLOR_DOT_CENTER + COLOR_DOT_SIZE / 2.0 + HEADER_GAP;
+const GIT_PAD_LEFT: f32 = COLOR_DOT_CENTER - GIT_ICON_SLOT / 2.0;
+const GIT_ICON_GAP: f32 = NAME_X - GIT_PAD_LEFT - GIT_ICON_SLOT;
+const ACTION_INSET: f32 = HEADER_PAD_RIGHT + ACTION_SIZE / 2.0 - ADD_GLYPH_ARM;
 const SECTION_BORDER_WIDTH: f32 = 1.0;
 const RAIL_WIDTH: f32 = 2.0;
 const RAIL_GAP: f32 = 4.0;
@@ -539,13 +617,15 @@ pub fn render_sidebar(
         if project.collapsed
             && let Some(state) = section_attention(project)
         {
+            // A ring, so it never reads as a second workspace color dot.
             title_block = title_block.child(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
+                    .w(px(8.0))
+                    .h(px(8.0))
                     .flex_shrink_0()
                     .rounded(theme.geometry.radius_pill)
-                    .bg(theme.cursor_color(state)),
+                    .border(px(1.5))
+                    .border_color(theme.cursor_color(state)),
             );
         }
 
@@ -568,8 +648,6 @@ pub fn render_sidebar(
                 .items_center()
                 .justify_center()
                 .rounded(px(5.0))
-                .text_size(px(14.0))
-                .line_height(px(14.0))
                 .text_color(theme.colors.papel)
                 .opacity(if project.hovered { 0.90 } else { 0.58 })
                 .cursor_pointer()
@@ -582,7 +660,7 @@ pub fn render_sidebar(
                     cx.stop_propagation();
                     on_new_tab_ws(project_id, window, cx);
                 })
-                .child("+");
+                .child(render_header_glyph(HeaderGlyph::Add));
 
             let (close_slot, menu_slot) = if project.hovered {
                 let on_dismiss_ws_close = Rc::clone(&actions.on_dismiss_rename);
@@ -600,7 +678,6 @@ pub fn render_sidebar(
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
-                        .text_size(px(12.5))
                         .text_color(theme.colors.apagado)
                         .cursor_pointer()
                         .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
@@ -612,7 +689,7 @@ pub fn render_sidebar(
                             cx.stop_propagation();
                             on_close_ws(project_id, window, cx);
                         })
-                        .child("×")
+                        .child(render_header_glyph(HeaderGlyph::Close))
                         .into_any_element(),
                     div()
                         .id(SharedString::from(format!(
@@ -626,7 +703,6 @@ pub fn render_sidebar(
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
-                        .text_size(px(12.0))
                         .text_color(theme.colors.apagado)
                         .cursor_pointer()
                         .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
@@ -638,7 +714,7 @@ pub fn render_sidebar(
                             cx.stop_propagation();
                             on_open_ws_menu_btn(project_id, ev.position(), window, cx);
                         })
-                        .child("⋮")
+                        .child(render_header_glyph(HeaderGlyph::Menu))
                         .into_any_element(),
                 )
             } else {
@@ -685,9 +761,9 @@ pub fn render_sidebar(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .pl(px(6.0))
-            .pr(px(3.0))
+            .gap(px(HEADER_GAP))
+            .pl(px(HEADER_PAD_LEFT))
+            .pr(px(HEADER_PAD_RIGHT))
             .rounded(px(6.0))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_surface))
@@ -720,8 +796,8 @@ pub fn render_sidebar(
             )
             .child(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
+                    .w(px(COLOR_DOT_SIZE))
+                    .h(px(COLOR_DOT_SIZE))
                     .flex_shrink_0()
                     .rounded(theme.geometry.radius_pill)
                     .bg(accent),
@@ -761,7 +837,8 @@ pub fn render_sidebar(
                 .w_full()
                 .h(px(SUBLINE_HEIGHT))
                 .flex_shrink_0()
-                .pl(px(6.0))
+                .pl(px(GIT_PAD_LEFT))
+                .pr(px(ACTION_INSET))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -787,14 +864,30 @@ pub fn render_sidebar(
                 });
 
             let head = match git.worktree_tag.as_ref() {
-                Some(wt_tag) => format!("\u{e725} {} ({wt_tag})", git.head_label),
-                None => format!("\u{e725} {}", git.head_label),
+                Some(wt_tag) => format!("{} ({wt_tag})", git.head_label),
+                None => git.head_label.to_string(),
             };
             git_row = git_row.child(
                 div()
                     .min_w(px(0.0))
-                    .truncate()
-                    .child(SharedString::from(head)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(GIT_ICON_GAP))
+                    .child(
+                        div()
+                            .w(px(GIT_ICON_SLOT))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child("\u{e725}"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(SharedString::from(head)),
+                    ),
             );
 
             if git.is_dirty {
@@ -837,7 +930,8 @@ pub fn render_sidebar(
                         .w_full()
                         .h(px(SUBLINE_HEIGHT))
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .pl(px(NAME_X))
+                        .pr(px(ACTION_INSET))
                         .flex()
                         .items_center()
                         .overflow_hidden()

@@ -796,6 +796,9 @@ impl InlineRenameState {
     }
 }
 
+const RENAME_BORDER: f32 = 1.0;
+const RENAME_PAD: f32 = 3.0;
+
 /// Renders a zero-CLS, fixed-footprint single-line inline rename input box with `1px` `luz`
 /// focus outline, solid `noite` interior, subtle `1.5px` moss caret bar, muted placeholder when
 /// empty, and tail-visible clipping on long names.
@@ -814,19 +817,22 @@ pub fn render_inline_rename_input(
         .rounded(px(1.0))
         .bg(theme.colors.luz);
 
+    // The box hangs left by its own border and padding, so the text keeps the x it had as a
+    // label.
     let mut box_el = div()
         .w_full()
         .min_w(px(0.0))
         .h(px(20.0))
         .flex_shrink_0()
-        .px(px(5.0))
+        .ml(px(-(RENAME_BORDER + RENAME_PAD)))
+        .px(px(RENAME_PAD))
         .flex()
         .flex_row()
         .items_center()
         .overflow_hidden()
         .rounded(px(5.0))
         .bg(theme.colors.noite)
-        .border_1()
+        .border(px(RENAME_BORDER))
         .border_color(theme.colors.luz)
         .shadow(vec![
             BoxShadow::new(px(0.0), px(0.0), theme.colors.luz.alpha(0.22))
@@ -870,6 +876,7 @@ pub fn render_inline_rename_input(
     if rename.select_all {
         text_el = text_el
             .px(px(2.0))
+            .mx(px(-2.0))
             .rounded(px(2.0))
             .bg(theme.colors.dobra.alpha(0.65));
     }
@@ -967,7 +974,7 @@ pub fn session_badge_with_status(
     )
 }
 
-/// Lighter [`session_badge_with_status`] for the sidebar: translucent fill and no visible outline.
+/// Lighter [`session_badge_with_status`] for the sidebar: soft fill and no visible outline.
 #[must_use]
 pub fn quiet_session_badge_with_status(
     theme: &TermothTheme,
@@ -976,7 +983,9 @@ pub fn quiet_session_badge_with_status(
     ring_bg: Hsla,
     size_px: f32,
 ) -> Div {
-    let fill = kind.colors().circle_bg.opacity(0.6);
+    // Composited on the row and lifted toward `papel`, so the disc stays visible on every tint.
+    let tinted = blend_hsla(ring_bg, kind.colors().circle_bg, 0.6);
+    let fill = blend_hsla(tinted, theme.colors.papel, 0.10);
     session_badge(
         theme,
         kind,

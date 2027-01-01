@@ -92,8 +92,8 @@ Sidebar workspace groups are borderless editorial sections directly on `carvao`:
 
 - **Header (`30px`, one row):** collapse chevron, `6px` color dot, name, inline tab count, then the fixed `× ⋮ +` actions (`×` and `⋮` appear on hover in reserved slots). A single click anywhere on the row, name included, toggles the section at once; on a workspace with no tabs it selects the workspace instead. Right-click opens the workspace menu, whose first item, **Switch to Workspace**, selects it (disabled for the active one).
 - **Name:** double-click renames inline. The first click toggles the section and the second reverses it from the current height, so the section moves briefly and ends as it started.
-- **Collapsed attention:** a `6px` dot (`erro` for `Stuck`, else `cursor` for `NeedsYou`) when any hidden tab needs attention. It stays visible during inline rename.
-- **Body (expanded only):** an `18px` git subline (plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `2px` rail in the workspace color.
+- **Collapsed attention:** an `8px` ring (`erro` for `Stuck`, else `cursor` for `NeedsYou`) when any hidden tab needs attention. It stays visible during inline rename.
+- **Body (expanded only):** an `18px` git subline aligned to the header (icon under the color dot, branch on the name's x, ending on the `+`; plus a second `18px` "Worktree volume unmounted" line for a broken worktree), then the tab list behind a `2px` rail in the workspace color.
 - **Rows:** only the active tab is tinted (`swatch` at 13% over `carvao`, `papel` at 8% for `default`) with a top-rim highlight and no border; hover uses a fainter tint (6% / 4%).
 - **Dragging:** the source section or tab becomes a ghost slot outlined in `luz`; floating previews use the same borderless rows and drop shadow.
 
@@ -112,7 +112,7 @@ Each workspace picks one of 8 curated muted colors harmonized with `noite` (`#12
 
 ## 9. Circular Tool & Agent Session Badges
 
-Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the row surface for crisp contrast. Sidebar badges are `22px` with a translucent fill and no outline:
+Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the row surface for crisp contrast. Sidebar badges are `22px` with a soft fill lifted from the row surface and no outline:
 
 - **Detection priority:** Agent tools take precedence over host runtimes (`Claude` > `Antigravity` > `Codex` > `mthop`), followed by dev tools (`Rust`, `Node`, `Python`, `Docker`, `Git`, `Editor`, `SSH`), falling back to `Shell`. Matching is linear-time, word-boundary-aware, and bounded to 512 bytes per input.
 - **Smart session titles:** Display priority is trimmed `custom_title` -> trimmed `osc_title` (collapsing raw `user@host:path` prompts to their trailing directory basename or `~`) -> `cwd` basename (Unix `/` and Windows `\`) -> fallback label.
