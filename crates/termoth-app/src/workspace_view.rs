@@ -1,3 +1,4 @@
+mod quota;
 mod resume;
 mod update_flow;
 
@@ -48,8 +49,8 @@ use crate::chrome::agent_view::{
     MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction,
     PeerCursorView, PeerLink, PeerListArea, append_composer_input, append_composer_paste,
     clickable_peer_keys, effective_peer_filter, filter_inline_approvals, group_peers,
-    offline_group_shown, peer_action, render_agent_view, resume_refusal_text,
-    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    offers_account_resume, offline_group_shown, peer_action, render_agent_view,
+    resume_refusal_text, sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -576,6 +577,7 @@ pub struct WorkspaceView {
     peer_notice: Option<PeerNotice>,
     /// No other resume is asked for while one is pending.
     peer_resume: Option<PendingResume>,
+    quota: quota::QuotaState,
     /// A resumed pane opened behind the person, until they see it.
     resumed_behind: Option<PaneId>,
     /// A resume lost its connection: the next one looks for its pane.
@@ -925,6 +927,7 @@ impl WorkspaceView {
             peer_forget: PeerForget::default(),
             peer_notice: None,
             peer_resume: None,
+            quota: quota::QuotaState::default(),
             resumed_behind: None,
             resume_unheard: false,
             peer_press: None,
@@ -1138,6 +1141,7 @@ impl WorkspaceView {
     fn leave_agent_view_surface(&mut self) {
         self.clear_agent_composer();
         self.reset_peer_list_state();
+        self.quota.close_sheet();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -1252,6 +1256,7 @@ impl WorkspaceView {
             || self.daemon_restart_dialog.is_some()
             || self.peer_forget.dialog.is_some()
             || self.update.dialog_open()
+            || self.quota.sheet_open()
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1278,6 +1283,7 @@ impl WorkspaceView {
 
     fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.quota.close_sheet();
         self.palette.close();
         self.daemon_restart_dialog = None;
         self.peer_forget.dialog = None;
@@ -2696,6 +2702,10 @@ impl WorkspaceView {
             self.find_bar.close();
         }
         self.control_plane.set_surface_mode(mode);
+        self.quota.close_sheet();
+        if matches!(mode, SurfaceMode::AgentView) {
+            self.read_quota(false);
+        }
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
             self.reset_peer_list_state();
@@ -2783,6 +2793,7 @@ impl WorkspaceView {
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
         self.reset_peer_list_state();
+        self.quota.close_sheet();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -3411,6 +3422,22 @@ impl WorkspaceView {
                 }
                 true
             }
+            "right" => {
+                let selected = peers.iter().find(|peer| {
+                    Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
+                });
+                let Some(selected) = selected.filter(|peer| offers_account_resume(peer)) else {
+                    return false;
+                };
+                if self.quota.offers_resume() && self.peer_resume.is_none() {
+                    let request = MthopResumeRequest {
+                        key: selected.key,
+                        last_used_at_ms: selected.last_used_at_ms,
+                    };
+                    self.choose_account(request, window, cx);
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -3893,6 +3920,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.reset_quota();
                 let changed = !same_daemon(self.layout_daemon, daemon, restarted);
                 let none_live = existing_panes.is_empty();
                 // A tree with live terminals on the same daemon is kept as it is, and unsaved:
@@ -4038,6 +4066,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.reset_quota();
                 self.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::PaneList {
@@ -4445,7 +4474,9 @@ impl WorkspaceView {
                 connection_generation,
             } => {
                 if self.daemon.is_accepted_generation(connection_generation) {
-                    if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+                    if self.quota.say_slow(STILL_RESUMING) {
+                        // Said where the account was chosen.
+                    } else if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
                         self.say_about_resume(STILL_RESUMING);
                     } else {
                         self.notices.resume_slow = true;
@@ -4469,12 +4500,20 @@ impl WorkspaceView {
                             self.finish_slot_resume(pending, slot, outcome, pane, window, cx);
                         }
                         None => {
-                            self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
+                            self.finish_row_resume(pending, outcome, pane, window, cx);
                             self.resume_next(cx);
                         }
                     }
                 } else {
                     self.find_unheard_resume();
+                }
+            }
+            DaemonUiEvent::MthopQuotaRead {
+                quota,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.take_quota(quota);
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
@@ -6055,6 +6094,7 @@ impl WorkspaceView {
 
         if self.handle_app_restart_key(key, event.is_held, window, cx)
             || self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx)
+            || self.handle_quota_key(key, mods.shift, event.is_held, window, cx)
         {
             cx.stop_propagation();
             cx.notify();
@@ -6538,6 +6578,12 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "l" if in_agent_view => {
+                    self.open_quota(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "v" => {
                     self.toggle_surface_mode(window, cx);
                     cx.stop_propagation();
@@ -6688,7 +6734,7 @@ impl WorkspaceView {
         if in_agent_view
             && !self.agent_composer_focused
             && !mods.modified()
-            && matches!(key, "up" | "down" | "enter" | "escape")
+            && matches!(key, "up" | "down" | "right" | "enter" | "escape")
             && self.handle_peer_cursor_key(key, event.is_held, window, cx)
         {
             cx.stop_propagation();
@@ -7366,7 +7412,10 @@ impl WorkspaceView {
             peer_list_area: self.peer_list_area.clone(),
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
-                || self.update.dialog_open(),
+                || self.update.dialog_open()
+                || self.quota.sheet_open(),
+            quota_low: self.quota.low_accounts(),
+            offer_account_resume: self.quota.offers_resume(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
@@ -8014,6 +8063,24 @@ impl WorkspaceView {
 
     fn build_agent_view_actions(&self, view: WeakEntity<Self>) -> AgentViewActions {
         AgentViewActions {
+            on_open_quota: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_quota(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_choose_account: {
+                let view = view.clone();
+                Rc::new(move |request, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.choose_account(request, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
             on_refresh: {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
@@ -9797,6 +9864,9 @@ impl Render for WorkspaceView {
                 &actions,
             ));
         }
+
+        // Under the dialogs, which take the keys first.
+        root = root.children(self.render_quota(&theme, viewport_size, view.clone()));
 
         if let Some(dialog) = &self.daemon_restart_dialog {
             let restart_actions = DaemonRestartActions {
