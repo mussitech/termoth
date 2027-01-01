@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -30,6 +31,7 @@ use termoth_ui::{
     smart_session_title,
 };
 
+use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel,
     ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES, append_composer_input,
@@ -41,6 +43,7 @@ use crate::chrome::asks_hub::{
     PAYLOAD_TRUNCATION_BYTE_THRESHOLD, can_resolve_ask, format_sha256_short_prefix,
     render_asks_hub,
 };
+use crate::chrome::click_sequence::{ClickSequence, ClickTarget};
 use crate::chrome::context_menu::{
     ContextMenuActions, ContextMenuKind, ContextMenuState, render_context_menu,
 };
@@ -61,8 +64,8 @@ use crate::chrome::settings_sheet::{
     render_settings_sheet,
 };
 use crate::chrome::sidebar::{
-    SidebarActions, SidebarPaneItem, SidebarProjectItem, SidebarTabDragMove, SidebarTabItem,
-    SidebarWorkspaceDragMove, render_sidebar,
+    SIDEBAR_HAIRLINE_WIDTH, SidebarActions, SidebarPaneItem, SidebarProjectItem,
+    SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
 };
 use crate::chrome::split_view::{
     PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
@@ -196,7 +199,7 @@ pub fn resolve_startup_cwd(process_cwd: Option<&Path>, home_dir: Option<&str>) -
     }
 }
 
-/// Derives a friendly default workspace card name from `path` (never `"/"` or lowercase
+/// Derives a friendly default workspace name from `path` (never `"/"` or lowercase
 /// `"workspace"`): maps the user's home directory to `"Home"`, uses the directory basename when
 /// present (e.g. `"termoth"`), and falls back to `"Workspace"`.
 #[must_use]
@@ -370,6 +373,10 @@ pub struct WorkspaceView {
     context_menu: Option<ContextMenuState>,
     live_drag: Option<LiveDragState>,
     last_drag_end: Option<Instant>,
+    sidebar_clicks: Rc<Cell<ClickSequence>>,
+    /// Whether sidebar rows were sliding at the latest press on the sidebar.
+    pressed_while_moving: bool,
+    section_motion: HashMap<ProjectId, SectionMotion>,
     font_size: f32,
     default_cwd: PathBuf,
     home_dir: Option<String>,
@@ -639,6 +646,9 @@ impl WorkspaceView {
             context_menu: None,
             live_drag: None,
             last_drag_end: None,
+            sidebar_clicks: Rc::default(),
+            pressed_while_moving: false,
+            section_motion: HashMap::new(),
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             home_dir,
@@ -837,13 +847,16 @@ impl WorkspaceView {
     }
 
     fn has_modal_or_inline_focus(&self) -> bool {
-        self.inline_rename.is_some()
-            || self.context_menu.is_some()
+        self.inline_rename.is_some() || self.has_overlay() || self.find_bar.open
+    }
+
+    /// A menu or modal layered over the chrome.
+    fn has_overlay(&self) -> bool {
+        self.context_menu.is_some()
             || self.palette.open
             || self.monitor_modal_open
             || self.control_plane.asks_hub.open
             || self.control_plane.settings_open
-            || self.find_bar.open
     }
 
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1249,6 +1262,14 @@ impl WorkspaceView {
 
     fn start_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
+        // A drag from the second press of a name double-click undoes the first click's toggle,
+        // before the snapshot a cancelled drag returns to.
+        if let (_, Some((project_id, true))) = self.sidebar_clicks.get().release()
+            && self.workspace.toggle_project_collapsed(project_id).is_ok()
+        {
+            self.schedule_ui_state_save();
+        }
+        self.forget_sidebar_clicks();
         self.live_drag = Some(LiveDragState {
             kind,
             pre_drag_workspace: self.workspace.clone(),
@@ -1257,8 +1278,44 @@ impl WorkspaceView {
         });
     }
 
+    fn forget_sidebar_clicks(&self) {
+        self.sidebar_clicks.set(self.sidebar_clicks.get().forget());
+    }
+
     fn is_post_drop_click_suppressed(&self) -> bool {
         should_suppress_post_drop_click(self.last_drag_end, Instant::now())
+    }
+
+    /// A click aimed at a sliding row can hit its neighbour, whether the rows were moving at the
+    /// press or are moving at the release.
+    fn is_row_target_unsettled(&self) -> bool {
+        self.pressed_while_moving || self.is_accordion_animating()
+    }
+
+    /// Rows slide while a section opens or closes.
+    fn is_accordion_animating(&self) -> bool {
+        let now = Instant::now();
+        self.section_motion.values().any(|m| m.is_running(now))
+    }
+
+    /// Records section open/close changes, whatever caused them, before the sidebar renders.
+    fn sync_section_motion(&mut self, animate: bool) {
+        let now = Instant::now();
+        let projects = self.workspace.projects();
+        self.section_motion
+            .retain(|id, _| projects.iter().any(|p| p.id == *id));
+        if let Some(ClickTarget::WorkspaceName(id)) = self.sidebar_clicks.get().origin()
+            && !projects.iter().any(|p| p.id == id)
+        {
+            self.sidebar_clicks.set(self.sidebar_clicks.get().forget());
+        }
+        for project in projects {
+            let open = !project.collapsed;
+            self.section_motion
+                .entry(project.id)
+                .or_insert_with(|| SectionMotion::new(open))
+                .observe(open, animate, now);
+        }
     }
 
     fn ensure_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
@@ -1435,7 +1492,7 @@ impl WorkspaceView {
         false
     }
 
-    fn handle_live_sidebar_card_enter(
+    fn handle_live_sidebar_section_enter(
         &mut self,
         tab_id: TabId,
         target_project_id: ProjectId,
@@ -1562,6 +1619,7 @@ impl WorkspaceView {
         if self.sidebar_open != open {
             self.daemon.hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
             self.sidebar_open = open;
+            self.forget_sidebar_clicks();
             if !open {
                 self.hovered_sidebar_project = None;
                 self.hovered_sidebar_tab = None;
@@ -1590,6 +1648,74 @@ impl WorkspaceView {
             self.schedule_ui_state_save();
         }
         self.sync_focus(window, cx);
+    }
+
+    fn switch_workspace(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_inline_rename_if_active(window, cx);
+        self.blur_agent_composer();
+        let prev_pane = self.workspace.active_pane();
+        let _ = self.workspace.select_project(project_id);
+        self.reconcile_agent_composer_target();
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn click_workspace_header(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_post_drop_click_suppressed() {
+            return;
+        }
+        let Some(empty) = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.tabs.is_empty())
+        else {
+            return;
+        };
+        // With no tab row to click, the header is also how an empty workspace gets selected.
+        if empty {
+            self.switch_workspace(project_id, window, cx);
+        }
+        self.toggle_collapse_workspace(project_id, window, cx);
+        self.sidebar_clicks
+            .set(self.sidebar_clicks.get().toggled(project_id));
+        cx.notify();
+    }
+
+    fn double_click_workspace_name(
+        &mut self,
+        project_id: ProjectId,
+        reverse_toggle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_post_drop_click_suppressed() {
+            return;
+        }
+        if reverse_toggle {
+            self.toggle_collapse_workspace(project_id, window, cx);
+        }
+        self.start_inline_rename(
+            RenameTarget::Workspace(project_id),
+            RenameSurface::Sidebar,
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     fn is_pane_pinned_single_tab(&self, pane_id: PaneId) -> bool {
@@ -5166,6 +5292,7 @@ impl WorkspaceView {
     }
 
     fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
+        let now = Instant::now();
         let active_project_id = self.workspace.active_project_id();
         self.workspace
             .projects()
@@ -5227,6 +5354,11 @@ impl WorkspaceView {
                     name: SharedString::from(self.sanitize(&project.name)),
                     color: project.color,
                     collapsed: project.collapsed,
+                    body_mounted: !project.collapsed
+                        || self
+                            .section_motion
+                            .get(&project.id)
+                            .is_some_and(|m| m.is_running(now)),
                     active: is_active_project,
                     hovered: self.hovered_sidebar_project == Some(project.id),
                     git,
@@ -5363,6 +5495,15 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
                         cx.notify();
+                    });
+                })
+            },
+            on_switch_workspace: {
+                let view = view.clone();
+                Rc::new(move |project_id, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.dismiss_context_menu(window, cx);
+                        this.switch_workspace(project_id, window, cx);
                     });
                 })
             },
@@ -5975,37 +6116,28 @@ impl Render for WorkspaceView {
 
         // Sidebar wiring (always mounted inside an interruptible critically damped spring drawer).
         let sidebar_element = {
+            if self.has_overlay() {
+                self.forget_sidebar_clicks();
+            }
+            // Drags snap the accordions so drop-target geometry never moves under the pointer.
+            let animate_accordion = !theme.source.reduced_motion && self.live_drag.is_none();
+            self.sync_section_motion(animate_accordion);
             let sidebar_projects = self.build_sidebar_items();
             let sidebar_actions = SidebarActions {
-                on_select_project: {
-                    let view = view.clone();
-                    Rc::new(move |project_id, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            if this.is_post_drop_click_suppressed() {
-                                return;
-                            }
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.blur_agent_composer();
-                            let prev_pane = this.workspace.active_pane();
-                            let _ = this.workspace.select_project(project_id);
-                            this.reconcile_agent_composer_target();
-                            this.evict_hidden_tab_images(Some(window), cx);
-                            this.resync_visible_kitty_images(cx);
-                            this.sync_find_after_pane_switch(prev_pane, cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
                 on_toggle_collapse_project: {
                     let view = view.clone();
                     Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.is_post_drop_click_suppressed() {
-                                return;
-                            }
-                            this.toggle_collapse_workspace(project_id, window, cx);
-                            cx.notify();
+                            this.click_workspace_header(project_id, window, cx);
+                        });
+                    })
+                },
+                clicks: Rc::clone(&self.sidebar_clicks),
+                on_press: {
+                    let view = view.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, _| {
+                            this.pressed_while_moving = this.is_accordion_animating();
                         });
                     })
                 },
@@ -6013,6 +6145,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.action_close_workspace(project_id, window, cx);
                             cx.notify();
                         });
@@ -6047,20 +6182,16 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_start_rename_workspace: {
+                on_double_click_workspace_name: {
                     let view = view.clone();
-                    Rc::new(move |project_id, window, cx| {
+                    Rc::new(move |project_id, reverse_toggle, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.is_post_drop_click_suppressed() {
-                                return;
-                            }
-                            this.start_inline_rename(
-                                RenameTarget::Workspace(project_id),
-                                RenameSurface::Sidebar,
+                            this.double_click_workspace_name(
+                                project_id,
+                                reverse_toggle,
                                 window,
                                 cx,
                             );
-                            cx.notify();
                         });
                     })
                 },
@@ -6068,6 +6199,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, pos, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             if let Some(proj) = this
                                 .workspace
                                 .projects()
@@ -6075,12 +6209,14 @@ impl Render for WorkspaceView {
                                 .find(|p| p.id == project_id)
                             {
                                 let current_color = proj.color;
+                                let active = this.workspace.active_project_id() == Some(project_id);
                                 let collapsed = proj.collapsed;
                                 this.open_context_menu(
                                     ContextMenuKind::Workspace {
                                         project_id,
                                         current_color,
                                         collapsed,
+                                        active,
                                     },
                                     pos,
                                     window,
@@ -6132,6 +6268,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.action_close_tab(tab_id, window, cx);
                             cx.notify();
                         });
@@ -6141,6 +6280,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.action_toggle_pin_tab(tab_id);
                             this.sync_focus(window, cx);
@@ -6167,11 +6309,12 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_drag_enter_card: {
+                on_drag_enter_section: {
                     let view = view.clone();
                     Rc::new(move |tab_id, target_project_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.handle_live_sidebar_card_enter(tab_id, target_project_id, cx) {
+                            if this.handle_live_sidebar_section_enter(tab_id, target_project_id, cx)
+                            {
                                 cx.notify();
                             }
                         });
@@ -6199,6 +6342,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, tab_id, pos, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             let pinned = this
                                 .workspace
                                 .projects()
@@ -6279,6 +6425,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |tab_id, pane_id, pos, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             let (zoomed, can_zoom) = this
                                 .workspace
                                 .projects()
@@ -6308,6 +6457,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if this.is_row_target_unsettled() {
+                                return;
+                            }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.action_new_tab_in_project(project_id, cx);
                             this.sync_focus(window, cx);
@@ -6345,6 +6497,7 @@ impl Render for WorkspaceView {
                 self.inline_rename.as_ref(),
                 dragging_workspace,
                 dragging_tab,
+                animate_accordion,
                 &sidebar_actions,
             )
         };
@@ -6681,7 +6834,7 @@ impl Render for WorkspaceView {
         // spring sidebar drawer. Stable `ElementId` preserves position/velocity across rapid
         // mid-flight retargets while defaulting first-mount position to `sidebar_target`.
         let sidebar_width = f32::from(theme.geometry.sidebar_width);
-        let inner_sidebar_width = (sidebar_width - 1.0).max(0.0);
+        let inner_sidebar_width = (sidebar_width - SIDEBAR_HAIRLINE_WIDTH).max(0.0);
         let drawer_hairline = chrome_hairline(&theme);
         let drawer_bg = theme.colors.carvao;
         let sidebar_target = if self.sidebar_open { 1.0_f32 } else { 0.0_f32 };
