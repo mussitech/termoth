@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size, Stateful,
-    StatefulInteractiveElement, Styled, div, ease_out_quint, px,
+    StatefulInteractiveElement, Styled, div, ease_out_quint, prelude::FluentBuilder, px,
 };
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, PaneId, PendingAskPriority, PendingAskSource,
@@ -445,11 +445,13 @@ pub(crate) fn ask_item_key(item: &AsksHubAskItem) -> String {
 /// Shared resolution feedback banner reused by both the Pending Asks Hub and Page 2 Agent View.
 ///
 /// Callers supply a unique `id_prefix` (`"asks-hub"` vs `"agent-view"`) and outer border/padding
-/// styling so both surfaces share one source of truth with disjoint GPUI element IDs.
+/// styling so both surfaces share one source of truth with disjoint GPUI element IDs. The message
+/// is cut to one line unless `wrap` is set.
 pub(crate) fn render_feedback_banner(
     theme: &TermothTheme,
     feedback: &AsksHubFeedback,
     id_prefix: &str,
+    wrap: bool,
     on_dismiss: UiAction,
 ) -> Div {
     let (body_font, _, _) = ui_body_font(theme);
@@ -503,7 +505,7 @@ pub(crate) fn render_feedback_banner(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .truncate()
+                        .when(!wrap, |message| message.truncate())
                         .font(body_font)
                         .text_size(px(12.0))
                         .line_height(px(16.0))
@@ -1362,6 +1364,7 @@ pub fn render_asks_hub(
             theme,
             fb,
             "asks-hub",
+            false,
             Rc::clone(&actions.on_dismiss_feedback),
         )
         .px(theme.geometry.spacing_md)
@@ -1373,6 +1376,8 @@ pub fn render_asks_hub(
             theme,
             summary,
             "asks-hub-dismiss",
+            // Its reasons are said nowhere else.
+            true,
             Rc::clone(&actions.on_dismiss_dismiss_report),
         )
         .px(theme.geometry.spacing_md)

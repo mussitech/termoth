@@ -14,8 +14,8 @@ use crate::chrome::asks_hub::badge_chip;
 use crate::chrome::scroll_hint::{ScrollHint, scroll_hint, watch_scroll_hint};
 use crate::chrome::segmented::{segment, segmented_track};
 use crate::chrome::{
-    UiAction, UiCallback, caption_font, chrome_hairline, overlay_hairline, ui_body_font,
-    ui_label_font,
+    UiAction, UiCallback, caption_font, chrome_hairline, overlay_hairline, text_tooltip,
+    ui_body_font, ui_label_font,
 };
 use crate::workspace_view::ASKS_HUB_REORDER_ACTION_GUARD;
 
@@ -167,6 +167,10 @@ pub struct ListedName {
     pub asked: Option<(SharedString, SharedString)>,
     /// Text from outside the app, on its own line.
     pub quote: Option<SharedString>,
+    /// Text from outside the app, cut to the room its row has free.
+    pub start: Option<SharedString>,
+    /// All of `quote` or `start`, for its tooltip.
+    pub whole: Option<SharedString>,
     pub note: Option<SharedString>,
 }
 
@@ -341,7 +345,17 @@ pub fn render_confirmation(
                         .line_height(body_lh)
                         .text_color(theme.colors.texto)
                         .child(text.body)
-                        .children(text.names.into_iter().map(|listed| {
+                        .children(text.names.into_iter().enumerate().map(|(index, listed)| {
+                            let with_whole = |element: gpui::Div, part: &str| {
+                                let element =
+                                    element.id(SharedString::from(format!("{id}-{part}-{index}")));
+                                match listed.whole.clone() {
+                                    Some(whole) => {
+                                        element.tooltip(text_tooltip(theme, vec![whole]))
+                                    }
+                                    None => element,
+                                }
+                            };
                             let mut names = div()
                                 .min_w(px(0.0))
                                 .flex()
@@ -361,6 +375,14 @@ pub fn render_confirmation(
                                 .justify_between()
                                 .gap(theme.geometry.spacing_sm)
                                 .child(names)
+                                .children(listed.start.map(|start| {
+                                    with_whole(div(), "start")
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_color(theme.colors.apagado)
+                                        .child(start)
+                                }))
                                 .children(listed.note.map(|note| {
                                     div()
                                         .flex_shrink_0()
@@ -373,7 +395,7 @@ pub fn render_confirmation(
                                 .gap(theme.geometry.spacing_xs)
                                 .child(row)
                                 .children(listed.quote.map(|quote| {
-                                    div()
+                                    with_whole(div(), "quote")
                                         .w_full()
                                         .text_color(theme.colors.apagado)
                                         .child(div().w_full().line_clamp(2).child(quote))

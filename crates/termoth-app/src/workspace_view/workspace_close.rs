@@ -376,6 +376,8 @@ impl WorkspaceView {
             names: vec![ListedName {
                 asked: None,
                 quote: None,
+                start: None,
+                whole: None,
                 name: self.sanitize(&project.name).into(),
                 note: None,
             }],

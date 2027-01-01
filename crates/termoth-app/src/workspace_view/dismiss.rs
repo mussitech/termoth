@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, ScrollHandle, SharedString, WeakEntity};
-use termoth_protocol::{MthopDismissSupport, PendingAskSummary};
+use termoth_protocol::{MAX_PROTOCOL_TEXT_BYTES, MthopDismissSupport, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
 use super::{WorkspaceView, unix_now_ms};
@@ -17,6 +17,7 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, PressGuard, render_confirmation,
 };
 use crate::chrome::peer_actions::{DialogFocus, ForgetAge};
+use crate::chrome::sanitize_display_text_opt;
 use crate::chrome::scroll_hint::scroll_by_key;
 use crate::control_plane_state::agent_question_parties;
 use crate::runtime::{DismissRun, DismissStop, DismissSupportAnswer};
@@ -116,7 +117,7 @@ impl WorkspaceView {
             None => (self.sanitize(&ask.title), None),
         };
         let question = if quoted {
-            self.sanitize(&ask.detail)
+            sanitize_display_text_opt(self.redactor.as_ref(), &ask.detail, MAX_PROTOCOL_TEXT_BYTES)
         } else {
             String::new()
         };
@@ -129,7 +130,7 @@ impl WorkspaceView {
             return;
         }
         let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
-            self.question_target(ask, ask_id == Some(ask.ask_id.as_str()))
+            self.question_target(ask, ask_id.is_none_or(|id| id == ask.ask_id))
         });
         let presses = PressGuard::new(Instant::now());
         let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);

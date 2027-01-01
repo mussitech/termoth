@@ -24,6 +24,18 @@ const AGES: [ForgetAge; 3] = [ForgetAge::Day, ForgetAge::Week, ForgetAge::Month]
 /// How much of a question tells it from another of the same two.
 const EXCERPT_CHARS: usize = 90;
 
+/// How much of a question its tooltip holds: what fits the smallest window.
+const TOOLTIP_CHARS: usize = 1_000;
+
+/// The first `max` characters of `line`, marked when that is not all of it.
+fn cut(line: &str, max: usize) -> String {
+    let mut start: String = line.chars().take(max).collect();
+    if start.len() < line.len() {
+        start.push('…');
+    }
+    start
+}
+
 /// A question as the person saw it. Every text is already sanitised.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DismissTarget {
@@ -32,6 +44,8 @@ pub struct DismissTarget {
     pub asked: Option<String>,
     /// The start of the question, on one line.
     pub excerpt: String,
+    /// The question for the excerpt's tooltip, on one line.
+    pub whole: String,
     pub request: MthopDismissRequest,
 }
 
@@ -44,14 +58,11 @@ impl DismissTarget {
         question: &str,
     ) -> Self {
         let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut excerpt: String = line.chars().take(EXCERPT_CHARS).collect();
-        if excerpt.len() < line.len() {
-            excerpt.push('…');
-        }
         Self {
             name,
             asked,
-            excerpt,
+            excerpt: cut(&line, EXCERPT_CHARS),
+            whole: cut(&line, TOOLTIP_CHARS),
             request: MthopDismissRequest {
                 ask_id: ask.ask_id.clone(),
                 title: ask.title.clone(),
@@ -212,7 +223,8 @@ impl DismissDialog {
                 format!("Dismiss {total}"),
             )
         };
-        // One question is told from another of the same two by what it says.
+        // One question is told from another of the same two by what it says: on its own line
+        // when it is the only one, else in what its row has free.
         let one = self.age.is_none();
         let names = picked
             .into_iter()
@@ -226,7 +238,9 @@ impl DismissDialog {
                 }),
                 name: target.name.into(),
                 asked: target.asked.map(|asked| ("asks".into(), asked.into())),
-                quote: (one && !target.excerpt.is_empty()).then(|| target.excerpt.into()),
+                quote: (one && !target.excerpt.is_empty()).then(|| target.excerpt.clone().into()),
+                start: (!one && !target.excerpt.is_empty()).then(|| target.excerpt.into()),
+                whole: (!target.whole.is_empty()).then(|| target.whole.into()),
             })
             .collect();
         ConfirmationText {
