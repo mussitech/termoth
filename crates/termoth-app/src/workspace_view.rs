@@ -829,34 +829,41 @@ impl WorkspaceView {
         self.agent_composer_notice = None;
     }
 
-    /// Keeps a draft through a reconnect to the same daemon, on the terminal it was written for.
-    fn keep_agent_composer_draft(&mut self, live: &[PaneSummary]) {
+    /// The draft keeps its text and loses its terminal; it cannot be sent until the composer
+    /// is focused again.
+    fn release_agent_composer_target(&mut self) {
+        self.agent_composer_focused = false;
+        self.agent_composer_target = None;
+        self.agent_composer_notice = None;
+    }
+
+    /// A reconnect never discards the draft. It stays on its terminal while the same daemon
+    /// still has it. Otherwise it follows the active terminal, and cannot be sent until the
+    /// user focuses the composer again.
+    fn carry_agent_composer_draft(
+        &mut self,
+        pinned: Option<PaneId>,
+        same_daemon: bool,
+        live: &HashSet<PaneId>,
+    ) {
         self.blur_agent_composer();
-        let kept = !self.agent_composer_draft.is_empty()
-            && self.agent_composer_target.is_some_and(|target| {
-                live.iter().any(|pane| pane.pane_id == target)
-                    && self.workspace.select_pane(target).is_ok()
+        self.agent_composer_target =
+            carried_draft_target(pinned, same_daemon, live).filter(|target| {
+                !self.agent_composer_draft.is_empty() && self.workspace.select_pane(*target).is_ok()
             });
-        if !kept {
-            self.clear_agent_composer();
-        }
     }
 
     fn reconcile_agent_composer_target(&mut self) {
-        // Nothing can be sent until a daemon answers, which decides what happens to the draft.
+        // Nothing can be sent until a daemon answers, which decides where the draft goes.
         if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
             return;
         }
-        let current_resolved = self.resolve_agent_composer_target_pane();
-        if self
-            .agent_composer_target
-            .is_some_and(|pinned| Some(pinned) != current_resolved)
-            || (current_resolved.is_none()
-                && (self.agent_composer_focused
-                    || !self.agent_composer_draft.is_empty()
-                    || self.agent_composer_notice.is_some()))
-        {
-            self.clear_agent_composer();
+        let pinned = self.agent_composer_target;
+        let lives = pinned.is_some_and(|pane| self.workspace.contains_pane(pane));
+        match draft_target(pinned, self.resolve_agent_composer_target_pane(), lives) {
+            DraftTarget::Discard => self.clear_agent_composer(),
+            DraftTarget::Pinned(None) if pinned.is_some() => self.release_agent_composer_target(),
+            DraftTarget::Pinned(_) => {}
         }
     }
 
@@ -875,10 +882,9 @@ impl WorkspaceView {
         let before_blocking = self
             .is_approval_surface_visible()
             .then(|| self.blocking_ask_order());
-        if self.control_plane.timeline_filter_pane == Some(pane_id)
-            || self.agent_composer_target == Some(pane_id)
-        {
-            self.clear_agent_composer();
+        // A restarted terminal is still in the tree here, so the reconcile cannot tell.
+        if self.agent_composer_target == Some(pane_id) {
+            self.release_agent_composer_target();
         }
         if self.control_plane.on_pane_closed(pane_id) {
             self.expanded_timeline_events.clear();
@@ -2108,7 +2114,7 @@ impl WorkspaceView {
             return;
         }
         let Some(target) = self.resolve_agent_composer_target_pane() else {
-            self.clear_agent_composer();
+            self.agent_composer_focused = false;
             return;
         };
         if self
@@ -2178,6 +2184,10 @@ impl WorkspaceView {
         {
             self.blur_agent_composer();
             return true;
+        }
+        // A send drawn before a reconnect: the draft has no terminal until focused again.
+        if self.agent_composer_target.is_none() {
+            return false;
         }
         let current_resolved = self.resolve_agent_composer_target_pane();
         let pane_exists = self.workspace.contains_pane(expected_target);
@@ -2793,7 +2803,7 @@ impl WorkspaceView {
         self.asks_hub_action_guard_until = None;
         self.truncated_ask_ids.clear();
         self.agent_view_expanded_ask_id = None;
-        // The draft stays until another daemon answers: the shutdown may be refused.
+        // Blurred only: the draft outlives the restart.
         self.blur_agent_composer();
         self.expanded_timeline_events.clear();
         self.control_plane.on_disconnected();
@@ -3062,11 +3072,10 @@ impl WorkspaceView {
                     None => (None, false),
                 };
                 self.layout_daemon = daemon;
-                if changed {
-                    self.clear_agent_composer();
-                } else {
-                    self.keep_agent_composer_draft(&existing_panes);
-                }
+                // Set aside while the terminals are listed: a reconcile here would judge the
+                // draft against a half-built tree.
+                let pinned = self.agent_composer_target.take();
+                let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
                 self.sync_existing_panes(existing_panes, window, cx);
                 if rebuild {
                     let reselected =
@@ -3074,6 +3083,12 @@ impl WorkspaceView {
                     if !reselected && !changed {
                         self.select_workspace_with_tabs();
                     }
+                    self.sync_focus(window, cx);
+                }
+                let prev_pane = self.workspace.active_pane();
+                self.carry_agent_composer_draft(pinned, !changed, &live);
+                if self.workspace.active_pane() != prev_pane {
+                    self.sync_find_after_pane_switch(prev_pane, cx);
                     self.sync_focus(window, cx);
                 }
                 // No workspace at all: `sync_existing_panes` asked for the first terminal.
@@ -3104,12 +3119,10 @@ impl WorkspaceView {
             DaemonUiEvent::ConnectionFailed {
                 connection_generation,
                 message,
+                retry,
             } => {
-                if self
-                    .control_plane
-                    .active_connection_generation()
-                    .is_some_and(|active| active != connection_generation)
-                {
+                // Also while waiting, when no connection is active to compare against.
+                if !self.daemon.is_current_generation(connection_generation) {
                     return;
                 }
                 self.daemon_state = DaemonConnectionState::Disconnected;
@@ -3129,6 +3142,9 @@ impl WorkspaceView {
                 }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                if retry {
+                    self.daemon.wait_for_daemon(connection_generation);
+                }
             }
             DaemonUiEvent::Disconnected {
                 connection_generation,
@@ -3150,6 +3166,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::PaneList {
                 panes,
@@ -3779,6 +3796,7 @@ impl WorkspaceView {
             return;
         }
 
+        let selection = Selection::of(&self.workspace);
         let mut attached_any = false;
         for pane_id in ordered_ids {
             let Some(summary) = summary_by_id.get(&pane_id) else {
@@ -3830,6 +3848,9 @@ impl WorkspaceView {
             self.refresh_tab_metadata_for_pane(pane_id);
             self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
+        }
+        if let Some(selection) = selection {
+            selection.restore(&mut self.workspace);
         }
 
         if attached_any {
@@ -8417,6 +8438,62 @@ impl Render for WorkspaceView {
 const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
 
 /// Footer text for a daemon error, built only from fixed strings.
+/// What becomes of the composer draft's terminal after the terminals or the selection changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftTarget {
+    /// `None` is a draft without a terminal, which no pane closing can discard.
+    Pinned(Option<PaneId>),
+    /// The person moved to another terminal.
+    Discard,
+}
+
+/// `lives` says whether the pinned terminal is still there.
+fn draft_target(pinned: Option<PaneId>, resolved: Option<PaneId>, lives: bool) -> DraftTarget {
+    match pinned.filter(|_| lives) {
+        Some(target) if resolved != Some(target) => DraftTarget::Discard,
+        kept => DraftTarget::Pinned(kept),
+    }
+}
+
+/// Another daemon reuses pane ids, so an old one is never looked up there.
+fn carried_draft_target(
+    pinned: Option<PaneId>,
+    same_daemon: bool,
+    live: &HashSet<PaneId>,
+) -> Option<PaneId> {
+    pinned.filter(|target| same_daemon && live.contains(target))
+}
+
+/// The active terminal and each workspace's active tab, so that terminals learned from the
+/// daemon take no place that was already taken.
+struct Selection {
+    project: ProjectId,
+    tabs: Vec<(ProjectId, TabId)>,
+}
+
+impl Selection {
+    /// `None` while there is no active terminal to keep.
+    fn of(tree: &WorkspaceTree) -> Option<Self> {
+        tree.active_pane()?;
+        Some(Self {
+            project: tree.active_project_id()?,
+            tabs: tree
+                .projects()
+                .iter()
+                .map(|p| (p.id, p.active_tab))
+                .collect(),
+        })
+    }
+
+    fn restore(self, tree: &mut WorkspaceTree) {
+        for (project, tab) in self.tabs {
+            // Fails for a workspace that had no tab, which keeps the new one.
+            let _ = tree.select_tab(project, tab);
+        }
+        let _ = tree.select_project(self.project);
+    }
+}
+
 fn daemon_error_notice(context: &str, reason: Option<&'static str>) -> String {
     let what = match context {
         "restart_daemon" => return RESTART_DAEMON_FAILED.to_owned(),
@@ -8580,5 +8657,60 @@ fn parse_tab_shortcut_index(key: &str) -> Option<usize> {
         #[cfg(not(target_os = "macos"))]
         "(" => Some(9),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_composer_draft_is_discarded_only_when_the_person_moves_away()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mine, other) = (PaneId(1), PaneId(2));
+        let mut tree = WorkspaceTree::new();
+        tree.add_project(ProjectId(1), "p", "/p", TabId(1), "t", mine)?;
+        let selection = Selection::of(&tree).ok_or("no selection")?;
+        tree.add_tab(ProjectId(1), TabId(2), "t", other)?;
+        selection.restore(&mut tree);
+        let after_unknown_pane = tree.active_pane();
+
+        let live = HashSet::from([mine, other]);
+        let kept = DraftTarget::Pinned(Some(mine));
+        let released = DraftTarget::Pinned(None);
+        for (case, got, want) in [
+            (
+                "same daemon with an unknown pane",
+                draft_target(
+                    carried_draft_target(Some(mine), true, &live),
+                    after_unknown_pane,
+                    true,
+                ),
+                kept,
+            ),
+            (
+                "new daemon reusing the id",
+                DraftTarget::Pinned(carried_draft_target(Some(mine), false, &live)),
+                released,
+            ),
+            (
+                "filter pane closes under a draft without a terminal",
+                draft_target(None, Some(mine), false),
+                released,
+            ),
+            (
+                "own terminal exits",
+                draft_target(Some(mine), Some(other), false),
+                released,
+            ),
+            (
+                "the person selects another terminal",
+                draft_target(Some(mine), Some(other), true),
+                DraftTarget::Discard,
+            ),
+        ] {
+            assert_eq!(got, want, "{case}");
+        }
+        Ok(())
     }
 }
