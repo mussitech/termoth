@@ -168,7 +168,8 @@ enum CtlAction {
         #[arg(long)]
         shell: Option<String>,
         /// Working directory for the spawned process; a relative path starts from the current
-        /// directory. An unusable directory prints a warning and opens the default one.
+        /// directory. An unusable directory prints a warning and opens the default one. A path that
+        /// is empty, ends in whitespace or is not valid UTF-8 is refused.
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Initial terminal column width.
