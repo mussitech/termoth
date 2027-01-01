@@ -1,6 +1,7 @@
 mod agent_bar;
 mod dismiss;
 mod local_files;
+mod quota;
 mod resume;
 mod update_flow;
 mod workspace_close;
@@ -55,8 +56,8 @@ use crate::chrome::agent_view::{
     MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction,
     PeerCursorView, PeerLink, PeerListArea, append_composer_input, append_composer_paste,
     clickable_peer_keys, effective_peer_filter, filter_inline_approvals, group_peers,
-    offline_group_shown, peer_action, render_agent_view, resume_refusal_text,
-    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    offers_account_resume, offline_group_shown, peer_action, render_agent_view,
+    resume_refusal_text, sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -192,17 +193,26 @@ enum JumpTrigger {
     Direct,
 }
 
-/// Keeps the `Enter` that made a jump from reaching the terminal while it auto-repeats. It
-/// cannot trust `is_held`: gpui on X11 never sets it, and may send a key-up between repeats.
+/// Keeps the `Enter` that made a jump, or the key that acted in a sheet, from reaching what
+/// comes next while it auto-repeats. It cannot trust `is_held`: gpui on X11 never sets it, and
+/// may send a key-up between repeats.
 #[derive(Debug, Default)]
 struct EnterRepeatGuard {
-    /// The last `Enter` press it counts from; `None` when it is off.
+    /// The last press it counts from; `None` when it is off.
     last_press: Option<Instant>,
+    /// It counts `Space`, not `Enter`.
+    space: bool,
 }
 
 impl EnterRepeatGuard {
     fn arm(&mut self, now: Instant) {
         self.last_press = Some(now);
+        self.space = false;
+    }
+
+    fn arm_space(&mut self, now: Instant) {
+        self.last_press = Some(now);
+        self.space = true;
     }
 
     fn disarm(&mut self) {
@@ -210,12 +220,13 @@ impl EnterRepeatGuard {
     }
 
     /// Whether to drop this key press. A dropped one extends the guard; any other ends it.
-    fn drops(&mut self, is_enter: bool, is_held: bool, now: Instant) -> bool {
+    fn drops(&mut self, key: &str, is_held: bool, now: Instant) -> bool {
         let Some(last) = self.last_press else {
             return false;
         };
-        let repeat =
-            is_enter && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
+        let armed = if self.space { "space" } else { "enter" };
+        let repeat = key == armed
+            && (is_held || now.saturating_duration_since(last) < ENTER_REPEAT_QUIET_GAP);
         self.last_press = repeat.then_some(now);
         repeat
     }
@@ -597,6 +608,7 @@ pub struct WorkspaceView {
     peer_notice: Option<PeerNotice>,
     /// No other resume is asked for while one is pending.
     peer_resume: Option<PendingResume>,
+    quota: quota::QuotaState,
     /// A resumed pane opened behind the person, until they see it.
     resumed_behind: Option<PaneId>,
     /// A resume lost its connection: the next one looks for its pane.
@@ -954,6 +966,7 @@ impl WorkspaceView {
             pane_pids: (None, Vec::new()),
             peer_notice: None,
             peer_resume: None,
+            quota: quota::QuotaState::default(),
             resumed_behind: None,
             resume_unheard: false,
             peer_press: None,
@@ -1168,6 +1181,7 @@ impl WorkspaceView {
     fn leave_agent_view_surface(&mut self) {
         self.clear_agent_composer();
         self.reset_peer_list_state();
+        self.quota.close_sheet();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -1283,6 +1297,7 @@ impl WorkspaceView {
             || self.daemon_restart_dialog.is_some()
             || self.peer_forget.dialog.is_some()
             || self.update.dialog_open()
+            || self.quota.sheet_open()
             || self.workspace_close.is_some()
     }
 
@@ -1310,6 +1325,7 @@ impl WorkspaceView {
 
     fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.quota.close_sheet();
         self.palette.close();
         self.daemon_restart_dialog = None;
         self.peer_forget.dialog = None;
@@ -2732,6 +2748,10 @@ impl WorkspaceView {
             self.find_bar.close();
         }
         self.control_plane.set_surface_mode(mode);
+        self.quota.close_sheet();
+        if matches!(mode, SurfaceMode::AgentView) {
+            self.read_quota(false);
+        }
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
             self.reset_peer_list_state();
@@ -2819,6 +2839,7 @@ impl WorkspaceView {
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
         self.reset_peer_list_state();
+        self.quota.close_sheet();
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -3230,18 +3251,34 @@ impl WorkspaceView {
             // The new tab takes the focus: a held `Enter` must not reach its terminal.
             self.enter_repeat_guard.arm(Instant::now());
         }
+        self.send_peer_resume(session, None, cx);
+    }
+
+    /// Asks the daemon to resume from the peer list, on `account` when one was chosen, unless
+    /// a resume is running. `true` once asked.
+    fn send_peer_resume(
+        &mut self,
+        session: MthopResumeRequest,
+        account: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
-            return;
+            return false;
         }
         self.peer_notice = None;
         let size = self.default_terminal_size(cx);
-        if self.daemon.resume_mthop_session(session, size) {
+        let sent = match account {
+            Some(account) => self.daemon.resume_mthop_session_on(session, size, account),
+            None => self.daemon.resume_mthop_session(session, size),
+        };
+        if sent {
             self.peer_resume = Some(PendingResume {
                 key: session.key,
                 asked: self.person_at(),
                 slot: None,
             });
         }
+        sent
     }
 
     /// Says something about a resume where the person can see it: over the peer list, or in the
@@ -3267,34 +3304,25 @@ impl WorkspaceView {
         }
     }
 
-    fn finish_peer_resume(
+    /// The pane a resume from the peer list opened, or why there is none.
+    fn read_resume_outcome(
         &mut self,
-        asked: PersonAt,
         outcome: Result<MthopResumeOutcome, String>,
-        pane: ResumedPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        pane: &ResumedPane,
+    ) -> Result<PaneId, SharedString> {
         match outcome {
             Ok(MthopResumeOutcome::Started(pane_id))
-            | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(pane_id)))) =>
-            {
-                self.show_resumed(asked, pane_id, pane, window, cx);
+            | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(pane_id)))) => {
+                Ok(pane_id)
             }
-            Ok(MthopResumeOutcome::Refused(why)) => {
-                self.say_about_resume(resume_refusal_text(why));
-            }
-            Ok(MthopResumeOutcome::Failed(reason)) => {
-                let reason = self.sanitize(&reason);
-                self.say_about_resume(reason);
-            }
+            Ok(MthopResumeOutcome::Refused(why)) => Err(resume_refusal_text(why).into()),
+            Ok(MthopResumeOutcome::Failed(reason)) => Err(self.sanitize(&reason).into()),
             Err(reason) => {
                 // The request may have gone through all the same.
                 self.daemon.list_panes();
                 // On a lost connection that list is dropped: list again after the next one.
                 self.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                let reason = self.sanitize(&reason);
-                self.say_about_resume(reason);
+                Err(self.sanitize(&reason).into())
             }
         }
     }
@@ -3450,6 +3478,22 @@ impl WorkspaceView {
                     } else if let Some(action) = shown.filter(|_| aimed == shown) {
                         self.run_peer_action(action, JumpTrigger::Enter, window, cx);
                     }
+                }
+                true
+            }
+            "right" => {
+                let selected = peers.iter().find(|peer| {
+                    Some(peer.key) == self.agent_peer_cursor && keys.contains(&peer.key)
+                });
+                let Some(selected) = selected.filter(|peer| offers_account_resume(peer)) else {
+                    return false;
+                };
+                if self.daemon.takes_quota() && self.peer_resume.is_none() {
+                    let request = MthopResumeRequest {
+                        key: selected.key,
+                        last_used_at_ms: selected.last_used_at_ms,
+                    };
+                    self.choose_account(request, window, cx);
                 }
                 true
             }
@@ -3859,6 +3903,7 @@ impl WorkspaceView {
                     || self.peer_forget.dialog.is_some()
                     || self.update.dialog_open()
                     || self.workspace_close.is_some()
+                    || self.quota.sheet_open()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -3969,6 +4014,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.reset_quota();
                 let changed = !same_daemon(self.layout_daemon, daemon, restarted);
                 let none_live = existing_panes.is_empty();
                 // A tree with live terminals on the same daemon is kept as it is, and unsaved:
@@ -4116,6 +4162,7 @@ impl WorkspaceView {
                 self.refresh_hook_inspector_rows();
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.reset_quota();
                 self.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::AgentReports {
@@ -4543,7 +4590,9 @@ impl WorkspaceView {
                 connection_generation,
             } => {
                 if self.daemon.is_accepted_generation(connection_generation) {
-                    if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+                    if self.quota.say_slow(STILL_RESUMING) {
+                        // Said where the account was chosen.
+                    } else if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
                         self.say_about_resume(STILL_RESUMING);
                     } else {
                         self.notices.resume_slow = true;
@@ -4567,12 +4616,20 @@ impl WorkspaceView {
                             self.finish_slot_resume(pending, slot, outcome, pane, window, cx);
                         }
                         None => {
-                            self.finish_peer_resume(pending.asked, outcome, pane, window, cx);
+                            self.finish_row_resume(pending, outcome, pane, window, cx);
                             self.resume_next(cx);
                         }
                     }
                 } else {
                     self.find_unheard_resume();
+                }
+            }
+            DaemonUiEvent::MthopQuotaRead {
+                quota,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.take_quota(quota);
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
@@ -6146,7 +6203,7 @@ impl WorkspaceView {
 
         if self
             .enter_repeat_guard
-            .drops(key == "enter", event.is_held, Instant::now())
+            .drops(key, event.is_held, Instant::now())
         {
             cx.stop_propagation();
             return;
@@ -6173,7 +6230,9 @@ impl WorkspaceView {
             return;
         }
 
-        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx) {
+        if self.handle_confirmation_key(key, mods.shift, event.is_held, window, cx)
+            || self.handle_quota_key(key, mods.shift, event.is_held, window, cx)
+        {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -6672,6 +6731,12 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "l" if in_agent_view => {
+                    self.open_quota(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "v" => {
                     self.toggle_surface_mode(window, cx);
                     cx.stop_propagation();
@@ -6822,7 +6887,7 @@ impl WorkspaceView {
         if in_agent_view
             && !self.agent_composer_focused
             && !mods.modified()
-            && matches!(key, "up" | "down" | "enter" | "escape")
+            && matches!(key, "up" | "down" | "right" | "enter" | "escape")
             && self.handle_peer_cursor_key(key, event.is_held, window, cx)
         {
             cx.stop_propagation();
@@ -7502,7 +7567,10 @@ impl WorkspaceView {
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
                 || self.update.dialog_open()
-                || self.workspace_close.is_some(),
+                || self.workspace_close.is_some()
+                || self.quota.sheet_open(),
+            quota_low: self.quota.low_accounts(unix_now_ms()),
+            offer_account_resume: self.daemon.takes_quota(),
             cursor_view: self.agent_peer_cursor_view.clone(),
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
@@ -7735,7 +7803,8 @@ impl WorkspaceView {
             dialog_open: self.daemon_restart_dialog.is_some()
                 || self.peer_forget.dialog.is_some()
                 || self.update.dialog_open()
-                || self.workspace_close.is_some(),
+                || self.workspace_close.is_some()
+                || self.quota.sheet_open(),
             error_notice: self.notices.text().map(SharedString::from),
         }
     }
@@ -8157,6 +8226,24 @@ impl WorkspaceView {
 
     fn build_agent_view_actions(&self, view: WeakEntity<Self>) -> AgentViewActions {
         AgentViewActions {
+            on_open_quota: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_quota(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_choose_account: {
+                let view = view.clone();
+                Rc::new(move |request, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.choose_account(request, window, cx);
+                        cx.notify();
+                    });
+                })
+            },
             on_refresh: {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
@@ -9985,6 +10072,9 @@ impl Render for WorkspaceView {
             ));
         }
 
+        // Under the dialogs, which take the keys first.
+        root = root.children(self.render_quota(&theme, viewport_size, view.clone()));
+
         if let Some(dialog) = &self.daemon_restart_dialog {
             let restart_actions = DaemonRestartActions {
                 on_confirm: {
@@ -10457,19 +10547,19 @@ mod tests {
         // X11 repeats arrive as not held: the first after 660 ms, then every 40 ms.
         guard.arm(at(0));
         for ms in [660, 700, 740, 1500] {
-            assert!(guard.drops(true, false, at(ms)), "repeat at {ms} ms");
+            assert!(guard.drops("enter", false, at(ms)), "repeat at {ms} ms");
         }
         // A press after a quiet gap is a new one, and ends the guard.
-        assert!(!guard.drops(true, false, at(2400)));
-        assert!(!guard.drops(true, false, at(2401)));
+        assert!(!guard.drops("enter", false, at(2400)));
+        assert!(!guard.drops("enter", false, at(2401)));
 
         // A repeat marked as held is dropped however late it comes.
         guard.arm(at(3000));
-        assert!(guard.drops(true, true, at(5000)));
+        assert!(guard.drops("enter", true, at(5000)));
 
         // Another key ends it.
-        assert!(!guard.drops(false, false, at(5010)));
-        assert!(!guard.drops(true, false, at(5020)));
+        assert!(!guard.drops("a", false, at(5010)));
+        assert!(!guard.drops("enter", false, at(5020)));
     }
 
     #[test]
