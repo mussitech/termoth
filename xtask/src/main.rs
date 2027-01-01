@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod package;
+
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +121,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "bundle-macos" => cmd_bundle_macos(&rest),
         "stage-dlls" => cmd_stage_dlls(&rest),
         "stage-conpty" => cmd_stage_conpty(&rest),
+        "package" => package::cmd_package(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -140,16 +143,43 @@ fn print_usage() {
            cargo xtask verify-icons\n\
            cargo xtask bundle-macos [--release|--debug|--profile <name>] [--target-dir <dir>] [--out <dir>] [--install]\n\
            cargo xtask stage-dlls [--profile <debug|release>] [--target-dir <dir>] [--prebuilt-dir <dir>]\n\
-           cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n"
+           cargo xtask stage-conpty [--profile <debug|release>] [--target-dir <dir>] [--arch <x64|arm64|x86>] [--out-dir <dir>] [--force]\n\
+           cargo xtask package [--out <dir>]\n\
+         \n\
+         package: --out itself must not be a symlink. Symlinked parent directories are followed,\n\
+         and the resolved location must be outside the package build directory. The build is\n\
+         offline: run `cargo fetch --locked` first. On Linux, set TERMOTH_VT_FROM_SOURCE=1 until\n\
+         a libghostty-vt archive is pinned.\n"
     );
 }
 
 fn workspace_root() -> Result<PathBuf, Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "could not resolve workspace root from CARGO_MANIFEST_DIR".into())
+    // `cargo run`/`cargo test` set this at run time. Prefer it: a binary reused from a shared target
+    // directory may have been compiled in a checkout that no longer exists.
+    let candidates = [
+        env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.parent().map(Path::to_path_buf))
+        .find(|root| is_termoth_workspace(root))
+        .ok_or_else(|| "could not resolve the Termoth workspace root".into())
+}
+
+fn is_termoth_workspace(root: &Path) -> bool {
+    let Ok(Ok(manifest)) =
+        fs::read_to_string(root.join("Cargo.toml")).map(|raw| raw.parse::<toml::Table>())
+    else {
+        return false;
+    };
+    let members = manifest
+        .get("workspace")
+        .and_then(|v| v.get("members"))
+        .and_then(|v| v.as_array());
+    let has = |name: &str| members.is_some_and(|m| m.iter().any(|v| v.as_str() == Some(name)));
+    has("xtask") && has("crates/termoth-app") && root.join("xtask/Cargo.toml").is_file()
 }
 
 fn load_vt_manifest(root: &Path) -> Result<Manifest, Box<dyn Error>> {
@@ -1076,6 +1106,26 @@ fn normalize_conpty_arch(raw: &str) -> Result<&'static str, Box<dyn Error>> {
     }
 }
 
+/// Pinned ConPTY package URL and digest, or the explicit environment override.
+fn conpty_source() -> Result<(String, String), Box<dyn Error>> {
+    let Some(override_url) = non_empty_env("TERMOTH_CONPTY_NUPKG_URL") else {
+        return Ok((CONPTY_NUPKG_URL.to_owned(), CONPTY_NUPKG_SHA256.to_owned()));
+    };
+    let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
+        "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
+    )?;
+    let override_sha = override_sha.trim().to_ascii_lowercase();
+    validate_sha256_lowercase(&override_sha)?;
+    Ok((override_url, override_sha))
+}
+
+fn conpty_archive_name(expected_sha: &str) -> String {
+    format!(
+        "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
+        &expected_sha[..16.min(expected_sha.len())]
+    )
+}
+
 fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut profile = "debug".to_owned();
     let mut target_dir: Option<PathBuf> = None;
@@ -1134,15 +1184,7 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let (url, expected_sha) = if let Some(override_url) = non_empty_env("TERMOTH_CONPTY_NUPKG_URL")
-    {
-        let override_sha = non_empty_env("TERMOTH_CONPTY_NUPKG_SHA256").ok_or(
-            "TERMOTH_CONPTY_NUPKG_URL requires TERMOTH_CONPTY_NUPKG_SHA256 for SHA-256 verification",
-        )?;
-        (override_url, override_sha.trim().to_ascii_lowercase())
-    } else {
-        (CONPTY_NUPKG_URL.to_owned(), CONPTY_NUPKG_SHA256.to_owned())
-    };
+    let (url, expected_sha) = conpty_source()?;
 
     validate_https_url(&url)?;
     validate_sha256_lowercase(&expected_sha)?;
@@ -1151,10 +1193,7 @@ fn cmd_stage_conpty(args: &[String]) -> Result<(), Box<dyn Error>> {
     let version_dir = cache_root.join(CONPTY_VERSION);
     // Store the verified NuGet package with a `.zip` suffix so Windows `Expand-Archive`
     // fallback works identically to `tar.exe` and Unix `unzip`.
-    let archive_name = format!(
-        "microsoft.windows.console.conpty-{CONPTY_VERSION}-{}.zip",
-        &expected_sha[..16]
-    );
+    let archive_name = conpty_archive_name(&expected_sha);
     let label = format!("Microsoft.Windows.Console.ConPTY {CONPTY_VERSION}");
     let extract_dir = fetch_and_extract_verified_archive(&VerifiedArchiveRequest {
         label: &label,
@@ -1366,7 +1405,7 @@ fn validate_tar_listing(
     archive_path: &Path,
     symlink_policy: SymlinkPolicy,
 ) -> Result<(), Box<dyn Error>> {
-    let list_out = Command::new(tar)
+    let list_out = tar_command(tar)
         .arg(list_flag)
         .arg(archive_path)
         .output()
@@ -1389,7 +1428,7 @@ fn validate_tar_listing(
         validate_archive_entry_path(entry)?;
     }
 
-    let verbose_out = Command::new(tar)
+    let verbose_out = tar_command(tar)
         .arg(verbose_flag)
         .arg(archive_path)
         .output()
@@ -1535,16 +1574,35 @@ fn verify_tree_recursive(
     Ok(())
 }
 
-fn windows_system_tar_exe() -> PathBuf {
-    let sysroot = non_empty_env("SystemRoot")
-        .or_else(|| non_empty_env("SYSTEMROOT"))
-        .unwrap_or_else(|| r"C:\Windows".to_owned());
-    let candidate = PathBuf::from(sysroot).join("System32").join("tar.exe");
-    if candidate.is_file() {
-        candidate
+fn system_tar_exe() -> PathBuf {
+    if cfg!(windows) {
+        windows_system_tar_exe()
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/bin/tar")
     } else {
-        PathBuf::from("tar.exe")
+        PathBuf::from("tar")
     }
+}
+
+fn tar_command(tar: &Path) -> Command {
+    let mut command = Command::new(tar);
+    for name in ["TAR_OPTIONS", "TAR_READER_OPTIONS", "TAR_WRITER_OPTIONS"] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Absolute, so that nothing found on `PATH` can stand in for a system tool.
+fn windows_system32() -> PathBuf {
+    non_empty_env("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+}
+
+fn windows_system_tar_exe() -> PathBuf {
+    windows_system32().join("tar.exe")
 }
 
 fn extract_and_verify_archive(
@@ -1568,14 +1626,14 @@ fn extract_archive(
         "zip" => {
             if cfg!(windows) {
                 let tar_exe = windows_system_tar_exe();
-                let has_tar_exe = Command::new(&tar_exe)
+                let has_tar_exe = tar_command(&tar_exe)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if has_tar_exe {
                     validate_tar_listing(&tar_exe, "-tf", "-tvf", archive_path, symlink_policy)?;
-                    let tar_status = Command::new(&tar_exe)
+                    let tar_status = tar_command(&tar_exe)
                         .arg("-xf")
                         .arg(archive_path)
                         .arg("-C")
@@ -1590,7 +1648,11 @@ fn extract_archive(
                 } else {
                     "0"
                 };
-                let ps_status = Command::new("powershell")
+                let powershell = windows_system32()
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                let ps_status = Command::new(powershell)
                     .env("TERMOTH_ARCHIVE_SRC", archive_path)
                     .env("TERMOTH_ARCHIVE_DST", dst_dir)
                     .env("TERMOTH_FORBID_SYMLINKS", forbid_symlinks)
@@ -1627,13 +1689,9 @@ fn extract_archive(
             Ok(())
         }
         "tar.gz" => {
-            let tar = if cfg!(windows) {
-                windows_system_tar_exe()
-            } else {
-                PathBuf::from("tar")
-            };
+            let tar = system_tar_exe();
             validate_tar_listing(&tar, "-tzf", "-tvzf", archive_path, symlink_policy)?;
-            let status = Command::new(&tar)
+            let status = tar_command(&tar)
                 .arg("-xzf")
                 .arg(archive_path)
                 .arg("-C")
