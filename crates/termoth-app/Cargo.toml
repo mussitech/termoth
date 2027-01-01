@@ -21,6 +21,7 @@ termoth-daemon = { path = "../termoth-daemon" }
 termoth-git = { path = "../termoth-git" }
 termoth-monitor = { path = "../termoth-monitor" }
 termoth-protocol = { path = "../termoth-protocol" }
+termoth-pty = { path = "../termoth-pty" }
 termoth-redact = { path = "../termoth-redact" }
 termoth-theme = { path = "../termoth-theme" }
 termoth-ui = { path = "../termoth-ui" }

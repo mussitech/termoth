@@ -739,7 +739,7 @@ impl WorkspaceView {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            shell: None,
+            shell: self.shell_for_new_terminal(),
             args: Vec::new(),
             env: Vec::new(),
             size: self.default_terminal_size(cx),
@@ -1049,7 +1049,7 @@ impl WorkspaceView {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            shell: None,
+            shell: self.shell_for_new_terminal(),
             args: Vec::new(),
             env: Vec::new(),
             size: self.default_terminal_size(cx),
