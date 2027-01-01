@@ -363,6 +363,11 @@ impl PaneHandle {
         })
     }
 
+    /// Whether the pane's process ended and nothing more will come of it.
+    pub(crate) fn has_ended(&self) -> bool {
+        *self.done_rx.borrow()
+    }
+
     /// Returns the OS process identifier of the spawned shell child captured at spawn time.
     #[must_use]
     pub fn shell_pid(&self) -> Option<u32> {
@@ -912,8 +917,9 @@ impl PaneActor {
             }
         }
 
-        let _ = self.exited_tx.send(self.pane_id);
+        // In this order: who registers the pane and sees it not done is told of the exit later.
         let _ = self.done_tx.send(true);
+        let _ = self.exited_tx.send(self.pane_id);
     }
 
     fn consume_pty_batch(&mut self, first_chunk: Vec<u8>) -> bool {

@@ -30,6 +30,7 @@ use super::{
     ATTACH_WITHOUT_RESIZE, DaemonNotice, JumpTrigger, PendingResume, Selection, WorkspaceView,
     resume_takes_focus, sanitize_local_cwd,
 };
+use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
 use crate::runtime::{ResumedPane, SpawnPurpose, same_daemon};
@@ -50,9 +51,6 @@ const HIDDEN_PEER_POLL_EVERY: u32 = 30;
 
 /// Terminals that opening saved tabs leaves for the person to open, out of the daemon's limit.
 const PANES_LEFT_FREE: usize = 8;
-
-/// Exit code shown for a terminal that ended without this window being told how.
-const UNKNOWN_EXIT: i32 = -1;
 
 /// A saved tab whose terminals are still to be opened. It appears once `tab.opened` has them all.
 struct PendingTab {
@@ -120,6 +118,8 @@ pub(super) struct ResumeState {
     presses: u64,
     /// Empty shells opened here for a saved terminal, which resuming may replace.
     fresh: HashSet<PaneId>,
+    /// Tags of the saved terminals already in a tab here. A file read again may still say they wait.
+    placed: HashSet<u64>,
     /// Shells that took the place of one that ended before it could be shown.
     reopened: HashSet<PaneId>,
     /// Terminals attached to here at least once. Outlives a lost connection.
@@ -191,6 +191,7 @@ impl ResumeState {
         self.closed.clear();
         self.spawning = None;
         self.follows = !has_turn;
+        self.placed.clear();
         self.unrecorded.clear();
         self.relist = false;
         self.standing_in.clear();
@@ -271,16 +272,39 @@ impl ResumeState {
     }
 
     /// The tabs to wait for out of a workspace as another window saved it. A terminal closed here
-    /// is not waited for, even while the file still has its tab.
+    /// is not waited for, even while the file still has its tab, and neither is a tab placed here.
     fn tabs_from(
         &self,
         workspace: PersistedWorkspace,
         is_live: impl Fn(PaneId) -> bool,
         in_tree: impl Fn(PaneId) -> bool,
     ) -> Vec<PersistedTab> {
-        tabs_to_follow(workspace, is_live, |pane| {
+        let mut tabs = tabs_to_follow(workspace, is_live, |pane| {
             in_tree(pane) || self.closed.contains(&pane)
-        })
+        });
+        tabs.retain(|tab| !tab.asked.values().any(|tag| self.placed.contains(tag)));
+        tabs
+    }
+
+    /// The daemon answered for the saved terminal `old` with `pane`, which has a tab already: the
+    /// waiting tab no longer asks for it, and what was saved of it goes to that terminal. Returns
+    /// its title.
+    fn already_in_a_tab(&mut self, serial: u64, old: u64, pane: PaneId) -> Option<String> {
+        let index = self.pending.iter().position(|own| own.serial == serial)?;
+        let tab = &mut self.pending.get_mut(index)?.tab;
+        tab.pane_ids.retain(|&saved| saved != old);
+        let session = tab.sessions.remove(&old);
+        let title = tab.pane_titles.remove(&old);
+        if tab.pane_ids.is_empty() {
+            self.placed.extend(tab.asked.values());
+            self.pending.remove(index);
+        }
+        if let Some(session) = session
+            && self.memory.record(pane).is_none()
+        {
+            self.memory.adopt(pane, session);
+        }
+        title
     }
 
     fn waiting(&self) -> impl Iterator<Item = &PendingTab> {
@@ -749,7 +773,26 @@ impl WorkspaceView {
             let mut pending = self.resume.pending.iter_mut();
             Some((pending.find(|pending| pending.serial == serial)?, old))
         });
-        if let Some((pending, old)) = slot {
+        if self.workspace.contains_pane(pane_id) {
+            // The same tag was asked for before: this terminal got its tab meanwhile.
+            if let Some((serial, old)) = asked {
+                if let Some(title) = self.resume.already_in_a_tab(serial, old, pane_id) {
+                    let _ = self.workspace.rename_pane(pane_id, Some(title));
+                }
+                self.resume.memory.show_offers(
+                    &self.control_plane.mthop_peers,
+                    &self.control_plane.mthop_places,
+                );
+                // A split left with terminals all open is checked against a list first.
+                self.resume.relist |= self
+                    .resume
+                    .pending
+                    .iter()
+                    .any(|own| own.missing() == 0 && own.tab.pane_ids.len() > 1);
+                self.keep_waiting_workspaces();
+                self.autosave_layout();
+            }
+        } else if let Some((pending, old)) = slot {
             pending.tab.opened.insert(old, pane_id.0);
             // One shell of a split may have ended while the others started: nobody was told.
             self.resume.relist |= pending.missing() == 0 && pending.tab.pane_ids.len() > 1;
@@ -886,6 +929,7 @@ impl WorkspaceView {
             return;
         }
         let tab = pending.tab;
+        self.resume.placed.extend(tab.asked.values());
         if let Some(custom) = tab.custom_title.clone() {
             let _ = self.workspace.rename_tab(tab_id, Some(custom));
         }
@@ -1471,6 +1515,20 @@ mod tests {
         let tabs = state.tabs_from(file, |_| true, |_| false);
         let left: Vec<_> = tabs.iter().map(|tab| tab.pane_ids.as_slice()).collect();
         assert_eq!(left, [[12].as_slice()]);
+    }
+
+    /// The app was killed after a tab's shells were asked for and before the file could say so.
+    #[test]
+    fn a_tab_placed_here_does_not_come_back_from_the_file() {
+        let mut state = ResumeState::default();
+        let mut saved = tab(&[1]);
+        saved.asked = BTreeMap::from([(1, 71)]);
+        state.placed.extend(saved.asked.values());
+        let file = PersistedWorkspace {
+            recall: vec![saved],
+            ..PersistedWorkspace::default()
+        };
+        assert!(state.tabs_from(file, |_| true, |_| false).is_empty());
     }
 
     /// Two windows start after a restart: the one that may not open the tabs still saves the file.

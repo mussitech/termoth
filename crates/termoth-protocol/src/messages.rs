@@ -1186,6 +1186,9 @@ pub enum ClientMessage {
     /// pane later even when it never read the reply. The daemon neither reads nor logs it and
     /// keeps it only as long as the pane. Send only when the daemon's `Pong` reports at least
     /// [`PANE_TAGS_MIN_MINOR`].
+    ///
+    /// A tag has one live pane at most: while it lives or is starting, another request with the
+    /// tag is answered with it, and what that request asks for is not applied.
     SpawnPaneTagged {
         request: SpawnPaneRequest,
         tag: u64,

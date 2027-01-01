@@ -255,7 +255,15 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     // The next client tells a tagged pane from the others, until it is closed.
     let client = DaemonClient::connect(&endpoint).await?;
     let shell = interactive_shell_request(size);
-    let tagged = client.spawn_pane_tagged(shell, u64::MAX).await?;
+    let other = DaemonClient::connect(&endpoint).await?;
+    // Asked twice at once, a tag still has one pane.
+    let (tagged, again) = tokio::join!(
+        client.spawn_pane_tagged(shell.clone(), u64::MAX),
+        other.spawn_pane_tagged(shell, u64::MAX),
+    );
+    let tagged = tagged?;
+    assert_eq!(again?, tagged);
+    drop(other);
     drop(client);
     let client = DaemonClient::connect(&endpoint).await?;
     assert_eq!(client.list_pane_tags().await?, [(tagged, u64::MAX)]);

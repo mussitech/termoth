@@ -494,6 +494,9 @@ pub fn aggregate_cursor_state(states: impl IntoIterator<Item = CursorState>) -> 
     best
 }
 
+/// Exit code of a terminal that ended without anyone being told how.
+pub const UNKNOWN_EXIT: i32 = -1;
+
 /// Human-readable attention label rendered in the status footer.
 #[must_use]
 pub fn format_pane_status_label(status: PaneStatus) -> SharedString {
@@ -503,6 +506,7 @@ pub fn format_pane_status_label(status: PaneStatus) -> SharedString {
         PaneStatus::Idle => SharedString::from("Idle"),
         PaneStatus::Stuck => SharedString::from("Stuck"),
         PaneStatus::Exited { code: 0 } => SharedString::from("Idle"),
+        PaneStatus::Exited { code: UNKNOWN_EXIT } => SharedString::from("Ended"),
         PaneStatus::Exited { code } => SharedString::from(format!("Stuck (exit {code})")),
     }
 }
