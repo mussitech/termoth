@@ -13,6 +13,9 @@ use termoth_protocol::{
 };
 use termoth_ui::{TermothTheme, mono_font};
 
+use crate::chrome::ask_decision::{
+    BAR_HEAD_PX, render_decision_bar, render_preview_with_notice, render_reason,
+};
 use crate::chrome::exact_command::render_exact_command_block;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
@@ -128,6 +131,8 @@ pub struct AsksHubAskItem {
     pub pane_id: Option<PaneId>,
     pub pane_label: Option<SharedString>,
     pub title: SharedString,
+    /// Why a hook approval needs one; empty when not known.
+    pub reason: SharedString,
     pub summary_detail: SharedString,
     pub expanded_detail: SharedString,
     pub payload_may_be_truncated: bool,
@@ -1212,6 +1217,7 @@ pub fn render_asks_hub(
         .flex_col()
         .gap(px(6.0));
 
+    let mut decision_bar = None;
     if model.items.is_empty() {
         list = list.child(
             div()
@@ -1254,6 +1260,8 @@ pub fn render_asks_hub(
 
         let mut last_group = None;
         for item in &model.items {
+            // An expanded approval can outgrow the list, so its buttons stay under it.
+            let pinned = item.expanded && item.resolvable;
             let group = ask_group_label(item.source);
             if last_group.replace(group) != Some(group) {
                 list = list.child(
@@ -1305,7 +1313,7 @@ pub fn render_asks_hub(
                     .text_size(label_size)
                     .line_height(label_lh)
                     .text_color(theme.colors.papel)
-                    .child(title),
+                    .child(div().w_full().text_ellipsis().line_clamp(2).child(title)),
             );
             if let Some(question) = item.question.as_ref() {
                 card_content = card_content.child(
@@ -1319,6 +1327,10 @@ pub fn render_asks_hub(
                 );
             }
 
+            if !pinned && !item.reason.is_empty() {
+                card_content = card_content.child(render_reason(theme, item, 3));
+            }
+
             if item.expanded {
                 card_content = card_content.child(render_ask_expanded(
                     theme,
@@ -1329,11 +1341,17 @@ pub fn render_asks_hub(
                 ));
             } else if !item.summary_detail.is_empty() {
                 let lines = if item.question.is_some() { 3 } else { 1 };
-                card_content = card_content.child(render_ask_summary_preview(
-                    theme,
-                    &item.summary_detail,
-                    lines,
-                ));
+                let preview = render_ask_summary_preview(theme, &item.summary_detail, lines);
+                card_content = card_content.child(if item.resolvable {
+                    render_preview_with_notice(
+                        theme,
+                        preview,
+                        item.summary_detail.clone(),
+                        item.payload_may_be_truncated,
+                    )
+                } else {
+                    preview
+                });
             }
 
             // Action strip with strictly fixed-width slots for zero CLS across states.
@@ -1421,7 +1439,7 @@ pub fn render_asks_hub(
             }
 
             action_row = action_row.child(primary_actions).child(secondary_actions);
-            card_content = card_content.child(action_row);
+            let mut deny_input = None;
 
             // Optional inline deny-reason input only captures keyboard when explicitly activated.
             if item.selected && item.resolvable && !item.in_flight && model.deny_reason_editing {
@@ -1481,10 +1499,11 @@ pub fn render_asks_hub(
                         .child(caret.ml(px(1.0)))
                 };
 
-                card_content = card_content.child(
+                deny_input = Some(
                     div()
                         .w_full()
-                        .pt(px(2.0))
+                        .h(px(BAR_HEAD_PX))
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1493,7 +1512,7 @@ pub fn render_asks_hub(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .px(px(8.0))
                                 .flex()
                                 .flex_row()
@@ -1513,7 +1532,7 @@ pub fn render_asks_hub(
                                     "asks-hub-send-deny-btn-{item_key}"
                                 )))
                                 .w(px(74.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
@@ -1542,7 +1561,7 @@ pub fn render_asks_hub(
                                     "asks-hub-cancel-deny-btn-{item_key}"
                                 )))
                                 .w(px(24.0))
-                                .h(px(26.0))
+                                .h(px(BAR_HEAD_PX))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
@@ -1564,6 +1583,18 @@ pub fn render_asks_hub(
                                 .child("×"),
                         ),
                 );
+            }
+
+            if pinned {
+                decision_bar = Some(render_decision_bar(
+                    theme,
+                    item,
+                    ExactSurface::AsksHub,
+                    action_row,
+                    deny_input,
+                ));
+            } else {
+                card_content = card_content.child(action_row).children(deny_input);
             }
 
             let select_id = item.ask_id.clone();
@@ -1676,7 +1707,10 @@ pub fn render_asks_hub(
         modal_card = modal_card.child(banner);
     }
 
-    let modal_card = modal_card.child(list).child(footer_legend);
+    let modal_card = modal_card
+        .child(list)
+        .children(decision_bar)
+        .child(footer_legend);
 
     let modal_card: AnyElement = if theme.source.reduced_motion {
         modal_card.into_any_element()
@@ -1845,6 +1879,7 @@ mod tests {
                 pane_id: Some(PaneId(1)),
                 pane_label: Some(SharedString::from(secret)),
                 title: SharedString::from(secret),
+                reason: SharedString::from(secret),
                 summary_detail: SharedString::from(secret),
                 expanded_detail: SharedString::from(secret),
                 payload_may_be_truncated: false,

@@ -6,8 +6,8 @@ use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
     HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
     MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState,
-    MthopPeerSummary, PaneId, PaneStatus, PendingAskPriority, PendingAskSource, PendingAskSummary,
-    TimelineEventSummary,
+    MthopPeerLocation, MthopPeerSummary, PaneId, PaneStatus, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -292,6 +292,13 @@ fn bound_hook_entry(entry: &mut HookHistoryEntry) {
     }
 }
 
+/// The daemon's key for a peer and where it says the session runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerPlace {
+    pub key: u64,
+    pub location: MthopPeerLocation,
+}
+
 /// Pure-Rust, UI-agnostic mirror of the `termoth-daemon` M3 control plane.
 ///
 /// Tracks pending user-attention asks (P0..P3), discovered read-only `mthop` peers,
@@ -310,6 +317,10 @@ pub struct ControlPlaneState {
     pub timeline_filter_pane: Option<PaneId>,
     pub pending_asks: Vec<PendingAskSummary>,
     pub mthop_peers: Vec<MthopPeerSummary>,
+    /// Key and location of each of [`Self::mthop_peers`], by index; empty from an older daemon.
+    pub mthop_places: Vec<PeerPlace>,
+    /// Whether the daemon of the last snapshot can forget closed sessions.
+    pub mthop_can_forget: bool,
     /// Why [`Self::mthop_peers`] is empty, when the daemon says.
     pub mthop_bus: Option<MthopBusState>,
     pub timeline: Vec<TimelineEventSummary>,
@@ -944,6 +955,8 @@ impl ControlPlaneState {
         self.optimistic_approvals.clear();
         self.resolved_tombstones.clear();
         self.mthop_peers.clear();
+        self.mthop_places.clear();
+        self.mthop_can_forget = false;
         self.mthop_bus = None;
         self.timeline.clear();
         self.hook_events.clear();

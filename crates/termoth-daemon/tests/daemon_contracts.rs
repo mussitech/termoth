@@ -731,8 +731,8 @@ async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<()
     let listener = IpcListener::bind(endpoint.clone()).await?;
     let old_daemon = tokio::spawn(async move {
         let mut stream = listener.accept().await?;
-        // Answers two pings and fails on anything else.
-        for _ in 0..2 {
+        // Answers four pings and fails on anything else.
+        for _ in 0..4 {
             let Some((lane, env)) = read_framed::<_, ClientMessage>(&mut stream).await? else {
                 break;
             };
@@ -751,6 +751,18 @@ async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<()
     let client = DaemonClient::connect(&endpoint).await?;
     assert_eq!(client.daemon_info().await?, DaemonIdentity::default());
     assert_eq!(client.ping().await?, (PROTOCOL_MAJOR, 3));
+    assert_eq!(client.list_mthop_resumable().await?, None);
+    let session = termoth_protocol::MthopResumeRequest {
+        key: 1,
+        last_used_at_ms: 1,
+    };
+    let size = termoth_protocol::TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    assert_eq!(client.resume_mthop_session(session, size).await?, None);
     old_daemon.await??;
     Ok(())
 }

@@ -1948,3 +1948,59 @@ async fn mthop_sessions_are_placed_in_their_pane() -> Result<(), Box<dyn Error>>
         .map_err(|_| "timed out waiting for server shutdown")???;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("lock")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+
+    let server = DaemonServer::bind(config.clone()).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let (_observer, mut events) = connect_observer(&endpoint).await?;
+
+    let mut submits = Vec::new();
+    for n in 1..=4_u8 {
+        let submitter = DaemonClient::connect(&endpoint).await?;
+        submits.push(tokio::spawn(async move {
+            submitter
+                .submit_approval(SubmitApprovalRequest {
+                    pane_id: None,
+                    agent_kind: "claude".to_owned(),
+                    hook_event: "PermissionRequest".to_owned(),
+                    summary: "Locked shutdown".to_owned(),
+                    redacted_command: "echo locked".to_owned(),
+                    payload_sha256: [n; 32],
+                    risk_level: ApprovalRiskLevel::Normal,
+                    reason: "locked".to_owned(),
+                    timeout_ms: 120_000,
+                })
+                .await
+        }));
+        wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    }
+
+    let lock = Connection::open(&db_path)?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
+
+    // One busy wait per ask would take over 20 s.
+    tokio::time::timeout(Duration::from_secs(15), server_task).await???;
+    for submit in submits {
+        let reply = tokio::time::timeout(Duration::from_secs(1), submit).await???;
+        assert_eq!(reply.outcome, ApprovalOutcome::Superseded);
+    }
+    lock.execute_batch("ROLLBACK")?;
+
+    // The next start leaves none of them to decide.
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let (client, _events) = connect_observer(&endpoint).await?;
+    let asks = client.list_pending_asks().await?;
+    assert!(asks.iter().all(|ask| ask.approval_id.is_none()), "{asks:?}");
+    Ok(())
+}

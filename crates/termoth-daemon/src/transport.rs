@@ -870,14 +870,10 @@ impl ClientOutboundReceiver {
         loop {
             let frame = tokio::select! {
                 biased;
-                maybe_ctrl = self.control_rx.recv() => match maybe_ctrl {
-                    Some(frame) => frame,
-                    None => break,
-                },
-                maybe_render = self.render_rx.recv() => match maybe_render {
-                    Some(frame) => frame,
-                    None => break,
-                },
+                // A closed lane is skipped, so the other one is still written out.
+                Some(frame) = self.control_rx.recv() => frame,
+                Some(frame) = self.render_rx.recv() => frame,
+                else => break,
             };
 
             let write_ok = matches!(

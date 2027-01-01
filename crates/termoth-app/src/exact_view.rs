@@ -104,6 +104,17 @@ struct Surface {
     drawn: bool,
     /// When drawing it first changed the block's height.
     resized_at: Option<Instant>,
+    /// What the last frame left off screen.
+    out_of_view: Option<OutOfView>,
+}
+
+/// Why the last frame did not show the whole command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfView {
+    /// It is longer than its block.
+    Longer,
+    /// The list around the block cuts it: all of it, or rows of a command that fits the block.
+    ScrolledAway,
 }
 
 /// Where the rows of a drawn block are, against the list around it.
@@ -184,6 +195,15 @@ impl ExactLines {
 
     pub(crate) fn set_paging(&self, surface: ExactSurface, paging: Paging) {
         self.surface(surface).borrow_mut().paging = Some(paging);
+    }
+
+    pub(crate) fn set_out_of_view(&self, surface: ExactSurface, out: Option<OutOfView>) {
+        self.surface(surface).borrow_mut().out_of_view = out;
+    }
+
+    #[must_use]
+    pub(crate) fn out_of_view(&self, surface: ExactSurface) -> Option<OutOfView> {
+        self.surface(surface).borrow().out_of_view
     }
 
     /// Records a frame of the command; `resized` counts only on the first one.
