@@ -15,8 +15,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const CHILD_ENV: &str = "TERMOTH_TEST_RECONNECT_CHILD";
 const DEADLINE: Duration = Duration::from_secs(30);
-/// Long enough for the wait to have looked for a daemon at least once.
-const NO_DAEMON_WINDOW: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(20);
 
 struct TempHome(PathBuf);
 
@@ -111,8 +110,22 @@ async fn lose_and_find_the_daemon() -> TestResult {
     };
 
     bridge.wait_for_daemon(lost);
-    let early = tokio::time::timeout(NO_DAEMON_WINDOW, next_change(&events)).await;
-    assert!(early.is_err(), "waiting reported {early:?} with no daemon");
+    // The second look shows that the first one ended and left nothing to connect to.
+    tokio::time::timeout(DEADLINE, async {
+        while bridge.failed_looks() < 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await?;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                DaemonUiEvent::Connected { .. } | DaemonUiEvent::ConnectionFailed { .. }
+            ),
+            "waiting reported {event:?} with no daemon"
+        );
+    }
     assert!(
         DaemonClient::connect_default().await.is_err(),
         "waiting started a daemon"

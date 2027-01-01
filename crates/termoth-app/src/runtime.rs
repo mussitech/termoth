@@ -61,8 +61,8 @@ const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
 /// Pause before each look for a daemon after a lost connection, doubling up to the maximum.
 const WAIT_FIRST_DELAY: Duration = Duration::from_secs(1);
 const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
-/// Looks in a row at a daemon that answers but cannot be read before waiting stops.
-const WAIT_UNREADABLE_LIMIT: u32 = 3;
+/// Looks in a row at a daemon that answers but cannot be used before waiting stops.
+const WAIT_UNUSABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1114,6 +1114,8 @@ struct ConnectionState {
     ack_task: Option<JoinHandle<()>>,
     resize_task: Option<JoinHandle<()>>,
     control_plane_task: Option<JoinHandle<()>>,
+    /// Looks that ended with no usable daemon, over every wait.
+    failed_looks: u64,
 }
 
 fn clear_active_connection(guard: &mut ConnectionState) {
@@ -1210,6 +1212,15 @@ impl DaemonBridge {
         }
     }
 
+    /// Looks that ended with no usable daemon, over every wait.
+    #[must_use]
+    pub fn failed_looks(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed_looks
+    }
+
     /// Asks the connected daemon to shut down, closing every pane it owns, then connects again.
     ///
     /// Call only after the user confirmed. A daemon that cannot be stopped is left running and
@@ -1261,7 +1272,7 @@ impl DaemonBridge {
                 }
             }
             let opened = match mode {
-                ConnectMode::Wait => wait_for_session().await,
+                ConnectMode::Wait => wait_for_session(&state).await,
                 ConnectMode::Start | ConnectMode::Restart => start_session(&rt).await,
             };
             let Session {
@@ -1591,6 +1602,16 @@ impl DaemonBridge {
     pub fn accepts_pane_ops(&self) -> bool {
         self.pane_connection()
             .is_some_and(|guard| guard.client.is_some())
+    }
+
+    /// Whether `generation` is the latest connection attempt, successful or not.
+    #[must_use]
+    pub fn is_current_generation(&self, generation: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+            == generation
     }
 
     /// Whether a pane event tagged with `generation` is about the panes the UI holds.
@@ -3182,13 +3203,13 @@ async fn start_session(rt: &TokioHandle) -> Result<Session, ConnectFailure> {
 }
 
 /// Looks for a daemon until one answers. Never starts one.
-async fn wait_for_session() -> Result<Session, ConnectFailure> {
+async fn wait_for_session(state: &StdMutex<ConnectionState>) -> Result<Session, ConnectFailure> {
     let mut delay = WAIT_FIRST_DELAY;
-    let mut unreadable = 0;
+    let mut unusable = 0;
     loop {
         tokio::time::sleep(delay).await;
         delay = WAIT_MAX_DELAY.min(delay * 2);
-        match DaemonClient::connect_default().await {
+        let failure = match DaemonClient::connect_default().await {
             Ok(client) => {
                 let connected = ConnectedDaemon {
                     client,
@@ -3197,19 +3218,33 @@ async fn wait_for_session() -> Result<Session, ConnectFailure> {
                 match open_session(connected).await {
                     Ok(session) => return Ok(session),
                     // One that is leaving reads badly once; an incompatible one every time.
-                    Err(failure) => {
-                        unreadable += 1;
-                        if unreadable >= WAIT_UNREADABLE_LIMIT {
-                            return Err(ConnectFailure {
-                                retry: false,
-                                ..failure
-                            });
-                        }
-                    }
+                    Err(failure) => Some(failure),
                 }
             }
-            Err(err) if is_post_spawn_retryable_error(&err) => unreadable = 0,
+            // A socket is briefly too open while it is being bound, and forever if left so.
+            Err(err @ DaemonError::InsecurePermissions { .. })
+                if is_post_spawn_retryable_error(&err) =>
+            {
+                Some(ConnectFailure::from_error(&err))
+            }
+            Err(err) if is_post_spawn_retryable_error(&err) => None,
             Err(err) => return Err(ConnectFailure::from_error(&err)),
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed_looks += 1;
+        match failure {
+            Some(failure) => {
+                unusable += 1;
+                if unusable >= WAIT_UNUSABLE_LIMIT {
+                    return Err(ConnectFailure {
+                        retry: false,
+                        ..failure
+                    });
+                }
+            }
+            None => unusable = 0,
         }
     }
 }
