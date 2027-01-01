@@ -111,7 +111,7 @@ impl fmt::Debug for MthopDismissRequest {
 /// Why the daemon would not close a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MthopDismissRefusal {
-    /// The bus has no question with this id.
+    /// The bus lists no question with this id.
     Gone,
     Answered,
     /// No reply was expected any more.
