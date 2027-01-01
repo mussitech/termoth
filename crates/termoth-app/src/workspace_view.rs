@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnimationExt, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
@@ -16,8 +16,8 @@ use gpui::{
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
     ApprovalDecision, ApprovalRequest, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
-    MAX_TIMELINE_EVENTS, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
+    MAX_TIMELINE_EVENTS, MthopPeerStatus, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -35,13 +35,13 @@ use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel,
     ComposerInputOutcome, ComposerPasteError, MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND,
-    append_composer_input, append_composer_paste, filter_inline_approvals, render_agent_view,
-    sanitize_composer_input, validate_composer_send_target,
+    PEER_FILTER_MIN_PEERS, append_composer_input, append_composer_paste, filter_inline_approvals,
+    render_agent_view, sanitize_composer_input, validate_composer_send_target,
 };
 use crate::chrome::asks_hub::{
-    AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
-    PAYLOAD_TRUNCATION_BYTE_THRESHOLD, can_resolve_ask, format_sha256_short_prefix,
-    render_asks_hub,
+    AgentQuestion, AsksHubActions, AsksHubAskItem, AsksHubFeedback, AsksHubModel,
+    PAYLOAD_TRUNCATION_BYTE_THRESHOLD, ask_list_child_index, can_resolve_ask, format_age,
+    format_sha256_short_prefix, render_asks_hub,
 };
 use crate::chrome::click_sequence::{ClickSequence, ClickTarget};
 use crate::chrome::context_menu::{
@@ -88,7 +88,7 @@ use crate::chrome::{
 use crate::control_plane_state::{
     ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
-    is_ask_resolvable,
+    agent_question_parties, is_ask_resolvable,
 };
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -336,6 +336,15 @@ struct DaemonNotice {
     important: bool,
 }
 
+/// Wall clock in milliseconds, comparable with the daemon's event times.
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
 /// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
 /// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
@@ -366,6 +375,10 @@ pub struct WorkspaceView {
     agent_view_expanded_ask_id: Option<String>,
     expanded_timeline_events: BTreeSet<String>,
     agent_composer_focused: bool,
+    /// Agent View peer list filter; only its query is used.
+    agent_peer_filter: FindState,
+    agent_peer_filter_focused: bool,
+    agent_offline_peers_expanded: bool,
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
@@ -656,6 +669,9 @@ impl WorkspaceView {
             agent_view_expanded_ask_id: None,
             expanded_timeline_events: BTreeSet::new(),
             agent_composer_focused: false,
+            agent_peer_filter: FindState::default(),
+            agent_peer_filter_focused: false,
+            agent_offline_peers_expanded: false,
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
@@ -776,8 +792,11 @@ impl WorkspaceView {
     }
 
     fn blur_agent_composer(&mut self) -> bool {
-        let changed = self.agent_composer_focused || self.agent_composer_notice.is_some();
+        let changed = self.agent_composer_focused
+            || self.agent_composer_notice.is_some()
+            || self.agent_peer_filter_focused;
         self.agent_composer_focused = false;
+        self.agent_peer_filter_focused = false;
         self.agent_composer_notice = None;
         changed
     }
@@ -822,6 +841,7 @@ impl WorkspaceView {
 
     fn leave_agent_view_surface(&mut self) {
         self.clear_agent_composer();
+        self.agent_peer_filter_focused = false;
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -2064,10 +2084,25 @@ impl WorkspaceView {
         {
             self.clear_agent_composer();
         }
+        self.agent_peer_filter_focused = false;
         self.agent_composer_focused = true;
         self.agent_composer_target = Some(target);
         self.agent_composer_notice = None;
         window.focus(&self.focus_handle, cx);
+    }
+
+    fn focus_agent_peer_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_agent_composer();
+        if !self.has_modal_or_inline_focus() {
+            self.agent_peer_filter_focused = true;
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Whether typing goes to the peer filter, which is only on screen for a long list.
+    fn agent_peer_filter_captures_keys(&self) -> bool {
+        self.agent_peer_filter_focused
+            && self.control_plane.mthop_peers.len() > PEER_FILTER_MIN_PEERS
     }
 
     fn paste_into_agent_composer(&mut self, cx: &App) -> bool {
@@ -2156,7 +2191,8 @@ impl WorkspaceView {
                 .iter()
                 .position(|ask| ask.ask_id == selected_id)
         {
-            self.asks_hub_scroll_handle.scroll_to_item(idx);
+            self.asks_hub_scroll_handle
+                .scroll_to_item(ask_list_child_index(&self.control_plane.pending_asks, idx));
         }
     }
 
@@ -2281,6 +2317,7 @@ impl WorkspaceView {
         self.control_plane.set_surface_mode(mode);
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
+            self.agent_peer_filter_focused = false;
             self.agent_view_expanded_ask_id = None;
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
@@ -2346,6 +2383,7 @@ impl WorkspaceView {
         self.control_plane.close_asks_hub();
         self.cancel_asks_hub_deny_reason_editing();
         self.clear_agent_composer();
+        self.agent_peer_filter_focused = false;
         self.agent_view_expanded_ask_id = None;
         self.control_plane.set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -5184,6 +5222,13 @@ impl WorkspaceView {
                         if self.agent_composer_focused && self.paste_into_agent_composer(cx) {
                             cx.notify();
                         }
+                        if self.agent_peer_filter_captures_keys()
+                            && let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            && self.agent_peer_filter.push_str(&text)
+                        {
+                            cx.notify();
+                        }
                         cx.stop_propagation();
                         return;
                     }
@@ -5202,6 +5247,46 @@ impl WorkspaceView {
                 }
                 _ => {}
             }
+        }
+
+        // The Agent View peer filter captures typing only while focused.
+        if in_agent_view && self.agent_peer_filter_captures_keys() {
+            match key {
+                "escape" => {
+                    if self.agent_peer_filter.query.is_empty() {
+                        self.agent_peer_filter_focused = false;
+                    } else {
+                        self.agent_peer_filter.query.clear();
+                    }
+                }
+                "enter" | "tab" => {}
+                "backspace" | "delete" => {
+                    if mods.platform || mods.control {
+                        self.agent_peer_filter.query.clear();
+                    } else {
+                        self.agent_peer_filter.pop_char();
+                    }
+                }
+                _ => {
+                    if is_text_paste_shortcut(mods, key) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            self.agent_peer_filter.push_str(&text);
+                        }
+                    } else if !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && let Some(text) = ks.key_char.as_deref()
+                    {
+                        self.agent_peer_filter.push_str(text);
+                    }
+                    if ks.is_modifier_key() {
+                        return;
+                    }
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         // 6. Page 2 Agent View bottom composer captures typing ONLY when explicitly focused,
@@ -5407,7 +5492,7 @@ impl WorkspaceView {
             active_workspace,
             active_tab,
             surface_mode: self.control_plane.surface_mode,
-            pending_asks_count: self.control_plane.total_pending_asks(),
+            pending_asks_count: self.control_plane.actionable_ask_count(),
             highest_ask_priority: self.control_plane.highest_priority(),
             asks_hub_open: self.control_plane.asks_hub.open,
             settings_open: self.control_plane.settings_open,
@@ -5426,6 +5511,17 @@ impl WorkspaceView {
             .is_some_and(|id| self.control_plane.is_resolution_in_flight(id));
         let live_pane_id = ask.pane_id.filter(|pid| self.workspace.contains_pane(*pid));
         let pane_label = live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
+        let question = agent_question_parties(ask).map(|(asker, asked)| AgentQuestion {
+            asker: SharedString::from(self.sanitize(asker)),
+            asked: SharedString::from(self.sanitize(asked)),
+            asked_open: self
+                .control_plane
+                .mthop_peers
+                .iter()
+                .find(|peer| peer.name == asked)
+                .map(|peer| peer.status != MthopPeerStatus::Offline),
+            age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
+        });
         let title_sanitized = self.sanitize(&ask.title);
         let title = if title_sanitized.trim().is_empty() {
             SharedString::from("Pending ask")
@@ -5461,6 +5557,7 @@ impl WorkspaceView {
             in_flight,
             selected: selected_id == Some(ask.ask_id.as_str()),
             expanded,
+            question,
         }
     }
 
@@ -5607,6 +5704,12 @@ impl WorkspaceView {
                     status: peer.status,
                     pending_messages: peer.pending_messages,
                     needs_reply_count: peer.needs_reply_count,
+                    awaiting_reply_count: self
+                        .control_plane
+                        .pending_asks
+                        .iter()
+                        .filter_map(agent_question_parties)
+                        .fold(0, |count, (asker, _)| count + u32::from(asker == peer.name)),
                     last_used_at_ms: peer.last_used_at_ms,
                 }
             })
@@ -5696,7 +5799,15 @@ impl WorkspaceView {
             mthop_bus: self.control_plane.mthop_bus,
             mthop_cmd_copied: self.copied_command == Some(MTHOP_INSTALL_COMMAND),
             total_pending_asks: self.control_plane.total_pending_asks(),
+            agent_questions_count: self
+                .control_plane
+                .total_pending_asks()
+                .saturating_sub(self.control_plane.actionable_ask_count()),
             blocking_asks_count: self.control_plane.blocking_ask_count(),
+            now_ms: unix_now_ms(),
+            peer_filter: SharedString::from(self.agent_peer_filter.query.clone()),
+            peer_filter_focused: self.agent_peer_filter_focused,
+            offline_expanded: self.agent_offline_peers_expanded,
             highest_ask_priority: self.control_plane.highest_priority(),
             timeline_filter_pane,
             timeline_filter_label,
@@ -5765,7 +5876,7 @@ impl WorkspaceView {
             font_size: self.font_size,
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
-            pending_asks_count: self.control_plane.total_pending_asks(),
+            pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             hook_events,
         }
@@ -6432,6 +6543,24 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
                         this.toggle_timeline_event_expanded(&event_id);
+                        cx.notify();
+                    });
+                })
+            },
+            on_focus_peer_filter: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.focus_agent_peer_filter(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_offline_peers: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.agent_offline_peers_expanded = !this.agent_offline_peers_expanded;
                         cx.notify();
                     });
                 })

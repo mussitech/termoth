@@ -69,6 +69,20 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | Control radius | `8px` | Buttons, tabs, inputs, pill dock controls |
 | Overlay radius | `14px` | Context menus, command palette, popovers, approval sheets |
 
+### Agent View peer list
+
+Three groups in this order, each headed with its count; an empty group is not shown. Rows in a group are most recently used first.
+
+1. **Needs attention:** open sessions that asked, or were asked, a question still waiting for a reply.
+2. **Running:** the other open sessions.
+3. **Offline:** closed sessions, those with something pending first. Starts collapsed, opens with one click and stays as left while the app runs; collapsed, the header also counts the pending ones.
+
+A row is one line: status dot, name, role tag, badge, status word and short age (`5m`, `2d`). The name has priority for the width: the tag is hidden when the name starts with it or when it does not fit, and so is the unread count. Above `10` sessions a filter field appears; it also searches the offline group.
+
+### Pending Asks
+
+Groups, never mixed: **Approvals**, then **Decisions**, then **Between agents**. A question between agents reads `X asks Y`, then its age and whether `Y` is open or closed, then up to three lines of the text, with no risk label. The shortcut line names only the keys that act on the selected item. Header buttons count what the person can act on; questions between agents are counted apart.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

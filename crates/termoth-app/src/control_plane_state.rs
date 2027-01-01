@@ -261,6 +261,15 @@ impl fmt::Debug for ControlPlaneState {
     }
 }
 
+/// `(asker, asked)` of a question between agents, read from the daemon's `asker -> asked` title.
+#[must_use]
+pub fn agent_question_parties(ask: &PendingAskSummary) -> Option<(&str, &str)> {
+    match ask.source {
+        PendingAskSource::MthopMessage => ask.title.split_once(" -> "),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `ask` is an interactive CAS-resolvable approval with both an
 /// [`ApprovalId`] and a non-zero 32-byte SHA-256 payload digest.
 #[must_use]
@@ -935,10 +944,22 @@ impl ControlPlaneState {
             .count()
     }
 
-    /// Returns the highest-urgency priority tier currently present in [`Self::pending_asks`].
+    /// Asks the person can act on: everything but the questions between agents.
+    fn actionable_asks(&self) -> impl Iterator<Item = &PendingAskSummary> {
+        self.pending_asks
+            .iter()
+            .filter(|ask| ask.source != PendingAskSource::MthopMessage)
+    }
+
+    #[must_use]
+    pub fn actionable_ask_count(&self) -> usize {
+        self.actionable_asks().count()
+    }
+
+    /// Returns the highest-urgency priority tier among the asks the person can act on.
     #[must_use]
     pub fn highest_priority(&self) -> Option<PendingAskPriority> {
-        self.pending_asks.iter().map(|ask| ask.priority).min()
+        self.actionable_asks().map(|ask| ask.priority).min()
     }
 
     /// Computes the control-plane attention override for `pane_id`:
@@ -1049,7 +1070,8 @@ fn sort_pending_asks(asks: &mut [PendingAskSummary]) {
     // Stable sort mirrors `termoth-daemon`: strictly orders P0 -> P1 -> P2 -> P3 while
     // preserving daemon-computed intra-tier ordering (P0/P1 oldest-first, P2 overdue/deadline-first,
     // P3 deterministic file/line order).
-    asks.sort_by_key(|ask| ask.priority);
+    // Questions between agents come last: nothing there is for the person to approve.
+    asks.sort_by_key(|ask| (ask.source == PendingAskSource::MthopMessage, ask.priority));
 }
 
 fn oversized_draft_redactor() -> Option<&'static Redactor> {
@@ -1200,10 +1222,10 @@ mod tests {
             vec![
                 "approval-99",
                 "approval-10",
-                "mthop-overdue",
-                "mthop-normal",
                 "decision-z-line10",
                 "decision-a-line20",
+                "mthop-overdue",
+                "mthop-normal",
             ]
         );
         assert_eq!(
