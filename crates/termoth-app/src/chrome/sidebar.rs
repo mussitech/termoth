@@ -20,10 +20,12 @@ use crate::chrome::drag_preview::{
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
-    UiCallback2, UiCallback3, aggregate_cursor_state, caption_font, chrome_hairline,
+    UiCallback2, UiCallback3, aggregate_cursor_state, caption_font, chrome_hairline, idle_mark,
     mono_metric_font, overlay_hairline, quiet_session_badge_with_status,
     render_inline_rename_input, session_glyph_with_status, ui_body_font, ui_label_font,
-    ui_semibold_font, workspace_accent, workspace_active_surface, workspace_hover_surface,
+    ui_semibold_font, workspace_accent, workspace_active_muted, workspace_active_surface,
+    workspace_branch_ink, workspace_error_ink, workspace_glyph_ink, workspace_hover_surface,
+    workspace_muted, workspace_rail, workspace_section_surface,
 };
 
 /// Live vertical drag-move geometry when a dragged workspace hovers over another section.
@@ -265,7 +267,9 @@ const HEADER_PAD_LEFT: f32 = 6.0;
 const HEADER_PAD_RIGHT: f32 = 3.0;
 const HEADER_GAP: f32 = 6.0;
 const CHEVRON_SIZE: f32 = 10.0;
-const COLOR_DOT_SIZE: f32 = 6.0;
+pub(crate) const COLOR_DOT_SIZE: f32 = 6.0;
+// Painted larger than its layout slot, so the name and git columns stay where they are.
+pub(crate) const COLOR_DOT_PAINT: f32 = 8.0;
 const ACTION_SIZE: f32 = 20.0;
 /// Half the drawn width of the header `+`.
 const ADD_GLYPH_ARM: f32 = 3.75;
@@ -278,8 +282,23 @@ const GIT_PAD_LEFT: f32 = COLOR_DOT_CENTER - GIT_ICON_SLOT / 2.0;
 const GIT_ICON_GAP: f32 = NAME_X - GIT_PAD_LEFT - GIT_ICON_SLOT;
 const ACTION_INSET: f32 = HEADER_PAD_RIGHT + ACTION_SIZE / 2.0 - ADD_GLYPH_ARM;
 const SECTION_BORDER_WIDTH: f32 = 1.0;
-const RAIL_WIDTH: f32 = 2.0;
-const RAIL_GAP: f32 = 4.0;
+pub(crate) const RAIL_WIDTH: f32 = 3.0;
+pub(crate) const RAIL_GAP: f32 = 3.0;
+/// A workspace rail drawn as the left edge of its block: a left border sharing the block's
+/// radius, so it follows the bottom corner exactly. The caller places it on the block's outer
+/// left and bottom edges, at least two radii tall.
+pub(crate) fn workspace_edge(theme: &TermothTheme, color: WorkspaceColor) -> Div {
+    let radius = theme.geometry.radius_control;
+    div()
+        .absolute()
+        .left_0()
+        .w(radius * 2.0)
+        .rounded_bl(radius)
+        .rounded_tl(px(RAIL_WIDTH / 2.0))
+        .border_l(px(RAIL_WIDTH))
+        .border_color(workspace_rail(theme, color))
+}
+
 /// Right seam of the sidebar drawer, taken out of the configured sidebar width.
 pub const SIDEBAR_HAIRLINE_WIDTH: f32 = 1.0;
 
@@ -487,6 +506,8 @@ pub fn render_sidebar(
         let accent = workspace_accent(theme, project.color);
         let active_tab_surface = workspace_active_surface(theme, project.color);
         let hover_surface = workspace_hover_surface(theme, project.color);
+        let section_surface = workspace_section_surface(theme, project.color);
+        let muted = workspace_muted(theme, project.color);
 
         // Borderless editorial section. The transparent `1px` border only becomes visible as the
         // ghost slot outline of a dragged workspace, so dragging causes zero layout shift.
@@ -500,6 +521,7 @@ pub fn render_sidebar(
             .flex()
             .flex_col()
             .rounded(theme.geometry.radius_control)
+            .bg(section_surface)
             .border(px(SECTION_BORDER_WIDTH))
             .border_color(if is_dragged_ws {
                 theme.colors.luz.alpha(0.55)
@@ -548,7 +570,7 @@ pub fn render_sidebar(
             section = section.bg(theme.colors.noite.alpha(0.45));
         }
 
-        let mut section_content = div().w_full().flex().flex_col();
+        let mut section_content = div().relative().w_full().flex().flex_col();
         if is_dragged_ws {
             section_content = section_content.opacity(0.22);
         }
@@ -565,7 +587,7 @@ pub fn render_sidebar(
         let icon_hover_bg = theme.colors.papel.alpha(0.10);
         let icon_hover_fg = theme.colors.papel;
         let close_hover_bg = theme.colors.erro.alpha(0.22);
-        let close_hover_fg = theme.colors.erro;
+        let close_hover_fg = workspace_error_ink(theme, project.color);
 
         let is_renaming_ws = inline_rename.is_some_and(|r| {
             r.matches(RenameTarget::Workspace(project_id), RenameSurface::Sidebar)
@@ -635,7 +657,7 @@ pub fn render_sidebar(
                     .font(metric_font.clone())
                     .text_size(px(11.0))
                     .line_height(px(14.0))
-                    .text_color(theme.colors.apagado)
+                    .text_color(muted)
                     .child(SharedString::from(tab_count.to_string())),
             );
         }
@@ -698,7 +720,7 @@ pub fn render_sidebar(
                     .items_center()
                     .justify_center()
                     .rounded(px(5.0))
-                    .text_color(theme.colors.apagado)
+                    .text_color(muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
                     .child(render_header_glyph(HeaderGlyph::Close));
@@ -714,7 +736,7 @@ pub fn render_sidebar(
                     .items_center()
                     .justify_center()
                     .rounded(px(5.0))
-                    .text_color(theme.colors.apagado)
+                    .text_color(muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(icon_hover_bg).text_color(icon_hover_fg))
                     .child(render_header_glyph(HeaderGlyph::Menu));
@@ -820,13 +842,14 @@ pub fn render_sidebar(
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_color(theme.colors.apagado)
+                    .text_color(muted)
                     .child(render_collapse_chevron(project.collapsed)),
             )
             .child(
                 div()
-                    .w(px(COLOR_DOT_SIZE))
-                    .h(px(COLOR_DOT_SIZE))
+                    .w(px(COLOR_DOT_PAINT))
+                    .h(px(COLOR_DOT_PAINT))
+                    .mx(px((COLOR_DOT_SIZE - COLOR_DOT_PAINT) / 2.0))
                     .flex_shrink_0()
                     .rounded(theme.geometry.radius_pill)
                     .bg(accent),
@@ -877,7 +900,7 @@ pub fn render_sidebar(
                 .font(metric_font.clone())
                 .text_size(px(11.0))
                 .line_height(px(14.0))
-                .text_color(theme.colors.apagado)
+                .text_color(muted)
                 .on_drag_move::<DraggedTab>(move |ev, window, cx| {
                     if !ev.bounds.contains(&ev.event.position)
                         || !is_in_center_drop_band(
@@ -969,7 +992,7 @@ pub fn render_sidebar(
                         .font(cap_font.clone())
                         .text_size(cap_size)
                         .line_height(cap_lh)
-                        .text_color(theme.colors.erro)
+                        .text_color(workspace_error_ink(theme, project.color))
                         .child("Worktree volume unmounted"),
                 );
                 body_height += SUBLINE_HEIGHT + ROW_GAP;
@@ -983,7 +1006,11 @@ pub fn render_sidebar(
             .flex()
             .flex_col()
             .gap(px(ROW_GAP));
-        body_height += tab_list_height(&project.tabs);
+        // The rail hangs from the section, not the clipped body, so it keeps the section's
+        // corner while the accordion moves.
+        let rail_top = SECTION_HEADER_HEIGHT + body_height;
+        let tabs_height = tab_list_height(&project.tabs);
+        body_height += tabs_height;
 
         if project.tabs.is_empty() {
             let on_new_tab_empty = Rc::clone(&actions.on_new_tab_in_project);
@@ -1002,7 +1029,7 @@ pub fn render_sidebar(
                 .font(cap_font.clone())
                 .text_size(cap_size)
                 .line_height(cap_lh)
-                .text_color(theme.colors.apagado)
+                .text_color(muted)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_surface))
                 .on_drag_move::<DraggedTab>(move |ev, window, cx| {
@@ -1038,7 +1065,12 @@ pub fn render_sidebar(
             } else if tab.hovered {
                 hover_surface
             } else {
-                theme.colors.carvao
+                section_surface
+            };
+            let row_muted = if is_tab_active {
+                workspace_active_muted(theme)
+            } else {
+                muted
             };
 
             let tab_drag = DraggedTab {
@@ -1175,7 +1207,7 @@ pub fn render_sidebar(
                             .font(mono_font(FontWeight::NORMAL))
                             .text_size(px(10.0))
                             .line_height(px(13.0))
-                            .text_color(theme.colors.asa)
+                            .text_color(workspace_branch_ink(theme, project.color, is_tab_active))
                             .child("\u{e725}"),
                     )
                     .child(
@@ -1186,7 +1218,7 @@ pub fn render_sidebar(
                             .font(cap_font.clone())
                             .text_size(px(10.5))
                             .line_height(px(13.0))
-                            .text_color(theme.colors.apagado)
+                            .text_color(row_muted)
                             .child(branch.clone()),
                     )
             } else {
@@ -1203,7 +1235,7 @@ pub fn render_sidebar(
                             .font(cap_font.clone())
                             .text_size(px(10.5))
                             .line_height(px(13.0))
-                            .text_color(theme.colors.apagado)
+                            .text_color(row_muted)
                             .child(tab.subline_detail.clone()),
                     )
             };
@@ -1352,7 +1384,7 @@ pub fn render_sidebar(
                             .font(metric_font.clone())
                             .text_size(px(9.5))
                             .line_height(px(13.0))
-                            .text_color(theme.colors.apagado)
+                            .text_color(row_muted)
                             .child(SharedString::from(format!("{}p", tab.panes.len()))),
                     );
                 }
@@ -1363,7 +1395,7 @@ pub fn render_sidebar(
                             .font(metric_font.clone())
                             .text_size(px(10.0))
                             .line_height(px(14.0))
-                            .text_color(theme.colors.apagado)
+                            .text_color(row_muted)
                             .child(hint.clone()),
                     );
                 }
@@ -1493,7 +1525,7 @@ pub fn render_sidebar(
                                 .bg(if pane.active {
                                     theme.colors.luz
                                 } else {
-                                    theme.colors.linha
+                                    idle_mark(theme, section_surface)
                                 }),
                         )
                         // Clean inline 14px glyph + 6px status dot (zero clipped circular dots).
@@ -1503,13 +1535,14 @@ pub fn render_sidebar(
                             pane.cursor_state,
                             14.0,
                             pane.active,
+                            workspace_glyph_ink(theme, project.color),
                         ))
                         .child(pane_label_el);
 
                     pane_row = pane_row.text_color(if pane.active {
                         theme.colors.papel
                     } else {
-                        theme.colors.apagado
+                        muted
                     });
                     if is_dragged_ghost {
                         pane_row = pane_row.opacity(0.25);
@@ -1540,13 +1573,7 @@ pub fn render_sidebar(
                 .flex()
                 .flex_row()
                 .gap(px(RAIL_GAP))
-                .child(
-                    div()
-                        .w(px(RAIL_WIDTH))
-                        .flex_shrink_0()
-                        .rounded(theme.geometry.radius_pill)
-                        .bg(accent.alpha(0.55)),
-                )
+                .child(div().w(px(RAIL_WIDTH)).flex_shrink_0())
                 .child(tabs_col),
         );
         section_content = section_content.child(Accordion::new(
@@ -1556,6 +1583,21 @@ pub fn render_sidebar(
             px(body_height),
             body,
         ));
+        // Anchored to the bottom and cropped from above: a shorter quad would shrink its radius.
+        section_content = section_content.child(
+            div()
+                .absolute()
+                .left(px(-SECTION_BORDER_WIDTH))
+                .top(px(rail_top))
+                .bottom(px(-SECTION_BORDER_WIDTH))
+                .w(theme.geometry.radius_control * 2.0)
+                .overflow_hidden()
+                .child(
+                    workspace_edge(theme, project.color)
+                        .bottom_0()
+                        .h(px(tabs_height + SECTION_BORDER_WIDTH)),
+                ),
+        );
         project_list = project_list.child(section.child(section_content));
     }
 

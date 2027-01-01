@@ -7,10 +7,15 @@ use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::sidebar::{sidebar_section_width, sidebar_tab_row_width};
+use crate::chrome::sidebar::{
+    COLOR_DOT_PAINT, COLOR_DOT_SIZE, RAIL_GAP, RAIL_WIDTH, sidebar_section_width,
+    sidebar_tab_row_width, workspace_edge,
+};
 use crate::chrome::{
-    caption_font, mono_metric_font, quiet_session_badge_with_status, session_glyph_with_status,
-    ui_body_font, ui_label_font, ui_semibold_font, workspace_accent, workspace_active_surface,
+    caption_font, chrome_glyph_ink, mono_metric_font, quiet_session_badge_with_status,
+    session_glyph_with_status, ui_body_font, ui_label_font, ui_semibold_font, workspace_accent,
+    workspace_active_muted, workspace_active_surface, workspace_branch_ink, workspace_muted,
+    workspace_section_surface,
 };
 
 /// Maximum number of inner tab rows shown inside a dragged workspace preview.
@@ -207,7 +212,8 @@ impl Render for DragPreviewView {
 
         match &self.kind {
             PreviewKind::Workspace(ws) => {
-                let surface = theme.colors.carvao;
+                let surface = workspace_section_surface(&theme, ws.color);
+                let muted = workspace_muted(&theme, ws.color);
                 let active_row_surface = workspace_active_surface(&theme, ws.color);
                 let accent = workspace_accent(&theme, ws.color);
                 let (metric_font, _, _) = mono_metric_font(&theme);
@@ -236,13 +242,14 @@ impl Render for DragPreviewView {
                                     .w(px(10.0))
                                     .flex_shrink_0()
                                     .text_size(px(12.0))
-                                    .text_color(theme.colors.apagado)
+                                    .text_color(muted)
                                     .child(if ws.collapsed { "›" } else { "⌄" }),
                             )
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
+                                    .w(px(COLOR_DOT_PAINT))
+                                    .h(px(COLOR_DOT_PAINT))
+                                    .mx(px((COLOR_DOT_SIZE - COLOR_DOT_PAINT) / 2.0))
                                     .flex_shrink_0()
                                     .rounded(theme.geometry.radius_pill)
                                     .bg(accent),
@@ -263,7 +270,7 @@ impl Render for DragPreviewView {
                                     .font(metric_font)
                                     .text_size(px(11.0))
                                     .line_height(px(14.0))
-                                    .text_color(theme.colors.apagado)
+                                    .text_color(muted)
                                     .child(SharedString::from(ws.tab_count.to_string())),
                             ),
                     );
@@ -330,7 +337,11 @@ impl Render for DragPreviewView {
                                                 .font(cap_font.clone())
                                                 .text_size(px(10.5))
                                                 .line_height(px(13.0))
-                                                .text_color(theme.colors.apagado)
+                                                .text_color(if tab.active {
+                                                    workspace_active_muted(&theme)
+                                                } else {
+                                                    muted
+                                                })
                                                 .child(subline),
                                         ),
                                 ),
@@ -345,7 +356,7 @@ impl Render for DragPreviewView {
                                 .font(cap_font)
                                 .text_size(px(10.5))
                                 .line_height(px(13.0))
-                                .text_color(theme.colors.apagado)
+                                .text_color(muted)
                                 .child(SharedString::from(format!("+{remaining} more"))),
                         );
                     }
@@ -354,22 +365,20 @@ impl Render for DragPreviewView {
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .w(px(2.0))
-                                    .flex_shrink_0()
-                                    .rounded(theme.geometry.radius_pill)
-                                    .bg(accent.alpha(0.55)),
-                            )
+                            .gap(px(RAIL_GAP))
+                            .child(div().w(px(RAIL_WIDTH)).flex_shrink_0())
                             .child(rows),
                     );
+                    // Below the padding, header and gap above the rows.
+                    section =
+                        section.child(workspace_edge(&theme, ws.color).top(px(36.0)).bottom_0());
                 }
 
                 section
             }
             PreviewKind::Tab(tab) => {
                 let surface_bg = workspace_active_surface(&theme, tab.workspace_color);
+                let muted = workspace_active_muted(&theme);
                 let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
                     div()
                         .w_full()
@@ -385,7 +394,7 @@ impl Render for DragPreviewView {
                                 .font(mono_font(FontWeight::NORMAL))
                                 .text_size(px(10.0))
                                 .line_height(px(13.0))
-                                .text_color(theme.colors.asa)
+                                .text_color(workspace_branch_ink(&theme, tab.workspace_color, true))
                                 .child("\u{e725}"),
                         )
                         .child(
@@ -396,7 +405,7 @@ impl Render for DragPreviewView {
                                 .font(cap_font)
                                 .text_size(px(10.5))
                                 .line_height(px(13.0))
-                                .text_color(theme.colors.apagado)
+                                .text_color(muted)
                                 .child(branch.clone()),
                         )
                 } else {
@@ -406,7 +415,7 @@ impl Render for DragPreviewView {
                         .font(cap_font)
                         .text_size(px(10.5))
                         .line_height(px(13.0))
-                        .text_color(theme.colors.apagado)
+                        .text_color(muted)
                         .child(tab.subline_detail.clone())
                 };
 
@@ -490,6 +499,7 @@ impl Render for DragPreviewView {
                     pane.cursor_state,
                     14.0,
                     true,
+                    chrome_glyph_ink(&theme),
                 ))
                 .child(
                     div()
