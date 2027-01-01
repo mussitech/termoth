@@ -158,15 +158,18 @@ pub fn parse_work_state_markdown(content: &str, redactor: &Redactor) -> WorkStat
         // Redact the full line before splitting columns on `|` so secrets containing
         // literal pipe characters cannot be split into unredacted halves.
         let redacted_line = redact_single_line_unbounded(raw_line, redactor);
-        let item_redacted = if let Some(bullet) = extract_bullet_body(&redacted_line, true) {
-            Some(bullet)
-        } else if redacted_line.starts_with('|') {
-            extract_table_cells(&redacted_line)
-                .filter(|cells| !cells.is_empty())
-                .map(|cells| cells.join(" | "))
-        } else {
-            None
-        };
+        // A ticked decision is no longer pending.
+        let include_checked = section != WorkSection::DecisionsPending;
+        let item_redacted =
+            if let Some(bullet) = extract_bullet_body(&redacted_line, include_checked) {
+                Some(bullet)
+            } else if redacted_line.starts_with('|') {
+                extract_table_cells(&redacted_line)
+                    .filter(|cells| !cells.is_empty())
+                    .map(|cells| cells.join(" | "))
+            } else {
+                None
+            };
 
         if let Some(item) = item_redacted {
             let redacted = redact_single_line(&item, redactor, MAX_PROTOCOL_TEXT_BYTES);

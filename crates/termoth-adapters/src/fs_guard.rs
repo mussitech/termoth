@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use termoth_redact::{Redactor, is_unsafe_invisible_or_control};
 
@@ -276,6 +276,14 @@ pub(crate) fn read_bounded_utf8_file(
     max_bytes: usize,
 ) -> Result<String, AdapterError> {
     let (file, open_meta) = open_verified_regular_file(path)?;
+    read_open_utf8_file(file, &open_meta, max_bytes)
+}
+
+fn read_open_utf8_file(
+    file: File,
+    open_meta: &Metadata,
+    max_bytes: usize,
+) -> Result<String, AdapterError> {
     let max_u64 = max_bytes as u64;
     if open_meta.len() > max_u64 {
         return Err(AdapterError::FileTooLarge {
@@ -297,6 +305,57 @@ pub(crate) fn read_bounded_utf8_file(
 
     String::from_utf8(buf)
         .map_err(|_| AdapterError::Io(std::io::Error::new(ErrorKind::InvalidData, "invalid UTF-8")))
+}
+
+/// Joins `relative` onto `root`, requiring the root and every directory on the way to be a real
+/// directory, so no symlink can lead the path outside `root`.
+fn checked_path_under(root: &Path, relative: &Path) -> Result<PathBuf, AdapterError> {
+    validate_real_directory(root)?;
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(AdapterError::UnsafePath {
+                reason: "path must stay inside its root",
+            });
+        };
+        path.push(name);
+        if parts.peek().is_some() {
+            validate_real_dir_not_symlink(&path)?;
+        }
+    }
+    Ok(path)
+}
+
+/// [`read_bounded_utf8_file`] for a path that must stay under `root`, checked at read time.
+/// Hard-linked files are refused too, since they can name a file outside the root.
+pub(crate) fn read_bounded_utf8_file_under(
+    root: &Path,
+    relative: &Path,
+    max_bytes: usize,
+) -> Result<String, AdapterError> {
+    let path = checked_path_under(root, relative)?;
+    let (file, open_meta) = open_verified_regular_file(&path)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&open_meta) > 1 {
+        return Err(AdapterError::UnsafePath {
+            reason: "hard-linked files are not permitted",
+        });
+    }
+    let content = read_open_utf8_file(file, &open_meta, max_bytes)?;
+    // A directory swapped for a symlink between the check and the open is caught here: the
+    // symlink-free path must still name the file that was read.
+    checked_path_under(root, relative)?;
+    let after = validate_regular_file_not_symlink(&path)?;
+    #[cfg(unix)]
+    if unix_file_identity(&after) != unix_file_identity(&open_meta) {
+        return Err(AdapterError::UnsafePath {
+            reason: "file changed concurrently while reading",
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = after;
+    Ok(content)
 }
 
 /// Truncates `input` safely to at most `max_bytes` on a valid UTF-8 character boundary.

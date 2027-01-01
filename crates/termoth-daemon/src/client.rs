@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DaemonMessage, Envelope,
-    HookEventNotice, HookEventSummary, MthopPeerSummary, PaneId, PanePidInfo, PaneSummary,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary,
-    encode_frame,
+    HookEventNotice, HookEventSummary, LIST_PACKS_MIN_MINOR, MthopPeerSummary, PackSummary, PaneId,
+    PanePidInfo, PaneSummary, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -582,6 +582,18 @@ impl DaemonClient {
         }
     }
 
+    /// Lists workflow pack files with status and caps. A daemon too old to answer yields none.
+    pub async fn list_packs(&self) -> Result<Vec<PackSummary>, DaemonError> {
+        let (_, proto_minor) = self.ping().await?;
+        if proto_minor < LIST_PACKS_MIN_MINOR {
+            return Ok(Vec::new());
+        }
+        match self.request(ClientMessage::ListPacks).await? {
+            DaemonMessage::PacksList { packs } => Ok(packs),
+            other => Err(unexpected_reply("PacksList", &other)),
+        }
+    }
+
     /// Queries discovered read-only `mthop` v5 peers and unread/reply counters.
     pub async fn list_mthop_peers(&self) -> Result<Vec<MthopPeerSummary>, DaemonError> {
         match self.request(ClientMessage::ListMthopPeers).await? {
@@ -681,7 +693,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopPeersList { .. }
         | DaemonMessage::TimelineList { .. }
         | DaemonMessage::HookEventsList { .. }
-        | DaemonMessage::DaemonInfo { .. } => None,
+        | DaemonMessage::DaemonInfo { .. }
+        | DaemonMessage::PacksList { .. } => None,
     }
 }
 
@@ -709,6 +722,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::TimelineList { .. } => "TimelineList",
         DaemonMessage::HookEventsList { .. } => "HookEventsList",
         DaemonMessage::DaemonInfo { .. } => "DaemonInfo",
+        DaemonMessage::PacksList { .. } => "PacksList",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

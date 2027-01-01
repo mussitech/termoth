@@ -19,7 +19,7 @@ use termoth_hook::{
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PaneId,
+    ClientMessage, DaemonMessage, Envelope, HookEventNotice, MthopPeerStatus, PackStatus, PaneId,
     PendingAskPriority, PendingAskSource, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
     TimelineActor, encode_frame,
 };
@@ -1727,5 +1727,67 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .map_err(|_| "timed out waiting for daemon shutdown")???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pack_watch_file_raises_an_ask_and_a_broken_pack_stays_isolated()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("pck")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let packs_dir = tmp.path().join("packs");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&packs_dir)?;
+    fs::create_dir_all(ws_dir.join("notes"))?;
+    fs::write(packs_dir.join("broken.toml"), "[pack")?;
+    fs::write(
+        packs_dir.join("good.toml"),
+        "[pack]\nid = \"good\"\nname = \"Good\"\nversion = \"1\"\n\
+         [[watch_files]]\nkind = \"decisions\"\npath = \"notes/open.md\"\n\
+         [agent_caps]\nday_limit = 3\n",
+    )?;
+    let decisions = ws_dir.join("notes").join("open.md");
+    fs::write(&decisions, "- Ship it? | yes / no | yes\n")?;
+
+    let mut config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    config.workspace_roots = vec![ws_dir];
+    config.packs_dir = Some(packs_dir);
+    config.pack_scan_interval = Duration::ZERO;
+
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let client = DaemonClient::connect(&endpoint).await?;
+
+    let asks = client.list_pending_asks().await?;
+    assert_eq!(asks.len(), 1, "expected one pack ask: {asks:?}");
+    assert_eq!(asks[0].source, PendingAskSource::DecisionFile);
+    assert_eq!(asks[0].priority, PendingAskPriority::P3Decision);
+    assert_eq!(asks[0].approval_id, None);
+    assert_eq!(asks[0].title, "[pack good] Ship it?");
+
+    let packs = client.list_packs().await?;
+    let statuses: Vec<_> = packs
+        .iter()
+        .map(|pack| (pack.file_name.as_str(), pack.status, pack.day_limit))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("broken.toml", PackStatus::Invalid, None),
+            ("good.toml", PackStatus::Loaded, Some(3)),
+        ]
+    );
+
+    fs::write(&decisions, "- [x] Ship it? | yes / no | yes\n")?;
+    assert!(client.list_pending_asks().await?.is_empty());
+    fs::remove_file(&decisions)?;
+    assert!(client.list_pending_asks().await?.is_empty());
+
+    client.shutdown().await?;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .map_err(|_| "timed out waiting for server shutdown")???;
     Ok(())
 }

@@ -14,6 +14,7 @@ use termoth_adapters::{
     MAX_PACK_BYTES, MTHOP_SCHEMA_VERSION, MthopBridge, MthopWalWatcher, WatchFileKind,
     load_packs_from_dir, load_workflow_pack_file, parse_decision_entries, parse_decisions_markdown,
     parse_work_state_markdown, parse_workflow_pack, read_decisions_file, read_work_state_file,
+    scan_packs,
 };
 use termoth_protocol::{
     ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, MthopPeerStatus, PendingAskPriority,
@@ -1712,5 +1713,42 @@ command = "   "
         ));
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_watch_paths_cannot_leave_their_root_through_links() -> Result<(), Box<dyn Error>> {
+    let tmp = std::env::temp_dir().join(format!("tmc-pack-escape-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (packs, root, outside) = (tmp.join("packs"), tmp.join("ws"), tmp.join("outside"));
+    for dir in [&packs, &root, &outside] {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(outside.join("d.md"), "- Outside question\n")?;
+    std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+    std::os::unix::fs::symlink(outside.join("d.md"), root.join("soft.md"))?;
+    fs::hard_link(outside.join("d.md"), root.join("hard.md"))?;
+    for (id, path) in [("a", "linked/d.md"), ("b", "soft.md"), ("c", "hard.md")] {
+        fs::write(
+            packs.join(format!("{id}.toml")),
+            format!(
+                "[pack]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\n\
+                 [[watch_files]]\nkind = \"decisions\"\npath = \"{path}\"\n"
+            ),
+        )?;
+    }
+
+    let scan = scan_packs(&packs, &[root], &[], 1, &Redactor::new()?);
+    fs::remove_dir_all(&tmp)?;
+
+    assert!(scan.asks.is_empty(), "escaped the root: {:?}", scan.asks);
+    assert_eq!(scan.packs.len(), 3);
+    assert!(
+        scan.packs
+            .iter()
+            .all(|pack| pack.detail.contains("not permitted")),
+        "every refusal must be reported"
+    );
     Ok(())
 }

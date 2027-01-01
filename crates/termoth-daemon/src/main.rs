@@ -87,7 +87,9 @@ async fn run_from_args() -> Result<(), DaemonError> {
         None => StoreConfig::Default,
     };
 
-    let config = DaemonConfig::new(endpoint, store).with_default_mthop();
+    let config = DaemonConfig::new(endpoint, store)
+        .with_default_mthop()
+        .with_default_packs();
     let server = DaemonServer::bind(config).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(wait_for_termination_signal(shutdown_tx));

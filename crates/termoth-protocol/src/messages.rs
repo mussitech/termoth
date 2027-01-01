@@ -32,6 +32,10 @@ pub const MAX_APPROVAL_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 /// minor version from [`ClientMessage::Ping`] before sending it.
 pub const DAEMON_INFO_MIN_MINOR: u16 = 4;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ListPacks`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const LIST_PACKS_MIN_MINOR: u16 = 5;
+
 /// Maximum number of [`PendingAskSummary`] entries returned in a single [`DaemonMessage::PendingAsksList`].
 ///
 /// Enforced by `termothd`, adapters, and hook clients; wire framing independently enforces
@@ -458,6 +462,43 @@ impl fmt::Debug for PendingAskSummary {
     }
 }
 
+/// Whether a workflow pack file loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PackStatus {
+    Loaded,
+    Invalid,
+}
+
+/// One file of the user's workflow packs directory. Every string is redacted and sanitized by
+/// the daemon.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackSummary {
+    /// Empty when the packs directory itself could not be loaded.
+    pub file_name: String,
+    pub status: PackStatus,
+    /// Empty when [`PackStatus::Invalid`], like `name` and `version`.
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// Why the file is invalid, or why a watch file of a loaded pack is not read.
+    pub detail: String,
+    /// Advisory caps: shown and warned about, never enforced.
+    pub day_limit: Option<u16>,
+    pub night_limit: Option<u16>,
+}
+
+impl fmt::Debug for PackSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackSummary")
+            .field("status", &self.status)
+            .field("id_len", &self.id.len())
+            .field("detail_len", &self.detail.len())
+            .field("day_limit", &self.day_limit)
+            .field("night_limit", &self.night_limit)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Actor identity attributed to a timeline activity event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimelineActor {
@@ -629,6 +670,9 @@ pub enum ClientMessage {
     /// Query the daemon's build version and instance id. Send only when the daemon's `Pong` reports at least
     /// [`DAEMON_INFO_MIN_MINOR`].
     DaemonInfo,
+    /// Query the workflow packs and their load status. Send only when the daemon's `Pong` reports
+    /// at least [`LIST_PACKS_MIN_MINOR`].
+    ListPacks,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -686,6 +730,7 @@ impl fmt::Debug for ClientMessage {
             Self::ListPanes => f.write_str("ListPanes"),
             Self::Shutdown => f.write_str("Shutdown"),
             Self::DaemonInfo => f.write_str("DaemonInfo"),
+            Self::ListPacks => f.write_str("ListPacks"),
             Self::SpawnPaneWithTitle { request, title } => f
                 .debug_struct("SpawnPaneWithTitle")
                 .field("request", request)
@@ -761,6 +806,7 @@ impl ClientMessage {
             | Self::ListTimeline { .. }
             | Self::Shutdown
             | Self::DaemonInfo
+            | Self::ListPacks
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -852,6 +898,10 @@ pub enum DaemonMessage {
         /// Random per daemon start. Tells whether saved pane ids still belong to this daemon;
         /// never used for trust.
         instance_id: u64,
+    },
+    /// Reply to [`ClientMessage::ListPacks`], in filename order.
+    PacksList {
+        packs: Vec<PackSummary>,
     },
 }
 
@@ -972,6 +1022,10 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("DaemonInfo")
                 .field("version_len", &version.len())
                 .finish(),
+            Self::PacksList { packs } => f
+                .debug_struct("PacksList")
+                .field("packs_len", &packs.len())
+                .finish(),
         }
     }
 }
@@ -1000,6 +1054,7 @@ impl DaemonMessage {
             | Self::MthopPeersList { .. }
             | Self::Ack
             | Self::DaemonInfo { .. }
+            | Self::PacksList { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

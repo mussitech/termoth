@@ -216,6 +216,8 @@ pub enum StoreConfig {
     InMemory,
 }
 
+const DEFAULT_PACK_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Configuration for binding and running [`DaemonServer`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -241,6 +243,10 @@ pub struct DaemonConfig {
     pub mthop_db_path: Option<PathBuf>,
     /// Additional workspace root directories scanned read-only for P3 pending-decision files.
     pub workspace_roots: Vec<PathBuf>,
+    /// Directory of TOML workflow packs (`None` loads none).
+    pub packs_dir: Option<PathBuf>,
+    /// Minimum time between two reads of the packs and their watch files.
+    pub pack_scan_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -259,13 +265,15 @@ impl DaemonConfig {
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
             mthop_db_path: termoth_adapters::default_mthop_db_path().ok(),
             workspace_roots: Vec::new(),
+            packs_dir: termoth_adapters::default_packs_dir().ok(),
+            pack_scan_interval: DEFAULT_PACK_SCAN_INTERVAL,
         })
     }
 
     /// Builds a daemon configuration targeting an explicit IPC endpoint and store configuration.
     ///
-    /// Leaves `mthop_db_path = None` and `workspace_roots = []` by default so isolated instances
-    /// and tests never read host `mthop` state unless configured explicitly.
+    /// Leaves `mthop_db_path = None`, `packs_dir = None` and `workspace_roots = []` by default so
+    /// isolated instances and tests never read host state unless configured explicitly.
     #[must_use]
     pub fn new(endpoint: IpcEndpoint, store: StoreConfig) -> Self {
         Self {
@@ -280,7 +288,16 @@ impl DaemonConfig {
             max_subscribers_per_pane: DEFAULT_MAX_SUBSCRIBERS_PER_PANE,
             mthop_db_path: None,
             workspace_roots: Vec::new(),
+            packs_dir: None,
+            pack_scan_interval: DEFAULT_PACK_SCAN_INTERVAL,
         }
+    }
+
+    /// Loads the user's workflow packs directory when resolvable.
+    #[must_use]
+    pub fn with_default_packs(mut self) -> Self {
+        self.packs_dir = termoth_adapters::default_packs_dir().ok();
+        self
     }
 
     /// Enables default read-only `mthop` v5 discovery on this daemon configuration when resolvable.

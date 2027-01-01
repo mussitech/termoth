@@ -210,6 +210,9 @@ impl DaemonServer {
             config.mthop_db_path.clone(),
             config.workspace_roots.clone(),
         )
+        .map(|control_plane| {
+            control_plane.with_packs(config.packs_dir.clone(), config.pack_scan_interval)
+        })
         .and_then(|control_plane| Ok((Arc::new(control_plane), claim.listen()?)));
         let (control_plane, listener) = match started {
             Ok(started) => started,
@@ -844,14 +847,14 @@ async fn dispatch_client_message(
         },
         ClientMessage::SubmitApproval(_) => DispatchOutcome::Handled,
         ClientMessage::ListPendingAsks => {
-            let active_cwds: Vec<PathBuf> = state
-                .list_panes()
-                .await
-                .into_iter()
-                .filter_map(|pane| pane.cwd.map(PathBuf::from))
-                .collect();
+            let active_cwds = active_pane_cwds(state).await;
             let asks = state.control_plane.list_pending_asks(active_cwds).await;
             DispatchOutcome::Reply(DaemonMessage::PendingAsksList { asks })
+        }
+        ClientMessage::ListPacks => {
+            let active_cwds = active_pane_cwds(state).await;
+            let packs = state.control_plane.list_packs(active_cwds).await;
+            DispatchOutcome::Reply(DaemonMessage::PacksList { packs })
         }
         ClientMessage::ListMthopPeers => {
             let peers = state.control_plane.list_mthop_peers().await;
@@ -871,6 +874,15 @@ async fn dispatch_client_message(
         }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
+}
+
+async fn active_pane_cwds(state: &Arc<DaemonState>) -> Vec<PathBuf> {
+    state
+        .list_panes()
+        .await
+        .into_iter()
+        .filter_map(|pane| pane.cwd.map(PathBuf::from))
+        .collect()
 }
 
 fn optional_reply(req_id: u64, msg: DaemonMessage) -> DispatchOutcome {
