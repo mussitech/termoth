@@ -147,7 +147,7 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`state.db` also keeps recent agent requests, including their commands, whether approved or not: up to 5,000 resolved requests, plus an activity timeline of up to 10,000 events that repeats the commands. It also stores terminal activity: pane titles, folders, command times and exit codes, notifications, and command text when the shell reports it. Only secrets that match the known patterns are redacted there.
+`state.db` also keeps recent agent requests, including their commands, whether approved or not: up to 5,000 resolved requests, plus an activity timeline of up to 10,000 events that repeats the commands. It also stores other agent hook events (up to 5,000) and terminal activity, which has no limit: pane titles, folders, command times and exit codes, notifications, and command text when the shell reports it. Only secrets that match the known patterns are redacted there.
 
 ## More
 
