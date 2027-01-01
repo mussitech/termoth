@@ -377,16 +377,17 @@ impl RiskClassifier {
     /// its own, from a clean quote state, alone and with the lines a trailing backslash joins to it.
     ///
     /// A line reading rates the line as if it were a command and matches SQL on the whole of it,
-    /// whatever its first word is. It may as well be prose or an argument, so what only these
-    /// readings find is at most `Elevated` and its reason names the line, numbered as shown: leading
-    /// blank lines dropped and a lone CR ending a line. Redaction that folds several lines into one
-    /// is not known here. Findings only accumulate, so the level never drops.
+    /// whatever its first word is, and on its segments and words. It may as well be prose or an
+    /// argument, so what only these readings find is at most `Elevated` and its reason names the
+    /// line, numbered as shown: leading blank lines dropped and a lone CR ending a line. Redaction
+    /// that folds several lines into one is not known here. Findings only accumulate, so the level
+    /// never drops.
     ///
     /// Accepted false alarms: text that looks like a dangerous command on a line of a multi-line
     /// request, such as a commit message, a description, a YAML entry or a heredoc, including a
-    /// `DELETE FROM` whose `WHERE` is on a later line. The only exceptions: `TRUNCATE` counts only
-    /// before `TABLE` or on a line with a `;`, and a line that is just a quoted JSON key and value
-    /// is no deploy command. A continued command that cannot be joined whole counts as not fully
+    /// `DELETE FROM` whose `WHERE` is on a later line. The only exceptions: outside a single word,
+    /// such as a quoted statement, `TRUNCATE` counts only before `TABLE` or with a `;`, and a line
+    /// that is just a quoted JSON key and value is no deploy command. A continued command that cannot be joined whole counts as not fully
     /// read, see [`continued_lines`].
     ///
     /// Worst case for a text of `n` bytes: the lines alone (`n`), the continued commands from their
@@ -394,8 +395,9 @@ impl RiskClassifier {
     /// three times under each of two quote rules, all in linear time. All line readings share one
     /// expansion budget; once it is spent they go on without expanding.
     ///
-    /// Known gaps: text after a closing quote on the same line, heredoc parsing, obfuscation and
-    /// PowerShell backtick continuation are not covered.
+    /// Known gaps: text after a closing quote on the same line, SQL split across lines after a git
+    /// line that hides it, heredoc parsing, obfuscation and PowerShell backtick continuation are
+    /// not covered.
     fn evaluate_extra_readings(
         &self,
         text: &str,
@@ -511,8 +513,16 @@ impl RiskClassifier {
         rests
     }
 
-    /// Matches SQL on the whole line of a line reading. Without a `;`, `TRUNCATE` counts only
-    /// before `TABLE`, as it is also an everyday English verb.
+    fn match_sql(&self, text: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
+        for matched in self.sql_regex.find_iter(text) {
+            if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
+                push_finding(findings, highest, rule.level, rule.category, rule.reason);
+            }
+        }
+    }
+
+    /// Matches SQL on a line, or a segment of it, in a line reading. Without a `;`, `TRUNCATE`
+    /// counts only before `TABLE`, as it is also an everyday English verb.
     fn match_line_sql(&self, line: &str, findings: &mut Vec<RiskFinding>, highest: &mut RiskLevel) {
         let terminated = line.contains(';');
         let mut from = 0usize;
@@ -670,21 +680,17 @@ impl RiskClassifier {
                     "commit" | "tag" | "log" | "shortlog" | "notes"
                 )
             });
-        // A line reading has matched SQL on the whole line already.
-        if !is_git_metadata_cmd && !budget.extra {
+        if !is_git_metadata_cmd {
             if let Some(segment) = raw_segment {
-                for matched in self.sql_regex.find_iter(segment) {
-                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
-                    }
+                // A segment of a line reading may be prose, like the line.
+                if budget.extra {
+                    self.match_line_sql(segment, findings, highest);
+                } else {
+                    self.match_sql(segment, findings, highest);
                 }
             }
             for tok in cmd_tokens {
-                for matched in self.sql_regex.find_iter(tok.text.as_ref()) {
-                    if let Some(rule) = SQL_RISK_RULES.get(matched.pattern().as_usize()) {
-                        push_finding(findings, highest, rule.level, rule.category, rule.reason);
-                    }
-                }
+                self.match_sql(tok.text.as_ref(), findings, highest);
             }
         }
 

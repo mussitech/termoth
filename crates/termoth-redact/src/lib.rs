@@ -587,12 +587,16 @@ mod tests {
                 "git log # don't\ndb <<SQL\ndrop table users;\nSQL",
                 "Line 3: ",
             ),
+            // SQL that ends before the line does: in a word, then in a segment.
             (
-                "git log # don't\npsql -c \"DELETE FROM users;\n\"",
+                "git log # don't\npsql -c \"DELETE FROM users\" mydb",
                 "Line 2: ",
             ),
-            ("git log # don't\ntruncate table logs", "Line 2: "),
-            ("git log # don't\ndb -e 'truncate logs;'", "Line 2: "),
+            (
+                "git log # don't\ndb DELETE FROM users && echo ok",
+                "Line 2: ",
+            ),
+            ("git log # don't\npsql -c \"TRUNCATE users\"", "Line 2: "),
             // Text that looks like a command is rated as one.
             (
                 "gh workflow run \\\n  .github/workflows/deploy-production.yml",
