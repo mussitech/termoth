@@ -74,6 +74,12 @@ const FILE_DATA_KEYS: [&str; 8] = [
     "glob",
     "output_mode",
 ];
+/// Working folder keys, compared without case, `_` or `-`.
+const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
+const MAX_SHOWN_DIRS: usize = 2;
+const MAX_SHOWN_DIR_BYTES: usize = 200;
+/// Openers of the notice line. Untrusted text has them escaped, so an unescaped one is Termoth's.
+const NOTICE_OPENERS: [&str; 3] = ["[conflicting:", "[in:", "[not shown:"];
 const MAX_ANNOUNCED_NAMES: usize = 6;
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
@@ -338,6 +344,8 @@ fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
 struct Omissions {
     /// Commands that differ from the primary one, each displayed under its key.
     conflicting: Vec<(&'static str, ExtractedCommand)>,
+    /// Working folders to display, other than the request's own.
+    dirs: Vec<String>,
     /// Raw names of fields whose values are not displayed.
     hidden: Vec<String>,
     /// Set when a hidden field could change what runs.
@@ -648,9 +656,11 @@ pub fn prepare_hook_action(
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
+    redacted_command = escape_notice_openers(&redacted_command);
     for (key, cmd) in &omissions.conflicting {
         let display = cmd.format_redacted_display(redactor);
-        redacted_command.push_str(&format!("\n{key}: {}", display.trim()));
+        let display = escape_notice_openers(display.trim());
+        redacted_command.push_str(&format!("\n{key}: {display}"));
     }
     let mut notice = announcement(omissions, false, redactor);
     let cut = redacted_command.len() > room_after(&notice);
@@ -658,7 +668,10 @@ pub fn prepare_hook_action(
         notice = announcement(omissions, true, redactor);
     }
     redacted_command = truncate_utf8_bytes(&redacted_command, room_after(&notice));
-    let mut summary = redact_sanitize_and_bound_line(&raw_summary, redactor, room_after(&notice));
+    let full_summary =
+        redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
+    let mut summary =
+        truncate_utf8_bytes(&escape_notice_openers(&full_summary), room_after(&notice));
     if !notice.is_empty() {
         redacted_command = format!("{notice}\n{redacted_command}");
         summary = format!("{notice} {summary}");
@@ -908,6 +921,10 @@ fn note_omissions(
 
     for (key, value) in input_map.into_iter().flatten() {
         let key = key.as_str();
+        if is_dir_key(key) && !is_blank(value) {
+            note_dir(key, value, omissions);
+            continue;
+        }
         let displayed =
             (has_command && COMMAND_KEYS.contains(&key) && command_value(value).is_some())
                 || (has_command && ARG_KEYS.contains(&key) && !value.is_object())
@@ -931,12 +948,52 @@ fn note_omissions(
         omissions.risky |= has_command || target_path.is_none() || !FILE_DATA_KEYS.contains(&key);
     }
 
+    // Two different folders are ambiguous; one equal to the request's own adds nothing.
+    omissions.risky |= omissions.dirs.len() > 1;
+    let own_dir = root.get("cwd").and_then(Value::as_str).map(str::trim);
+    if omissions.dirs.len() == 1 && omissions.dirs.first().map(String::as_str) == own_dir {
+        omissions.dirs.clear();
+    }
+
     let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
     omissions.conflicting = std::mem::take(&mut omissions.conflicting)
         .into_iter()
         .map(|(key, cmd)| (key, with_tails(cmd)))
         .collect();
     command.map(with_tails)
+}
+
+fn is_dir_key(key: &str) -> bool {
+    let folded: String = key
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    DIR_KEYS.contains(&folded.as_str())
+}
+
+/// Queues a working folder for display, or hides it when it cannot be shown whole as plain text.
+fn note_dir(key: &str, value: &Value, omissions: &mut Omissions) {
+    let plain = value.as_str().map(str::trim).filter(|dir| {
+        dir.len() <= MAX_SHOWN_DIR_BYTES
+            && !dir.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || is_unsafe_invisible_or_control(c)
+            })
+    });
+    match plain {
+        Some(dir) if omissions.dirs.iter().any(|seen| seen == dir) => {}
+        Some(dir) if omissions.dirs.len() < MAX_SHOWN_DIRS => omissions.dirs.push(dir.to_owned()),
+        _ => omissions.hide(key),
+    }
+}
+
+/// Escapes notice openers in untrusted text with a leading backslash.
+fn escape_notice_openers(text: &str) -> String {
+    NOTICE_OPENERS.iter().fold(text.to_owned(), |text, opener| {
+        text.replace(opener, &format!("\\{opener}"))
+    })
 }
 
 fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -1442,10 +1499,14 @@ fn build_redacted_command(
     }
 }
 
-/// Builds the fixed-format line naming what the text does not show, or an empty string.
+/// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
+///
+/// It is always the first line of the command text and the start of the summary.
 fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String {
+    let clean =
+        |raw: &str| escape_notice_openers(&redact_and_sanitize_target_bracket(raw, redactor));
     let label = |name: &str| {
-        let safe = redact_and_sanitize_target_bracket(name, redactor).replace(',', "?");
+        let safe = clean(name).replace(',', "?");
         if safe.is_empty() {
             "?".to_owned()
         } else if safe.len() > MAX_ANNOUNCED_NAME_BYTES {
@@ -1462,6 +1523,12 @@ fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String
         let keys: Vec<&str> = omissions.conflicting.iter().map(|(key, _)| *key).collect();
         parts.push(format!("[conflicting: {}]", keys.join(", ")));
     }
+    parts.extend(
+        omissions
+            .dirs
+            .iter()
+            .map(|dir| format!("[in: {}]", clean(dir))),
+    );
     let mut names: Vec<String> = omissions
         .hidden
         .iter()

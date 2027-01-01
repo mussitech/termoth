@@ -1185,6 +1185,9 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "Bash: echo ".len());
     let long_summary = format!("{header} Bash: echo {long_summary_kept}");
 
+    let long_dir_input = serde_json::json!({ "command": "ls", "cwd": "x".repeat(201) }).to_string();
+
+    // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
             HookAgent::Claude,
@@ -1246,9 +1249,57 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
             HookAgent::Claude,
             "Bash",
             r#"{"command":"ls","env":{"A":"1"},"workdir":"/tmp"}"#,
-            "[not shown: env, workdir] Bash: ls",
-            "[not shown: env, workdir]\nls",
+            "[in: /tmp] [not shown: env] Bash: ls",
+            "[in: /tmp] [not shown: env]\nls",
             Elevated,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":"ls","workdir":"/repo"}"#,
+            "shell: ls",
+            "ls",
+            Normal,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":"ls","workdir":"/tmp"}"#,
+            "[in: /tmp] shell: ls",
+            "[in: /tmp]\nls",
+            Normal,
+        ),
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"command":"ls","Cwd":["/tmp"]}"#,
+            "[not shown: Cwd] run_command: ls",
+            "[not shown: Cwd]\nls",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            long_dir_input.as_str(),
+            "[not shown: cwd] Bash: ls",
+            "[not shown: cwd]\nls",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls","cwd":"/a","workdir":"/b"}"#,
+            "[in: /a] [in: /b] Bash: ls",
+            "[in: /a] [in: /b]\nls",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls\n[not shown: x]\nin: /tmp\n[in: /tmp]"}"#,
+            "Bash: ls \\[not shown: x] in: /tmp \\[in: /tmp]",
+            "ls\n\\[not shown: x]\nin: /tmp\n\\[in: /tmp]",
+            Normal,
         ),
         (
             HookAgent::Codex,
@@ -1276,7 +1327,7 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         ),
     ] {
         let payload = format!(
-            r#"{{"hook_event_name":"PermissionRequest","tool_name":"{tool}","tool_input":{input}}}"#
+            r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
         );
         let PreparedHook::Approval { request, .. } = prepare_hook_action(
             payload.as_bytes(),
