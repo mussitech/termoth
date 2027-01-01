@@ -59,7 +59,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | Region / Property | Value | Notes |
 | --- | --- | --- |
 | Window Command Header | `40px` height | Single-row header combining macOS fullscreen-aware traffic-light gutter, sidebar toggle (+ hidden-sidebar session breadcrumb), centered recessed Command/Search pill (`⌘K`), and minimalist right tool dock; session tabs live exclusively in the Sidebar |
-| Collapsible sidebar | `244px` width | Exclusive home for workspace cards (`12px` radius, `6px` padding, `+ ⋮ ×` header actions) and session tabs (`7px` concentric radius) with circular badges and fixed-width actions |
+| Collapsible sidebar | `244px` width | Exclusive home for borderless workspace accordion sections (`30px` single-row header with fixed `× ⋮ +` actions) and `46px` session tab rows with `22px` circular badges and fixed-width actions |
 | Status footer | `26px` height (`24–26px` band) | Active pane state, cwd/branch (hidden on compact `<= 760px` viewports), live CPU/RAM pill, `cols×rows`, consistent `·` separators, universal `tabular-nums` |
 | Split divider (visual) | `1px` | Rendered in `linha` (`#3a3d3e`) |
 | Split divider (hitbox) | `8px` | Transparent centered drag handle over the `1px` line |
@@ -75,6 +75,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
   - `140ms` — micro-interactions (hover background, opacity action reveal, active pill state).
   - `180ms` — surface transitions (popover/menu open and close, focus ring settle).
   - `220ms` — structural layout transitions (sidebar collapse/expand, split drawer motion).
+- **Sidebar accordion:** workspace sections open and close over `160ms` with `ease_out_quint`, retargeting from the current height on rapid toggles. It snaps while a sidebar drag is active so drop targets stay put.
 - **Mandatory reduced-motion support:** When the OS requests reduced motion, all transition durations resolve to `0ms` and the `NeedsYou` cursor switches from blinking to a steady high-contrast gold (`cursor` `#d9b36a`) indicator.
 
 ## 7. Strict Anti-Patterns
@@ -85,9 +86,18 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 4. **No stacked double toolbars or duplicate header tabs** — session tabs live exclusively in the Sidebar, while controls stay inside the single `40px` Window Command Header and `26px` footer.
 5. **No decorative neon glows, rainbow gradients, loud green pane frames, or idle animations** competing with terminal text — active split panes are distinguished via calm surface elevation, crisp `1px` neutral hairlines, and top-rim specular.
 
-## 8. Tinted Workspace Cards (`WorkspaceColor`)
+## 8. Workspace Sections (`WorkspaceColor`)
 
-Sidebar workspace groups render as `1px`-bordered dark cards with one of 8 curated muted tints harmonized with `noite` (`#121315`) and `carvao` (`#1c1d1f`). Cards support collapse/expand (`collapsed`), inline rename (trimmed, max 128 chars), and a color swatch picker inside an opaque `grafite` popover:
+Sidebar workspace groups are borderless editorial sections directly on `carvao`: no card box, no box-in-box, no blur.
+
+- **Header (`30px`, one row):** collapse chevron, `6px` color dot, name, inline tab count, then the fixed `× ⋮ +` actions (`×` and `⋮` appear on hover in reserved slots). Clicking anywhere on the row toggles the section; right-click opens the workspace menu.
+- **Name:** double-click renames inline. A single click on the name text waits `220ms` before toggling, so a double-click never moves the section.
+- **Collapsed attention:** a `6px` dot (`cursor` for `NeedsYou`, else `erro` for `Stuck`) when any hidden tab needs attention.
+- **Body (expanded only):** an `18px` git subline, then the tab list behind a `2px` rail in the workspace color.
+- **Rows:** only the active tab is tinted (`swatch` at 13% over `carvao`, `papel` at 8% for `default`) with a top-rim highlight and no border; hover uses a fainter tint (6% / 4%).
+- **Dragging:** the source section or tab becomes a ghost slot outlined in `luz`; floating previews use the same borderless rows and drop shadow.
+
+Each workspace picks one of 8 curated muted colors harmonized with `noite` (`#121315`) and `carvao` (`#1c1d1f`), through the swatch picker in an opaque `grafite` popover. Names are trimmed, max 128 chars. `swatch` drives the sidebar identity and `card_bg` tints the menu picker; `card_border` and `tab_active_bg` are theme tokens the app no longer paints:
 
 | Variant | `card_bg` | `card_border` | `tab_active_bg` | `swatch` |
 | --- | --- | --- | --- | --- |
@@ -102,7 +112,7 @@ Sidebar workspace groups render as `1px`-bordered dark cards with one of 8 curat
 
 ## 9. Circular Tool & Agent Session Badges
 
-Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the card surface for crisp contrast:
+Each sidebar tab displays a circular session identity badge (`SessionBadgeKind`) rendered with bundled `Symbols Nerd Font Mono` and `JetBrains Mono` glyphs, paired with a bottom-right attention status dot overlay (`Working` / `NeedsYou` / `Idle` / `Stuck`) ringed by the row surface for crisp contrast. Sidebar badges are `22px` with a translucent fill and no outline:
 
 - **Detection priority:** Agent tools take precedence over host runtimes (`Claude` > `Antigravity` > `Codex` > `mthop`), followed by dev tools (`Rust`, `Node`, `Python`, `Docker`, `Git`, `Editor`, `SSH`), falling back to `Shell`. Matching is linear-time, word-boundary-aware, and bounded to 512 bytes per input.
 - **Smart session titles:** Display priority is trimmed `custom_title` -> trimmed `osc_title` (collapsing raw `user@host:path` prompts to their trailing directory basename or `~`) -> `cwd` basename (Unix `/` and Windows `\`) -> fallback label.
@@ -120,8 +130,8 @@ The `26px` status footer hosts a right-aligned `tabular-nums` CPU/RAM telemetry 
 
 ## 12. Drag-and-Drop Reorder & Tab Pinning Rules
 
-- **Workspace cards:** Reorderable across sidebar positions with clamped index bounds (`reorder_project`); closing a workspace collects and terminates all panes across its tabs (`close_project`).
-- **Tabs (intra- and cross-workspace):** Tabs drag within a workspace or across workspace cards (`reorder_tab`). Moving the final tab out of a source workspace keeps the customized workspace card alive; moving the active tab shifts workspace focus to the destination card and tab.
+- **Workspace sections:** Reorderable across sidebar positions with clamped index bounds (`reorder_project`); closing a workspace collects and terminates all panes across its tabs (`close_project`).
+- **Tabs (intra- and cross-workspace):** Tabs drag within a workspace or across workspace sections (`reorder_tab`). Moving the final tab out of a source workspace keeps the customized workspace section alive; moving the active tab shifts workspace focus to the destination workspace and tab.
 - **Pinned-first invariant:** Pinned tabs remain strictly contiguous at indices `0..pinned_count` within their workspace (`toggle_pin_tab`). Pinning moves a tab to the end of the pinned range; unpinning moves it to the start of the unpinned range; drag drops clamp pinned tabs to `0..=pinned_count` and unpinned tabs to `pinned_count..=len`.
 - **Split panes:** Dragging one split pane header onto another atomically swaps leaf positions (`swap_panes`), clearing zoom if an affected pane was zoomed. Creating or closing splits clears stale zoom state automatically.
 

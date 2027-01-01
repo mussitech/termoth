@@ -1,3 +1,4 @@
+pub mod accordion;
 pub mod agent_view;
 pub mod asks_hub;
 pub mod context_menu;
@@ -21,7 +22,7 @@ use gpui::{
 };
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
-use termoth_theme::CursorState;
+use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
 
@@ -66,10 +67,40 @@ pub fn srgb(r: u8, g: u8, b: u8) -> Hsla {
     })
 }
 
-/// Calm elevated tonal fill (`#202124`) used for `WorkspaceColor::Default` sidebar cards.
+/// Identity color of a workspace: its color dot, tab rail and surface tints.
 #[must_use]
-pub fn default_workspace_card_surface() -> Hsla {
-    srgb(0x20, 0x21, 0x24)
+pub fn workspace_accent(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    theme.workspace_card_colors(color).swatch
+}
+
+/// Soft tint of the active tab row, composited over the sidebar surface.
+#[must_use]
+pub fn workspace_active_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    workspace_tint(theme, color, 0.13, 0.08)
+}
+
+/// Fainter tint for hovered sidebar rows.
+#[must_use]
+pub fn workspace_hover_surface(theme: &TermothTheme, color: WorkspaceColor) -> Hsla {
+    workspace_tint(theme, color, 0.06, 0.04)
+}
+
+/// The neutral default color tints with `papel` so it does not pick up its muted swatch.
+fn workspace_tint(
+    theme: &TermothTheme,
+    color: WorkspaceColor,
+    accent_alpha: f32,
+    neutral_alpha: f32,
+) -> Hsla {
+    if color == WorkspaceColor::Default {
+        blend_hsla(theme.colors.carvao, theme.colors.papel, neutral_alpha)
+    } else {
+        blend_hsla(
+            theme.colors.carvao,
+            workspace_accent(theme, color),
+            accent_alpha,
+        )
+    }
 }
 
 /// Subtle single-side structural hairline (`#f2f5ef` @ 8%) used on chrome region seams.
@@ -925,6 +956,46 @@ pub fn session_badge_with_status(
     size_px: f32,
 ) -> Div {
     let colors = kind.colors();
+    let border = colors.accent.alpha(0.35);
+    session_badge(
+        theme,
+        kind,
+        cursor_state,
+        ring_bg,
+        size_px,
+        (colors.circle_bg, border),
+    )
+}
+
+/// Lighter [`session_badge_with_status`] for the sidebar: translucent fill and no visible outline.
+#[must_use]
+pub fn quiet_session_badge_with_status(
+    theme: &TermothTheme,
+    kind: SessionBadgeKind,
+    cursor_state: CursorState,
+    ring_bg: Hsla,
+    size_px: f32,
+) -> Div {
+    let fill = kind.colors().circle_bg.opacity(0.6);
+    session_badge(
+        theme,
+        kind,
+        cursor_state,
+        ring_bg,
+        size_px,
+        (fill, gpui::transparent_black()),
+    )
+}
+
+fn session_badge(
+    theme: &TermothTheme,
+    kind: SessionBadgeKind,
+    cursor_state: CursorState,
+    ring_bg: Hsla,
+    size_px: f32,
+    (fill, border): (Hsla, Hsla),
+) -> Div {
+    let colors = kind.colors();
     let glyph_size = if matches!(kind, SessionBadgeKind::Shell) {
         (size_px * 0.38).max(7.5)
     } else {
@@ -950,9 +1021,9 @@ pub fn session_badge_with_status(
                 .items_center()
                 .justify_center()
                 .rounded(theme.geometry.radius_pill)
-                .bg(colors.circle_bg)
+                .bg(fill)
                 .border_1()
-                .border_color(colors.accent.alpha(0.35))
+                .border_color(border)
                 .font(mono_font(FontWeight::SEMIBOLD))
                 .text_size(px(glyph_size))
                 .line_height(px(glyph_size + 1.0))

@@ -115,6 +115,16 @@ const FONT_ZOOM_STEP: f32 = 1.0;
 /// accidental selection, collapse, or inline-rename flicker. Keyboard shortcuts are never blocked.
 pub const POST_DROP_CLICK_SUPPRESSION: Duration = Duration::from_millis(300);
 
+/// How long a single click on a workspace name waits for a second one before toggling, so a
+/// double-click renames without the section moving.
+const WORKSPACE_NAME_TOGGLE_DELAY: Duration = Duration::from_millis(220);
+
+/// Latest single click on a workspace name; `pending` is `None` once its toggle was applied.
+struct NameClick {
+    project_id: ProjectId,
+    pending: Option<Task<()>>,
+}
+
 /// Cooldown after any blocking P0/P1 ask shift (insertion, reorder, or removal) while the
 /// Pending Asks Hub is open, blocking Approve/Deny actions so a race can never hijack a
 /// keystroke or click.
@@ -370,6 +380,7 @@ pub struct WorkspaceView {
     context_menu: Option<ContextMenuState>,
     live_drag: Option<LiveDragState>,
     last_drag_end: Option<Instant>,
+    name_click: Option<NameClick>,
     font_size: f32,
     default_cwd: PathBuf,
     home_dir: Option<String>,
@@ -639,6 +650,7 @@ impl WorkspaceView {
             context_menu: None,
             live_drag: None,
             last_drag_end: None,
+            name_click: None,
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             default_cwd,
             home_dir,
@@ -1249,6 +1261,7 @@ impl WorkspaceView {
 
     fn start_live_drag(&mut self, kind: LiveDragKind, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
+        self.name_click = None;
         self.live_drag = Some(LiveDragState {
             kind,
             pre_drag_workspace: self.workspace.clone(),
@@ -1590,6 +1603,60 @@ impl WorkspaceView {
             self.schedule_ui_state_save();
         }
         self.sync_focus(window, cx);
+    }
+
+    fn click_workspace_name(
+        &mut self,
+        project_id: ProjectId,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_post_drop_click_suppressed() {
+            return;
+        }
+        let previous = self.name_click.take();
+        if click_count >= 2 {
+            // Dropping a still-pending click cancels it; an applied one is undone.
+            if previous.is_some_and(|c| c.project_id == project_id && c.pending.is_none()) {
+                self.toggle_collapse_workspace(project_id, window, cx);
+            }
+            self.start_inline_rename(
+                RenameTarget::Workspace(project_id),
+                RenameSurface::Sidebar,
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        // A pending click on another workspace applies now instead of being lost.
+        if let Some(other) = previous
+            && other.pending.is_some()
+            && other.project_id != project_id
+        {
+            self.toggle_collapse_workspace(other.project_id, window, cx);
+            cx.notify();
+        }
+        let pending = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(WORKSPACE_NAME_TOGGLE_DELAY)
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.inline_rename.is_some() {
+                    return;
+                }
+                if let Some(click) = this.name_click.as_mut() {
+                    click.pending = None;
+                }
+                this.toggle_collapse_workspace(project_id, window, cx);
+                cx.notify();
+            });
+        });
+        self.name_click = Some(NameClick {
+            project_id,
+            pending: Some(pending),
+        });
     }
 
     fn is_pane_pinned_single_tab(&self, pane_id: PaneId) -> bool {
@@ -5977,32 +6044,20 @@ impl Render for WorkspaceView {
         let sidebar_element = {
             let sidebar_projects = self.build_sidebar_items();
             let sidebar_actions = SidebarActions {
-                on_select_project: {
-                    let view = view.clone();
-                    Rc::new(move |project_id, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            if this.is_post_drop_click_suppressed() {
-                                return;
-                            }
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.blur_agent_composer();
-                            let prev_pane = this.workspace.active_pane();
-                            let _ = this.workspace.select_project(project_id);
-                            this.reconcile_agent_composer_target();
-                            this.evict_hidden_tab_images(Some(window), cx);
-                            this.resync_visible_kitty_images(cx);
-                            this.sync_find_after_pane_switch(prev_pane, cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
                 on_toggle_collapse_project: {
                     let view = view.clone();
                     Rc::new(move |project_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if this.is_post_drop_click_suppressed() {
                                 return;
+                            }
+                            // An applied name click is no longer the first half of a double-click.
+                            if this
+                                .name_click
+                                .as_ref()
+                                .is_some_and(|c| c.pending.is_none())
+                            {
+                                this.name_click = None;
                             }
                             this.toggle_collapse_workspace(project_id, window, cx);
                             cx.notify();
@@ -6047,20 +6102,11 @@ impl Render for WorkspaceView {
                         });
                     })
                 },
-                on_start_rename_workspace: {
+                on_click_workspace_name: {
                     let view = view.clone();
-                    Rc::new(move |project_id, window, cx| {
+                    Rc::new(move |project_id, click_count, window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if this.is_post_drop_click_suppressed() {
-                                return;
-                            }
-                            this.start_inline_rename(
-                                RenameTarget::Workspace(project_id),
-                                RenameSurface::Sidebar,
-                                window,
-                                cx,
-                            );
-                            cx.notify();
+                            this.click_workspace_name(project_id, click_count, window, cx);
                         });
                     })
                 },

@@ -15,7 +15,7 @@
 //! - [`chrome`]: canonical Termoth desktop chrome (`40px` Window Command Header with sidebar
 //!   toggle, hidden-sidebar breadcrumb, centered Command/Search pill, minimalist right tool dock,
 //!   and macOS fullscreen gutter collapse; `244px` collapsible Projects & Workspaces sidebar
-//!   hosting all session tabs inside tinted workspace cards with direct `+` terminal buttons and
+//!   hosting all session tabs inside borderless workspace accordion sections with direct `+` terminal buttons and
 //!   circular tool/agent badges; `26px` split pane usability bars; `26px` status footer with
 //!   real-time telemetry pill; 100% opaque Monitor Modal, Context Menus, Command Palette, and
 //!   terminal find bar).

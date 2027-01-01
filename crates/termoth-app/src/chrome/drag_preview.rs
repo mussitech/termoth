@@ -8,11 +8,11 @@ use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 
 use crate::chrome::{
-    blend_hsla, caption_font, default_workspace_card_surface, session_badge_with_status,
-    session_glyph_with_status, ui_body_font, ui_label_font, ui_semibold_font,
+    caption_font, mono_metric_font, quiet_session_badge_with_status, session_glyph_with_status,
+    ui_body_font, ui_label_font, ui_semibold_font, workspace_accent, workspace_active_surface,
 };
 
-/// Maximum number of inner tab rows shown inside a dragged workspace card preview.
+/// Maximum number of inner tab rows shown inside a dragged workspace preview.
 pub const MAX_WORKSPACE_DRAG_PREVIEW_TABS: usize = 3;
 
 /// Compact snapshot of a tab row embedded inside a dragged workspace card preview.
@@ -171,7 +171,7 @@ pub struct DragPreviewView {
 }
 
 impl DragPreviewView {
-    /// Builds a full-width floating workspace card preview preserving its color tint and tabs.
+    /// Builds a full-width floating workspace section preview preserving its color and tabs.
     #[must_use]
     pub fn workspace(drag: &DraggedWorkspace) -> Self {
         Self {
@@ -206,95 +206,74 @@ impl Render for DragPreviewView {
 
         match &self.kind {
             PreviewKind::Workspace(ws) => {
-                let card_colors = theme.workspace_card_colors(ws.color);
-                let is_default_color = ws.color == WorkspaceColor::Default;
-                let card_surface = if is_default_color {
-                    default_workspace_card_surface()
-                } else {
-                    card_colors.card_bg
-                };
-                let active_row_surface = if is_default_color {
-                    blend_hsla(card_surface, theme.colors.papel, 0.07)
-                } else {
-                    card_colors.tab_active_bg
-                };
-                let count_label = if ws.tab_count == 1 {
-                    SharedString::from("1 tab")
-                } else {
-                    SharedString::from(format!("{} tabs", ws.tab_count))
-                };
+                let surface = theme.colors.carvao;
+                let active_row_surface = workspace_active_surface(&theme, ws.color);
+                let accent = workspace_accent(&theme, ws.color);
+                let (metric_font, _, _) = mono_metric_font(&theme);
 
                 let mut card = div()
                     .w(px(228.0))
-                    .p(px(6.0))
+                    .p(px(4.0))
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .rounded(px(12.0))
-                    .bg(card_surface)
-                    .border_1()
-                    .border_color(theme.colors.papel.alpha(0.16))
+                    .gap(px(2.0))
+                    .rounded(theme.geometry.radius_control)
+                    .bg(surface)
                     .shadow(drag_preview_shadows(&theme))
                     .opacity(0.96)
                     .child(
                         div()
                             .w_full()
-                            .px(px(2.0))
+                            .h(px(30.0))
+                            .px(px(3.0))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
+                                    .w(px(10.0))
                                     .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .text_size(px(12.0))
                                     .text_color(theme.colors.apagado)
                                     .child(if ws.collapsed { "›" } else { "⌄" }),
                             )
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.geometry.radius_pill)
+                                    .bg(accent),
+                            )
+                            .child(
+                                div()
                                     .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .h(px(18.0))
-                                            .flex()
-                                            .items_center()
-                                            .truncate()
-                                            .font(semibold_font)
-                                            .text_size(px(13.0))
-                                            .line_height(px(17.0))
-                                            .text_color(theme.colors.papel)
-                                            .child(ws.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(14.0))
-                                            .flex()
-                                            .items_center()
-                                            .font(cap_font.clone())
-                                            .text_size(px(11.0))
-                                            .line_height(px(14.0))
-                                            .text_color(theme.colors.apagado)
-                                            .child(count_label),
-                                    ),
+                                    .truncate()
+                                    .font(semibold_font)
+                                    .text_size(px(13.0))
+                                    .line_height(px(17.0))
+                                    .text_color(theme.colors.papel)
+                                    .child(ws.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font(metric_font)
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .text_color(theme.colors.apagado)
+                                    .child(SharedString::from(ws.tab_count.to_string())),
                             ),
                     );
 
                 if !ws.collapsed && !ws.preview_tabs.is_empty() {
-                    let mut rows = div().w_full().flex().flex_col().gap(px(3.0));
+                    let mut rows = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(3.0));
                     for tab in ws.preview_tabs.iter().take(MAX_WORKSPACE_DRAG_PREVIEW_TABS) {
                         let row_bg = if tab.active {
                             active_row_surface
                         } else {
-                            card_surface
+                            surface
                         };
                         let subline = if let Some(branch) = tab.subline_branch.as_ref() {
                             SharedString::from(format!("\u{e725} {branch}"))
@@ -312,13 +291,7 @@ impl Render for DragPreviewView {
                                 .gap(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(row_bg)
-                                .border_1()
-                                .border_color(if tab.active {
-                                    theme.colors.papel.alpha(0.09)
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .child(session_badge_with_status(
+                                .child(quiet_session_badge_with_status(
                                     &theme,
                                     tab.badge,
                                     tab.cursor_state,
@@ -375,18 +348,27 @@ impl Render for DragPreviewView {
                                 .child(SharedString::from(format!("+{remaining} more"))),
                         );
                     }
-                    card = card.child(rows);
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(2.0))
+                                    .flex_shrink_0()
+                                    .rounded(theme.geometry.radius_pill)
+                                    .bg(accent.alpha(0.55)),
+                            )
+                            .child(rows),
+                    );
                 }
 
                 card
             }
             PreviewKind::Tab(tab) => {
-                let card_colors = theme.workspace_card_colors(tab.card_color);
-                let surface_bg = if tab.card_color == WorkspaceColor::Default {
-                    blend_hsla(default_workspace_card_surface(), theme.colors.papel, 0.07)
-                } else {
-                    card_colors.tab_active_bg
-                };
+                let surface_bg = workspace_active_surface(&theme, tab.card_color);
                 let subline_el = if let Some(branch) = tab.subline_branch.as_ref() {
                     div()
                         .w_full()
@@ -437,16 +419,14 @@ impl Render for DragPreviewView {
                     .gap(px(8.0))
                     .rounded(px(6.0))
                     .bg(surface_bg)
-                    .border_1()
-                    .border_color(theme.colors.papel.alpha(0.16))
                     .shadow(drag_preview_shadows(&theme))
                     .opacity(0.96)
-                    .child(session_badge_with_status(
+                    .child(quiet_session_badge_with_status(
                         &theme,
                         tab.badge,
                         tab.cursor_state,
                         surface_bg,
-                        24.0,
+                        22.0,
                     ))
                     .child(
                         div()
