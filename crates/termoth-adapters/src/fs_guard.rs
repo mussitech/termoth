@@ -192,6 +192,15 @@ pub fn validate_real_directory(dir: &Path) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Whether a component ends in a dot or a space. Win32 drops them, so without the `\\?\` prefix
+/// such a path would open a different directory.
+fn has_trailing_dot_or_space(path: &Path) -> bool {
+    path.components().any(|part| {
+        matches!(part, Component::Normal(name)
+            if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
+    })
+}
+
 /// The directory `root` names, following links, so that everything under it can be checked as
 /// under any other real directory.
 pub(crate) fn resolve_root_directory(root: &Path) -> Result<PathBuf, AdapterError> {
@@ -203,6 +212,11 @@ pub(crate) fn resolve_root_directory(root: &Path) -> Result<PathBuf, AdapterErro
         Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
         _ => resolved,
     };
+    if cfg!(windows) && has_trailing_dot_or_space(&resolved) {
+        return Err(AdapterError::UnsafePath {
+            reason: "directory names must not end in a dot or a space",
+        });
+    }
     validate_real_directory(&resolved)?;
     Ok(resolved)
 }

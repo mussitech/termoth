@@ -38,6 +38,7 @@ pub const MAX_PACK_ASKS: usize = 64;
 const MAX_ASK_TITLE_BYTES: usize = 512;
 const MAX_ASK_DETAIL_BYTES: usize = 2 * 1024;
 const MAX_SUMMARY_TEXT_BYTES: usize = 512;
+const MAX_WATCH_PATH_COMPONENTS: usize = 16;
 
 /// Outcome of one pass over the packs directory and the watch files it names.
 #[derive(Debug, Clone, Default)]
@@ -214,7 +215,11 @@ pub fn scan_packs(
         .iter()
         .any(|loaded| !loaded.pack.watch_files.is_empty());
     let roots = if watching { roots } else { &[] };
-    let (roots, builtin, refused) = resolve_roots(roots, builtin_decision_files);
+    let Resolved {
+        roots,
+        builtin,
+        refused,
+    } = resolve_roots(roots, builtin_decision_files);
     let ids: Vec<String> = directory
         .packs
         .iter()
@@ -369,12 +374,16 @@ pub fn scan_packs(
     scan
 }
 
-/// Resolves each root, once per directory, and names the built-in decision files in it. Also
-/// returns the roots that exist and were refused, with the first reason.
-fn resolve_roots(
-    roots: &[PathBuf],
-    builtin_decision_files: &[&str],
-) -> (Vec<Root>, Builtin, Option<(Vec<PathBuf>, String)>) {
+/// The roots of one scan, as [`resolve_roots`] found them.
+struct Resolved {
+    roots: Vec<Root>,
+    builtin: Builtin,
+    /// Roots that exist and were refused, with the first reason.
+    refused: Option<(Vec<PathBuf>, String)>,
+}
+
+/// Resolves each root, once per directory, and names the built-in decision files in it.
+fn resolve_roots(roots: &[PathBuf], builtin_decision_files: &[&str]) -> Resolved {
     let mut resolved: Vec<Root> = Vec::new();
     let mut builtin = Builtin::default();
     let mut refused: Option<(Vec<PathBuf>, String)> = None;
@@ -407,7 +416,11 @@ fn resolve_roots(
             }),
         }
     }
-    (resolved, builtin, refused)
+    Resolved {
+        roots: resolved,
+        builtin,
+        refused,
+    }
 }
 
 /// An informational line about the packs themselves, never tied to anything answerable.
@@ -511,6 +524,10 @@ impl Parser<'_> {
                 .components()
                 .filter(|part| !matches!(part, Component::CurDir))
                 .collect();
+            if relative.components().count() > MAX_WATCH_PATH_COMPONENTS {
+                share.skip(at.watch, "the path has too many components");
+                continue;
+            }
             match stat_file_under(&root.directory, &relative) {
                 Ok((key, len)) => {
                     let path = root.directory.join(&relative);
@@ -539,8 +556,14 @@ impl Parser<'_> {
             }
         }
 
+        let files = fair(queues.into_iter().map(fair).collect());
+        // What the sizes at lookup leave unclaimed is all that files may grow into, so that a
+        // growing file takes no one's turn.
+        let mut spare = files.iter().fold(MAX_PACK_SCAN_BYTES, |left, &(len, _)| {
+            left.checked_sub(len).unwrap_or(left)
+        });
         let mut bytes_left = MAX_PACK_SCAN_BYTES;
-        for (_, file) in fair(queues.into_iter().map(fair).collect()) {
+        for (_, file) in files {
             let at = file.at;
             let (Some(id), Some(root), Some(share), Some(asks)) = (
                 ids.get(at.pack),
@@ -558,13 +581,18 @@ impl Parser<'_> {
             }
             let path = root.directory.join(&file.relative);
             let mut spent = 0;
-            // Bounded by the size it was admitted with, so a growing file takes no one's turn.
+            let limit = file
+                .len
+                .saturating_add(spare)
+                .min(MAX_MARKDOWN_BYTES)
+                .min(bytes_left);
             let read = if file.builtin {
                 spent = file.len;
                 read_bounded_utf8_file(&path, MAX_MARKDOWN_BYTES)
             } else {
-                read_bounded_utf8_file_under(&root.directory, &file.relative, file.len, &mut spent)
+                read_bounded_utf8_file_under(&root.directory, &file.relative, limit, &mut spent)
             };
+            spare = spare.saturating_sub(spent.saturating_sub(file.len));
             bytes_left = bytes_left.saturating_sub(spent);
             match read {
                 Ok(_) if file.builtin => {}
