@@ -161,7 +161,7 @@ pub(crate) fn aggregate_with_current_names(
     daemon_pid: Option<u32>,
     targets: &[PaneTarget],
     current_name: impl Fn(u32) -> Option<String>,
-    started_at_ms: impl Fn(u32) -> Option<u64>,
+    mut started_at_ms: impl FnMut(u32) -> Option<u64>,
 ) -> ProcessTreeAggregate {
     let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(records.len());
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
