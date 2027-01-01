@@ -1,9 +1,11 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use termoth_protocol::{
@@ -44,13 +46,86 @@ const ARG_KEYS: [&str; 7] = [
     "cmd_args",
     "script_args",
 ];
-/// Scalar fields that describe a call or bound its output without changing what runs.
-const DESCRIPTIVE_KEYS: [&str; 16] = [
+/// Fields of one group of built-in agent tools that never change what runs or where it writes.
+/// Any field of a call that is neither displayed nor listed here is announced and raises the risk.
+struct KnownTool {
+    names: &'static [&'static str],
+    /// Search, read and permission-prompt options: not shown and not announced.
+    options: &'static [&'static str],
+    /// Like `options`, only while the value is a number or a boolean.
+    switches: &'static [&'static str],
+    /// What a file tool writes: announced, without raising risk if there is a path and no command.
+    data: &'static [&'static str],
+}
+const KNOWN_TOOLS: [KnownTool; 5] = [
+    KnownTool {
+        names: &[
+            "Bash",
+            "PowerShell",
+            "Monitor",
+            "shell",
+            "local_shell",
+            "shell_command",
+            "exec_command",
+            "apply_patch",
+            "run_command",
+        ],
+        options: &["prefix_rule"],
+        switches: &["persistent", "tty", "login"],
+        data: &[],
+    },
+    KnownTool {
+        names: &["Read"],
+        options: &["pages"],
+        switches: &[],
+        data: &[],
+    },
+    KnownTool {
+        names: &["Grep", "Glob"],
+        options: &["pattern", "glob", "output_mode", "type"],
+        switches: &[
+            "-n",
+            "-i",
+            "-A",
+            "-B",
+            "-C",
+            "context",
+            "head_limit",
+            "multiline",
+        ],
+        data: &[],
+    },
+    KnownTool {
+        names: &["LS"],
+        options: &["ignore"],
+        switches: &[],
+        data: &[],
+    },
+    KnownTool {
+        names: &["Write", "Edit", "MultiEdit"],
+        options: &[],
+        switches: &[],
+        data: &[
+            "content",
+            "old_string",
+            "new_string",
+            "replace_all",
+            "edits",
+        ],
+    },
+];
+/// Text about a call: quiet for a known tool, or for any tool when it is the summary's own text.
+const TEXT_KEYS: [&str; 7] = [
     "description",
     "summary",
     "title",
     "message",
     "justification",
+    "toolAction",
+    "toolSummary",
+];
+/// Bounds on waiting and output, quiet for any tool while the value is a number or a boolean.
+const SCALAR_KEYS: [&str; 9] = [
     "timeout",
     "timeout_ms",
     "run_in_background",
@@ -58,28 +133,35 @@ const DESCRIPTIVE_KEYS: [&str; 16] = [
     "max_output_tokens",
     "offset",
     "limit",
-    "toolAction",
-    "toolSummary",
     "WaitMsBeforeAsync",
     "SafeToAutoRun",
 ];
-/// File-tool data. Announced when omitted, without raising risk, if there is a path and no command.
-const FILE_DATA_KEYS: [&str; 8] = [
-    "content",
-    "old_string",
-    "new_string",
-    "replace_all",
-    "edits",
-    "pattern",
-    "glob",
-    "output_mode",
+/// Fields of an unknown tool that only address something: announced without raising risk.
+const ADDRESS_KEYS: [&str; 4] = ["owner", "repo", "branch", "ref"];
+/// `shell` values that name a standard shell.
+const STANDARD_SHELLS: [&str; 11] = [
+    "bash",
+    "zsh",
+    "sh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "/bin/bash",
+    "/bin/zsh",
+    "/bin/sh",
+    "/usr/bin/bash",
+    "/usr/bin/zsh",
 ];
 /// Working folder keys, compared without case, `_` or `-`.
 const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "workingdir", "workingdirectory"];
 const MAX_SHOWN_DIRS: usize = 2;
 const MAX_SHOWN_DIR_BYTES: usize = 200;
-/// Openers of the notice line. Untrusted text has them escaped, so an unescaped one is Termoth's.
-const NOTICE_OPENERS: [&str; 3] = ["[conflicting:", "[in:", "[not shown:"];
+/// Folder bytes kept in the one-line summary, from the end, so the command stays in view.
+const MAX_SUMMARY_DIR_BYTES: usize = 40;
+const MAX_SHOWN_CONFLICTS: usize = 3;
+/// Openers of the notice line after `[`, without whitespace. Untrusted text has them escaped, so an
+/// unescaped one is Termoth's.
+const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
 const MAX_ANNOUNCED_NAMES: usize = 6;
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
 
@@ -309,6 +391,15 @@ impl ExtractedCommand {
         }
     }
 
+    /// The argv joined with spaces, as a shell would read it.
+    fn spaced(&self) -> Option<Self> {
+        match self {
+            Self::ShellString(_) => None,
+            Self::Argv(args) => Some(Self::ShellString(args.join(" "))),
+            Self::ShellWithArgs(s, args) => Some(Self::ShellString(shell_argv(s, args).join(" "))),
+        }
+    }
+
     fn with_tail(self, tail: &ArgTail) -> Self {
         match (self, tail) {
             (Self::ShellString(s), ArgTail::Text(t)) => Self::ShellString(format!("{s} {t}")),
@@ -344,12 +435,14 @@ fn shell_argv(shell: &str, args: &[String]) -> Vec<String> {
 struct Omissions {
     /// Commands that differ from the primary one, each displayed under its key.
     conflicting: Vec<(&'static str, ExtractedCommand)>,
-    /// Working folders to display, other than the request's own.
-    dirs: Vec<String>,
+    /// Working folders to display, other than the request's own, each with its field name.
+    dirs: Vec<(String, String)>,
     /// Raw names of fields whose values are not displayed.
     hidden: Vec<String>,
     /// Set when a hidden field could change what runs.
     risky: bool,
+    /// Space-joined views of commands with a separately supplied argument string, rated only.
+    spaced: Vec<ExtractedCommand>,
 }
 
 impl Omissions {
@@ -542,9 +635,20 @@ fn redact_and_sanitize_target_bracket(path: &str, redactor: &Redactor) -> String
     }
 }
 
-fn redact_sanitize_and_bound_command(input: &str, redactor: &Redactor, max_bytes: usize) -> String {
-    let redacted = redactor.redact_and_sanitize(input, false, usize::MAX);
-    truncate_utf8_bytes(redacted.trim(), max_bytes)
+fn redact_trimmed(input: &str, redactor: &Redactor) -> String {
+    redactor
+        .redact_and_sanitize(input, false, usize::MAX)
+        .trim()
+        .to_owned()
+}
+
+/// Whether the daemon, which redacts each approval text whole and also without its line breaks,
+/// redacts `head` and `tail` joined by `separator` exactly as it redacts them apart.
+fn joins_cleanly(redactor: &Redactor, head: &str, separator: &str, tail: &str) -> bool {
+    let redact = |text: &str| redactor.redact_and_sanitize(text, false, usize::MAX);
+    head.is_empty()
+        || redact(&format!("{head}{separator}{tail}"))
+            == format!("{}{separator}{}", redact(head), redact(tail))
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -572,7 +676,10 @@ pub fn prepare_hook_action(
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
 
-    let extracted = extract_fields(root);
+    let mut extracted = extract_fields(root);
+    if serde_json::from_slice::<RepeatedKeys>(raw_stdin).is_ok_and(|found| found.0) {
+        extracted.omissions.hide("duplicate keys");
+    }
     let event = match event_override {
         Some(ev) => ev.clone(),
         None => match extracted.json_event_name.as_deref() {
@@ -586,12 +693,8 @@ pub fn prepare_hook_action(
         .as_ref()
         .map(|cmd| cmd.format_redacted_display(redactor));
     let raw_summary = build_raw_summary(agent, &event, &extracted, redacted_cmd_display.as_deref());
-    let mut redacted_command = build_redacted_command(
-        &extracted,
-        redacted_cmd_display.as_deref(),
-        redactor,
-        usize::MAX,
-    );
+    let (redacted_command, path_dropped) =
+        build_redacted_command(&extracted, redacted_cmd_display.as_deref(), redactor);
 
     if !event.requires_approval() {
         let notice = pane_id.map(|pane_id| {
@@ -620,13 +723,12 @@ pub fn prepare_hook_action(
         });
     }
 
-    let omissions = &extracted.omissions;
-    // The highest assessment wins; `rev` keeps the primary command's reason on a tie.
+    let mut omissions = std::mem::take(&mut extracted.omissions);
+    // The highest assessment wins; the order keeps the primary command's reason on a tie.
     let cmd_assessment = omissions
-        .conflicting
+        .spaced
         .iter()
-        .map(|(_, cmd)| cmd)
-        .rev()
+        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd).rev())
         .chain(extracted.command.as_ref())
         .map(|cmd| classify_extracted_command(cmd, classifier))
         .max_by_key(|assessment| assessment.level);
@@ -656,28 +758,18 @@ pub fn prepare_hook_action(
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
     let hook_event =
         redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    redacted_command = escape_notice_openers(&redacted_command);
-    for (key, cmd) in &omissions.conflicting {
-        let display = cmd.format_redacted_display(redactor);
-        let display = escape_notice_openers(display.trim());
-        redacted_command.push_str(&format!("\n{key}: {display}"));
+    if path_dropped {
+        omissions.hide("target path");
     }
-    let mut notice = announcement(omissions, false, redactor);
-    let cut = redacted_command.len() > room_after(&notice);
-    if cut {
-        notice = announcement(omissions, true, redactor);
-    }
-    redacted_command = truncate_utf8_bytes(&redacted_command, room_after(&notice));
-    let full_summary =
-        redact_sanitize_and_bound_line(&raw_summary, redactor, MAX_PROTOCOL_TEXT_BYTES);
-    let mut summary =
-        truncate_utf8_bytes(&escape_notice_openers(&full_summary), room_after(&notice));
-    if !notice.is_empty() {
-        redacted_command = format!("{notice}\n{redacted_command}");
-        summary = format!("{notice} {summary}");
-    }
+    let full_summary = redact_sanitize_and_bound_line(&raw_summary, redactor, usize::MAX);
+    let texts = compose_texts(
+        &mut omissions,
+        escape_notice_openers(&redacted_command),
+        &escape_notice_openers(&full_summary),
+        redactor,
+    );
     if highest_level < RiskLevel::Elevated
-        && (omissions.risky || cut || !omissions.conflicting.is_empty())
+        && (omissions.risky || texts.command_cut || !omissions.conflicting.is_empty())
     {
         highest_level = RiskLevel::Elevated;
         "tool input is not fully or unambiguously shown".clone_into(&mut raw_reason);
@@ -689,8 +781,8 @@ pub fn prepare_hook_action(
         pane_id,
         agent_kind,
         hook_event,
-        summary,
-        redacted_command,
+        summary: texts.summary,
+        redacted_command: texts.command,
         payload_sha256,
         risk_level: map_risk_level(highest_level),
         reason,
@@ -769,12 +861,19 @@ fn extract_fields(root: &Map<String, Value>) -> ExtractedPayload {
     note_other_inputs(root, input_key, &mut omissions);
     if !input_shown_whole {
         let input_map = tool_input_val.and_then(Value::as_object);
+        let call = Call {
+            tool: tool_name
+                .as_deref()
+                .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
+            target_path: target_path.as_deref(),
+            summary: explicit_summary.as_deref(),
+        };
         command = note_omissions(
             root,
             input_map,
             command,
             command_from_root,
-            target_path.as_deref(),
+            &call,
             &mut omissions,
         );
         if tool_input_val.is_some_and(has_nested_items) {
@@ -829,12 +928,13 @@ fn note_other_inputs(
     {
         omissions.hide(key);
     }
-    let unread: &[&str] = if input_key.is_some() {
-        &INPUT_KEYS
-    } else {
+    // `toolCall` is an unread input only while no input field holds anything.
+    let calls: &[&str] = if chosen.is_none_or(is_blank) {
         &["toolCall", "tool_call"]
+    } else {
+        &[]
     };
-    for key in unread {
+    for key in INPUT_KEYS.iter().chain(calls) {
         if let Some(value) = root.get(*key)
             && Some(*key) != input_key
             && Some(value) != chosen
@@ -845,13 +945,66 @@ fn note_other_inputs(
     }
 }
 
+/// What decides whether an undisplayed field of one tool call is quiet.
+struct Call<'a> {
+    tool: Option<&'static KnownTool>,
+    target_path: Option<&'a str>,
+    summary: Option<&'a str>,
+}
+
+/// How an undisplayed field is reported.
+enum FieldEffect {
+    Quiet,
+    Announce,
+    Raise,
+}
+
+fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) -> FieldEffect {
+    let default_value = match key {
+        "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
+            value.as_bool() == Some(false)
+        }
+        "sandbox_permissions" => value.as_str() == Some("use_default"),
+        "shell" => value
+            .as_str()
+            .is_some_and(|shell| STANDARD_SHELLS.contains(&shell)),
+        _ => false,
+    };
+    let scalar = !value.is_object() && !value.is_array();
+    let number_or_flag = match value {
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => s.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    let bound = SCALAR_KEYS.contains(&key) && number_or_flag;
+    let text = TEXT_KEYS.contains(&key)
+        && (call.tool.is_some() && scalar
+            || call.summary.is_some() && value.as_str().map(str::trim) == call.summary);
+    let option = call.tool.is_some_and(|tool| {
+        tool.options.contains(&key) && !value.is_object()
+            || tool.switches.contains(&key) && number_or_flag
+    });
+    if default_value || bound || text || option {
+        return FieldEffect::Quiet;
+    }
+    let harmless = match call.tool {
+        Some(tool) => tool.data.contains(&key) && call.target_path.is_some(),
+        None => ADDRESS_KEYS.contains(&key) && scalar,
+    };
+    if harmless && !has_command {
+        FieldEffect::Announce
+    } else {
+        FieldEffect::Raise
+    }
+}
+
 /// Appends argument fields to the command and records every tool input field left undisplayed.
 fn note_omissions(
     root: &Map<String, Value>,
     input_map: Option<&Map<String, Value>>,
     command: Option<ExtractedCommand>,
     command_from_root: bool,
-    target_path: Option<&str>,
+    call: &Call<'_>,
     omissions: &mut Omissions,
 ) -> Option<ExtractedCommand> {
     let has_command = command.is_some();
@@ -894,15 +1047,16 @@ fn note_omissions(
                         continue;
                     }
                 };
+                // Before the duplicate check: a nested item reads like its literal placeholder.
+                if has_nested_items(value) {
+                    omissions.hide(format!("{key} (nested)"));
+                }
                 if tails.contains(&tail) {
                     continue;
                 }
                 if is_root && !command_from_root {
                     omissions.hide(key);
                     continue;
-                }
-                if has_nested_items(value) {
-                    omissions.hide(format!("{key} (nested)"));
                 }
                 tails.push(tail);
             }
@@ -913,16 +1067,17 @@ fn note_omissions(
     for key in root_path_keys {
         if let Some(path) = root.get(*key).and_then(Value::as_str)
             && !path.trim().is_empty()
-            && Some(path.trim()) != target_path
+            && Some(path.trim()) != call.target_path
         {
             omissions.hide(*key);
         }
     }
 
+    let mut folders: Vec<(&str, &Value)> = Vec::new();
     for (key, value) in input_map.into_iter().flatten() {
         let key = key.as_str();
         if is_dir_key(key) && !is_blank(value) {
-            note_dir(key, value, omissions);
+            folders.push((key, value));
             continue;
         }
         let displayed =
@@ -931,36 +1086,43 @@ fn note_omissions(
                 || (PATH_KEYS.contains(&key)
                     && value
                         .as_str()
-                        .is_some_and(|p| Some(p.trim()) == target_path));
-        let descriptive =
-            DESCRIPTIVE_KEYS.contains(&key) && !value.is_object() && !value.is_array();
-        let default_flag = match key {
-            "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
-                value.as_bool() == Some(false)
-            }
-            "sandbox_permissions" => value.as_str() == Some("use_default"),
-            _ => false,
-        };
-        if displayed || descriptive || default_flag || is_blank(value) {
+                        .is_some_and(|p| Some(p.trim()) == call.target_path));
+        if displayed || is_blank(value) {
             continue;
         }
-        omissions.hidden.push(key.to_owned());
-        omissions.risky |= has_command || target_path.is_none() || !FILE_DATA_KEYS.contains(&key);
+        match field_effect(call, has_command, key, value) {
+            FieldEffect::Quiet => {}
+            FieldEffect::Announce => omissions.hidden.push(key.to_owned()),
+            FieldEffect::Raise => omissions.hide(key),
+        }
     }
 
-    // Two different folders are ambiguous; one equal to the request's own adds nothing.
-    omissions.risky |= omissions.dirs.len() > 1;
-    let own_dir = root.get("cwd").and_then(Value::as_str).map(str::trim);
-    if omissions.dirs.len() == 1 && omissions.dirs.first().map(String::as_str) == own_dir {
-        omissions.dirs.clear();
+    // Folders that are all the request's own add nothing; two different ones are ambiguous.
+    let own_dir = root.get("cwd").and_then(Value::as_str);
+    if folders
+        .iter()
+        .any(|(_, value)| own_dir.is_none() || value.as_str() != own_dir)
+    {
+        for (key, value) in folders {
+            note_dir(key, value, omissions);
+        }
     }
+    omissions.risky |= omissions.dirs.len() > 1;
 
     let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
     omissions.conflicting = std::mem::take(&mut omissions.conflicting)
         .into_iter()
         .map(|(key, cmd)| (key, with_tails(cmd)))
         .collect();
-    command.map(with_tails)
+    let command = command.map(with_tails);
+    if tails.iter().any(|tail| matches!(tail, ArgTail::Text(_))) {
+        omissions.spaced = command
+            .iter()
+            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
+            .filter_map(ExtractedCommand::spaced)
+            .collect();
+    }
+    command
 }
 
 fn is_dir_key(key: &str) -> bool {
@@ -972,28 +1134,108 @@ fn is_dir_key(key: &str) -> bool {
     DIR_KEYS.contains(&folded.as_str())
 }
 
-/// Queues a working folder for display, or hides it when it cannot be shown whole as plain text.
+/// Queues a working folder for display, or hides one that is not a string or is too long.
 fn note_dir(key: &str, value: &Value, omissions: &mut Omissions) {
-    let plain = value.as_str().map(str::trim).filter(|dir| {
-        dir.len() <= MAX_SHOWN_DIR_BYTES
-            && !dir.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{2028}' | '\u{2029}')
-                    || is_unsafe_invisible_or_control(c)
-            })
-    });
-    match plain {
-        Some(dir) if omissions.dirs.iter().any(|seen| seen == dir) => {}
-        Some(dir) if omissions.dirs.len() < MAX_SHOWN_DIRS => omissions.dirs.push(dir.to_owned()),
+    match value
+        .as_str()
+        .filter(|dir| dir.len() <= MAX_SHOWN_DIR_BYTES)
+    {
+        Some(dir) if omissions.dirs.iter().any(|(_, seen)| seen == dir) => {}
+        Some(dir) if omissions.dirs.len() < MAX_SHOWN_DIRS => {
+            omissions.dirs.push((key.to_owned(), dir.to_owned()));
+        }
         _ => omissions.hide(key),
     }
 }
 
-/// Escapes notice openers in untrusted text with a leading backslash.
+/// Characters a folder or field name may show in the notice line: none of them quotes or assigns.
+fn is_plain(c: char) -> bool {
+    !is_unsafe_invisible_or_control(c)
+        && (c.is_alphanumeric()
+            || matches!(c, '\u{0300}'..='\u{036f}')
+            || matches!(c, '/' | '\\' | ':' | '.' | '_' | '-' | '~' | ' '))
+}
+
+/// Escapes notice openers in untrusted text with a leading backslash, whatever their spacing.
 fn escape_notice_openers(text: &str) -> String {
-    NOTICE_OPENERS.iter().fold(text.to_owned(), |text, opener| {
-        text.replace(opener, &format!("\\{opener}"))
-    })
+    let mut out = String::with_capacity(text.len());
+    for (idx, ch) in text.char_indices() {
+        if ch == '[' {
+            let head: String = text
+                .get(idx + 1..)
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(12)
+                .collect();
+            if NOTICE_OPENERS.iter().any(|opener| head.starts_with(opener)) {
+                out.push('\\');
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Whether any object of the payload repeats a key, of which parsing keeps only the last value.
+struct RepeatedKeys(bool);
+
+impl<'de> Deserialize<'de> for RepeatedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RepeatedKeysVisitor)
+    }
+}
+
+struct RepeatedKeysVisitor;
+
+impl<'de> Visitor<'de> for RepeatedKeysVisitor {
+    type Value = RepeatedKeys;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_unit<E>(self) -> Result<RepeatedKeys, E> {
+        Ok(RepeatedKeys(false))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RepeatedKeys, A::Error> {
+        let mut repeated = false;
+        while let Some(item) = seq.next_element::<RepeatedKeys>()? {
+            repeated |= item.0;
+        }
+        Ok(RepeatedKeys(repeated))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RepeatedKeys, A::Error> {
+        let mut seen = HashSet::new();
+        let mut repeated = false;
+        while let Some(key) = map.next_key::<String>()? {
+            repeated |= !seen.insert(key);
+            repeated |= map.next_value::<RepeatedKeys>()?.0;
+        }
+        Ok(RepeatedKeys(repeated))
+    }
 }
 
 fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -1461,31 +1703,30 @@ fn build_redacted_command(
     extracted: &ExtractedPayload,
     redacted_cmd_display: Option<&str>,
     redactor: &Redactor,
-    max_bytes: usize,
-) -> String {
-    match (redacted_cmd_display, extracted.target_path.as_deref()) {
+) -> (String, bool) {
+    let text = match (redacted_cmd_display, extracted.target_path.as_deref()) {
         (Some(cmd), Some(path)) => {
             let safe_path = redact_and_sanitize_target_bracket(path, redactor);
-            let safe_cmd_full = redactor.redact_and_sanitize(cmd, false, usize::MAX);
-            let safe_cmd = safe_cmd_full.trim();
-            let combined = if safe_cmd.is_empty() {
-                format!("[target: {safe_path}]")
+            let safe_cmd = redact_trimmed(cmd, redactor);
+            let prefix = format!("[target: {safe_path}]");
+            if safe_cmd.is_empty() {
+                prefix
+            } else if joins_cleanly(redactor, &prefix, " ", &safe_cmd) {
+                format!("{prefix} {safe_cmd}")
             } else {
-                format!("[target: {safe_path}] {safe_cmd}")
-            };
-            truncate_utf8_bytes(&combined, max_bytes)
+                return (safe_cmd, true);
+            }
         }
-        (Some(cmd), None) => redact_sanitize_and_bound_command(cmd, redactor, max_bytes),
+        (Some(cmd), None) => redact_trimmed(cmd, redactor),
         (None, Some(path)) => {
             let safe_path = redact_sanitize_and_bound_line(path, redactor, usize::MAX);
-            let combined = match extracted.tool_name.as_deref() {
+            match extracted.tool_name.as_deref() {
                 Some(tool) => {
                     let safe_tool = redact_sanitize_and_bound_line(tool, redactor, usize::MAX);
                     format!("{safe_tool} {safe_path}")
                 }
                 None => safe_path,
-            };
-            truncate_utf8_bytes(&combined, max_bytes)
+            }
         }
         (None, None) => {
             let fallback = extracted
@@ -1494,19 +1735,29 @@ fn build_redacted_command(
                 .or(extracted.explicit_summary.as_deref())
                 .or(extracted.tool_name.as_deref())
                 .unwrap_or_default();
-            redact_sanitize_and_bound_command(fallback, redactor, max_bytes)
+            redact_trimmed(fallback, redactor)
         }
-    }
+    };
+    (text, false)
 }
 
 /// Builds the notice line: conflicts, working folder and what is not shown. Empty when none apply.
 ///
 /// It is always the first line of the command text and the start of the summary.
-fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String {
-    let clean =
-        |raw: &str| escape_notice_openers(&redact_and_sanitize_target_bracket(raw, redactor));
+fn announcement(omissions: &Omissions, cut: bool, dir_bytes: usize, redactor: &Redactor) -> String {
     let label = |name: &str| {
-        let safe = clean(name).replace(',', "?");
+        let safe: String = redactor
+            .redact_and_sanitize(name, true, usize::MAX)
+            .chars()
+            .map(|c| {
+                if is_plain(c) || matches!(c, '(' | ')') {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        let safe = collapse_single_line_whitespace(&safe);
         if safe.is_empty() {
             "?".to_owned()
         } else if safe.len() > MAX_ANNOUNCED_NAME_BYTES {
@@ -1523,12 +1774,13 @@ fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String
         let keys: Vec<&str> = omissions.conflicting.iter().map(|(key, _)| *key).collect();
         parts.push(format!("[conflicting: {}]", keys.join(", ")));
     }
-    parts.extend(
-        omissions
-            .dirs
-            .iter()
-            .map(|dir| format!("[in: {}]", clean(dir))),
-    );
+    parts.extend(omissions.dirs.iter().map(|(_, dir)| {
+        if dir.len() > dir_bytes {
+            format!("[in: ...{}]", suffix_utf8_bytes(dir, dir_bytes))
+        } else {
+            format!("[in: {dir}]")
+        }
+    }));
     let mut names: Vec<String> = omissions
         .hidden
         .iter()
@@ -1546,6 +1798,103 @@ fn announcement(omissions: &Omissions, cut: bool, redactor: &Redactor) -> String
         parts.push(format!("[not shown: {}]", names.join(", ")));
     }
     parts.join(" ")
+}
+
+/// A notice line and the part of its text that fits after it.
+struct Fitted {
+    notice: String,
+    kept: String,
+    cut: bool,
+}
+
+fn fit(omissions: &Omissions, text: &str, dir_bytes: usize, redactor: &Redactor) -> Fitted {
+    let mut notice = announcement(omissions, false, dir_bytes, redactor);
+    let cut = text.len() > room_after(&notice);
+    if cut {
+        notice = announcement(omissions, true, dir_bytes, redactor);
+    }
+    let kept = truncate_utf8_bytes(text, room_after(&notice));
+    Fitted { notice, kept, cut }
+}
+
+/// The two approval texts as sent to the daemon.
+struct ApprovalTexts {
+    command: String,
+    summary: String,
+    command_cut: bool,
+}
+
+/// Lays out the command and summary behind the notice line. Nothing placed before other text may
+/// change how the daemon redacts it, or a folder, name or first command could swallow what follows.
+fn compose_texts(
+    omissions: &mut Omissions,
+    mut command: String,
+    summary: &str,
+    redactor: &Redactor,
+) -> ApprovalTexts {
+    for (key, dir) in std::mem::take(&mut omissions.dirs) {
+        if dir.chars().all(is_plain) && redactor.redact_and_sanitize(&dir, true, usize::MAX) == dir
+        {
+            omissions.dirs.push((key, dir));
+        } else {
+            omissions.hide(key);
+        }
+    }
+
+    let mut unshown = Vec::new();
+    let mut shown = 0usize;
+    for (key, cmd) in &omissions.conflicting {
+        let display = cmd.format_redacted_display(redactor);
+        let line = format!("{key}: {}", escape_notice_openers(display.trim()));
+        // The second separator stops a match left open by the text above from taking the label.
+        let separator = ["\n", "\n| "]
+            .into_iter()
+            .filter(|_| shown < MAX_SHOWN_CONFLICTS)
+            .find(|separator| joins_cleanly(redactor, &command, separator, &line));
+        if let Some(separator) = separator {
+            command.push_str(separator);
+            command.push_str(&line);
+            shown += 1;
+        } else {
+            unshown.push(*key);
+        }
+    }
+    for key in unshown {
+        omissions.hide(key);
+    }
+
+    let mut body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
+    let mut line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
+    if !joins_cleanly(redactor, &body.notice, "\n", &body.kept)
+        || !joins_cleanly(redactor, &line.notice, " ", &line.kept)
+    {
+        // Name nothing taken from the request.
+        let had_fields = !omissions.hidden.is_empty();
+        omissions.hidden.clear();
+        if !omissions.dirs.is_empty() {
+            omissions.dirs.clear();
+            omissions.hide("folder");
+        }
+        if had_fields {
+            omissions.hide("other fields");
+        }
+        body = fit(omissions, &command, MAX_SHOWN_DIR_BYTES, redactor);
+        line = fit(omissions, summary, MAX_SUMMARY_DIR_BYTES, redactor);
+    }
+
+    ApprovalTexts {
+        command: if body.notice.is_empty() {
+            body.kept
+        } else {
+            format!("{}\n{}", body.notice, body.kept)
+        },
+        summary: if line.notice.is_empty() {
+            line.kept
+        } else {
+            format!("{} {}", line.notice, line.kept)
+        },
+        command_cut: body.cut,
+    }
 }
 
 /// Bytes left for a text field once `notice` and its separator are reserved.

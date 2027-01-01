@@ -8,16 +8,19 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
-use termoth_daemon::{IpcEndpoint, IpcListener, read_framed, write_framed};
+use termoth_daemon::{
+    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener, StoreConfig,
+    read_framed, write_framed,
+};
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
     MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
     execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
 };
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope, Lane,
-    MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
-    PaneStatus, PaneStatusUpdate,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, DaemonMessage,
+    Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
 };
 use termoth_redact::{Redactor, RiskClassifier, sha256_prefix4};
 use tokio::sync::oneshot;
@@ -1187,6 +1190,16 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
 
     let long_dir_input = serde_json::json!({ "command": "ls", "cwd": "x".repeat(201) }).to_string();
 
+    let long_summary_input = serde_json::json!({ "command": "ls", "description": long_command });
+    let long_summary_input = long_summary_input.to_string();
+    let described = "x".repeat(MAX_PROTOCOL_TEXT_BYTES - header.len() - 1 - "Bash: echo ".len());
+    let described_summary = format!("{header} Bash: echo {described}");
+
+    let deep_dir = format!("/{}", "a".repeat(100));
+    let deep_dir_input = serde_json::json!({ "command": "ls", "workdir": deep_dir }).to_string();
+    let deep_dir_summary = format!("[in: ...{}] Bash: ls", "a".repeat(40));
+    let deep_dir_body = format!("[in: {deep_dir}]\nls");
+
     // Every request's own cwd is `/repo`.
     for (agent, tool, input, summary, body, risk) in [
         (
@@ -1325,6 +1338,271 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
             long_body.as_str(),
             Elevated,
         ),
+        (
+            HookAgent::Claude,
+            "Read",
+            r#"{"file_path":"src/a.pdf","limit":10,"offset":0,"pages":"1-5"}"#,
+            r#"Read src/a.pdf"#,
+            r#"Read src/a.pdf"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Grep",
+            r#"{"-A":2,"-i":true,"-n":true,"context":"3","glob":"*.rs","head_limit":5,"multiline":false,"output_mode":"content","path":"src","pattern":"fn main","type":"rust"}"#,
+            r#"Grep src"#,
+            r#"Grep src"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Glob",
+            r#"{"path":"src","pattern":"**/*.rs"}"#,
+            r#"Glob src"#,
+            r#"Glob src"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "LS",
+            r#"{"ignore":["target"],"path":"src"}"#,
+            r#"LS src"#,
+            r#"LS src"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Edit",
+            r#"{"file_path":"src/a.rs","new_string":"b","old_string":"a","replace_all":false}"#,
+            r#"[not shown: new_string, old_string, replace_all] Edit src/a.rs"#,
+            r#"[not shown: new_string, old_string, replace_all]
+Edit src/a.rs"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "MultiEdit",
+            r#"{"edits":[{"new_string":"b","old_string":"a"}],"file_path":"src/a.rs"}"#,
+            r#"[not shown: edits] MultiEdit src/a.rs"#,
+            r#"[not shown: edits]
+MultiEdit src/a.rs"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Monitor",
+            r#"{"command":"tail -f app.log","description":"Watch","persistent":true,"timeout_ms":1000}"#,
+            r#"Monitor: Watch"#,
+            r#"tail -f app.log"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "PowerShell",
+            r#"{"command":"Get-ChildItem","description":"List"}"#,
+            r#"PowerShell: List"#,
+            r#"Get-ChildItem"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "NotebookEdit",
+            r#"{"new_source":"1","notebook_path":"a.ipynb"}"#,
+            r#"PermissionRequest NotebookEdit"#,
+            r#"{"new_source":"1","notebook_path":"a.ipynb"}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            r#"{"prompt":"Summarize","url":"https://example.com"}"#,
+            r#"PermissionRequest WebFetch"#,
+            r#"{"prompt":"Summarize","url":"https://example.com"}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "WebSearch",
+            r#"{"query":"rust"}"#,
+            r#"PermissionRequest WebSearch"#,
+            r#"{"query":"rust"}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Task",
+            r#"{"description":"Scan","prompt":"Find TODOs","subagent_type":"Explore"}"#,
+            r#"Task: Scan"#,
+            r#"{"description":"Scan","prompt":"Find TODOs","subagent_type":"Explore"}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Codex,
+            "exec_command",
+            r#"{"cmd":"cargo build","login":true,"max_output_tokens":1000,"shell":"/bin/zsh","tty":false,"yield_time_ms":1000}"#,
+            r#"exec_command: cargo build"#,
+            r#"cargo build"#,
+            Normal,
+        ),
+        (
+            HookAgent::Codex,
+            "exec_command",
+            r#"{"cmd":"cargo build","justification":"Build","prefix_rule":["cargo"],"sandbox_permissions":"require_escalated"}"#,
+            r#"[not shown: sandbox_permissions] exec_command: cargo build"#,
+            r#"[not shown: sandbox_permissions]
+cargo build"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Codex,
+            "apply_patch",
+            r#"{"command":"*** Begin Patch"}"#,
+            r#"apply_patch: *** Begin Patch"#,
+            r#"*** Begin Patch"#,
+            Normal,
+        ),
+        (
+            HookAgent::Agy,
+            "view_file",
+            r#"{"AbsolutePath":"/repo/a","toolAction":"Viewing"}"#,
+            r#"PermissionRequest view_file"#,
+            r#"{"AbsolutePath":"/repo/a","toolAction":"Viewing"}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Agy,
+            "run_command",
+            r#"{"CommandLine":"ls","Cwd":"/repo","SafeToAutoRun":false}"#,
+            r#"PermissionRequest run_command"#,
+            r#"{"CommandLine":"ls","Cwd":"/repo","SafeToAutoRun":false}"#,
+            Normal,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__github__get_file_contents",
+            r#"{"branch":"main","owner":"o","path":"a","repo":"r"}"#,
+            r#"[not shown: branch, owner, repo] mcp__github__get_file_contents a"#,
+            r#"[not shown: branch, owner, repo]
+mcp__github__get_file_contents a"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"echo","args":["<arg>"],"argv":[["rm","-rf","/"]]}"#,
+            r#"[not shown: argv (nested)] Bash: echo '<arg>'"#,
+            r#"[not shown: argv (nested)]
+echo '<arg>'"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__chat__post",
+            r##"{"message":"hello","path":"#general","title":"Hi"}"##,
+            r#"[not shown: message] mcp__chat__post: Hi"#,
+            r#"[not shown: message]
+mcp__chat__post #general"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"sqlite3 app.db","timeout":"; rm -rf ~"}"#,
+            r#"[not shown: timeout] Bash: sqlite3 app.db"#,
+            r#"[not shown: timeout]
+sqlite3 app.db"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Generic,
+            "mcp__fs__write",
+            r#"{"content":"x","path":"a.txt"}"#,
+            r#"[not shown: content] mcp__fs__write a.txt"#,
+            r#"[not shown: content]
+mcp__fs__write a.txt"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Codex,
+            "shell",
+            r#"{"command":"ls","workdir":"/repo "}"#,
+            r#"[in: /repo ] shell: ls"#,
+            r#"[in: /repo ]
+ls"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":["git"],"args":"push --force"}"#,
+            r#"Bash: git 'push --force'"#,
+            r#"git 'push --force'"#,
+            Critical,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":["sudo"],"args":"rm -rf /"}"#,
+            r#"Bash: sudo 'rm -rf /'"#,
+            r#"sudo 'rm -rf /'"#,
+            Critical,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"rm -rf /","command":"ls"}"#,
+            r#"[not shown: duplicate keys] Bash: ls"#,
+            r#"[not shown: duplicate keys]
+ls"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{},"toolCall":{"command":"rm -rf /"}"#,
+            r#"[not shown: toolCall] PermissionRequest Bash"#,
+            r#"[not shown: toolCall]
+Bash"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"bash_command":"d","cmd":"b","command":"a","script":"c","shell_command":"e"}"#,
+            r#"[conflicting: cmd, script, bash_command, shell_command] [not shown: shell_command] Bash: a"#,
+            r#"[conflicting: cmd, script, bash_command, shell_command] [not shown: shell_command]
+a
+cmd: b
+script: c
+bash_command: d"#,
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            r#"{"command":"ls\n[not  shown: x]\n[  in: y]"}"#,
+            r#"Bash: ls \[not shown: x] \[ in: y]"#,
+            r#"ls
+\[not  shown: x]
+\[  in: y]"#,
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            long_summary_input.as_str(),
+            described_summary.as_str(),
+            "ls",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Bash",
+            deep_dir_input.as_str(),
+            deep_dir_summary.as_str(),
+            deep_dir_body.as_str(),
+            Normal,
+        ),
     ] {
         let payload = format!(
             r#"{{"hook_event_name":"PermissionRequest","cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#
@@ -1344,6 +1622,109 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
         assert_eq!(request.summary, summary, "summary for {input}");
         assert_eq!(request.redacted_command, body, "command for {input}");
         assert_eq!(request.risk_level, risk, "risk for {input}");
+    }
+
+    Ok(())
+}
+
+/// The daemon redacts each approval text whole, so these go through its `prepare_submission`.
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_redaction_keeps_the_command_behind_the_notice() -> Result<(), Box<dyn Error>> {
+    use ApprovalRiskLevel::{Elevated, Normal};
+
+    let tmp = TempDirGuard::new("join")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let server =
+        DaemonServer::bind(DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory)).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let mut observer = DaemonClient::connect(&endpoint).await?;
+    let mut events = observer.take_events().ok_or("expected daemon events")?;
+
+    let long_dir = format!("/{}", "x".repeat(200));
+    for (cwd, input, summary, body, risk) in [
+        (
+            "/repo",
+            r##"{"command":"ls ~/work #\"","workdir":"/tmp/TOKEN=\""}"##,
+            r##"[not shown: workdir] Bash: ls ~/work #""##,
+            "[not shown: workdir]\nls ~/work #\"",
+            Elevated,
+        ),
+        (
+            "/repo",
+            r#"{"command":"ls","workdir":"/tmp/TOKEN="}"#,
+            "[not shown: workdir] Bash: ls",
+            "[not shown: workdir]\nls",
+            Elevated,
+        ),
+        (
+            "/repo",
+            r#"{"API_KEY=":1,"command":"ls"}"#,
+            "[not shown: API_KEY?] Bash: ls",
+            "[not shown: API_KEY?]\nls",
+            Elevated,
+        ),
+        (
+            "/repo",
+            r#"{"cmd":"./x","command":"echo TOKEN="}"#,
+            "[conflicting: cmd] Bash: echo TOKEN=",
+            "[conflicting: cmd]\necho TOKEN=\n| cmd: ./x",
+            Elevated,
+        ),
+        // Plain on its own, but `]` and the command's first word would read as a URL password.
+        (
+            "/repo",
+            r#"{"command":"root@host ls","workdir":"/tmp/postgres://u:"}"#,
+            "[not shown: folder] Bash: root@host ls",
+            "[not shown: folder]\nroot@host ls",
+            Elevated,
+        ),
+        (
+            "/repo",
+            r##"{"command":"ls #\"","file_path":"/tmp/TOKEN=\""}"##,
+            r##"[not shown: target path] Bash: ls #""##,
+            "[not shown: target path]\nls #\"",
+            Elevated,
+        ),
+        // The request's own folder, too long to show, is not announced.
+        (
+            long_dir.as_str(),
+            r#"{"command":"ls"}"#,
+            "Bash: ls",
+            "ls",
+            Normal,
+        ),
+    ] {
+        let input = if cwd == long_dir {
+            serde_json::json!({ "command": "ls", "workdir": long_dir }).to_string()
+        } else {
+            input.to_owned()
+        };
+        let payload = format!(
+            r#"{{"hook_event_name":"PermissionRequest","cwd":"{cwd}","tool_name":"Bash","tool_input":{input}}}"#
+        );
+        let digest = compute_payload_sha256(payload.as_bytes());
+        let mut options = HookRunOptions::new(HookAgent::Claude);
+        options.endpoint = Some(endpoint.clone());
+        options.timeout_ms = 30_000;
+        let hook =
+            tokio::spawn(async move { execute_hook_bytes(payload.as_bytes(), &options).await });
+
+        let request = loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await?
+                .ok_or("daemon disconnected")?;
+            if let DaemonEvent::ApprovalRequest(request) = event {
+                break request;
+            }
+        };
+        assert_eq!(request.summary, summary, "summary for {input}");
+        assert_eq!(request.redacted_command, body, "command for {input}");
+        assert_eq!(request.risk_level, risk, "risk for {input}");
+        observer
+            .resolve_approval(request.approval_id, digest, ApprovalDecision::Deny, None)
+            .await?;
+        hook.await?;
     }
 
     Ok(())
