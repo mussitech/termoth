@@ -26,7 +26,7 @@ use termoth_protocol::{
 use termoth_redact::sha256_prefix4;
 use termoth_store::{
     AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    HookPoint, NOT_KEPT, NewApprovalRecord, Store, ToolName,
+    HookPoint, NOT_KEPT, NewApprovalRecord, Store, TimelineBody, ToolName,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
@@ -1955,20 +1955,40 @@ async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
     let tmp = TempDirGuard::new("lock")?;
     let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
     let db_path = tmp.path().join("db").join("state.db");
+    let exit_file = tmp.path().join("exit");
     let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
 
     let server = DaemonServer::bind(config.clone()).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
-    let (_observer, mut events) = connect_observer(&endpoint).await?;
+    let (observer, mut events) = connect_observer(&endpoint).await?;
+
+    // Some asks belong to a pane that exits just before the shutdown, which must not wait for
+    // it. The pane's script needs a Unix shell.
+    let pane_id = if cfg!(unix) {
+        let mut shell = interactive_shell_request();
+        shell.args = vec![
+            "-c".to_owned(),
+            "while [ ! -e \"$0\" ]; do sleep 0.02; done".to_owned(),
+            exit_file.to_string_lossy().into_owned(),
+        ];
+        Some(observer.spawn_pane(shell, None).await?)
+    } else {
+        None
+    };
+    let panes = match pane_id {
+        Some(_) => vec![pane_id, pane_id, pane_id, pane_id, None, None],
+        None => vec![None; 4],
+    };
 
     let mut submits = Vec::new();
-    for n in 1..=4_u8 {
+    let mut approval_ids = Vec::new();
+    for (pane_id, n) in panes.into_iter().zip(1_u8..) {
         let submitter = DaemonClient::connect(&endpoint).await?;
         submits.push(tokio::spawn(async move {
             submitter
                 .submit_approval(SubmitApprovalRequest {
-                    pane_id: None,
+                    pane_id,
                     agent_kind: "claude".to_owned(),
                     hook_event: "PermissionRequest".to_owned(),
                     summary: "Locked shutdown".to_owned(),
@@ -1980,11 +2000,28 @@ async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
                 })
                 .await
         }));
-        wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        let request = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        approval_ids.push(request.approval_id);
     }
 
     let lock = Connection::open(&db_path)?;
     lock.execute_batch("BEGIN IMMEDIATE")?;
+    if pane_id.is_some() {
+        fs::write(&exit_file, "")?;
+        // Claimed asks are no longer listed: the daemon is now saving those of the exited pane.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while observer
+                .list_pending_asks()
+                .await?
+                .iter()
+                .any(|ask| ask.approval_id.is_some() && ask.pane_id.is_some())
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
     shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
 
     // One busy wait per ask would take over 20 s.
@@ -1995,12 +2032,96 @@ async fn shutdown_with_a_locked_database_is_bounded_and_refuses_every_ask()
     }
     lock.execute_batch("ROLLBACK")?;
 
-    // The next start leaves none of them to decide.
-    let server = DaemonServer::bind(config).await?;
-    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    // The next start leaves none of them to decide. The old store may still be finishing a write
+    // it had queued, and it owns the database until then.
+    let server = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match DaemonServer::bind(config.clone()).await {
+                Err(DaemonError::DatabaseInUse(_)) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                bound => break bound,
+            }
+        }
+    })
+    .await??;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let (client, _events) = connect_observer(&endpoint).await?;
     let asks = client.list_pending_asks().await?;
     assert!(asks.iter().all(|ask| ask.approval_id.is_none()), "{asks:?}");
+    shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
+    tokio::time::timeout(Duration::from_secs(15), server_task).await???;
+
+    let store = Store::open(&db_path)?;
+    for approval_id in approval_ids {
+        let record = store.get_approval(approval_id.0)?.ok_or("ask not stored")?;
+        assert_eq!(record.outcome, Some(StoreApprovalOutcome::Superseded));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("late")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::Path(db_path.clone()));
+
+    let server = DaemonServer::bind(config).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let (observer, mut events) = connect_observer(&endpoint).await?;
+
+    let submitter = DaemonClient::connect(&endpoint).await?;
+    let submit = tokio::spawn(async move {
+        submitter
+            .submit_approval(SubmitApprovalRequest {
+                pane_id: None,
+                agent_kind: "claude".to_owned(),
+                hook_event: "PermissionRequest".to_owned(),
+                summary: "Late approval".to_owned(),
+                redacted_command: "echo late".to_owned(),
+                payload_sha256: [1; 32],
+                risk_level: ApprovalRiskLevel::Normal,
+                reason: "late".to_owned(),
+                timeout_ms: 2_000,
+            })
+            .await
+    });
+    let request = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    // The approval's write waits on the lock while its requester times out.
+    let lock = Connection::open(&db_path)?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    let approve = tokio::spawn(async move {
+        observer
+            .resolve_approval(
+                request.approval_id,
+                request.payload_sha256,
+                ApprovalDecision::Approve,
+                None,
+            )
+            .await
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(10), submit).await???;
+    assert_eq!(reply.outcome, ApprovalOutcome::TimedOut);
+    lock.execute_batch("ROLLBACK")?;
+    let approved = tokio::time::timeout(Duration::from_secs(10), approve).await??;
+    assert!(
+        matches!(&approved, Err(DaemonError::Remote { code, .. }) if code == "approval_not_applied"),
+        "{approved:?}"
+    );
+
+    shutdown_tx.send(()).map_err(|()| "daemon already gone")?;
+    tokio::time::timeout(Duration::from_secs(15), server_task).await???;
+    let not_delivered = TimelineBody::NotDelivered.to_string();
+    let recorded = Store::open(&db_path)?
+        .list_timeline_events(None, 100)?
+        .into_iter()
+        .filter(|event| event.body == not_delivered)
+        .count();
+    assert_eq!(recorded, 1);
     Ok(())
 }
