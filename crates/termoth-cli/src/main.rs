@@ -2,7 +2,7 @@
 
 mod pack;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -19,7 +19,7 @@ use termoth_protocol::{
     PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
     TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
-use termoth_redact::strip_terminal_escapes_and_invisibles;
+use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 use tokio::sync::oneshot;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -269,16 +269,36 @@ enum CliError {
 /// Prints a clap usage error, help or version and returns clap's exit code.
 ///
 /// Usage errors quote the raw arguments (for example a hostile file name expanded
-/// by a shell glob), so they are sanitized. Help and version are printed by clap.
+/// by a shell glob). Help and version are printed by clap.
 fn report_parse_error(err: &clap::Error) -> ExitCode {
     let is_help = err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
-    if err.use_stderr() && !is_help {
-        eprint!("{}", sanitize_json_text(&err.render().to_string()));
-    } else if let Err(io_err) = err.print() {
-        eprintln!("termoth: {}", sanitize_terminal_text(&io_err.to_string()));
-        return ExitCode::FAILURE;
-    }
+    // A closed stdout or stderr leaves nowhere to report a write failure to, so
+    // it is discarded, as clap does, and the exit code still stands.
+    let _ = if err.use_stderr() && !is_help {
+        write!(io::stderr(), "{}", render_usage_error(err))
+    } else {
+        err.print()
+    };
     u8::try_from(err.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// Renders a usage error with clap's layout but with no raw argument in it.
+///
+/// The command line is parsed again with every argument redacted and collapsed to
+/// one line, so a value cannot forge output lines or echo a token. If cleaning
+/// changes what is wrong with the command line, a generic message is used.
+fn render_usage_error(err: &clap::Error) -> String {
+    let cleaned = Redactor::new().ok().and_then(|redactor| {
+        let args = std::env::args_os()
+            .map(|arg| redactor.redact_and_sanitize(&arg.to_string_lossy(), true, usize::MAX));
+        Cli::try_parse_from(args).err()
+    });
+    match cleaned {
+        Some(cleaned) if cleaned.kind() == err.kind() => {
+            sanitize_json_text(&cleaned.render().to_string())
+        }
+        _ => "error: invalid arguments\n\nFor more information, try '--help'.\n".to_owned(),
+    }
 }
 
 fn main() -> ExitCode {

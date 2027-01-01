@@ -3,12 +3,36 @@
 
 use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A fresh directory, removed even when an assertion fails.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "termoth-pack-output-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Best effort: a leftover temporary directory must not mask the failure.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn pack_output_never_leaks_secrets_or_terminal_controls() -> Result<(), Box<dyn Error>> {
-    let config = std::env::temp_dir().join(format!("termoth-pack-output-{}", std::process::id()));
-    let packs = config.join("termoth").join("packs");
+    let config = TempDir::new()?;
+    let packs = config.0.join("termoth").join("packs");
     fs::create_dir_all(&packs)?;
     let secret = format!("ghp_{}", "a1B2c3".repeat(6));
     fs::write(
@@ -24,7 +48,7 @@ fn pack_output_never_leaks_secrets_or_terminal_controls() -> Result<(), Box<dyn 
     fs::write(packs.join(&hostile_file), "[pack")?;
     let flag = format!("--{hostile}");
 
-    let cases: [(&[&str], i32); 7] = [
+    let cases: [(&[&str], i32); 9] = [
         (&["pack", "list"], 1),
         (&["pack", "list", "--json"], 1),
         (&["pack", "check", "good.toml"], 0),
@@ -32,12 +56,14 @@ fn pack_output_never_leaks_secrets_or_terminal_controls() -> Result<(), Box<dyn 
         (&["pack", "check", &hostile_file], 1),
         (&["pack", "check", &hostile_file, "--json"], 1),
         (&["pack", "check", "good.toml", &flag], 2),
+        (&["pack", "check", "good.toml", "x\nok\tforged"], 2),
+        (&["pack", "check", "good.toml", &secret], 2),
     ];
     for (args, code) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_termoth"))
             .args(args)
             .current_dir(&packs)
-            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CONFIG_HOME", &config.0)
             .output()?;
         assert_eq!(out.status.code(), Some(code), "{args:?}");
         let text = String::from_utf8([out.stdout, out.stderr].concat())?;
@@ -51,7 +77,23 @@ fn pack_output_never_leaks_secrets_or_terminal_controls() -> Result<(), Box<dyn 
         ] {
             assert!(!text.contains(forbidden), "{args:?}: {forbidden:?}");
         }
+        // An argument quoted by a usage error must not start an output row.
+        if code == 2 {
+            let forged = text.lines().any(|line| line.trim_start().starts_with("ok"));
+            assert!(!forged, "{args:?}: {text:?}");
+        }
     }
-    fs::remove_dir_all(&config)?;
+
+    // With the reader already gone, every write fails; clap's exit code stays.
+    for (args, code) in [(["--help"], 0), (["--version"], 0), (["--no-such-flag"], 2)] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_termoth"))
+            .args(args)
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .status()?;
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
     Ok(())
 }

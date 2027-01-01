@@ -35,6 +35,9 @@ enum PackAction {
     /// Exits non-zero, after printing everything, when any file is invalid.
     List,
     /// Validate one pack file; exits non-zero when it is invalid.
+    ///
+    /// The file is checked alone: an id reused by another file only shows in
+    /// `pack list`. For a name that starts with a hyphen, use `check -- <FILE>`.
     Check {
         /// Path to the `.toml` pack file.
         file: PathBuf,
@@ -49,9 +52,6 @@ pub(crate) enum PackError {
     Packs(#[from] AdapterError),
     #[error(transparent)]
     Output(#[from] DaemonError),
-    /// Both fields are already redacted and sanitized.
-    #[error("{file}: {reason}")]
-    InvalidFile { file: String, reason: String },
     #[error("{0} invalid pack file(s)")]
     InvalidFiles(usize),
 }
@@ -151,6 +151,10 @@ fn summary_line(pack: &PackJson) -> String {
     )
 }
 
+fn invalid_line(file: &str, reason: &str) -> String {
+    format!("invalid\t{file}\t{reason}")
+}
+
 const fn watch_kind(kind: WatchFileKind) -> &'static str {
     match kind {
         WatchFileKind::WorkState => "work_state",
@@ -185,7 +189,7 @@ fn list(redactor: &Redactor, json: bool) -> Result<ExitCode, PackError> {
             println!("{}", summary_line(pack));
         }
         for error in &output.errors {
-            println!("invalid\t{}\t{}", error.file, error.reason);
+            println!("{}", invalid_line(&error.file, &error.reason));
         }
     }
     if output.errors.is_empty() {
@@ -202,14 +206,15 @@ fn check(redactor: &Redactor, path: &Path, json: bool) -> Result<ExitCode, PackE
         Err(err) => {
             let file = clean(redactor, &file);
             let reason = clean(redactor, &err.to_string());
-            if !json {
-                return Err(PackError::InvalidFile { file, reason });
+            if json {
+                print_json(&InvalidJson {
+                    ok: false,
+                    file,
+                    reason,
+                })?;
+            } else {
+                println!("{}", invalid_line(&file, &reason));
             }
-            print_json(&InvalidJson {
-                ok: false,
-                file,
-                reason,
-            })?;
             return Ok(ExitCode::FAILURE);
         }
     };
