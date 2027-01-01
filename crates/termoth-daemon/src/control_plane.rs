@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 
 use crate::DaemonError;
 use crate::pane_actor::ClientId;
-use crate::scan_monitor::{SCAN_STALE_AFTER, ScanMonitor, ScanView};
+use crate::scan_monitor::{SCAN_STALE_AFTER, ScanMonitor, ScanView, Waiting};
 use crate::store_worker::{StoreHandle, now_unix_u64};
 use crate::transport::{ClientOutbound, OutboundStatus};
 
@@ -58,6 +58,8 @@ const MAX_DECISION_ROOTS: usize = 64;
 /// Directories with a decision-file scan at once: the current ones, and the ones left behind
 /// whose scan has not returned.
 const MAX_DECISION_SCANS: usize = 2 * MAX_DECISION_ROOTS;
+/// The longest one asks request waits, in total, for directories that have no result to show.
+const FIRST_SCAN_WAIT: Duration = Duration::from_millis(100);
 const MAX_BLOCKING_IO_CONCURRENCY: usize = 2;
 const MAX_HOOK_LIST_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 const MTHOP_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -83,6 +85,11 @@ struct BrokerInner {
 
 type DecisionReader = dyn Fn(&Path, &Redactor) -> Vec<PendingAskSummary> + Send + Sync;
 
+/// What one directory has to show, if anything yet.
+type DecisionResult = Option<Arc<Vec<PendingAskSummary>>>;
+/// A directory worth waiting for, by its position in the roots.
+type DecisionWait = (usize, Waiting<Vec<PendingAskSummary>>);
+
 /// The built-in decision files, scanned in the background one directory at a time each, so a
 /// directory that never answers hides only its own asks and costs only one thread.
 struct DecisionScans {
@@ -98,23 +105,66 @@ impl DecisionScans {
         }
     }
 
-    /// The asks of the last finished scan of each root, without waiting, and starts the next
-    /// scans. Ids are made unique across roots, in root order.
-    fn collect(
+    /// The asks of the last finished scan of each root, starting the next scans. Only roots
+    /// with nothing to show are waited for, all within one [`FIRST_SCAN_WAIT`]. Ids are made
+    /// unique across roots, in root order.
+    async fn collect(
         &self,
         roots: &[PathBuf],
         redactor: &Arc<Redactor>,
         now_ms: u64,
     ) -> Vec<PendingAskSummary> {
+        let deadline = tokio::time::Instant::now() + FIRST_SCAN_WAIT;
+        let (mut results, mut waits) = self.start(roots, redactor);
+        // Running out of time is expected: what is not there yet shows in a later reply.
+        let _ = tokio::time::timeout_at(deadline, async {
+            for (_, waiting) in &mut waits {
+                waiting.ended().await;
+            }
+        })
+        .await;
+        for (root_idx, waiting) in waits {
+            if let Some(result) = results.get_mut(root_idx) {
+                *result = waiting.result(SCAN_STALE_AFTER);
+            }
+        }
+
+        let mut asks = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for (root_idx, found) in results.iter().enumerate() {
+            let Some(found) = found else {
+                continue;
+            };
+            let room = MAX_PENDING_ASKS.saturating_sub(asks.len());
+            for found in found.iter().take(room) {
+                let mut ask = found.clone();
+                ask.created_at_ms = now_ms;
+                if !seen_ids.insert(ask.ask_id.clone()) {
+                    let disambiguated = format!("{}-r{root_idx}", ask.ask_id);
+                    ask.ask_id = truncate_utf8(&disambiguated, MAX_PROTOCOL_TAG_BYTES).to_owned();
+                    seen_ids.insert(ask.ask_id.clone());
+                }
+                asks.push(ask);
+            }
+        }
+        asks
+    }
+
+    /// Starts the due scans. Returns what each root has to show and which ones to wait for.
+    fn start(
+        &self,
+        roots: &[PathBuf],
+        redactor: &Arc<Redactor>,
+    ) -> (Vec<DecisionResult>, Vec<DecisionWait>) {
         let mut monitors = self
             .monitors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         monitors.retain(|root, monitor| roots.contains(root) || monitor.is_running());
 
-        let mut asks = Vec::new();
-        let mut seen_ids = HashSet::new();
-        for (root_idx, root) in roots.iter().enumerate() {
+        let mut results = vec![None; roots.len()];
+        let mut waits = Vec::new();
+        for (root_idx, (root, result)) in roots.iter().zip(&mut results).enumerate() {
             if monitors.len() >= MAX_DECISION_SCANS && !monitors.contains_key(root) {
                 tracing::debug!("too many unfinished decision scans; skipped a directory");
                 continue;
@@ -133,27 +183,17 @@ impl DecisionScans {
                         .collect()
                 },
             );
-            let found = match view {
-                ScanView::Ready(found) => found,
-                ScanView::Pending => continue,
+            match view {
+                ScanView::Ready(found) => *result = Some(found),
+                ScanView::Pending(waiting) => {
+                    waits.extend(waiting.map(|waiting| (root_idx, waiting)));
+                }
                 ScanView::Stuck | ScanView::Failed => {
                     tracing::debug!("pending decisions of a directory are not available");
-                    continue;
                 }
-            };
-            let room = MAX_PENDING_ASKS.saturating_sub(asks.len());
-            for found in found.iter().take(room) {
-                let mut ask = found.clone();
-                ask.created_at_ms = now_ms;
-                if !seen_ids.insert(ask.ask_id.clone()) {
-                    let disambiguated = format!("{}-r{root_idx}", ask.ask_id);
-                    ask.ask_id = truncate_utf8(&disambiguated, MAX_PROTOCOL_TAG_BYTES).to_owned();
-                    seen_ids.insert(ask.ask_id.clone());
-                }
-                asks.push(ask);
             }
         }
-        asks
+        (results, waits)
     }
 }
 
@@ -2017,10 +2057,11 @@ impl ControlPlane {
         asks.extend(mthop_snapshot.pending_asks);
 
         let roots = self.decision_roots(active_pane_cwds);
-        asks.extend(
-            self.decision_scans
-                .collect(&roots, &self.redactor, now_unix_u64()),
-        );
+        let decision_asks = self
+            .decision_scans
+            .collect(&roots, &self.redactor, now_unix_u64())
+            .await;
+        asks.extend(decision_asks);
 
         // Rust's `sort_by_key` is a stable sort: preserves internal priority-tier ordering
         // (P0/P1 oldest-first, P2 overdue/deadline-first, P3 deterministic file/line order)
@@ -2044,7 +2085,7 @@ impl ControlPlane {
                 "Workflow packs: scan failed",
                 "Pack asks are hidden until a scan succeeds.",
             ),
-            Some(ScanView::Pending) | None => PackScan::default(),
+            Some(ScanView::Pending(_)) | None => PackScan::default(),
         };
         append_pack_asks(&mut asks, pack_scan, &roots, now_unix_u64());
         asks
@@ -2120,7 +2161,7 @@ impl ControlPlane {
             Some(ScanView::Ready(scan)) => scan.packs.clone(),
             Some(ScanView::Stuck) => scan_problem("workflow pack scan is not finishing"),
             Some(ScanView::Failed) => scan_problem("workflow pack scan failed"),
-            Some(ScanView::Pending) | None => Vec::new(),
+            Some(ScanView::Pending(_)) | None => Vec::new(),
         }
     }
 

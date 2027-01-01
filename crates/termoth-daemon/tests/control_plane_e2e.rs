@@ -665,8 +665,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     });
     let _p0_req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
 
-    // Decision files are scanned in the background, so they show up a poll or so later.
-    let asks = poll_asks(&client, |asks| asks.len() >= 4).await?;
+    let asks = client.list_pending_asks().await?;
     assert_eq!(asks.len(), 4, "expected P0, P1, P2, P3 asks: {asks:?}");
     let priorities: Vec<PendingAskPriority> = asks.iter().map(|a| a.priority).collect();
     assert_eq!(
