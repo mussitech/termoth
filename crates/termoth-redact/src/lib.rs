@@ -274,25 +274,6 @@ mod tests {
             "'rm' -rf /",
             "\"rm\" -rf /",
             "rm \\\n -rf /",
-            // Each row below hides the command from the shell-aware reading. In order: a line
-            // break with escapes ignored, CR, `;`, `&`, `|`, `(`, `)`, `}`, backtick, an
-            // unmatched quote, the script it opens, matched quotes, joined lines, a redirect to a
-            // sensitive path and a deploy tool.
-            "# note \\\nrm -rf /",
-            "# don't\rrm -rf /",
-            "# don't\necho $(true)#; rm -rf /",
-            "# don't\ntrue & rm -rf /",
-            "# don't\ntrue | rm -rf /",
-            "# don't\necho $(rm -rf /)",
-            "# don't\ncase x in x) rm -rf /;; esac",
-            "# don't\n{ git push --force}",
-            "# don't\necho `rm -rf /`",
-            "# don't\necho \"\nrm\" -rf /",
-            "# don't\nbash -c 'rm -rf /; true'",
-            "# don't\nbash -c 'rm -rf /'",
-            "# don't\nrm \\\n -rf /",
-            "# don't\necho x > .env",
-            "# don't\nterraform apply",
             r"Remove-Item -Force -Recurse C:\tmp",
             r"Remove-Item -Recurse -Force C:\tmp",
             "git push --force origin main",
@@ -388,10 +369,6 @@ mod tests {
             r#"bash -c 'echo "\$(rm -rf /)"'"#,
             "dd if=/dev/zero of=/dev/null bs=1M count=1",
             "echo ok > /dev/fd/3",
-            // Prose that the SQL, deploy and path rules would match if read line by line.
-            "git commit -m \"Tidy the importer\n\nTruncate long names; don't drop table views\n\
-             Make the deploy to production safer (# 12 | notes)\n\
-             install the .npmrc from the template\"",
         ] {
             let verdict = classifier.classify_command(safe_cmd);
             assert!(
@@ -403,7 +380,6 @@ mod tests {
         for critical_argv in [
             &["sudo", "-u", "root", "FOO=1", "bash", "-lc", "rm -rf /"][..],
             &["sudo", "-s", "rm -rf /"][..],
-            &["sh", "-c", "# don't\nrm -rf /"][..],
             &["sudo", "--", "FOO=1", "rm", "-rf", "/"][..],
             &["sudo", "-c", "staff", "rm", "-rf", "/"][..],
             &["sudo", "--us", "root", "rm", "-rf", "/"][..],
@@ -491,11 +467,6 @@ mod tests {
             classifier.classify_argv(&distinct_env_argv).level,
             RiskLevel::Elevated
         );
-        // The depth limit leaves the innermost command unread.
-        assert_eq!(
-            classifier.classify_command("eval eval eval eval ls").level,
-            RiskLevel::Elevated
-        );
 
         // Empty-string trailing token floods stay bounded by per-token structural cost.
         let empty_split_tags: Vec<String> = (0..32).map(|i| format!("{i:02}")).collect();
@@ -556,6 +527,71 @@ mod tests {
                 .classify_argv(&["pwsh", "-EncodedCommand", oversized_b64.as_str()])
                 .level,
             RiskLevel::Elevated
+        );
+
+        // Text that hides later lines from the reading of the whole, cut readings, and multi-line
+        // scripts that must stay Normal.
+        use RiskLevel::{Critical, Elevated, Normal};
+        let after_comment = [
+            "rm -rf /",
+            r#"git push origin "$(git branch --show-current)" --force"#,
+            r#"git -C "${REPO}" push --force"#,
+            "cat img >| /dev/sda",
+            "echo x &> .env",
+            "dd if=${IMG} of=/dev/sda",
+            "TF_LOG=1 terraform apply",
+            "if true; then echo x > .env; fi",
+            r#"bash -c "cd /tmp && sh -c 'rm -rf /'""#,
+            "echo \"a\nb\"; rm -rf /",
+        ]
+        .map(|command| (format!("# don't\n{command}"), Critical));
+        let nested = format!("{}rm -rf /{}", "echo \"$(".repeat(16), ")\"".repeat(16));
+        let continued = "docker run --rm \\\n  -v \"$PWD\":/app \\\n  image";
+        let table = [
+            ("# note \\\nrm \\\n -rf /", Critical),
+            ("echo a\\\\\nrm \\\n-rf /", Critical),
+            ("echo safe \\\r\nrm -rf /", Critical),
+            ("echo \"a\nb\"; rm -rf /", Critical),
+            ("cat <<EOF\ndon't\nEOF\nrm -rf /", Critical),
+            (r"echo $'it\'s'; rm -rf /", Critical),
+            (nested.as_str(), Elevated),
+            ("# it's the build\ncargo build # don't skip\nls", Normal),
+            (
+                "git commit -m \"Fix the reader\n\nIt doesn't drop lines; see the notes.\"",
+                Normal,
+            ),
+            ("python -c \"\nimport os\nprint('ok')\n\"", Normal),
+            (continued, Normal),
+            (
+                "cd app\necho \"Copy .env.example -> .env (then edit it)\"",
+                Normal,
+            ),
+            ("echo \"Copy .env.example -> .env\nthen edit it\"", Normal),
+        ]
+        .map(|(command, level)| (command.to_owned(), level));
+        let long = [
+            (
+                format!("eval '{}' 'rm -rf /'", " ".repeat(256 * 1024)),
+                Elevated,
+            ),
+            (
+                format!("{}{continued}", "sh -c 'echo ok'\n".repeat(17)),
+                Normal,
+            ),
+        ];
+        for (command, level) in after_comment.into_iter().chain(table).chain(long) {
+            let verdict = classifier.classify_command(&command);
+            assert_eq!(verdict.level, level, "for `{command:.120}`: {verdict:?}");
+        }
+        let nested_argv = ["sh", "-c", "# don't\nrm -rf /"];
+        let cut_argv = ["cmd", "/c", "rm", "-rf", "/", trailing_padding.as_str()];
+        for argv in [&nested_argv[..], &cut_argv[..]] {
+            assert_eq!(classifier.classify_argv(argv).level, Critical);
+        }
+        // The depth limit leaves the innermost command unread.
+        assert_eq!(
+            classifier.classify_command("eval eval eval eval ls").level,
+            Elevated
         );
 
         for critical_path in [

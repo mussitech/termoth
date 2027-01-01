@@ -32,9 +32,10 @@ const MAX_SINGLE_EXPANSION_BYTES: usize = 256 * 1024;
 /// Per-token structural memory accounting floor for expanded `SegmentToken` sequences.
 const SEGMENT_TOKEN_COST_BYTES: usize = 32;
 
-/// Join limit for inline scripts: just past the single-expansion cap, so that `reserve` sees a
-/// script that had to be cut.
-const JOINED_SCRIPT_BYTES: usize = MAX_SINGLE_EXPANSION_BYTES + 4;
+/// Maximum physical lines read together as one backslash-continued command.
+const MAX_CONTINUED_LINES: usize = 64;
+
+const REASON_NOT_FULLY_READ: &str = "Command was not fully read";
 
 /// Maximum number of tokens retained in a single expanded token sequence.
 const MAX_EXPANDED_TOKENS: usize = 4_096;
@@ -64,6 +65,8 @@ pub enum RiskCategory {
     ProductionDeploy,
     RawDiskWrite,
     ShellPipeExecution,
+    /// A limit stopped the reading before the end.
+    IncompleteReading,
 }
 
 /// A single matched risk rule and human-readable explanation.
@@ -233,9 +236,7 @@ impl RiskClassifier {
         })
     }
 
-    /// Runs `evaluate`, then reads every multi-line text it evaluated a second time without shell
-    /// syntax. Findings only accumulate, so the second reading can only raise the level. A reading
-    /// cut short by a limit is at least `Elevated`.
+    /// Runs `evaluate`. A reading cut short by a limit is at least `Elevated`.
     fn assess(
         &self,
         evaluate: impl FnOnce(&mut ExpansionBudget, &mut Vec<RiskFinding>, &mut RiskLevel),
@@ -245,103 +246,19 @@ impl RiskClassifier {
         let mut budget = ExpansionBudget::new();
         evaluate(&mut budget, &mut findings, &mut highest);
 
-        let mut blind = ExpansionBudget::new();
-        for text in &budget.multiline {
-            self.evaluate_blind(text, &mut blind, &mut findings, &mut highest);
-            // Also with lines joined, for a command continued over several lines.
-            let joined = join_line_continuations(text);
-            if joined != *text {
-                self.evaluate_blind(&joined, &mut blind, &mut findings, &mut highest);
-            }
-        }
-        if budget.stopped || blind.stopped {
-            highest = highest.max(RiskLevel::Elevated);
+        if budget.stopped && highest < RiskLevel::Elevated {
+            push_finding(
+                &mut findings,
+                &mut highest,
+                RiskLevel::Elevated,
+                RiskCategory::IncompleteReading,
+                REASON_NOT_FULLY_READ,
+            );
         }
 
         RiskAssessment {
             level: highest,
             findings,
-        }
-    }
-
-    /// Starts a command at every line break, operator, bracket and backtick, ignoring comments,
-    /// escapes, nesting and quotes that span pieces. Only findings that need a command word with
-    /// its own flags or target are kept, because the SQL, deploy and path rules fire on ordinary
-    /// prose. Deploys count only for infrastructure tools, and sensitive paths only for commands
-    /// that write what they are given.
-    fn evaluate_blind(
-        &self,
-        text: &str,
-        budget: &mut ExpansionBudget,
-        findings: &mut Vec<RiskFinding>,
-        highest: &mut RiskLevel,
-    ) {
-        let pieces = text.split(['\r', '\n', ';', '&', '|', '(', ')', '{', '}', '`']);
-        for piece in pieces.map(str::trim).filter(|piece| !piece.is_empty()) {
-            // An unmatched quote belongs to a span that was split apart. Read the piece without
-            // quotes, and also the text after that quote, which may be a nested script.
-            let unmatched: Vec<char> = ['\'', '"']
-                .into_iter()
-                .filter(|&quote| piece.matches(quote).count() % 2 == 1)
-                .collect();
-            let opened = unmatched
-                .iter()
-                .filter_map(|&quote| piece.split_once(quote))
-                .map(|(_, rest)| rest);
-            for reading in std::iter::once(piece).chain(opened) {
-                let reading = if unmatched.is_empty() {
-                    Cow::Borrowed(reading)
-                } else {
-                    Cow::Owned(reading.replace(['\'', '"'], ""))
-                };
-                self.evaluate_piece(&reading, budget, findings, highest);
-            }
-        }
-    }
-
-    /// Rates one piece of the blind reading and keeps the findings that are reliable on it.
-    fn evaluate_piece(
-        &self,
-        piece: &str,
-        budget: &mut ExpansionBudget,
-        findings: &mut Vec<RiskFinding>,
-        highest: &mut RiskLevel,
-    ) {
-        let verb = piece.split_whitespace().next().unwrap_or_default();
-        let mut found = Vec::new();
-        let mut level = RiskLevel::Normal;
-        self.evaluate_segment(piece, 0, budget, &mut found, &mut level);
-        for finding in found {
-            let reliable = match finding.category {
-                RiskCategory::RecursiveDelete
-                | RiskCategory::ForceGitPush
-                | RiskCategory::InsecurePermissions
-                | RiskCategory::RawDiskWrite => true,
-                RiskCategory::SensitivePathAccess => {
-                    matches!(verb, "echo" | "printf" | "cat" | "tee")
-                }
-                RiskCategory::ProductionDeploy => matches!(
-                    verb,
-                    "terraform"
-                        | "tofu"
-                        | "kubectl"
-                        | "helm"
-                        | "fly"
-                        | "flyctl"
-                        | "vercel"
-                        | "wrangler"
-                ),
-                RiskCategory::DestructiveSql | RiskCategory::ShellPipeExecution => false,
-            };
-            if reliable {
-                push_finding(
-                    findings,
-                    highest,
-                    finding.level,
-                    finding.category,
-                    &finding.reason,
-                );
-            }
         }
     }
 
@@ -436,12 +353,78 @@ impl RiskClassifier {
             command
         };
 
-        if command_slice.contains(['\r', '\n']) {
-            budget.multiline.push(command_slice.to_owned());
-        }
-        let preprocessed = preprocess_command(command_slice);
-        if preprocessed.trim().is_empty() {
+        self.read_command(command_slice, false, depth, budget, findings, highest);
+        self.evaluate_extra_readings(command_slice, depth, budget, findings, highest);
+    }
+
+    /// Reads again what the reading of the whole text can miss. There, a comment, apostrophe,
+    /// heredoc or `$'...'` earlier on can hide what follows, so every physical line is also read on
+    /// its own, from a clean quote state, with the lines a trailing backslash joins to it. Findings
+    /// only accumulate, so these readings can only raise the level.
+    ///
+    /// Accepted: a line of quoted text that is itself a dangerous command is reported. Other gaps
+    /// within one line, obfuscation and PowerShell backtick continuation are not covered.
+    fn evaluate_extra_readings(
+        &self,
+        text: &str,
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        let multiline = text.contains('\n');
+        if !multiline && !text.contains("$'") {
             return;
+        }
+        for unit in continued_lines(text, &mut budget.stopped) {
+            for ansi in [false, true] {
+                let wanted = if ansi { unit.contains("$'") } else { multiline };
+                if !wanted {
+                    continue;
+                }
+                // Each line has a budget of its own, which its nested scripts share.
+                if budget.extra {
+                    self.read_line(unit, ansi, depth, budget, findings, highest);
+                } else {
+                    let mut own = ExpansionBudget::new();
+                    own.extra = true;
+                    self.read_line(unit, ansi, depth, &mut own, findings, highest);
+                    budget.stopped |= own.stopped;
+                }
+            }
+        }
+    }
+
+    /// Reads one line and, when it ends inside a quote, also what follows the first command
+    /// separator after that quote, which may have closed on this line.
+    fn read_line(
+        &self,
+        line: &str,
+        ansi: bool,
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) {
+        if let Some(rest) = self.read_command(line, ansi, depth, budget, findings, highest) {
+            self.read_command(&rest, ansi, depth, budget, findings, highest);
+        }
+    }
+
+    /// Rates `command` as shell text. Returns what follows the first command separator after a
+    /// quote that never closes.
+    fn read_command(
+        &self,
+        command: &str,
+        ansi: bool,
+        depth: u8,
+        budget: &mut ExpansionBudget,
+        findings: &mut Vec<RiskFinding>,
+        highest: &mut RiskLevel,
+    ) -> Option<String> {
+        let preprocessed = preprocess_command(command);
+        if preprocessed.trim().is_empty() {
+            return None;
         }
 
         // Cross-segment pipe / process-substitution checks run on the full preprocessed command.
@@ -451,9 +434,14 @@ impl RiskClassifier {
             }
         }
 
-        for segment in split_command_segments(&preprocessed) {
+        let (segments, open_quote) =
+            split_command_segments(&preprocessed, ansi, &mut budget.stopped);
+        for segment in segments {
             self.evaluate_segment(segment, depth, budget, findings, highest);
         }
+        let quoted = preprocessed.get(open_quote? + 1..)?;
+        let (_, rest) = quoted.split_once([';', '&', '|'])?;
+        Some(rest.to_owned())
     }
 
     fn evaluate_segment(
@@ -749,7 +737,7 @@ impl RiskClassifier {
                     && args
                         .iter()
                         .any(|arg| arg.text.len() > MAX_ENCODED_COMMAND_BYTES);
-                for inner in extract_shell_inline_scripts(&verb, args) {
+                for inner in extract_shell_inline_scripts(&verb, args, &mut budget.stopped) {
                     if depth < MAX_SUBCOMMAND_DEPTH && budget.can_expand() {
                         self.evaluate_command_recursive(
                             &inner,
@@ -824,8 +812,8 @@ struct ExpansionBudget {
     remaining_bytes: usize,
     /// A limit cut this reading short.
     stopped: bool,
-    /// Evaluated texts that hold a line break.
-    multiline: Vec<String>,
+    /// Used by an extra reading of one line.
+    extra: bool,
 }
 
 impl ExpansionBudget {
@@ -834,7 +822,7 @@ impl ExpansionBudget {
             remaining_expansions: MAX_TOTAL_EXPANSIONS,
             remaining_bytes: MAX_TOTAL_EXPANSION_BYTES,
             stopped: false,
-            multiline: Vec::new(),
+            extra: false,
         }
     }
 
@@ -913,8 +901,6 @@ impl ExtraEvalQueue {
         if !self.can_queue() || cmd.trim().is_empty() {
             return false;
         }
-        // A command this close to the limit was cut while being joined.
-        self.stopped |= cmd.len().saturating_add(4) > self.max_next_bytes();
         let cost = cmd.len().max(1);
         self.queued_bytes = self.queued_bytes.saturating_add(cost);
         self.evals.push(ExtraEvaluation::Command(cmd));
@@ -968,6 +954,30 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     input.get(..end).unwrap_or_default()
+}
+
+/// Each physical line of `text`, together with the lines it continues onto through a trailing
+/// backslash.
+fn continued_lines<'a>(text: &'a str, cut: &mut bool) -> Vec<&'a str> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut units = Vec::with_capacity(lines.len());
+    let mut start = 0usize;
+    for (first, line) in lines.iter().enumerate() {
+        let mut end = start;
+        for (count, next) in lines.iter().skip(first).enumerate() {
+            if count == MAX_CONTINUED_LINES {
+                *cut = true;
+                break;
+            }
+            end += next.len();
+            if !(next.ends_with("\\\n") || next.ends_with("\\\r\n")) {
+                break;
+            }
+        }
+        units.extend(text.get(start..end));
+        start += line.len();
+    }
+    units
 }
 
 /// Joins `\<newline>` shell line continuations and strips simple single/double quote wrappers
@@ -1131,8 +1141,14 @@ enum SplitFrame {
         seg_start: usize,
         subst_paren_depth: usize,
     },
-    SingleQuote,
-    DoubleQuote,
+    SingleQuote {
+        at: usize,
+        /// `$'...'`, where a backslash escapes.
+        escapes: bool,
+    },
+    DoubleQuote {
+        at: usize,
+    },
     DoubleBacktick {
         seg_start: usize,
     },
@@ -1141,8 +1157,13 @@ enum SplitFrame {
 /// Splits a preprocessed command into simple command segments on top-level shell separators
 /// (`;`, `\n`, `&&`, `||`, `|`, background `&`, `$(`, `)`, and backticks), respecting quotes and
 /// extracting nested `$(...)` / `` `...` `` command substitutions inside double quotes in a single
-/// linear pass.
-fn split_command_segments(cmd: &str) -> Vec<&str> {
+/// linear pass. Also returns where the outermost quote left open starts, and sets `cut` when the
+/// nesting limit hides some syntax. `ansi` honors the escapes of `$'...'`.
+fn split_command_segments<'a>(
+    cmd: &'a str,
+    ansi: bool,
+    cut: &mut bool,
+) -> (Vec<&'a str>, Option<usize>) {
     let bytes = cmd.as_bytes();
     let mut segments = Vec::new();
     let mut stack = vec![SplitFrame::Command {
@@ -1157,13 +1178,17 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
         };
 
         match top {
-            SplitFrame::SingleQuote => {
+            SplitFrame::SingleQuote { escapes, .. } => {
+                if escapes && b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
+                    i += 2;
+                    continue;
+                }
                 if b == b'\'' {
                     stack.pop();
                 }
                 i += 1;
             }
-            SplitFrame::DoubleQuote => {
+            SplitFrame::DoubleQuote { .. } => {
                 if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii) {
                     i += 2;
                     continue;
@@ -1172,6 +1197,11 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
                     stack.pop();
                     i += 1;
                     continue;
+                }
+                if stack.len() >= MAX_LEX_NESTING
+                    && (b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'(')))
+                {
+                    *cut = true;
                 }
                 if b == b'$' && bytes.get(i + 1) == Some(&b'(') && stack.len() < MAX_LEX_NESTING {
                     i += 2;
@@ -1212,11 +1242,16 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
                         i += 1;
                     }
                     b'\'' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::SingleQuote);
+                        let escapes = ansi && cmd.get(..i).is_some_and(|head| head.ends_with('$'));
+                        stack.push(SplitFrame::SingleQuote { at: i, escapes });
                         i += 1;
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::DoubleQuote);
+                        stack.push(SplitFrame::DoubleQuote { at: i });
+                        i += 1;
+                    }
+                    b'\'' | b'"' => {
+                        *cut = true;
                         i += 1;
                     }
                     b';' | b'\n' | b'\r' | b')' => {
@@ -1295,11 +1330,16 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
                 }
                 match b {
                     b'\'' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::SingleQuote);
+                        let escapes = ansi && cmd.get(..i).is_some_and(|head| head.ends_with('$'));
+                        stack.push(SplitFrame::SingleQuote { at: i, escapes });
                         i += 1;
                     }
                     b'"' if stack.len() < MAX_LEX_NESTING => {
-                        stack.push(SplitFrame::DoubleQuote);
+                        stack.push(SplitFrame::DoubleQuote { at: i });
+                        i += 1;
+                    }
+                    b'\'' | b'"' => {
+                        *cut = true;
                         i += 1;
                     }
                     b'(' if subst_paren_depth > 0 => {
@@ -1393,15 +1433,18 @@ fn split_command_segments(cmd: &str) -> Vec<&str> {
         }
     }
 
+    let mut open_quote = None;
     while let Some(frame) = stack.pop() {
         match frame {
             SplitFrame::Command { seg_start, .. } | SplitFrame::DoubleBacktick { seg_start } => {
                 push_segment(&mut segments, cmd, seg_start, cmd.len());
             }
-            SplitFrame::SingleQuote | SplitFrame::DoubleQuote => {}
+            SplitFrame::SingleQuote { at, .. } | SplitFrame::DoubleQuote { at } => {
+                open_quote = Some(at);
+            }
         }
     }
-    segments
+    (segments, open_quote)
 }
 
 fn match_redirect_operator(bytes: &[u8], i: usize) -> Option<usize> {
@@ -1878,7 +1921,7 @@ fn skip_sudo_flags(
         && !rest.is_empty()
     {
         let max_bytes = extra_queue.max_next_bytes();
-        let joined = join_tokens_bounded(rest, max_bytes);
+        let joined = join_tokens_bounded(rest, max_bytes, &mut extra_queue.stopped);
         if extra_queue.push_command(joined) {
             extra_queue.sudo_shell_queued = true;
         }
@@ -2247,7 +2290,7 @@ fn resolve_command_verb(
                         && !rest.is_empty()
                     {
                         let max_bytes = extra_queue.max_next_bytes();
-                        let joined = join_tokens_bounded(rest, max_bytes);
+                        let joined = join_tokens_bounded(rest, max_bytes, &mut extra_queue.stopped);
                         extra_queue.push_command(joined);
                     }
                 }
@@ -2577,12 +2620,13 @@ fn maybe_unwrap_shell_quotes(value: &str, was_quoted: bool) -> &str {
     value.get(1..bytes.len() - 1).unwrap_or(value)
 }
 
-fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize) -> String {
+fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize, cut: &mut bool) -> String {
     let mut out = String::new();
     for (idx, tok) in tokens.iter().enumerate() {
         let text = tok.text.as_ref();
         let sep = usize::from(idx > 0);
         if out.len().saturating_add(sep) >= max_bytes {
+            *cut = true;
             break;
         }
         if sep > 0 {
@@ -2593,21 +2637,26 @@ fn join_tokens_bounded(tokens: &[SegmentToken<'_>], max_bytes: usize) -> String 
             out.push_str(text);
         } else {
             out.push_str(truncate_utf8_prefix(text, avail));
+            *cut = true;
             break;
         }
     }
     out
 }
 
-fn extract_shell_inline_scripts(shell: &str, args: &[SegmentToken<'_>]) -> Vec<String> {
+fn extract_shell_inline_scripts(
+    shell: &str,
+    args: &[SegmentToken<'_>],
+    cut: &mut bool,
+) -> Vec<String> {
     let mut scripts = Vec::new();
     match shell {
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
             extract_posix_shell_inline_scripts(args, &mut scripts);
         }
         "fish" => extract_fish_inline_scripts(args, &mut scripts),
-        "pwsh" | "powershell" => extract_powershell_inline_scripts(args, &mut scripts),
-        "cmd" => extract_cmd_inline_scripts(args, &mut scripts),
+        "pwsh" | "powershell" => extract_powershell_inline_scripts(args, &mut scripts, cut),
+        "cmd" => extract_cmd_inline_scripts(args, &mut scripts, cut),
         _ => {}
     }
     scripts
@@ -2806,7 +2855,11 @@ fn is_powershell_value_flag(lower: &str) -> bool {
         || (lower.len() >= 2 && "settingsfile".starts_with(lower))
 }
 
-fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+fn extract_powershell_inline_scripts(
+    args: &[SegmentToken<'_>],
+    scripts: &mut Vec<String>,
+    cut: &mut bool,
+) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let text = arg.text.as_ref();
@@ -2836,7 +2889,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
                 {
                     scripts.push(format!(
                         "{val} {}",
-                        join_tokens_bounded(rest, JOINED_SCRIPT_BYTES)
+                        join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut)
                     ));
                 }
             } else if let Some(rest) = args.get(i + 1..) {
@@ -2846,7 +2899,7 @@ fn extract_powershell_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Ve
                     scripts.push(first.text.as_ref().to_owned());
                 }
                 if rest.len() > 1 {
-                    scripts.push(join_tokens_bounded(rest, JOINED_SCRIPT_BYTES));
+                    scripts.push(join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut));
                 }
             }
             break;
@@ -2892,7 +2945,11 @@ fn push_cmd_script_candidate(raw: &str, scripts: &mut Vec<String>) {
     }
 }
 
-fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<String>) {
+fn extract_cmd_inline_scripts(
+    args: &[SegmentToken<'_>],
+    scripts: &mut Vec<String>,
+    cut: &mut bool,
+) {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let text = arg.text.as_ref();
@@ -2915,7 +2972,7 @@ fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Strin
                         if let Some(rest) = args.get(i + 1..)
                             && !rest.is_empty()
                         {
-                            let joined = join_tokens_bounded(rest, JOINED_SCRIPT_BYTES);
+                            let joined = join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut);
                             push_cmd_script_candidate(&format!("{inline_head} {joined}"), scripts);
                         }
                     } else if let Some(rest) = args.get(i + 1..) {
@@ -2924,7 +2981,7 @@ fn extract_cmd_inline_scripts(args: &[SegmentToken<'_>], scripts: &mut Vec<Strin
                         }
                         if rest.len() > 1 {
                             push_cmd_script_candidate(
-                                &join_tokens_bounded(rest, JOINED_SCRIPT_BYTES),
+                                &join_tokens_bounded(rest, MAX_SINGLE_EXPANSION_BYTES, cut),
                                 scripts,
                             );
                         }
