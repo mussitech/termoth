@@ -144,7 +144,8 @@ impl WorkspaceView {
             SettingId::TextSize => self.text_size_state(),
             SettingId::ReducedMotion => self.motion_state(),
             SettingId::History => {
-                let mib = self.daemon_settings.history();
+                let model = self.app.model.read(cx);
+                let mib = model.daemon_settings().history();
                 RowState {
                     info: Some(
                         format!(
@@ -160,7 +161,7 @@ impl WorkspaceView {
                             |size| format!("{size} MB").into(),
                             |size| SettingsCommand::Daemon(DaemonSettingsCommand::History(size)),
                         ),
-                        not_saved(self.daemon_unsaved.history(), mib, "MB"),
+                        not_saved(model.daemon_unsaved().history(), mib, "MB"),
                     )
                 }
             }
@@ -173,7 +174,7 @@ impl WorkspaceView {
                     SettingsCommand::AskBeforeClosing,
                 )
             },
-            SettingId::ApprovalLevel => self.approval_level_state(),
+            SettingId::ApprovalLevel => self.approval_level_state(cx),
             SettingId::PasteWarning => RowState {
                 problem: self.unsaved(Choice::PasteWarning),
                 ..on_off(self.paste_warning(), SettingsCommand::PasteWarning)
@@ -186,29 +187,30 @@ impl WorkspaceView {
                 problem: self.unsaved(Choice::ClipboardWrite),
                 ..on_off(self.clipboard_write(), SettingsCommand::ClipboardWrite)
             },
-            SettingId::ApprovalWait => RowState {
-                info: Some(
-                    "For hooks with no --timeout-ms. An agent's own time limit can end it \
-                     sooner; Antigravity waits 25 s at most."
-                        .into(),
-                ),
-                ..self.daemon_state_of(
-                    one_of(
-                        &APPROVAL_WAITS,
-                        self.daemon_settings.approval_wait(),
-                        wait_label,
-                        |secs| SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs)),
+            SettingId::ApprovalWait => {
+                let model = self.app.model.read(cx);
+                let now = model.daemon_settings().approval_wait();
+                RowState {
+                    info: Some(
+                        "For hooks with no --timeout-ms. An agent's own time limit can end it \
+                         sooner; Antigravity waits 25 s at most."
+                            .into(),
                     ),
-                    self.daemon_unsaved.approval_wait().map(|chosen| {
-                        let now = wait_label(self.daemon_settings.approval_wait());
-                        format!(
-                            "Could not save {}. Still {now}; trying again.",
-                            wait_label(chosen)
-                        )
-                        .into()
-                    }),
-                )
-            },
+                    ..self.daemon_state_of(
+                        one_of(&APPROVAL_WAITS, now, wait_label, |secs| {
+                            SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs))
+                        }),
+                        model.daemon_unsaved().approval_wait().map(|chosen| {
+                            format!(
+                                "Could not save {}. Still {}; trying again.",
+                                wait_label(chosen),
+                                wait_label(now)
+                            )
+                            .into()
+                        }),
+                    )
+                }
+            }
             SettingId::ForgetAge => RowState {
                 problem: self.unsaved(Choice::ForgetAge),
                 ..one_of(
@@ -422,8 +424,9 @@ impl WorkspaceView {
 
     /// The chosen level, and whether the daemon is on it. Either way one line says so, so that
     /// nothing moves.
-    fn approval_level_state(&self) -> RowState {
-        let chosen = self.settings.approval_level;
+    fn approval_level_state(&self, cx: &App) -> RowState {
+        let model = self.app.model.read(cx);
+        let chosen = model.approval_level();
         let in_force = self.daemon.approval_level_in_force();
         let connected = matches!(self.daemon_state, DaemonConnectionState::Connected);
         let differs: Option<SharedString> = match in_force {
@@ -442,7 +445,7 @@ impl WorkspaceView {
             None => Some("The daemon has not said which level it is at yet.".into()),
         };
         let problem = if self.daemon.saves_settings() {
-            self.daemon_unsaved.approval_level().map(|unsaved| {
+            model.daemon_unsaved().approval_level().map(|unsaved| {
                 format!(
                     "Could not save {}. Still {}; trying again.",
                     unsaved.label(),

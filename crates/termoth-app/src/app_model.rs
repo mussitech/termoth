@@ -14,6 +14,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 use termoth_redact::Redactor;
 use termoth_ui::layout::{ProjectId, TabId};
 
+use self::daemon_settings::DaemonSettingsState;
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
@@ -22,6 +23,7 @@ use crate::reduced_motion::MotionChoice;
 use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path};
 use crate::terminal_font::TerminalFontChoice;
 
+mod daemon_settings;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +121,7 @@ pub struct AppModel {
     choices: Choices,
     redactor: Option<Rc<Redactor>>,
     ids: Rc<Ids>,
+    daemon: DaemonSettingsState,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -153,6 +156,7 @@ impl AppModel {
 
     /// `path` is the layout file; `None` keeps nothing.
     fn new(path: Option<PathBuf>) -> Self {
+        let daemon = DaemonSettingsState::new(path.as_deref());
         let (opened, saver) =
             path.map_or_else(|| (PersistedUiState::default(), None), UiStateSaver::open);
         let choices = saver.as_ref().map_or_else(
@@ -175,6 +179,7 @@ impl AppModel {
             choices,
             redactor,
             ids: Rc::default(),
+            daemon,
         }
     }
 

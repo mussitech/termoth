@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
     WeakEntity, Window, div, px,
 };
-use termoth_protocol::{ApprovalLevel, HookDetailKind};
+use termoth_protocol::HookDetailKind;
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
@@ -37,8 +37,6 @@ pub(super) struct SettingsScreen {
     pub(super) query: String,
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
-    /// The approval level saved, as last read.
-    pub(super) approval_level: ApprovalLevel,
     pub(super) scroll: ScrollHandle,
     /// The row of sections of a narrow window.
     sections: ScrollHandle,
@@ -246,7 +244,7 @@ impl WorkspaceView {
             SettingsSection::Notifications => self.open_notification_row(cx),
             _ => {}
         }
-        self.read_daemon_settings();
+        self.read_daemon_settings(cx);
         self.sync_control_plane_active();
         if active_before && section == SettingsSection::Agents {
             self.daemon
@@ -337,25 +335,30 @@ impl WorkspaceView {
             changed = true;
         }
         // Reads files, so only while something waits.
-        let waiting = |view: &Self| {
+        let waiting = |view: &Self, cx: &Context<Self>| {
+            let unsaved = view.app.model.read(cx).daemon_unsaved();
             (
-                view.daemon_unsaved.history(),
-                view.daemon_unsaved.approval_wait(),
+                unsaved.history(),
+                unsaved.approval_wait(),
+                unsaved.approval_level(),
             )
         };
-        let before = waiting(self);
-        if before != (None, None) {
-            for command in self.daemon_unsaved.due() {
+        let before = waiting(self, cx);
+        if before != (None, None, None) {
+            let (commands, level) = self
+                .app
+                .model
+                .update(cx, |model, _| model.due_daemon_settings());
+            for command in commands {
                 self.run_daemon_settings_command(command, cx);
             }
-            if before != waiting(self) {
-                self.read_daemon_settings();
+            if let Some(level) = level {
+                self.choose_level(level, cx);
+            }
+            if before != waiting(self, cx) {
+                self.read_daemon_settings(cx);
                 changed = true;
             }
-        }
-        if let Some(level) = self.daemon_unsaved.due_level() {
-            self.choose_level(level, cx);
-            changed |= self.daemon_unsaved.approval_level().is_none();
         }
         let was = self.update_checks_enabled();
         if self.update.switch.retry() {

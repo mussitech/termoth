@@ -149,7 +149,6 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SurfaceMode, agent_question_parties,
     is_ask_resolvable, same_run,
 };
-use crate::daemon_settings::{DaemonSettingsChoice, DaemonUnsaved};
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -702,8 +701,6 @@ pub struct WorkspaceView {
     /// "Copy on select".
     copy_on_select: crate::state_persist::SavedSwitch,
     clipboard_write: crate::state_persist::SavedSwitch,
-    daemon_settings: DaemonSettingsChoice,
-    daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -834,15 +831,10 @@ impl WorkspaceView {
 
         Self::quit_on_window_close(window, cx);
 
-        let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
-        let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
-
-        let home_dir = current_home_dir();
-        let process_cwd = std::env::current_dir().ok();
-        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let model = AppModel::shared(cx);
         cx.subscribe(&model, Self::on_model_event).detach();
-        let (persisted_ui, ui_state_saver, choices, redactor, ids) = {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let (persisted_ui, ui_state_saver, choices, redactor, ids, settings_link) = {
             let app = model.read(cx);
             (
                 app.opened().clone(),
@@ -850,9 +842,16 @@ impl WorkspaceView {
                 app.choices().clone(),
                 app.redactor(),
                 app.ids(),
+                app.settings_link(),
             )
         };
 
+        let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
+        let (daemon, daemon_rx) = DaemonBridge::start_with(rt_handle, settings_link);
+
+        let home_dir = current_home_dir();
+        let process_cwd = std::env::current_dir().ok();
+        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let reduced_motion = Motion::new(choices.reduced_motion, cx);
 
         let (git, git_pump) = match GitBridge::start() {
@@ -971,9 +970,6 @@ impl WorkspaceView {
             }
         });
 
-        let daemon_settings = daemon
-            .saved_daemon_settings(DaemonSettingsChoice::default())
-            .unwrap_or_default();
         let mut view = Self {
             focus_handle,
             app: AppLink::new(model, choices.clone()),
@@ -1059,8 +1055,6 @@ impl WorkspaceView {
             pastes: Pastes::new(choices.paste_warning),
             copy_on_select: crate::state_persist::SavedSwitch::new(choices.copy_on_select),
             clipboard_write: crate::state_persist::SavedSwitch::new(choices.clipboard_write),
-            daemon_settings,
-            daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
             persisted_ui,
             persisted_hydrated: false,
@@ -4111,7 +4105,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            DaemonUiEvent::ApprovalLevelSent => self.read_daemon_settings(),
+            DaemonUiEvent::ApprovalLevelSent => self.read_daemon_settings(cx),
             DaemonUiEvent::Connected {
                 existing_panes,
                 pane_tags,
