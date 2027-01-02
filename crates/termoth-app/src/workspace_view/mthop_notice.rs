@@ -17,9 +17,6 @@ use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
 use crate::mthop_notice::{Asked, Place, Why};
 
-/// Keeps the card under the Agent View's own header buttons.
-const AGENT_VIEW_HEADER_PX: f32 = 48.0;
-
 /// What a corner hides, from the least to the most worth keeping in sight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Hides {
@@ -407,6 +404,17 @@ impl WorkspaceView {
         }
     }
 
+    /// How many questions between agents need the person, for the Agents screen, which has no
+    /// card.
+    pub(super) fn questions_needing_you(&self, cx: &App) -> usize {
+        let shared = self.shared.read(cx);
+        shared
+            .mthop_questions
+            .needing(&shared.control_plane.pending_asks, |ask| {
+                self.asked_state(ask, cx)
+            })
+    }
+
     /// Goes to the pane of the one question, else to its row in Pending Asks.
     fn open_mthop_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shared = self.shared.read(cx);
@@ -450,6 +458,13 @@ impl WorkspaceView {
         cx: &mut App,
     ) -> Option<AnyElement> {
         if !self.has_mthop_card(cx) {
+            return None;
+        }
+        // Never over an approval or a page's buttons: Agents says on Overview which questions
+        // need the person and counts them in its menu.
+        if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
+            && !self.win.control_plane.settings_shown
+        {
             return None;
         }
         let shared = self.shared.read(cx);
@@ -543,6 +558,6 @@ fn mthop_notice_top(bottom: bool, terminal: bool, theme: &TermothTheme, window: 
             + f32::from(theme.geometry.pane_header_height)
             + MTHOP_NOTICE_GAP_PX
     } else {
-        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX + AGENT_VIEW_HEADER_PX
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX
     }
 }

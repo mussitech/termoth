@@ -18,7 +18,7 @@ use crate::chrome::split_view::{EmptyDragGhost, divider_handle};
 use crate::chrome::{UiCallback, UiCallback2};
 
 /// Width of the Agent View roster column until it is resized.
-pub const AGENT_ROSTER_WIDTH_PX: f32 = 268.0;
+pub const AGENT_ROSTER_WIDTH_PX: f32 = 236.0;
 
 /// Width of the Settings menu until it is resized.
 pub const SETTINGS_NAV_WIDTH_PX: f32 = 236.0;

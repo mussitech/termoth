@@ -393,7 +393,7 @@ impl WorkspaceView {
             WindowEffect::ResumeSlow(_) => {
                 // Said where the account was chosen, with that sheet open.
                 if !self.win.quota.say_slow(STILL_RESUMING) {
-                    if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
+                    if self.peers_on_screen() {
                         self.say_about_resume(STILL_RESUMING, cx);
                     } else {
                         self.win.notices.resume_slow = true;

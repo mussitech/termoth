@@ -1,6 +1,6 @@
 pub mod accordion;
 pub mod agent_header;
-pub mod agent_view;
+pub mod agents;
 pub mod ask_decision;
 pub mod ask_dismiss;
 pub mod asks_hub;
@@ -24,6 +24,7 @@ pub mod resume_header;
 pub mod scroll_hint;
 pub mod segmented;
 pub mod settings;
+pub(crate) mod side_menu;
 pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;

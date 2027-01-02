@@ -26,7 +26,7 @@ use crate::app_model::WindowKey;
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::InlineRenameState;
 use crate::chrome::accordion::SectionMotion;
-use crate::chrome::agent_view::{PeerAction, PeerCursorView, PeerListArea};
+use crate::chrome::agents::{AgentsPage, PeerAction, PeerCursorView, PeerListArea};
 use crate::chrome::click_sequence::ClickSequence;
 use crate::chrome::context_menu::ContextMenuState;
 use crate::chrome::daemon_restart::DaemonRestartDialog;
@@ -58,6 +58,9 @@ pub(super) struct WindowState {
     pub(super) agent_roster_scroll_handle: ScrollHandle,
     pub(super) agent_stream_scroll_handle: ScrollHandle,
     pub(super) agent_view_expanded_ask_id: Option<String>,
+    /// The page of Agents on screen, and the one it was reached from.
+    pub(super) agents_page: AgentsPage,
+    pub(super) agents_page_from: Option<AgentsPage>,
     /// The unredacted command of the open approval card, held only while it is open.
     pub(super) exact_view: ExactViewState,
     pub(super) expanded_timeline_events: BTreeSet<String>,
