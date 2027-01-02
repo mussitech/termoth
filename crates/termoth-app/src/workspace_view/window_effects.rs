@@ -614,6 +614,7 @@ impl WorkspaceView {
         {
             canvas.update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
+        self.win.canvases.remove(&pane_id);
         let close_outcome = self.win.workspace.close_pane(pane_id);
         self.after_pane_forgotten(pane_id, &dropped.before, cx);
         if let Ok(ClosePaneOutcome::Promoted {

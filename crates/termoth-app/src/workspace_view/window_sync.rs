@@ -103,7 +103,7 @@ impl WorkspaceView {
             &mut self.win.asks_hub_deny,
             true,
         );
-        self.apply_daemon_build(window, cx);
+        self.watch_awaited_dialog(|view| view.apply_daemon_build(window, cx));
         self.win.asks_hub_action_guard_until = None;
         self.win.agent_view_expanded_ask_id = None;
         self.blur_agent_composer();

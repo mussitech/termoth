@@ -78,20 +78,23 @@ impl WorkspaceView {
             shared.dismiss.checking = true;
             shared.dismiss.connection
         });
+        // The check is the process's: it ends even when the window that asked has closed.
+        let shared = self.shared.downgrade();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let answer = answer
                 .await
                 .unwrap_or_else(|_| Err("the check stopped".to_owned()));
-            let _ = this.update(cx, |view, cx| {
-                if view.shared.read(cx).dismiss.connection != connection {
-                    return;
-                }
-                view.shared.update(cx, |shared, _| {
+            let current = shared.update(cx, |shared, _| {
+                let current = shared.dismiss.connection == connection;
+                if current {
                     shared.dismiss.checking = false;
                     shared.dismiss.support = Some(answer);
-                });
-                cx.notify();
+                }
+                current
             });
+            if current.unwrap_or(false) {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
         })
         .detach();
     }
@@ -227,9 +230,14 @@ impl WorkspaceView {
             if shown.is_err() {
                 // The other windows read the list again and stop saying it is running.
                 let before = shared.update(cx, |shared, _| {
+                    let report = dismiss_report(&sent, &run, |raw| shared.sanitize(raw));
+                    let before = shared.blocking_ask_order();
+                    shared
+                        .control_plane
+                        .forget_dismissed_questions(&report.closed);
                     let timeline = shared.control_plane.timeline_pane();
                     shared.daemon.refresh_control_plane(timeline);
-                    shared.blocking_ask_order()
+                    before
                 });
                 model.update(cx, |_, cx| cx.emit(ModelEvent::Asks { from, before }));
             }

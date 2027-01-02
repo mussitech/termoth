@@ -1057,6 +1057,9 @@ impl WorkspaceView {
                 shared.resume.relist = true;
                 shared.resume.failed.push(pending);
             });
+            for pane in ids.values() {
+                self.win.canvases.remove(pane);
+            }
             return;
         }
         let tab = pending.tab;
@@ -1253,15 +1256,7 @@ impl WorkspaceView {
     /// Drops what this window keeps of a terminal whose place another one has taken.
     fn forget_replaced(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.cleanup_closed_pane_control_plane(pane_id, cx);
-        let removed = self.shared.update(cx, |shared, _| {
-            shared.last_reported_sizes.remove(&pane_id);
-            shared.panes.remove(&pane_id)
-        });
-        if let Some(removed) = removed {
-            removed
-                .canvas
-                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-        }
+        self.discard_pane(pane_id, window, cx);
     }
 
     /// Names the tabs after the sessions as now known.

@@ -8,7 +8,7 @@ use gpui::{AnyWindowHandle, App, Entity, Task, WeakEntity, Window};
 
 use super::shared_state::SharedState;
 use super::window_effects::WindowEffect;
-use super::{Context, WorkspaceView};
+use super::{Context, DaemonConnectionState, PID_POLL_INTERVAL, WorkspaceView};
 use crate::app_model::{AppModel, WindowKey};
 use crate::runtime::DaemonUiEvent;
 
@@ -93,6 +93,27 @@ pub(crate) fn pump_daemon_events(
                 true
             });
             if !alive {
+                break;
+            }
+        }
+    })
+}
+
+/// Asks, once for the process, which processes run in the terminals and what the agents among
+/// them report. Runs until the state is gone.
+pub(crate) fn poll_pane_processes(shared: WeakEntity<SharedState>, cx: &App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(PID_POLL_INTERVAL).await;
+            let asked = shared.read_with(cx, |shared, _| {
+                if matches!(shared.daemon_state, DaemonConnectionState::Connected) {
+                    shared.daemon.list_pane_pids();
+                    if shared.agent_bar.panes.any() {
+                        shared.daemon.read_agent_reports();
+                    }
+                }
+            });
+            if asked.is_err() {
                 break;
             }
         }

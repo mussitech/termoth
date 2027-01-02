@@ -567,6 +567,12 @@ impl ControlPlaneState {
         }
     }
 
+    /// [`ControlPlaneView::drop_dismissed_questions`] with no window to move a selection in.
+    pub fn forget_dismissed_questions(&mut self, closed: &[(String, u64)]) {
+        self.mark_questions_dismissed(closed);
+        self.remove_dismissed_questions();
+    }
+
     fn remove_dismissed_questions(&mut self) {
         let mut asks = std::mem::take(&mut self.pending_asks);
         asks.retain(|ask| !self.is_dismissed_question(ask));
