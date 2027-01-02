@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::state_persist::PersistedWindow;
 
+/// Smallest size of a window, unless its screen is smaller.
+pub const MIN_WINDOW_WIDTH: u16 = 640;
+pub const MIN_WINDOW_HEIGHT: u16 = 420;
+
 /// How far each displaced window sits from the one placed before it.
 const CASCADE_STEP: i32 = 28;
 
@@ -67,8 +71,9 @@ pub struct Placement {
 /// Places each of `windows`, in their order. The first of `screens` is the primary one; without
 /// any screen nothing is placed.
 ///
-/// A window goes back to its screen, inside the visible area. One whose screen is missing, or
-/// with no saved frame, goes to the primary screen at its size, cascaded.
+/// A saved frame goes back to its screen, inside the visible area and no smaller than the
+/// minimum. One whose screen is missing goes to the primary screen at its size, cascaded. A
+/// window with no saved frame is cascaded at `default_size`, on its screen if that one is there.
 #[must_use]
 pub fn place(
     windows: &[PersistedWindow],
@@ -108,10 +113,12 @@ pub fn place(
         .collect()
 }
 
-/// A size no larger than `visible`, and the room it leaves on each axis.
+/// A size between the minimum and `visible`, which wins, and the room it leaves on each axis.
 fn fitted((width, height): (i32, i32), visible: Frame) -> (Frame, i32, i32) {
-    let width = width.clamp(1, visible.width.max(1));
-    let height = height.clamp(1, visible.height.max(1));
+    let width = width.max(MIN_WINDOW_WIDTH.into()).min(visible.width.max(1));
+    let height = height
+        .max(MIN_WINDOW_HEIGHT.into())
+        .min(visible.height.max(1));
     let frame = Frame {
         x: visible.x,
         y: visible.y,
@@ -157,29 +164,41 @@ pub struct Spot {
 
 /// What to save about where a window is: what the file said, until the person moves or resizes
 /// it, so that it returns to a screen that is missing now.
+///
+/// A move seen together with a change of the screens or of their visible areas is the system's.
+// shortcut: plain values cannot tell who moved a window, so a move the system reports after it
+// reported the new screens counts as the person's, and one the person makes in the same
+// observation as a screen change does not; observe once the platform has settled, if it shows.
 #[derive(Debug, Clone)]
 pub struct RememberedSpot {
     saved: Spot,
-    /// Where it was opened; `None` once it has left that spot.
-    opened: Option<Spot>,
+    /// Where the window was last seen, and on which screens.
+    seen: Spot,
+    screens: Vec<Screen>,
 }
 
 impl RememberedSpot {
-    /// `opened` is what the platform reports for the window just opened.
+    /// `opened` is what the platform reports for the window just opened on `screens`.
     #[must_use]
-    pub fn new(saved: Option<Spot>, opened: Spot) -> Self {
+    pub fn new(saved: Option<Spot>, opened: Spot, screens: &[Screen]) -> Self {
         Self {
             saved: saved.unwrap_or_else(|| opened.clone()),
-            opened: Some(opened),
+            seen: opened,
+            screens: screens.to_vec(),
         }
     }
 
-    /// Takes where the window is now and returns what to save.
-    pub fn observe(&mut self, now: Spot) -> &Spot {
-        if self.opened.as_ref() != Some(&now) {
-            self.opened = None;
-            self.saved = now;
+    /// Takes where the window is now, and the screens there are, and returns what to save.
+    pub fn observe(&mut self, now: Spot, screens: &[Screen]) -> &Spot {
+        // Their order says only which is the primary one.
+        let same_screens = self.screens.len() == screens.len()
+            && screens.iter().all(|screen| self.screens.contains(screen));
+        if !same_screens {
+            self.screens = screens.to_vec();
+        } else if self.seen != now {
+            self.saved = now.clone();
         }
+        self.seen = now;
         &self.saved
     }
 }
@@ -206,6 +225,20 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_screen_is_forgotten_only_once_the_person_moves_the_window() {
+        let screens = [screen("a", [0, 25, 1440, 875])];
+        let spot = |display: &str, x| Spot {
+            frame: [x, 0, 800, 600].into(),
+            display: Some(display.to_owned()),
+        };
+        let mut kept = RememberedSpot::new(Some(spot("gone", 4000)), spot("a", 100), &screens);
+        assert_eq!(kept.observe(spot("a", 100), &screens), &spot("gone", 4000));
+        assert_eq!(kept.observe(spot("a", 120), &screens), &spot("a", 120));
+        // Back where it opened is still where the person put it.
+        assert_eq!(kept.observe(spot("a", 100), &screens), &spot("a", 100));
+    }
+
+    #[test]
     fn a_window_is_never_restored_outside_the_screens() {
         let screens = [
             screen("a", [0, 25, 1440, 875]),
@@ -226,7 +259,7 @@ mod tests {
         assert_eq!(placed(moved), Some((1, [1440, 480, 1000, 600])));
         // Nonsense from a damaged file.
         let huge = window("a", [i32::MAX, i32::MIN, i32::MAX, -1]);
-        assert_eq!(placed(huge), Some((0, [0, 25, 1440, 1])));
+        assert_eq!(placed(huge), Some((0, [0, 25, 1440, 420])));
 
         // Screen gone: the primary one, same size, one behind the other.
         let gone = [
@@ -247,18 +280,5 @@ mod tests {
             placed.first().map(|at| (at.state, at.frame)),
             Some((FrameState::Fullscreen, [1500, 60, 1220, 780].into()))
         );
-    }
-
-    #[test]
-    fn the_saved_screen_is_forgotten_only_once_the_person_moves_the_window() {
-        let spot = |display: &str, x| Spot {
-            frame: [x, 0, 800, 600].into(),
-            display: Some(display.to_owned()),
-        };
-        let mut kept = RememberedSpot::new(Some(spot("gone", 4000)), spot("a", 100));
-        assert_eq!(kept.observe(spot("a", 100)), &spot("gone", 4000));
-        assert_eq!(kept.observe(spot("a", 120)), &spot("a", 120));
-        // Back where it opened is still where the person put it.
-        assert_eq!(kept.observe(spot("a", 100)), &spot("a", 100));
     }
 }

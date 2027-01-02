@@ -152,7 +152,7 @@ use crate::runtime::{
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
+    default_ui_state_path, layout_for_connection,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
@@ -451,6 +451,12 @@ struct DaemonNotice {
 struct FooterNotices {
     /// What a resume answered.
     resume: Option<String>,
+    /// Why the layout is not being saved.
+    layout: Option<&'static str>,
+    /// The reason closed with the `×`, not said again while it lasts.
+    layout_closed: Option<&'static str>,
+    /// Where an earlier layout went when saving went on.
+    kept: Option<String>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
     /// Why a restart to update did not happen.
@@ -464,6 +470,21 @@ struct FooterNotices {
 }
 
 impl FooterNotices {
+    /// The `×`.
+    fn dismiss(&mut self) {
+        *self = Self {
+            layout_closed: self.layout.or(self.layout_closed),
+            ..Self::default()
+        };
+    }
+
+    /// Takes why the layout is not being saved; `true` when what is said changed.
+    fn layout_held(&mut self, held: Option<&'static str>) -> bool {
+        self.layout_closed = self.layout_closed.filter(|closed| held == Some(*closed));
+        let said = held.filter(|_| self.layout_closed.is_none());
+        std::mem::replace(&mut self.layout, said) != said
+    }
+
     /// A failed restart and a later error are both said.
     fn daemon_failed(&mut self, notice: DaemonNotice) {
         if notice.important {
@@ -485,6 +506,8 @@ impl FooterNotices {
 
     fn text(&self) -> Option<String> {
         let said = [
+            self.layout,
+            self.kept.as_deref(),
             self.resume.as_deref(),
             self.resume_slow.then_some(STILL_RESUMING),
             self.update.as_deref(),
@@ -794,17 +817,7 @@ impl WorkspaceView {
         };
 
         let (persisted_ui, ui_state_saver) = match default_ui_state_path() {
-            Ok(path) => {
-                let loaded = load_ui_state_or_default(&path);
-                let saver = match UiStateSaver::spawn(path) {
-                    Ok(saver) => Some(saver),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to spawn background UI state saver");
-                        None
-                    }
-                };
-                (loaded, saver)
-            }
+            Ok(path) => UiStateSaver::open(path),
             Err(err) => {
                 tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
                 (PersistedUiState::default(), None)
@@ -920,7 +933,7 @@ impl WorkspaceView {
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
-                            .is_some_and(UiStateSaver::has_unsaved);
+                            .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
                         if view.resume.poll_is_due() {
                             view.daemon.list_mthop_peers();
@@ -9108,7 +9121,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.notices = FooterNotices::default();
+                        this.notices.dismiss();
                         cx.notify();
                     });
                 })

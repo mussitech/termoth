@@ -29,6 +29,7 @@ use crate::session_memory::{RememberedSession, lenient_sessions};
 use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
 use crate::terminal_font::TerminalFontChoice;
 
+mod set_aside;
 mod window_layout;
 pub use window_layout::{MAX_PERSISTED_WINDOWS, PersistedWindow};
 
@@ -835,7 +836,7 @@ pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
         Err(err) => {
             tracing::warn!(
                 kind = err.kind(),
-                "ignoring unreadable or invalid workspace-ui.json; starting with defaults"
+                "could not use workspace-ui.json; starting with defaults"
             );
             PersistedUiState::default()
         }
@@ -851,15 +852,24 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
 /// [`save_ui_state`], returning the bytes now in the file.
 fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
     let redactor = shared_redactor()?;
-    let normalized = state.clone().normalized_with_redactor(redactor);
-    let payload = serde_json::to_vec_pretty(&normalized)?;
+    let payload = encode_ui_state(state.clone().normalized_with_redactor(redactor))?;
+
+    write_private_file(path, &payload)?;
+    Ok(payload)
+}
+
+/// The bytes of the file. The window layout is given up before a save is refused.
+fn encode_ui_state(mut state: PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
+    let mut payload = serde_json::to_vec_pretty(&state)?;
+    if payload.len() > MAX_UI_STATE_BYTES && !state.windows.is_empty() {
+        state.drop_windows();
+        payload = serde_json::to_vec_pretty(&state)?;
+    }
     if payload.len() > MAX_UI_STATE_BYTES {
         return Err(StatePersistError::FileTooLarge {
             max: MAX_UI_STATE_BYTES,
         });
     }
-
-    write_private_file(path, &payload)?;
     Ok(payload)
 }
 
@@ -947,7 +957,7 @@ pub enum UpdateChoice {
 }
 
 /// The file of the "Check for updates" switch, apart from the layout: every window writes that
-/// one whole, and a rejected one is replaced with defaults.
+/// one whole, and one it cannot use is set aside or stops being saved.
 #[must_use]
 pub fn update_choice_path(ui_state_path: &Path) -> PathBuf {
     ui_state_path.with_file_name("update-checks")
@@ -1045,6 +1055,10 @@ struct SaverState {
     /// Newest revision the worker wrote or failed to write.
     tried: u64,
     stopped: bool,
+    /// Why the file is being left alone instead of saved over.
+    hold: Option<set_aside::Hold>,
+    /// An earlier layout kept under this name when a hold ended, until the person is told.
+    kept: Option<PathBuf>,
     /// The worker thread has not finished yet.
     running: bool,
 }
@@ -1129,6 +1143,8 @@ pub struct UiStateSaver {
     path: PathBuf,
     /// The preferences still to be saved.
     failed: Mutex<Vec<FailedChoice>>,
+    /// The layout found at startup, until [`Self::open`] takes it.
+    loaded: PersistedUiState,
 }
 
 /// A preference that could not be saved.
@@ -1168,16 +1184,49 @@ impl UiStateSaver {
         Ok(saver)
     }
 
+    /// [`Self::spawn`] with the layout to start from, read once. Without a saver nothing is
+    /// written, and the layout is still shown.
+    #[must_use]
+    pub fn open(path: PathBuf) -> (PersistedUiState, Option<Self>) {
+        match Self::spawn(path.clone()) {
+            Ok(mut saver) => (std::mem::take(&mut saver.loaded), Some(saver)),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn background UI state saver");
+                (load_ui_state_or_default(&path), None)
+            }
+        }
+    }
+
     fn without_worker(path: PathBuf) -> Self {
+        let found = set_aside::open(&path);
         let shared = SaverShared {
-            file: Mutex::new(read_state_file_if_present(&path).unwrap_or_default()),
+            state: Mutex::new(SaverState {
+                hold: found.hold,
+                ..SaverState::default()
+            }),
+            file: Mutex::new(found.known),
             ..SaverShared::default()
         };
         Self {
             shared: Arc::new(shared),
             path,
             failed: Mutex::default(),
+            loaded: found.state,
         }
+    }
+
+    /// What to tell the person while the layout is not being saved.
+    #[must_use]
+    pub fn hold_notice(&self) -> Option<&'static str> {
+        lock(&self.shared.state).hold.map(set_aside::Hold::notice)
+    }
+
+    /// What to tell the person, once, when saving went on after an earlier layout was kept.
+    #[must_use]
+    pub fn take_kept_notice(&self) -> Option<String> {
+        let kept = lock(&self.shared.state).kept.take()?;
+        let name = kept.file_name()?.to_string_lossy();
+        Some(format!("The earlier layout was kept as {name}"))
     }
 
     /// The newest layout: one not yet written (waiting or failed), unless another window has
@@ -1188,14 +1237,14 @@ impl UiStateSaver {
     /// The file exists but could not be read, so what it holds is unknown.
     pub fn latest(&self) -> Result<LatestLayout, StatePersistError> {
         let mut file = lock(&self.shared.file);
-        let current = read_state_file_if_present(&self.path)?;
+        let current = set_aside::read(&self.path)?;
         let mut superseded = false;
         {
             let mut state = lock(&self.shared.state);
-            if let Some(unsaved) = &state.unsaved {
+            if let Some(unsaved) = state.unsaved.clone() {
                 if !is_replaced(current.as_deref(), file.as_deref()) {
                     return Ok(LatestLayout {
-                        state: Some(unsaved.clone()),
+                        state: Some(unsaved),
                         superseded,
                     });
                 }
@@ -1205,6 +1254,8 @@ impl UiStateSaver {
         }
         let state = current.as_deref().map(parse_ui_state).transpose()?;
         *file = current;
+        // The file is taken in, so nothing unread is left to hold for.
+        lock(&self.shared.state).hold = None;
         Ok(LatestLayout { state, superseded })
     }
 
@@ -1314,6 +1365,14 @@ impl UiStateSaver {
         lock(&self.shared.state).unsaved.is_some()
     }
 
+    /// Whether a scheduled layout is still on its way to the disk. A held one is, until it has been
+    /// tried; after that it may never get there.
+    #[must_use]
+    pub fn awaits_write(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state.unsaved.is_some() && (state.hold.is_none() || state.tried < state.revision)
+    }
+
     /// Schedules an atomic background write of `state` without blocking the UI thread.
     pub fn schedule(&self, state: PersistedUiState) {
         let mut guard = lock(&self.shared.state);
@@ -1392,17 +1451,18 @@ fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
 /// [`UiStateSaver::latest`]. With `keep_newer_file`, a replaced file is left as it is.
 fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
     let mut file = lock(&shared.file);
-    let (state, revision) = {
+    let (state, revision, hold) = {
         let mut guard = lock(&shared.state);
         guard.queued = false;
         guard.urgent = false;
         let Some(state) = guard.unsaved.clone() else {
             return;
         };
-        (state, guard.revision)
+        (state, guard.revision, guard.hold)
     };
-    if keep_newer_file {
-        match read_state_file_if_present(path) {
+    // A held file is not a later write: `make_way` keeps it.
+    if keep_newer_file && hold.is_none() {
+        match set_aside::read(path) {
             Ok(current) if !is_replaced(current.as_deref(), file.as_deref()) => {}
             Ok(_) => {
                 drop_superseded(&mut lock(&shared.state));
@@ -1412,6 +1472,20 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
                 tracing::warn!(kind = err.kind(), "failed to persist workspace-ui.json");
                 return;
             }
+        }
+    }
+    match set_aside::make_way(path, file.as_deref(), hold) {
+        Ok(kept) => {
+            let mut guard = lock(&shared.state);
+            guard.hold = None;
+            guard.kept = kept.or(guard.kept.take());
+        }
+        Err(hold) => {
+            let mut guard = lock(&shared.state);
+            guard.hold = Some(hold);
+            guard.tried = revision;
+            shared.wake.notify_all();
+            return;
         }
     }
     match write_state_file(path, &state) {
@@ -1993,6 +2067,52 @@ mod tests {
         assert_eq!(latest.state, Some(other));
         assert!(!saver.has_unsaved());
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn window_data_never_costs_the_save_of_the_workspaces() -> Result<(), StatePersistError> {
+        let tab = PersistedTab {
+            custom_title: Some("t".repeat(MAX_WORKSPACE_NAME_CHARS)),
+            ..PersistedTab::default()
+        };
+        let mut state = PersistedUiState {
+            workspaces: vec![PersistedWorkspace::default(); 8],
+            ..PersistedUiState::default()
+        };
+        let size = |state: &PersistedUiState| serde_json::to_vec_pretty(state).map(|raw| raw.len());
+        // Sixteen tabs are less than what the windows below add.
+        let mut next = state.clone();
+        for at in 0.. {
+            if let Some(workspace) = next.workspaces.get_mut(at % 8) {
+                workspace.tabs.extend(vec![tab.clone(); 16]);
+            }
+            if size(&next)? > MAX_UI_STATE_BYTES {
+                break;
+            }
+            state = next.clone();
+        }
+        let mut windowed = state.clone();
+        for (id, workspace) in (0..).zip(&mut windowed.workspaces) {
+            workspace.window = Some(id);
+            windowed.windows.push(PersistedWindow {
+                id,
+                display: Some("0".repeat(64)),
+                frame: Some([i32::MAX; 4].into()),
+                ..PersistedWindow::default()
+            });
+        }
+        for id in 8..32 {
+            windowed.windows.push(PersistedWindow {
+                id,
+                display: Some("0".repeat(64)),
+                frame: Some([i32::MAX; 4].into()),
+                ..PersistedWindow::default()
+            });
+        }
+        assert!(size(&windowed)? > MAX_UI_STATE_BYTES);
+        let written: PersistedUiState = serde_json::from_slice(&encode_ui_state(windowed)?)?;
+        assert_eq!(written, state);
         Ok(())
     }
 }
