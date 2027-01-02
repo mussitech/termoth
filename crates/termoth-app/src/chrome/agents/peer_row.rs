@@ -71,23 +71,29 @@ const PEER_AGE_WIDTH_PX: f32 = 42.0;
 const PEER_AGE_COLUMN_PX: f32 = 30.0;
 /// The status word's column; the gap before it is counted with it.
 const PEER_WORD_COLUMN_PX: f32 = 58.0;
+/// Room for the count badge beside the name, under which the age gives way.
+const PEER_BADGE_ROOM_PX: f32 = 80.0;
 /// The column that holds `Forget…`, kept on every row so that the others line up.
 const PEER_END_COLUMN_PX: f32 = 80.0;
 const PEER_COLUMN_GAP_PX: f32 = 12.0;
 
+/// The age and the status word go by the width of the list alone, so that each stands at the
+/// same x in every row.
 fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
-    let name = widths.name.min(PEER_NAME_MIN_WIDTH_PX);
-    let age = name + widths.badge + widths.word + PEER_AGE_WIDTH_PX <= room;
-    let compact_badge = !age && name + widths.badge + widths.word > room;
-    let badge = if compact_badge {
-        widths.compact_badge
-    } else {
-        widths.badge
-    };
+    let columns = PEER_NAME_MIN_WIDTH_PX + widths.word;
+    let age = columns + PEER_BADGE_ROOM_PX + PEER_AGE_WIDTH_PX <= room;
+    let status_word = columns <= room;
+    let mut left = room - widths.name.min(PEER_NAME_MIN_WIDTH_PX);
+    if status_word {
+        left -= widths.word;
+    }
+    if age {
+        left -= PEER_AGE_WIDTH_PX;
+    }
     PeerRowFit {
         age,
-        compact_badge,
-        status_word: age || name + badge + widths.word <= room,
+        compact_badge: widths.badge > left,
+        status_word,
     }
 }
 
@@ -286,6 +292,16 @@ pub(super) fn render_peer_row(
             chip(SharedString::from(text), bg, border, fg)
         }));
 
+    let word = fit.status_word.then(|| {
+        meta(SharedString::from(word), PEER_WORD_COLUMN_PX)
+            .font(word_font)
+            .text_size(px(12.0))
+    });
+    // A list with no room for the age has the word beside the name, so that the lines under it
+    // take the word's column too.
+    let (word_beside_name, word) = if fit.age { (None, word) } else { (word, None) };
+    let line = line.children(word_beside_name.map(|word| word.ml_auto()));
+
     let selected = model.peer_cursor == Some(peer.key) && peer.link != PeerLink::Unknown;
     let main = div()
         .flex_1()
@@ -341,11 +357,7 @@ pub(super) fn render_peer_row(
                 .bg(peer_status_dot_color(theme, peer.status)),
         )
         .child(main)
-        .children(fit.status_word.then(|| {
-            meta(SharedString::from(word), PEER_WORD_COLUMN_PX)
-                .font(word_font)
-                .text_size(px(12.0))
-        }))
+        .children(word)
         .children(fit.age.then(|| {
             meta(
                 SharedString::from(age.unwrap_or_default()),
