@@ -183,6 +183,8 @@ impl WorkspaceView {
                 | PaletteCommand::RestartShell
                 | PaletteCommand::ResumeHere
                 | PaletteCommand::ResumeAll
+                | PaletteCommand::SelectAll
+                | PaletteCommand::ClearTerminal
         ) {
             self.leave_settings(window, cx);
         }
@@ -267,6 +269,9 @@ impl WorkspaceView {
             }
             SettingsCommand::Daemon(command) => self.run_daemon_settings_command(command, cx),
             SettingsCommand::ForgetAge(age) => self.choose_forget_age(age),
+            SettingsCommand::PasteWarning(on) => self.set_paste_warning(on, cx),
+            SettingsCommand::CopyOnSelect(on) => self.set_copy_on_select(on, cx),
+            SettingsCommand::ClipboardWrite(on) => self.set_clipboard_write(on, cx),
             SettingsCommand::Updates(on) => {
                 if on != self.update_checks_enabled() {
                     self.toggle_update_checks(cx);

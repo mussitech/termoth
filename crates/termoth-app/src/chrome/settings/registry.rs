@@ -9,6 +9,9 @@ use crate::daemon_settings::{DEFAULT_APPROVAL_WAIT, DEFAULT_HISTORY, DaemonSetti
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
 use crate::reduced_motion::MotionChoice;
 use crate::terminal_font::FontCommand;
+use crate::workspace_view::{
+    CLIPBOARD_WRITE_DEFAULT, COPY_ON_SELECT_DEFAULT, PASTE_WARNING_DEFAULT,
+};
 
 /// A page of Settings, in the order listed. One with nothing in it is not listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,6 +88,9 @@ pub enum SettingId {
     TextSize,
     ReducedMotion,
     History,
+    PasteWarning,
+    CopyOnSelect,
+    ClipboardWrite,
     ApprovalWait,
     ForgetAge,
     Notify,
@@ -250,6 +256,38 @@ pub const SETTINGS: &[Setting] = &[
         default: Some(SettingsCommand::Daemon(DaemonSettingsCommand::History(
             DEFAULT_HISTORY,
         ))),
+    },
+    Setting {
+        id: SettingId::PasteWarning,
+        key: "settings-paste-warning",
+        section: SettingsSection::Terminal,
+        name: "Warn before pasting several lines",
+        sentence: "Asks before a paste with control characters, or with lines the program would \
+                   run.",
+        words: "multiline confirm ask enter safety",
+        kind: SettingKind::Switch,
+        default: Some(SettingsCommand::PasteWarning(PASTE_WARNING_DEFAULT)),
+    },
+    Setting {
+        id: SettingId::CopyOnSelect,
+        key: "settings-copy-on-select",
+        section: SettingsSection::Terminal,
+        name: "Copy on select",
+        sentence: "Copies text as soon as you let go of a selection.",
+        words: "clipboard mouse highlight automatic",
+        kind: SettingKind::Switch,
+        default: Some(SettingsCommand::CopyOnSelect(COPY_ON_SELECT_DEFAULT)),
+    },
+    Setting {
+        id: SettingId::ClipboardWrite,
+        key: "settings-clipboard-write",
+        section: SettingsSection::Terminal,
+        name: "Programs may write the clipboard",
+        sentence: "The program in the focused pane can put text on your clipboard. It can never \
+                   read it.",
+        words: "osc 52 copy paste permission allow security",
+        kind: SettingKind::Switch,
+        default: Some(SettingsCommand::ClipboardWrite(CLIPBOARD_WRITE_DEFAULT)),
     },
     Setting {
         id: SettingId::ApprovalWait,

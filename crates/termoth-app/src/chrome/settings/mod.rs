@@ -42,6 +42,9 @@ pub enum SettingsCommand {
     Daemon(DaemonSettingsCommand),
     ForgetAge(ForgetAge),
     Updates(bool),
+    PasteWarning(bool),
+    CopyOnSelect(bool),
+    ClipboardWrite(bool),
 }
 
 /// One choice of a control: `Off` and `On` of a switch, a segment, the `−`, value and `+` of a

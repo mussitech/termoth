@@ -162,6 +162,18 @@ impl WorkspaceView {
                     )
                 }
             }
+            SettingId::PasteWarning => RowState {
+                problem: self.unsaved(Choice::PasteWarning),
+                ..on_off(self.paste_warning(), SettingsCommand::PasteWarning)
+            },
+            SettingId::CopyOnSelect => RowState {
+                problem: self.unsaved(Choice::CopyOnSelect),
+                ..on_off(self.copy_on_select(), SettingsCommand::CopyOnSelect)
+            },
+            SettingId::ClipboardWrite => RowState {
+                problem: self.unsaved(Choice::ClipboardWrite),
+                ..on_off(self.clipboard_write(), SettingsCommand::ClipboardWrite)
+            },
             SettingId::ApprovalWait => RowState {
                 info: Some(
                     "For hooks with no --timeout-ms. An agent's own time limit can end it \
