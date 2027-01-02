@@ -5,7 +5,7 @@ use termoth_ui::TermothTheme;
 
 use crate::chrome::UiCallback;
 use crate::chrome::segmented::segmented_choices;
-use crate::chrome::settings_sheet::settings_row_with_problem;
+use crate::chrome::settings_sheet::settings_row_with_overlay;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 
@@ -72,21 +72,22 @@ fn choice_row(
     choices: impl IntoIterator<Item = Choice>,
     on_command: &UiCallback<DaemonSettingsCommand>,
 ) -> Div {
-    let (note, color) = if model.daemon_takes == Some(false) {
-        (OLD_DAEMON.into(), theme.colors.cursor)
+    // Both go over the note, which keeps its lines, so that the row never changes height.
+    let over = if unsaved {
+        Some((UNSAVED.into(), theme.colors.erro))
     } else {
-        (note, theme.colors.apagado)
+        (model.daemon_takes == Some(false)).then(|| (OLD_DAEMON.into(), theme.colors.cursor))
     };
     let track = segmented_choices(theme, model.focus == Some(control), id, choices, on_command);
     div()
         .w_full()
         .flex()
         .flex_col()
-        .child(settings_row_with_problem(
+        .child(settings_row_with_overlay(
             theme,
             title,
-            Some((note, color)),
-            unsaved.then(|| UNSAVED.into()),
+            Some((note, theme.colors.apagado)),
+            over,
         ))
         .child(div().flex().px(px(12.0)).pb(px(10.0)).child(track))
 }
