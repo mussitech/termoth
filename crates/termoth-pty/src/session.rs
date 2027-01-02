@@ -285,7 +285,7 @@ impl SessionShared {
             return Ok(None);
         };
 
-        match child.try_wait() {
+        match poll_child(child.as_mut()) {
             Ok(Some(raw_status)) => {
                 // Disarm signaling BEFORE releasing `self.child` so no concurrent caller can
                 // ever signal a reaped (and potentially recycled) Unix PID.
@@ -381,7 +381,7 @@ impl SessionShared {
                 let mut child_slot = lock_unpoisoned(&self.child);
                 if !child_slot.signaling_disarmed {
                     let should_signal = match child_slot.handle.as_mut() {
-                        Some(child) => match child.try_wait() {
+                        Some(child) => match poll_child(child.as_mut()) {
                             Ok(Some(raw)) => {
                                 child_slot.signaling_disarmed = true;
                                 let _ = self.record_exit_status(ExitStatus::from(raw));
@@ -422,7 +422,7 @@ impl SessionShared {
                     false
                 } else {
                     match child_slot.handle.as_mut() {
-                        Some(child) => match child.try_wait() {
+                        Some(child) => match poll_child(child.as_mut()) {
                             Ok(Some(raw)) => {
                                 child_slot.signaling_disarmed = true;
                                 let _ = self.record_exit_status(ExitStatus::from(raw));
@@ -462,7 +462,7 @@ impl SessionShared {
             let mut child_slot = lock_unpoisoned(&self.child);
             if !child_slot.signaling_disarmed {
                 let should_kill = match child_slot.handle.as_mut() {
-                    Some(child) => match child.try_wait() {
+                    Some(child) => match poll_child(child.as_mut()) {
                         Ok(Some(raw)) => {
                             child_slot.signaling_disarmed = true;
                             let _ = self.record_exit_status(ExitStatus::from(raw));
@@ -614,6 +614,9 @@ impl SessionShared {
         drop(child);
 
         self.drop_writer_nonblocking();
+        // The Windows reader ends at the EOF of the closing console, which the exit thread may
+        // still be closing: stopped now, it could leave that thread blocked on queued output.
+        #[cfg(not(windows))]
         self.signal_reader_stop();
 
         let has_reader = lock_unpoisoned(&self.reader_handle).is_some();
@@ -626,6 +629,8 @@ impl SessionShared {
             } else {
                 // Bounded teardown guard: if an escaped descendant still holds a pipe handle
                 // open past the timeout, detach the handle rather than deadlocking `close()`.
+                #[cfg(windows)]
+                self.signal_reader_stop();
                 let _ = lock_unpoisoned(&self.reader_handle).take();
                 self.queue.mark_eof(None);
             }
@@ -1208,6 +1213,18 @@ fn is_eof_io_error(err: &io::Error) -> bool {
     )
 }
 
+/// [`Child::try_wait`], which on Windows takes a child that exited with code 259 (`STILL_ACTIVE`)
+/// for a running one.
+fn poll_child(child: &mut dyn Child) -> io::Result<Option<portable_pty::ExitStatus>> {
+    match child.try_wait() {
+        #[cfg(windows)]
+        Ok(None) if ProcessExit::of(child).is_ok_and(|exit| exit.has_ended()) => {
+            child.wait().map(Some)
+        }
+        polled => polled,
+    }
+}
+
 /// Gives Windows the end of output that a Unix PTY has when its child ends. The pseudo console
 /// outlives its programs and keeps the output pipe open until it is closed; closing it lets the
 /// reader take what is left and then reach EOF.
@@ -1217,7 +1234,11 @@ fn end_output_at_exit(exit: ProcessExit, shared: &Arc<SessionShared>) -> io::Res
     thread::Builder::new()
         .name("termoth-pty-exit".to_owned())
         .spawn(move || {
-            if !exit.wait() || shared.close_started.load(Ordering::Acquire) {
+            if let Err(err) = exit.wait() {
+                tracing::warn!(error = %err, "the end of a shell will not be noticed");
+                return;
+            }
+            if shared.close_started.load(Ordering::Acquire) {
                 return;
             }
             // In the order of `close_with_grace`, and with no lock held: closing the console can

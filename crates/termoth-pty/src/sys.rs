@@ -390,8 +390,29 @@ pub fn process_exists(pid: u32) -> bool {
     let read = unsafe { GetExitCodeProcess(handle, &mut code) };
     // SAFETY: `handle` is owned here and closed exactly once.
     let _ = unsafe { CloseHandle(handle) };
-    // An exited process stays openable while anyone holds a handle to it.
-    read == 0 || i32::try_from(code).is_ok_and(|code| code == STILL_ACTIVE)
+    // An exited process stays openable while anyone holds a handle to it. `STILL_ACTIVE` is also
+    // an exit code a process may end with.
+    read == 0 || (i32::try_from(code).is_ok_and(|code| code == STILL_ACTIVE) && !is_signaled(pid))
+}
+
+/// Whether the process object of `pid` says it has ended. `false` where that may not be asked.
+#[cfg(windows)]
+fn is_signaled(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` takes plain values and returns null on failure.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` was just opened with wait access, and a wait of zero only asks.
+    let ended = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+    // SAFETY: `handle` is owned here and closed exactly once.
+    let _ = unsafe { CloseHandle(handle) };
+    ended
 }
 
 #[cfg(unix)]
@@ -919,10 +940,21 @@ pub(crate) mod win {
             handle.try_clone_to_owned().map(Self)
         }
 
-        /// Blocks until the process ends. `false` if that cannot be told.
-        pub(crate) fn wait(&self) -> bool {
+        /// Blocks until the process ends. Fails if that cannot be told.
+        pub(crate) fn wait(&self) -> io::Result<()> {
             // SAFETY: the handle is owned by `self`, so it stays open during the wait.
-            unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) == WAIT_OBJECT_0 }
+            let waited = unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) };
+            if waited == WAIT_OBJECT_0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        /// Whether the process has ended, whatever its exit code is.
+        pub(crate) fn has_ended(&self) -> bool {
+            // SAFETY: the handle is owned by `self`, and a wait of zero only asks.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
         }
     }
 
