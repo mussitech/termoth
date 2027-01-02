@@ -13,6 +13,7 @@ use crate::patch_paths::{Patch, patch_of};
 use crate::project_root::Projects;
 use crate::read_only::{ShellReads, is_open_path, is_writable_path, read_only};
 use crate::read_tools::reads_open_paths;
+use crate::worktrees::names_branch;
 
 /// A call that names more folders than this is not looked into.
 const MAX_RUN_FOLDERS: usize = 4;
@@ -27,6 +28,24 @@ pub(crate) struct Checked {
     pub(crate) edits_inside: bool,
     /// For a patch: every file it writes is such a file.
     pub(crate) patch_inside: Option<bool>,
+}
+
+/// The title of a file tool's request: the action and the file, by its path from the project when
+/// it is inside one, then what the hook said about the rest. A title that does not hold the path
+/// as given is kept.
+pub(crate) fn file_title(summary: &str, tool: &str, path: &str, inside: Option<&str>) -> String {
+    let split = [format!("{tool} {path}"), format!("{tool} '{path}'")]
+        .iter()
+        .find_map(|head| summary.split_once(head.as_str()));
+    let Some((before, after)) = split else {
+        return summary.to_owned();
+    };
+    let head = format!("{tool} {}", inside.unwrap_or(path));
+    [head.as_str(), after.trim(), before.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The paths found, each from its project folder.
@@ -45,7 +64,7 @@ pub(crate) async fn check(
     exact: Option<&ExactCommand>,
     context: Option<&AskContext>,
     classifier: &RiskClassifier,
-) -> Checked {
+) -> (Checked, Option<String>) {
     let open = |path: &String| path.is_empty() || is_open_path(path, classifier);
     let written = |path: &String| !path.is_empty() && is_writable_path(path, classifier);
     let tool_reads = reads_open_paths(probes, tool, exact, classifier).await;
@@ -61,7 +80,7 @@ pub(crate) async fn check(
         ..Checked::default()
     };
     let Some(context) = context.cloned() else {
-        return checked;
+        return (checked, None);
     };
     let key = (
         context
@@ -77,7 +96,7 @@ pub(crate) async fn check(
         })
         .await;
     let Ok(found) = found else {
-        return checked;
+        return (checked, None);
     };
     checked.runs_inside = found.runs.is_some_and(|runs| runs.iter().all(open));
     checked.reads_open |=
@@ -86,7 +105,7 @@ pub(crate) async fn check(
     checked.patch_inside = checked
         .patch_inside
         .map(|_| found.patch.is_some_and(|paths| paths.iter().all(written)));
-    checked
+    (checked, found.edit)
 }
 
 fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>) -> Found {
@@ -134,6 +153,9 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
             if path.symlink_metadata().is_ok() {
                 found.push(projects.inside(&path)?);
             }
+        }
+        if !reads.branches.iter().all(|name| names_branch(base, name)) {
+            return None;
         }
         for file in &reads.files {
             let file = base.join(file);
@@ -256,6 +278,7 @@ mod tests {
             };
             check(&probes, Some("Write"), None, Some(&context), &classifier)
                 .await
+                .0
                 .edits_inside
         };
         for (cwd, path) in [
@@ -312,6 +335,7 @@ mod tests {
                 &classifier,
             )
             .await
+            .0
             .reads_open
         };
         assert!(reads("cat a.rs", &["src"]).await);
@@ -319,6 +343,26 @@ mod tests {
         assert!(!reads("cat config", &[".git"]).await);
         assert!(!reads("cat src/link", &[]).await);
         assert!(!reads("git diff -- src", &[]).await);
+        let id = "0123456789012345678901234567890123456789";
+        for name in [
+            "refs/heads/main",
+            "refs/heads/both",
+            "refs/tags/both",
+            "refs/tags/v1",
+        ] {
+            let file = repo.join(".git").join(name);
+            fs::create_dir_all(file.parent().ok_or("no parent")?)?;
+            fs::write(file, format!("{id}\n"))?;
+        }
+        let packed = format!("{id} refs/remotes/origin/main\n{id} refs/tags/packed\n");
+        fs::write(repo.join(".git/packed-refs"), packed)?;
+        assert!(reads("git show main --stat", &[]).await);
+        assert!(reads("git diff main -- src/a.rs", &[]).await);
+        assert!(reads("git diff origin/main -- src/a.rs", &[]).await);
+        for name in ["both", "v1", "packed", "gone"] {
+            let line = format!("git diff {name} -- src/a.rs");
+            assert!(!reads(&line, &[]).await, "{name}");
+        }
         let away = dir.join("away").to_string_lossy().into_owned();
         assert!(!reads("cat b", &[&away]).await);
         assert!(!reads("ls", &["away"]).await);
@@ -331,7 +375,7 @@ mod tests {
                 edit: None,
             });
             let checked = check(&probes, Some("Bash"), None, context.as_ref(), &classifier);
-            assert!(!checked.await.runs_inside);
+            assert!(!checked.await.0.runs_inside);
         }
         // Each workspace is a project, and a folder outside them all is not.
         for (run_in, runs_inside) in [("repo/src", true), ("away", true), ("", false)] {
@@ -352,7 +396,7 @@ mod tests {
                 Some(&context),
                 &classifier,
             );
-            assert_eq!(checked.await.runs_inside, runs_inside, "{run_in}");
+            assert_eq!(checked.await.0.runs_inside, runs_inside, "{run_in}");
         }
         fs::remove_dir_all(&dir)?;
         Ok(())
@@ -411,6 +455,7 @@ mod tests {
             };
             check(&probes, Some("Write"), None, Some(&context), &classifier)
                 .await
+                .0
                 .edits_inside
         };
         for (cwd, path, inside) in [

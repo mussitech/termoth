@@ -5,7 +5,7 @@
 //! the other end is inside a `.git` folder, which no other agent may approve writing to.
 
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Each of the two files holds one path.
@@ -25,6 +25,87 @@ pub(crate) fn common_dir(checkout: &Path) -> Option<PathBuf> {
     (common.file_name()? == ".git").then_some(common)
 }
 
+/// A repository with more refs in one file than this proves no name.
+const MAX_PACKED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether git, run in `folder`, takes `name` for a branch or a remote branch, which is a commit:
+/// no ref it looks at first, a tag among them, has the name. `false` on any doubt.
+pub(crate) fn names_branch(folder: &Path, name: &str) -> bool {
+    branch_of(folder, name).is_some()
+}
+
+fn branch_of(folder: &Path, name: &str) -> Option<()> {
+    let checkout = folder
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
+    let common = common_dir(checkout)?;
+    let marker = checkout.join(".git");
+    // A linked worktree has refs of its own beside the shared ones.
+    let own = if marker.is_dir() {
+        common.clone()
+    } else {
+        named_by(&marker, "gitdir: ", checkout)?
+    };
+    let absent = |file: PathBuf| match file.symlink_metadata() {
+        Ok(found) => found.is_dir(),
+        Err(err) => err.kind() == ErrorKind::NotFound,
+    };
+    let first = [
+        own.join(name),
+        common.join(name),
+        common.join("refs").join(name),
+        common.join("refs/tags").join(name),
+    ];
+    first.into_iter().all(absent).then_some(())?;
+    let packed = packed_refs(&common)?;
+    let listed = |full: String| {
+        packed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .any(|(id, named)| is_object_id(id) && named == full)
+    };
+    let taken = listed(format!("refs/{name}")) || listed(format!("refs/tags/{name}"));
+    (!taken).then_some(())?;
+    ["refs/heads", "refs/remotes"]
+        .iter()
+        .any(|kind| {
+            small_file(&common.join(kind).join(name))
+                .is_some_and(|text| is_object_id(text.trim_end()))
+                || listed(format!("{kind}/{name}"))
+        })
+        .then_some(())
+}
+
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The text of `packed-refs`, empty when there is none.
+fn packed_refs(common: &Path) -> Option<String> {
+    let file = common.join("packed-refs");
+    match file.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(String::new()),
+        _ => read_bounded(&file, MAX_PACKED_BYTES),
+    }
+}
+
+fn small_file(file: &Path) -> Option<String> {
+    read_bounded(file, MAX_LINK_BYTES)
+}
+
+/// The text of a regular file of at most `limit` bytes.
+fn read_bounded(file: &Path, limit: u64) -> Option<String> {
+    let found = file.symlink_metadata().ok()?;
+    (found.is_file() && found.len() <= limit).then_some(())?;
+    let mut text = String::new();
+    fs::File::open(file)
+        .ok()?
+        .take(limit)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 /// The worktree that the entry `<.git>/worktrees/<id>` is registered for, if it names it back.
 fn worktree_of(entry: &Path) -> Option<PathBuf> {
     let entry = fs::canonicalize(entry).ok()?;
@@ -39,14 +120,7 @@ fn worktree_of(entry: &Path) -> Option<PathBuf> {
 /// The path written in `file` after `prefix`, relative to `from`, canonical. Only a small
 /// regular file is read.
 fn named_by(file: &Path, prefix: &str, from: &Path) -> Option<PathBuf> {
-    let found = file.symlink_metadata().ok()?;
-    (found.is_file() && found.len() <= MAX_LINK_BYTES).then_some(())?;
-    let mut text = String::new();
-    fs::File::open(file)
-        .ok()?
-        .take(MAX_LINK_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
+    let text = small_file(file)?;
     let path = text.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
     fs::canonicalize(from.join(path)).ok()
 }

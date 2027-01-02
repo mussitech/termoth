@@ -11,9 +11,15 @@ use crate::worktrees::common_dir;
 /// Folders of the home folder where the system looks for things to run.
 const SYSTEM: [&str; 2] = ["Library", "AppData/Roaming"];
 
-/// Hidden folders whose content runs or holds secrets: a repository inside one is no project.
-const GUARDED: [&str; 9] = [
-    ".git", ".claude", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config",
+/// Where agents keep worktrees under a hidden folder: the only such places a repository counts.
+const WORKTREE_PLACES: [&[&str]; 7] = [
+    &[".worktrees"],
+    &[".claude", "worktrees"],
+    &[".codex", "worktrees"],
+    &[".cursor", "worktrees"],
+    &[".gemini", "worktrees"],
+    &[".gemini", "antigravity", "worktrees"],
+    &[".gemini", "antigravity-cli", "worktrees"],
 ];
 
 /// The projects of a call: that of each folder it runs in and, for a path inside another
@@ -84,9 +90,9 @@ impl Projects {
 /// itself. Canonical, so that `/tmp` and what it links to are one place.
 ///
 /// `None` for the home folder and those above it, for the root of a disk or drive, for one of
-/// [`SYSTEM`], for a hidden folder and what is in it that is no repository, and for a repository
-/// that is itself hidden or lies in a [`GUARDED`] folder. A repository at home or above does not
-/// count.
+/// [`SYSTEM`], for a hidden folder and what is in it that is no repository, for a repository
+/// under a hidden folder outside [`WORKTREE_PLACES`], and for the root of a mounted volume that is
+/// no repository. A repository at home or above does not count.
 fn project_root(folder: &Path) -> Option<PathBuf> {
     if !folder.is_absolute() {
         return None;
@@ -107,7 +113,9 @@ fn project_root(folder: &Path) -> Option<PathBuf> {
         Some(root) => is_guarded(root),
         None => names_of(root).iter().any(|name| name.starts_with('.')),
     };
-    (root.parent().is_some() && !above_home(root) && !system && !hidden).then(|| root.to_path_buf())
+    let volume = repository.is_none() && is_mount_root(root);
+    (root.parent().is_some() && !above_home(root) && !system && !hidden && !volume)
+        .then(|| root.to_path_buf())
 }
 
 fn names_of(path: &Path) -> Vec<&str> {
@@ -120,20 +128,43 @@ fn names_of(path: &Path) -> Vec<&str> {
         .collect()
 }
 
-/// Whether a repository is itself a hidden folder, or inside a [`GUARDED`] one other than as a
-/// worktree under `.claude/worktrees/`. Other hidden folders above it, where tools keep their
-/// worktrees, do not matter.
+/// Whether a repository is itself a hidden folder, or under one that is not one of
+/// [`WORKTREE_PLACES`].
 fn is_guarded(repository: &Path) -> bool {
     let names = names_of(repository);
-    let Some((own, above)) = names.split_last() else {
+    let Some(own) = names.last() else {
         return true;
     };
-    own.starts_with('.')
-        || above.iter().enumerate().any(|(at, name)| {
-            let name = name.to_ascii_lowercase();
-            let worktrees = name == ".claude" && names.get(at + 1) == Some(&"worktrees");
-            !worktrees && GUARDED.contains(&name.as_str())
+    let worktrees = |at: usize| {
+        WORKTREE_PLACES.iter().any(|place| {
+            names.get(at..at + place.len()).is_some_and(|found| {
+                found
+                    .iter()
+                    .zip(*place)
+                    .all(|(name, part)| name.eq_ignore_ascii_case(part))
+            })
         })
+    };
+    own.starts_with('.')
+        || names
+            .iter()
+            .enumerate()
+            .any(|(at, name)| name.starts_with('.') && !worktrees(at))
+}
+
+/// Whether the canonical `dir` is on another device than the folder holding it.
+#[cfg(unix)]
+fn is_mount_root(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |dir: &Path| fs::metadata(dir).ok().map(|found| found.dev());
+    dir.parent()
+        .is_some_and(|parent| device(dir) != device(parent))
+}
+
+// shortcut: on Windows only a drive's root is refused, not a volume mounted on a folder.
+#[cfg(not(unix))]
+fn is_mount_root(_dir: &Path) -> bool {
+    false
 }
 
 /// Whether two paths are one folder, however each is spelled.
@@ -167,6 +198,10 @@ mod tests {
             "repo/sub/deep",
             "plain/.config",
             "plain/.codex/worktrees/1/repo/.git",
+            "plain/.cursor/worktrees/r/w/.git",
+            "plain/.oh-my-zsh/custom/plugins/x/.git",
+            "plain/.gemini/extensions/x/.git",
+            "plain/.config/x/.worktrees/w/.git",
             "plain/.ssh/repo/.git",
             "plain/.claude/plugins/repo/.git",
             "plain/.dots/.git",
@@ -190,6 +225,7 @@ mod tests {
                 "plain/.codex/worktrees/1/repo",
                 "plain/.codex/worktrees/1/repo",
             ),
+            ("plain/.cursor/worktrees/r/w", "plain/.cursor/worktrees/r/w"),
         ] {
             assert_eq!(root(folder), Some(real.join(project)), "{folder}");
         }
@@ -198,9 +234,15 @@ mod tests {
             "plain/.ssh/repo",
             "plain/.claude/plugins/repo",
             "plain/.dots",
+            "plain/.oh-my-zsh/custom/plugins/x",
+            "plain/.gemini/extensions/x",
+            "plain/.config/x/.worktrees/w",
         ] {
             assert_eq!(root(folder), None, "{folder}");
         }
+        // `/dev` is a file system of its own.
+        #[cfg(unix)]
+        assert_eq!(project_root(Path::new("/dev")), None);
         let disk = real.ancestors().last().ok_or("no root")?;
         assert_eq!(project_root(disk), None);
         let home = env::home_dir().ok_or("no home folder")?;

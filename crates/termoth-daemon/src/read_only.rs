@@ -30,6 +30,8 @@ pub(crate) struct ShellReads {
     pub(crate) paths: Vec<String>,
     /// Each must be an existing open file of the project, as the command prints what is in it.
     pub(crate) files: Vec<String>,
+    /// Names that git may take for one file: each must be proven a branch.
+    pub(crate) branches: Vec<String>,
 }
 
 /// What the call of `tool` reads, `None` unless it runs exactly one command that is known to
@@ -235,7 +237,15 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
                 // `head -20`, `git log -5`.
                 || !options.counts.is_empty() && is_number(flags)
         } else if prints_objects && !after_dashes && !word.contains(':') && !names_a_commit(word) {
-            false
+            // Git compares two blobs only without paths, and content needs them named.
+            if matches!(words, ["git", "diff", ..]) && word.contains("..") {
+                true
+            } else if may_be_branch(word) {
+                reads.branches.push(word.to_owned());
+                true
+            } else {
+                false
+            }
         } else {
             match operands {
                 Operands::No => false,
@@ -261,6 +271,17 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
         _ => !content || !reads.files.is_empty(),
     };
     named.then_some(reads)
+}
+
+/// Whether a word can be asked about as a branch: not one git may read as an object's id.
+fn may_be_branch(word: &str) -> bool {
+    !(word.len() >= 4 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+        && word
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with(['.', '-']))
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b))
 }
 
 /// Whether a revision cannot name a blob: `HEAD`, or an ancestor such as `main~2`.
@@ -364,6 +385,8 @@ mod tests {
             "git show HEAD:src/lib.rs",
             "git show --stat HEAD~2",
             "git diff main~ -- src/lib.rs",
+            "git diff main...HEAD -- src/lib.rs",
+            "git diff HEAD~3..HEAD -- src/lib.rs",
             "cat notes.bak",
             "cat .gitignore",
             "cat web/.prettierrc",
@@ -402,6 +425,9 @@ mod tests {
             "cat prod.tfvars.bak",
             "cat server.key.bak",
             "cat id_rsa.bak",
+            "cat secrets.yaml-bak",
+            "cat server.key_old",
+            "cat id_rsa-copy",
             "cat auth.json.bak",
             "cat server.key~",
             "cat server.pem.orig.bak1",
@@ -411,6 +437,8 @@ mod tests {
             "git show --stat 1a2b3c4d",
             "git show --name-only 1a2b3c4d",
             "git diff 1a2b3c4d -- src/lib.rs",
+            "git diff main...HEAD",
+            "git show main",
             "cat id_rsa",
             "git show HEAD:.env",
             "git log -p",

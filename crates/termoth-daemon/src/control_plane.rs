@@ -1295,8 +1295,24 @@ impl ControlPlane {
         let timeout_ms = normalize_approval_timeout_ms(request.timeout_ms);
         request.timeout_ms = timeout_ms;
 
-        // The app and `termoth asks` show that an edit's content was never seen.
+        let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
+        let exact = exact.and_then(ExactCommand::bounded);
+        let tool = hook_detail.tool.as_deref();
+        let (checked, inside) = project::check(
+            &self.read_probes,
+            tool,
+            exact.as_ref(),
+            context.as_ref(),
+            &self.risk_classifier,
+        )
+        .await;
+        // A file tool is titled by its file; the app and `termoth asks` show that its content was
+        // never seen.
         if let Some(edit) = context.as_ref().and_then(|context| context.edit.as_ref()) {
+            if let Some(tool) = tool {
+                request.summary =
+                    project::file_title(&request.summary, tool, &edit.path, inside.as_deref());
+            }
             let note = format!("content not seen, {} bytes", edit.bytes);
             request.summary = format!("{} ({note})", request.summary);
             request.redacted_command = format!("{}\n{note}", request.redacted_command);
@@ -1317,20 +1333,8 @@ impl ControlPlane {
             };
         }
 
-        let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
-        let exact = exact.and_then(ExactCommand::bounded);
-
         // The level of a new ask is the one in force now, whatever changes while it waits.
         let level = self.level.get();
-        let tool = hook_detail.tool.as_deref();
-        let checked = project::check(
-            &self.read_probes,
-            tool,
-            exact.as_ref(),
-            context.as_ref(),
-            &self.risk_classifier,
-        )
-        .await;
         let question = is_question(Some(&hook_detail));
         let judgeable = judgeable(Some(&hook_detail), exact.as_ref(), checked);
         let rule = rule_for(
