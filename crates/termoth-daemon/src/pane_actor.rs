@@ -486,8 +486,16 @@ impl PaneHandle {
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
     }
 
-    pub(crate) fn frame_ack(&self, client_id: ClientId, seq: u64) {
-        let _ = self.cmd_tx.try_send(PaneCmd::FrameAck { client_id, seq });
+    /// Waits for room in the queue: no frame follows one that was never acknowledged, so a lost
+    /// acknowledgement would freeze this client's screen until it attaches again.
+    pub(crate) async fn frame_ack(&self, client_id: ClientId, seq: u64) {
+        let mut closing = self.closing_rx.clone();
+        // As in `mouse`: a closing actor takes nothing for seconds.
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => {}
+            _ = self.cmd_tx.send(PaneCmd::FrameAck { client_id, seq }) => {}
+        }
     }
 
     /// Never waits: a scroll joins those `client_id` still has on the way.

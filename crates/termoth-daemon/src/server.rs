@@ -1266,7 +1266,7 @@ async fn dispatch_client_message(
         }
         ClientMessage::FrameAck { pane_id, seq } => {
             if let Some(handle) = state.get_pane(pane_id) {
-                handle.frame_ack(client_id, seq);
+                handle.frame_ack(client_id, seq).await;
             }
             optional_reply(req_id, DaemonMessage::Ack)
         }
