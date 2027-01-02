@@ -12,6 +12,7 @@ use termoth_ui::SessionBadgeKind;
 
 use super::{AgentPeerItem, AgentsPage, PeerAction, PeerCursorView, PeerListArea};
 use crate::chrome::asks_hub::{AsksHubAskItem, AsksHubFeedback};
+use crate::chrome::footer::Notice;
 use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport};
 use crate::chrome::{UiAction, UiCallback};
 use crate::control_plane_state::is_ask_resolvable;
@@ -111,6 +112,8 @@ pub struct AgentViewModel {
     pub total_pending_asks: usize,
     /// The part of [`Self::total_pending_asks`] that is between agents.
     pub agent_questions_count: usize,
+    /// The part of [`Self::agent_questions_count`] that only the person can unstick.
+    pub questions_need_you: usize,
     pub blocking_asks_count: usize,
     /// Wall clock used to show how long ago each peer was used.
     pub now_ms: u64,
@@ -120,7 +123,7 @@ pub struct AgentViewModel {
     /// The peer the arrow keys are on.
     pub peer_cursor: Option<u64>,
     /// Said in the section header: why a click did not go through.
-    pub peer_notice: Option<SharedString>,
+    pub peer_notice: Option<Notice>,
     /// The session whose pane is being opened.
     pub resuming: Option<u64>,
     /// Whether closed sessions can be forgotten.
@@ -229,6 +232,7 @@ pub struct AgentViewActions {
     /// The same for the closed group, where an age picks among them.
     pub on_ask_forget_closed: UiCallback<Vec<u64>>,
     pub on_dismiss_peer_report: UiAction,
+    pub on_dismiss_peer_notice: UiAction,
     pub on_open_quota: UiAction,
     /// Opens the choice of account for the closed session a row showed.
     pub on_choose_account: UiCallback<MthopResumeRequest>,
@@ -246,5 +250,11 @@ impl AgentViewModel {
     pub fn asks_for_you(&self) -> usize {
         self.total_pending_asks
             .saturating_sub(self.agent_questions_count)
+    }
+
+    /// All that waits for the person: their asks and the questions between agents that are stuck.
+    #[must_use]
+    pub fn waits_for_you(&self) -> usize {
+        self.asks_for_you() + self.questions_need_you
     }
 }

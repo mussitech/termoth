@@ -390,6 +390,17 @@ impl WorkspaceView {
         }
     }
 
+    /// How many questions between agents need the person, for the Agents screen, which has no
+    /// card.
+    pub(super) fn questions_needing_you(&self, cx: &App) -> usize {
+        let shared = self.shared.read(cx);
+        shared
+            .mthop_questions
+            .needing(&shared.control_plane.pending_asks, |ask| {
+                self.asked_state(ask, cx)
+            })
+    }
+
     /// Goes to the pane of the one question, else to its row in Pending Asks.
     fn open_mthop_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shared = self.shared.read(cx);
@@ -430,8 +441,8 @@ impl WorkspaceView {
         view: WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        // Never over an approval or a page's buttons: Agents has the questions on Overview and
-        // counts them in its menu.
+        // Never over an approval or a page's buttons: Agents says on Overview which questions
+        // need the person and counts them in its menu.
         if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
             && !self.win.control_plane.settings_shown
         {

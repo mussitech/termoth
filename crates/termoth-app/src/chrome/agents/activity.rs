@@ -114,7 +114,7 @@ fn filter_segments(
 pub(super) fn activity(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    width: f32,
+    (width, compact): (f32, bool),
     actions: &AgentViewActions,
 ) -> Vec<AnyElement> {
     let (body_font, _, _) = ui_body_font(theme);
@@ -133,7 +133,7 @@ pub(super) fn activity(
             "Activity",
             "Hooks, approvals and session events, newest first.",
             vec![segments.into_any_element()],
-            narrow,
+            compact,
         )
         .into_any_element(),
         caption(theme)

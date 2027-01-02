@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, Stateful, Styled, div, px,
+    AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    ScrollHandle, SharedString, Stateful, Styled, div, px,
 };
 use termoth_theme::CursorState;
 use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
@@ -27,7 +27,7 @@ const fn status_word(state: CursorState) -> &'static str {
 }
 
 fn lead(model: &AgentViewModel) -> String {
-    let asks = model.asks_for_you();
+    let asks = model.waits_for_you();
     let waiting = if asks == 0 {
         "nothing waiting".to_owned()
     } else {
@@ -46,7 +46,7 @@ fn lead(model: &AgentViewModel) -> String {
 fn hub_card(
     theme: &TermothTheme,
     mark: AnyElement,
-    title: String,
+    (title, title_color): (String, Hsla),
     text: &'static str,
     id: &'static str,
     narrow: bool,
@@ -87,7 +87,7 @@ fn hub_card(
                         .font(ui_font(FontWeight::MEDIUM, false))
                         .text_size(px(13.5))
                         .line_height(px(18.0))
-                        .text_color(theme.colors.papel)
+                        .text_color(title_color)
                         .child(title),
                 )
                 .child(
@@ -243,7 +243,7 @@ fn terminal_row(
 pub(super) fn overview(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    width: f32,
+    (width, compact): (f32, bool),
     scroll: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> (Vec<AnyElement>, Option<Div>) {
@@ -255,11 +255,11 @@ pub(super) fn overview(
             "Agents",
             SharedString::from(lead(model)),
             page_acts(theme, model.quota_low, model.dialog_open, narrow, actions),
-            narrow,
+            compact,
         )
         .into_any_element(),
     ];
-    let (cards, decision_bar) = waiting(theme, model, narrow, scroll, actions);
+    let (cards, decision_bar) = waiting(theme, model, (narrow, compact), scroll, actions);
     let answerable = model
         .inline_approvals
         .iter()
@@ -276,7 +276,10 @@ pub(super) fn overview(
             hub_card(
                 theme,
                 gold_dot(theme).into_any_element(),
-                format!("{elsewhere}{more} {asks} for you"),
+                (
+                    format!("{elsewhere}{more} {asks} for you"),
+                    theme.colors.papel,
+                ),
                 "Answered in Pending Asks.",
                 "agent-view-open-asks",
                 narrow,
@@ -284,14 +287,35 @@ pub(super) fn overview(
             )
             .into_any_element(),
         );
-    } else if answerable == 0 {
+    } else if answerable == 0 && model.questions_need_you == 0 {
         parts.push(
             hub_card(
                 theme,
                 icon_svg(icon::CHECK, 15.0, theme.colors.luz).into_any_element(),
-                "Nothing is waiting for you".to_owned(),
+                ("Nothing is waiting for you".to_owned(), theme.colors.papel),
                 "Requests that need a person show here first.",
                 "agent-view-open-asks",
+                narrow,
+                actions,
+            )
+            .into_any_element(),
+        );
+    }
+
+    let need = model.questions_need_you;
+    if need > 0 {
+        let questions = plural_noun(need, "question", "questions");
+        let verb = plural_noun(need, "needs", "need");
+        parts.push(
+            hub_card(
+                theme,
+                gold_dot(theme).into_any_element(),
+                (
+                    format!("{need} {questions} between agents {verb} you"),
+                    theme.colors.cursor,
+                ),
+                "The agent asked cannot answer, or is late.",
+                "agent-view-open-questions",
                 narrow,
                 actions,
             )
@@ -325,13 +349,16 @@ pub(super) fn overview(
     parts.push(terminals.into_any_element());
 
     let between = model.agent_questions_count;
-    if between > 0 {
+    if need == 0 && between > 0 {
         let questions = plural_noun(between, "question", "questions");
         parts.push(
             hub_card(
                 theme,
                 icon_svg(icon::INBOX, 15.0, theme.colors.apagado).into_any_element(),
-                format!("{between} {questions} between agents"),
+                (
+                    format!("{between} {questions} between agents"),
+                    theme.colors.papel,
+                ),
                 "They usually answer each other. Nothing here needs you yet.",
                 "agent-view-open-questions",
                 narrow,

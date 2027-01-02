@@ -190,6 +190,7 @@ fn agent_view_models_redact_all_free_text_in_debug_output() {
         mthop_cmd_copied: false,
         total_pending_asks: 1,
         agent_questions_count: 0,
+        questions_need_you: 0,
         blocking_asks_count: 1,
         now_ms: 1_700_000_000_000,
         peer_filter: SharedString::from(format!("find-{canary}")),
@@ -421,4 +422,13 @@ fn no_page_fade_over_an_open_exact_command() {
     assert!(fades_page(AgentsPage::Overview, [false].into_iter()));
     assert!(!fades_page(AgentsPage::Overview, [false, true].into_iter()));
     assert!(fades_page(AgentsPage::Activity, [true].into_iter()));
+}
+
+#[test]
+fn a_page_is_compact_when_it_runs_out_of_width_or_of_height() {
+    // A `640 × 420` window, the sidebar closed and open.
+    assert!(is_compact(548.0, 354.0));
+    assert!(is_compact(306.0, 354.0));
+    assert!(is_compact(306.0, 800.0));
+    assert!(!is_compact(548.0, 600.0));
 }

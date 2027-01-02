@@ -58,6 +58,16 @@ const NARROW_PX: f32 = 520.0;
 /// Under this page width the words that the icons already say are dropped.
 const TINY_PX: f32 = 420.0;
 
+/// Under this view height the page takes less room, so that the first card and its buttons show
+/// whole.
+const SHORT_PX: f32 = 460.0;
+
+/// Whether a page `width` wide in a view `height` high is drawn compact: smaller heading, less
+/// space and one line of risk reason.
+fn is_compact(width: f32, height: f32) -> bool {
+    width < NARROW_PX || height < SHORT_PX
+}
+
 /// A page of Agents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AgentsPage {
@@ -146,12 +156,20 @@ pub fn render_agent_view(
     };
     let width = (column - pad * 2.0).clamp(0.0, PAGE_MAX_PX);
 
+    // From the size of the view alone, so that nothing drawn can change it back.
+    let compact = is_compact(width, f32::from(frame.size.height));
     let (parts, decision_bar) = match model.page {
-        AgentsPage::Overview => overview::overview(theme, model, width, page_scroll, actions),
-        AgentsPage::Activity => (activity::activity(theme, model, width, actions), None),
+        AgentsPage::Overview => {
+            overview::overview(theme, model, (width, compact), page_scroll, actions)
+        }
+        AgentsPage::Activity => (
+            activity::activity(theme, model, (width, compact), actions),
+            None,
+        ),
         AgentsPage::Peers => {
             let list = peers::PeerListFrame {
                 width,
+                compact,
                 text_system: frame.text_system,
                 scroll: page_scroll,
             };
@@ -170,12 +188,7 @@ pub fn render_agent_view(
         .rounded(px(6.0))
         .border_1()
     });
-    // Shorter on a narrow column, so that a whole approval card fits a small window.
-    let (top, gap) = if width < NARROW_PX {
-        (10.0, 8.0)
-    } else {
-        (18.0, 11.0)
-    };
+    let (top, gap) = if compact { (10.0, 8.0) } else { (18.0, 11.0) };
     let page = div()
         .w(px(width))
         .flex_shrink_0()

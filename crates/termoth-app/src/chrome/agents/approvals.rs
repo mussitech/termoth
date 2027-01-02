@@ -34,7 +34,7 @@ pub(super) fn gold_dot(theme: &TermothTheme) -> Div {
 fn card(
     theme: &TermothTheme,
     item: &AsksHubAskItem,
-    narrow: bool,
+    (narrow, compact): (bool, bool),
     scroll: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> (gpui::Stateful<Div>, Option<Div>) {
@@ -51,10 +51,10 @@ fn card(
         .min_w(px(0.0))
         .pl(px(if narrow { 8.0 } else { 14.0 }))
         .pr(px(if narrow { 8.0 } else { 14.0 }))
-        .py(px(if narrow { 8.0 } else { 10.0 }))
+        .py(px(if compact { 8.0 } else { 10.0 }))
         .flex()
         .flex_col()
-        .gap(px(if narrow { 4.0 } else { 6.0 }))
+        .gap(px(if compact { 4.0 } else { 6.0 }))
         .child(render_ask_meta_badges(
             theme,
             item,
@@ -75,8 +75,8 @@ fn card(
         );
 
     if !item.reason.is_empty() {
-        // One line on a narrow card, whole in Inspect.
-        let lines = match (item.expanded, narrow) {
+        // One line on a compact card, whole in Inspect.
+        let lines = match (item.expanded, compact) {
             (true, _) => OPEN_REASON_LINES,
             (false, true) => 1,
             (false, false) => 3,
@@ -176,7 +176,7 @@ impl<T: Styled> NarrowPadding for T {}
 pub(super) fn waiting(
     theme: &TermothTheme,
     model: &AgentViewModel,
-    narrow: bool,
+    (narrow, compact): (bool, bool),
     scroll: &ScrollHandle,
     actions: &AgentViewActions,
 ) -> (Vec<gpui::AnyElement>, Option<Div>) {
@@ -218,7 +218,7 @@ pub(super) fn waiting(
     ];
     let mut decision_bar = None;
     for item in items {
-        let (card, bar) = card(theme, item, narrow, scroll, actions);
+        let (card, bar) = card(theme, item, (narrow, compact), scroll, actions);
         parts.push(card.into_any_element());
         decision_bar = bar.or(decision_bar);
     }

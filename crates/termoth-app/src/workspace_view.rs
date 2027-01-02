@@ -3302,8 +3302,7 @@ impl WorkspaceView {
                 cx.background_executor().timer(wait).await;
                 let fade = this.update_in(cx, |view, window, cx| {
                     let held =
-                        matches!(view.win.control_plane.surface_mode, SurfaceMode::AgentView)
-                            && view.win.peer_list_area.holds_pointer(window);
+                        view.peers_on_screen() && view.win.peer_list_area.holds_pointer(window);
                     (!held).then(|| {
                         view.win.peer_forget.fading = true;
                         cx.notify();
@@ -6738,17 +6737,14 @@ impl WorkspaceView {
                 .control_plane
                 .total_pending_asks()
                 .saturating_sub(shared.control_plane.actionable_ask_count()),
+            questions_need_you: self.questions_needing_you(cx),
             blocking_asks_count: shared.control_plane.blocking_ask_count(),
             now_ms: unix_now_ms(),
             peer_filter: SharedString::from(self.win.agent_peer_filter.query.clone()),
             peer_filter_focused: self.win.agent_peer_filter_focused,
             offline_expanded: self.win.agent_offline_peers_expanded,
             peer_cursor: self.win.agent_peer_cursor,
-            peer_notice: self
-                .win
-                .peer_notice
-                .as_ref()
-                .map(|notice| notice.text.clone()),
+            peer_notice: self.peer_list_notice(),
             resuming: shared.peer_resume.map(|pending| pending.key),
             can_forget: shared.control_plane.mthop_can_forget,
             forget_age: self.win.forget_age.age,
@@ -7618,6 +7614,15 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.win.peer_forget.report = None;
                         this.win.peer_forget.leaving = None;
+                        cx.notify();
+                    });
+                })
+            },
+            on_dismiss_peer_notice: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.win.peer_notice = None;
                         cx.notify();
                     });
                 })

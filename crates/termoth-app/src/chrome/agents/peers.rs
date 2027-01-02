@@ -18,6 +18,7 @@ use super::{
     effective_peer_filter, forgettable_shown_keys, group_peers, offline_group_shown,
 };
 use crate::chrome::find_bar::render_query_box;
+use crate::chrome::footer::NoticeKind;
 use crate::chrome::settings::row::card;
 use crate::chrome::{chrome_hairline, copy_command_button, mono_metric_font, text_tooltip};
 
@@ -25,32 +26,56 @@ use crate::chrome::{chrome_hairline, copy_command_button, mono_metric_font, text
 /// scroll, which keeps the selected one in view.
 pub(super) struct PeerListFrame<'a> {
     pub width: f32,
+    pub compact: bool,
     pub text_system: &'a WindowTextSystem,
     pub scroll: &'a ScrollHandle,
 }
 
 /// The line under the title. A notice or a forget in progress takes its place, so that no row
 /// moves.
-fn lead(theme: &TermothTheme, model: &AgentViewModel) -> AnyElement {
-    let line = |el: Stateful<Div>| el.w_full().h(px(20.0)).flex().flex_row().items_center();
+fn lead(theme: &TermothTheme, model: &AgentViewModel, actions: &AgentViewActions) -> AnyElement {
+    let line = |el: Stateful<Div>| el.w_full().h_full().flex().flex_row().items_center();
     if let Some(notice) = model.peer_notice.clone() {
-        let mut said = line(div().id("agent-view-peer-notice")).child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(theme.colors.texto)
-                .child(notice.clone()),
-        );
+        let color = match notice.kind {
+            NoticeKind::Error => theme.colors.erro,
+            NoticeKind::Information => theme.colors.texto,
+        };
+        let on_dismiss = Rc::clone(&actions.on_dismiss_peer_notice);
+        let hover_fg = theme.colors.papel;
+        let dismiss = pressed(
+            div().id("agent-view-peer-notice-dismiss"),
+            actions,
+            move |window, cx| on_dismiss(window, cx),
+        )
+        .w(px(20.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme.colors.apagado)
+        .hover(move |s| s.text_color(hover_fg))
+        .child("\u{d7}");
+        let mut said = line(div().id("agent-view-peer-notice"))
+            .gap(px(6.0))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(color)
+                    .child(notice.text.clone()),
+            )
+            .child(dismiss);
         // The line keeps its height: a cut notice is read whole here.
         if !model.dialog_open {
-            said = said.tooltip(text_tooltip(theme, vec![notice]));
+            said = said.tooltip(text_tooltip(theme, vec![notice.text]));
         }
         return said.into_any_element();
     }
     if let Some(confirmation) = render_peer_confirmation(theme, model) {
         return div()
             .w_full()
-            .h(px(20.0))
+            .h_full()
             .flex()
             .flex_row()
             .items_center()
@@ -259,9 +284,9 @@ pub(super) fn peers(
         head(
             theme,
             "Peers",
-            lead(theme, model),
+            lead(theme, model, actions),
             page_acts(theme, model.quota_low, model.dialog_open, narrow, actions),
-            narrow,
+            frame.compact,
         )
         .into_any_element(),
     ];

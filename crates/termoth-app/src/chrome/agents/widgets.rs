@@ -131,10 +131,10 @@ pub(super) fn head(
     title: &'static str,
     lead: impl gpui::IntoElement,
     acts: Vec<gpui::AnyElement>,
-    narrow: bool,
+    compact: bool,
 ) -> Div {
-    let (title_size, title_line) = if narrow { (21.0, 26.0) } else { (26.0, 32.0) };
-    let (lead_size, lead_line) = if narrow { (12.5, 17.0) } else { (14.0, 20.0) };
+    let (title_size, title_line) = if compact { (21.0, 26.0) } else { (26.0, 32.0) };
+    let (lead_size, lead_line) = if compact { (12.5, 17.0) } else { (14.0, 20.0) };
     div()
         .w_full()
         .flex_shrink_0()

@@ -59,7 +59,7 @@ fn line(
     compact: bool,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
-    let waiting = model.asks_for_you();
+    let waiting = model.waits_for_you();
     let (path, count, gold) = match page {
         // What waits for the person, else the questions the agents ask each other, quietly.
         AgentsPage::Overview if waiting > 0 => (icon::OVERVIEW, Some(waiting), true),

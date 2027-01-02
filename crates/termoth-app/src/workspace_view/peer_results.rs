@@ -44,6 +44,13 @@ impl WorkspaceView {
             && self.win.agents_page == AgentsPage::Peers
     }
 
+    /// The notice of the peer list, as the footer would say it.
+    pub(super) fn peer_list_notice(&self) -> Option<Notice> {
+        let notice = self.win.peer_notice.as_ref();
+        let text = notice.map(|notice| notice.text.as_ref());
+        with_peer_results(Vec::new(), text, None).pop()
+    }
+
     /// What the footer of this window says.
     pub(super) fn footer_notices(&self) -> Vec<Notice> {
         let list = self.win.notices.list();

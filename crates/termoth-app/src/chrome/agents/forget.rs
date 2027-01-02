@@ -190,7 +190,6 @@ pub(super) fn render_peer_confirmation(
         .items_center()
         .gap(px(4.0))
         .font(cap_font)
-        .line_height(px(20.0))
         .text_color(theme.colors.apagado)
         // The mono face has the glyph.
         .children(done.then(|| div().flex_shrink_0().font(metric_font).child("✓")))
