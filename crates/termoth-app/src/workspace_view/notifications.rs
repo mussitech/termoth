@@ -227,20 +227,16 @@ impl WorkspaceView {
             })
             .map(|pane| (pane, self.shared.read(cx).agent_bar.panes.waiting_at(pane)))
             .collect();
-        let tree = self.tree(cx);
+        let model = self.app.model.clone();
         let waits = waits(
             &self.shared.read(cx).control_plane.pending_asks,
             &answering,
             |pane| {
-                let workspace = pane.and_then(|pane| {
-                    let tree = tree.as_ref();
-                    tree.projects()
-                        .iter()
-                        .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane)))
-                });
+                let windows = model.read(cx).windows();
+                let workspace = pane.and_then(|pane| windows.workspace_of(pane));
                 (
                     pane.and_then(|pane| self.agent_kind(pane, cx)),
-                    workspace.map_or_else(String::new, |p| self.shared.read(cx).sanitize(&p.name)),
+                    workspace.map_or_else(String::new, |name| self.shared.read(cx).sanitize(name)),
                 )
             },
         );

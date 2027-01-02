@@ -301,7 +301,7 @@ impl WorkspaceView {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             WindowEffect::DetachUnplaced(pane_id) => {
-                if !self.tree(cx).contains_pane(pane_id) {
+                if !self.is_placed(pane_id, cx) {
                     self.shared.read(cx).daemon.detach_pane(pane_id);
                 }
             }
@@ -514,7 +514,10 @@ impl WorkspaceView {
                 %pane_id,
                 "ignoring PaneAttached for pane no longer present in workspace"
             );
-            self.shared.read(cx).daemon.detach_pane(pane_id);
+            // Another window may have it by now, and draws from the same attachment.
+            if !self.is_placed(pane_id, cx) {
+                self.shared.read(cx).daemon.detach_pane(pane_id);
+            }
             return;
         }
         self.shared

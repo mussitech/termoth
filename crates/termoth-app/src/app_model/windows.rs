@@ -110,21 +110,32 @@ impl<A> Windows<A> {
         }
     }
 
-    /// Whether the window `key` is one an effect for `audience` is for. `holder` says which
-    /// window holds a pane.
+    /// The window whose tree holds `pane`.
     #[must_use]
-    pub fn receives(
-        &self,
-        key: WindowKey,
-        audience: Audience,
-        holder: impl FnOnce(PaneId) -> Option<WindowKey>,
-    ) -> bool {
+    pub fn holder(&self, pane: PaneId) -> Option<WindowKey> {
+        let holds = |entry: &&WindowEntry<A>| entry.tree.contains_pane(pane);
+        self.open.iter().find(holds).map(|entry| entry.key)
+    }
+
+    /// The name of the workspace that holds `pane`, in whichever window it is.
+    #[must_use]
+    pub fn workspace_of(&self, pane: PaneId) -> Option<&str> {
+        self.open
+            .iter()
+            .flat_map(|entry| entry.tree.projects())
+            .find(|project| project.tabs.iter().any(|tab| tab.root.contains_pane(pane)))
+            .map(|project| project.name.as_str())
+    }
+
+    /// Whether the window `key` is one an effect for `audience` is for.
+    #[must_use]
+    pub fn receives(&self, key: WindowKey, audience: Audience) -> bool {
         let open = |key: &WindowKey| self.entry(*key).is_some();
         let first = self.open.first().map(|entry| entry.key);
         let one = match audience {
             Audience::Every => return open(&key),
             Audience::First => first,
-            Audience::Holder(pane) => holder(pane).filter(open).or(first),
+            Audience::Holder(pane) => self.holder(pane).or(first),
             Audience::Asker(asker) => Some(asker).filter(open),
             Audience::AskerOrFirst(asker) => Some(asker).filter(open).or(first),
         };
@@ -134,6 +145,8 @@ impl<A> Windows<A> {
 
 #[cfg(test)]
 mod tests {
+    use termoth_ui::layout::{ProjectId, TabId};
+
     use super::*;
 
     /// A closed window takes nothing; what must happen once still happens, in one window.
@@ -142,27 +155,23 @@ mod tests {
         let mut windows = Windows::default();
         let (first, second, third) = (windows.open(()), windows.open(()), windows.open(()));
         let pane = PaneId(7);
-        let takers = |windows: &Windows<()>, audience, holder| {
+        let takers = |windows: &Windows<()>, audience| {
             [first, second, third]
                 .into_iter()
-                .filter(|key| windows.receives(*key, audience, |_| holder))
+                .filter(|key| windows.receives(*key, audience))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            takers(&windows, Audience::Holder(pane), Some(second)),
-            [second]
-        );
+        let placed = windows.edit_tree(second, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", pane)
+        });
+        assert!(placed.is_ok());
+        assert_eq!(windows.workspace_of(pane), Some("api"));
+        assert_eq!(takers(&windows, Audience::Holder(pane)), [second]);
         windows.close(second);
-        assert_eq!(takers(&windows, Audience::Every, None), [first, third]);
-        assert_eq!(takers(&windows, Audience::Asker(second), None), []);
-        assert_eq!(
-            takers(&windows, Audience::AskerOrFirst(second), None),
-            [first]
-        );
-        assert_eq!(
-            takers(&windows, Audience::Holder(pane), Some(second)),
-            [first]
-        );
+        assert_eq!(takers(&windows, Audience::Every), [first, third]);
+        assert_eq!(takers(&windows, Audience::Asker(second)), []);
+        assert_eq!(takers(&windows, Audience::AskerOrFirst(second)), [first]);
+        assert_eq!(takers(&windows, Audience::Holder(pane)), [first]);
         assert_ne!(windows.open(()), second);
     }
 }
