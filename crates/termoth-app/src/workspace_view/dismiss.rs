@@ -48,24 +48,24 @@ impl QuestionDismiss {
 impl WorkspaceView {
     /// Asks, off the UI thread, whether questions can be dismissed.
     pub(super) fn check_dismiss_support(&mut self, cx: &mut Context<Self>) {
-        if cfg!(windows) || self.question_dismiss.checking {
+        if cfg!(windows) || self.win.question_dismiss.checking {
             return;
         }
-        let Some(answer) = self.daemon.read_mthop_dismiss_support() else {
+        let Some(answer) = self.shared.daemon.read_mthop_dismiss_support() else {
             return;
         };
-        self.question_dismiss.checking = true;
-        let connection = self.question_dismiss.connection;
+        self.win.question_dismiss.checking = true;
+        let connection = self.win.question_dismiss.connection;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let answer = answer
                 .await
                 .unwrap_or_else(|_| Err("the check stopped".to_owned()));
             let _ = this.update(cx, |view, cx| {
-                if view.question_dismiss.connection != connection {
+                if view.win.question_dismiss.connection != connection {
                     return;
                 }
-                view.question_dismiss.checking = false;
-                view.question_dismiss.support = Some(answer);
+                view.win.question_dismiss.checking = false;
+                view.win.question_dismiss.support = Some(answer);
                 cx.notify();
             });
         })
@@ -73,7 +73,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn dismiss_on_hub_opened(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.question_dismiss;
+        let state = &mut self.win.question_dismiss;
         if std::mem::take(&mut state.report_seen) {
             state.report = None;
         } else {
@@ -84,20 +84,21 @@ impl WorkspaceView {
 
     /// A confirmation and an answer about support never carry over to another connection.
     pub(super) fn dismiss_on_connection_change(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.question_dismiss;
+        let state = &mut self.win.question_dismiss;
         state.dialog = None;
         state.support = None;
         state.checking = false;
         state.connection = state.connection.wrapping_add(1);
-        if self.control_plane.asks_hub.open {
+        if self.shared.control_plane.asks_hub.open {
             self.check_dismiss_support(cx);
         }
     }
 
     /// The open confirmation. It goes with the opening of the asks list it was asked from.
     pub(super) fn dismiss_dialog(&self) -> Option<&DismissDialog> {
-        self.question_dismiss.dialog.as_ref().filter(|dialog| {
-            self.control_plane.asks_hub.open && dialog.opened_in == self.asks_hub_generation
+        self.win.question_dismiss.dialog.as_ref().filter(|dialog| {
+            self.shared.control_plane.asks_hub.open
+                && dialog.opened_in == self.win.asks_hub_generation
         })
     }
 
@@ -106,9 +107,9 @@ impl WorkspaceView {
     }
 
     fn can_dismiss(&self) -> bool {
-        self.question_dismiss.running.is_none()
+        self.win.question_dismiss.running.is_none()
             && matches!(
-                self.question_dismiss.support,
+                self.win.question_dismiss.support,
                 Some(Ok(Some(MthopDismissSupport::Available)))
             )
     }
@@ -116,10 +117,11 @@ impl WorkspaceView {
     /// A question as the confirmation shows it, cleaned. Its text is cleaned only for the
     /// dialog that shows it.
     fn question_target(&self, ask: &PendingAskSummary, quoted: bool) -> DismissTarget {
-        let (name, asked) = match agent_question_parties(ask, &self.control_plane.mthop_peers) {
-            Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
-            None => (self.sanitize(&ask.title), None),
-        };
+        let (name, asked) =
+            match agent_question_parties(ask, &self.shared.control_plane.mthop_peers) {
+                Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
+                None => (self.sanitize(&ask.title), None),
+            };
         let question = if quoted {
             sanitize_display_text_opt(
                 self.redactor.as_deref(),
@@ -134,11 +136,11 @@ impl WorkspaceView {
 
     /// Opens the confirmation about one question, or, without an id, about the old ones.
     pub(super) fn ask_dismiss_questions(&mut self, ask_id: Option<&str>) {
-        if !self.can_dismiss() || !self.control_plane.asks_hub.open {
+        if !self.can_dismiss() || !self.shared.control_plane.asks_hub.open {
             return;
         }
-        let (now, opened_in) = (unix_now_ms(), self.asks_hub_generation);
-        let targets = dismiss_targets(&self.control_plane.pending_asks, |ask| {
+        let (now, opened_in) = (unix_now_ms(), self.win.asks_hub_generation);
+        let targets = dismiss_targets(&self.shared.control_plane.pending_asks, |ask| {
             let quoted = match ask_id {
                 Some(id) => id == ask.ask_id,
                 // No offered age takes a younger one, so its text is never shown.
@@ -152,8 +154,8 @@ impl WorkspaceView {
             None => DismissDialog::old(targets, now, opened_in, presses),
         };
         if dialog.is_some() {
-            self.confirmation_scroll = ScrollHandle::new();
-            self.question_dismiss.dialog = dialog;
+            self.win.confirmation_scroll = ScrollHandle::new();
+            self.win.question_dismiss.dialog = dialog;
         }
     }
 
@@ -162,16 +164,16 @@ impl WorkspaceView {
         if self.dismiss_dialog().is_none() {
             return;
         }
-        let Some(dialog) = self.question_dismiss.dialog.take() else {
+        let Some(dialog) = self.win.question_dismiss.dialog.take() else {
             return;
         };
         let sent = dialog.picked();
-        if sent.is_empty() || self.question_dismiss.running.is_some() {
+        if sent.is_empty() || self.win.question_dismiss.running.is_some() {
             return;
         }
-        self.question_dismiss.report = None;
+        self.win.question_dismiss.report = None;
         let requests = sent.iter().map(|target| target.request.clone()).collect();
-        let Some(run) = self.daemon.dismiss_mthop_questions(requests) else {
+        let Some(run) = self.shared.daemon.dismiss_mthop_questions(requests) else {
             let run = DismissRun {
                 results: Vec::new(),
                 stopped: Some(DismissStop::NotConnected),
@@ -179,14 +181,14 @@ impl WorkspaceView {
             self.finish_dismiss(&sent, &run, cx);
             return;
         };
-        self.question_dismiss.running = Some(sent);
+        self.win.question_dismiss.running = Some(sent);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let run = run.await.unwrap_or_else(|_| DismissRun {
                 results: Vec::new(),
                 stopped: Some(DismissStop::Unknown),
             });
             let _ = this.update(cx, |view, cx| {
-                if let Some(sent) = view.question_dismiss.running.take() {
+                if let Some(sent) = view.win.question_dismiss.running.take() {
                     view.finish_dismiss(&sent, &run, cx);
                 }
                 cx.notify();
@@ -200,24 +202,28 @@ impl WorkspaceView {
         // No button is left that can only fail again.
         match run.stopped {
             Some(DismissStop::NotInstalled) => {
-                self.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::NotInstalled)));
+                self.win.question_dismiss.support =
+                    Some(Ok(Some(MthopDismissSupport::NotInstalled)));
             }
             Some(DismissStop::TooOld) => {
-                self.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::TooOld)));
+                self.win.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::TooOld)));
             }
             _ => {}
         }
-        self.control_plane.drop_dismissed_questions(&report.closed);
-        self.question_dismiss.report = Some(report);
-        self.question_dismiss.report_seen = self.control_plane.asks_hub.open;
+        self.shared
+            .control_plane
+            .drop_dismissed_questions(&report.closed);
+        self.win.question_dismiss.report = Some(report);
+        self.win.question_dismiss.report_seen = self.shared.control_plane.asks_hub.open;
         self.sync_all_pane_attention(cx);
-        self.daemon
-            .refresh_control_plane(self.control_plane.timeline_filter_pane);
+        self.shared
+            .daemon
+            .refresh_control_plane(self.shared.control_plane.timeline_filter_pane);
     }
 
     pub(super) fn clear_dismiss_report(&mut self) {
-        self.question_dismiss.report = None;
-        self.question_dismiss.report_seen = false;
+        self.win.question_dismiss.report = None;
+        self.win.question_dismiss.report_seen = false;
     }
 
     /// An open confirmation captures every key, with the guards of the other confirmations.
@@ -243,11 +249,11 @@ impl WorkspaceView {
                 focus == DialogFocus::Confirm
             }
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
-                scroll_by_key(&self.confirmation_scroll, key);
+                scroll_by_key(&self.win.confirmation_scroll, key);
                 return true;
             }
             _ => {
-                if let Some(dialog) = self.question_dismiss.dialog.as_mut() {
+                if let Some(dialog) = self.win.question_dismiss.dialog.as_mut() {
                     match key {
                         "left" | "right" if focus == DialogFocus::Age => {
                             dialog.step_age(key == "right");
@@ -269,7 +275,7 @@ impl WorkspaceView {
         if confirm {
             self.confirm_dismiss(cx);
         } else {
-            self.question_dismiss.dialog = None;
+            self.win.question_dismiss.dialog = None;
         }
         true
     }
@@ -294,7 +300,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.question_dismiss.dialog = None;
+                        this.win.question_dismiss.dialog = None;
                         cx.notify();
                     });
                 })
@@ -320,7 +326,7 @@ impl WorkspaceView {
                         return;
                     };
                     let _ = view.update(cx, |this, cx| {
-                        if let Some(dialog) = this.question_dismiss.dialog.as_mut() {
+                        if let Some(dialog) = this.win.question_dismiss.dialog.as_mut() {
                             dialog.set_age(age);
                         }
                         cx.notify();
@@ -333,7 +339,7 @@ impl WorkspaceView {
             dialog.confirmation(),
             dialog.focus == DialogFocus::Confirm,
             &dialog.presses,
-            &self.confirmation_scroll,
+            &self.win.confirmation_scroll,
             &actions,
             choice,
         ))
@@ -341,7 +347,7 @@ impl WorkspaceView {
 
     /// What the asks list shows about dismissing.
     pub(super) fn dismiss_view(&self) -> DismissView {
-        let state = &self.question_dismiss;
+        let state = &self.win.question_dismiss;
         let offered = matches!(
             state.support,
             Some(Ok(Some(MthopDismissSupport::Available)))
@@ -383,7 +389,8 @@ impl WorkspaceView {
                 .flatten()
                 .map(|target| target.request.ask_id.clone())
                 .collect(),
-            old: offered && has_old_questions(&self.control_plane.pending_asks, unix_now_ms()),
+            old: offered
+                && has_old_questions(&self.shared.control_plane.pending_asks, unix_now_ms()),
             status,
             notes: state
                 .report

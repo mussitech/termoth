@@ -63,8 +63,8 @@ impl WorkspaceView {
         match self.app.model.read(cx).updates().notice() {
             Some(Notice::Restart) => {
                 self.close_transient_overlays(cx);
-                self.confirmation_scroll = gpui::ScrollHandle::new();
-                self.update.dialog = Some(RestartDialog {
+                self.win.confirmation_scroll = gpui::ScrollHandle::new();
+                self.win.update.dialog = Some(RestartDialog {
                     restart_focused: false,
                     presses: PressGuard::new(Instant::now()),
                 });
@@ -76,14 +76,14 @@ impl WorkspaceView {
     }
 
     pub(super) fn cancel_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.update.dialog = None;
+        self.win.update.dialog = None;
         self.sync_focus(window, cx);
     }
 
     /// Runs only from the confirmation. Quits the usual way, which writes the layout, and a
     /// helper opens the same bundle again.
     pub(super) fn confirm_app_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update.dialog.take().is_none() {
+        if self.win.update.dialog.take().is_none() {
             return;
         }
         self.sync_focus(window, cx);
@@ -94,7 +94,7 @@ impl WorkspaceView {
         match restart {
             Ok(true) => cx.quit(),
             Ok(false) => {}
-            Err(refusal) => self.notices.update = Some(refusal.to_string()),
+            Err(refusal) => self.win.notices.update = Some(refusal.to_string()),
         }
     }
 
@@ -103,10 +103,10 @@ impl WorkspaceView {
         theme: &TermothTheme,
         view: WeakEntity<Self>,
     ) -> Option<AnyElement> {
-        let dialog = self.update.dialog.as_ref()?;
+        let dialog = self.win.update.dialog.as_ref()?;
         let text = restart_confirmation(
-            self.daemon.hosts_daemon(),
-            matches!(self.daemon_state, DaemonConnectionState::Connected),
+            self.shared.daemon.hosts_daemon(),
+            matches!(self.shared.daemon_state, DaemonConnectionState::Connected),
         );
         let actions = DaemonRestartActions {
             on_confirm: {
@@ -130,7 +130,7 @@ impl WorkspaceView {
             text,
             dialog.restart_focused,
             &dialog.presses,
-            &self.confirmation_scroll,
+            &self.win.confirmation_scroll,
             &actions,
             None,
         ))

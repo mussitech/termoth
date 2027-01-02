@@ -132,15 +132,15 @@ impl WorkspaceView {
                     .map(SharedString::from),
                 ..on_off(self.update_checks_enabled(cx), SettingsCommand::Updates)
             },
-            SettingId::DaemonConnection => only(match self.daemon_state {
-                DaemonConnectionState::Connected if self.daemon_embedded => "Embedded",
+            SettingId::DaemonConnection => only(match self.shared.daemon_state {
+                DaemonConnectionState::Connected if self.shared.daemon_embedded => "Embedded",
                 DaemonConnectionState::Connected => "Connected",
                 DaemonConnectionState::Connecting => "Connecting",
                 DaemonConnectionState::Reconnecting => "Reconnecting",
                 DaemonConnectionState::Disconnected => "Disconnected",
             }),
             SettingId::ShellIntegration | SettingId::AgentEnv => only(
-                if matches!(self.daemon_state, DaemonConnectionState::Connected) {
+                if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
                     "Active"
                 } else {
                     "Waiting for daemon"
@@ -221,7 +221,7 @@ impl WorkspaceView {
                 problem: self.unsaved(Choice::ForgetAge),
                 ..one_of(
                     &ForgetAge::ALL,
-                    self.forget_age.age,
+                    self.win.forget_age.age,
                     |age| age.label().into(),
                     SettingsCommand::ForgetAge,
                 )
@@ -242,12 +242,12 @@ impl WorkspaceView {
                 (!self.text_size_is_default()).then(|| default.clone())
             }
             // Where the system is not asked, following it is not offered.
-            (_, SettingId::ReducedMotion) if self.reduced_motion.system.is_none() => {
+            (_, SettingId::ReducedMotion) if self.win.reduced_motion.system.is_none() => {
                 let off = SettingsCommand::Attention(AttentionCommand::Motion(MotionChoice::Off));
                 (shown != Some(&off)).then_some(off)
             }
             // A saved font that is not installed shows as the default, and is still saved.
-            (Some(default), SettingId::Font) if self.terminal_font.missing.is_some() => {
+            (Some(default), SettingId::Font) if self.win.terminal_font.missing.is_some() => {
                 Some(default.clone())
             }
             (Some(default), _) => (shown != Some(default)).then(|| default.clone()),
@@ -261,7 +261,7 @@ impl WorkspaceView {
             problem: self.unsaved(Choice::StartFolder),
             ..one_of(
                 &StartFolder::ALL,
-                self.new_terminals.saved.choice.folder(),
+                self.win.new_terminals.saved.choice.folder(),
                 |folder| folder.label().into(),
                 |folder| SettingsCommand::NewTerminal(NewTerminalCommand::Folder(folder)),
             )
@@ -269,7 +269,7 @@ impl WorkspaceView {
     }
 
     fn shell_state(&self) -> RowState {
-        let rows = &self.new_terminals;
+        let rows = &self.win.new_terminals;
         let shells = rows.shells.as_deref();
         // Nothing is called missing before it was looked for.
         let (chosen, missing) = shells.map_or((None, None), |shells| {
@@ -320,7 +320,7 @@ impl WorkspaceView {
     }
 
     fn font_state(&self, cx: &App) -> RowState {
-        let font = &self.terminal_font;
+        let font = &self.win.terminal_font;
         let installed = found_fonts(cx);
         let default = [SharedString::new_static(MONO_FONT_FAMILY)];
         let families: &[SharedString] = installed.as_deref().unwrap_or(&default);
@@ -353,11 +353,12 @@ impl WorkspaceView {
     }
 
     fn text_size_is_default(&self) -> bool {
-        self.terminal_font.saved.choice.size() == crate::terminal_font::DEFAULT_TERMINAL_TEXT_SIZE
+        self.win.terminal_font.saved.choice.size()
+            == crate::terminal_font::DEFAULT_TERMINAL_TEXT_SIZE
     }
 
     fn text_size_state(&self) -> RowState {
-        let size = self.terminal_font.saved.choice.size();
+        let size = self.win.terminal_font.saved.choice.size();
         let step = |label: &'static str, command: FontCommand, enabled: bool| SettingOption {
             command: enabled.then_some(SettingsCommand::Font(command)),
             ..SettingOption::shown(label)
@@ -375,8 +376,8 @@ impl WorkspaceView {
     }
 
     fn motion_state(&self) -> RowState {
-        let system = self.reduced_motion.system;
-        let shown = MotionChoice::shown(self.reduced_motion.saved.choice, system);
+        let system = self.win.reduced_motion.system;
+        let shown = MotionChoice::shown(self.win.reduced_motion.saved.choice, system);
         let info = match (shown, system) {
             (MotionChoice::System, Some(true)) => Some("Follows the system, where it is on."),
             (MotionChoice::System, _) => Some("Follows the system, where it is off."),
@@ -403,7 +404,7 @@ impl WorkspaceView {
     }
 
     fn notify_state(&self) -> RowState {
-        let notifications = &self.notifications;
+        let notifications = &self.shared.notifications;
         let refused = match notifications.permission.filter(|_| notifications.on) {
             Some(Permission::Refused) => {
                 Some("Refused by macOS. Allow Termoth in System Settings, Notifications.")
@@ -433,8 +434,8 @@ impl WorkspaceView {
     fn approval_level_state(&self, cx: &App) -> RowState {
         let model = self.app.model.read(cx);
         let chosen = model.approval_level();
-        let in_force = self.daemon.approval_level_in_force();
-        let connected = matches!(self.daemon_state, DaemonConnectionState::Connected);
+        let in_force = self.shared.daemon.approval_level_in_force();
+        let connected = matches!(self.shared.daemon_state, DaemonConnectionState::Connected);
         let differs: Option<SharedString> = match in_force {
             _ if !connected => {
                 Some("Not in force: no daemon is connected. It is sent on connecting.".into())
@@ -443,14 +444,14 @@ impl WorkspaceView {
             Some(level) => {
                 Some(format!("Not in force yet: the daemon is at {}.", level.label()).into())
             }
-            None if self.daemon.daemon_has_no_levels() => Some(
+            None if self.shared.daemon.daemon_has_no_levels() => Some(
                 "Not in force: this daemon is older and has no levels until it is restarted, \
                  which closes every terminal."
                     .into(),
             ),
             None => Some("The daemon has not said which level it is at yet.".into()),
         };
-        let problem = if self.daemon.saves_settings() {
+        let problem = if self.shared.daemon.saves_settings() {
             model.daemon_unsaved().approval_level().map(|unsaved| {
                 format!(
                     "Could not save {}. Still {}; trying again.",
@@ -472,7 +473,7 @@ impl WorkspaceView {
         RowState {
             options,
             selected: ApprovalLevel::ALL.iter().position(|&level| level == chosen),
-            highlighted: self.settings.option_cursor,
+            highlighted: self.win.settings.option_cursor,
             info: differs
                 .is_none()
                 .then(|| "In force. Requests already waiting stay waiting.".into()),
@@ -484,10 +485,10 @@ impl WorkspaceView {
 
     /// Adds what a setting the daemon applies has to say.
     fn daemon_state_of(&self, state: RowState, unsaved: Option<SharedString>) -> RowState {
-        let nowhere = (!self.daemon.saves_settings()).then(|| NOWHERE.into());
+        let nowhere = (!self.shared.daemon.saves_settings()).then(|| NOWHERE.into());
         RowState {
             problem: unsaved.or(nowhere),
-            warning: (self.daemon.daemon_takes_settings() == Some(false))
+            warning: (self.shared.daemon.daemon_takes_settings() == Some(false))
                 .then(|| OLD_DAEMON.into()),
             ..state
         }

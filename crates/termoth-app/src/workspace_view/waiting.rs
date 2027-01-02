@@ -19,7 +19,7 @@ impl WorkspaceView {
     /// Whether and why `pane_id` waits for the person, for any surface that shows it.
     #[must_use]
     pub fn pane_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
-        let status = self.panes.get(&pane_id)?.status;
+        let status = self.shared.panes.get(&pane_id)?.status;
         self.waiting_with_status(pane_id, status)
     }
 
@@ -27,7 +27,7 @@ impl WorkspaceView {
     pub(super) fn pane_needs_you(&self, pane_id: PaneId) -> Option<Waiting> {
         self.pane_waiting(pane_id).or_else(|| {
             let reported = self.agent_kind(pane_id).is_some()
-                && self.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
+                && self.shared.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
             reported.then_some(Waiting {
                 reason: WaitReason::Attention,
                 since_ms: None,
@@ -45,21 +45,22 @@ impl WorkspaceView {
         pane_waiting(
             pane_id,
             status,
-            &self.control_plane.pending_asks,
-            |id| self.control_plane.is_optimistic_approval(id),
-            self.waiting_seen_ms.get(&pane_id).copied(),
+            &self.shared.control_plane.pending_asks,
+            |id| self.shared.control_plane.is_optimistic_approval(id),
+            self.shared.waiting_seen_ms.get(&pane_id).copied(),
         )
     }
 
     /// Records when a pane was seen to start waiting; call only on a live event, for a pane that
     /// was not waiting before it.
     pub(super) fn note_waiting_started(&mut self, pane_id: PaneId) {
-        self.waiting_seen_ms.insert(pane_id, unix_now_ms());
+        self.shared.waiting_seen_ms.insert(pane_id, unix_now_ms());
     }
 
     /// A terminal the daemon no longer lists after a reconnect has ended, and waits for nobody.
     pub(super) fn drop_dead_pane_status(&mut self, live: &HashSet<PaneId>, cx: &mut Context<Self>) {
         let dead: Vec<PaneId> = self
+            .shared
             .panes
             .keys()
             .filter(|pane_id| !live.contains(pane_id))
@@ -67,19 +68,19 @@ impl WorkspaceView {
             .collect();
         for pane_id in dead {
             // An exit already heard keeps its code.
-            if let Some(entry) = self.panes.get_mut(&pane_id)
+            if let Some(entry) = self.shared.panes.get_mut(&pane_id)
                 && !matches!(entry.status, PaneStatus::Exited { .. })
             {
                 entry.status = PaneStatus::Exited { code: UNKNOWN_EXIT };
             }
-            self.agent_bar.forget(pane_id);
+            self.shared.agent_bar.forget(pane_id);
             self.sync_pane_attention(pane_id, cx);
         }
     }
 
     pub(super) fn forget_ended_wait(&mut self, pane_id: PaneId) {
         if self.pane_waiting(pane_id).is_none() {
-            self.waiting_seen_ms.remove(&pane_id);
+            self.shared.waiting_seen_ms.remove(&pane_id);
         }
     }
 
@@ -102,7 +103,8 @@ impl WorkspaceView {
     }
 
     pub(super) fn any_pane_waiting(&self) -> bool {
-        self.panes
+        self.shared
+            .panes
             .keys()
             .any(|pane_id| self.pane_waiting(*pane_id).is_some())
     }
@@ -116,6 +118,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let queue = self
+            .win
             .workspace
             .projects()
             .iter()
@@ -128,9 +131,13 @@ impl WorkspaceView {
             })
             .collect();
         // A pane Settings covers is not on screen, so it is not skipped.
-        let on_screen = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
-            && !self.control_plane.settings_shown;
-        let current = on_screen.then(|| self.workspace.active_pane()).flatten();
+        let on_screen = matches!(
+            self.shared.control_plane.surface_mode,
+            SurfaceMode::Terminal
+        ) && !self.shared.control_plane.settings_shown;
+        let current = on_screen
+            .then(|| self.win.workspace.active_pane())
+            .flatten();
         if let Some(pane_id) = next_waiting(queue, current) {
             self.jump_to_waiting(pane_id, trigger, window, cx);
         }
@@ -144,9 +151,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_reveal = self.sidebar_open.then_some(pane_id);
+        self.win.sidebar_reveal = self.win.sidebar_open.then_some(pane_id);
         // The keyboard goes to another pane, so the find bar cannot stay open.
-        if self.find_bar.open && self.workspace.active_pane() != Some(pane_id) {
+        if self.win.find_bar.open && self.win.workspace.active_pane() != Some(pane_id) {
             self.end_find(cx);
         }
         self.jump_to_pane(pane_id, trigger, window, cx);
@@ -159,15 +166,15 @@ impl WorkspaceView {
         projects: &[SidebarProjectItem],
         window: &mut Window,
     ) {
-        let Some(pane_id) = self.sidebar_reveal else {
+        let Some(pane_id) = self.win.sidebar_reveal else {
             return;
         };
-        let laid_out = reveal_pane_row(theme, projects, pane_id, &self.sidebar_scroll);
+        let laid_out = reveal_pane_row(theme, projects, pane_id, &self.win.sidebar_scroll);
         let now = Instant::now();
-        if !laid_out || self.section_motion.values().any(|m| m.is_running(now)) {
+        if !laid_out || self.win.section_motion.values().any(|m| m.is_running(now)) {
             window.request_animation_frame();
         } else {
-            self.sidebar_reveal = None;
+            self.win.sidebar_reveal = None;
         }
     }
 }

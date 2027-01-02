@@ -111,7 +111,7 @@ pub(super) fn find_bar_actions(view: &WeakEntity<WorkspaceView>) -> FindBarActio
     FindBarActions {
         on_focus: action(|this, window, cx| this.sync_focus(window, cx)),
         on_toggle_case: action(|this, window, cx| {
-            this.find_bar.toggle_case_sensitive();
+            this.win.find_bar.toggle_case_sensitive();
             this.find_changed(When::Now, cx);
             this.sync_focus(window, cx);
         }),
@@ -129,54 +129,54 @@ pub(super) fn find_bar_actions(view: &WeakEntity<WorkspaceView>) -> FindBarActio
 
 impl WorkspaceView {
     fn canvas_of(&self, pane: Option<PaneId>) -> Option<Entity<TerminalCanvas>> {
-        pane.and_then(|id| self.panes.get(&id))
+        pane.and_then(|id| self.shared.panes.get(&id))
             .map(|entry| entry.canvas.clone())
     }
 
     fn active_canvas(&self) -> Option<Entity<TerminalCanvas>> {
-        self.canvas_of(self.workspace.active_pane())
+        self.canvas_of(self.win.workspace.active_pane())
     }
 
     /// The query, its case, the pane or the connection changed.
     pub(super) fn find_changed(&mut self, when: When, cx: &mut Context<Self>) {
-        self.find_search.stop_waiting();
-        let pane = self.workspace.active_pane();
-        if self.find_search.wanted.pane != pane {
+        self.win.find_search.stop_waiting();
+        let pane = self.win.workspace.active_pane();
+        if self.win.find_search.wanted.pane != pane {
             self.close_daemon_search();
         }
-        let connected = self.daemon.accepts_pane_ops();
-        self.find_bar.screen_only = connected && !self.daemon.takes_find();
+        let connected = self.shared.daemon.accepts_pane_ops();
+        self.win.find_bar.screen_only = connected && !self.shared.daemon.takes_find();
         let Some(canvas) = self.canvas_of(pane) else {
-            self.find_bar.status = FindStatus::Idle;
+            self.win.find_bar.status = FindStatus::Idle;
             return;
         };
-        let query = self.find_bar.query.clone();
+        let query = self.win.find_bar.query.clone();
         let empty = query.is_empty();
-        let case_sensitive = self.find_bar.case_sensitive;
+        let case_sensitive = self.win.find_bar.case_sensitive;
         // The visible matches show at once; the daemon only chooses one and counts.
         canvas.update(cx, |canvas, cx| {
             canvas.set_search_query(query, case_sensitive, cx);
         });
-        if self.find_bar.screen_only {
+        if self.win.find_bar.screen_only {
             let summary = canvas.update(cx, |canvas, cx| {
                 canvas.follow_visible_match(cx);
                 canvas.search_match_summary()
             });
-            self.find_bar.show_screen_summary(summary);
+            self.win.find_bar.show_screen_summary(summary);
             return;
         }
         canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         if empty {
             self.close_daemon_search();
-            self.find_bar.status = FindStatus::Idle;
+            self.win.find_bar.status = FindStatus::Idle;
         } else if !connected {
-            self.find_bar.status = FindStatus::Disconnected;
+            self.win.find_bar.status = FindStatus::Disconnected;
         } else {
-            self.find_bar.status = FindStatus::Searching { slow: false };
+            self.win.find_bar.status = FindStatus::Searching { slow: false };
             match when {
                 When::Now => self.send_find(FindStep::Nearest, cx),
                 When::AfterPause => {
-                    self.find_search.unsent = Some(cx.spawn(async move |this, cx| {
+                    self.win.find_search.unsent = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(TYPING_PAUSE).await;
                         // A closed window has nothing left to search.
                         let _ = this.update(cx, |this, cx| {
@@ -190,30 +190,30 @@ impl WorkspaceView {
 
     /// Asks the daemon at once for what is typed.
     fn send_find(&mut self, step: FindStep, cx: &mut Context<Self>) {
-        self.find_search.unsent = None;
-        let Some(pane_id) = self.workspace.active_pane() else {
-            self.find_search.stop_waiting();
-            self.find_bar.status = FindStatus::Idle;
+        self.win.find_search.unsent = None;
+        let Some(pane_id) = self.win.workspace.active_pane() else {
+            self.win.find_search.stop_waiting();
+            self.win.find_bar.status = FindStatus::Idle;
             cx.notify();
             return;
         };
-        let ticket = self.find_search.wanted.ask(pane_id);
-        let sent = self.daemon.find_in_pane(FindRequest {
+        let ticket = self.win.find_search.wanted.ask(pane_id);
+        let sent = self.shared.daemon.find_in_pane(FindRequest {
             pane_id,
-            query: self.find_bar.query.clone(),
-            case_sensitive: self.find_bar.case_sensitive,
+            query: self.win.find_bar.query.clone(),
+            case_sensitive: self.win.find_bar.case_sensitive,
             step,
             ticket,
         });
         if !sent {
-            self.find_search.stop_waiting();
-            self.find_bar.status = FindStatus::Disconnected;
-        } else if self.find_bar.status == (FindStatus::Searching { slow: false }) {
-            self.find_search.slow = Some(cx.spawn(async move |this, cx| {
+            self.win.find_search.stop_waiting();
+            self.win.find_bar.status = FindStatus::Disconnected;
+        } else if self.win.find_bar.status == (FindStatus::Searching { slow: false }) {
+            self.win.find_search.slow = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SLOW_AFTER).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.find_bar.status == (FindStatus::Searching { slow: false }) {
-                        this.find_bar.status = FindStatus::Searching { slow: true };
+                    if this.win.find_bar.status == (FindStatus::Searching { slow: false }) {
+                        this.win.find_bar.status = FindStatus::Searching { slow: true };
                         cx.notify();
                     }
                 });
@@ -224,11 +224,11 @@ impl WorkspaceView {
 
     /// Ends the daemon's search, which leaves its view where the match is.
     fn close_daemon_search(&mut self) {
-        if let Some(pane_id) = self.find_search.wanted.pane.take()
-            && self.panes.contains_key(&pane_id)
+        if let Some(pane_id) = self.win.find_search.wanted.pane.take()
+            && self.shared.panes.contains_key(&pane_id)
         {
             // No answer to this is wanted. Without a connection there is no search to end.
-            self.daemon.find_in_pane(FindRequest {
+            self.shared.daemon.find_in_pane(FindRequest {
                 pane_id,
                 query: String::new(),
                 case_sensitive: false,
@@ -239,15 +239,15 @@ impl WorkspaceView {
     }
 
     pub(super) fn find_answered(&mut self, ticket: u64, reply: FindReply, cx: &mut Context<Self>) {
-        let active = self.workspace.active_pane();
-        if !self.find_bar.open {
+        let active = self.win.workspace.active_pane();
+        if !self.win.find_bar.open {
             return;
         }
-        let Some(pane_id) = self.find_search.wanted.answers(ticket, active) else {
+        let Some(pane_id) = self.win.find_search.wanted.answers(ticket, active) else {
             return;
         };
-        self.find_search.slow = None;
-        self.find_search.wanted.out = false;
+        self.win.find_search.slow = None;
+        self.win.find_search.wanted.out = false;
         let canvas = self.canvas_of(Some(pane_id));
         match reply {
             FindReply::Answered(FindOutcome::Found {
@@ -255,7 +255,7 @@ impl WorkspaceView {
                 more,
                 selected,
             }) => {
-                self.find_bar.status = FindStatus::History {
+                self.win.find_bar.status = FindStatus::History {
                     index: selected.map_or(0, |hit| hit.index),
                     total,
                     more,
@@ -265,49 +265,49 @@ impl WorkspaceView {
                         canvas.follow_history_match(selected.is_some(), cx)
                     });
                 }
-                if let Some(step) = self.find_search.next_queued() {
+                if let Some(step) = self.win.find_search.next_queued() {
                     self.send_find(step, cx);
                 }
             }
             // Not replaced by a request of this window, whose ticket would be newer: another
             // window searches the pane, or the daemon let go of it.
             FindReply::Answered(FindOutcome::Stopped) => {
-                self.find_search.steps = 0;
-                self.find_bar.status = FindStatus::Stopped;
+                self.win.find_search.steps = 0;
+                self.win.find_bar.status = FindStatus::Stopped;
                 if let Some(canvas) = canvas {
                     canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
                 }
             }
             FindReply::Unsupported => {
-                self.find_search.steps = 0;
-                self.find_bar.screen_only = true;
+                self.win.find_search.steps = 0;
+                self.win.find_bar.screen_only = true;
                 if let Some(canvas) = canvas {
                     let summary = canvas.update(cx, |canvas, cx| {
                         canvas.follow_visible_match(cx);
                         canvas.search_match_summary()
                     });
-                    self.find_bar.show_screen_summary(summary);
+                    self.win.find_bar.show_screen_summary(summary);
                 }
             }
             FindReply::Failed => {
-                self.find_search.steps = 0;
-                self.find_bar.status = FindStatus::Failed;
+                self.win.find_search.steps = 0;
+                self.win.find_bar.status = FindStatus::Failed;
             }
         }
         cx.notify();
     }
 
     pub(super) fn find_disconnected(&mut self, cx: &mut Context<Self>) {
-        if !self.find_bar.open {
+        if !self.win.find_bar.open {
             return;
         }
-        self.find_search.stop_waiting();
-        self.find_search.wanted.pane = None;
-        self.find_bar.screen_only = false;
+        self.win.find_search.stop_waiting();
+        self.win.find_search.wanted.pane = None;
+        self.win.find_bar.screen_only = false;
         if let Some(canvas) = self.active_canvas() {
             canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         }
-        self.find_bar.status = if self.find_bar.query.is_empty() {
+        self.win.find_bar.status = if self.win.find_bar.query.is_empty() {
             FindStatus::Idle
         } else {
             FindStatus::Disconnected
@@ -319,11 +319,11 @@ impl WorkspaceView {
     /// is not asked again: any request moves the selection, and takes back a search another
     /// window has now.
     pub(super) fn find_pane_attached(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if self.find_bar.open
-            && self.workspace.active_pane() == Some(pane_id)
-            && (self.find_search.wanted.pane != Some(pane_id)
+        if self.win.find_bar.open
+            && self.win.workspace.active_pane() == Some(pane_id)
+            && (self.win.find_search.wanted.pane != Some(pane_id)
                 || !matches!(
-                    self.find_bar.status,
+                    self.win.find_bar.status,
                     FindStatus::History { .. } | FindStatus::Stopped
                 ))
         {
@@ -338,18 +338,22 @@ impl WorkspaceView {
         pane_id: PaneId,
         cx: &mut Context<Self>,
     ) {
-        if self.find_bar.open
-            && self.workspace.active_pane() == Some(pane_id)
+        if self.win.find_bar.open
+            && self.win.workspace.active_pane() == Some(pane_id)
             && let Some(canvas) = self.active_canvas()
         {
-            let before = self.find_bar.status;
-            if self.find_bar.screen_only {
+            let before = self.win.find_bar.status;
+            if self.win.find_bar.screen_only {
                 let summary = canvas.read(cx).search_match_summary();
-                self.find_bar.show_screen_summary(summary);
+                self.win.find_bar.show_screen_summary(summary);
             }
             let (chosen, height) = canvas.read(cx).chosen_match_area();
-            if self.find_bar.status != before
-                || self.find_bar.position.moves_for(chosen, height.as_f32())
+            if self.win.find_bar.status != before
+                || self
+                    .win
+                    .find_bar
+                    .position
+                    .moves_for(chosen, height.as_f32())
             {
                 cx.notify();
             }
@@ -361,20 +365,20 @@ impl WorkspaceView {
         prev_pane: Option<PaneId>,
         cx: &mut Context<Self>,
     ) {
-        if !self.find_bar.open || prev_pane == self.workspace.active_pane() {
+        if !self.win.find_bar.open || prev_pane == self.win.workspace.active_pane() {
             return;
         }
         if let Some(old_canvas) = self.canvas_of(prev_pane) {
             old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
         }
-        self.find_bar.position.reset();
+        self.win.find_bar.position.reset();
         self.find_changed(When::Now, cx);
     }
 
     pub(super) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.leave_settings(window, cx);
-        self.find_bar.open();
+        self.win.find_bar.open();
         self.find_changed(When::Now, cx);
         self.sync_focus(window, cx);
     }
@@ -382,6 +386,7 @@ impl WorkspaceView {
     /// Closes the bar's search and highlights; the caller gives the focus back.
     pub(super) fn end_find(&mut self, cx: &mut Context<Self>) {
         let canvases: Vec<Entity<TerminalCanvas>> = self
+            .shared
             .panes
             .values()
             .map(|entry| entry.canvas.clone())
@@ -389,9 +394,9 @@ impl WorkspaceView {
         for canvas in canvases {
             canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
         }
-        self.find_search.stop_waiting();
+        self.win.find_search.stop_waiting();
         self.close_daemon_search();
-        self.find_bar.close();
+        self.win.find_bar.close();
     }
 
     pub(super) fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,7 +405,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_bar.open {
+        if self.win.find_bar.open {
             self.close_find_bar(window, cx);
         } else {
             self.open_find_bar(window, cx);
@@ -417,10 +422,10 @@ impl WorkspaceView {
 
     /// `Enter` and the arrows, which act at once on what is typed.
     fn find_step(&mut self, step: FindStep, cx: &mut Context<Self>) {
-        if self.find_bar.query.is_empty() {
+        if self.win.find_bar.query.is_empty() {
             return;
         }
-        if self.find_bar.screen_only {
+        if self.win.find_bar.screen_only {
             let Some(canvas) = self.active_canvas() else {
                 return;
             };
@@ -432,19 +437,19 @@ impl WorkspaceView {
                 };
                 canvas.search_match_summary()
             });
-            self.find_bar.show_screen_summary(summary);
+            self.win.find_bar.show_screen_summary(summary);
             return;
         }
         // Typed and not answered yet: the answer selects the first match, as it does without a
         // press, and the presses count from there.
-        if self.find_search.unsent.is_some() {
-            self.find_search.queue(step);
+        if self.win.find_search.unsent.is_some() {
+            self.win.find_search.queue(step);
             self.send_find(FindStep::Nearest, cx);
-        } else if self.find_search.wanted.out {
-            self.find_search.queue(step);
+        } else if self.win.find_search.wanted.out {
+            self.win.find_search.queue(step);
         } else {
-            if !matches!(self.find_bar.status, FindStatus::History { .. }) {
-                self.find_bar.status = FindStatus::Searching { slow: false };
+            if !matches!(self.win.find_bar.status, FindStatus::History { .. }) {
+                self.win.find_bar.status = FindStatus::Searching { slow: false };
             }
             self.send_find(step, cx);
         }

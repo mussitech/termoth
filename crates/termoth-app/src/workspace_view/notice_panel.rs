@@ -15,19 +15,20 @@ use crate::chrome::notice_panel::{NoticePanelModel, render_notice_panel};
 
 impl WorkspaceView {
     pub(super) fn notices_open(&self) -> bool {
-        self.context_menu
+        self.win
+            .context_menu
             .is_some_and(|menu| menu.kind == ContextMenuKind::Notices)
     }
 
     pub(super) fn open_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = self.notices.list().into_iter().next() else {
+        let Some(first) = self.win.notices.list().into_iter().next() else {
             return;
         };
         // The `Enter` that opened it from the palette must not dismiss as it repeats.
-        self.enter_repeat_guard.arm(Instant::now());
-        self.confirmation_scroll = ScrollHandle::new();
+        self.win.enter_repeat_guard.arm(Instant::now());
+        self.win.confirmation_scroll = ScrollHandle::new();
         self.open_context_menu(ContextMenuKind::Notices, Point::default(), window, cx);
-        self.notices.focused = Some(first);
+        self.win.notices.focused = Some(first);
     }
 
     pub(super) fn dismiss_notice(
@@ -36,14 +37,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.notices.dismiss(notice);
+        self.win.notices.dismiss(notice);
         self.close_empty_notices(window, cx);
         cx.notify();
     }
 
     /// The last one can also leave by itself, as once connected.
     pub(super) fn close_empty_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notices_open() && self.notices.list().is_empty() {
+        if self.notices_open() && self.win.notices.list().is_empty() {
             self.dismiss_context_menu(window, cx);
         }
     }
@@ -60,8 +61,9 @@ impl WorkspaceView {
         if !self.notices_open() {
             return false;
         }
-        let list = self.notices.list();
+        let list = self.win.notices.list();
         let at = self
+            .win
             .notices
             .focused
             .as_ref()
@@ -77,23 +79,23 @@ impl WorkspaceView {
                         (at + 1).min(last)
                     }
                 });
-                self.notices.focused = list.get(next).cloned();
-                self.confirmation_scroll.scroll_to_item(next);
+                self.win.notices.focused = list.get(next).cloned();
+                self.win.confirmation_scroll.scroll_to_item(next);
             }
             "enter" | "space" if !held => {
                 let Some(at) = at else {
                     return true;
                 };
-                self.notices.dismiss(&list[at]);
-                let left = self.notices.list();
-                self.notices.focused = left.get(at.min(left.len().saturating_sub(1))).cloned();
+                self.win.notices.dismiss(&list[at]);
+                let left = self.win.notices.list();
+                self.win.notices.focused = left.get(at.min(left.len().saturating_sub(1))).cloned();
                 // X11 does not say that a key is held, and the repeat of the press that closed
                 // the panel must not reach the terminal.
                 if left.is_empty() || cx.compositor_name() == "X11" {
                     if key == "enter" {
-                        self.enter_repeat_guard.arm(Instant::now());
+                        self.win.enter_repeat_guard.arm(Instant::now());
                     } else {
-                        self.enter_repeat_guard.arm_space(Instant::now());
+                        self.win.enter_repeat_guard.arm_space(Instant::now());
                     }
                 }
                 self.close_empty_notices(window, cx);
@@ -124,16 +126,16 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        let notices = self.notices.list();
+        let notices = self.win.notices.list();
         let model = NoticePanelModel {
             notices: &notices,
-            focused: self.notices.focused.as_ref(),
+            focused: self.win.notices.focused.as_ref(),
             viewport,
         };
         Some(render_notice_panel(
             theme,
             &model,
-            &self.confirmation_scroll,
+            &self.win.confirmation_scroll,
             &on_dismiss,
             &on_close,
         ))
