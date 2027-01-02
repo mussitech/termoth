@@ -27,7 +27,9 @@ enum Front {
 }
 
 /// The name of the program that reads the pane's input, from the pane's `first` process. `None`
-/// when that is not certain. `hears` says whether what is typed may reach a process.
+/// when that is not certain. `hears` says whether what is typed may reach a process, and `by_file`
+/// whether its name comes from its program's file: without one, anything may have set the name, so
+/// a foreground leader is not named.
 ///
 /// A foreground group is read by its leader. A shell that leads one, other than the pane's first
 /// process, must be the only member that may hear and have no way to another place beside it: a
@@ -42,13 +44,14 @@ fn program_in_front(
     front: Front,
     name: impl Fn(u32) -> Option<String>,
     hears: impl Fn(u32) -> bool,
+    by_file: impl Fn(u32) -> bool,
 ) -> Option<String> {
     #[cfg(all(windows, not(test)))]
-    let _ = hears;
+    let _ = (hears, by_file);
     match front {
         #[cfg(any(not(windows), test))]
         Front::Group(group) => {
-            let leader = name(group)?;
+            let leader = name(group).filter(|_| by_file(group))?;
             let mut others = processes
                 .iter()
                 .filter(|process| process.pid != group && process.group == Some(group));
@@ -138,6 +141,8 @@ pub(crate) fn read(first: u32, group: Option<u32>) -> Option<String> {
         Front::Group(group),
         termoth_pty::process_name,
         termoth_pty::may_read_terminal,
+        // On macOS the kernel's name is that of the file that was run.
+        |pid| !cfg!(target_os = "linux") || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok(),
     )
 }
 
@@ -164,7 +169,7 @@ pub(crate) fn read(first: u32, _group: Option<u32>) -> Option<String> {
         let process = system.process(Pid::from_u32(pid))?;
         Some(process.name().to_string_lossy().into_owned())
     };
-    program_in_front(&processes, first, Front::Tree, name, |_| true)
+    program_in_front(&processes, first, Front::Tree, name, |_| true, |_| true)
 }
 
 /// No way to ask here.
@@ -178,7 +183,8 @@ mod tests {
     use super::*;
 
     /// (pid, parent, group, name); the pane's first process is 10. A name starting with `|`
-    /// is of a process whose input is not the terminal.
+    /// is of a process whose input is not the terminal, one starting with `?` of a process whose
+    /// program's file cannot be read.
     type Case = (
         &'static str,
         &'static [(u32, u32, u32, &'static str)],
@@ -266,6 +272,18 @@ mod tests {
             ),
             ("leader gone", &[(10, 1, 10, "zsh")], Group(99), None),
             (
+                "shell with no program file",
+                &[(10, 1, 10, "?zsh")],
+                Group(10),
+                None,
+            ),
+            (
+                "node with no program file",
+                &[(10, 1, 10, "zsh"), (11, 10, 11, "?node")],
+                Group(11),
+                None,
+            ),
+            (
                 "windows single shell",
                 &[(10, 1, 0, "pwsh.exe")],
                 Tree,
@@ -339,8 +357,9 @@ mod tests {
                 &processes,
                 10,
                 front,
-                |pid| Some(raw(pid)?.trim_start_matches('|').to_owned()),
+                |pid| Some(raw(pid)?.trim_start_matches(['|', '?']).to_owned()),
                 |pid| raw(pid).is_some_and(|name| !name.starts_with('|')),
+                |pid| raw(pid).is_some_and(|name| !name.starts_with('?')),
             );
             assert_eq!(found.as_deref(), expected, "{case}");
         }
