@@ -108,12 +108,18 @@ pub(crate) fn card_text(
     };
     let title = redact(title);
     let command = without_titled_notice(&title, command);
+    let preview = one_line(command);
+    // Opened, the reason stands on its own line, apart from the command or plan.
+    let detail = match split_reason(&redacted) {
+        Some((command, reason)) if is_hook && !cut => format!("{command}\n\n\u{2014} {reason}"),
+        _ => redacted.clone(),
+    };
     CardText {
         title: title_line(&title),
         reason: one_line(reason),
-        preview: one_line(command),
+        preview,
         cut,
-        detail: redacted,
+        detail,
     }
 }
 

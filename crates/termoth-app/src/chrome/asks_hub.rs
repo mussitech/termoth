@@ -695,6 +695,20 @@ pub(crate) fn render_ask_summary_preview(
     })
 }
 
+/// The height of an opened payload in Pending Asks, at least.
+const INSPECT_PX: f32 = 164.0;
+/// What the Pending Asks modal holds around an opened payload.
+const KEPT_AROUND_TEXT_PX: f32 = 360.0;
+
+/// Whether the redacted text is all there is to read, as of a plan.
+fn text_only(item: &AsksHubAskItem) -> bool {
+    !item.resolvable
+        || matches!(
+            item.exact,
+            Some(ExactContent::Unavailable | ExactContent::Failed)
+        )
+}
+
 /// The expanded body of a card: the exact command of an approval above the redacted payload.
 pub(crate) fn render_ask_expanded(
     theme: &TermothTheme,
@@ -1393,6 +1407,21 @@ pub fn render_asks_hub(
             .items
             .iter()
             .any(|item| item.expanded && item.resolvable);
+    let vh = f32::from(viewport_size.height);
+    // The top keeps clear of the window's own buttons.
+    let (above, below) = if short { (36.0, 8.0) } else { (52.0, 36.0) };
+    // A payload that is all there is to read takes the window's free height.
+    let reading = model
+        .items
+        .iter()
+        .any(|item| item.expanded && text_only(item));
+    let max_modal_h = if !vh.is_finite() {
+        540.0
+    } else if reading {
+        (vh - above - below).max(220.0)
+    } else {
+        (vh - above - below).clamp(220.0, 540.0)
+    };
     // The command needs the room; a failure is still said.
     let feedback = model
         .feedback
@@ -1591,7 +1620,11 @@ pub fn render_asks_hub(
                     theme,
                     item,
                     "asks-hub",
-                    164.0,
+                    if text_only(item) {
+                        (max_modal_h - KEPT_AROUND_TEXT_PX).max(INSPECT_PX)
+                    } else {
+                        INSPECT_PX
+                    },
                     scroll_handle,
                 ));
             } else if !item.summary_detail.is_empty() {
@@ -1963,20 +1996,11 @@ pub fn render_asks_hub(
         );
 
     let vw = f32::from(viewport_size.width);
-    let vh = f32::from(viewport_size.height);
     let card_w = if vw.is_finite() {
         (vw - 32.0).clamp(280.0, 620.0)
     } else {
         620.0
     };
-    // The top keeps clear of the window's own buttons.
-    let (above, below) = if short { (36.0, 8.0) } else { (52.0, 36.0) };
-    let max_modal_h = if vh.is_finite() {
-        (vh - above - below).clamp(220.0, 540.0)
-    } else {
-        540.0
-    };
-
     let mut modal_card = div()
         .id("termoth-asks-hub-card")
         .w(px(card_w))

@@ -87,7 +87,7 @@ pub(crate) fn render_exact_command_block(
 fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyElement {
     let (status, color, accent) = match content {
         ExactContent::Failed => (
-            "Exact command not available: the request to the daemon failed",
+            "Exact command request failed \u{b7} secrets are hidden in the text below",
             style.error,
             style.error.alpha(0.42),
         ),
