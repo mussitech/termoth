@@ -2,6 +2,7 @@ mod agent_bar;
 mod app_activate;
 mod app_link;
 mod app_quit;
+mod canvas_binding;
 mod close_stake;
 mod daemon_pump;
 mod daemon_settings;
@@ -49,8 +50,8 @@ use gpui::{
     Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, IsZero as _,
     KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Size,
-    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window, canvas, div, px,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Task, WeakEntity, Window,
+    canvas, div, px,
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
@@ -267,7 +268,6 @@ pub fn should_suppress_post_drop_click(last_drag_end: Option<Instant>, now: Inst
 
 struct PaneEntry {
     canvas: Entity<TerminalCanvas>,
-    _canvas_sub: Subscription,
     status: PaneStatus,
     title: Option<String>,
     cwd: Option<String>,
@@ -704,6 +704,7 @@ impl WorkspaceView {
                 handle: None,
                 control_plane: ControlPlaneView::for_window(key),
                 workspace: WorkspaceTree::new(),
+                canvases: HashMap::new(),
                 daemon_restart_dialog: None,
                 notices: FooterNotices::default(),
                 hook_inspector: HookInspectorState::default(),
@@ -3734,6 +3735,7 @@ impl WorkspaceView {
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
+        self.win.canvases.clear();
         self.win.workspace = WorkspaceTree::new();
         // The terminals were listed before this window had the turn, so what the file says was
         // opened is looked at once more, with a new list.
@@ -3817,6 +3819,10 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::Resize(size) => {
+                // Only the window that shows a terminal sizes it.
+                if !self.win.workspace.contains_pane(pane_id) {
+                    return;
+                }
                 let prev = self
                     .shared
                     .read(cx)
@@ -4237,11 +4243,13 @@ impl WorkspaceView {
         pane_id: PaneId,
         cols: u16,
         rows: u16,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalCanvas>> {
         if let Some(entry) = self.shared.read(cx).panes.get(&pane_id) {
-            return Some(entry.canvas.clone());
+            let canvas = entry.canvas.clone();
+            self.bind_canvas(pane_id, &canvas, window, cx);
+            return Some(canvas);
         }
         let viewport = match TerminalViewport::new(cols, rows)
             .or_else(|_| TerminalViewport::new(DEFAULT_COLS, DEFAULT_ROWS))
@@ -4263,14 +4271,10 @@ impl WorkspaceView {
             );
             canvas
         });
-        let canvas_sub =
-            cx.subscribe_in(&canvas, window, move |view, canvas, event, window, cx| {
-                view.handle_canvas_event(pane_id, canvas, event, window, cx);
-            });
+        self.bind_canvas(pane_id, &canvas, window, cx);
         let entry = PaneEntry {
             canvas: canvas.clone(),
             told_cwd: false,
-            _canvas_sub: canvas_sub,
             status: PaneStatus::Idle,
             title: None,
             cwd: None,
@@ -4402,17 +4406,7 @@ impl WorkspaceView {
                     .is_ok()
                 {
                     let close_outcome = self.win.workspace.close_pane(replacing_pane);
-                    if let Some(removed) = self
-                        .shared
-                        .update(cx, |shared, _| shared.panes.remove(&replacing_pane))
-                    {
-                        removed
-                            .canvas
-                            .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-                    }
-                    self.shared.update(cx, |shared, _| {
-                        shared.last_reported_sizes.remove(&replacing_pane)
-                    });
+                    self.discard_pane(replacing_pane, window, cx);
                     if let Ok(ClosePaneOutcome::Promoted {
                         new_active_pane, ..
                     }) = close_outcome
@@ -4749,16 +4743,7 @@ impl WorkspaceView {
         }
         for pane_id in pane_ids {
             let _ = self.win.workspace.close_pane(pane_id);
-            if let Some(removed) = self
-                .shared
-                .update(cx, |shared, _| shared.panes.remove(&pane_id))
-            {
-                removed
-                    .canvas
-                    .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-            }
-            self.shared
-                .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+            self.discard_pane(pane_id, window, cx);
             self.cleanup_closed_pane_control_plane(pane_id, cx);
             self.shared.read(cx).daemon.close_pane(pane_id, false);
         }
@@ -4814,16 +4799,7 @@ impl WorkspaceView {
         }));
         self.win.resume.standing_in.remove(&project_id);
         for pane_id in pane_ids {
-            if let Some(removed) = self
-                .shared
-                .update(cx, |shared, _| shared.panes.remove(&pane_id))
-            {
-                removed
-                    .canvas
-                    .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-            }
-            self.shared
-                .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+            self.discard_pane(pane_id, window, cx);
             self.cleanup_closed_pane_control_plane(pane_id, cx);
             self.shared.read(cx).daemon.close_pane(pane_id, false);
         }
@@ -4848,16 +4824,7 @@ impl WorkspaceView {
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.win.workspace.active_pane();
         let close_outcome = self.win.workspace.close_pane(pane_id);
-        if let Some(removed) = self
-            .shared
-            .update(cx, |shared, _| shared.panes.remove(&pane_id))
-        {
-            removed
-                .canvas
-                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-        }
-        self.shared
-            .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+        self.discard_pane(pane_id, window, cx);
         self.cleanup_closed_pane_control_plane(pane_id, cx);
         if let Ok(ClosePaneOutcome::Promoted {
             new_active_pane, ..
@@ -5069,12 +5036,9 @@ impl WorkspaceView {
             .map(|tab| tab.root.pane_ids().into_iter().collect())
             .unwrap_or_default();
         let hidden_canvases: Vec<Entity<TerminalCanvas>> = self
-            .shared
-            .read(cx)
-            .panes
-            .iter()
-            .filter(|&(&pane_id, _)| !visible.contains(&pane_id))
-            .map(|(_, entry)| entry.canvas.clone())
+            .bound_canvases(cx)
+            .filter(|(pane_id, _)| !visible.contains(pane_id))
+            .map(|(_, canvas)| canvas)
             .collect();
         for canvas in hidden_canvases {
             if let Some(win) = window.as_deref_mut() {
@@ -8940,9 +8904,8 @@ impl Render for WorkspaceView {
                         this.win.arrow_down.release_may_be_lost(Instant::now());
                     }
                     this.win.command_down = event.modifiers.platform;
-                    let panes = this.shared.read(cx).panes.values();
-                    let canvases: Vec<_> = panes.map(|pane| pane.canvas.clone()).collect();
-                    for canvas in canvases {
+                    let canvases: Vec<_> = this.bound_canvases(cx).collect();
+                    for (_, canvas) in canvases {
                         canvas.update(cx, |canvas, cx| {
                             canvas.modifiers_changed(event.modifiers, window, cx);
                         });

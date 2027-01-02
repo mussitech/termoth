@@ -10,6 +10,7 @@ use gpui::{AnyWindowHandle, FocusHandle, ScrollHandle, SharedString, Subscriptio
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
+use super::canvas_binding::CanvasBinding;
 use super::deny_field::DenyField;
 use super::held_keys::{ArrowDown, EnterRepeatGuard};
 use super::mthop_notice::MthopNotice;
@@ -45,6 +46,8 @@ pub(super) struct WindowState {
     /// Where a click on a notification comes, once the window is drawn.
     pub(super) handle: Option<AnyWindowHandle>,
     pub(super) workspace: WorkspaceTree,
+    /// This window's hold on the terminals it shows.
+    pub(super) canvases: HashMap<PaneId, CanvasBinding>,
     pub(super) control_plane: ControlPlaneView,
     pub(super) daemon_restart_dialog: Option<DaemonRestartDialog>,
     pub(super) notices: FooterNotices,

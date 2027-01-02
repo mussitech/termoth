@@ -13,8 +13,8 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Style, Styled, Subscription,
     Task, TextAlign, TextRun, TouchPhase, UTF16Selection, UnderlineStyle as GpuiUnderlineStyle,
-    Window, anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad, relative,
-    size, transparent_black,
+    Window, WindowId, anchored, deferred, div, fill, point, prelude::FluentBuilder as _, px, quad,
+    relative, size, transparent_black,
 };
 use smallvec::smallvec;
 use termoth_protocol::{MouseInput, PaneId, PaneStatus, ScrollTo, TerminalSize};
@@ -275,7 +275,8 @@ pub struct TerminalCanvas {
     copy_on_select: bool,
     scrolling: Scrolling,
     program_mouse: ProgramMouse,
-    _activation: Option<Subscription>,
+    /// The window this canvas reports to and is drawn in, and its activation watch there.
+    window: Option<(WindowId, Subscription)>,
     search: ViewportSearch,
     link_hover: Option<LinkHover>,
     /// Only for the text last pointed at.
@@ -385,7 +386,7 @@ impl TerminalCanvas {
             copy_on_select: false,
             scrolling: Scrolling::default(),
             program_mouse: ProgramMouse::default(),
-            _activation: None,
+            window: None,
             search: ViewportSearch::new(),
             link_hover: None,
             path_check: None,
@@ -407,6 +408,42 @@ impl TerminalCanvas {
             last_cell_size: size(px(default_cell_w), px(default_line_h)),
             was_focused: false,
         }
+    }
+
+    /// Makes `window` the one this terminal is drawn in. Leaving another one drops what was of
+    /// it: the textures, the hit area, the pointer and input method state, and the size and focus
+    /// last told, so that the new window says both again.
+    pub fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        if self.window.as_ref().is_some_and(|(bound, _)| *bound == id) {
+            return;
+        }
+        let activation = cx.observe_window_activation(window, Self::window_activated);
+        if self.window.replace((id, activation)).is_none() {
+            return;
+        }
+        let cached = core::mem::take(&mut self.kitty_gpu_cache).into_values();
+        let uploaded = cached.filter(|entry| entry.uploaded);
+        for image in core::mem::take(&mut self.pending_drop_images)
+            .into_iter()
+            .chain(uploaded.map(|entry| entry.image))
+        {
+            cx.drop_image(image, Some(window));
+        }
+        self.viewport.evict_all_images();
+        self.hitbox = None;
+        self.link_hover = None;
+        self.link_press = None;
+        self.link_card = None;
+        self.path_check = None;
+        self.selection_dragging = false;
+        self.program_mouse = ProgramMouse::default();
+        self.ime_marked_text = None;
+        self.ime_selected_utf16 = None;
+        self.was_focused = false;
+        self.last_bounds = None;
+        self.last_reported_size = None;
+        cx.notify();
     }
 
     /// The modifier went down or up: the card and the hand follow without the pointer moving.
@@ -1731,8 +1768,9 @@ impl EntityInputHandler for TerminalCanvas {
 impl Render for TerminalCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        if self._activation.is_none() {
-            self._activation = Some(cx.observe_window_activation(window, Self::window_activated));
+        // A host that never bound it draws it where it is first shown.
+        if self.window.is_none() {
+            self.bind_window(window, cx);
         }
         if opens_links(window.modifiers())
             && let Some(hover) = self.link_hover.as_mut()
