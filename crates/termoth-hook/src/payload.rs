@@ -18,7 +18,7 @@ use termoth_redact::{
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
-use crate::context::file_path_key;
+use crate::context::{file_path_key, is_file_field};
 use crate::exact::EVENT_KEYS;
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
@@ -1679,6 +1679,7 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
                 .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
             target_path: target_path.as_deref(),
             path_key,
+            tool_name: tool_name.as_deref(),
             summary: explicit_summary.as_deref(),
             read_command_line,
             // Without a tool or a path, the root is an event such as a notification, not a call.
@@ -2080,11 +2081,18 @@ struct Call<'a> {
     target_path: Option<&'a str>,
     /// The field a file tool names its file in.
     path_key: Option<&'static str>,
+    tool_name: Option<&'a str>,
     summary: Option<&'a str>,
     /// [`CommandLines`] reads the `CommandLine` fields.
     read_command_line: bool,
     /// Flat shape: the fields of the call are the root's own.
     flat: bool,
+}
+
+impl Call<'_> {
+    fn shapes_a_write(&self, key: &str) -> bool {
+        self.tool_name.is_some_and(|tool| is_file_field(tool, key))
+    }
 }
 
 /// How an undisplayed field is reported.
@@ -2155,10 +2163,12 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
         }
     }
     // Beside a path or in the flat shape, and no command, one unshown string is rated instead of
-    // raising by itself.
+    // raising by itself. A known field of a file tool never runs, whatever its name says.
     let harmless = !has_command
         && (call.target_path.is_some() || call.flat)
-        && if value.is_string() {
+        && if call.shapes_a_write(key) {
+            true
+        } else if value.is_string() {
             !names_runner(key)
         } else {
             written
@@ -2416,8 +2426,10 @@ fn note_omissions(
             && TEXT_KEYS.contains(&key)
             && value.as_str().map(str::trim) == call.summary;
         // What is announced instead of shown is still rated.
+        // What a file tool writes, or says about it, is no path.
         if matches!(effect, FieldEffect::Announce | FieldEffect::Raise)
             && (!has_command || is_secret_key(key))
+            && !call.shapes_a_write(key)
             && let Some(text) = value.as_str()
         {
             rate_as_path(key, text, omissions);
@@ -2430,7 +2442,7 @@ fn note_omissions(
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned);
                 omissions.shown.push(format!("{key}={value}"));
-                if !read && fold_key(key) != "exclude" {
+                if !read && fold_key(key) != "exclude" && !call.shapes_a_write(key) {
                     rate_as_path(key, &value, omissions);
                 }
             }

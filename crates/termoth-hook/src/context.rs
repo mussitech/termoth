@@ -83,9 +83,9 @@ pub(crate) fn file_path_key(tool: &str) -> Option<&'static str> {
     })
 }
 
-/// The one file a call of a file tool writes. `None` for another tool, or a field not known to
-/// only shape that write.
-fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
+/// The fields of a file tool besides its path: what it writes, the first being what ends up in
+/// the file, and what else only shapes that write. None of them runs anything, whatever its name.
+fn file_fields(tool: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     // Antigravity's description of one replacement.
     const REPLACE: &[&str] = &[
         "StartLine",
@@ -99,8 +99,7 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
         "toolAction",
         "toolSummary",
     ];
-    let path = file_path_key(tool)?;
-    let (written, also): (&[&str], &[&str]) = match tool {
+    Some(match tool {
         "Write" => (&["content"], &[]),
         "Edit" => (&["new_string", "old_string"], &["replace_all"]),
         "MultiEdit" => (&["edits"], &[]),
@@ -118,6 +117,8 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
                 "Description",
                 "IsArtifact",
                 "ArtifactMetadata",
+                "CodeMarkupLanguage",
+                "TargetLintErrorIds",
                 "Complexity",
                 "toolAction",
                 "toolSummary",
@@ -126,7 +127,19 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
         "replace_file_content" => (&["ReplacementContent", "TargetContent"], REPLACE),
         "multi_replace_file_content" => (&["ReplacementChunks"], REPLACE),
         _ => return None,
-    };
+    })
+}
+
+/// Whether `key` is a field `tool` is known to shape its one write with.
+pub(crate) fn is_file_field(tool: &str, key: &str) -> bool {
+    file_fields(tool).is_some_and(|(written, also)| written.contains(&key) || also.contains(&key))
+}
+
+/// The one file a call of a file tool writes. `None` for another tool, or a field not known to
+/// only shape that write.
+fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
+    let path = file_path_key(tool)?;
+    let (written, also) = file_fields(tool)?;
     let known = |key: &str| key == path || written.contains(&key) || also.contains(&key);
     if !input.keys().all(|key| known(key)) || !written.iter().all(|key| input.contains_key(*key)) {
         return None;
@@ -155,7 +168,9 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
     };
     // A path that the card would show as another one names no file.
     let path = path_text(input.get(path)?).filter(|path| {
-        path.trim() == path && !path.contains("  ") && !path.contains(char::is_control)
+        path.trim() == path
+            && !path.contains("  ")
+            && !path.contains(|c: char| c.is_control() || c.is_whitespace() && c != ' ')
     })?;
     Some(FileEdit {
         path,
@@ -180,6 +195,9 @@ fn chunk_bytes(chunks: &[Value], written: &str, known: &[&str]) -> Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{HookAgent, PreparedHook, prepare_hook_action};
+    use termoth_protocol::ApprovalRiskLevel;
+    use termoth_redact::{Redactor, RiskClassifier};
 
     #[test]
     fn an_edit_is_described_only_when_every_field_is_known() {
@@ -200,5 +218,68 @@ mod tests {
         let notebook = br#"{"cwd":"/repo","tool_name":"NotebookEdit","tool_input":{"notebook_path":"/repo/n.ipynb","new_source":"12"}}"#;
         let edit = ask_context(notebook).and_then(|context| context.edit);
         assert_eq!(edit.map(|edit| edit.bytes), Some(2));
+    }
+
+    /// With every field the tools really send, a write is a normal request that names its file.
+    #[test]
+    fn every_field_of_a_file_tool_leaves_the_write_normal() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (redactor, classifier) = (Redactor::new()?, RiskClassifier::new()?);
+        let claude = |tool: &str, input: &str| {
+            let raw = format!(r#"{{"cwd":"/repo","tool_name":"{tool}","tool_input":{{{input}}}}}"#);
+            (HookAgent::Claude, raw)
+        };
+        let agy = |tool: &str, args: &str| {
+            let raw = format!(
+                r#"{{"workspacePaths":["/repo"],"toolCall":{{"name":"{tool}","args":{{"TargetFile":"/repo/a.rs",{args}}}}}}}"#
+            );
+            (HookAgent::Agy, raw)
+        };
+        let replace = r#""CodeMarkupLanguage":"rust","Instruction":"Rename","Description":"Tidy","Complexity":2,"TargetLintErrorIds":["x"],"toolAction":"Editing","toolSummary":"Edit""#;
+        let chunk = r#""TargetContent":"a","ReplacementContent":"b","StartLine":1,"EndLine":2,"AllowMultiple":false"#;
+        for (agent, raw) in [
+            claude("Write", r#""file_path":"/repo/a.rs","content":"x""#),
+            claude(
+                "Edit",
+                r#""file_path":"/repo/a.rs","old_string":"a","new_string":"b","replace_all":true"#,
+            ),
+            claude(
+                "MultiEdit",
+                r#""file_path":"/repo/a.rs","edits":[{"old_string":"a","new_string":"b","replace_all":false}]"#,
+            ),
+            claude(
+                "NotebookEdit",
+                r#""notebook_path":"/repo/a.ipynb","new_source":"x","cell_id":"c1","cell_type":"code","edit_mode":"replace""#,
+            ),
+            agy(
+                "write_to_file",
+                r##""CodeContent":"x","Overwrite":true,"EmptyFile":false,"Description":"New","IsArtifact":true,"ArtifactMetadata":{"Summary":"s","ArtifactType":"other"},"CodeMarkupLanguage":"rust","Complexity":3,"toolAction":"Creating","toolSummary":"Create""##,
+            ),
+            agy("write_to_file", r#""CodeContent":"","EmptyFile":true"#),
+            agy("replace_file_content", &format!("{replace},{chunk}")),
+            agy(
+                "multi_replace_file_content",
+                &format!(r#"{replace},"ReplacementChunks":[{{{chunk}}}]"#),
+            ),
+        ] {
+            assert!(
+                ask_context(raw.as_bytes()).is_some_and(|context| context.edit.is_some()),
+                "{raw}"
+            );
+            let prepared = prepare_hook_action(
+                raw.as_bytes(),
+                agent,
+                None,
+                None,
+                1000,
+                &redactor,
+                &classifier,
+            )?;
+            let PreparedHook::Approval { request, .. } = prepared else {
+                return Err(raw.into());
+            };
+            assert_eq!(request.risk_level, ApprovalRiskLevel::Normal, "{raw}");
+        }
+        Ok(())
     }
 }
