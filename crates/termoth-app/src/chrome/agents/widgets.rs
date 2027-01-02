@@ -179,7 +179,8 @@ pub(super) fn head(
         )
 }
 
-/// Refresh and the account quota. A narrow page keeps the icons alone.
+/// Refresh and the account quota. A narrow page keeps the icons alone, and the words of a quota
+/// that runs low.
 pub(super) fn page_acts(
     theme: &TermothTheme,
     quota_low: usize,
@@ -199,7 +200,7 @@ pub(super) fn page_acts(
             action(window, cx)
         })
         .child(icon_svg(path, 14.0, theme.colors.texto));
-        if narrow {
+        if narrow && !low {
             el = el.px(px(0.0)).w(px(28.0));
         } else {
             el = el.child(label);
@@ -220,6 +221,7 @@ pub(super) fn page_acts(
     );
     let label = match quota_low {
         0 => SharedString::from("Quota"),
+        _ if narrow => SharedString::from("Quota · low"),
         low => SharedString::from(format!("Quota · {low} low")),
     };
     let mut quota = act(
