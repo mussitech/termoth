@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
+use termoth_protocol::PaneId;
 use termoth_redact::Redactor;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
@@ -31,9 +32,8 @@ mod shows;
 mod update;
 mod windows;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
-#[cfg(test)]
-pub(crate) use windows::Windows;
-pub(crate) use windows::{Audience, WindowKey};
+pub use windows::WindowKey;
+pub(crate) use windows::{Audience, Windows};
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +134,16 @@ pub enum ModelEvent {
     },
     /// The window `from` restarted the daemon: the connection the others show is over.
     ConnectionReset { from: WindowKey },
+    /// The window `window` was given terminals it did not ask for.
+    Placed {
+        window: WindowKey,
+        /// One shown where there was no terminal, which is not given the keyboard.
+        keyless: Option<PaneId>,
+    },
+    /// The person asked for a terminal another window holds: that window shows it.
+    Show { window: WindowKey, pane: PaneId },
+    /// A terminal went from one window to another.
+    PaneMoved,
 }
 
 pub struct AppModel {
@@ -281,6 +291,10 @@ impl AppModel {
             // model, and a daemon that runs in this process must be ended.
             self.connected = None;
         }
+    }
+
+    pub(crate) fn window_activated(&mut self, key: WindowKey) {
+        self.windows.activated(key);
     }
 
     pub(crate) fn windows(&self) -> &windows::Windows<WindowAddress> {

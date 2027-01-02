@@ -41,6 +41,8 @@ use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runt
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::app_model::WindowKey;
+
 use crate::before_save::Before;
 use crate::chrome::REDACTOR_UNAVAILABLE_PLACEHOLDER;
 use crate::control_plane_state::{
@@ -445,6 +447,8 @@ pub enum DaemonUiEvent {
     PaneSpawned {
         pane_id: PaneId,
         purpose: SpawnPurpose,
+        /// The window that asked for it.
+        asker: WindowKey,
         initial_size: TerminalSize,
         initial_cwd: Option<PathBuf>,
         connection_generation: u64,
@@ -588,6 +592,8 @@ pub enum DaemonUiEvent {
         message: String,
         /// Fixed text for a known error kind, safe to show.
         reason: Option<&'static str>,
+        /// The window whose request failed, when one window asked.
+        asker: Option<WindowKey>,
     },
 }
 
@@ -1942,6 +1948,7 @@ impl DaemonBridge {
                         context: "restart_daemon",
                         message: RESTART_DAEMON_FAILED.to_owned(),
                         reason: None,
+                        asker: None,
                     })
                     .await;
             }
@@ -2115,6 +2122,7 @@ impl DaemonBridge {
                             context: "list_panes",
                             message: sanitize_ipc_error_message(&err),
                             reason: daemon_error_reason(&err),
+                            asker: None,
                         })
                         .await;
                 }
@@ -2182,8 +2190,9 @@ impl DaemonBridge {
         request: SpawnPaneRequest,
         title: Option<String>,
         purpose: SpawnPurpose,
+        asker: WindowKey,
     ) {
-        self.spawn_pane_after(request, title, purpose, None);
+        self.spawn_pane_after(request, title, purpose, None, asker);
     }
 
     /// [`Self::spawn_pane`] once the layout that says what the pane is for was `written`.
@@ -2193,6 +2202,7 @@ impl DaemonBridge {
         title: Option<String>,
         purpose: SpawnPurpose,
         written: Option<LayoutWrite>,
+        asker: WindowKey,
     ) {
         // Refused until accepted: the new pane belongs in the tree of that daemon only.
         let Some((client, connection_generation)) = self
@@ -2226,6 +2236,7 @@ impl DaemonBridge {
                         .send(DaemonUiEvent::PaneSpawned {
                             pane_id,
                             purpose,
+                            asker,
                             initial_size,
                             initial_cwd,
                             connection_generation,
@@ -2245,6 +2256,7 @@ impl DaemonBridge {
                             context: "spawn_pane",
                             message: sanitize_ipc_error_message(&err),
                             reason: daemon_error_reason(&err),
+                            asker: Some(asker),
                         })
                         .await;
                 }
@@ -2287,6 +2299,7 @@ impl DaemonBridge {
                             context: "attach_pane",
                             message: sanitize_ipc_error_message(&err),
                             reason: daemon_error_reason(&err),
+                            asker: None,
                         })
                         .await;
                 }
@@ -3086,6 +3099,7 @@ async fn report_connection_failure(
                 context: "restart_daemon",
                 message: RESTART_DAEMON_FAILED.to_owned(),
                 reason: None,
+                asker: None,
             })
             .await;
     }
@@ -3965,6 +3979,7 @@ fn map_daemon_event(
                 context: "daemon_event",
                 message: format!("{code}: {message}"),
                 reason: None,
+                asker: None,
             },
             ControlPlaneEventTrigger::None,
         ),
@@ -4944,6 +4959,7 @@ mod tests {
                 context: "spawn_pane",
                 message: canary_err.to_owned(),
                 reason: None,
+                asker: None,
             }
         );
         let conn_debug = format!(

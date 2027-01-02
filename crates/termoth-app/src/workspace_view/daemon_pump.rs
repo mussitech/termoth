@@ -31,17 +31,19 @@ struct OpenWindow {
 }
 
 impl OpenWindow {
+    /// `false` when the window has closed.
     fn update(
         &self,
         cx: &mut App,
         change: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
-    ) {
+    ) -> bool {
         let updated = self.handle.update(cx, |_, window, cx| {
             self.view.update(cx, |view, cx| change(view, window, cx));
         });
-        if let Err(err) = updated {
+        if let Err(err) = &updated {
             tracing::debug!(error = %err, "a window closed before it heard of a daemon event");
         }
+        updated.is_ok()
     }
 }
 
@@ -145,7 +147,16 @@ fn take_event(
         effects.push(WindowEffect::Redraw);
     }
     for effect in effects.drain(..) {
-        deliver(effect, model, windows, cx);
+        let abandoned = effect.abandoned();
+        if !deliver(effect, model, windows, cx)
+            && let Some(abandoned) = abandoned
+            && {
+                let ends = abandoned.ends(model.read(cx).windows());
+                shared.update(cx, |shared, _| shared.abandon_spawn(abandoned, ends))
+            }
+        {
+            deliver(WindowEffect::SpawnNextRecall, model, windows, cx);
+        }
     }
     for open in &*windows {
         // A window is entered only for a reason: most events are output, and ask nothing of it.
@@ -161,9 +172,15 @@ fn take_event(
     }
 }
 
-/// Hands `effect` to the windows it is for.
-fn deliver(effect: WindowEffect, model: &Entity<AppModel>, windows: &[OpenWindow], cx: &mut App) {
+/// Hands `effect` to the windows it is for. `false` when no window took it.
+fn deliver(
+    effect: WindowEffect,
+    model: &Entity<AppModel>,
+    windows: &[OpenWindow],
+    cx: &mut App,
+) -> bool {
     let mut left = Some(effect);
+    let mut taken_by_one = false;
     for (index, open) in windows.iter().enumerate() {
         // Asked for each effect: an earlier one may have moved the pane.
         let taken = left.take_if(|effect| {
@@ -182,8 +199,9 @@ fn deliver(effect: WindowEffect, model: &Entity<AppModel>, windows: &[OpenWindow
         if index + 1 < windows.len() {
             left = effect.for_another_window();
         }
-        open.update(cx, |view, window, cx| {
+        taken_by_one |= open.update(cx, |view, window, cx| {
             view.apply_window_effect(effect, window, cx);
         });
     }
+    taken_by_one
 }

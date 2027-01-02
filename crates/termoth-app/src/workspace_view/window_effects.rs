@@ -14,7 +14,7 @@ use termoth_ui::layout::ClosePaneOutcome;
 
 use super::deny_field::DenyField;
 use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
-use crate::app_model::{Audience, WindowKey};
+use crate::app_model::{Audience, WindowKey, Windows};
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
 use crate::exact_view::{ExactReply, ExactTarget};
@@ -42,8 +42,25 @@ pub(super) struct DroppedPane {
 pub(super) struct Spawned {
     pub(super) pane_id: PaneId,
     pub(super) purpose: SpawnPurpose,
+    pub(super) asker: WindowKey,
     pub(super) initial_size: TerminalSize,
     pub(super) initial_cwd: Option<PathBuf>,
+}
+
+/// A terminal whose window closed before it heard of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Abandoned {
+    pub(super) pane_id: PaneId,
+    /// It was to reopen one terminal of a saved tab.
+    pub(super) recall: bool,
+}
+
+impl Abandoned {
+    /// The terminal is ended only when no window holds it: a list may have placed it, and a
+    /// saved tab may be answered with one that was already running.
+    pub(super) fn ends<A>(&self, windows: &Windows<A>) -> bool {
+        windows.holder(self.pane_id).is_none()
+    }
 }
 
 pub(super) struct ResumeAnswer {
@@ -61,6 +78,8 @@ pub(super) enum WindowEffect {
         /// `false` for a failed attempt of a connection that was never the active one.
         reset: bool,
     },
+    /// The terminals a window held are of a daemon that is gone.
+    DropTree,
     /// The saved layout and the live terminals become the tree.
     Connected(Box<Connection>),
     /// Terminals listed again, to find those that have no tab.
@@ -121,7 +140,8 @@ pub(super) enum WindowEffect {
     HookRows,
     /// A setting of the daemon was sent.
     ReadDaemonSettings,
-    Notice(DaemonNotice),
+    /// With the window whose request failed, when one window asked.
+    Notice(DaemonNotice, Option<WindowKey>),
     /// The grid of one terminal changed size.
     RedrawPane(PaneId),
     Redraw,
@@ -146,14 +166,16 @@ impl WindowEffect {
             | Self::TimelineChanged
             | Self::HookRows
             | Self::Redraw => Audience::Every,
-            // shortcut: one window builds the tree and takes new terminals; step 4b splits
-            // the saved tabs among the windows and tags each spawn with its window.
+            // The first window drops its own while it rebuilds.
+            Self::DropTree => Audience::AllButFirst,
+            // Handled once: the first window places what other windows do not hold.
+            // shortcut: it alone rebuilds from the saved layout, autosaves and opens saved
+            // tabs; step 4c does that for every window.
             Self::Connected(_)
             | Self::ListedPanes { .. }
-            | Self::OpenSpawned(_)
             | Self::Autosave
             | Self::SpawnNextRecall
-            | Self::Notice(_)
+            | Self::Notice(_, None)
             | Self::ReadDaemonSettings
             | Self::ResumeSlow(None) => Audience::First,
             Self::ReplaceGone(pane_id)
@@ -166,9 +188,22 @@ impl WindowEffect {
             | Self::RedrawPane(pane_id) => Audience::Holder(*pane_id),
             Self::ShowAttached(attached) => Audience::Holder(attached.pane_id),
             Self::ResumeSlow(Some(asker)) => Audience::Asker(*asker),
+            Self::OpenSpawned(spawned) => Audience::Asker(spawned.asker),
+            Self::Notice(_, Some(asker)) => Audience::AskerOrFirst(*asker),
             // The answer also moves the queue of saved sessions on.
             Self::ResumeAnswered(answer) => Audience::AskerOrFirst(answer.pending.asked.window),
             Self::ForgetFinished(answer) => Audience::Asker(answer.0),
+        }
+    }
+
+    /// What is left to end when no window takes this effect.
+    pub(super) fn abandoned(&self) -> Option<Abandoned> {
+        match self {
+            Self::OpenSpawned(spawned) => Some(Abandoned {
+                pane_id: spawned.pane_id,
+                recall: matches!(spawned.purpose, SpawnPurpose::Recall { .. }),
+            }),
+            _ => None,
         }
     }
 
@@ -181,6 +216,7 @@ impl WindowEffect {
                 reset: *reset,
             },
             Self::DropPane(dropped) => Self::DropPane(dropped.clone()),
+            Self::DropTree => Self::DropTree,
             Self::SessionsChanged => Self::SessionsChanged,
             Self::AsksChanged { before, resolved } => Self::AsksChanged {
                 before: before.clone(),
@@ -213,7 +249,7 @@ impl WindowEffect {
             | Self::CopyText { .. }
             | Self::ShowExactCommand { .. }
             | Self::ReadDaemonSettings
-            | Self::Notice(_)
+            | Self::Notice(..)
             | Self::RedrawPane(_) => return None,
         })
     }
@@ -281,6 +317,7 @@ impl WorkspaceView {
                     self.find_disconnected(cx);
                 }
             }
+            WindowEffect::DropTree => self.drop_tree(window, cx),
             WindowEffect::Connected(connection) => self.show_connection(*connection, window, cx),
             WindowEffect::ListedPanes { panes, live } => {
                 self.show_listed_panes(panes, &live, window, cx);
@@ -291,6 +328,7 @@ impl WorkspaceView {
                     purpose,
                     initial_size,
                     initial_cwd,
+                    ..
                 } = *spawned;
                 self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
             }
@@ -320,6 +358,11 @@ impl WorkspaceView {
                     self.win
                         .control_plane
                         .asks_changed(&self.shared.read(cx).control_plane);
+                }
+                // shortcut: only with a second window, so that one window is as before.
+                if self.app.model.read(cx).windows().len() > 1 {
+                    let pending = &self.shared.read(cx).control_plane.pending_asks;
+                    self.win.question_dismiss.close_stale_dialog(pending);
                 }
                 self.prune_agent_view_expanded_ask(cx);
                 self.arm_asks_hub_action_guard_if_shifted(Some(&before), cx);
@@ -356,7 +399,7 @@ impl WorkspaceView {
             WindowEffect::TimelineChanged => self.prune_expanded_timeline_events(cx),
             WindowEffect::HookRows => self.refresh_hook_inspector_rows(cx),
             WindowEffect::ReadDaemonSettings => self.read_daemon_settings(cx),
-            WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
+            WindowEffect::Notice(notice, _) => self.win.notices.daemon_failed(notice),
             WindowEffect::RedrawPane(_) | WindowEffect::Redraw => cx.notify(),
         }
     }
@@ -488,7 +531,7 @@ impl WorkspaceView {
         // Asked for to find panes that have no tab; the others stay as they are.
         let missing: Vec<PaneSummary> = panes
             .into_iter()
-            .filter(|pane| !self.tree(cx).contains_pane(pane.pane_id))
+            .filter(|pane| !self.is_placed(pane.pane_id, cx))
             .collect();
         // An empty list would ask for a first terminal.
         if missing.is_empty() {
@@ -680,7 +723,58 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlPlaneView, DenyField, leave_connection};
+    use termoth_protocol::{PaneId, TerminalSize};
+    use termoth_ui::layout::{ProjectId, TabId};
+
+    use super::{Abandoned, ControlPlaneView, DenyField, Spawned, WindowEffect, leave_connection};
+    use crate::app_model::Windows;
+    use crate::runtime::SpawnPurpose;
+
+    fn answer(asker: crate::app_model::WindowKey) -> WindowEffect {
+        WindowEffect::OpenSpawned(Box::new(Spawned {
+            pane_id: PaneId(7),
+            purpose: SpawnPurpose::Initial,
+            asker,
+            initial_size: TerminalSize {
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            initial_cwd: None,
+        }))
+    }
+
+    #[test]
+    fn a_spawned_terminal_reaches_the_window_that_asked() {
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        let audience = answer(second).audience();
+        assert!(windows.receives(second, audience));
+        assert!(!windows.receives(first, audience));
+    }
+
+    /// No window takes it, so it is ended, unless one holds it already.
+    #[test]
+    fn a_spawned_terminal_of_a_closed_window_is_closed() {
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        let effect = answer(second);
+        windows.close(second);
+        assert!(!windows.receives(first, effect.audience()));
+        let abandoned = Abandoned {
+            pane_id: PaneId(7),
+            recall: false,
+        };
+        assert_eq!(effect.abandoned(), Some(abandoned));
+        assert!(abandoned.ends(&windows));
+        // Held elsewhere: a list placed it before the answer came.
+        let held = windows.edit_tree(first, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", PaneId(7))
+        });
+        assert!(held.is_ok());
+        assert!(!abandoned.ends(&windows));
+    }
 
     /// The reset drops the draft, so the field takes it first.
     #[test]

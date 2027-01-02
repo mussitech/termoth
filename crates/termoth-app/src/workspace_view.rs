@@ -34,6 +34,7 @@ mod terminal_menu;
 mod text_keys;
 mod update_flow;
 mod window_effects;
+mod window_panes;
 mod window_state;
 mod window_sync;
 mod window_tree;
@@ -490,9 +491,8 @@ enum Confirmation {
     Paste,
 }
 
-/// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
-/// entities, `termoth-daemon` Tokio bridge, `termoth-git` watcher bridge, `termoth-monitor`
-/// resource telemetry bridge, persistent `workspace-ui.json` state, and canonical chrome.
+/// The view of one window: it shows the split tree the model holds for it, with live 120Hz
+/// [`TerminalCanvas`] entities and canonical chrome, over what every window shares.
 pub struct WorkspaceView {
     app: AppLink,
     // Handles to what `AppModel` holds.
@@ -588,6 +588,10 @@ impl WorkspaceView {
                 shared.notifications.set_front(window.is_window_active())
             });
             if window.is_window_active() {
+                let key = this.win.key;
+                this.app
+                    .model
+                    .update(cx, |model, _| model.window_activated(key));
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
                 this.recheck_notification_refusal(cx);
@@ -795,6 +799,10 @@ impl WorkspaceView {
     }
 
     fn layout_snapshot(&self, cx: &App) -> Option<PersistedUiState> {
+        // A closed window has no tree, and must not save an empty one.
+        if !self.app.model.read(cx).windows().is_open(self.win.key) {
+            return None;
+        }
         let shared = self.shared.read(cx);
         let redactor = self.redactor.as_deref()?;
         let mut snapshot = PersistedUiState::capture(&self.tree(cx), Some(redactor));
@@ -3242,6 +3250,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.show_where_held(pane_id, cx) {
+            return;
+        }
         // Judged before the tab is added, which may make it the active one.
         let follow =
             resume_takes_focus(asked, self.person_at(cx), self.has_modal_or_inline_focus());
@@ -3956,13 +3967,21 @@ impl WorkspaceView {
         let mut summary_by_id: HashMap<PaneId, PaneSummary> =
             HashMap::with_capacity(existing.len());
         let mut ordered_ids: Vec<PaneId> = Vec::with_capacity(existing.len());
+        let nothing_listed = existing.is_empty();
 
         for summary in existing {
             let pane_id = summary.pane_id;
             let cols = summary.size.cols.max(1);
             let rows = summary.size.rows.max(1);
             let status = summary.status;
-            let target_canvas = self.ensure_pane_entry(pane_id, cols, rows, window, cx);
+            let elsewhere = self.is_held_elsewhere(pane_id, cx);
+            let target_canvas = if elsewhere {
+                // Bound and drawn by the window that holds it.
+                let panes = &self.shared.read(cx).panes;
+                panes.get(&pane_id).map(|entry| entry.canvas.clone())
+            } else {
+                self.ensure_pane_entry(pane_id, cols, rows, window, cx)
+            };
             let effective_status = self.shared.update(cx, |shared, _| {
                 if let Some(entry) = shared.panes.get_mut(&pane_id) {
                     entry.status = status;
@@ -3978,6 +3997,11 @@ impl WorkspaceView {
             }
             if let Some(cwd) = summary.cwd.as_deref() {
                 self.watch_path(Path::new(cwd));
+            }
+            if elsewhere {
+                let daemon = &self.shared.read(cx).daemon;
+                daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
+                continue;
             }
             ordered_ids.push(pane_id);
             summary_by_id.insert(pane_id, summary);
@@ -4098,15 +4122,21 @@ impl WorkspaceView {
         if for_waiting_tabs {
             let recorded = self.adopt_recorded(&summary_by_id, cx);
             ordered_ids.retain(|pane_id| !recorded.contains(pane_id));
-            let tree = &self.tree(cx);
+            let windows = self.app.model.read(cx);
+            let placed = |pane| windows.windows().holder(pane).is_some();
+            let unplaced: HashSet<PaneId> = ordered_ids
+                .iter()
+                .copied()
+                .filter(|pane| !placed(*pane))
+                .collect();
             self.shared.update(cx, |shared, _| {
                 shared
                     .resume
-                    .hold_unrecorded(&mut ordered_ids, |pane| tree.contains_pane(pane))
+                    .hold_unrecorded(&mut ordered_ids, |pane| !unplaced.contains(&pane))
             });
         }
 
-        if summary_by_id.is_empty() {
+        if nothing_listed {
             if self.tree(cx).projects().is_empty() {
                 let cwd =
                     self.new_terminal_cwd(self.shared.read(cx).default_cwd.clone(), None, None, cx);
@@ -4127,10 +4157,21 @@ impl WorkspaceView {
                 .and_then(sanitize_local_cwd)
                 .unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
 
-            if !self.tree(cx).contains_pane(pane_id) {
+            if !self.is_placed(pane_id, cx) {
+                // One learned from the daemon goes by its folder; a resumed one stays with the
+                // window that asked.
+                let home = if for_waiting_tabs {
+                    self.home_of(&pane_cwd, cx)
+                } else {
+                    self.win.key
+                };
+                let held = (home != self.win.key)
+                    .then(|| Selection::of(&self.tree_of(home, cx)))
+                    .flatten();
                 let tab_title = self.initial_title_for_summary(Some(summary), &pane_cwd, cx);
-                if let Some(existing_project_id) = self.find_project_by_path(&pane_cwd, cx) {
-                    self.add_tab_to(existing_project_id, &tab_title, pane_id, cx);
+                let found = self.find_project_by_path(home, &pane_cwd, cx);
+                if let Some(existing_project_id) = found {
+                    self.add_tab_to(home, existing_project_id, &tab_title, pane_id, cx);
                 } else {
                     let saved_meta = self
                         .shared
@@ -4149,15 +4190,24 @@ impl WorkspaceView {
                             )
                         });
                     let added =
-                        self.add_workspace(&project_name, &pane_cwd, &tab_title, pane_id, cx);
+                        self.add_workspace(home, &project_name, &pane_cwd, &tab_title, pane_id, cx);
                     if let Some((project_id, ws)) = added.zip(saved_meta) {
-                        let _ = self.edit_tree(cx, |tree| {
+                        let _ = self.edit_tree_of(home, cx, |tree| {
                             tree.set_project_color(project_id, ws.resolved_color())
                         });
-                        let _ = self.edit_tree(cx, |tree| {
+                        let _ = self.edit_tree_of(home, cx, |tree| {
                             tree.set_project_collapsed(project_id, ws.collapsed)
                         });
                     }
+                }
+                if home != self.win.key {
+                    let keyless = held
+                        .and_then(|held| self.edit_tree_of(home, cx, |tree| held.restore(tree)));
+                    let placed = ModelEvent::Placed {
+                        window: home,
+                        keyless,
+                    };
+                    self.tell_other_windows(placed, cx);
                 }
             }
 
@@ -4199,8 +4249,8 @@ impl WorkspaceView {
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
-    fn find_project_by_path(&self, path: &Path, cx: &App) -> Option<ProjectId> {
-        self.tree(cx)
+    fn find_project_by_path(&self, key: WindowKey, path: &Path, cx: &App) -> Option<ProjectId> {
+        self.tree_of(key, cx)
             .projects()
             .iter()
             .find(|project| project.root_path == path)
@@ -4267,6 +4317,10 @@ impl WorkspaceView {
         if self.win.inline_rename.is_some() {
             self.commit_inline_rename(window, cx);
         }
+        // A list of terminals may have been faster and given it to another window.
+        if !matches!(purpose, SpawnPurpose::Recall { .. }) {
+            self.take_from_other_windows(pane_id, cx);
+        }
         if matches!(purpose, SpawnPurpose::Recall { .. }) {
             self.place_recalled(pane_id, initial_size, initial_cwd, window, cx);
             return;
@@ -4315,6 +4369,7 @@ impl WorkspaceView {
                     .map(|ws| ws.name.clone())
                     .unwrap_or(default_ws_name);
                 let added = self.add_workspace(
+                    self.win.key,
                     &project_name,
                     &effective_cwd,
                     &default_tab_title,
@@ -4334,7 +4389,7 @@ impl WorkspaceView {
             }
             SpawnPurpose::NewTab { project_id } => {
                 let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
-                if self.add_tab_to(project_id, &tab_title, pane_id, cx) {
+                if self.add_tab_to(self.win.key, project_id, &tab_title, pane_id, cx) {
                     let _ =
                         self.edit_tree(cx, |tree| tree.set_project_collapsed(project_id, false));
                 } else {
@@ -4342,7 +4397,14 @@ impl WorkspaceView {
                         &effective_cwd,
                         self.shared.read(cx).home_dir.as_deref(),
                     );
-                    self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id, cx);
+                    self.add_workspace(
+                        self.win.key,
+                        &ws_name,
+                        &effective_cwd,
+                        &tab_title,
+                        pane_id,
+                        cx,
+                    );
                 }
             }
             SpawnPurpose::Split { target_pane, axis } => {
@@ -4352,20 +4414,27 @@ impl WorkspaceView {
                 {
                     let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                     if let Some(project_id) = self.tree(cx).active_project_id() {
-                        self.add_tab_to(project_id, &tab_title, pane_id, cx);
+                        self.add_tab_to(self.win.key, project_id, &tab_title, pane_id, cx);
                     } else {
                         let ws_name = default_workspace_name(
                             &effective_cwd,
                             self.shared.read(cx).home_dir.as_deref(),
                         );
-                        self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id, cx);
+                        self.add_workspace(
+                            self.win.key,
+                            &ws_name,
+                            &effective_cwd,
+                            &tab_title,
+                            pane_id,
+                            cx,
+                        );
                     }
                 }
             }
             SpawnPurpose::NewWorkspace { name, root_path } => {
                 self.watch_path(&root_path);
                 let tab_title = self.sanitized_tab_fallback_title(&root_path, cx);
-                self.add_workspace(&name, &root_path, &tab_title, pane_id, cx);
+                self.add_workspace(self.win.key, &name, &root_path, &tab_title, pane_id, cx);
             }
             SpawnPurpose::Recall { .. } | SpawnPurpose::Reopen { .. } => {}
             SpawnPurpose::Restart { replacing_pane } => {
@@ -4392,13 +4461,20 @@ impl WorkspaceView {
                 } else {
                     let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                     if let Some(project_id) = self.tree(cx).active_project_id() {
-                        self.add_tab_to(project_id, &tab_title, pane_id, cx);
+                        self.add_tab_to(self.win.key, project_id, &tab_title, pane_id, cx);
                     } else {
                         let ws_name = default_workspace_name(
                             &effective_cwd,
                             self.shared.read(cx).home_dir.as_deref(),
                         );
-                        self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id, cx);
+                        self.add_workspace(
+                            self.win.key,
+                            &ws_name,
+                            &effective_cwd,
+                            &tab_title,
+                            pane_id,
+                            cx,
+                        );
                     }
                 }
             }
@@ -4557,7 +4633,9 @@ impl WorkspaceView {
             env: Vec::new(),
             size,
         };
-        shared.daemon.spawn_pane(request, title, purpose);
+        shared
+            .daemon
+            .spawn_pane(request, title, purpose, self.win.key);
     }
 
     fn action_quick_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
