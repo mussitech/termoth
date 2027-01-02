@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use termoth_protocol::PaneId;
-use termoth_pty::{PANE_ID_ENV, PtyConfig, PtyError, PtySession, default_working_dir};
+use termoth_pty::{
+    PANE_ID_ENV, PANE_INSTANCE_ENV, PtyConfig, PtyError, PtySession, default_working_dir,
+};
 use tokio::runtime::Handle;
 
 use crate::DaemonError;
@@ -68,6 +70,7 @@ pub(crate) struct PaneStarts {
     offload: Offload,
     start: Arc<Start>,
     seed: RandomState,
+    instance_id: u64,
 }
 
 impl Default for PaneStarts {
@@ -76,11 +79,20 @@ impl Default for PaneStarts {
             offload: Offload::new("termoth-pane-start", MAX_PANE_STARTS, PANE_START_WAIT),
             start: Arc::new(PtySession::spawn),
             seed: RandomState::new(),
+            instance_id: 0,
         }
     }
 }
 
 impl PaneStarts {
+    /// For the daemon whose `DaemonInfo` reports `instance_id`.
+    pub(crate) fn for_daemon(instance_id: u64) -> Self {
+        Self {
+            instance_id,
+            ..Self::default()
+        }
+    }
+
     /// Waits for every start that is not late, one being closed included.
     pub(crate) async fn settled(&self) {
         self.offload.settled().await;
@@ -106,9 +118,10 @@ impl PaneStarts {
         );
         // After the key, which the id of each new pane would otherwise change. The last of a
         // repeated name wins.
-        config
-            .env
-            .push((PANE_ID_ENV.to_owned(), pane_id.0.to_string()));
+        config.env.extend([
+            (PANE_ID_ENV.to_owned(), pane_id.0.to_string()),
+            (PANE_INSTANCE_ENV.to_owned(), self.instance_id.to_string()),
+        ]);
         let start = Arc::clone(&self.start);
         let (started, dir) = self
             .offload

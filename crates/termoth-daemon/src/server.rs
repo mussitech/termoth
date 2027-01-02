@@ -380,13 +380,14 @@ impl DaemonServer {
             Arc::clone(&redactor),
         ));
 
+        let instance_id = random_instance_id();
         let state = Arc::new(DaemonState {
             config,
             store,
             redactor,
             control_plane,
             cwd_probes: CwdProbes::default(),
-            pane_starts: PaneStarts::default(),
+            pane_starts: PaneStarts::for_daemon(instance_id),
             tag_orders: StdMutex::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
@@ -398,7 +399,7 @@ impl DaemonServer {
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
-            instance_id: random_instance_id(),
+            instance_id,
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -1158,7 +1159,7 @@ async fn dispatch_client_message(
             if !bytes.is_empty() {
                 state
                     .control_plane
-                    .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                    .supersede_answered_in_pane(pane_id)
                     .await;
             }
             match handle.send_input(bytes) {
@@ -1185,7 +1186,7 @@ async fn dispatch_client_message(
             }
             state
                 .control_plane
-                .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                .supersede_answered_in_pane(pane_id)
                 .await;
             match handle.send_input(bytes) {
                 Ok(()) => optional_reply(req_id, DaemonMessage::Ack),

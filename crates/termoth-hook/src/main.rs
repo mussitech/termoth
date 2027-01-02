@@ -5,10 +5,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
-use termoth_daemon::{IpcEndpoint, PANE_ID_ENV};
+use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
     DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes, read_bounded_stdin,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes, pane_of_daemon, read_bounded_stdin,
 };
 use termoth_protocol::PaneId;
 
@@ -81,8 +81,6 @@ fn main() -> ExitCode {
         .filter(|s| !s.is_empty())
         .map(HookEventKind::parse);
 
-    let pane_id = resolve_pane_id(cli.pane_id);
-
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -92,6 +90,18 @@ fn main() -> ExitCode {
             write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
             return ExitCode::SUCCESS;
         }
+    };
+
+    // `--pane-id` is taken as given; the environment's pane only from the daemon that set it.
+    let pane_id = match (resolve_pane_id(cli.pane_id), cli.pane_id) {
+        (Some(id), None) => {
+            let endpoint = endpoint.clone().or_else(|| default_ipc_endpoint().ok());
+            let instance = env::var(PANE_INSTANCE_ENV).ok();
+            endpoint.and_then(|endpoint| {
+                runtime.block_on(pane_of_daemon(&endpoint, id, instance.as_deref()))
+            })
+        }
+        (id, _) => id,
     };
 
     let options = HookRunOptions {

@@ -19,7 +19,7 @@ pub mod payload;
 
 use std::time::Duration;
 
-use termoth_daemon::{IpcEndpoint, default_ipc_endpoint};
+use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
 use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
@@ -61,6 +61,25 @@ impl HookRunOptions {
         }
     }
 }
+
+/// The pane named by a process's environment, if the daemon at `endpoint` is the one `instance`
+/// names. Pane ids start over with each daemon, so without that match there is no pane.
+pub async fn pane_of_daemon(
+    endpoint: &IpcEndpoint,
+    pane_id: PaneId,
+    instance: Option<&str>,
+) -> Option<PaneId> {
+    let instance: u64 = instance?.parse().ok()?;
+    let ask = async {
+        let client = DaemonClient::connect(endpoint).await.ok()?;
+        client.daemon_info().await.ok()?.instance_id
+    };
+    let running = tokio::time::timeout(PANE_CHECK_TIMEOUT, ask).await.ok()??;
+    (running == instance).then_some(pane_id)
+}
+
+/// A daemon slower than this to say which it is gets an ask without a pane.
+const PANE_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the exact stdout JSON.
 ///

@@ -28,7 +28,8 @@ use termoth_store::{
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
-    RawTimelineEvent, TimelineError, TimelineEvent, TimelineEventKind, TimelineRing, truncate_utf8,
+    PendingApproval, RawTimelineEvent, TimelineError, TimelineEvent, TimelineEventKind,
+    TimelineRing, truncate_utf8,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -77,6 +78,17 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
     "decisions-pending.md",
     "pending-decisions.md",
 ];
+
+const ANSWERED_IN_PANE: &str = "superseded by direct terminal input";
+
+/// Whether the agent shows its own question for this ask while its hook waits, so that the person
+/// can answer it in the pane. Anything else, an unknown agent or event included, does not.
+///
+/// Claude Code does for `PermissionRequest`. Codex asks only after its hook returned, and
+/// Antigravity has no such event.
+fn asks_in_the_pane(ask: &PendingApproval) -> bool {
+    ask.agent_kind == "claude" && ask.hook_event == "PermissionRequest"
+}
 
 const CAS_RECONCILED_REASON: &str = "approval state reconciled after store CAS conflict";
 const NOT_DELIVERED_REASON: &str = "approval requester already timed out or disconnected";
@@ -1993,33 +2005,43 @@ impl ControlPlane {
         }
     }
 
-    /// Supersedes all pending approvals bound to `pane_id` (e.g., when the user sends direct
-    /// input to the pane's PTY or closes the pane).
+    /// Supersedes all pending approvals bound to `pane_id`, whose process is gone.
     ///
-    /// Fast-paths with a single integer check when no approvals are pending so 120Hz typing
-    /// incurs zero async or SQLite overhead. Approvals still in `persisting` are marked in
-    /// `superseded_during_persist` so `submit_approval` immediately supersedes them right after
-    /// SQLite insertion without ever broadcasting a stale card.
+    /// Fast-paths with a single integer check when no approvals are pending. Approvals still in
+    /// `persisting` are marked in `superseded_during_persist` so `submit_approval` immediately
+    /// supersedes them right after SQLite insertion without ever broadcasting a stale card.
     pub(crate) async fn supersede_for_pane(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
-        let claims = self.claim_for_pane(pane_id, reason);
+        let claims = self.claim_for_pane(pane_id, reason, |_| true);
         self.commit_claimed_transitions(claims).await;
     }
 
-    /// [`Self::supersede_for_pane`] for a caller that cannot wait: on return none of them can be
-    /// approved any more, and they are saved in the background.
-    pub(crate) fn supersede_for_pane_now(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
+    /// For input to the pane: supersedes only the approvals it can be an answer to. The others
+    /// stay pending, as their hook answering `{}` may let the tool run unapproved.
+    pub(crate) async fn supersede_answered_in_pane(self: &Arc<Self>, pane_id: PaneId) {
+        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, asks_in_the_pane);
+        self.commit_claimed_transitions(claims).await;
+    }
+
+    /// [`Self::supersede_answered_in_pane`] for a caller that cannot wait: on return none of them
+    /// can be approved any more, and they are saved in the background.
+    pub(crate) fn supersede_answered_in_pane_now(self: &Arc<Self>, pane_id: PaneId) {
         // Asked first: a claim that nobody commits would never be released.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let claims = self.claim_for_pane(pane_id, reason);
+        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, asks_in_the_pane);
         if !claims.is_empty() {
             let cp = Arc::clone(self);
             handle.spawn(async move { cp.commit_claimed_transitions(claims).await });
         }
     }
 
-    fn claim_for_pane(&self, pane_id: PaneId, reason: &str) -> Vec<ClaimedTransition> {
+    fn claim_for_pane(
+        &self,
+        pane_id: PaneId,
+        reason: &str,
+        which: fn(&PendingApproval) -> bool,
+    ) -> Vec<ClaimedTransition> {
         let now_ms = now_unix_u64();
         let mut inner = self.lock_broker();
         if !inner.state.has_pending_for_pane(pane_id) {
@@ -2028,6 +2050,9 @@ impl ControlPlane {
         let candidates = inner.state.pending_ids_for_pane(pane_id);
         let mut out = Vec::with_capacity(candidates.len());
         for id in candidates {
+            if !inner.state.get(id).is_some_and(which) {
+                continue;
+            }
             inner.exact.remove(&id);
             if inner.persisting.contains(&id) {
                 inner

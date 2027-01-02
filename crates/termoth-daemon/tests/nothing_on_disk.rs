@@ -267,7 +267,7 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
         assert!(gone.is_err());
     }
 
-    // Every field of a direct submission, superseded by typing into its pane.
+    // Every field of a direct submission, refused by the person.
     let submitter = DaemonClient::connect(&endpoint).await?;
     let submission = tokio::spawn(async move {
         submitter
@@ -284,9 +284,13 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
             })
             .await
     });
-    next_approval(&mut events).await?;
-    client.send_input(pane_id, b"\n".to_vec()).await?;
-    let _superseded = tokio::time::timeout(WAIT, submission).await??;
+    let request = next_approval(&mut events).await?;
+    let digest = compute_payload_sha256(b"direct");
+    let ack = client
+        .resolve_approval(request.approval_id, digest, ApprovalDecision::Deny, None)
+        .await?;
+    assert!(ack.applied);
+    let _refused = tokio::time::timeout(WAIT, submission).await??;
 
     // The exact command goes when its pane closes.
     let stdin = serde_json::to_vec(&json!({

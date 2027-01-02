@@ -201,10 +201,12 @@ async fn a_pane_is_told_its_own_id_over_any_other_value() -> Result<(), Box<dyn 
         pixel_height: 480,
     };
     let mut request = interactive_shell_request(size);
-    request
-        .env
-        .push(("TERMOTH_PANE_ID".to_owned(), "999".to_owned()));
+    request.env.extend([
+        ("TERMOTH_PANE_ID".to_owned(), "999".to_owned()),
+        ("TERMOTH_PANE_INSTANCE".to_owned(), "999".to_owned()),
+    ]);
     let mut client = DaemonClient::connect(&endpoint).await?;
+    let instance = client.daemon_info().await?.instance_id.ok_or("instance")?;
     let pane_id = client.spawn_pane(request, None).await?;
     let attached = client.attach_pane(pane_id, size).await?;
     let mut screen = BTreeMap::new();
@@ -212,15 +214,17 @@ async fn a_pane_is_told_its_own_id_over_any_other_value() -> Result<(), Box<dyn 
 
     // The echo of the command never holds the marker.
     #[cfg(unix)]
-    let command = b"printf '%s%s=%s;\\n' PANE_ ID \"$TERMOTH_PANE_ID\"\n".to_vec();
+    let command =
+        b"printf '%s%s=%s:%s;\\n' PANE_ ID \"$TERMOTH_PANE_ID\" \"$TERMOTH_PANE_INSTANCE\"\n"
+            .to_vec();
     #[cfg(not(unix))]
-    let command = b"echo PANE^_ID=%TERMOTH_PANE_ID%;\r".to_vec();
+    let command = b"echo PANE^_ID=%TERMOTH_PANE_ID%:%TERMOTH_PANE_INSTANCE%;\r".to_vec();
     client.send_input(pane_id, command).await?;
     wait_for_screen_marker(
         &mut client,
         pane_id,
         &mut screen,
-        &format!("PANE_ID={};", pane_id.0),
+        &format!("PANE_ID={}:{instance};", pane_id.0),
         Duration::from_secs(10),
     )
     .await?;

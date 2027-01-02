@@ -15,7 +15,7 @@ use termoth_daemon::{
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookRunOptions, compute_payload_sha256,
-    execute_hook_bytes,
+    execute_hook_bytes, pane_of_daemon,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
@@ -514,6 +514,35 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
     let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
     assert_eq!(req.pane_id, pane_id);
 
+    // The same pane's ask for which the agent shows no question.
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo held-by-termoth" }
+    }))?;
+    let hook_ep = endpoint.clone();
+    let held_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(pane_id);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+    let held = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    // The environment's pane counts only for the daemon that set it.
+    let instance = client.daemon_info().await?.instance_id.ok_or("instance")?;
+    for (named, pane) in [
+        (Some(instance.to_string()), Some(pane_id)),
+        (Some((instance ^ 1).to_string()), None),
+        (None, None),
+    ] {
+        assert_eq!(
+            pane_of_daemon(&endpoint, pane_id, named.as_deref()).await,
+            pane
+        );
+    }
+
     // Direct terminal input to the pane must supersede the pending approval immediately.
     client.send_input(pane_id, b"\n".to_vec()).await?;
 
@@ -526,13 +555,20 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .map_err(|_| "timed out waiting for superseded termoth-hook output")??;
     assert_eq!(hook_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
 
+    // Answered on the same connection, so after the input.
     let remaining_asks = client.list_pending_asks().await?;
-    assert!(
-        !remaining_asks
-            .iter()
-            .any(|a| a.approval_id == Some(req.approval_id)),
-        "superseded approval must be removed from pending asks"
-    );
+    let pending: Vec<_> = remaining_asks
+        .iter()
+        .filter_map(|a| a.approval_id)
+        .collect();
+    assert_eq!(pending, [held.approval_id]);
+
+    // A closed pane settles it too.
+    client.close_pane(pane_id, true).await?;
+    let held_stdout = tokio::time::timeout(Duration::from_secs(10), held_task).await??;
+    assert_eq!(held_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
+    let remaining_asks = client.list_pending_asks().await?;
+    assert!(remaining_asks.iter().all(|a| a.approval_id.is_none()));
 
     client.shutdown().await?;
     drop(client);
