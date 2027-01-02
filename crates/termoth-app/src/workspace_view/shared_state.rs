@@ -13,6 +13,7 @@ use super::notifications::Notifications;
 use super::resume::ResumeState;
 use super::{PaneEntry, PendingResume, QuestionText, quota};
 use crate::chrome::footer::DaemonConnectionState;
+use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::ControlPlaneState;
 use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{DaemonBridge, DaemonBuild, DaemonStamp};
@@ -45,6 +46,8 @@ pub(super) struct SharedState {
     pub(super) quota: quota::QuotaState,
     /// A resume lost its connection: the next one looks for its pane.
     pub(super) resume_unheard: bool,
+    /// What the running request to forget sessions sent.
+    pub(super) forgetting: Option<ForgetPlan>,
     /// When each waiting pane was seen to start waiting.
     pub(super) waiting_seen_ms: HashMap<PaneId, u64>,
     pub(super) agent_bar: AgentBar,

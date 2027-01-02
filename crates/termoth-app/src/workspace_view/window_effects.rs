@@ -15,6 +15,7 @@ use termoth_ui::layout::ClosePaneOutcome;
 
 use super::deny_field::DenyField;
 use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
+use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::runtime::{
@@ -83,7 +84,8 @@ pub(super) enum WindowEffect {
     QuotaRead,
     ResumeSlow,
     ResumeAnswered(Box<ResumeAnswer>),
-    ForgetFinished(Box<MthopForgetReply>),
+    /// With what the request sent.
+    ForgetFinished(Box<(ForgetPlan, MthopForgetReply)>),
     WriteClipboard {
         pane_id: PaneId,
         text: String,
@@ -214,7 +216,10 @@ impl WorkspaceView {
                 }
             }
             WindowEffect::ResumeAnswered(answer) => self.show_resume_answer(*answer, window, cx),
-            WindowEffect::ForgetFinished(reply) => self.show_forget_report(&reply, window, cx),
+            WindowEffect::ForgetFinished(answer) => {
+                let (plan, reply) = *answer;
+                self.show_forget_report(plan, &reply, window, cx);
+            }
             WindowEffect::WriteClipboard { pane_id, text } => {
                 self.apply_clipboard_write(pane_id, text, window, cx);
             }
@@ -521,19 +526,18 @@ impl WorkspaceView {
 
     fn show_forget_report(
         &mut self,
+        plan: ForgetPlan,
         reply: &MthopForgetReply,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(plan) = self.win.peer_forget.running.take() {
-            let report = plan.report(reply, |raw| self.sanitize(raw));
-            self.win.peer_forget.leaving = report
-                .leaves_by_itself()
-                .then(|| self.dismiss_peer_report_later(window, cx));
-            self.win.peer_forget.report = Some(report);
-            // Forgetting also deletes messages, which may have been open questions.
-            self.shared.daemon.list_mthop_peers_and_asks();
-        }
+        let report = plan.report(reply, |raw| self.sanitize(raw));
+        self.win.peer_forget.leaving = report
+            .leaves_by_itself()
+            .then(|| self.dismiss_peer_report_later(window, cx));
+        self.win.peer_forget.report = Some(report);
+        // Forgetting also deletes messages, which may have been open questions.
+        self.shared.daemon.list_mthop_peers_and_asks();
     }
 }
 

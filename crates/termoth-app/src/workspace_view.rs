@@ -830,6 +830,7 @@ impl WorkspaceView {
                 peer_resume: None,
                 quota: quota::QuotaState::default(),
                 resume_unheard: false,
+                forgetting: None,
                 waiting_seen_ms: HashMap::new(),
                 agent_bar: AgentBar::default(),
                 leaving: false,
@@ -3678,7 +3679,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.win.peer_forget.running.is_some() || !self.shared.control_plane.mthop_can_forget {
+        if self.shared.forgetting.is_some() || !self.shared.control_plane.mthop_can_forget {
             return;
         }
         let peers = self.agent_peer_items();
@@ -3726,14 +3727,14 @@ impl WorkspaceView {
         };
         self.win.peer_forget.dialog = None;
         self.sync_focus(window, cx);
-        if self.win.peer_forget.running.is_some() {
+        if self.shared.forgetting.is_some() {
             return;
         }
         self.win.peer_forget.leaving = None;
         self.win.peer_forget.fading = false;
         if self.shared.daemon.forget_mthop_sessions(plan.requests()) {
             self.win.peer_forget.report = None;
-            self.win.peer_forget.running = Some(plan);
+            self.shared.forgetting = Some(plan);
         } else {
             self.win.peer_forget.report = Some(ForgetReport::nothing_forgotten(
                 "Nothing was forgotten: the daemon is not connected.",
@@ -4646,7 +4647,9 @@ impl WorkspaceView {
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
-                effects.push(WindowEffect::ForgetFinished(Box::new(reply)));
+                if let Some(plan) = self.shared.forgetting.take() {
+                    effects.push(WindowEffect::ForgetFinished(Box::new((plan, reply))));
+                }
             }
             DaemonUiEvent::TimelineSnapshot {
                 pane_id,
@@ -7590,7 +7593,7 @@ impl WorkspaceView {
             resuming: self.shared.peer_resume.map(|pending| pending.key),
             can_forget: self.shared.control_plane.mthop_can_forget,
             forget_age: self.win.forget_age.age,
-            forgetting: self.win.peer_forget.running.clone(),
+            forgetting: self.shared.forgetting.clone(),
             peer_report: self.win.peer_forget.report.clone(),
             peer_report_fading: self.win.peer_forget.fading,
             peer_list_area: self.win.peer_list_area.clone(),
