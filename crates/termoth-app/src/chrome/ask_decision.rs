@@ -13,6 +13,7 @@ use termoth_ui::TermothTheme;
 use crate::chrome::asks_hub::{
     AsksHubAskItem, PAYLOAD_TRUNCATION_BYTE_THRESHOLD, badge_chip, risk_badge_spec,
 };
+use crate::chrome::card_preview::without_titled_notice;
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, caption_font, chrome_hairline, mono_metric_font, ui_label_font,
 };
@@ -21,7 +22,7 @@ use crate::exact_view::{ExactContent, ExactSurface, OutOfView};
 const LINE_BREAK_MARK: &str = " \u{21b5} ";
 /// A mark the command typed itself, written out so that it is not read as a line break.
 const TYPED_BREAK_MARK: &str = "\u{2039}U+21B5\u{203a}";
-const CUT_NOTICE: &str = "Command is INCOMPLETE \u{b7} the rest of it is not shown";
+const CUT_NOTICE: &str = "INCOMPLETE \u{b7} the rest of it is not shown";
 const NOTICE_LINE_PX: f32 = 14.0;
 /// Between a collapsed preview and its notice.
 const NOTICE_GAP_PX: f32 = 6.0;
@@ -105,8 +106,10 @@ pub(crate) fn card_text(
         Some(split) if is_hook => split,
         _ => (redacted.as_str(), ""),
     };
+    let title = redact(title);
+    let command = without_titled_notice(&title, command);
     CardText {
-        title: title_line(&redact(title)),
+        title: title_line(&title),
         reason: one_line(reason),
         preview: one_line(command),
         cut,
@@ -200,7 +203,7 @@ fn preview_notice(
         .map(|ch| f32::from(text_system.layout_width(font_id, size, ch)))
         .sum();
     (preview.ends_with('\u{2026}') || text > f32::from(width) - PREVIEW_SIDES_PX)
-        .then_some("Command is longer than this preview \u{b7} Inspect shows it exactly")
+        .then_some("Preview is cut \u{b7} Inspect shows all of it")
 }
 
 fn notice_line(font: Font, color: Hsla, text: &'static str) -> Div {
@@ -301,17 +304,13 @@ fn view_notice(content: &ExactContent, surface: ExactSurface, cut: bool) -> Opti
     match content {
         ExactContent::Ready(lines) if lines.missing_notice().is_some() => Some(CUT_NOTICE),
         ExactContent::Ready(lines) => lines.out_of_view(surface).map(|out| match out {
-            OutOfView::Longer => {
-                "Command is longer than the preview \u{b7} PgUp PgDn to read all of it"
-            }
-            OutOfView::ScrolledAway => {
-                "Command is scrolled out of view \u{b7} PgUp PgDn to read it"
-            }
+            OutOfView::Longer => "Longer than the preview \u{b7} PgUp PgDn to read all of it",
+            OutOfView::ScrolledAway => "Scrolled out of view \u{b7} PgUp PgDn to read it",
         }),
         _ if cut => Some(CUT_NOTICE),
-        ExactContent::Loading => Some("Exact command still loading"),
+        ExactContent::Loading => Some("Exact text still loading"),
         ExactContent::Unavailable | ExactContent::Failed => {
-            Some("Exact command not available \u{b7} only redacted text is shown")
+            Some("No exact command \u{b7} only redacted text is shown")
         }
     }
 }
@@ -356,6 +355,8 @@ pub(crate) fn render_decision_bar(
     surface: ExactSurface,
     actions: Div,
     deny_input: Option<Div>,
+    // The window is too short for the reason here; the card then holds it.
+    short: bool,
 ) -> Div {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (risk_label, risk_bg, risk_border, risk_fg) = risk_badge_spec(theme, item.risk_level);
@@ -363,7 +364,7 @@ pub(crate) fn render_decision_bar(
         .w_full()
         .flex_shrink_0()
         .px(theme.geometry.spacing_md)
-        .py(px(8.0))
+        .py(px(if short { 6.0 } else { 8.0 }))
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -399,7 +400,7 @@ pub(crate) fn render_decision_bar(
             )
     });
     bar = bar.child(head);
-    if !item.reason.is_empty() {
+    if !short && !item.reason.is_empty() {
         bar = bar.child(render_reason(theme, item, 2));
     }
     bar.child(render_view_notice(theme, item, surface))
@@ -414,6 +415,7 @@ mod tests {
     use termoth_redact::Redactor;
 
     use super::*;
+    use crate::chrome::card_preview::hides_text;
     use crate::exact_view::{ExactReply, ExactTarget, ExactViewState};
 
     #[test]
@@ -445,6 +447,16 @@ mod tests {
             false,
         );
         assert_eq!(forged.title, "a b \u{2039}U+21B5\u{203a} c");
+
+        // The preview starts at the command: the title already opens with the notice.
+        let notice = "[not shown: hidden text that may contain another command]";
+        let detail = format!("{notice}\nTOKEN=x ./deploy.sh \u{2014} risky");
+        let title = format!("{notice} Bash: TOKEN=x ./deploy.sh");
+        let card = card_text(str::to_owned, &title, &detail, true, false);
+        assert_eq!(card.preview, "TOKEN=x ./deploy.sh");
+        assert!(hides_text(&card.detail));
+        let untitled = card_text(str::to_owned, "Bash: ls", &detail, true, false);
+        assert!(untitled.preview.starts_with(notice));
         Ok(())
     }
 

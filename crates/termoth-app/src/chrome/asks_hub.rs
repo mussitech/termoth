@@ -9,15 +9,16 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, ease_out_quint, prelude::FluentBuilder, px,
 };
 use termoth_protocol::{
-    ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, PaneId, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, encode_sha256_hex,
+    ApprovalLevel, ApprovalRiskLevel, MAX_PROTOCOL_TEXT_BYTES, PaneId, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, encode_sha256_hex,
 };
 use termoth_ui::{TermothTheme, mono_font};
 
 use crate::chrome::ask_decision::{
     BAR_HEAD_PX, render_decision_bar, render_preview_with_notice, render_reason,
 };
-use crate::chrome::exact_command::render_exact_command_block;
+use crate::chrome::card_preview::{is_question_title, render_exact_preview};
+use crate::chrome::exact_command::{render_exact_command_block, short_window};
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
@@ -303,6 +304,8 @@ impl fmt::Debug for DismissView {
 /// Complete sanitized snapshot passed into [`render_asks_hub`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct AsksHubModel {
+    /// The approval level the daemon confirmed.
+    pub level: Option<ApprovalLevel>,
     pub open_generation: u64,
     pub total_count: usize,
     pub blocking_count: usize,
@@ -655,12 +658,8 @@ fn question_status_line(question: &AgentQuestion) -> String {
     }
 }
 
-/// Shared collapsed redacted summary box for an ask card, cut after `lines` lines.
-pub(crate) fn render_ask_summary_preview(
-    theme: &TermothTheme,
-    summary_detail: &SharedString,
-    lines: usize,
-) -> Div {
+/// The box of a collapsed card's preview.
+pub(crate) fn ask_preview_box(theme: &TermothTheme) -> Div {
     let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
     div()
         .w_full()
@@ -675,15 +674,23 @@ pub(crate) fn render_ask_summary_preview(
         .text_size(metric_size)
         .line_height(metric_lh)
         .text_color(theme.colors.texto)
-        .child(if lines > 1 {
-            div()
-                .w_full()
-                .text_ellipsis()
-                .line_clamp(lines)
-                .child(summary_detail.clone())
-        } else {
-            div().w_full().truncate().child(summary_detail.clone())
-        })
+}
+
+/// Shared collapsed redacted summary box for an ask card, cut after `lines` lines.
+pub(crate) fn render_ask_summary_preview(
+    theme: &TermothTheme,
+    summary_detail: &SharedString,
+    lines: usize,
+) -> Div {
+    ask_preview_box(theme).child(if lines > 1 {
+        div()
+            .w_full()
+            .text_ellipsis()
+            .line_clamp(lines)
+            .child(summary_detail.clone())
+    } else {
+        div().w_full().truncate().child(summary_detail.clone())
+    })
 }
 
 /// The expanded body of a card: the exact command of an approval above the redacted payload.
@@ -1303,7 +1310,17 @@ pub fn render_asks_hub(
                         .line_height(px(14.0))
                         .text_color(count_fg)
                         .child(count_text),
-                ),
+                )
+                .children(model.level.map(|level| {
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.apagado)
+                        .child(level.label())
+                })),
         )
         .child(
             div()
@@ -1359,7 +1376,17 @@ pub fn render_asks_hub(
                 ),
         );
 
-    let feedback_banner = model.feedback.as_ref().map(|fb| {
+    let short = short_window(f32::from(viewport_size.height))
+        && model
+            .items
+            .iter()
+            .any(|item| item.expanded && item.resolvable);
+    // The command needs the room; a failure is still said.
+    let feedback = model
+        .feedback
+        .as_ref()
+        .filter(|fb| !(short && fb.kind == ResolutionFeedbackKind::Applied));
+    let feedback_banner = feedback.map(|fb| {
         render_feedback_banner(
             theme,
             fb,
@@ -1527,7 +1554,23 @@ pub fn render_asks_hub(
                 );
             }
 
-            if !pinned && !item.reason.is_empty() {
+            if model.level == Some(ApprovalLevel::Full)
+                && item.resolvable
+                && item.source == PendingAskSource::HookApproval
+                && is_question_title(&item.title)
+            {
+                card_content = card_content.child(
+                    div()
+                        .w_full()
+                        .font(cap_font.clone())
+                        .text_size(cap_size)
+                        .line_height(cap_lh)
+                        .text_color(theme.colors.cursor)
+                        .child("Only a person answers this, even in Full automation"),
+                );
+            }
+
+            if (!pinned || short) && !item.reason.is_empty() {
                 card_content = card_content.child(render_reason(theme, item, 3));
             }
 
@@ -1541,14 +1584,21 @@ pub fn render_asks_hub(
                 ));
             } else if !item.summary_detail.is_empty() {
                 let lines = if item.question.is_some() { 3 } else { 1 };
-                let preview = render_ask_summary_preview(theme, &item.summary_detail, lines);
-                card_content = card_content.child(if item.resolvable {
-                    render_preview_with_notice(
-                        theme,
-                        preview,
+                // The selected card holds the exact command when its text hides part of it.
+                let (preview, shown) = match &item.exact {
+                    Some(ExactContent::Ready(exact)) => render_exact_preview(theme, exact),
+                    _ => (
+                        render_ask_summary_preview(theme, &item.summary_detail, lines),
                         item.summary_detail.clone(),
-                        item.payload_may_be_truncated,
-                    )
+                    ),
+                };
+                let cut = item.payload_may_be_truncated
+                    || matches!(
+                        &item.exact,
+                        Some(ExactContent::Ready(exact)) if exact.missing_notice().is_some()
+                    );
+                card_content = card_content.child(if item.resolvable {
+                    render_preview_with_notice(theme, preview, shown, cut)
                 } else {
                     preview
                 });
@@ -1815,6 +1865,7 @@ pub fn render_asks_hub(
                     ExactSurface::AsksHub,
                     action_row,
                     deny_input,
+                    short,
                 ));
             } else {
                 card_content = card_content.child(action_row).children(deny_input);
@@ -1901,8 +1952,10 @@ pub fn render_asks_hub(
     } else {
         620.0
     };
+    // The top keeps clear of the window's own buttons.
+    let (above, below) = if short { (36.0, 8.0) } else { (52.0, 36.0) };
     let max_modal_h = if vh.is_finite() {
-        (vh - 88.0).clamp(220.0, 540.0)
+        (vh - above - below).clamp(220.0, 540.0)
     } else {
         540.0
     };
@@ -1939,7 +1992,7 @@ pub fn render_asks_hub(
     let modal_card = modal_card
         .child(list)
         .children(decision_bar)
-        .child(footer_legend);
+        .children((!short).then_some(footer_legend));
 
     let modal_card: AnyElement = if theme.source.reduced_motion {
         modal_card.into_any_element()
@@ -1970,8 +2023,8 @@ pub fn render_asks_hub(
         .right(px(0.0))
         .bottom(px(0.0))
         .occlude()
-        .pt(px(52.0))
-        .pb(px(36.0))
+        .pt(px(above))
+        .pb(px(below))
         .px(px(16.0))
         .flex()
         .flex_col()
@@ -2097,6 +2150,7 @@ mod tests {
         // Debug representations must never leak raw ask text or deny-reason drafts.
         let secret = concat!("ghp", "_", "0123456789abcdefghij", "0123456789abcdef");
         let model = AsksHubModel {
+            level: None,
             open_generation: 1,
             total_count: 1,
             blocking_count: 1,

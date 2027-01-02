@@ -13,6 +13,7 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
+use crate::chrome::card_preview::hides_text;
 use crate::exact_view::ExactTarget;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
@@ -149,6 +150,8 @@ pub struct PendingAsksHubState {
     pub expanded_ask_id: Option<String>,
     pub deny_reason_draft: String,
     pub last_feedback: Option<ResolutionFeedback>,
+    /// The selected ask the person decided here, and its place: the next one takes it.
+    follow: Option<(String, usize)>,
 }
 
 impl fmt::Debug for PendingAsksHubState {
@@ -833,6 +836,12 @@ impl ControlPlaneState {
         if !self.in_flight_resolutions.insert(approval_id) {
             return None;
         }
+        let selected = self.asks_hub.selected_ask_id.as_deref() == Some(ask_id);
+        self.asks_hub.follow = self
+            .pending_asks
+            .iter()
+            .position(|ask| selected && ask.ask_id == ask_id)
+            .map(|at| (ask_id.to_owned(), at));
 
         let reason = match decision {
             ApprovalDecision::Approve => {
@@ -985,6 +994,8 @@ impl ControlPlaneState {
                 }
             }
             ResolutionFeedbackKind::Failed => {
+                // The card is still there to be decided.
+                self.asks_hub.follow = None;
                 if !already_applied {
                     self.asks_hub.last_feedback = Some(ResolutionFeedback {
                         approval_id,
@@ -1102,7 +1113,12 @@ impl ControlPlaneState {
     #[must_use]
     pub fn exact_target(&self, agent_view_expanded: Option<&str>) -> Option<ExactTarget> {
         let expanded = if self.asks_hub.open {
-            self.asks_hub.expanded_ask_id.as_deref()
+            // The selected card previews the exact command when its text hides part of it.
+            self.asks_hub.expanded_ask_id.as_deref().or_else(|| {
+                self.selected_ask()
+                    .filter(|ask| hides_text(&ask.detail))
+                    .map(|ask| ask.ask_id.as_str())
+            })
         } else if self.surface_mode == SurfaceMode::AgentView {
             agent_view_expanded
         } else {
@@ -1117,6 +1133,26 @@ impl ControlPlaneState {
             digest: ask.payload_sha256?,
             connection_generation: self.active_connection_generation?,
         })
+    }
+
+    /// The approval whose "Applied" band is up.
+    #[must_use]
+    pub fn applied_feedback(&self) -> Option<ApprovalId> {
+        self.asks_hub
+            .last_feedback
+            .as_ref()
+            .filter(|fb| fb.kind == ResolutionFeedbackKind::Applied)
+            .map(|fb| fb.approval_id)
+    }
+
+    /// Takes that band down, `true` when it was still the one of `approval_id`.
+    pub fn expire_applied_feedback(&mut self, approval_id: ApprovalId) -> bool {
+        let expired = self.applied_feedback() == Some(approval_id);
+        if expired {
+            self.asks_hub.last_feedback = None;
+            self.bump_generation();
+        }
+        expired
     }
 
     /// Returns the currently selected [`PendingAskSummary`], if any.
@@ -1211,6 +1247,7 @@ impl ControlPlaneState {
     /// Closes the Pending Asks Hub and resets transient inspect/draft state.
     pub fn close_asks_hub(&mut self) {
         self.asks_hub.open = false;
+        self.asks_hub.follow = None;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
     }
@@ -1404,8 +1441,22 @@ impl ControlPlaneState {
             if self.asks_hub.open {
                 // CAS anti-trap invariant: while the hub is already open, never silently
                 // auto-promote another ask under the user's cursor when the selected ask
-                // disappears or while selection is empty and new asks arrive.
-                self.asks_hub.selected_ask_id = None;
+                // disappears or while selection is empty and new asks arrive. The exception
+                // is an ask the person just decided here: the next one follows it, and the
+                // view's action guard keeps a second press off it.
+                let selected = self.asks_hub.selected_ask_id.take();
+                let follow = self
+                    .asks_hub
+                    .follow
+                    .take_if(|(decided, _)| Some(decided.as_str()) == selected.as_deref());
+                self.asks_hub.selected_ask_id = follow.and_then(|(_, at)| {
+                    let from_there = self.pending_asks.iter().skip(at);
+                    let wrapped = self.pending_asks.iter().take(at);
+                    from_there
+                        .chain(wrapped)
+                        .find(|ask| is_ask_resolvable(ask))
+                        .map(|ask| ask.ask_id.clone())
+                });
                 self.asks_hub.deny_reason_draft.clear();
             } else {
                 let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
@@ -2524,6 +2575,7 @@ mod tests {
             300,
         );
 
+        let first = ask_a.clone();
         state.apply_pending_asks(vec![ask_a, ask_b.clone()], 1);
         state.open_asks_hub();
         assert_eq!(
@@ -2563,6 +2615,20 @@ mod tests {
             .ok_or("expected valid CAS approve request")?;
         assert_eq!(req.reason, None);
         assert!(state.asks_hub.deny_reason_draft.is_empty());
+
+        // A card the person decided here hands the selection to the next one.
+        let mut decided = ControlPlaneState::default();
+        decided.apply_pending_asks(vec![first.clone(), ask_b.clone()], 1);
+        decided.open_asks_hub();
+        decided
+            .begin_resolution("approval-101", ApprovalDecision::Approve)
+            .ok_or("expected valid CAS approve request")?;
+        let applied = ResolutionFeedbackKind::Applied;
+        decided.on_approval_resolution_outcome(ApprovalId(101), applied, None, None);
+        assert_eq!(
+            decided.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-102")
+        );
 
         // Re-opening after closing with `None` selection explicitly selects the first ask.
         state.close_asks_hub();

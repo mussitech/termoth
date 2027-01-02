@@ -1,0 +1,113 @@
+//! What the collapsed card of an approval previews, and what it says about why it waits.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{
+    Div, FontFeatures, HighlightStyle, ParentElement, SharedString, Styled, StyledText, div,
+};
+use termoth_protocol::QUESTION_TOOLS;
+use termoth_ui::TermothTheme;
+
+use crate::chrome::asks_hub::ask_preview_box;
+use crate::chrome::mono_metric_font;
+use crate::exact_view::{ExactLines, SegmentKind, SpanKind};
+
+/// Whether the redacted text of an approval leaves out part of what runs, so that only the exact
+/// command says what is approved.
+#[must_use]
+pub(crate) fn hides_text(redacted: &str) -> bool {
+    redacted.contains("[REDACTED:")
+        || redacted.contains("hidden text that may contain another command")
+}
+
+/// `command` without the notice line that `title` already opens with, so that the one line of a
+/// preview reaches the command.
+#[must_use]
+pub(crate) fn without_titled_notice<'a>(title: &str, command: &'a str) -> &'a str {
+    match command.split_once('\n') {
+        Some((notice, rest))
+            if notice.starts_with("[not shown: ")
+                && title.starts_with(notice)
+                && !rest.trim().is_empty() =>
+        {
+            rest
+        }
+        _ => command,
+    }
+}
+
+/// Whether a title names a tool that asks the person something, which no level answers for them.
+#[must_use]
+pub(crate) fn is_question_title(title: &str) -> bool {
+    let named = match title.split_once("] ") {
+        Some((_, rest)) if title.starts_with('[') => rest,
+        _ => title,
+    };
+    named
+        .split_whitespace()
+        .take(2)
+        .any(|word| QUESTION_TOOLS.contains(&word.trim_end_matches(':')))
+}
+
+/// The words of the exact command on one line, as the block draws them.
+fn one_line_of(lines: &ExactLines) -> (String, Vec<(Range<usize>, SpanKind)>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let words = lines
+        .segments
+        .iter()
+        .filter(|segment| matches!(segment.kind, SegmentKind::Word(_)));
+    for segment in words {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let start = text.len();
+        // Both are one byte long, so the spans still fit.
+        text.push_str(&segment.text.replace('\n', " "));
+        spans.extend(
+            segment
+                .spans
+                .iter()
+                .map(|(span, kind)| (start + span.start..start + span.end, *kind)),
+        );
+    }
+    (text, spans)
+}
+
+/// The preview box holding the exact command, with its hidden characters marked, and the line it
+/// shows.
+pub(crate) fn render_exact_preview(
+    theme: &TermothTheme,
+    lines: &ExactLines,
+) -> (Div, SharedString) {
+    let (line, spans) = one_line_of(lines);
+    let line = SharedString::from(line);
+    let highlights: Vec<_> = spans
+        .into_iter()
+        .filter_map(|(span, kind)| {
+            let (color, background) = match kind {
+                SpanKind::Text => return None,
+                SpanKind::Mark => (theme.colors.erro, Some(theme.colors.erro.alpha(0.18))),
+                SpanKind::Sign => (theme.colors.apagado, None),
+            };
+            let highlight = HighlightStyle {
+                color: Some(color),
+                background_color: background,
+                ..HighlightStyle::default()
+            };
+            Some((span, highlight))
+        })
+        .collect();
+    // A ligature would draw `!=` and its like as signs that are not in the command.
+    let (mut font, _, _) = mono_metric_font(theme);
+    font.features = FontFeatures(Arc::new(vec![
+        ("calt".to_owned(), 0),
+        ("liga".to_owned(), 0),
+    ]));
+    let text = StyledText::new(line.clone()).with_highlights(highlights);
+    let preview = ask_preview_box(theme)
+        .font(font)
+        .child(div().w_full().truncate().child(text));
+    (preview, line)
+}

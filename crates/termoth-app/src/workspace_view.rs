@@ -4,6 +4,7 @@ mod close_stake;
 mod daemon_settings;
 mod deny_field;
 mod dismiss;
+mod feedback_expiry;
 mod find;
 mod held_keys;
 mod local_files;
@@ -4639,6 +4640,7 @@ impl WorkspaceView {
                     safe_reason,
                     Some(event_seq),
                 );
+                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
                 self.prune_agent_view_expanded_ask();
                 self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
@@ -4844,6 +4846,7 @@ impl WorkspaceView {
                     safe_reason,
                     event_seq,
                 );
+                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
                 self.prune_agent_view_expanded_ask();
                 self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
@@ -7366,7 +7369,7 @@ impl WorkspaceView {
             expanded,
             exact: ask
                 .approval_id
-                .filter(|_| expanded && resolvable)
+                .filter(|_| resolvable)
                 .and_then(|id| self.exact_view.content(id).cloned()),
             question,
         }
@@ -7383,13 +7386,9 @@ impl WorkspaceView {
                     .as_deref()
                     .map(|raw| self.sanitize(raw))
                     .filter(|s| !s.trim().is_empty());
-                let message = match detail {
-                    Some(text) => SharedString::from(format!("{} · {text}", fb.approval_id)),
-                    None => SharedString::from(format!("{}", fb.approval_id)),
-                };
                 AsksHubFeedback {
                     kind: fb.kind,
-                    message,
+                    message: SharedString::from(detail.unwrap_or_default()),
                 }
             })
     }
@@ -7420,6 +7419,7 @@ impl WorkspaceView {
         };
 
         AsksHubModel {
+            level: self.daemon.approval_level_in_force(),
             open_generation: self.asks_hub_generation,
             total_count: self.control_plane.total_pending_asks(),
             blocking_count: self.control_plane.blocking_ask_count(),
