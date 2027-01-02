@@ -76,13 +76,10 @@ pub(crate) fn render_settings_tab(
         .flex_shrink_0()
         // Takes back the list's gap before it, which is part of its own height.
         .mt(-gap)
-        .child(Accordion::new(
-            "sidebar-settings-slot",
-            tab.open,
-            animate,
-            height,
-            content,
-        ))
+        .child(
+            Accordion::new("sidebar-settings-slot", tab.open, animate, height, content)
+                .even_close(),
+        )
         .child(reveal(
             actions.list_scroll.clone(),
             Rc::clone(&tab.reveal),
@@ -104,7 +101,8 @@ fn reveal(
             if !pending.get() || view.size.height <= px(0.0) {
                 return;
             }
-            let arrived = bounds.size.height >= full - px(0.5);
+            // gpui rounds the gap and the row apart, so their sum can fall short of `full`.
+            let arrived = bounds.size.height >= full - px(1.0);
             let below = bounds.bottom() + margin - view.bottom();
             if below > px(0.0) {
                 let offset = scroll.offset();

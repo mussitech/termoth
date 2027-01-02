@@ -125,7 +125,8 @@ impl WorkspaceView {
         if !self.win.control_plane.settings_shown {
             self.win.settings.reveal(fresh, animate);
         }
-        self.win.settings.row_reveal.set(true);
+        // A hidden sidebar would keep it armed and jump when shown.
+        self.win.settings.row_reveal.set(self.win.sidebar_open);
         let active_before = self.win.control_plane.is_control_plane_active();
         self.win
             .control_plane
