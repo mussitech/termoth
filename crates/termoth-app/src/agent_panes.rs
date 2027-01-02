@@ -97,7 +97,8 @@ struct AgentPane {
 #[derive(Debug, Clone, Copy)]
 struct Report {
     reported: Reported,
-    /// When the turn began, or for another state when it was said, in Unix milliseconds.
+    /// When the turn or the wait began, or for an ended turn when it was said, in Unix
+    /// milliseconds.
     at_ms: u64,
 }
 
@@ -198,7 +199,7 @@ impl AgentPanes {
         self.report(pane).map(|report| report.reported)
     }
 
-    /// When the agent last said it waits, by the daemon's clock, so the same in every window.
+    /// When the agent's wait began, by the daemon's clock, so the same in every window.
     #[must_use]
     pub fn waiting_at(&self, pane: PaneId) -> Option<u64> {
         self.report(pane)

@@ -103,7 +103,8 @@ pub const MTHOP_SESSION_ACCOUNTS_MIN_MINOR: u16 = 18;
 pub enum AgentActivity {
     /// A turn is running, and began then.
     Working { since_ms: u64 },
-    /// The turn waits for the person or failed, as last said then.
+    /// The turn waits for the person or failed, since then: the same for as long as it does. A
+    /// daemon before this rule gives when it was last said.
     Waiting { at_ms: u64 },
     /// The turn ended, as last said then.
     Idle { at_ms: u64 },

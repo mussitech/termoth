@@ -22,11 +22,11 @@ const REJOIN: Duration = Duration::from_secs(10);
 /// A wait that an approval covered is looked at this long after the approval ends, as the
 /// agent's report of it is read again only every few seconds.
 const UNCOVERED: Duration = Duration::from_secs(5);
-/// How often a wait held back by the limit is tried again.
+/// How often a wait not yet decided is looked at again, and one told is checked to still be held.
 const RETRY: Duration = Duration::from_secs(1);
-/// Longest what one window told keeps the others from telling it. All of them learn of a wait at
-/// about the same time, so a short life is enough.
-const TOLD_KEPT_MS: u64 = 10_000;
+/// Longest a wait for an answer is held for the daemon to say when it began, which is read every
+/// two seconds.
+const NAMED: Duration = Duration::from_secs(4);
 /// Characters of a workspace name a notification shows.
 const MAX_BODY_CHARS: usize = 60;
 
@@ -44,8 +44,8 @@ pub struct Wait {
     pub agent: Option<SessionBadgeKind>,
     /// Already passed through the filter for text on screen.
     pub workspace: String,
-    /// When a wait for an answer began, by the daemon's clock, where the agent said. It tells
-    /// two waits of one terminal apart.
+    /// What tells this wait from another with the same key: for an answer, when it began by the
+    /// daemon's clock, where known. An approval's id is enough.
     pub began: Option<u64>,
 }
 
@@ -59,7 +59,7 @@ pub fn waits(
     let approvals = asks
         .iter()
         .filter(|ask| is_ask_resolvable(ask))
-        .filter_map(|ask| Some((WaitKey::Approval(ask.approval_id?.0), ask.pane_id, None)));
+        .filter_map(|ask| Some((WaitKey::Approval(ask.approval_id?.0), ask.pane_id, Some(0))));
     let answers = answering
         .iter()
         .map(|&(pane, began)| (WaitKey::Answer(pane), Some(pane), began));
@@ -84,17 +84,16 @@ pub enum Notice {
     Dismiss(SharedString),
 }
 
-/// A wait a window sent a notification for.
+/// The last window that sent a notification, by its tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Told {
     tag: String,
     began: Option<u64>,
-    at: u64,
     window: u32,
 }
 
-/// What the windows sent: when, for the limit of each minute, and for which waits, so that no
-/// other window sends the same.
+/// What the windows sent: when, for the limit of each minute, and what each notification on
+/// screen stands for, so that no other window sends the same.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     own: Vec<u64>,
@@ -126,28 +125,31 @@ impl Ledger {
         free
     }
 
-    fn fresh(at: u64, now: u64) -> bool {
-        now.checked_sub(at).is_some_and(|age| age <= TOLD_KEPT_MS)
-    }
-
-    /// Whether a window other than `window` has just sent this wait.
+    /// Whether a window other than `window` sent this very wait. One whose start is not known is
+    /// like no other.
     #[must_use]
-    pub fn told_by_other(&self, tag: &str, began: Option<u64>, now: u64, window: u32) -> bool {
-        self.told.iter().any(|told| {
-            told.tag == tag
-                && told.began == began
-                && told.window != window
-                && Self::fresh(told.at, now)
-        })
+    pub fn told_by_other(&self, tag: &str, began: Option<u64>, window: u32) -> bool {
+        began.is_some()
+            && self
+                .told
+                .iter()
+                .any(|told| told.tag == tag && told.began == began && told.window != window)
     }
 
-    pub fn note(&mut self, tag: &str, began: Option<u64>, now: u64, window: u32) {
-        self.forget(tag, window);
-        self.told.retain(|told| Self::fresh(told.at, now));
+    /// The window that sent `tag` last and has not taken it back.
+    #[must_use]
+    pub fn sender(&self, tag: &str) -> Option<u32> {
+        self.told
+            .iter()
+            .find(|told| told.tag == tag)
+            .map(|told| told.window)
+    }
+
+    pub fn note(&mut self, tag: &str, began: Option<u64>, window: u32) {
+        self.told.retain(|told| told.tag != tag);
         self.told.push(Told {
             tag: tag.to_owned(),
             began,
-            at: now,
             window,
         });
     }
@@ -157,15 +159,30 @@ impl Ledger {
             .retain(|told| told.tag != tag || told.window != window);
     }
 
+    /// Drops what windows that are gone sent.
+    pub fn retain_windows(&mut self, mut lives: impl FnMut(u32) -> bool) {
+        self.told.retain(|told| lives(told.window));
+    }
+
     pub fn forget_told(&mut self) {
         self.told.clear();
     }
 }
 
+/// What a window may do now with a wait it has not told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Send,
+    /// A window of Termoth is in front, and was after the wait was seen.
+    Seen,
+    /// No proof either way yet.
+    Later,
+}
+
 /// What the windows of Termoth decide together, as each is a process of its own.
 pub trait Judge {
-    /// Whether the setting is still on and no window of Termoth is in front.
-    fn may_send(&mut self) -> bool;
+    /// For a wait this window first saw at `since_ms`.
+    fn look(&mut self, since_ms: u64) -> Look;
     /// What tells this window apart in the ledger.
     fn window(&self) -> u32;
     /// The time for the ledger, which the windows share.
@@ -175,22 +192,41 @@ pub trait Judge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Posted {
-    /// Seen in front, or told by another window: never told here.
+    /// Seen in front: never told here.
     Seen,
     /// To be told from this time on.
     Pending(Instant),
     /// An approval in its terminal says more.
     Covered,
-    Own,
-    Joined,
+    /// Told, by this window alone, in the shared one or by another window. Looked at again from
+    /// this time on, as the notification that holds it may be taken back.
+    Own(Instant),
+    Joined(Instant),
+    Other(Instant),
 }
 
 #[derive(Debug)]
 struct Known {
     pane: Option<PaneId>,
+    began: Option<u64>,
     posted: Posted,
     /// Known from an earlier connection and not seen on this one yet.
     carried: bool,
+    first: Instant,
+    /// Since when a window in front proves that the wait was seen.
+    since_ms: u64,
+}
+
+impl Known {
+    /// Whether `began` is of a wait other than this one. Once this one was decided without a
+    /// start, any start is.
+    fn is_over(&self, began: Option<u64>) -> bool {
+        match (self.began, began) {
+            (Some(mine), Some(theirs)) => mine != theirs,
+            (None, Some(_)) => !matches!(self.posted, Posted::Pending(_) | Posted::Covered),
+            (_, None) => false,
+        }
+    }
 }
 
 /// The daemon run and what waits in it: ids start over in each run.
@@ -237,7 +273,7 @@ impl Notifier {
         });
         // The shared one of a daemon run that is over.
         if self.summary.is_some_and(|(of, _)| of != run) {
-            self.end_summary(&mut notices);
+            self.end_summary(judge, &mut notices);
         }
         // An approval says more than the wait it causes in its own terminal.
         let approving: HashSet<PaneId> = waits
@@ -247,12 +283,26 @@ impl Notifier {
             .collect();
         for wait in waits {
             let identity = (run, wait.key);
-            let mut known = self.known.remove(&identity).unwrap_or(Known {
-                pane: wait.pane,
-                posted: Posted::Pending(now),
-                carried: false,
-            });
+            // What takes back the notification of the wait before, unless a new one replaces it.
+            let mut replaced = Vec::new();
+            let mut known = match self.known.remove(&identity) {
+                Some(known) if !known.is_over(wait.began) => known,
+                old => {
+                    if let Some(old) = old {
+                        withdraw(identity, &old, judge, &mut replaced);
+                    }
+                    Known {
+                        pane: wait.pane,
+                        began: None,
+                        posted: Posted::Pending(now),
+                        carried: false,
+                        first: now,
+                        since_ms: judge.unix_ms(),
+                    }
+                }
+            };
             known.carried = false;
+            known.began = wait.began.or(known.began);
             let covered = matches!(wait.key, WaitKey::Answer(pane) if approving.contains(&pane));
             if covered {
                 if known.posted != Posted::Seen {
@@ -262,23 +312,39 @@ impl Notifier {
             } else {
                 if known.posted == Posted::Covered {
                     known.posted = Posted::Pending(now + UNCOVERED);
+                    known.since_ms = judge.unix_ms();
                 }
+                check_held(now, identity, &mut known, judge);
                 if let Posted::Pending(from) = known.posted {
-                    known.posted = self.tell(now, from, run, wait, judge, &mut notices);
+                    let (posted, notice) = self.tell(now, from, wait, &known, run, judge);
+                    known.posted = posted;
+                    notices.extend(notice);
                 }
+            }
+            if !matches!(known.posted, Posted::Own(_)) {
+                notices.append(&mut replaced);
             }
             self.known.insert(identity, known);
         }
-        if !self.known.values().any(|k| k.posted == Posted::Joined) {
-            self.end_summary(&mut notices);
+        if !self
+            .known
+            .values()
+            .any(|known| matches!(known.posted, Posted::Joined(_)))
+        {
+            self.end_summary(judge, &mut notices);
         }
         notices
     }
 
-    /// Takes back the shared notification, if this window sent one.
-    fn end_summary(&mut self, notices: &mut Vec<Notice>) {
+    /// Takes back the shared notification, unless another window has sent it since.
+    fn end_summary(&mut self, judge: &mut impl Judge, notices: &mut Vec<Notice>) {
         if let Some((run, _)) = self.summary.take() {
-            notices.push(Notice::Dismiss(summary_tag(run)));
+            let (tag, window) = (summary_tag(run), judge.window());
+            let ledger = judge.ledger();
+            if ledger.sender(&tag) == Some(window) {
+                ledger.forget(&tag, window);
+                notices.push(Notice::Dismiss(tag));
+            }
         }
     }
 
@@ -287,40 +353,45 @@ impl Notifier {
         &mut self,
         now: Instant,
         from: Instant,
-        run: u64,
         wait: &Wait,
+        known: &Known,
+        run: u64,
         judge: &mut impl Judge,
-        notices: &mut Vec<Notice>,
-    ) -> Posted {
+    ) -> (Posted, Option<Notice>) {
         // Not asked before its time: asking reads files, and this runs for each daemon event.
-        if now < from {
-            return Posted::Pending(from);
+        if now < from || (known.began.is_none() && now < known.first + NAMED) {
+            return (Posted::Pending(from), None);
         }
-        if !judge.may_send() {
-            return Posted::Seen;
+        match judge.look(known.since_ms) {
+            Look::Send => {}
+            Look::Seen => return (Posted::Seen, None),
+            Look::Later => return (Posted::Pending(now + RETRY), None),
         }
         let tag = tag(run, wait.key, wait.pane);
-        let (window, unix_ms) = (judge.window(), judge.unix_ms());
+        let window = judge.window();
+        let unix_ms = judge.unix_ms();
         let ledger = judge.ledger();
-        if ledger.told_by_other(&tag, wait.began, unix_ms, window) {
-            return Posted::Seen;
+        let next = now + RETRY;
+        if ledger.told_by_other(&tag, known.began, window) {
+            return (Posted::Other(next), None);
         }
-        let posted = if ledger.take_own(unix_ms) {
-            notices.push(Notice::Show(one(tag.clone(), wait)));
-            Posted::Own
+        let (posted, notice) = if ledger.take_own(unix_ms) {
+            let notice = Notice::Show(one(tag.clone(), wait));
+            (Posted::Own(next), Some(notice))
         } else if self.summary.is_some_and(|(_, sent)| sent == now) {
             // Those that go over the limit together share the one sent for them.
-            Posted::Joined
+            (Posted::Joined(next), None)
         } else if ledger.take_shared(unix_ms) {
             self.summary = Some((run, now));
-            notices.push(Notice::Show(summary(summary_tag(run))));
-            Posted::Joined
+            ledger.note(&summary_tag(run), Some(0), window);
+            let notice = Notice::Show(summary(summary_tag(run)));
+            (Posted::Joined(next), Some(notice))
         } else {
             // Told when the minute has passed, if it still waits.
-            return Posted::Pending(now + RETRY);
+            return (Posted::Pending(next), None);
         };
-        ledger.note(&tag, wait.began, unix_ms, window);
-        posted
+        ledger.note(&tag, known.began, window);
+        (posted, notice)
     }
 
     /// Forgets everything and takes back what is shown.
@@ -329,26 +400,55 @@ impl Notifier {
         for (identity, known) in self.known.drain() {
             withdraw(identity, &known, judge, &mut notices);
         }
-        self.end_summary(&mut notices);
+        self.end_summary(judge, &mut notices);
         notices
     }
 }
 
-/// Lets go of the wait. Only the window that told it takes it back.
+/// Puts a told wait back to be told when no window holds its notification any more: the one that
+/// sent it took it back or is gone, and this window still sees the wait.
+fn check_held(now: Instant, (run, key): Identity, known: &mut Known, judge: &mut impl Judge) {
+    let (Posted::Own(from) | Posted::Joined(from) | Posted::Other(from)) = known.posted else {
+        return;
+    };
+    if now < from {
+        return;
+    }
+    let tag = tag(run, key, known.pane);
+    let window = judge.window();
+    let ledger = judge.ledger();
+    let joined = matches!(known.posted, Posted::Joined(_));
+    if ledger.sender(&tag).is_some() && (!joined || ledger.sender(&summary_tag(run)).is_some()) {
+        let next = now + RETRY;
+        known.posted = match known.posted {
+            Posted::Own(_) => Posted::Own(next),
+            Posted::Joined(_) => Posted::Joined(next),
+            _ => Posted::Other(next),
+        };
+    } else {
+        ledger.forget(&tag, window);
+        // Not at once: where the wait has ended, this window learns of it within that.
+        known.posted = Posted::Pending(now + UNCOVERED);
+        known.since_ms = judge.unix_ms();
+    }
+}
+
+/// Lets go of the wait. Only the window that told it last takes it back.
 fn withdraw(
     (run, key): Identity,
     known: &Known,
     judge: &mut impl Judge,
     notices: &mut Vec<Notice>,
 ) {
-    if !matches!(known.posted, Posted::Own | Posted::Joined) {
+    if !matches!(known.posted, Posted::Own(_) | Posted::Joined(_)) {
         return;
     }
     let tag = tag(run, key, known.pane);
-    // A next wait in that terminal is not held back by this one.
     let window = judge.window();
-    judge.ledger().forget(&tag, window);
-    if known.posted == Posted::Own {
+    let ledger = judge.ledger();
+    let last = ledger.sender(&tag).is_none_or(|sender| sender == window);
+    ledger.forget(&tag, window);
+    if last && matches!(known.posted, Posted::Own(_)) {
         notices.push(Notice::Dismiss(tag));
     }
 }
@@ -451,8 +551,8 @@ mod tests {
     struct Alone(Ledger, u64);
 
     impl Judge for Alone {
-        fn may_send(&mut self) -> bool {
-            true
+        fn look(&mut self, _: u64) -> Look {
+            Look::Send
         }
 
         fn window(&self) -> u32 {
@@ -475,7 +575,7 @@ mod tests {
     }
 
     fn answering(panes: &[u64]) -> Vec<Wait> {
-        let panes: Vec<_> = panes.iter().map(|&pane| (PaneId(pane), None)).collect();
+        let panes: Vec<_> = panes.iter().map(|&pane| (PaneId(pane), Some(1))).collect();
         waits(&[], &panes, |_| (None, "api".to_owned()))
     }
 
@@ -522,6 +622,35 @@ mod tests {
             shown(&notifier.update(at(&mut judge, start, 2_000), 7, 1, &open, &mut judge)).len(),
             1
         );
+        // Answered and waiting again between two looks: only its start tells, and the new one
+        // replaces the old rather than racing with its removal.
+        let again = waits(&[], &[(PaneId(1), Some(2))], |_| (None, String::new()));
+        let sent = notifier.update(at(&mut judge, start, 3_000), 7, 1, &again, &mut judge);
+        assert_eq!((shown(&sent).len(), sent.len()), (1, 1));
+    }
+
+    #[test]
+    fn the_shared_one_is_taken_back_only_by_its_last_sender_and_then_told_again() {
+        let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
+        let start = Instant::now();
+        let open = answering(&[1, 2, 3, 4]);
+        notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
+        // Another window replaces the shared one, and later takes it back.
+        judge.0.note("termoth.more.7", Some(0), 2);
+        judge.0.forget("termoth.more.7", 2);
+        let later = at(&mut judge, start, 61_000);
+        assert!(notifier.update(later, 7, 1, &open, &mut judge).is_empty());
+        let later = at(&mut judge, start, 66_000);
+        assert_eq!(
+            shown(&notifier.update(later, 7, 1, &open, &mut judge)).len(),
+            1
+        );
+        // The shared one that another window has since sent stays.
+        let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
+        notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
+        judge.0.note("termoth.more.7", Some(0), 2);
+        let ended = notifier.update(at(&mut judge, start, 1_000), 7, 1, &[], &mut judge);
+        assert_eq!((ended.len(), shown(&ended).len()), (3, 0));
     }
 
     #[test]
@@ -556,7 +685,9 @@ mod tests {
             risk_level: ApprovalRiskLevel::Critical,
             created_at_ms: 1,
         };
-        let waits = waits(&[ask], &[(PaneId(4), None)], |_| (None, "api".to_owned()));
+        let waits = waits(&[ask], &[(PaneId(4), Some(1))], |_| {
+            (None, "api".to_owned())
+        });
         let notices =
             Notifier::default().update(Instant::now(), 7, 1, &waits, &mut Alone::default());
         assert_eq!(notices.len(), 2);

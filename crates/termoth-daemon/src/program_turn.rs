@@ -23,8 +23,9 @@ pub(crate) struct ProgramTurn {
     ended: Option<Instant>,
     /// The latest report, in Unix milliseconds.
     heard_ms: Option<u64>,
-    /// Blocked on the person, or failed.
-    waiting: bool,
+    /// Since when it is blocked on the person, or failed. A client tells one wait from the next
+    /// by it, so a repeated report keeps it.
+    waiting_ms: Option<u64>,
     /// The terminal's foreground process group when that report came.
     group: Option<u32>,
 }
@@ -57,10 +58,11 @@ impl ProgramTurn {
 
     fn report(&mut self, state: ProgramStatusState, now: Instant, now_ms: u64) {
         self.heard_ms = Some(now_ms);
-        self.waiting = matches!(
+        self.waiting_ms = matches!(
             state,
             ProgramStatusState::Blocked | ProgramStatusState::Error
-        );
+        )
+        .then(|| self.waiting_ms.unwrap_or(now_ms));
         match state {
             ProgramStatusState::Working => {
                 self.since_ms = self.running_since(now).or(Some(now_ms));
@@ -87,8 +89,8 @@ impl ProgramTurn {
 
     /// `None` when the program has not said.
     pub(crate) fn activity(&self, now: Instant) -> Option<AgentActivity> {
-        if self.waiting {
-            return self.heard_ms.map(|at_ms| AgentActivity::Waiting { at_ms });
+        if let Some(at_ms) = self.waiting_ms {
+            return Some(AgentActivity::Waiting { at_ms });
         }
         match self.running_since(now) {
             Some(since_ms) => Some(AgentActivity::Working { since_ms }),
@@ -137,6 +139,18 @@ mod tests {
         assert_eq!(
             turn.activity(at(20)),
             Some(AgentActivity::Waiting { at_ms: 20_000 })
+        );
+        // The same wait said again keeps its start, and the next one has its own.
+        say(&mut turn, ProgramStatusState::Blocked, "", 25, 1);
+        assert_eq!(
+            turn.activity(at(25)),
+            Some(AgentActivity::Waiting { at_ms: 20_000 })
+        );
+        say(&mut turn, ProgramStatusState::Working, "", 26, 1);
+        say(&mut turn, ProgramStatusState::Blocked, "", 27, 1);
+        assert_eq!(
+            turn.activity(at(27)),
+            Some(AgentActivity::Waiting { at_ms: 27_000 })
         );
         say(&mut turn, ProgramStatusState::Working, "", 30, 1);
         say(&mut turn, ProgramStatusState::Blocked, "task", 30, 1);
