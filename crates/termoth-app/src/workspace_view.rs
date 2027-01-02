@@ -7782,6 +7782,11 @@ impl WorkspaceView {
             cols,
             rows,
             pane_status,
+            waiting_label: self
+                .workspace
+                .active_pane()
+                .and_then(|pane_id| self.pane_waiting(pane_id))
+                .map(crate::attention::Waiting::label),
             telemetry,
             monitor_open: self.monitor_modal_open,
             daemon_notice: match &self.daemon_build {
