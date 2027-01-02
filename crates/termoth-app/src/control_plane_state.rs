@@ -374,7 +374,8 @@ pub struct ControlPlaneState {
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
     pub snapshot_generation: u64,
     /// Which window sent the latest answer to each approval, for its result to be shown there.
-    answered: BTreeMap<ApprovalId, WindowKey>,
+    /// In the order they were sent.
+    answered: VecDeque<(ApprovalId, WindowKey)>,
     windows: BTreeMap<WindowKey, windows::WindowShows>,
     active_connection_generation: Option<u64>,
     latest_event_seq: u64,
@@ -822,9 +823,10 @@ impl ControlPlaneState {
         if !self.in_flight_resolutions.insert(approval_id) {
             return None;
         }
-        self.answered.insert(approval_id, window);
+        self.answered.retain(|&(id, _)| id != approval_id);
+        self.answered.push_back((approval_id, window));
         while self.answered.len() > MAX_PENDING_ASKS {
-            self.answered.pop_first();
+            self.answered.pop_front();
         }
         self.bump_generation();
         Some((approval_id, expected_payload_sha256))
@@ -916,7 +918,11 @@ impl ControlPlaneState {
             detail,
             tracked: true,
             applied_before,
-            answered_in: self.answered.get(&approval_id).copied(),
+            answered_in: self
+                .answered
+                .iter()
+                .find(|&&(id, _)| id == approval_id)
+                .map(|&(_, window)| window),
         }
     }
 
@@ -1439,6 +1445,9 @@ mod tests {
 
     #[test]
     fn one_answer_for_two_windows() {
+        use crate::chrome::ask_dismiss::{DismissDialog, DismissTarget, dismiss_targets};
+        use crate::chrome::daemon_restart::PressGuard;
+
         let mut windows = crate::app_model::Windows::default();
         let mut plane = ControlPlaneState::default();
         let [mut first, mut second] =
@@ -1469,6 +1478,57 @@ mod tests {
         assert_eq!(first.applied_feedback(), Some(ApprovalId(1)));
         assert_eq!(second.asks_hub.last_feedback, None);
         assert_eq!(second.asks_hub.selected_ask_id, None);
+
+        // The first window's failed answer is not turned into the second one's result.
+        let approval = make_ask(
+            "approval-2",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(PaneId(1)),
+            Some(ApprovalId(2)),
+            Some(sample_digest(2)),
+            2,
+        );
+        let question = make_ask(
+            "mthop-1",
+            PendingAskPriority::P2Reply,
+            PendingAskSource::MthopMessage,
+            None,
+            None,
+            None,
+            3,
+        );
+        plane.apply_pending_asks(vec![approval, question.clone()], 3);
+        first.asks_changed(&plane);
+        second.asks_changed(&plane);
+        let sent = first.begin_resolution(&mut plane, "approval-2", ApprovalDecision::Approve);
+        assert!(sent.is_some());
+        let failed = plane.on_approval_resolution_outcome(
+            ApprovalId(2),
+            ResolutionFeedbackKind::Failed,
+            None,
+            None,
+        );
+        first.resolved(&plane, failed);
+        let sent = second.begin_resolution(&mut plane, "approval-2", ApprovalDecision::Deny);
+        assert!(sent.is_some());
+        let denied = plane.on_approval_resolved(ApprovalId(2), true, None, Some(4));
+        first.resolved(&plane, denied);
+        assert_eq!(first.asks_hub.last_feedback, None);
+
+        // A confirmation about a question the other window dismissed goes.
+        let targets = dismiss_targets(&plane.pending_asks, |ask| {
+            DismissTarget::new(ask, String::new(), None, "")
+        });
+        let presses = PressGuard::new(std::time::Instant::now());
+        let dialog = DismissDialog::one(targets, "mthop-1", 3, 0, presses);
+        assert!(
+            dialog
+                .as_ref()
+                .is_some_and(|d| d.all_pending(&plane.pending_asks))
+        );
+        second.drop_dismissed_questions(&mut plane, &[(question.ask_id, question.created_at_ms)]);
+        assert!(dialog.is_some_and(|d| !d.all_pending(&plane.pending_asks)));
     }
 
     #[test]

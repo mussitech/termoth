@@ -634,7 +634,8 @@ impl WorkspaceView {
         Self::quit_on_window_close(window, cx);
 
         let model = AppModel::shared(cx);
-        cx.subscribe(&model, Self::on_model_event).detach();
+        cx.subscribe_in(&model, window, Self::on_model_event)
+            .detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         let address = WindowAddress {
             handle: window.window_handle(),

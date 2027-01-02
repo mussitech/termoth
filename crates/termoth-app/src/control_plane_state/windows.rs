@@ -34,6 +34,8 @@ impl ControlPlaneState {
     #[must_use]
     pub fn window_closed(&mut self, key: WindowKey) -> bool {
         self.windows.remove(&key);
+        // The result of what it answered is then shown by the others.
+        self.answered.retain(|&(_, window)| window != key);
         !self.windows.is_empty()
     }
 

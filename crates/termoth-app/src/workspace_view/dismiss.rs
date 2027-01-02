@@ -9,6 +9,7 @@ use termoth_protocol::{MAX_PROTOCOL_TEXT_BYTES, MthopDismissSupport, PendingAskS
 use termoth_ui::TermothTheme;
 
 use super::{WorkspaceView, unix_now_ms};
+use crate::app_model::ModelEvent;
 use crate::chrome::ask_dismiss::{
     DismissDialog, DismissReport, DismissTarget, dismiss_report, dismiss_targets, has_old_questions,
 };
@@ -56,6 +57,11 @@ impl QuestionDismiss {
     /// Only one confirmation or sheet is open at a time.
     pub(super) fn close_dialog(&mut self) {
         self.dialog = None;
+    }
+
+    /// Drops a confirmation that lists a question no longer pending.
+    pub(super) fn close_stale_dialog(&mut self, pending: &[PendingAskSummary]) {
+        self.dialog.take_if(|dialog| !dialog.all_pending(pending));
     }
 }
 
@@ -203,20 +209,30 @@ impl WorkspaceView {
         };
         self.shared
             .update(cx, |shared, _| shared.dismiss.running = Some(sent));
+        // The request is the process's: it ends even when the window that asked has closed.
+        let (shared, model) = (self.shared.clone(), self.app.model.clone());
+        let from = self.win.key;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let run = run.await.unwrap_or_else(|_| DismissRun {
                 results: Vec::new(),
                 stopped: Some(DismissStop::Unknown),
             });
-            let _ = this.update(cx, |view, cx| {
-                if let Some(sent) = view
-                    .shared
-                    .update(cx, |shared, _| shared.dismiss.running.take())
-                {
-                    view.finish_dismiss(&sent, &run, cx);
-                }
+            let Some(sent) = shared.update(cx, |shared, _| shared.dismiss.running.take()) else {
+                return;
+            };
+            let shown = this.update(cx, |view, cx| {
+                view.finish_dismiss(&sent, &run, cx);
                 cx.notify();
             });
+            if shown.is_err() {
+                // The other windows read the list again and stop saying it is running.
+                let before = shared.update(cx, |shared, _| {
+                    let timeline = shared.control_plane.timeline_pane();
+                    shared.daemon.refresh_control_plane(timeline);
+                    shared.blocking_ask_order()
+                });
+                model.update(cx, |_, cx| cx.emit(ModelEvent::Asks { from, before }));
+            }
         })
         .detach();
     }

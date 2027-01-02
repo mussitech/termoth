@@ -66,7 +66,12 @@ impl ControlPlaneView {
             .last_feedback
             .as_ref()
             .filter(|fb| fb.approval_id == approval_id);
-        if (tracked && mine) || shown.is_some() {
+        if !mine {
+            // A band of an earlier answer here would take the other window's result.
+            if shown.is_some() {
+                self.asks_hub.last_feedback = None;
+            }
+        } else if tracked || shown.is_some() {
             let already_applied = applied_before
                 || shown.is_some_and(|fb| fb.kind == ResolutionFeedbackKind::Applied);
             let detail = match kind {

@@ -1,7 +1,7 @@
 //! Keeps the windows right with each other about the shared control plane: what the process
 //! does for all of them, and what one window's action changes in the others.
 
-use gpui::{App, Context};
+use gpui::{App, Context, Window};
 
 use super::WorkspaceView;
 use super::shared_state::SharedState;
@@ -77,16 +77,24 @@ impl WorkspaceView {
         if from == self.win.key {
             return;
         }
+        let plane = &self.shared.read(cx).control_plane;
+        self.win.control_plane.asks_changed(plane);
         self.win
-            .control_plane
-            .asks_changed(&self.shared.read(cx).control_plane);
+            .question_dismiss
+            .close_stale_dialog(&plane.pending_asks);
         self.prune_agent_view_expanded_ask(cx);
         self.arm_asks_hub_action_guard_if_shifted(Some(before), cx);
         let _ = self.sync_asks_hub_deny_reason_editing(cx);
         cx.notify();
     }
 
-    pub(super) fn follow_connection_reset(&mut self, from: WindowKey, cx: &mut Context<Self>) {
+    /// Another window restarted the daemon: what was of that connection goes here too.
+    pub(super) fn follow_connection_reset(
+        &mut self,
+        from: WindowKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if from == self.win.key {
             return;
         }
@@ -95,6 +103,7 @@ impl WorkspaceView {
             &mut self.win.asks_hub_deny,
             true,
         );
+        self.apply_daemon_build(window, cx);
         self.win.asks_hub_action_guard_until = None;
         self.win.agent_view_expanded_ask_id = None;
         self.blur_agent_composer();

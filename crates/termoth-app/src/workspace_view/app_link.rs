@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, Context, Entity};
+use gpui::{App, Context, Entity, Window};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{LayoutError, ProjectId, TabId};
 
@@ -51,15 +51,16 @@ impl ShowsChoices for WorkspaceView {
 impl WorkspaceView {
     pub(super) fn on_model_event(
         &mut self,
-        model: Entity<AppModel>,
+        model: &Entity<AppModel>,
         event: &ModelEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             ModelEvent::Choices => self.take_choices(model.read(cx).choices().clone(), cx),
             ModelEvent::Git => cx.notify(),
             ModelEvent::Asks { from, before } => self.follow_asks(*from, before, cx),
-            ModelEvent::ConnectionReset { from } => self.follow_connection_reset(*from, cx),
+            ModelEvent::ConnectionReset { from } => self.follow_connection_reset(*from, window, cx),
             ModelEvent::Monitor => {
                 self.monitor_state = model.read(cx).monitor_state();
                 self.observe_agents(cx);
