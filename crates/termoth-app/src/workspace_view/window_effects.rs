@@ -1,7 +1,6 @@
 //! What a daemon event asks of a window. The handler changes the shared state and lists these in
-//! order; [`WorkspaceView::apply_window_effects`] does them in the same turn, with the window.
-//! None is deferred: a later one is judged against what the earlier ones did. Each says which
-//! windows it is for: [`WindowEffect::audience`].
+//! order; [`super::daemon_pump`] hands each to the windows it is for ([`WindowEffect::audience`])
+//! in the same turn. None is deferred: a later one is judged against what the earlier ones did.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -31,6 +30,7 @@ pub(super) struct Connection {
     pub(super) restarted: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct DroppedPane {
     pub(super) pane_id: PaneId,
     /// Its runtime, already out of the shared state; the window that shows it drops its images.
@@ -171,6 +171,52 @@ impl WindowEffect {
             Self::ForgetFinished(answer) => Audience::Asker(answer.0),
         }
     }
+
+    /// The same for the next window. `None` when one window takes it whole, as an exact command:
+    /// its text is never copied.
+    pub(super) fn for_another_window(&self) -> Option<Self> {
+        Some(match self {
+            Self::ConnectionChanged { connected, reset } => Self::ConnectionChanged {
+                connected: *connected,
+                reset: *reset,
+            },
+            Self::DropPane(dropped) => Self::DropPane(dropped.clone()),
+            Self::SessionsChanged => Self::SessionsChanged,
+            Self::AsksChanged { before, resolved } => Self::AsksChanged {
+                before: before.clone(),
+                resolved: resolved.clone(),
+            },
+            Self::PaneAttention(None) => Self::PaneAttention(None),
+            Self::SeeQuestions => Self::SeeQuestions,
+            Self::PeersRead => Self::PeersRead,
+            Self::QuotaReset => Self::QuotaReset,
+            Self::QuotaRead => Self::QuotaRead,
+            Self::TimelineChanged => Self::TimelineChanged,
+            Self::HookRows => Self::HookRows,
+            Self::Redraw => Self::Redraw,
+            Self::Connected(_)
+            | Self::ListedPanes { .. }
+            | Self::OpenSpawned(_)
+            | Self::ReplaceGone(_)
+            | Self::ShowAttached(_)
+            | Self::ShowOutput(_)
+            | Self::DetachUnplaced(_)
+            | Self::PaneMetadata(_)
+            | Self::Autosave
+            | Self::SpawnNextRecall
+            | Self::FindAnswered { .. }
+            | Self::PaneAttention(Some(_))
+            | Self::ResumeSlow(_)
+            | Self::ResumeAnswered(_)
+            | Self::ForgetFinished(_)
+            | Self::WriteClipboard { .. }
+            | Self::CopyText { .. }
+            | Self::ShowExactCommand { .. }
+            | Self::ReadDaemonSettings
+            | Self::Notice(_)
+            | Self::RedrawPane(_) => return None,
+        })
+    }
 }
 
 impl fmt::Debug for WindowEffect {
@@ -191,38 +237,21 @@ fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField, reset: bo
 }
 
 impl WorkspaceView {
-    /// Applies and empties the list, in order.
-    pub(super) fn apply_window_effects(
-        &mut self,
-        effects: &mut Vec<WindowEffect>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for effect in effects.drain(..) {
+    /// Whether this window has any use for `effect`, if it is one of those it is for.
+    pub(super) fn wants(&self, effect: &WindowEffect) -> bool {
+        match effect {
             // Output changes nothing in a window that searches nothing, and costs it no walk
             // of its tree.
-            if matches!(effect, WindowEffect::ShowOutput(_)) && !self.win.find_bar.open {
-                continue;
+            WindowEffect::ShowOutput(_) => self.win.find_bar.open,
+            WindowEffect::FindAnswered { ticket, .. } => self.awaits_find(*ticket),
+            WindowEffect::ShowExactCommand { target, reply } => {
+                self.win.exact_view.takes(*target, reply)
             }
-            // Asked for each effect: an earlier one may have moved the pane.
-            if self.receives(effect.audience(), cx) {
-                self.apply_window_effect(effect, window, cx);
-            }
+            _ => true,
         }
     }
 
-    fn receives(&self, audience: Audience, cx: &Context<Self>) -> bool {
-        let key = self.win.key;
-        // shortcut: a window knows only its own tree; step 4b asks the model for the holder.
-        let holder = |pane_id| self.win.workspace.contains_pane(pane_id).then_some(key);
-        self.app
-            .model
-            .read(cx)
-            .windows()
-            .receives(key, audience, holder)
-    }
-
-    fn apply_window_effect(
+    pub(super) fn apply_window_effect(
         &mut self,
         effect: WindowEffect,
         window: &mut Window,

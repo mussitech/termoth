@@ -254,6 +254,18 @@ impl WorkspaceView {
         }
     }
 
+    /// Whether the answer with `ticket` is for the search open here.
+    pub(super) fn awaits_find(&self, ticket: u64) -> bool {
+        let active = self.win.workspace.active_pane();
+        self.win.find_bar.open
+            && self
+                .win
+                .find_search
+                .wanted
+                .answers(ticket, active)
+                .is_some()
+    }
+
     pub(super) fn find_answered(&mut self, ticket: u64, reply: FindReply, cx: &mut Context<Self>) {
         let active = self.win.workspace.active_pane();
         if !self.win.find_bar.open {

@@ -2,6 +2,7 @@ mod agent_bar;
 mod app_link;
 mod app_quit;
 mod close_stake;
+mod daemon_pump;
 mod daemon_settings;
 mod deny_field;
 mod dismiss;
@@ -33,7 +34,7 @@ mod window_effects;
 mod window_state;
 mod workspace_close;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -69,19 +70,18 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
+pub(crate) use self::daemon_pump::{WindowAddress, pump_daemon_events};
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::notices::{DaemonNotice, FooterNotices};
-use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
-use self::resume::{ResumeState, ResumeView};
+use self::resume::ResumeView;
 use self::settings_screen::SettingsScreen;
-use self::shared_state::SharedState;
+pub(crate) use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use self::window_effects::WindowEffect;
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _, WindowKey};
@@ -146,22 +146,20 @@ use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
     RenameTarget, SanitizedGitSummary, aggregate_cursor_state, bounded_utf8_prefix,
-    chrome_hairline, collapse_home_prefix, current_home_dir, format_display_path,
-    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    resolve_inline_rename_seed, tab_shortcut_hint, ui_body_font, ui_label_font,
+    chrome_hairline, collapse_home_prefix, format_display_path, format_primary_shortcut,
+    is_disallowed_ui_char, pane_status_to_cursor_state, resolve_inline_rename_seed,
+    tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneState, ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
+    ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
     MAX_DENY_REASON_DRAFT_BYTES, SurfaceMode, agent_question_parties, is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
-use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{
-    DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
-    RESTART_DAEMON_FAILED, ResumedPane, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
-    TokioRuntimeGlobal,
+    DAEMON_VERSION_UNKNOWN, DaemonBuild, DaemonStamp, RESTART_DAEMON_FAILED, ResumedPane,
+    SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
@@ -184,7 +182,6 @@ const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
     pixel_width: 0,
     pixel_height: 0,
 };
-const MAX_DAEMON_EVENT_BATCH: usize = 32;
 /// The first line of an agent's question, as a peer row tooltip shows it.
 const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -551,9 +548,8 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// Initializes the workspace shell, loads persisted UI state, connects or starts `termothd`,
-    /// launches `GitBridge` and `MonitorBridge`, and pumps bounded `async_channel` streams on
-    /// GPUI's foreground executor.
+    /// Makes a window of the process's [`AppModel`]; the first one also starts the model, and
+    /// with it the connection to `termothd`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -635,63 +631,20 @@ impl WorkspaceView {
         let model = AppModel::shared(cx);
         cx.subscribe(&model, Self::on_model_event).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        let key = model.update(cx, |model, _| model.open_window());
+        let address = WindowAddress {
+            handle: window.window_handle(),
+            view: cx.weak_entity(),
+        };
+        let (key, shared) = model.update(cx, |model, cx| {
+            (model.open_window(address), model.shared_state(cx))
+        });
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
         let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
-        let (persisted_ui, ui_state_saver, choices, redactor, ids, settings_link) = {
-            (
-                app.opened().clone(),
-                app.saver(),
-                app.choices().clone(),
-                app.redactor(),
-                app.ids(),
-                app.settings_link(),
-            )
-        };
+        let (ui_state_saver, choices) = (app.saver(), app.choices().clone());
+        let (redactor, ids) = (app.redactor(), app.ids());
 
-        let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
-        let (daemon, daemon_rx) = DaemonBridge::start_with(rt_handle, settings_link);
-
-        let home_dir = current_home_dir();
-        let process_cwd = std::env::current_dir().ok();
-        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let reduced_motion = Motion::new(choices.reduced_motion, cx);
-
-        if let Some(git) = git.as_ref() {
-            git.watch_dir(default_cwd.clone());
-        }
-
-        let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            // Kept from batch to batch, so that a frame of output allocates nothing for it.
-            let mut effects = Vec::new();
-            while let Ok(first) = daemon_rx.recv().await {
-                let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
-                batch.push(first);
-                while batch.len() < MAX_DAEMON_EVENT_BATCH {
-                    match daemon_rx.try_recv() {
-                        Ok(ev) => batch.push(ev),
-                        Err(_) => break,
-                    }
-                }
-                let updated = cx.update(|window, app| {
-                    let Some(entity) = this.upgrade() else {
-                        return false;
-                    };
-                    entity.update(app, |view, cx| {
-                        for ev in batch {
-                            view.watch_awaited_dialog(|view| {
-                                view.take_daemon_event(ev, &mut effects, window, cx)
-                            });
-                        }
-                    });
-                    true
-                });
-                if !matches!(updated, Ok(true)) {
-                    break;
-                }
-            }
-        });
 
         let pid_poll_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
@@ -732,48 +685,14 @@ impl WorkspaceView {
 
         let mut view = Self {
             app: AppLink::new(model, choices.clone()),
-            git: git.clone(),
+            git,
             git_snapshots,
-            monitor: monitor.clone(),
+            monitor,
             monitor_state,
             ui_state_saver,
-            redactor: redactor.clone(),
+            redactor,
             ids,
-            shared: cx.new(|_| SharedState {
-                redactor,
-                git,
-                monitor,
-                panes: HashMap::new(),
-                daemon,
-                daemon_state: DaemonConnectionState::Connecting,
-                daemon_embedded: false,
-                daemon_error: None,
-                daemon_build: DaemonBuild::Current,
-                layout_daemon: persisted_ui.daemon_stamp(),
-                hold_spawn_save: false,
-                hold_autosave: Cell::new(false),
-                control_plane: ControlPlaneState::default(),
-                truncated_ask_ids: HashSet::new(),
-                question_texts: HashMap::new(),
-                mthop_questions: QuestionNotices::default(),
-                pane_pids: (None, Vec::new()),
-                peer_resume: None,
-                quota: quota::QuotaState::default(),
-                resume_unheard: false,
-                dismiss: dismiss::DismissRequests::default(),
-                forgetting: None,
-                waiting_seen_ms: HashMap::new(),
-                agent_bar: AgentBar::default(),
-                leaving: false,
-                notifications: Notifications::new(),
-                persisted_ui,
-                persisted_hydrated: false,
-                default_cwd,
-                home_dir,
-                last_reported_sizes: HashMap::new(),
-                _daemon_pump: daemon_pump,
-                resume: ResumeState::default(),
-            }),
+            shared,
             win: WindowState {
                 key,
                 focus_handle,
@@ -1133,6 +1052,11 @@ impl WorkspaceView {
     fn watch_awaited_dialog(&mut self, change: impl FnOnce(&mut Self)) {
         let awaited = self.awaits_answer();
         change(self);
+        self.note_dialog_gone(awaited);
+    }
+
+    /// The other half of [`Self::watch_awaited_dialog`], with what was `awaited` before.
+    fn note_dialog_gone(&mut self, awaited: bool) {
         if awaited && self.win.workspace_close.is_none() && !self.win.quota.sheet_open() {
             self.win.enter_repeat_guard.closed_on_answer(Instant::now());
         }
@@ -4024,31 +3948,6 @@ impl WorkspaceView {
             shared.resume.memory.note_input(pane_id);
             shared.daemon.send_input_async(pane_id, bytes);
         });
-    }
-
-    /// One event, whole: the next one is judged against what this one did to the window.
-    fn take_daemon_event(
-        &mut self,
-        event: DaemonUiEvent,
-        effects: &mut Vec<WindowEffect>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Terminal output is drawn by its own canvas. What else shows it asks for the window:
-        // [`WindowEffect::ShowOutput`], and a `RedrawPane` when the grid changes size.
-        let output = matches!(
-            event,
-            DaemonUiEvent::RenderDelta { .. } | DaemonUiEvent::KeyModeChanged { .. }
-        );
-        self.shared.update(cx, |shared, cx| {
-            shared.handle_daemon_event(event, effects, cx)
-        });
-        if !output {
-            effects.push(WindowEffect::Redraw);
-        }
-        self.apply_window_effects(effects, window, cx);
-        self.open_clicked_notification(window, cx);
-        self.sync_notifications(cx);
     }
 
     fn sync_existing_panes(

@@ -581,28 +581,35 @@ impl ExactViewState {
         target
     }
 
-    /// Takes a reply only for the card on screen. A command also replaces an earlier failure, which
-    /// may be the late answer to an older request.
+    /// Whether `reply` is for the card on screen and still counts. A command also replaces an
+    /// earlier failure, which may be the late answer to an older request.
+    #[must_use]
+    pub fn takes(&self, target: ExactTarget, reply: &ExactReply) -> bool {
+        self.held.as_ref().is_some_and(|(held, content)| {
+            let waiting = match content {
+                ExactContent::Loading => true,
+                ExactContent::Ready(_) => false,
+                ExactContent::Unavailable | ExactContent::Failed => {
+                    matches!(reply, ExactReply::Command(_))
+                }
+            };
+            *held == target && waiting
+        })
+    }
+
+    /// Takes a reply only if [`Self::takes`] says so.
     pub fn apply(&mut self, target: ExactTarget, reply: ExactReply) {
-        let Some((held, content)) = self.held.as_mut() else {
+        if !self.takes(target, &reply) {
+            return;
+        }
+        let Some((_, content)) = self.held.as_mut() else {
             return;
         };
-        let waiting = match content {
-            ExactContent::Loading => true,
-            ExactContent::Ready(_) => false,
-            ExactContent::Unavailable | ExactContent::Failed => {
-                matches!(reply, ExactReply::Command(_))
-            }
+        *content = match reply {
+            ExactReply::Command(command) => ExactContent::Ready(Rc::new(ExactLines::new(&command))),
+            ExactReply::Unavailable => ExactContent::Unavailable,
+            ExactReply::Failed => ExactContent::Failed,
         };
-        if *held == target && waiting {
-            *content = match reply {
-                ExactReply::Command(command) => {
-                    ExactContent::Ready(Rc::new(ExactLines::new(&command)))
-                }
-                ExactReply::Unavailable => ExactContent::Unavailable,
-                ExactReply::Failed => ExactContent::Failed,
-            };
-        }
     }
 
     /// Pages the held command on `surface`: first the block's own rows, then the list around it

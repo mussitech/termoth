@@ -33,6 +33,11 @@ pub(super) struct Notifications {
 }
 
 impl Notifications {
+    /// Whether a click waits to be followed.
+    pub(super) const fn awaits_click(&self) -> bool {
+        self.clicked.is_some()
+    }
+
     pub(super) fn new() -> Self {
         let dir = default_ui_state_path()
             .ok()
