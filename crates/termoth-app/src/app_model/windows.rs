@@ -7,6 +7,8 @@ use std::rc::Rc;
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, ProjectState, WorkspaceTree};
 
+use crate::state_persist::PersistedWindow;
+
 /// One window, for the life of the process: never given out again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowKey(u64);
@@ -48,6 +50,8 @@ struct WindowEntry<A> {
     tree: Rc<WorkspaceTree>,
     /// When it was last in front, as a count: the higher, the later.
     last_active: u64,
+    /// Where it is on the screen, as the layout file holds it.
+    place: Option<PersistedWindow>,
 }
 
 /// One tree of the layout file, with its window's id and place from the front; `None` for what a
@@ -84,6 +88,7 @@ impl<A> Windows<A> {
             address,
             tree: Rc::new(WorkspaceTree::new()),
             last_active: 0,
+            place: None,
         });
         // A window opens in front.
         self.activated(key);
@@ -97,6 +102,21 @@ impl<A> Windows<A> {
             entry.last_active = next;
             self.activations = next;
         }
+    }
+
+    /// Takes where the window `key` is. `true` when it differs from where it was.
+    pub fn set_place(&mut self, key: WindowKey, place: PersistedWindow) -> bool {
+        let Some(entry) = self.open.iter_mut().find(|entry| entry.key == key) else {
+            return false;
+        };
+        let moved = entry.place.as_ref().is_some_and(|was| *was != place);
+        entry.place = Some(place);
+        moved
+    }
+
+    /// Where each open window is, named by its id in the layout file.
+    pub fn places(&self) -> impl Iterator<Item = &PersistedWindow> {
+        self.open.iter().filter_map(|entry| entry.place.as_ref())
     }
 
     /// The window in front, or the one that was last.

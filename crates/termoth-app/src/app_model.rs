@@ -22,7 +22,9 @@ use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::new_terminals::NewTerminalChoice;
 use crate::reduced_motion::MotionChoice;
-use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path};
+use crate::state_persist::{
+    PersistedUiState, PersistedWindow, UiStateSaver, default_ui_state_path,
+};
 use crate::terminal_font::TerminalFontChoice;
 use crate::workspace_view::{SharedState, WindowAddress, poll_pane_processes, pump_daemon_events};
 
@@ -298,6 +300,11 @@ impl AppModel {
 
     pub(crate) fn forget_left_windows(&mut self) {
         self.windows.forget_left();
+    }
+
+    /// Takes where the window `key` is. `true` when it moved; the window then saves.
+    pub(crate) fn set_place(&mut self, key: WindowKey, place: PersistedWindow) -> bool {
+        self.windows.set_place(key, place)
     }
 
     pub(crate) fn window_activated(&mut self, key: WindowKey) {

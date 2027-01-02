@@ -77,6 +77,8 @@ impl WorkspaceView {
         self.dismiss_inline_rename_if_active(window, cx);
         self.win.workspace_close = None;
         self.win.workspace_close_check = None;
+        // The last move may still be settling.
+        self.observe_place(window, cx);
         if !self.shared.read(cx).daemon.accepts_pane_ops() {
             self.leave(false, cx);
         } else {

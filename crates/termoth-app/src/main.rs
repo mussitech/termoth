@@ -24,7 +24,9 @@ use termoth_app::single_instance::{self, ActivateRequest, Claim, Limits};
 use termoth_app::window_frame::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 #[cfg(target_os = "macos")]
 use termoth_app::workspace_view::workspace_window;
-use termoth_app::workspace_view::{WorkspaceView, activate_when_asked, request_quit};
+use termoth_app::workspace_view::{
+    WorkspaceView, activate_when_asked, request_quit, restore_window_place,
+};
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
 
@@ -320,7 +322,8 @@ fn main() -> ExitCode {
         })
         .detach();
 
-        let options = build_window_options(cx);
+        let mut options = build_window_options(cx);
+        restore_window_place(&mut options, cx);
         let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(window, cx))
         });
