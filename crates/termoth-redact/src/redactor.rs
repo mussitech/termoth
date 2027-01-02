@@ -1360,6 +1360,7 @@ const fn is_unsafe_invisible_format(ch: char) -> bool {
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
@@ -1379,8 +1380,8 @@ const fn is_unicode_line_separator(ch: char) -> bool {
 }
 
 /// Returns `true` for C0/C1 control characters and Unicode `Default_Ignorable_Code_Point`,
-/// BiDi override/isolate, variation-selector, filler, and tag characters that can split
-/// tokens or spoof terminal/UI display.
+/// BiDi override/isolate, variation-selector, filler, and tag characters, and the blank braille
+/// pattern, that can split tokens or spoof terminal/UI display.
 #[must_use]
 pub fn is_unsafe_invisible_or_control(ch: char) -> bool {
     ch.is_control() || is_unsafe_invisible_format(ch)
@@ -2336,6 +2337,7 @@ mod tests {
             format!("key={aws_left}\u{202E}{aws_right}"),
             format!("key={aws_left}\0{aws_right}"),
             format!("key={aws_left}\u{3164}{aws_right}"),
+            format!("key={aws_left}\u{2800}{aws_right}"),
         ] {
             let out = redactor.redact_and_sanitize(&payload, true, 1024);
             assert_eq!(out, format!("key={expected_tag}"), "input: {payload:?}");
