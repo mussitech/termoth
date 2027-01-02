@@ -41,6 +41,9 @@ objc2-foundation.workspace = true
 objc2-user-notifications.workspace = true
 termoth-macos = { path = "../termoth-macos" }
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [build-dependencies]
 # Windows resource compiler, the one GPUI already uses. Declared for every host because the build
 # script decides by target.
