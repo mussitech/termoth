@@ -652,6 +652,8 @@ pub struct WorkspaceView {
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
     pastes: Pastes,
+    /// "Copy on select".
+    copy_on_select: crate::state_persist::SavedSwitch,
     daemon_settings: DaemonSettingsChoice,
     daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
@@ -1015,6 +1017,7 @@ impl WorkspaceView {
             terminal_font: TerminalFont::new(choices.terminal_font, cx),
             new_terminals: NewTerminals::new(choices.new_terminals),
             pastes: Pastes::new(choices.paste_warning),
+            copy_on_select: crate::state_persist::SavedSwitch::new(choices.copy_on_select),
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
@@ -3870,6 +3873,8 @@ impl WorkspaceView {
             self.terminal_font.saved.load(&choices.terminal_font);
             self.new_terminals.saved.load(&choices.new_terminals);
             self.pastes.warning.load(choices.paste_warning);
+            self.copy_on_select.load(choices.copy_on_select);
+            self.apply_copy_on_select(cx);
         }
         self.apply_terminal_font(cx);
         self.persisted_hydrated = false;
@@ -5175,6 +5180,11 @@ impl WorkspaceView {
                 let canvas = cx.new(|cx| {
                     let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
                     self.terminal_font.apply_to(&mut canvas, cx);
+                    canvas.set_copy_on_select(
+                        self.copy_on_select
+                            .choice
+                            .unwrap_or(text_keys::COPY_ON_SELECT_DEFAULT),
+                    );
                     canvas
                 });
                 let canvas_sub =

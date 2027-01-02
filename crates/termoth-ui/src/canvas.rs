@@ -255,6 +255,8 @@ pub struct TerminalCanvas {
     focus_handle: FocusHandle,
     selection: Option<HeldSelection>,
     selection_dragging: bool,
+    /// Whether letting go of a selection copies it.
+    copy_on_select: bool,
     scrolling: Scrolling,
     program_mouse: ProgramMouse,
     _activation: Option<Subscription>,
@@ -363,6 +365,7 @@ impl TerminalCanvas {
             focus_handle: cx.focus_handle(),
             selection: None,
             selection_dragging: false,
+            copy_on_select: false,
             scrolling: Scrolling::default(),
             program_mouse: ProgramMouse::default(),
             _activation: None,
@@ -879,6 +882,10 @@ impl TerminalCanvas {
         self.selection = held;
         self.selection_dragging = false;
         cx.notify();
+    }
+
+    pub fn set_copy_on_select(&mut self, on: bool) {
+        self.copy_on_select = on;
     }
 
     /// Copies the currently selected terminal text to the system clipboard.
@@ -1464,7 +1471,7 @@ impl TerminalCanvas {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.end_drag();
+        self.end_drag(cx);
         if let Some(pressed) = self.link_press.take()
             && let Some(pt) = self.point_in_grid(event.position)
             && self.link_under(pt).as_ref() == Some(&pressed)
@@ -1732,9 +1739,9 @@ impl Render for TerminalCanvas {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|canvas, _, _, _| {
+                cx.listener(|canvas, _, _, cx| {
                     canvas.link_press = None;
-                    canvas.end_drag();
+                    canvas.end_drag(cx);
                 }),
             )
             .on_scroll(cx.listener(Self::handle_scroll))

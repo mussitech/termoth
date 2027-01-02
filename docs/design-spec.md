@@ -201,6 +201,11 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 - A paste of several lines, or with control characters, asks once when the program did not ask for bracketed paste: a confirmation card (Cancel focused) with the text, hidden characters written as `[U+001B]`, at most 20 lines of 160 characters, and a count of what is left out. Nothing else asks, and text sent by automation never meets it.
 - `Warn before pasting several lines` (on by default) turns the whole question off.
 
+### Selecting
+
+- Drag selects, `Option`/`Alt` drag selects a rectangle, `Shift`+click extends, and `Shift`+drag selects over a program that takes the mouse. Select all takes what is on screen.
+- `Copy on select` (off by default) copies when the selection is let go.
+
 ### Files dropped on a terminal
 
 - Their paths are typed, quoted for the pane's shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`), each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.

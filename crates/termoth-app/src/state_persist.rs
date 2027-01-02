@@ -280,6 +280,13 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub paste_warning: Option<bool>,
+    /// "Copy on select", absent until the person chooses.
+    #[serde(
+        default,
+        deserialize_with = "switch_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub copy_on_select: Option<bool>,
 }
 
 /// A value that is not on or off leaves the choice unmade, and the layout readable.
@@ -338,6 +345,7 @@ impl Default for PersistedUiState {
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
             paste_warning: None,
+            copy_on_select: None,
         }
     }
 }
@@ -424,6 +432,7 @@ impl PersistedUiState {
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
             paste_warning: None,
+            copy_on_select: None,
         }
     }
 
@@ -435,6 +444,7 @@ impl PersistedUiState {
         self.terminal_font.clone_from(&other.terminal_font);
         self.new_terminals.clone_from(&other.new_terminals);
         self.paste_warning = other.paste_warning;
+        self.copy_on_select = other.copy_on_select;
     }
 
     /// The daemon the saved pane ids belong to.
@@ -569,10 +579,11 @@ pub enum Choice {
     TerminalShell,
     StartFolder,
     PasteWarning,
+    CopyOnSelect,
 }
 
 impl Choice {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::SidebarWidth,
         Self::AgentRosterWidth,
         Self::ForgetAge,
@@ -582,6 +593,7 @@ impl Choice {
         Self::TerminalShell,
         Self::StartFolder,
         Self::PasteWarning,
+        Self::CopyOnSelect,
     ];
 
     /// Its field in the layout file.
@@ -596,6 +608,7 @@ impl Choice {
             Self::TerminalShell => "terminal_shell",
             Self::StartFolder => "start_folder",
             Self::PasteWarning => "paste_warning",
+            Self::CopyOnSelect => "copy_on_select",
         }
     }
 

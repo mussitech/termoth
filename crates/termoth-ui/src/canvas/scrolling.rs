@@ -169,7 +169,7 @@ impl TerminalCanvas {
             return false;
         }
         if pressed != Some(MouseButton::Left) {
-            self.end_drag();
+            self.end_drag(cx);
             return true;
         }
         self.scrolling.pointer = position;
@@ -181,8 +181,10 @@ impl TerminalCanvas {
         self.drag_selection(position)
     }
 
-    pub(super) fn end_drag(&mut self) {
-        self.selection_dragging = false;
+    pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.selection_dragging) && self.copy_on_select {
+            self.copy_selection(cx);
+        }
         if self.scrolling.bar_grip.take().is_some() {
             self.scrolling.shown_at = Some(Instant::now());
         }
