@@ -66,6 +66,9 @@ pub fn shows_another_place(name: &str) -> bool {
             | "et"
             | "tsh"
             | "telnet"
+            // As Debian links `telnet`.
+            | "telnet.netkit"
+            | "inetutils-telnet"
             | "rlogin"
             | "rsh"
             | "plink"
