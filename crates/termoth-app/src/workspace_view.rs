@@ -9466,6 +9466,25 @@ impl Render for WorkspaceView {
             ))
         }
 
+        // Last in the area, so that the terminal under it is painted by now.
+        let settle_mthop_notice = {
+            let view = view.clone();
+            let theme = theme.clone();
+            canvas(
+                |_, _, _| (),
+                move |area, (), window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.settle_mthop_notice(area, &theme, window, cx);
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        workspace_area = workspace_area.child(settle_mthop_notice);
+
         // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,
         // ~270ms full settle to epsilon = 0.002 inside the 300ms resize hold) interruptible
         // spring sidebar drawer. Stable `ElementId` preserves position/velocity across rapid
