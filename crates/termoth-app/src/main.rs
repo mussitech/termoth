@@ -19,7 +19,7 @@ use gpui::{
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, SystemMenuType, point};
 use termoth_app::runtime::TokioRuntimeGlobal;
-use termoth_app::workspace_view::WorkspaceView;
+use termoth_app::workspace_view::{WorkspaceView, request_quit};
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
 
@@ -81,7 +81,7 @@ define_app_action!(HideOthers, "termoth::HideOthers");
 define_app_action!(ShowAll, "termoth::ShowAll");
 
 fn configure_app_menus(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| request_quit(cx));
 
     #[cfg(target_os = "macos")]
     {

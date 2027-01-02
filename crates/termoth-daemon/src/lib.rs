@@ -19,6 +19,7 @@
 //!   blocks, OSC 9/777 notifications, and hook notices pass through `termoth-redact` before
 //!   persistence or broadcast.
 
+mod apps;
 mod client;
 mod control_plane;
 mod cwd_probe;
@@ -581,8 +582,8 @@ pub fn init_tracing() {
 
 /// Builds the command that starts `termothd` in the background, apart from whatever launched it.
 ///
-/// On Unix the daemon leads its own process group, so the launching terminal's `Ctrl+C` and
-/// hang-up do not reach it. Its standard streams are null, so nothing fails once that terminal is
+/// On Unix the daemon leads its own session, so the launching terminal's `Ctrl+C` and hang-up do
+/// not reach it, and closing the Termoth pane that launched it does not end it. Its standard streams are null, so nothing fails once that terminal is
 /// gone. On Windows it gets no console window.
 #[must_use]
 pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
@@ -593,10 +594,7 @@ pub fn detached_daemon_command(binary: &Path, working_dir: &Path) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
+    sys::start_isolated(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

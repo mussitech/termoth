@@ -23,6 +23,7 @@
 //!   keyboard shortcuts, drag-and-drop, and live 120Hz `termoth_ui::TerminalCanvas` panes.
 
 pub mod agent_panes;
+pub mod ask_before_closing;
 pub mod attention;
 pub mod before_save;
 pub mod chrome;

@@ -168,6 +168,7 @@ impl fmt::Debug for ConfirmationText {
 }
 
 /// A name and what is said about it.
+#[derive(Clone)]
 pub struct ListedName {
     pub name: SharedString,
     /// The app's word and a second name, each apart so that neither name can pass for it.
@@ -178,6 +179,7 @@ pub struct ListedName {
 }
 
 /// Text from outside the app that a listed name is told apart by.
+#[derive(Clone)]
 pub struct ListedQuote {
     /// Of what is quoted, so that a tooltip never stays over other text.
     pub key: SharedString,
