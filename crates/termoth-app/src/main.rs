@@ -147,7 +147,6 @@ fn take_system_quits() -> async_channel::Receiver<()> {
 fn quit_when_the_system_asks(requests: async_channel::Receiver<()>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while requests.recv().await.is_ok() {
-            termoth_macos::bring_to_front();
             cx.update(request_quit);
         }
     })

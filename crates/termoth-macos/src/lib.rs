@@ -3,10 +3,13 @@
 //! GPUI has no `applicationShouldTerminate:`, so the Dock's Quit and a scripted quit would end
 //! the app without asking. All `unsafe` is confined to `sys.rs`.
 #![cfg(target_os = "macos")]
+#![deny(unsafe_code)]
 
+// Minimal Objective-C runtime `unsafe` is strictly confined to `sys.rs`.
+#[allow(unsafe_code)]
 mod sys;
 
-pub use sys::{bring_to_front, intercept_quit};
+pub use sys::intercept_quit;
 
 /// Why a hook was not installed. The app then quits as it did without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -28,35 +31,22 @@ const fn code(code: &[u8; 4]) -> u32 {
 const CORE_EVENT_CLASS: u32 = code(b"aevt");
 const QUIT_EVENT_ID: u32 = code(b"quit");
 const QUIT_REASON: u32 = code(b"why?");
-/// The reasons that say the session is ending: log out, restart and shut down, each as asked
-/// with and without the system's own question.
-const SESSION_END: [u32; 6] = [
-    code(b"logo"),
-    code(b"rlgo"),
-    code(b"rrst"),
-    code(b"rest"),
-    code(b"rsdn"),
-    code(b"shut"),
-];
 
 /// The Apple event being handled when the app is asked to terminate.
 #[derive(Debug, Clone, Copy)]
 struct AppleEvent {
     class: u32,
     id: u32,
-    /// `None` when it gives none that can be read.
+    /// The reason it gives for quitting, zero when that cannot be read. `None` without one.
     reason: Option<u32>,
 }
 
-/// Whether a person, or a script, asked to quit: the Dock's Quit or a quit event. The app's own
-/// quit comes with no event, and a session that ends must not be held.
+/// Whether a person, or a script, asked to quit: the Dock's Quit or a quit event, which give no
+/// reason. The app's own quit comes with no event. With any reason, known or not, the system is
+/// asking and is never held up.
 fn is_persons_quit(event: Option<AppleEvent>) -> bool {
     event.is_some_and(|event| {
-        event.class == CORE_EVENT_CLASS
-            && event.id == QUIT_EVENT_ID
-            && event
-                .reason
-                .is_none_or(|reason| !SESSION_END.contains(&reason))
+        event.class == CORE_EVENT_CLASS && event.id == QUIT_EVENT_ID && event.reason.is_none()
     })
 }
 
@@ -74,9 +64,11 @@ mod tests {
             })
         };
         assert!(is_persons_quit(quit(None)));
-        assert!(is_persons_quit(quit(Some(code(b"what")))));
-        for reason in SESSION_END {
-            assert!(!is_persons_quit(quit(Some(reason))));
+        // Quit all, shut down, restart and log out, then one nobody has named.
+        for reason in [
+            b"quia", b"shut", b"rest", b"rsdn", b"rrst", b"logo", b"rlgo", b"what",
+        ] {
+            assert!(!is_persons_quit(quit(Some(code(reason)))));
         }
         // The app's own quit, and any other event being handled.
         assert!(!is_persons_quit(None));

@@ -418,6 +418,9 @@ impl WorkspaceView {
             body.push_str(" Pending approvals are denied.");
         }
         let names = self.names_at_stake(target, &seen);
+        if target == CloseTarget::Quit {
+            super::app_quit::bring_forward(window, cx);
+        }
         self.close_transient_overlays(cx);
         self.confirmation_scroll = ScrollHandle::new();
         self.workspace_close = Some(CloseDialog {

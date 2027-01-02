@@ -20,7 +20,6 @@ pub fn request_quit(cx: &mut App) {
         let asked = window.is_some_and(|window| {
             window
                 .update(cx, |view, window, cx| {
-                    window.activate_window();
                     view.quit_from_window(window, cx);
                 })
                 .is_ok()
@@ -29,6 +28,16 @@ pub fn request_quit(cx: &mut App) {
             cx.quit();
         }
     });
+}
+
+/// Puts the window in front for a question: hidden, minimised or behind another app.
+pub(super) fn bring_forward(window: &Window, cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).unhide(None);
+    }
+    cx.activate(true);
+    window.activate_window();
 }
 
 impl WorkspaceView {
@@ -44,6 +53,10 @@ impl WorkspaceView {
 
     fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving || self.is_quit_pending() {
+            // Asked again while the question waits, maybe out of sight.
+            if !self.leaving && self.workspace_close.is_some() {
+                bring_forward(window, cx);
+            }
             return;
         }
         self.workspace_close = None;

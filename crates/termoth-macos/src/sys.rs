@@ -1,4 +1,4 @@
-//! Minimal Objective-C runtime and AppKit calls for the app delegate.
+//! Minimal Objective-C runtime and Foundation calls for the app delegate.
 //!
 //! All `unsafe` interactions in `termoth-macos` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
@@ -90,53 +90,18 @@ fn current_event() -> Option<AppleEvent> {
     // SAFETY: `eventID` of an `NSAppleEventDescriptor` returns a four-character code.
     let id: u32 = unsafe { msg_send![&*event, eventID] };
     // SAFETY: `attributeDescriptorForKeyword:` takes a keyword and returns a descriptor or nil.
-    let why: Option<Retained<AnyObject>> =
+    let attribute: Option<Retained<AnyObject>> =
         unsafe { msg_send![&*event, attributeDescriptorForKeyword: QUIT_REASON] };
-    let reason = why.and_then(|why| {
+    let why = attribute.or_else(|| {
+        // SAFETY: `paramDescriptorForKeyword:` takes a keyword and returns a descriptor or nil.
+        unsafe { msg_send![&*event, paramDescriptorForKeyword: QUIT_REASON] }
+    });
+    let reason = why.map(|why| {
         // SAFETY: `enumCodeValue` of a descriptor returns a code, zero when it holds none.
-        let as_enum: u32 = unsafe { msg_send![&*why, enumCodeValue] };
-        // SAFETY: `typeCodeValue` of a descriptor returns a code, zero when it holds none.
-        let as_type: u32 = unsafe { msg_send![&*why, typeCodeValue] };
-        [as_enum, as_type].into_iter().find(|&code| code != 0)
+        let code: u32 = unsafe { msg_send![&*why, enumCodeValue] };
+        code
     });
     Some(AppleEvent { class, id, reason })
-}
-
-/// Shows the app and its windows again, hidden or minimised, in front of other apps. Does
-/// nothing off the main thread.
-pub fn bring_to_front() {
-    if !on_main_thread() {
-        return;
-    }
-    // SAFETY: a class method of AppKit that returns the application object, on the main thread.
-    // It is only called once GPUI has created that object with its own subclass.
-    let app: Option<Retained<AnyObject>> =
-        unsafe { msg_send![class!(NSApplication), sharedApplication] };
-    let Some(app) = app else {
-        return;
-    };
-    // SAFETY: `unhide:` takes a sender, which may be nil.
-    let () = unsafe { msg_send![&*app, unhide: None::<&AnyObject>] };
-    // SAFETY: `windows` returns an array of the app's windows.
-    let windows: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, windows] };
-    if let Some(windows) = windows {
-        // SAFETY: `count` of an array returns an `NSUInteger`.
-        let count: usize = unsafe { msg_send![&*windows, count] };
-        for index in 0..count {
-            // SAFETY: `index` is below the count, and nothing changes this array meanwhile.
-            let window: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*windows, objectAtIndex: index] };
-            let Some(window) = window else { continue };
-            // SAFETY: `isMiniaturized` of a window returns a `BOOL`.
-            let minimised: Bool = unsafe { msg_send![&*window, isMiniaturized] };
-            if minimised.as_bool() {
-                // SAFETY: `deminiaturize:` takes a sender, which may be nil.
-                let () = unsafe { msg_send![&*window, deminiaturize: None::<&AnyObject>] };
-            }
-        }
-    }
-    // SAFETY: `activateIgnoringOtherApps:` takes a `BOOL`.
-    let () = unsafe { msg_send![&*app, activateIgnoringOtherApps: Bool::YES] };
 }
 
 fn on_main_thread() -> bool {
