@@ -1643,6 +1643,7 @@ impl DaemonBridge {
             }
 
             // Before the client is installed, so ahead of any request that opens a terminal.
+            settings.connected(my_generation, &client);
             settings.send_saved(&client).await;
             settings.send_level(&client).await;
 

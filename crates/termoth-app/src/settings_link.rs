@@ -21,6 +21,8 @@ pub(crate) struct SettingsLink {
     level_in_force: StdMutex<Option<ApprovalLevel>>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
+    /// The newest connection: its generation, and the address of its client.
+    newest: StdMutex<(u64, usize)>,
 }
 
 impl SettingsLink {
@@ -64,6 +66,14 @@ impl SettingsLink {
         *lock(&self.level_in_force)
     }
 
+    /// Says which client is connected now, so that an older one no longer says what is in force.
+    pub(crate) fn connected(&self, generation: u64, client: &DaemonClient) {
+        let mut newest = lock(&self.newest);
+        if generation >= newest.0 {
+            *newest = (generation, std::ptr::from_ref(client).addr());
+        }
+    }
+
     /// Saves the level for [`Self::send_level`]. `false` when it could not be saved.
     pub(crate) fn choose_level(&self, level: ApprovalLevel) -> bool {
         let Some(files) = &self.files else {
@@ -101,6 +111,11 @@ impl SettingsLink {
                 (None, true)
             }
         };
+        let (_, newest) = *lock(&self.newest);
+        // A retry of an old connection must not undo what the new one confirmed.
+        if newest != 0 && newest != std::ptr::from_ref(client).addr() {
+            return false;
+        }
         *lock(&self.level_in_force) = in_force;
         failed
     }
