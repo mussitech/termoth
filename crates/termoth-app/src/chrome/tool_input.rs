@@ -7,8 +7,10 @@
 
 mod parse;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Div, ElementId, Font, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
@@ -63,9 +65,21 @@ impl Fill {
     }
 }
 
+/// Whether the wheel event just given to `text` moved it from where it was.
+fn took_wheel(text: &ScrollHandle, before: &Cell<f32>) -> bool {
+    // The offset runs past the ends until the next frame.
+    let end = -f32::from(text.max_offset().y);
+    let from = before.get().clamp(end, 0.0);
+    let to = f32::from(text.offset().y).clamp(end, 0.0);
+    before.set(to);
+    from != to
+}
+
 /// The scrolling area, in the room the block leaves when it fills the list. The wheel over it then
-/// stops there: the list scrolling with it would take the header out of view.
-fn area(frame: Stateful<Div>, fill: bool) -> AnyElement {
+/// stops there: the list scrolling with it would take the header out of view. Text under no header
+/// is given as `bare`, and holds the wheel only while it moves: it may fill the list, which is the
+/// way to the rest of the card and to the other asks.
+fn area(frame: Stateful<Div>, fill: bool, bare: Option<ScrollHandle>) -> AnyElement {
     if !fill {
         return frame.into_any_element();
     }
@@ -74,7 +88,15 @@ fn area(frame: Stateful<Div>, fill: bool) -> AnyElement {
         .w_full()
         .flex_1()
         .min_h(px(LEAST_TEXT_PX))
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .map(|area| {
+            let before = bare.as_ref().map(|text| f32::from(text.offset().y));
+            let before = Cell::new(before.unwrap_or_default());
+            area.on_scroll(move |_, _, cx| {
+                if bare.as_ref().is_none_or(|text| took_wheel(text, &before)) {
+                    cx.stop_propagation();
+                }
+            })
+        })
         .child(
             frame
                 .absolute()
@@ -93,6 +115,8 @@ struct Parsed {
     /// Starts as a JSON object does, and is not shown by field.
     unreadable: bool,
     exact: bool,
+    /// Where text under no header is scrolled to.
+    scroll: ScrollHandle,
 }
 
 impl Parsed {
@@ -113,6 +137,7 @@ impl Parsed {
             fields,
             unreadable,
             exact: false,
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -321,6 +346,7 @@ impl RenderOnce for ToolInput {
         let held = state.read(cx);
         let (fields, exact, unreadable) = (held.fields.clone(), held.exact, held.unreadable);
         let source = held.opened.text.clone();
+        let scroll = held.scroll.clone();
         let column = div()
             .w_full()
             .flex_shrink_0()
@@ -341,8 +367,13 @@ impl RenderOnce for ToolInput {
                          follow, read to the end",
                 )
             });
-            let frame = frame.children(exact_lines(&style, &source)).children(foot);
-            return column.children(note).child(area(frame, filling));
+            let frame = frame
+                .track_scroll(&scroll)
+                .children(exact_lines(&style, &source))
+                .children(foot);
+            return column
+                .children(note)
+                .child(area(frame, filling, Some(scroll)));
         };
 
         let (title, action) = if exact {
@@ -406,6 +437,6 @@ impl RenderOnce for ToolInput {
                 )
                 .children(fields.list.iter().map(|field| style.field(field)))
         };
-        header.child(area(frame.children(foot), filling))
+        header.child(area(frame.children(foot), filling, None))
     }
 }
