@@ -159,6 +159,7 @@ mod tests {
 
     use super::*;
     use crate::state_persist::{PersistedWindow, UiStateSaver, load_ui_state, save_ui_state};
+    use crate::window_frame::{FrameState, RememberedSpot, Spot};
 
     #[test]
     fn a_window_comes_back_from_the_file_where_it_was_and_unmoved_it_asks_for_no_save()
@@ -176,9 +177,25 @@ mod tests {
             sidebar_open: Some(false),
             ..PersistedWindow::default()
         };
-        // The first place is where it opened, and the same one again is no move.
-        assert!(!windows.set_place(key, place.clone()));
-        assert!(!windows.set_place(key, place.clone()));
+        // It opens 2 px to the right of what was asked, as on X11, and nobody touches it.
+        let asked = Spot {
+            frame: [80, 60, 900, 600].into(),
+            display: place.display.clone(),
+            state: FrameState::Windowed,
+        };
+        let reported = Spot {
+            frame: [82, 60, 900, 600].into(),
+            ..asked.clone()
+        };
+        let mut spot = RememberedSpot::new(Some(asked), reported.clone(), false);
+        for _ in 0..2 {
+            let kept = spot.observe(reported.clone(), &[]);
+            let seen = PersistedWindow {
+                frame: Some(kept.frame),
+                ..place.clone()
+            };
+            assert!(!windows.set_place(key, seen));
+        }
         let layout = layout_of(&windows, |tree| {
             PersistedUiState::capture(tree, Some(&redactor))
         })

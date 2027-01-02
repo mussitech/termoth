@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, Context, DisplayId, Pixels, Subscription, Task, Window, WindowBounds,
-    WindowOptions, point, px, size,
+    WindowOptions, WindowVisibility, point, px, size,
 };
 
 use super::WorkspaceView;
@@ -22,11 +22,6 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// One window's place, as it goes into the file.
 pub(super) struct WindowPlace {
     spot: RememberedSpot,
-    /// What the file says of the frame and the screen.
-    kept: Spot,
-    /// The frame last seen with the window neither maximised nor full screen.
-    windowed: Frame,
-    state: FrameState,
     settle: Option<Task<()>>,
     _bounds_sub: Subscription,
     _displays_sub: Subscription,
@@ -52,61 +47,67 @@ impl WindowPlace {
                 });
             });
         });
-        let opened = spot_of(window, cx);
-        let saved_spot = saved.and_then(|saved| {
+        // A state without a frame is a damaged entry: nothing of it is kept.
+        let saved = saved.and_then(|saved| {
             saved.frame.map(|frame| Spot {
                 frame,
                 display: saved.display.clone(),
+                state: saved.state,
             })
         });
-        let spot = RememberedSpot::new(saved_spot.clone(), opened.clone(), &screens_now(cx));
+        // macOS calls any window of the visible area's size maximised.
+        let spot = RememberedSpot::new(saved, spot_of(window, cx), cfg!(target_os = "macos"));
         Self {
             spot,
-            windowed: opened.frame,
-            kept: saved_spot.unwrap_or(opened),
-            // Maximising and full screen finish after the window opens.
-            state: saved.map_or_else(|| state_of(window), |saved| saved.state),
-            settle: None,
+            // The platform may report nothing after opening: the starting point is taken anyway.
+            settle: Some(settling(window, cx)),
             _bounds_sub: bounds_sub,
             _displays_sub: displays_sub,
         }
     }
 }
 
+/// Takes the place once the window has stayed put.
+fn settling(window: &mut Window, cx: &mut Context<WorkspaceView>) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        cx.background_executor().timer(SETTLE).await;
+        // A window that has closed has no place to keep.
+        let _ = this.update_in(cx, |this, window, cx| this.take_place(true, window, cx));
+    })
+}
+
 impl WorkspaceView {
-    /// Takes the place once the window has stayed put.
     fn place_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.win.place.settle = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SETTLE).await;
-            // A window that has closed has no place to keep.
-            let _ = this.update_in(cx, |this, window, cx| this.observe_place(window, cx));
-        }));
+        self.win.place.settle = Some(settling(window, cx));
     }
 
-    /// Takes where the window is now.
+    /// Takes where the window is now, without waiting for it to stay put.
     pub(super) fn observe_place(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let mut now = spot_of(window, cx);
-        let screens = screens_now(cx);
-        let place = &mut self.win.place;
-        place.state = state_of(window);
-        // A maximised or full screen window keeps the frame it returns to.
-        if place.state == FrameState::Windowed {
-            place.windowed = now.frame;
-        } else {
-            now.frame = place.windowed;
+        self.take_place(false, window, cx);
+    }
+
+    fn take_place(&mut self, settled: bool, window: &Window, cx: &mut Context<Self>) {
+        // A minimised window on Windows no longer says it is maximised, and nobody can move it.
+        if !(cfg!(windows) && window.visibility() == WindowVisibility::Hidden) {
+            let (now, screens) = (spot_of(window, cx), screens_now(cx));
+            let spot = &mut self.win.place.spot;
+            if settled {
+                spot.observe(now, &screens);
+            } else {
+                spot.observe_unsettled(now, &screens);
+            }
         }
-        place.kept = place.spot.observe(now, &screens).clone();
         self.keep_place(cx);
     }
 
     /// Gives the model this window's place, and saves when it differs from the one it had.
     pub(super) fn keep_place(&self, cx: &mut Context<Self>) {
-        let place = &self.win.place;
+        let kept = self.win.place.spot.saved();
         let record = PersistedWindow {
             id: Windows::<()>::saved_id(self.win.key),
-            frame: Some(place.kept.frame),
-            state: place.state,
-            display: place.kept.display.clone(),
+            frame: Some(kept.frame),
+            state: kept.state,
+            display: kept.display.clone(),
             sidebar_open: Some(self.win.sidebar_open),
             ..PersistedWindow::default()
         };
@@ -170,6 +171,7 @@ fn displays_now(cx: &App) -> Vec<(DisplayId, Screen)> {
         .map(|display| {
             let screen = Screen {
                 uuid: display.uuid().ok().map(|uuid| uuid.to_string()),
+                bounds: frame_of(display.bounds()),
                 visible: frame_of(display.visible_bounds()),
             };
             (display.id(), screen)
@@ -202,6 +204,7 @@ fn spot_of(window: &Window, cx: &App) -> Spot {
             .display(cx)
             .and_then(|display| display.uuid().ok())
             .map(|uuid| uuid.to_string()),
+        state: state_of(window),
     }
 }
 

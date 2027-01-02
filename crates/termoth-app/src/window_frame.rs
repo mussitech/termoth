@@ -55,6 +55,8 @@ pub enum FrameState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub uuid: Option<String>,
+    /// The whole of it.
+    pub bounds: Frame,
     /// What is left of it for windows.
     pub visible: Frame,
 }
@@ -155,52 +157,105 @@ fn cascaded(size: (i32, i32), visible: Frame, slot: i32) -> Frame {
     }
 }
 
-/// A frame and the screen it is on.
+/// A window's frame, screen and state, as the platform reports them or as the file keeps them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spot {
     pub frame: Frame,
     pub display: Option<String>,
+    pub state: FrameState,
 }
 
-/// What to save about where a window is: what the file said, until the person moves or resizes
-/// it, so that it returns to a screen that is missing now.
+/// What to save about where a window is: what the file said, until the person changes it.
 ///
-/// A move seen together with a change of the screens or of their visible areas is the system's.
-// shortcut: plain values cannot tell who moved a window, so a move the system reports after it
-// reported the new screens counts as the person's, and one the person makes in the same
-// observation as a screen change does not; the window waits for the platform to settle first.
+/// Who changed it has one rule. A change is the person's when it differs from the last settled
+/// report and the same screens, of the same size, are still there. The rest is not theirs:
+/// - the first settled report after opening, wherever it put the window, is the starting point;
+/// - a change reported along with a screen that came, left or changed is the system's;
+/// - a visible area (Dock, menu bar, taskbar) says nothing either way;
+/// - the state changes only when the reported one does, and where maximised is guessed from
+///   the size, only with the size.
+// shortcut: plain values cannot tell who moved a window, so a move the system reports after the
+// new screens settled counts as the person's; ask the platform for it when GPUI reports drags.
 #[derive(Debug, Clone)]
 pub struct RememberedSpot {
     saved: Spot,
-    /// Where the window was last seen, and on which screens.
-    seen: Spot,
-    screens: Vec<Screen>,
+    from_file: bool,
+    /// The last settled report and the screens it was made on.
+    seen: Option<(Spot, Vec<Screen>)>,
+    maximized_by_size: bool,
 }
 
 impl RememberedSpot {
-    /// `opened` is what the platform reports for the window just opened on `screens`.
+    /// `saved` is what the file says, `opened` what the platform reports for the window just
+    /// opened. `maximized_by_size` is whether it calls any window of the visible area's size
+    /// maximised.
     #[must_use]
-    pub fn new(saved: Option<Spot>, opened: Spot, screens: &[Screen]) -> Self {
+    pub fn new(saved: Option<Spot>, opened: Spot, maximized_by_size: bool) -> Self {
         Self {
-            saved: saved.unwrap_or_else(|| opened.clone()),
-            seen: opened,
-            screens: screens.to_vec(),
+            from_file: saved.is_some(),
+            saved: saved.unwrap_or(opened),
+            seen: None,
+            maximized_by_size,
         }
     }
 
-    /// Takes where the window is now, and the screens there are, and returns what to save.
-    pub fn observe(&mut self, now: Spot, screens: &[Screen]) -> &Spot {
-        // Their order says only which is the primary one.
-        let same_screens = self.screens.len() == screens.len()
-            && screens.iter().all(|screen| self.screens.contains(screen));
-        if !same_screens {
-            self.screens = screens.to_vec();
-        } else if self.seen != now {
-            self.saved = now.clone();
-        }
-        self.seen = now;
+    #[must_use]
+    pub fn saved(&self) -> &Spot {
         &self.saved
     }
+
+    /// Takes a report of a window that has stayed put, and the screens there are.
+    pub fn observe(&mut self, now: Spot, screens: &[Screen]) -> &Spot {
+        match &self.seen {
+            None if !self.from_file => self.saved = now.clone(),
+            Some((was, on)) if *was != now && same_screens(on, screens) => {
+                let guessed = self.maximized_by_size
+                    && same_size(was, &now)
+                    && was.state != FrameState::Fullscreen
+                    && now.state != FrameState::Fullscreen;
+                if now.state != was.state && !guessed {
+                    self.saved.state = now.state;
+                }
+                // A maximised or full screen window keeps the frame it returns to.
+                if self.saved.state == FrameState::Windowed {
+                    self.saved.frame = now.frame;
+                }
+                self.saved.display.clone_from(&now.display);
+            }
+            _ => {}
+        }
+        self.seen = Some((now, screens.to_vec()));
+        &self.saved
+    }
+
+    /// Takes a report that may be in the middle of an animation, as at a quit: a move counts,
+    /// a size on its way somewhere does not.
+    pub fn observe_unsettled(&mut self, now: Spot, screens: &[Screen]) -> &Spot {
+        let Some((was, _)) = &self.seen else {
+            return &self.saved;
+        };
+        if same_size(was, &now) {
+            let mut settled = self.clone();
+            settled.observe(now, screens);
+            self.saved = settled.saved;
+        } else if now.state == FrameState::Fullscreen {
+            self.saved.state = now.state;
+        }
+        &self.saved
+    }
+}
+
+fn same_size(a: &Spot, b: &Spot) -> bool {
+    (a.frame.width, a.frame.height) == (b.frame.width, b.frame.height)
+}
+
+/// Their order says only which is the primary one.
+fn same_screens(a: &[Screen], b: &[Screen]) -> bool {
+    let has = |screen: &Screen| {
+        a.iter()
+            .any(|was| (&was.uuid, was.bounds) == (&screen.uuid, screen.bounds))
+    };
+    a.len() == b.len() && b.iter().all(has)
 }
 
 #[cfg(test)]
@@ -212,6 +267,7 @@ mod tests {
     fn screen(uuid: &str, visible: [i32; 4]) -> Screen {
         Screen {
             uuid: Some(uuid.to_owned()),
+            bounds: visible.into(),
             visible: visible.into(),
         }
     }
@@ -227,15 +283,51 @@ mod tests {
     #[test]
     fn the_saved_screen_is_forgotten_only_once_the_person_moves_the_window() {
         let screens = [screen("a", [0, 25, 1440, 875])];
-        let spot = |display: &str, x| Spot {
-            frame: [x, 0, 800, 600].into(),
-            display: Some(display.to_owned()),
-        };
-        let mut kept = RememberedSpot::new(Some(spot("gone", 4000)), spot("a", 100), &screens);
+        let spot = |display, x| at(display, [x, 0, 800, 600], FrameState::Windowed);
+        let mut kept = RememberedSpot::new(Some(spot("gone", 4000)), spot("a", 100), false);
         assert_eq!(kept.observe(spot("a", 100), &screens), &spot("gone", 4000));
         assert_eq!(kept.observe(spot("a", 120), &screens), &spot("a", 120));
         // Back where it opened is still where the person put it.
         assert_eq!(kept.observe(spot("a", 100), &screens), &spot("a", 100));
+    }
+
+    fn at(display: &str, frame: [i32; 4], state: FrameState) -> Spot {
+        Spot {
+            frame: frame.into(),
+            display: Some(display.to_owned()),
+            state,
+        }
+    }
+
+    #[test]
+    fn only_the_person_changes_what_is_saved() {
+        let screens = [screen("a", [0, 25, 1440, 875])];
+        let mut docked = screens.clone();
+        docked[0].visible = [0, 25, 1440, 800].into();
+        let large = at("gone", [0, 0, 2000, 1400], FrameState::Windowed);
+        // Shrunk to fit, which reads as maximised, and then placed 2 px off by the system.
+        let shrunk = |x| at("a", [x, 25, 1440, 875], FrameState::Maximized);
+        let mut kept = RememberedSpot::new(Some(large.clone()), shrunk(0), true);
+        assert_eq!(kept.observe(shrunk(2), &screens), &large);
+        assert_eq!(kept.observe(shrunk(2), &docked), &large);
+        // The visible area changed before; the move is still the person's, the state is not.
+        let moved = at("a", [9, 25, 1440, 875], FrameState::Windowed);
+        assert_eq!(kept.observe(moved.clone(), &docked), &moved);
+
+        // A screen that leaves moves the window: nothing changes.
+        let other = [screen("b", [0, 0, 1920, 1080])];
+        let thrown = at("b", [50, 50, 800, 600], FrameState::Windowed);
+        assert_eq!(kept.observe(thrown, &other), &moved);
+
+        // Quitting mid-animation keeps the normal frame, and full screen is not lost.
+        let growing = at("b", [0, 0, 1700, 990], FrameState::Windowed);
+        assert_eq!(kept.observe_unsettled(growing, &other), &moved);
+        let filling = at("b", [0, 0, 1920, 1080], FrameState::Fullscreen);
+        let full = Spot {
+            state: FrameState::Fullscreen,
+            ..moved
+        };
+        assert_eq!(kept.observe_unsettled(filling, &other), &full);
     }
 
     #[test]
