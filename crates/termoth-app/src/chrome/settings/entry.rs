@@ -1,201 +1,183 @@
-//! Settings at the foot of the app's sidebar: a quiet line while closed, a tab while open.
+//! The Settings tab: a row of the sidebar's list, under the last workspace, while it is open.
 
+use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
+    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle, Styled, canvas, div,
+    point, px,
 };
 use termoth_theme::WorkspaceColor;
 use termoth_ui::TermothTheme;
 
 use super::SettingsSection;
-use crate::chrome::sidebar::{TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT, tab_row_insets};
+use crate::chrome::accordion::Accordion;
+use crate::chrome::click_sequence::ClickTarget;
+use crate::chrome::sidebar::{
+    SidebarActions, TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT, outside_card_insets, sequenced_click,
+};
 use crate::chrome::tab_row::{
-    TAB_ROW_HEIGHT, tab_action_pill, tab_close_button, tab_detail, tab_right_slot_width,
-    tab_row_frame, tab_row_surface, tab_title,
+    TAB_ROW_HEIGHT, tab_action_pill, tab_close_button, tab_content, tab_detail, tab_hint,
+    tab_middle_column, tab_right_slot, tab_row_frame, tab_row_surface, tab_title,
 };
 use crate::chrome::{
-    UiAction, chrome_hairline, format_primary_shortcut, keycap_badge, mono_metric_font,
-    quiet_glyph_badge, ui_label_font, workspace_active_muted, workspace_active_surface,
-    workspace_hover_surface, workspace_muted,
+    UiAction, format_primary_shortcut, quiet_glyph_badge, workspace_active_muted,
+    workspace_active_surface, workspace_hover_surface, workspace_muted,
 };
 
-const FOOT_PAD: f32 = 6.0;
 const HOVER_GROUP: &str = "sidebar-settings-tab";
 
-#[derive(Debug, Clone, Copy)]
-pub struct SettingsEntry {
+/// What the sidebar needs to draw the Settings tab.
+pub struct SettingsTab {
     /// It has a tab.
     pub open: bool,
     /// Its screen is the one on screen.
     pub shown: bool,
     pub section: SettingsSection,
-}
-
-pub struct SettingsEntryActions {
-    /// Opens Settings, or brings its tab forward.
+    /// Set when Settings is opened or brought forward, until the list shows the row.
+    pub reveal: Rc<Cell<bool>>,
+    /// Brings the tab forward.
     pub on_show: UiAction,
     pub on_close: UiAction,
 }
 
-impl std::fmt::Debug for SettingsEntryActions {
+impl std::fmt::Debug for SettingsTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SettingsEntryActions")
+        f.debug_struct("SettingsTab")
+            .field("open", &self.open)
+            .field("shown", &self.shown)
             .finish_non_exhaustive()
     }
 }
 
-/// The foot keeps one height, so that opening and closing moves nothing.
-#[must_use]
-pub fn render_settings_entry(
+/// The row and the gap above it, which comes and goes with it. Always part of the list, so that
+/// it can move both ways; closed, it takes no room.
+pub(crate) fn render_settings_tab(
     theme: &TermothTheme,
-    entry: SettingsEntry,
-    actions: &SettingsEntryActions,
-) -> Div {
-    let content = if entry.open {
-        tab(theme, entry, actions)
-    } else {
-        quiet_line(theme, &actions.on_show)
-    };
-    let (left, right) = tab_row_insets(theme);
-    div()
+    actions: &SidebarActions,
+    animate: bool,
+) -> impl IntoElement {
+    let tab = &actions.settings_tab;
+    let gap = theme.geometry.spacing_sm;
+    let height = gap + px(TAB_ROW_HEIGHT);
+    let (left, right) = outside_card_insets();
+    let content = div()
         .w_full()
-        .h(px(TAB_ROW_HEIGHT + FOOT_PAD * 2.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .py(px(FOOT_PAD))
+        .pt(gap)
         .pl(left)
         .pr(right)
-        .border_t_1()
-        .border_color(chrome_hairline(theme))
-        .child(content)
-}
-
-fn quiet_line(theme: &TermothTheme, on_show: &UiAction) -> AnyElement {
-    let (label_font, label_size, label_lh) = ui_label_font(theme);
-    let on_show = Rc::clone(on_show);
-    let hover_bg = theme.colors.papel.alpha(0.06);
+        .child(row(theme, actions));
+    if !tab.open {
+        tab.reveal.set(false);
+    }
     div()
-        .id("sidebar-settings")
+        .relative()
         .w_full()
-        .h(px(30.0))
-        .px(px(10.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .rounded(px(6.0))
-        .font(label_font)
-        .text_size(label_size)
-        .line_height(label_lh)
-        .text_color(theme.colors.texto)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |ev, window, cx| {
-            cx.stop_propagation();
-            // The second click of a double-click on the tab's `×` must not open it again.
-            if ev.click_count() <= 1 {
-                on_show(window, cx);
-            }
-        })
-        .child("Settings")
-        .child(keycap_badge(theme, format_primary_shortcut(",")))
-        .into_any_element()
+        .flex_shrink_0()
+        // Takes back the list's gap before it, which is part of its own height.
+        .mt(-gap)
+        .child(Accordion::new(
+            "sidebar-settings-slot",
+            tab.open,
+            animate,
+            height,
+            content,
+        ))
+        .child(reveal(
+            actions.list_scroll.clone(),
+            Rc::clone(&tab.reveal),
+            height,
+            theme.geometry.spacing_xs,
+        ))
 }
 
-fn tab(theme: &TermothTheme, entry: SettingsEntry, actions: &SettingsEntryActions) -> AnyElement {
+/// Scrolls the list to the row while it comes in.
+fn reveal(
+    scroll: ScrollHandle,
+    pending: Rc<Cell<bool>>,
+    full: Pixels,
+    margin: Pixels,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let view = scroll.bounds();
+            if !pending.get() || view.size.height <= px(0.0) {
+                return;
+            }
+            let arrived = bounds.size.height >= full - px(0.5);
+            let below = bounds.bottom() + margin - view.bottom();
+            if below > px(0.0) {
+                let offset = scroll.offset();
+                scroll.set_offset(point(offset.x, offset.y - below));
+            }
+            if arrived {
+                pending.set(false);
+            }
+            if !arrived || below > px(0.0) {
+                window.request_animation_frame();
+            }
+        },
+        |_, (), _, _| (),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn row(theme: &TermothTheme, actions: &SidebarActions) -> impl IntoElement {
+    let tab = &actions.settings_tab;
     // The colours of a terminal tab in a workspace with no colour of its own.
     let color = WorkspaceColor::Default;
     let active_surface = workspace_active_surface(theme, color);
     let hover_surface = workspace_hover_surface(theme, color);
-    let (ink, detail_ink, ring) = if entry.shown {
-        (
-            theme.colors.papel,
-            workspace_active_muted(theme),
-            active_surface,
-        )
+    let (detail_ink, ring) = if tab.shown {
+        (workspace_active_muted(theme), active_surface)
     } else {
-        (
-            theme.colors.texto,
-            workspace_muted(theme, color),
-            theme.colors.carvao,
-        )
+        (workspace_muted(theme, color), theme.colors.carvao)
     };
-    let (metric_font, _, _) = mono_metric_font(theme);
+    let ink = if tab.shown {
+        theme.colors.papel
+    } else {
+        theme.colors.texto
+    };
 
-    let on_show = Rc::clone(&actions.on_show);
-    let on_close = Rc::clone(&actions.on_close);
-    let hint = div()
+    let hint = tab_hint(theme, format_primary_shortcut(","), detail_ink)
         .absolute()
         .right_0()
-        .font(metric_font)
-        .text_size(px(10.0))
-        .line_height(px(14.0))
-        .text_color(detail_ink)
-        .group_hover(HOVER_GROUP, |s| s.invisible())
-        .child(format_primary_shortcut(","));
-    let close = tab_close_button(theme, "sidebar-settings-close")
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |ev, window, cx| {
-            cx.stop_propagation();
-            // The second click of a double-click on the quiet line must not close what the
-            // first one opened.
-            if ev.click_count() <= 1 {
-                on_close(window, cx);
-            }
-        });
+        .group_hover(HOVER_GROUP, |s| s.invisible());
+    let on_close = Rc::clone(&tab.on_close);
+    let close = sequenced_click(
+        tab_close_button(theme, "sidebar-settings-close"),
+        actions,
+        ClickTarget::CloseSettings,
+        move |_, _, window, cx| on_close(window, cx),
+    );
     let pill = div()
         .absolute()
         .right_0()
         .invisible()
         .group_hover(HOVER_GROUP, |s| s.visible())
         .child(tab_action_pill(theme).child(close));
-    let right_slot = div()
-        .relative()
-        .w(tab_right_slot_width())
-        .h(px(24.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_end()
-        .child(hint)
-        .child(pill);
+    let right_slot = tab_right_slot(24.0).relative().child(hint).child(pill);
 
-    let middle = div()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(1.0))
-        .child(tab_title(theme, "Settings".into(), entry.shown))
-        .child(tab_detail(theme, entry.section.title().into(), detail_ink));
+    let middle = tab_middle_column()
+        .child(tab_title(theme, "Settings".into(), tab.shown))
+        .child(tab_detail(theme, tab.section.title().into(), detail_ink));
 
     let row = tab_row_frame("sidebar-settings-tab", TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT)
         .group(HOVER_GROUP)
-        .gap(px(8.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_show(window, cx);
-        })
-        .child(quiet_glyph_badge(theme, "\u{f013}", ring, 22.0, ink))
-        .child(middle)
-        .child(right_slot);
-    let row = tab_row_surface(theme, row, entry.shown, active_surface, hover_surface);
-
-    if theme.source.reduced_motion {
-        return row.into_any_element();
-    }
-    row.with_animation(
-        SharedString::from("sidebar-settings-tab-enter"),
-        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-        |row, t| row.opacity(t.clamp(0.0, 1.0)),
+        .child(tab_content(
+            quiet_glyph_badge(theme, "\u{f013}", ring, 22.0, ink),
+            middle,
+            Some(right_slot),
+        ));
+    let row = tab_row_surface(theme, row, tab.shown, active_surface, hover_surface);
+    let on_show = Rc::clone(&tab.on_show);
+    sequenced_click(
+        row,
+        actions,
+        ClickTarget::Settings,
+        move |_, _, window, cx| on_show(window, cx),
     )
-    .into_any_element()
 }

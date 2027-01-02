@@ -8198,6 +8198,7 @@ impl Render for WorkspaceView {
                     })
                 },
                 on_dismiss_rename: Rc::clone(&on_dismiss_rename),
+                settings_tab: self.settings_tab(cx),
             };
             self.reveal_sidebar_row(&theme, &sidebar_projects, window);
             render_sidebar(
@@ -8210,7 +8211,6 @@ impl Render for WorkspaceView {
                 &sidebar_actions,
             )
         };
-        let sidebar_element = self.with_settings_entry(&theme, sidebar_element, cx);
 
         // Gone, or on screen: nothing left to point at.
         let on_screen = (matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)

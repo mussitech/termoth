@@ -1,12 +1,14 @@
 //! The parts of a sidebar tab row, shared by the terminal tabs and the Settings tab.
 
 use gpui::{
-    BoxShadow, Div, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
-    Styled, div, px,
+    BoxShadow, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    Stateful, Styled, div, px,
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::{caption_font, overlay_hairline, ui_body_font, ui_label_font};
+use crate::chrome::{
+    caption_font, mono_metric_font, overlay_hairline, ui_body_font, ui_label_font,
+};
 
 pub(crate) const TAB_ROW_HEIGHT: f32 = 46.0;
 const ACTION_BUTTON_SIZE: f32 = 18.0;
@@ -40,6 +42,54 @@ pub(crate) fn tab_row_frame(
         .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
+}
+
+/// The two lines of a row, between its badge and its end slot.
+pub(crate) fn tab_middle_column() -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(1.0))
+}
+
+/// What a row holds: badge, lines and end slot.
+pub(crate) fn tab_content(badge: impl IntoElement, middle: Div, slot: Option<Div>) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(badge)
+        .child(middle)
+        .children(slot)
+}
+
+/// The box of the end slot.
+pub(crate) fn tab_right_slot(height: f32) -> Div {
+    div()
+        .w(tab_right_slot_width())
+        .h(px(height))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+}
+
+/// The shortcut a row shows at its end while not hovered.
+pub(crate) fn tab_hint(theme: &TermothTheme, hint: SharedString, ink: Hsla) -> Div {
+    let (metric_font, _, _) = mono_metric_font(theme);
+    div()
+        .flex_shrink_0()
+        .font(metric_font)
+        .text_size(px(10.0))
+        .line_height(px(14.0))
+        .text_color(ink)
+        .child(hint)
 }
 
 /// The selected look of a row, or its hover.
